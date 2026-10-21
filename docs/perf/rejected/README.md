@@ -47,3 +47,22 @@ Each entry is a `##` heading naming the idea, then:
 
 Verdicts follow [performance](../../stewardship/performance.md): a candidate
 is judged against the code it would replace, not against a fixed percentage.
+
+## Rejected changes by crate
+
+- [`dreamvm-alloc`](dreamvm-alloc.md)
+- [`dreamvm-bif-inet`](dreamvm-bif-inet.md)
+- [`dreamvm-distribution`](dreamvm-distribution.md)
+- [`dreamvm-etf`](dreamvm-etf.md)
+- [`dreamvm-ets`](dreamvm-ets.md)
+- [`dreamvm-host-runtime`](dreamvm-host-runtime.md)
+- [`dreamvm-interp`](dreamvm-interp.md)
+- [`dreamvm-jit-cranelift`](dreamvm-jit-cranelift.md)
+- [`dreamvm-messaging`](dreamvm-messaging.md)
+- [`dreamvm-node-substrate`](dreamvm-node-substrate.md)
+- [`dreamvm-process`](dreamvm-process.md)
+- [`dreamvm-resources`](dreamvm-resources.md)
+- [`dreamvm-sched`](dreamvm-sched.md)
+- [`dreamvm-term`](dreamvm-term.md)
+- [`dreamvm-timer`](dreamvm-timer.md)
+- [`dreamvm-trace`](dreamvm-trace.md)

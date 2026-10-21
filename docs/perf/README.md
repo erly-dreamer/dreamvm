@@ -469,3 +469,5 @@ The durable implementation queue belongs in
 - [experiments/run-transfer-lease-tournament.md](experiments/run-transfer-lease-tournament.md):
   bounded RA-3/RA-4 owner, run-lease, move-only resident, recovery, and endpoint
   lifecycle proof with exact work and layout comparison.
+- [gc-cadence-baseline.md](gc-cadence-baseline.md):
+  GC cadence baseline across 19 BIF families against OTP.

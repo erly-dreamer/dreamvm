@@ -17,7 +17,7 @@ The original prototype and results were produced at these external paths:
 ```
 
 The archive keeps the original manifest as `Cargo.toml.original`, the original
-lock file, source, evidence scripts, reviewed report, raw perf CSV, stdout,
+lock file, source, evidence scripts, [reviewed report](results/REPORT.md), raw perf CSV, stdout,
 validation output, fault output, environment records, and the original
 complete manifest. Their bytes are unchanged. The original release binary is
 not committed. Its SHA-256 remains

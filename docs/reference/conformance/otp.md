@@ -742,7 +742,7 @@ attributed to them.
 
 ## Divergences
 
-Classified with the [parity register](otp-parity-gaps.md)'s taxonomy. **ADDRESS** is a
+Classified with the [parity register](../otp-parity-gaps.md)'s taxonomy. **ADDRESS** is a
 gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN** is a
 durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**
 still needs proof either way.

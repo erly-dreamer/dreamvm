@@ -415,7 +415,7 @@ pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: us
 
     out.push_str("\n## Divergences\n\n");
     out.push_str(
-        "Classified with the [parity register](otp-parity-gaps.md)'s taxonomy. **ADDRESS** is a\n\
+        "Classified with the [parity register](../otp-parity-gaps.md)'s taxonomy. **ADDRESS** is a\n\
          gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN** is a\n\
          durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**\n\
          still needs proof either way.\n\n",

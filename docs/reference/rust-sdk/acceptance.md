@@ -67,4 +67,4 @@ checks pid, mailbox, and supervision use without a BEAM engine.
 The `just preflight` SDK consumer stage checks default, native-only, and
 feature-unified dependency graphs. Use focused crate tests while changing one
 boundary, then run preflight after an integrated runtime change. For a first
-application example, see [Coming from Rust](coming-from-rust.md).
+application example, see [Coming from Rust](../../guides/coming-from-rust.md).

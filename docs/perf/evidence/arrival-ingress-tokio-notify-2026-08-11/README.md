@@ -42,7 +42,7 @@ The original source boundary recorded workspace source at:
 | Tokio version | `1.52.3` |
 | Tokio `notify.rs` SHA-256 | `505810fc9ab84827511c519be40b7e9b00126a9c984bc07a709fd6c62f3a885f` |
 
-`Cargo.toml.original`, `Cargo.lock`, `SOURCE-BOUNDARY.md`, `src/`, `tests/`,
+`Cargo.toml.original`, `Cargo.lock`, [`SOURCE-BOUNDARY.md`](SOURCE-BOUNDARY.md), `src/`, `tests/`,
 and `scripts/` are exact copies. The `results/` directory retains the original
 source manifest, dependency-feature record, workspace identities and hashes,
 clean-status record, and post-manifest file inventory. Run

@@ -24,7 +24,7 @@ only for provenance. `Cargo.toml` is the replay manifest. It changes only that
 dependency to a repository-relative path and declares a private `[workspace]`
 so Cargo does not treat this evidence crate as a DREAM workspace member.
 
-`Cargo.lock`, `src/`, `tests/`, `scripts/`, `REPORT.md`, and `results/` are
+`Cargo.lock`, `src/`, `tests/`, `scripts/`, [`REPORT.md`](REPORT.md), and `results/` are
 otherwise byte-for-byte copies of the frozen evidence. The historical source
 and complete manifests can be checked by substituting `Cargo.toml.original`
 for the original `Cargo.toml` row and excluding only the two documented binary

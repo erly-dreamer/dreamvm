@@ -1265,7 +1265,7 @@ the original boundary. Do not extend a process scope across scheduler service
 work or another slot. VM-origin opaque standard-library allocations can outlive
 their producer scope, cross threads, and release after VM shutdown, so their
 exact origin and final release remain per-allocation index work
-([origin tracking](../../crates/dreamvm-alloc/src/index.rs)). The selected
+([origin tracking](../../crates/dreamvm-alloc/src/provider.rs)). The selected
 `OriginAllocator` handles already bypass that index for private buffers when
 their existing owner can retain the original handle. Current allocator samples
 do not identify a compiler scratch producer whose complete lifetime can move to

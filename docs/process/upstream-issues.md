@@ -272,7 +272,7 @@ call it that way, and refuses the over-length form rather than hand
 uninitialized memory to a BEAM program. The streaming private-NIF path uses
 the same structured low-level failure that pinned OTP reports below the digest
 length as its safe over-length refusal. See
-[`hash_xof_accepts_a_fixed_length_digest_at_its_own_length`](../../crates/dreamvm-bif-crypto/src/hash.rs)
+[`hash_xof_accepts_a_fixed_length_digest_at_its_own_length`](../../crates/dreamvm-bif-crypto/src/streaming.rs)
 and the `hash_xof_sha256_abc_256bits` oracle entry.
 
 No public issue URL was found when this entry was written.

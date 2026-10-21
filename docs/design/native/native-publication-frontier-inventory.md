@@ -625,7 +625,7 @@ the service may bind it.
   `PlannedStaticMaterial`, and
   `StaticArtifactProvider`](../../../crates/dreamvm-native-code/src/registration.rs),
   plus [`PersistentArtifactKey`](../../../crates/dreamvm-native-code/src/artifact.rs)
-  and [`ArtifactManifest`](../../../crates/dreamvm-native-code/src/manifest.rs).
+  and [`ArtifactManifest`](../../../crates/dreamvm-native-code/src/manifest/mod.rs).
 - Current authority: `dreamvm-native-code` projects a completely validated
   manifest into values only: the canonical entry symbols with their dense
   ordinals, the serialized materials with their dense ordinals, the artifact

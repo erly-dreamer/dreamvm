@@ -102,6 +102,7 @@ how it is described.
 - [AOT compilation and inspection](native/aot-compilation.md)
 - [BIF authoring ergonomics](native/bif-authoring-ergonomics.md)
 - [Rustler resource finalization](native/rustler-resource-finalization.md)
+- [Scoped term control proposal](native/scoped-term-control-proposal.md)
 
 ### [`jit/`](jit/)
 

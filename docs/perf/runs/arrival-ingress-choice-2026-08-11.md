@@ -277,7 +277,7 @@ must:
   installed external-ingress cohort before park or owner change.
 
 The condition-variable transport proves a durable queue-predicate and wake
-ordering model. It does not select Tokio Notify's exact production cost. Stage
+ordering model. It does not select [Tokio Notify](../evidence/arrival-ingress-tokio-notify-2026-08-11/README.md)'s exact production cost. Stage
 classes are content-blind, only `SendPlain` is performance-measured, NIF trace
 reservations are correctness-tested but not benchmarked, and `PortExit` and
 `DeferredMessage` have no current non-test producer.
