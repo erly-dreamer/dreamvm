@@ -17436,7 +17436,10 @@ pub(super) fn prepare_fragment_copy_map_schedule(
         roots,
         FragmentMapValidationPolicy::CopyMapKeys,
         None,
-        copy_route.is_some(),
+        // A flat outer map can still use an opaque Hybrid map as a key.
+        // Capture its semantic owner while validating and ordering keys even
+        // when the outer map needs no large-map copy route.
+        true,
         copy_route,
     )?;
     built.plan.report = fragment_map_schedule_report(&built.plan, built.report)?;

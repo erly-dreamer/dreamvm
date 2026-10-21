@@ -7908,22 +7908,23 @@ fn copied_persistent_map_key_snapshot_import_preserves_threshold_and_owners() {
     }
 }
 
-#[test]
-fn raw_large_map_key_routes_include_actual_opaque_store_children() {
+fn assert_raw_large_map_key_routes_include_actual_opaque_store_children(count: u64) {
     let domain = Domain::new();
     let proof = execution_word_proof();
     let segment = SegmentId::new(1).unwrap();
-    let opaque_offset = WordOffset::new(67).unwrap();
+    let opaque_offset = WordOffset::new(1 + 2 * count).unwrap();
     let opaque = proof.fragment_local(FragmentReferenceKind::Boxed, segment, opaque_offset);
     let mut words = vec![
-        proof.fragment_header(ObjectKind::FlatMap, 66).unwrap(),
+        proof
+            .fragment_header(ObjectKind::FlatMap, 2 * count)
+            .unwrap(),
         opaque,
         proof.fragment_small(0).unwrap(),
     ];
-    for key in 1..33 {
+    for key in 1..count {
         words.extend([
-            proof.fragment_small(key).unwrap(),
-            proof.fragment_small(key).unwrap(),
+            proof.fragment_small(key as i64).unwrap(),
+            proof.fragment_small(key as i64).unwrap(),
         ]);
     }
     words.extend([
@@ -7935,7 +7936,7 @@ fn raw_large_map_key_routes_include_actual_opaque_store_children() {
     ]);
     let structural = proof.structural_fragment_segment(
         segment,
-        WordCount::new(70).unwrap(),
+        WordCount::new(4 + 2 * count).unwrap(),
         words,
         vec![
             proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::FlatMap),
@@ -7965,7 +7966,7 @@ fn raw_large_map_key_routes_include_actual_opaque_store_children() {
     let manifest = vec![RegionSetDetachBinaryManifestEntry::persistent_map(
         store,
         segment,
-        WordOffset::new(69).unwrap(),
+        WordOffset::new(3 + 2 * count).unwrap(),
     )]
     .into_boxed_slice();
     let original = domain
@@ -8006,11 +8007,26 @@ fn raw_large_map_key_routes_include_actual_opaque_store_children() {
                     true
                 })
                 .unwrap(),
-                Some(33)
+                Some(count as usize)
             );
             assert_eq!(nested, 1);
         })
         .unwrap();
+}
+
+#[test]
+fn raw_flat3_map_key_routes_include_actual_opaque_store_children() {
+    assert_raw_large_map_key_routes_include_actual_opaque_store_children(3);
+}
+
+#[test]
+fn raw_flat32_map_key_routes_include_actual_opaque_store_children() {
+    assert_raw_large_map_key_routes_include_actual_opaque_store_children(32);
+}
+
+#[test]
+fn raw_hamt33_map_key_routes_include_actual_opaque_store_children() {
+    assert_raw_large_map_key_routes_include_actual_opaque_store_children(33);
 }
 
 #[test]
