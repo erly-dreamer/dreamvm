@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Bounded Fragment head memo, 2026-10-21](fragment-head-memo-2026-10-21.md)
+
 - [Native leaf policy rejected, 2026-10-21](native-leaf-policy-2026-10-21.md)
 
 - [Qualified Binary value preflight, 2026-10-21](point-binary-validation-2026-10-21.md)

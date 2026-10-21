@@ -6,8 +6,6 @@ fairness.
 
 Start with [status.md](status.md) for current standing and evidence limits.
 Historical DREAM recovery and pinned-OTP comparison remain separate obligations.
-The [bounded Fragment head memo selection](runs/fragment-head-memo-2026-10-21.md)
-retains the rejected all-Map comparison and the selected bounded tradeoff.
 The performance target and unsafe-code rules live in the
 [performance stewardship guide](../stewardship/performance.md), ADR 0023,
 ADR 0009, and ADR 0021.
