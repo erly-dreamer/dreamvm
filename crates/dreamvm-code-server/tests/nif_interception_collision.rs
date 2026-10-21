@@ -4,7 +4,7 @@
 //!
 //! `fixtures/nif_interception_drift_zstd.beam` is a SYNTHESIZED drift fixture: a
 //! module whose name (`zstd`) collides with the shipped `zstd` interception,
-//! compiled with an out-of-range `-vsn("0.0.1")` (source alongside as
+//! compiled with a mismatched `-vsn("0.0.1")` (source alongside as
 //! `nif_interception_drift_zstd.erl`). It is not the real zstd module; it exists
 //! only to prove that loading an intercepted module (a) records the collision
 //! for introspection and (b) drives the version-drift path off the loaded
@@ -89,7 +89,7 @@ fn intercepted_module_load_records_collision_and_detects_drift() {
     let entry = by_module("zstd").expect("zstd is an intercepted package");
     assert!(
         entry.verified_against.is_drift("0.0.1"),
-        "0.0.1 is outside zstd's verified_against ({})",
+        "0.0.1 differs from zstd's verified_against ({})",
         entry.verified_against.provenance
     );
 

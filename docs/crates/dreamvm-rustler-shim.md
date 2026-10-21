@@ -184,7 +184,7 @@ resource declaration, or load callback under the same module. This is a delibera
 decision, recorded in `docs/stewardship/trust-model.md`: faking module `M`'s
 load is sound because `M`'s functions are the developer's own code compiled into
 this executable and confirmed present, not an untrusted `.so`; there is no
-external `.so` ABI, so a permissive version range is correct and the fake is
+external `.so` ABI to version-check and the fake is
 narrowly triggered. Loaded state belongs to each VM's code server and follows
 the pending/current/old generation through commit, abort, delete, rollback, and
 purge. Resource registration and the callback execute outside the code-server
@@ -193,7 +193,7 @@ is rejected. A repeated call reports OTP's `reload`; replacement reports `upgrad
 because Rustler 0.37.4 supplies no upgrade callback; old code reports `old_code`;
 and `apply/3` reports `bad_lib`. Resource-only and callback-only declarations
 are valid; a bare empty `init!` still fails the load. The basename-keyed
-path and its verified version ranges are untouched.
+path and its verified versions are untouched.
 
 Link-time registration is not dispatch authority. The canonical VM builder
 marks only Rustler-authored functions owned by the `init!` declaration's exact

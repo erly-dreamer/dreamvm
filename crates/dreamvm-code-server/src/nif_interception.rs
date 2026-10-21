@@ -13,7 +13,7 @@
 //!    dispatch level (the `nif_start` -> `NifStartBifIntercept` IR rewrite and
 //!    the module-scoped dispatch gates).
 //! 2. The code server logs the interception when the wrapper loads, checks the
-//!    wrapper version against the declared range, and exposes the package to
+//!    wrapper version against the declared version, and exposes the package to
 //!    native introspection.
 //!
 //! DREAM's built-in packages and registrations submitted by linked native
@@ -98,7 +98,7 @@ pub struct NifInterception {
     pub functions: &'static [dreamvm_bif_traits::BifDeclaration],
     /// How `load_nif` is answered for `so_basename`.
     pub fake_load: FakeLoad,
-    /// The package version(s) the interception was validated against.
+    /// The package version the interception was validated against.
     pub verified_against: VerifiedAgainst,
 }
 
@@ -355,9 +355,9 @@ pub fn by_module(module: &str) -> Option<&'static NifInterception> {
 /// - No `.so` loads, so the `.so` basename is irrelevant (a curated
 ///   [`NifInterception`] keys on it precisely because a real `.so` exists on
 ///   stock BEAM; here there is nothing to key on).
-/// - A permissive version range is correct: this is the user's own crate built
-///   in the same compilation, not a curated stand-in for a third-party OTP NIF
-///   whose ABI could drift, so there is no external version to range-check.
+/// - No version-drift check applies: this is the user's own crate built in the
+///   same compilation, not a curated stand-in for a third-party OTP NIF whose
+///   ABI could drift, so there is no external version to check.
 /// - The fake is narrowly triggered: the declaring crate must link an owned
 ///   `#[bif]`, automatic resource declaration, or explicit load callback. A
 ///   bare empty `init!` gets `{error, {load, not_supported}}`.

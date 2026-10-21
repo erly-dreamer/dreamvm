@@ -602,7 +602,7 @@ The `artifacts` module similarly consumes and re-exports erly's typed parsers:
 Linked native crates and DREAM's built-ins register NIF interception metadata
 through one inventory. Entries associate a package, wrapper modules, shared
 library basename, native implementation, fake `load_nif/2` result, verified
-version range, and the generated `*_BIF` descriptors for the wrapper's native
+version, and the generated `*_BIF` descriptors for the wrapper's native
 functions. Duplicate package, module, or basename registrations fail during
 `CodeServer` construction. Linked application entries must list exactly the
 `#[bif]` functions their crate supplies for those wrapper modules; ownership,

@@ -88,8 +88,8 @@ outside the code-server lock, and only an exact non-stale attempt token can
 publish the immutable generation set. Callback side effects remain ordinary
 host-process effects and cannot be rolled back. Registration metadata does not
 make resource values a sandbox or hostile-tenant boundary. This path is
-additive to the curated basename-keyed interceptions, whose verified version
-ranges are unchanged.
+additive to the curated basename-keyed interceptions, whose verified versions
+are unchanged.
 
 Linked presence also does not authorize dispatch before that transaction
 commits. The interpreter gates local wrapper interception, ordinary MFA calls,
