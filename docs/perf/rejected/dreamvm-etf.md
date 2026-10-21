@@ -161,3 +161,19 @@ executable hashes, compiler identity and per-leg host CPU snapshots are in the
 The shared pending-cons stack was subsequently accepted against current code;
 see [its qualification](../runs/etf-cons-shared-2026-10-14.md). The rejected
 inline-seat kernels remain absent from production.
+
+## Retain aligned binary_to_term input instead of staging a copy
+
+- **Idea:** Retain the existing immutable prepared binary source for aligned
+  inputs above 64 bytes, keeping bounded staging for unsupported views. The
+  direct BIF decision and shared ETF input owner replace no parser or installer.
+- **Verdict:** Reject this exact frozen ordinary CLI candidate. Confirmed
+  32 KiB and nested-container commands cost +0.436% and +1.579% child CPU;
+  paired bootstrap intervals remain above zero. Whole-command RSS ranges
+  overlap, and no real-runtime staging-hit fraction is measured.
+- **Evidence:** [Dated report and compressed source/raw packet](../runs/retained-etf-decode-input-2026-10-21.md).
+  Actual baseline and candidate sources predate the later upstream integration
+  and independent encoder completion fix. No broader decode finding is closed.
+- **Disposition:** Delete the temporary feature and implementation, retain
+  useful real-consumer rig controls. Reopen only with a concrete different
+  mechanism and a bounded question against then-current production code.

@@ -8,6 +8,11 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The [retained ETF input candidate](runs/retained-etf-decode-input-2026-10-21.md)
+is rejected against the frozen ordinary CLI baseline: confirmed 32 KiB and
+container commands cost +0.436% and +1.579% CPU. The temporary implementation
+is removed. Broader S5 decode costs remain live; this is no whole-runtime result.
+
 The selected [snapshot Association tail](runs/snapshot-association-tail-2026-10-21.md)
 uses 38.345% to 89.827% less whole-child CPU on eligible native Store-backed
 commands. The confirmed compound/33 merge fallback costs +0.463% CPU; that

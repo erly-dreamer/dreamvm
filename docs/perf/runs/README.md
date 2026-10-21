@@ -22,6 +22,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Retained ETF decode input rejected, 2026-10-21](retained-etf-decode-input-2026-10-21.md)
+
 - [Checked inline snapshot Association tail, 2026-10-21](snapshot-association-tail-2026-10-21.md)
 - [Safe RegionSet physical owner, 2026-10-21](safe-region-owner-2026-10-21.md)
 - [Qualified Binary value preflight, 2026-10-21](point-binary-validation-2026-10-21.md)
