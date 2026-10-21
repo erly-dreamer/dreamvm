@@ -2104,17 +2104,17 @@ borrowed semantic hashing kernel as map iteration, then the same container
 geometry helper. No observed value graph is copied or rooted separately, and
 no alternative key hash or shadow map is introduced.
 
-OTP's internal map key hash is implemented bit-exact to ERTS 29.0.5 `erts_internal_hash`
-and `make_internal_hash` (`otp_internal_hash.rs`). Immediates (small integers,
-atoms, nil, local pids and ports) take the fast path `ihash_mix64(tagged)`, while
-non-immediates (binaries, floats, bignums, tuples, lists, external identities, maps, funs)
-traverse a streaming MurmurHash3-style hash state (`alpha`, `beta`, `ticks`) with LIFO
-stack evaluation and string list packing. Map key hashing for flat copy sizing and
-`erts_debug:flat_size/1` HAMT container geometry matches pinned OTP across all
-portable key types (in OTP `erl_term_hashing.c`, immediate atom hashes mix the
-VM instance's runtime atom-table slot index `(atom_index << 6) | 0x0b`). These
-are logical copied container words, distinct from actual B5 allocation and from
-the unique-object and literal-exclusion contract below.
+`otp_internal_hash.rs` implements the ERTS 29.0.5 internal hash stream for
+qualified scalar and compound sources. Immediates (small integers, atoms,
+nil, local pids and ports) take the `ihash_mix64(tagged)` fast path. Other
+terms use the streaming `alpha`, `beta`, `ticks` state. The source currently
+hashes every semantic map as a flat map and uses Rust's `DefaultHasher` for
+external funs; those cases are not exact OTP internal hashes. Resident and
+Store point routes still use the DREAM-local semantic mixer. Flat-copy HAMT
+geometry therefore describes the current canonical DREAM routes, without
+establishing OTP route or literal-area identity parity. These logical copied
+words are distinct from actual physical-owner allocation and from the
+unique-object and literal-exclusion contract below.
 
 ## Unique semantic size observation
 
@@ -2146,19 +2146,19 @@ Graph loci track physical and semantic identity:
   `HeadArray16`), internal bitmap nodes contribute 1 + child_count words,
   collision tuples contribute 1 + len words, internal HAMT nodes are
   deduplicated by `OtpHamtAllocationIdentity`, and entries contribute 2 words.
+- Big numbers, floats, references, pids, ports, and funs contribute their
+  respective BEAM header and payload word sizes on first visitation.
 
 The private HAMT keeps a full-hash collision beneath every remaining route
 nibble. Bulk construction and point insertion therefore publish the same
-unary bitmap path, and copied-container sizing counts that path. This follows
-OTP 29.0.5 `hashmap_from_sorted_unique_array` creates the collision tuple,
-and `hashmap_from_chunked_array` in `erl_map.c` wraps it beneath the remaining
-bitmap nibbles. Collision sequence
-rope nodes are Rust ownership structure and contribute no BEAM words. This
-topology correction does not change the current DREAM-local route mixer or
+unary bitmap path, and copied-container sizing counts that path. OTP 29.0.5
+`hashmap_from_sorted_unique_array` creates the collision tuple.
+`hashmap_from_chunked_array` in `erl_map.c` wraps it beneath the remaining
+bitmap nibbles. Collision sequence rope nodes are Rust ownership structure
+and contribute no BEAM words. This topology correction does not change the
+current DREAM-local route mixer or
 qualify the persistent literal-area census. The latter still reconstructs a
 route-only map rather than retaining original HAMT allocation identities.
-- Big numbers, floats, references, pids, ports, and funs contribute their
-  respective BEAM header and payload word sizes on first visitation.
 
 Immediates (small integers, atoms, nil) contribute zero words. This provides
 exact semantic compatibility with OTP's `size_shared` BIF while observing
