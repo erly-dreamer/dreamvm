@@ -33,7 +33,8 @@ use super::fragment_lifecycle::{
     FragmentBinaryLeaseObservation, FragmentBuildRejection, JoinedFragmentBinaryProjection,
     JoinedFragmentBinarySemanticView, JoinedFragmentExternalIdentitySemantic,
     JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection,
-    JoinedFragmentResourceIdentity, RootResolutionRejection, WeakSharedFragmentRoot,
+    JoinedFragmentMagicProjection, JoinedFragmentResourceIdentity, RootResolutionRejection,
+    WeakSharedFragmentRoot,
 };
 use super::persistent_map_store::{
     PersistentMapStore, PersistentNestedStoreEdge, PersistentSemanticForest,
@@ -416,6 +417,14 @@ impl PersistentFragmentSemanticEdge {
         resolved: ResolvedFragmentRoot,
     ) -> Result<JoinedFragmentBinarySemanticView<'_>, FragmentBuildRejection> {
         self.owner.joined_binary_semantic_view(resolved)
+    }
+
+    /// Borrow the actual manifest owner for final literal-shell copying.
+    pub(super) fn joined_magic_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentMagicProjection<'_>, FragmentBuildRejection> {
+        self.owner.joined_magic_projection(resolved)
     }
 
     pub(super) fn joined_local_magic_identity(

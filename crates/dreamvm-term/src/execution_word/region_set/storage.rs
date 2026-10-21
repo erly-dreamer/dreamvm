@@ -19323,7 +19323,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                     continue;
                 }
                 let descriptor = if record_plan.kind == DescriptorRecordKind::ResidentLiteralArea {
-                    detach_literal_descriptor_plan(source, reference)?
+                    detach_literal_descriptor_plan(source, reference, &mut manifest_lease_count)?
                 } else {
                     detach_descriptor_plan(
                         source,
@@ -20556,6 +20556,31 @@ fn seal_region_set_detach_source(
                             manifest_id.get(),
                         )));
                     }
+                    (
+                        FragmentObjectShape::Resource | FragmentObjectShape::MagicRef,
+                        DescriptorRecordKind::ResidentLiteralArea,
+                    ) => {
+                        let (kind, manifest_id) = match (node.shape, node.manifest) {
+                            (
+                                FragmentObjectShape::Resource,
+                                Some(RegionSetDetachManifestMode::Resource { manifest_id }),
+                            ) => (ObjectKind::Resource, manifest_id),
+                            (
+                                FragmentObjectShape::MagicRef,
+                                Some(RegionSetDetachManifestMode::Magic { manifest_id }),
+                            ) => (ObjectKind::MagicRef, manifest_id),
+                            _ => {
+                                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                            }
+                        };
+                        words.push(
+                            FragmentStorageWord::from_region_set_header(kind, 1)
+                                .map_err(RegionSetFragmentDetachRejection::Word)?,
+                        );
+                        words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                            manifest_id.get(),
+                        )));
+                    }
                     (FragmentObjectShape::Resource, DescriptorRecordKind::ResidentResource) => {
                         let Some(RegionSetDetachManifestMode::Resource { manifest_id }) =
                             node.manifest
@@ -20695,6 +20720,63 @@ fn seal_region_set_detach_source(
                     .and_then(|offset| WordOffset::new(offset).ok())
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
                 let entry = match (mode, plan.kind) {
+                    (
+                        RegionSetDetachManifestMode::Resource { .. },
+                        DescriptorRecordKind::ResidentLiteralArea,
+                    ) => {
+                        let DecodedExecutionWord::External(reference) =
+                            node.word.decode().map_err(|error| {
+                                RegionSetFragmentDetachRejection::Word(error.into())
+                            })?
+                        else {
+                            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                        };
+                        let (edge, object) = source
+                            .literal_fragment_source(reference)
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let resource = edge
+                            .joined_resource_identity(object)
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        RegionSetDetachBinaryManifestEntry::resource(
+                            resource.clone_resource(),
+                            segment,
+                            lease_word_offset,
+                        )
+                        .map_err(|owner| {
+                            drop(owner);
+                            RegionSetFragmentDetachRejection::AllocationFailure
+                        })?
+                    }
+                    (
+                        RegionSetDetachManifestMode::Magic { .. },
+                        DescriptorRecordKind::ResidentLiteralArea,
+                    ) => {
+                        let DecodedExecutionWord::External(reference) =
+                            node.word.decode().map_err(|error| {
+                                RegionSetFragmentDetachRejection::Word(error.into())
+                            })?
+                        else {
+                            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                        };
+                        let (edge, object) = source
+                            .literal_fragment_source(reference)
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        edge.joined_local_magic_identity(object)
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let magic = edge
+                            .joined_magic_projection(object)
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        RegionSetDetachBinaryManifestEntry::magic(
+                            magic.identity.clone(),
+                            magic.payload.clone(),
+                            segment,
+                            lease_word_offset,
+                        )
+                        .map_err(|parts| {
+                            drop(parts);
+                            RegionSetFragmentDetachRejection::AllocationFailure
+                        })?
+                    }
                     (
                         RegionSetDetachManifestMode::ExternalRef { .. },
                         DescriptorRecordKind::ResidentRef,

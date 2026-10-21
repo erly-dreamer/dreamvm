@@ -554,12 +554,14 @@ pub(super) fn next_detach_manifest_id(
 pub(super) fn detach_literal_descriptor_plan(
     source: &LiveB5Source<'_>,
     reference: ExternalReference,
+    manifest_count: &mut usize,
 ) -> Result<RegionSetDetachDescriptorPlan, RegionSetFragmentDetachRejection> {
     let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
     let (edge, object) = source
         .literal_fragment_source(reference)
         .map_err(|_| invalid())?;
     let backing = edge.semantic_backing().map_err(|_| invalid())?;
+    let mut manifest = None;
     let (fragment_span, field_count) = match object.shape() {
         FragmentObjectShape::Cons => (2, 2),
         FragmentObjectShape::Tuple => {
@@ -584,6 +586,24 @@ pub(super) fn detach_literal_descriptor_plan(
                 JoinedFragmentBinaryProjection::Leased { .. } => 5,
             };
             (span, 0)
+        }
+        FragmentObjectShape::Resource => {
+            edge.joined_resource_identity(object)
+                .map_err(|_| invalid())?;
+            manifest = Some(RegionSetDetachManifestMode::Resource {
+                manifest_id: next_detach_manifest_id(manifest_count)?,
+            });
+            (2, 0)
+        }
+        FragmentObjectShape::MagicRef => {
+            // The original manifest join also proves local VM provenance.
+            // A retained source remains readable after publication retires.
+            edge.joined_local_magic_identity(object)
+                .map_err(|_| invalid())?;
+            manifest = Some(RegionSetDetachManifestMode::Magic {
+                manifest_id: next_detach_manifest_id(manifest_count)?,
+            });
+            (2, 0)
         }
         FragmentObjectShape::Float => {
             let FragmentNumericProjection::FloatBits(bits) =
@@ -613,7 +633,7 @@ pub(super) fn detach_literal_descriptor_plan(
     Ok(RegionSetDetachDescriptorPlan {
         shape: object.shape(),
         fragment_span,
-        manifest: None,
+        manifest,
         field_count,
     })
 }
