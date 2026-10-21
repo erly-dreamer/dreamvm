@@ -1264,8 +1264,25 @@ fn drive_until_exit(
                     continue;
                 }
                 if sibling_may_compute {
+                    let next_timer_deadline = scheduler.next_process_timer_deadline();
+                    if !scheduler.port_table_mut().is_empty() || next_timer_deadline.is_some() {
+                        mscheduler_wait_ms_total = 0;
+                    }
                     if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
                         return wedged(scheduler.scheduler_mut(), BootWaiter::SiblingScheduler);
+                    }
+                    let poll_interval = if let Some(deadline) = next_timer_deadline {
+                        let now = dreamvm_timer::now_ms();
+                        if deadline > now {
+                            (deadline - now).min(MSCHEDULER_POLL_INTERVAL_MS)
+                        } else {
+                            0
+                        }
+                    } else {
+                        MSCHEDULER_POLL_INTERVAL_MS
+                    };
+                    if poll_interval == 0 {
+                        continue;
                     }
                     // The thing this branch waits for is produced by ANOTHER
                     // THREAD: a sibling scheduler routes a delivery signal
@@ -1278,7 +1295,7 @@ fn drive_until_exit(
                     // few microseconds. `park_scheduler_idle` parks on the
                     // notify instead, keeping the interval as the backstop.
                     mscheduler_wait_ms_total +=
-                        park_scheduler_idle(scheduler.scheduler_mut(), MSCHEDULER_POLL_INTERVAL_MS);
+                        park_scheduler_idle(scheduler.scheduler_mut(), poll_interval);
                     continue;
                 }
                 // When the run queue drains while a

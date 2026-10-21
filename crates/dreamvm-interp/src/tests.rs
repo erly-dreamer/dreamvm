@@ -1983,7 +1983,7 @@ fn catch_y_ceiling_tracks_nonmonotonic_push_pop_and_clear() {
     );
     assert_eq!(process.y_stack[4], word(4));
     assert_eq!(process.y_top, 2);
-    process.call_stack.pop();
+    drop(process.pop_return_frame());
     process.scrub_unrestorable_y_tail();
     assert_eq!(
         process.y_stack.len(),
@@ -10676,4 +10676,146 @@ fn debugger_inspection_instruction_and_midblock_resolution() {
     process2.ip = 2;
     process2.gc_live_hint = None;
     assert_eq!(process2.debugger_x_count(&process_bifs).unwrap(), 2);
+}
+
+#[test]
+fn deep_recursion_call_stack_counters_and_scrub_o1() {
+    let mut process = make_process();
+    assert_eq!(process.native_local_call.retained_stack_caller_banks, 0);
+    assert_eq!(process.native_local_call.native_return_trace_frames, 0);
+    assert!(!process.has_retained_native_callers());
+
+    let depth = 50_000;
+    for i in 0..depth {
+        process.push_return_frame(ReturnFrame {
+            return_ip: i,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+            resident_ets_fold: None,
+            retained_y_ceiling: 0,
+            debugger_saved_x: None,
+            native_caller: None,
+        });
+    }
+    assert_eq!(process.call_stack.len(), depth);
+    assert_eq!(process.native_local_call.retained_stack_caller_banks, 0);
+    assert_eq!(process.native_local_call.native_return_trace_frames, 0);
+    assert!(!process.has_retained_native_callers());
+    assert_eq!(
+        process.dispatch_obligations() & dispatch_gates::NATIVE_RETURN_TRACE,
+        0
+    );
+
+    // Call scrub_unrestorable_y_tail at full depth - must be O(1) predecessor check, not O(N) fold
+    process.scrub_unrestorable_y_tail();
+
+    // Pop all frames - ensure counters stay 0 and no quadratic blowup
+    for _ in 0..depth {
+        assert!(process.pop_return_frame().is_some());
+    }
+    assert_eq!(process.call_stack.len(), 0);
+    assert_eq!(process.native_local_call.retained_stack_caller_banks, 0);
+    assert_eq!(process.native_local_call.native_return_trace_frames, 0);
+    assert!(!process.has_retained_native_callers());
+}
+
+#[test]
+fn native_caller_and_trace_counters_sync() {
+    let mut process = make_process();
+    assert_eq!(process.native_local_call.retained_stack_caller_banks, 0);
+    assert_eq!(process.native_local_call.native_return_trace_frames, 0);
+    assert!(!process.has_retained_native_callers());
+
+    // 1. Attachment with bank: None leaves retained_stack_caller_banks == 0 and has_retained_native_callers == false
+    let attachment_no_bank =
+        crate::selected_native_entry::NativeExternalCallerAttachmentBox::try_new(None).unwrap();
+    assert!(attachment_no_bank.bank.is_none());
+
+    process.push_return_frame(ReturnFrame {
+        return_ip: 0,
+        return_module: None,
+        caller_y_top: 0,
+        caller_stack_words: 0,
+        return_trace: None,
+        resident_ets_fold: None,
+        retained_y_ceiling: 0,
+        debugger_saved_x: None,
+        native_caller: Some(attachment_no_bank),
+    });
+
+    assert_eq!(process.native_local_call.retained_stack_caller_banks, 0);
+    assert!(!process.has_retained_native_callers());
+
+    let popped = process.pop_return_frame().unwrap();
+    assert!(popped.native_caller.is_some());
+    assert_eq!(process.native_local_call.retained_stack_caller_banks, 0);
+    assert!(!process.has_retained_native_callers());
+
+    // 2. Attachment with bank: Some(...) increments retained_stack_caller_banks to 1 and sets has_retained_native_callers == true
+    let proof = dreamvm_term::execution_word_proof();
+    let bank =
+        crate::selected_native_entry::NativeIntegerBank::try_new(4, proof.nil(), proof.non_value())
+            .unwrap();
+    let mut attachment_with_bank =
+        crate::selected_native_entry::NativeExternalCallerAttachmentBox::try_new(None).unwrap();
+    attachment_with_bank.bank = Some(bank);
+
+    process.push_return_frame(ReturnFrame {
+        return_ip: 0,
+        return_module: None,
+        caller_y_top: 0,
+        caller_stack_words: 0,
+        return_trace: None,
+        resident_ets_fold: None,
+        retained_y_ceiling: 0,
+        debugger_saved_x: None,
+        native_caller: Some(attachment_with_bank),
+    });
+
+    assert_eq!(process.native_local_call.retained_stack_caller_banks, 1);
+    assert!(process.has_retained_native_callers());
+
+    let popped = process.pop_return_frame().unwrap();
+    assert!(popped.native_caller.is_some());
+    assert_eq!(process.native_local_call.retained_stack_caller_banks, 0);
+    assert!(!process.has_retained_native_callers());
+
+    // 3. Exercise native_return_trace_frames with ReturnTraceMark whose native_origin.is_some()
+    let module = activated_empty_test_module(
+        "counter_trace_test",
+        Vec::new(),
+        dreamvm_ir::LabelOffsets::new(),
+    );
+    let owner = ExecutionModuleOwner::activated(module);
+    let trace_mark = Box::new(ReturnTraceMark::new_for_native_trace_test(
+        owner.catch_owner(),
+    ));
+
+    process.push_return_frame(ReturnFrame {
+        return_ip: 0,
+        return_module: None,
+        caller_y_top: 0,
+        caller_stack_words: 0,
+        return_trace: Some(trace_mark),
+        resident_ets_fold: None,
+        retained_y_ceiling: 0,
+        debugger_saved_x: None,
+        native_caller: None,
+    });
+
+    assert_eq!(process.native_local_call.native_return_trace_frames, 1);
+    assert_ne!(
+        process.dispatch_obligations() & dispatch_gates::NATIVE_RETURN_TRACE,
+        0
+    );
+
+    let popped = process.pop_return_frame().unwrap();
+    assert!(popped.return_trace.is_some());
+    assert_eq!(process.native_local_call.native_return_trace_frames, 0);
+    assert_eq!(
+        process.dispatch_obligations() & dispatch_gates::NATIVE_RETURN_TRACE,
+        0
+    );
 }

@@ -2541,6 +2541,22 @@ impl ReturnTraceMark {
         dreamvm_bif_erlang::is_canonical_bif(module.as_str(), function.as_str(), arity)
             .then_some(origin)
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_native_trace_test(owner: ExecutionModuleCatchOwner) -> Self {
+        Self {
+            routes: Vec::new(),
+            profile_returns: Vec::new(),
+            native_origin: Some(SelectedNativeTraceOrigin {
+                generation: core::num::NonZeroU64::new(1).unwrap(),
+                owner,
+                ip: 0,
+                tail: false,
+            }),
+            return_from: true,
+            return_to: false,
+        }
+    }
 }
 
 /// Exact native trace continuation. Result words remain in X0 or the
@@ -6393,14 +6409,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .call_stack
             .last()
             .map_or(0, |frame| frame.retained_y_ceiling);
-        debug_assert_eq!(
-            call_ceiling,
-            self.call_stack.iter().fold(0, |ceiling, frame| {
-                ceiling.max(frame.debugger_saved_x.map_or(frame.caller_y_top, |bank| {
-                    frame.caller_y_top.max(bank.start + bank.live)
-                }))
-            })
-        );
+        #[cfg(debug_assertions)]
+        if let Some(last) = self.call_stack.last() {
+            let own = last.debugger_saved_x.map_or(last.caller_y_top, |bank| {
+                last.caller_y_top.max(bank.start + bank.live)
+            });
+            let prev_ceiling = if self.call_stack.len() > 1 {
+                self.call_stack[self.call_stack.len() - 2].retained_y_ceiling
+            } else {
+                0
+            };
+            debug_assert_eq!(last.retained_y_ceiling, prev_ceiling.max(own));
+        }
         let retained_y_ceiling = self.y_top.max(call_ceiling).max(
             self.module_catch_stack
                 .last()
@@ -6413,6 +6433,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     fn push_return_frame(&mut self, mut frame: ReturnFrame) {
+        if frame
+            .native_caller
+            .as_ref()
+            .is_some_and(|attachment| attachment.bank.is_some())
+        {
+            self.native_local_call.retained_stack_caller_banks += 1;
+        }
+        if frame
+            .return_trace
+            .as_ref()
+            .is_some_and(|mark| mark.native_origin.is_some())
+        {
+            self.native_local_call.native_return_trace_frames += 1;
+        }
         self.call_stack.reserve(
             self.native_local_call
                 .retained_call_frames
@@ -6431,6 +6465,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     fn pop_return_frame(&mut self) -> Option<ReturnFrame> {
         let frame = self.call_stack.pop()?;
+        if frame
+            .native_caller
+            .as_ref()
+            .is_some_and(|attachment| attachment.bank.is_some())
+        {
+            self.native_local_call.retained_stack_caller_banks = self
+                .native_local_call
+                .retained_stack_caller_banks
+                .checked_sub(1)
+                .expect("retained_stack_caller_banks underflow");
+        }
+        if frame
+            .return_trace
+            .as_ref()
+            .is_some_and(|mark| mark.native_origin.is_some())
+        {
+            self.native_local_call.native_return_trace_frames = self
+                .native_local_call
+                .native_return_trace_frames
+                .checked_sub(1)
+                .expect("native_return_trace_frames underflow");
+        }
         if let Some(attachment) = frame.native_caller.as_ref() {
             self.release_native_caller_reservation(attachment);
         }
@@ -7086,11 +7142,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             visit_bank(bank, parents);
         }
-        for frame in &mut self.call_stack {
-            if let Some(attachment) = frame.native_caller.as_mut()
-                && let Some((bank, parents)) = attachment.frozen_bank_mut()
-            {
-                visit_bank(bank, parents);
+        if self.native_local_call.retained_stack_caller_banks != 0 {
+            for frame in &mut self.call_stack {
+                if let Some(attachment) = frame.native_caller.as_mut()
+                    && let Some((bank, parents)) = attachment.frozen_bank_mut()
+                {
+                    visit_bank(bank, parents);
+                }
             }
         }
         for (key, value) in &mut self.pdict {
@@ -12915,6 +12973,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .last_mut()
                 .and_then(|frame| frame.return_trace.take())
                 .expect("return admission retains the exact frame marks");
+            if mark.native_origin.is_some() {
+                self.process.native_local_call.native_return_trace_frames = self
+                    .process
+                    .native_local_call
+                    .native_return_trace_frames
+                    .checked_sub(1)
+                    .expect("native_return_trace_frames underflow");
+            }
             self.process.next_selected_call_trace_generation = generation
                 .get()
                 .checked_add(1)

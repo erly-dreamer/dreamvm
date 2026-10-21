@@ -262,16 +262,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// the live state.
     pub(crate) fn dispatch_obligations(&self) -> u32 {
         let mut bits = self.gates.owned_bits();
-        let native_return_trace = self
-            .call_stack
-            .iter()
-            .filter_map(|frame| frame.return_trace.as_ref())
-            .chain(
-                self.selected_call_trace
-                    .as_ref()
-                    .and_then(|holder| holder.armed_return_trace.as_ref()),
-            )
-            .any(|mark| mark.native_origin.is_some());
+        let native_return_trace = (self.native_local_call.native_return_trace_frames != 0)
+            || self
+                .selected_call_trace
+                .as_ref()
+                .and_then(|holder| holder.armed_return_trace.as_ref())
+                .is_some_and(|mark| mark.native_origin.is_some());
         if native_return_trace {
             bits |= NATIVE_RETURN_TRACE;
         }

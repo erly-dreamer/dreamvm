@@ -178,7 +178,11 @@ pub struct NativeIntegerBank {
 }
 
 impl NativeIntegerBank {
-    fn try_new(capacity: usize, nil: ExecutionWord, non_value: ExecutionWord) -> Option<Self> {
+    pub(super) fn try_new(
+        capacity: usize,
+        nil: ExecutionWord,
+        non_value: ExecutionWord,
+    ) -> Option<Self> {
         let mut parents = Vec::new();
         parents.try_reserve_exact(capacity).ok()?;
         parents.resize(
@@ -410,6 +414,8 @@ pub(super) struct NativeLocalCallControl {
     pub(super) pending_external: Option<NativeExternalCallerAttachmentBox>,
     external_spare: Option<NativeExternalCallerAttachmentBox>,
     pub(super) retained_call_frames: usize,
+    pub(super) retained_stack_caller_banks: usize,
+    pub(super) native_return_trace_frames: usize,
 }
 impl NativeLocalCallControl {
     pub(super) fn frozen_bank(&self) -> Option<(&NativeIntegerBank, usize)> {
@@ -480,7 +486,7 @@ impl std::ops::DerefMut for NativeExternalCallerAttachmentBox {
     }
 }
 impl NativeExternalCallerAttachmentBox {
-    fn try_new(
+    pub(super) fn try_new(
         retirement: Option<Box<dyn NativeExternalCallerRetirement>>,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         let mut exact = Vec::new();
@@ -507,7 +513,7 @@ impl NativeExternalCallerAttachmentBox {
 }
 pub(super) struct NativeExternalCallerAttachment {
     pub(super) state: Option<NativeLocalCallState>,
-    bank: Option<NativeIntegerBank>,
+    pub(super) bank: Option<NativeIntegerBank>,
     continuation_live_y: u8,
     y_hole_start: usize,
     pub(super) successor: Option<InstructionSource>,
@@ -6264,6 +6270,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             observed_epoch: state.observed,
         };
         let mut attachment = self.call_stack[index].native_caller.take().unwrap();
+        if attachment.bank.is_some() {
+            self.native_local_call.retained_stack_caller_banks = self
+                .native_local_call
+                .retained_stack_caller_banks
+                .checked_sub(1)
+                .expect("retained_stack_caller_banks underflow");
+        }
         self.release_native_caller_reservation(&attachment);
         let mut state = attachment.state.take().unwrap();
         let bank = attachment.bank.take().unwrap();
@@ -6382,12 +6395,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .pending_external
             .as_ref()
             .is_some_and(|attachment| attachment.bank.is_some())
-            || self.call_stack.iter().any(|frame| {
-                frame
-                    .native_caller
-                    .as_ref()
-                    .is_some_and(|attachment| attachment.bank.is_some())
-            })
+            || self.native_local_call.retained_stack_caller_banks != 0
     }
 
     pub(super) fn release_native_caller_reservation(
@@ -6411,11 +6419,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             visit(bank, parents);
         }
-        for frame in &self.call_stack {
-            if let Some(attachment) = frame.native_caller.as_ref()
-                && let Some((bank, parents)) = attachment.frozen_bank()
-            {
-                visit(bank, parents);
+        if self.native_local_call.retained_stack_caller_banks != 0 {
+            for frame in &self.call_stack {
+                if let Some(attachment) = frame.native_caller.as_ref()
+                    && let Some((bank, parents)) = attachment.frozen_bank()
+                {
+                    visit(bank, parents);
+                }
             }
         }
     }
