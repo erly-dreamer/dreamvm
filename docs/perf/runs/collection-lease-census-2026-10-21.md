@@ -46,7 +46,10 @@ pairs per initial case. The AMD RYZEN AI MAX+ 395 host uses CPU 8, SMT sibling
 root-owned build process group 3315227 is stopped at a compiler-only boundary
 throughout timing. Cargo and rustc PIDs remain present in T state; no build,
 test, formatter or OTP compilation executes concurrently. The group resumes
-after measurement. Agent source work continues.
+after measurement. Agent source work continues. Endpoint deltas across the
+225-observation initial host series show 4.047% whole-host activity, 99.097%
+on CPU 8 and 0.080% on sibling 24, including the workload. The separate
+confirmation series shows 3.870%, 94.000% and 0.748%, respectively.
 
 Counters include the wrapper. Child CPU uses wait4 total user plus system time,
 including setup, map construction and teardown. Instructions and cycles are

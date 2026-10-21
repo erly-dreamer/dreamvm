@@ -6433,16 +6433,17 @@ impl B5CollectionLeaseTotals {
         #[cfg(all(test, feature = "collection-lease-observation"))]
         let allocations_before = dreamvm_alloc::thread_allocations();
         #[cfg(all(test, feature = "collection-lease-observation"))]
-        let reserve = dreamvm_alloc::with_current_category(
-            dreamvm_alloc::AllocationCategory::Other,
-            || self.successful.try_reserve(1),
-        );
+        let reserve =
+            dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Other, || {
+                self.successful.try_reserve(1)
+            });
         #[cfg(not(all(test, feature = "collection-lease-observation")))]
         let reserve = self.successful.try_reserve(1);
         reserve.map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
         #[cfg(all(test, feature = "collection-lease-observation"))]
         {
-            self.reserve_allocation_calls += dreamvm_alloc::thread_allocations() - allocations_before;
+            self.reserve_allocation_calls +=
+                dreamvm_alloc::thread_allocations() - allocations_before;
             if self.initial_capacity == 0 {
                 self.initial_capacity = self.successful.capacity();
             }
