@@ -122,6 +122,55 @@ impl ColdRecord {
         }
     }
 
+    pub(super) fn fun_mut(&mut self) -> &mut ResidentFunDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::Fun(record)) => record,
+            _ => panic!("a qualified record retains its Fun kind"),
+        }
+    }
+
+    pub(super) fn flat_map_mut(&mut self) -> &mut ResidentFlatMapDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::FlatMap(record)) => record,
+            _ => panic!("a qualified record retains its FlatMap kind"),
+        }
+    }
+
+    pub(super) fn map_origin_mut(&mut self) -> &mut ResidentMapOriginDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::MapOrigin(record)) => record,
+            _ => panic!("a qualified record retains its MapOrigin kind"),
+        }
+    }
+
+    pub(super) fn binary_lease_mut(&mut self) -> &mut ResidentBinaryLeaseDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::BinaryLease(record)) => record,
+            _ => panic!("a qualified record retains its BinaryLease kind"),
+        }
+    }
+
+    pub(super) fn match_context_mut(&mut self) -> &mut ResidentMatchContextDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::MatchContext(record)) => record,
+            _ => panic!("a qualified record retains its MatchContext kind"),
+        }
+    }
+
+    pub(super) fn native_record_mut(&mut self) -> &mut ResidentNativeRecordDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::NativeRecord(record)) => record,
+            _ => panic!("a qualified record retains its NativeRecord kind"),
+        }
+    }
+
+    pub(super) fn hamt_mut(&mut self) -> &mut HamtDescriptor {
+        match self {
+            Self::Hamt(record) => record,
+            _ => panic!("a qualified record retains its HAMT kind"),
+        }
+    }
+
 }
 
 pub(super) struct ColdSlot {
@@ -243,6 +292,26 @@ impl RegionSetCore {
             allocator,
         )
         .map_err(|_| B5BuildRejection::AllocationFailure)
+    }
+
+    pub(super) fn validate_geometry(&self) -> Result<(), B5ProjectionRejection> {
+        validate_canonical_descriptor(self.descriptor)?;
+        for (buffer, capacity) in [
+            (&self.young, self.descriptor.young_capacity),
+            (&self.old, self.descriptor.old_capacity),
+        ] {
+            if buffer.words.len() != capacity
+                || buffer.starts.len() != packed_start_bytes_projection(capacity)?
+            {
+                return Err(B5ProjectionRejection::AllocationExtentMismatch);
+            }
+        }
+        if self.cold.len() != self.descriptor.cold_len
+            || self.cold.capacity() < self.descriptor.cold_capacity
+        {
+            return Err(B5ProjectionRejection::AllocationExtentMismatch);
+        }
+        Ok(())
     }
 
     pub(super) fn direct(&self, space: DirectSpace) -> &DirectBuffer {

@@ -295,27 +295,29 @@ impl RegionSetOwner {
         retirement: B5RetirementPlan,
         message: &str,
     ) -> Option<B5RetirementIncident> {
-        let replacement = candidate.handle.expect(message);
-        let previous = self
-            .handle
+        let core = self
+            .core
+            .as_ref()
             .expect("a stopped replacement consumes one live owner");
         assert_eq!(
-            previous.0.cast::<u8>(),
-            retirement.base,
-            "the prepared retirement plan names the replaced allocation"
+            (core.marker.generation(), core.marker.epoch()),
+            (retirement.generation, retirement.epoch),
+            "the prepared retirement plan names the replaced publication"
         );
-        candidate.handle = None;
-        self.handle = Some(replacement);
+        let replacement = candidate.core.take().expect(message);
+        let mut previous = self.core.replace(replacement)
+            .expect("the original core stays installed until publication");
         #[cfg(feature = "test-observability")]
         if let Some(kind) = crate::collection_allocation_observation::active_kind() {
             crate::collection_allocation_observation::record(crate::collection_allocation_observation::CollectionAllocationSnapshot {
                 kind,
                 phase: crate::collection_allocation_observation::CollectionAllocationPhase::Committed,
-                source_bytes: retirement.allocation.size(),
+                source_bytes: retirement.requested_bytes,
                 candidate_bytes: self.requested_bytes().expect("published B5 backing retains its layout"),
             });
         }
-        let incident = B5RetirementGuard::new(previous, retirement).finish();
+        let incident = previous.retire_records();
+        drop(previous);
         #[cfg(feature = "test-observability")]
         if let Some(kind) = crate::collection_allocation_observation::active_kind() {
             self.record_collection_allocation_phase(
@@ -890,7 +892,7 @@ impl RegionSetOwner {
         );
     }
 
-    /// Exact requested extent of this owner's published coallocated backing.
+    /// Exact requested extents of this owner's published physical backing.
     ///
     /// Excludes external manifests, borrowed literal owners and unpublished
     /// transaction candidates. This is not allocator usable size.
@@ -905,12 +907,11 @@ impl RegionSetOwner {
     }
 
     pub(super) fn requested_bytes(&self) -> Result<usize, B5ProjectionRejection> {
-        let (_, layout) = self.live_base_and_layout()?;
-        Ok(layout.size())
+        Ok(self.live_header()?.requested_bytes())
     }
 
     pub(super) fn is_empty(&self) -> Result<bool, B5ProjectionRejection> {
-        Ok(self.requested_bytes()? == size_of::<B5Header>())
+        Ok(self.live_header()?.descriptor == CanonicalDescriptor::default())
     }
 }
 

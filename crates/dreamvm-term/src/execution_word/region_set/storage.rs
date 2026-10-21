@@ -6683,10 +6683,9 @@ struct PreparedRegionSetTermBuild {
 
 #[derive(Clone, Copy)]
 struct B5RetirementPlan {
-    base: NonNull<u8>,
-    allocation: Layout,
-    cold_len: usize,
-    cold_slots_offset: usize,
+    generation: RegionOwnerGeneration,
+    epoch: TermScopeEpoch,
+    requested_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6694,72 +6693,6 @@ enum B5RetirementIncident {
     Descriptor(usize),
     Header,
     FragmentSource,
-}
-
-struct B5RetirementGuard {
-    handle: B5Handle,
-    plan: B5RetirementPlan,
-    next_record: usize,
-    header_pending: bool,
-    allocation_pending: bool,
-    first_incident: Option<B5RetirementIncident>,
-}
-
-impl B5RetirementPlan {
-    fn prevalidate(handle: B5Handle) -> Result<Self, B5RelocationRejection> {
-        let base = handle.0.cast::<u8>();
-        // SAFETY: the sole live handle names the initialized leading header.
-        let header = unsafe { &*handle.0.as_ptr() };
-        let allocation = header
-            .layout_format
-            .decode()
-            .map_err(B5ProjectionRejection::LayoutControl)?;
-        if allocation.size() == size_of::<B5Header>() {
-            return Ok(Self {
-                base,
-                allocation,
-                cold_len: 0,
-                cold_slots_offset: 0,
-            });
-        }
-        let descriptor = read_canonical_descriptor(base, allocation)?;
-        let direct = DirectLayout::reconstruct(descriptor)?;
-        if direct.through_cold_slots.size() > allocation.size() {
-            return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
-        }
-        let mut record_layout = direct.through_cold_slots;
-        for index in 0..descriptor.cold_len {
-            let slot = LiveB5Source::read_slot_raw(
-                base,
-                allocation,
-                direct.cold_slots_offset,
-                descriptor.cold_capacity,
-                index,
-            )?;
-            let (kind, observed_offset) = slot.locator.decode()?;
-            let (next, expected_offset) = record_layout
-                .extend(kind.layout())
-                .map_err(|_| B5ProjectionRejection::AllocationExtentMismatch)?;
-            if observed_offset != expected_offset {
-                return Err(DescriptorControlRejection::WrongRecordOffset {
-                    expected: expected_offset,
-                    observed: observed_offset,
-                }
-                .into());
-            }
-            validate_record_extent(observed_offset, kind.layout(), allocation.size())?;
-            record_layout = next;
-        }
-        if record_layout.pad_to_align().size() > allocation.size() {
-            return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
-        }
-        Ok(Self {
-            base,
-            allocation,
-            cold_len: descriptor.cold_len,
-            cold_slots_offset: direct.cold_slots_offset,
-        })
-    }
 }
 
 const COLLECTION_UNMAPPED: usize = usize::MAX;
@@ -8107,10 +8040,9 @@ impl<'owner> LiveB5Source<'owner> {
 
     fn retirement_plan(&self) -> B5RetirementPlan {
         B5RetirementPlan {
-            base: self.base,
-            allocation: self.allocation,
-            cold_len: self.descriptor.cold_len,
-            cold_slots_offset: self.direct.cold_slots_offset,
+            generation: self.marker().generation(),
+            epoch: self.marker().epoch(),
+            requested_bytes: self.allocation.size(),
         }
     }
 
@@ -10306,12 +10238,7 @@ impl RegionSetOwner {
     }
 
     fn current_descriptor(&self) -> Result<CanonicalDescriptor, B5ProjectionRejection> {
-        let (base, allocation) = self.live_base_and_layout()?;
-        if allocation.size() == size_of::<B5Header>() {
-            Ok(CanonicalDescriptor::default())
-        } else {
-            read_canonical_descriptor(base, allocation)
-        }
+        Ok(self.live_header()?.descriptor)
     }
 
     /// Return both occupied direct-word extents from one checked physical header.
@@ -12281,11 +12208,9 @@ impl RegionSetOwner {
         if additional == 0 {
             return Ok(());
         }
-        let handle = self.handle.ok_or(FragmentHeapCopyRejection::Destination)?;
-        // SAFETY: exclusive access to the sole live owner permits capacity
-        // admission in its initialized header. No source loan survives here.
-        // This is the last fallible step before the existing tail publication.
-        let origins = unsafe { &mut (*handle.0.as_ptr()).literal_origins };
+        let origins = &mut self.core.as_mut()
+            .ok_or(FragmentHeapCopyRejection::Destination)?
+            .literal_origins;
         if additional > origins.capacity() - origins.len() {
             charge(
                 origins
@@ -12440,12 +12365,21 @@ impl RegionSetOwner {
     pub(super) fn build_empty(
         lease: &SchedulerTermLease,
     ) -> Result<Self, RegionSetOwnerBuildRejection> {
-        Self::build(lease, FreshB5Input::empty()).map_err(map_empty_build_rejection)
+        let marker = lease
+            .mint_publication_target_marker()
+            .map_err(RegionSetOwnerBuildRejection::TermDomain)?;
+        let core = RegionSetCore::prepare(
+            marker,
+            CanonicalDescriptor::default(),
+            capture_allocator(),
+        )
+        .map_err(map_empty_build_rejection)?;
+        Ok(Self { core: Some(core) })
     }
 
     /// Capture the exact non-authoritative identity for one lexical root scan.
     ///
-    /// This reads the marker in the live B5 header and does not advance the
+    /// This reads the marker in the live owner core and does not advance the
     /// owner-local publication revision.
     ///
     /// # Errors
@@ -12457,13 +12391,11 @@ impl RegionSetOwner {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<RegionRootScanIdentity, TermDomainClockRejection> {
-        let handle = self
-            .handle
-            .expect("a borrowed RegionSet owner retains one live B5 allocation");
-        // SAFETY: a live private handle always names the initialized leading
-        // B5 header. Consuming close, collection, and drop cannot coexist with
-        // this shared borrow.
-        let marker = unsafe { &(*handle.0.as_ptr()).marker };
+        let marker = &self
+            .core
+            .as_ref()
+            .expect("a borrowed RegionSet owner retains one live core")
+            .marker;
         marker
             .root_scan_stamp(lease)
             .map(|stamp| RegionRootScanIdentity { stamp })
@@ -12638,12 +12570,11 @@ impl RegionSetOwner {
         &self,
         vm: &VmIdentityDomain,
     ) -> Result<RegionRootScanIdentity, TermDomainClockRejection> {
-        let handle = self
-            .handle
-            .expect("a borrowed RegionSet owner retains one live B5 allocation");
-        // SAFETY: the lexical ProcessTermScope holds the live owner for this
-        // complete nonescaping read.
-        let marker = unsafe { &(*handle.0.as_ptr()).marker };
+        let marker = &self
+            .core
+            .as_ref()
+            .expect("a borrowed RegionSet owner retains one live core")
+            .marker;
         marker
             .root_scan_stamp_for_vm(vm)
             .map(|stamp| RegionRootScanIdentity { stamp })
@@ -12653,11 +12584,9 @@ impl RegionSetOwner {
         &self,
         identity: &RegionRootScanIdentity,
     ) -> Result<(), RegionRootValidationRejection> {
-        let handle = self
-            .handle
-            .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?;
-        // SAFETY: a live handle names the initialized immutable B5 header.
-        let marker = unsafe { &(*handle.0.as_ptr()).marker };
+        let marker = &self.core.as_ref()
+            .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?
+            .marker;
         if !marker.same_domain(&identity.stamp) {
             return Err(RegionRootValidationRejection::DomainMismatch);
         }
@@ -12765,12 +12694,11 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
     ) -> Result<TermScopeEpoch, TermDomainClockRejection> {
-        let handle = self
-            .handle
-            .expect("a borrowed RegionSet owner retains one live B5 allocation");
-        // SAFETY: the exclusive owner borrow grants exclusive access to the
-        // initialized marker in the live leading B5 header.
-        unsafe { &mut (*handle.0.as_ptr()).marker }.advance_scope_epoch(lease)
+        self.core
+            .as_mut()
+            .expect("a borrowed RegionSet owner retains one live core")
+            .marker
+            .advance_scope_epoch(lease)
     }
 
     /// Initialize a checked fresh layout after its input domains are validated.
@@ -14454,13 +14382,11 @@ impl RegionSetOwner {
     }
 
     fn retire(&mut self, reason: TerminalReason) {
-        let Some(handle) = self.handle else {
+        let Some(mut core) = self.core.take() else {
             return;
         };
-        let retirement = B5RetirementPlan::prevalidate(handle)
-            .expect("a published B5 retains its validated retirement geometry");
-        self.handle = None;
-        let _incident = B5RetirementGuard::new(handle, retirement).finish();
+        let _incident = core.retire_records();
+        drop(core);
         #[cfg(not(test))]
         let _ = reason;
         #[cfg(test)]
@@ -14471,10 +14397,12 @@ impl RegionSetOwner {
         });
     }
 
-    fn live_header(&self) -> Result<&B5Header, B5ProjectionRejection> {
-        let handle = self.handle.ok_or(B5ProjectionRejection::Closed)?;
-        // SAFETY: a live handle names the initialized leading header.
-        Ok(unsafe { &*handle.0.as_ptr() })
+    fn live_header(&self) -> Result<&RegionSetCore, B5ProjectionRejection> {
+        self.core.as_deref().ok_or(B5ProjectionRejection::Closed)
+    }
+
+    fn live_core_mut(&mut self) -> Result<&mut RegionSetCore, B5ProjectionRejection> {
+        self.core.as_deref_mut().ok_or(B5ProjectionRejection::Closed)
     }
 
     fn live_base_and_layout(&self) -> Result<(NonNull<u8>, Layout), B5ProjectionRejection> {
@@ -14491,16 +14419,12 @@ impl RegionSetOwner {
     fn owner_identity(
         &self,
     ) -> Result<(RegionOwnerGeneration, TermScopeEpoch), B5ProjectionRejection> {
-        let handle = self.handle.ok_or(B5ProjectionRejection::Closed)?;
-        // SAFETY: a live handle names the complete immutable leading header.
-        let header = unsafe { &*handle.0.as_ptr() };
-        Ok((header.marker.generation(), header.marker.epoch()))
+        let marker = &self.live_header()?.marker;
+        Ok((marker.generation(), marker.epoch()))
     }
 
     fn publication_marker(&self) -> Result<&PublicationTargetMarker, B5ProjectionRejection> {
-        let handle = self.handle.ok_or(B5ProjectionRejection::Closed)?;
-        // SAFETY: a live handle names the complete immutable leading header.
-        Ok(unsafe { &(*handle.0.as_ptr()).marker })
+        Ok(&self.live_header()?.marker)
     }
 
     #[cfg(test)]
@@ -23158,96 +23082,6 @@ unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) 
         if let Some(drops) = payload_drops {
             std::panic::panic_any(DraftRecordDropPanicPayload { drops });
         }
-    }
-}
-
-impl B5RetirementGuard {
-    fn new(handle: B5Handle, plan: B5RetirementPlan) -> Self {
-        Self {
-            handle,
-            plan,
-            next_record: 0,
-            header_pending: true,
-            allocation_pending: true,
-            first_incident: None,
-        }
-    }
-
-    fn record_incident(
-        &mut self,
-        incident: B5RetirementIncident,
-        payload: Box<dyn std::any::Any + Send>,
-    ) {
-        self.first_incident.get_or_insert(incident);
-        core::mem::forget(payload);
-    }
-
-    fn drain(&mut self) {
-        while self.next_record < self.plan.cold_len {
-            let index = self.next_record;
-            // SAFETY: `prevalidate` read every slot below `cold_len` through
-            // `read_slot_raw` at `cold_slots_offset` within the allocation, and
-            // `index < cold_len`. The directory is immutable, and the slot is
-            // `Copy`, so this read yields the slot that validation checked.
-            let slot = unsafe {
-                self.plan
-                    .base
-                    .as_ptr()
-                    .add(self.plan.cold_slots_offset)
-                    .cast::<ColdDescriptorSlot>()
-                    .add(index)
-                    .read()
-            };
-            let kind = slot.locator.trusted_kind();
-            let offset = slot.locator.trusted_byte_offset();
-            self.next_record += 1;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // SAFETY: `offset` is the record's stored locator offset.
-                // `B5RetirementPlan::prevalidate` (and the live-source open it
-                // mirrors) decoded this same slot and checked that offset equal
-                // to the one `Layout::extend` yields for `kind` after the
-                // preceding records, within the allocation extent. The
-                // directory is immutable while retiring, so the (kind, offset)
-                // pair still names an initialized record of that kind, and
-                // `next_record` advanced before this call so it drops once.
-                unsafe {
-                    drop_descriptor_record(self.plan.base, DescriptorRecordPlan { kind, offset });
-                }
-            }));
-            if let Err(payload) = result {
-                self.record_incident(B5RetirementIncident::Descriptor(index), payload);
-            }
-        }
-        if self.header_pending {
-            self.header_pending = false;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // SAFETY: every record cursor advanced before its destructor;
-                // the initialized leading header remains and retires once.
-                unsafe { self.handle.0.as_ptr().drop_in_place() };
-            }));
-            if let Err(payload) = result {
-                self.record_incident(B5RetirementIncident::Header, payload);
-            }
-        }
-        if self.allocation_pending {
-            self.allocation_pending = false;
-            // SAFETY: the plan retains the independently prevalidated layout,
-            // and all initialized owners have reached a terminal attempt.
-            unsafe { dealloc(self.plan.base.as_ptr(), self.plan.allocation) };
-            #[cfg(test)]
-            update_test_lifecycle(|snapshot| snapshot.deallocations += 1);
-        }
-    }
-
-    fn finish(mut self) -> Option<B5RetirementIncident> {
-        self.drain();
-        self.first_incident
-    }
-}
-
-impl Drop for B5RetirementGuard {
-    fn drop(&mut self) {
-        self.drain();
     }
 }
 
