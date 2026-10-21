@@ -1,16 +1,19 @@
 //! Independent completed-CLIF qualification for the private integer ABI 2.1.
 //! Emitter labels or a declared import graph do not authorize a pointer call.
 use super::*;
+use crate::execution_word_lowering::{
+    IntegerBodyDraft,
+    entry_adapter::{
+        CodePrefix, FramePrefix, MachineChildReceipt, MachineChildTarget, RuntimePrefix,
+    },
+};
 use core::mem::offset_of;
-use std::hash::{Hash, Hasher};
-use crate::execution_word_lowering::{IntegerBodyDraft, entry_adapter::{
-    CodePrefix, FramePrefix, MachineChildReceipt, MachineChildTarget, RuntimePrefix,
-}};
-use cranelift_codegen::{dominator_tree::DominatorTree, flowgraph::ControlFlowGraph};
 use cranelift_codegen::ir::{Inst, InstructionData, Opcode, ValueDef};
+use cranelift_codegen::{dominator_tree::DominatorTree, flowgraph::ControlFlowGraph};
 use dreamvm_ir::{CallTarget, ControlFlowEdgeKind, InstructionReachability, InstructionSource};
 use dreamvm_native_code::{ArtifactKeyDigest, Fingerprint};
 use sha2::{Digest, Sha256};
+use std::hash::{Hash, Hasher};
 
 pub(crate) struct VerifiedIntegerMachineChildClif {
     identity: NativeFunctionIdentity,
@@ -22,9 +25,15 @@ pub(crate) struct IntegerMachineChildObjectProof {
 }
 struct StencilDigest(Sha256);
 impl Hasher for StencilDigest {
-    fn write(&mut self, bytes: &[u8]) { self.0.update(bytes); }
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
     fn finish(&self) -> u64 {
-        u64::from_le_bytes(self.0.clone().finalize()[..8].try_into().expect("SHA256 has eight bytes"))
+        u64::from_le_bytes(
+            self.0.clone().finalize()[..8]
+                .try_into()
+                .expect("SHA256 has eight bytes"),
+        )
     }
 }
 fn stencil_digest(function: &Function) -> Fingerprint {
@@ -52,8 +61,13 @@ impl VerifiedIntegerMachineChildClif {
             || entry.identity.role() != NativeFunctionRole::ExecutionWordIntegerEntry
             || self.identity.entry_label() != entry.identity.entry_label()
             || bytes.is_empty()
-        { return None; }
-        Some(IntegerMachineChildObjectProof { key, object: Fingerprint::new(Sha256::digest(bytes).into()) })
+        {
+            return None;
+        }
+        Some(IntegerMachineChildObjectProof {
+            key,
+            object: Fingerprint::new(Sha256::digest(bytes).into()),
+        })
     }
 }
 impl IntegerMachineChildObjectProof {
@@ -61,72 +75,440 @@ impl IntegerMachineChildObjectProof {
         self.key == artifact.manifest.key().digest()
             && self.object == Fingerprint::new(Sha256::digest(&artifact.object).into())
     }
-    pub(crate) fn commitment(self) -> (ArtifactKeyDigest, Fingerprint) { (self.key, self.object) }
+    pub(crate) fn commitment(self) -> (ArtifactKeyDigest, Fingerprint) {
+        (self.key, self.object)
+    }
 }
 fn same(function: &Function, a: Value, b: Value) -> bool {
     function.dfg.resolve_aliases(a) == function.dfg.resolve_aliases(b)
 }
 fn constant(function: &Function, value: Value) -> Option<u64> {
-    let ValueDef::Result(inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(value)) else { return None; };
+    let ValueDef::Result(inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(value))
+    else {
+        return None;
+    };
     match function.dfg.insts[inst] {
-        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits() as u64),
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => Some(imm.bits() as u64),
         _ => None,
     }
 }
 fn loaded(function: &Function, value: Value, offset: usize) -> Option<Value> {
-    if function.dfg.value_type(value) != I64 { return None; }
-    let ValueDef::Result(inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(value)) else { return None; };
+    if function.dfg.value_type(value) != I64 {
+        return None;
+    }
+    let ValueDef::Result(inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(value))
+    else {
+        return None;
+    };
     match function.dfg.insts[inst] {
-        InstructionData::Load { opcode: Opcode::Load, arg, offset: actual, .. }
-            if i32::from(actual) == offset as i32 => Some(arg),
+        InstructionData::Load {
+            opcode: Opcode::Load,
+            arg,
+            offset: actual,
+            ..
+        } if i32::from(actual) == offset as i32 => Some(arg),
         _ => None,
     }
 }
-fn last_store(function: &Function, call: Inst, base: Value, offset: usize) -> Option<(Inst, Value)> {
+fn last_store(
+    function: &Function,
+    call: Inst,
+    base: Value,
+    offset: usize,
+) -> Option<(Inst, Value)> {
     let block = function.layout.inst_block(call)?;
-    function.layout.block_insts(block).take_while(|inst| *inst != call).filter_map(|inst| {
-        match function.dfg.insts[inst] {
-            InstructionData::Store { opcode: Opcode::Store, args, offset: actual, .. }
-                if same(function, args[1], base) && i32::from(actual) == offset as i32 => Some((inst, args[0])),
+    function
+        .layout
+        .block_insts(block)
+        .take_while(|inst| *inst != call)
+        .filter_map(|inst| match function.dfg.insts[inst] {
+            InstructionData::Store {
+                opcode: Opcode::Store,
+                args,
+                offset: actual,
+                ..
+            } if function.dfg.value_type(args[0]) == I64
+                && same(function, args[1], base)
+                && i32::from(actual) == offset as i32 =>
+            {
+                Some((inst, args[0]))
+            }
             _ => None,
-        }
-    }).last()
+        })
+        .last()
 }
 fn has_guard(
-    function: &Function, dom: &DominatorTree, call: Inst, fallback: Block,
-    condition: IntCC, left: Value, right: Option<Value>, immediate: Option<u64>,
+    function: &Function,
+    dom: &DominatorTree,
+    call: Inst,
+    fallback: Block,
+    condition: IntCC,
+    left: Value,
+    right: Option<Value>,
+    immediate: Option<u64>,
 ) -> bool {
-    function.layout.blocks().flat_map(|block| function.layout.block_insts(block)).any(|branch| {
-        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else { return false; };
-        if blocks[1].block(&function.dfg.value_lists) != fallback
-            || !dom.dominates(branch, call, &function.layout)
-            || !dom.dominates(blocks[0].block(&function.dfg.value_lists), call, &function.layout)
-            || cycle_bypasses(function, call, function.layout.inst_block(branch).expect("layout branch belongs to a block"))
-        { return false; }
-        let ValueDef::Result(compare, _) = function.dfg.value_def(function.dfg.resolve_aliases(arg)) else { return false; };
-        let InstructionData::IntCompare { opcode: Opcode::Icmp, args, cond } = function.dfg.insts[compare] else { return false; };
-        cond == condition && same(function, args[0], left)
-            && (right.is_some_and(|value| same(function, args[1], value))
-                || immediate.is_some_and(|value| constant(function, args[1]) == Some(value)))
-    })
+    function
+        .layout
+        .blocks()
+        .flat_map(|block| function.layout.block_insts(block))
+        .any(|branch| {
+            let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else {
+                return false;
+            };
+            if blocks[1].block(&function.dfg.value_lists) != fallback
+                || !dom.dominates(branch, call, &function.layout)
+                || !dom.dominates(
+                    blocks[0].block(&function.dfg.value_lists),
+                    call,
+                    &function.layout,
+                )
+                || cycle_bypasses(
+                    function,
+                    call,
+                    function
+                        .layout
+                        .inst_block(branch)
+                        .expect("layout branch belongs to a block"),
+                )
+            {
+                return false;
+            }
+            let ValueDef::Result(compare, _) =
+                function.dfg.value_def(function.dfg.resolve_aliases(arg))
+            else {
+                return false;
+            };
+            let InstructionData::IntCompare {
+                opcode: Opcode::Icmp,
+                args,
+                cond,
+            } = function.dfg.insts[compare]
+            else {
+                return false;
+            };
+            cond == condition
+                && same(function, args[0], left)
+                && (right.is_some_and(|value| same(function, args[1], value))
+                    || immediate.is_some_and(|value| constant(function, args[1]) == Some(value)))
+        })
 }
 fn cycle_bypasses(function: &Function, call: Inst, guard: Block) -> bool {
     let cfg = ControlFlowGraph::with_function(function);
-    let Some(start) = function.layout.inst_block(call) else { return true; };
+    let Some(start) = function.layout.inst_block(call) else {
+        return true;
+    };
     let mut pending: Vec<_> = cfg.succ_iter(start).collect();
     let mut visited = BTreeSet::new();
     while let Some(block) = pending.pop() {
-        if block == guard { continue; }
-        if block == start { return true; }
-        if visited.insert(block) { pending.extend(cfg.succ_iter(block)); }
+        if block == guard {
+            continue;
+        }
+        if block == start {
+            return true;
+        }
+        if visited.insert(block) {
+            pending.extend(cfg.succ_iter(block));
+        }
     }
     false
 }
 fn inventory(function: &Function) -> impl Iterator<Item = (Inst, Opcode)> + '_ {
-    (0..function.dfg.num_insts()).map(|index| {
-        let inst = Inst::from_u32(u32::try_from(index).expect("DFG entity fits its index"));
-        (inst, function.dfg.insts[inst].opcode())
-    }).filter(|(_, opcode)| opcode.is_call())
+    (0..function.dfg.num_insts())
+        .map(|index| {
+            let inst = Inst::from_u32(u32::try_from(index).expect("DFG entity fits its index"));
+            (inst, function.dfg.insts[inst].opcode())
+        })
+        .filter(|(_, opcode)| opcode.is_call())
+}
+
+/// The only additional memory domain admitted by this one-child body. Values
+/// are recovered from the actual call operands, not emitter-supplied labels.
+struct ChildMemory {
+    target: Value,
+    code: Value,
+    frame: Value,
+    receipt: Value,
+    x: Value,
+    metadata: Value,
+    writes: BTreeSet<Inst>,
+    guarded: Vec<Value>,
+    fallback: Block,
+    call: Inst,
+    debit: Inst,
+    admission: BTreeSet<Block>,
+    status_store: Inst,
+    settlement: BTreeSet<Block>,
+}
+
+fn word_offset(offset: i32, words: usize) -> bool {
+    offset >= 0 && offset % 8 == 0 && (offset as usize) / 8 < words
+}
+
+fn definition(function: &Function, value: Value) -> Option<Inst> {
+    match function.dfg.value_def(function.dfg.resolve_aliases(value)) {
+        ValueDef::Result(inst, _) => Some(inst),
+        _ => None,
+    }
+}
+
+fn comparison(
+    function: &Function,
+    value: Value,
+    condition: IntCC,
+    left: Value,
+    right: Value,
+) -> bool {
+    definition(function, value).is_some_and(|inst| {
+        matches!(function.dfg.insts[inst],
+        InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args }
+            if cond == condition && same(function, args[0], left) && same(function, args[1], right))
+    })
+}
+
+/// Both parent operations use exactly parents + index * 16. A dominating
+/// unsigned bound proves that address without a general alias/range engine.
+fn parent_address(
+    function: &Function,
+    dom: &DominatorTree,
+    access: Inst,
+    address: Value,
+    params: &[Value],
+) -> bool {
+    let Some(add) = definition(function, address) else {
+        return false;
+    };
+    let InstructionData::Binary {
+        opcode: Opcode::Iadd,
+        args,
+    } = function.dfg.insts[add]
+    else {
+        return false;
+    };
+    if !same(function, args[0], params[2]) {
+        return false;
+    }
+    let Some(scale) = definition(function, args[1]) else {
+        return false;
+    };
+    let InstructionData::Binary {
+        opcode: Opcode::Imul,
+        args,
+    } = function.dfg.insts[scale]
+    else {
+        return false;
+    };
+    if constant(function, args[1]) != Some(16) {
+        return false;
+    }
+    let index = args[0];
+    function
+        .layout
+        .blocks()
+        .flat_map(|block| function.layout.block_insts(block))
+        .any(|branch| {
+            let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else {
+                return false;
+            };
+            comparison(function, arg, IntCC::UnsignedLessThan, index, params[3])
+                && dom.dominates(branch, access, &function.layout)
+                && dom.dominates(
+                    blocks[0].block(&function.dfg.value_lists),
+                    access,
+                    &function.layout,
+                )
+                && !cycle_bypasses(
+                    function,
+                    access,
+                    function.layout.inst_block(branch).expect("attached branch"),
+                )
+        })
+}
+
+/// Close every memory instruction, including detached/unreachable ones. There
+/// are no address aliases to normalize beyond SSA aliases and the one bounded
+/// parent-record expression above. Unknown bases, widths and opcodes refuse.
+fn verify_body_memory(
+    draft: &IntegerBodyDraft,
+    params: &[Value],
+    child: Option<&ChildMemory>,
+) -> Option<()> {
+    let function = &draft.context.func;
+    let cfg = ControlFlowGraph::with_function(function);
+    let dom = DominatorTree::with_function(function, &cfg);
+    let parent_accesses: BTreeSet<_> = draft
+        .parents
+        .iter()
+        .flat_map(|parent| [parent.term_store, parent.coordinate_store])
+        .chain(
+            draft
+                .parent_restores
+                .iter()
+                .flat_map(|parent| [parent.term_load, parent.coordinate_load]),
+        )
+        .collect();
+    for index in 0..function.dfg.num_insts() {
+        let inst = Inst::from_u32(u32::try_from(index).ok()?);
+        let opcode = function.dfg.insts[inst].opcode();
+        if !opcode.can_load() && !opcode.can_store() {
+            continue;
+        }
+        function.layout.inst_block(inst)?;
+        let (base, offset, write) = match function.dfg.insts[inst] {
+            InstructionData::Load {
+                opcode: Opcode::Load,
+                arg,
+                offset,
+                ..
+            } if function
+                .dfg
+                .inst_results(inst)
+                .first()
+                .is_some_and(|value| function.dfg.value_type(*value) == I64) =>
+            {
+                (arg, i32::from(offset), false)
+            }
+            InstructionData::Store {
+                opcode: Opcode::Store,
+                args,
+                offset,
+                ..
+            } if function.dfg.value_type(args[0]) == I64 => (args[1], i32::from(offset), true),
+            InstructionData::LoadNoOffset {
+                opcode: Opcode::AtomicLoad,
+                arg,
+                ..
+            } if same(function, arg, params[7])
+                && function
+                    .dfg
+                    .inst_results(inst)
+                    .first()
+                    .is_some_and(|value| function.dfg.value_type(*value) == I64) =>
+            {
+                continue;
+            }
+            _ => return None,
+        };
+        if let Some(child) = child
+            && write
+            && child.admission.contains(&function.layout.inst_block(inst)?)
+            && inst != child.status_store
+            && (function.layout.inst_block(inst) != function.layout.inst_block(child.call)
+                || !dom.dominates(child.debit, inst, &function.layout)
+                || dom.dominates(child.call, inst, &function.layout))
+        {
+            return None;
+        }
+        if let Some(child) = child
+            && write
+            && child
+                .settlement
+                .contains(&function.layout.inst_block(inst)?)
+            && !child.writes.contains(&inst)
+        {
+            return None;
+        }
+        if parent_accesses.contains(&inst) {
+            if ![0, 8].contains(&offset) || !parent_address(function, &dom, inst, base, params) {
+                return None;
+            }
+            continue;
+        }
+        if let Some(child) = child {
+            if write && child.writes.contains(&inst) {
+                continue;
+            }
+            if child
+                .guarded
+                .iter()
+                .any(|value| same(function, base, *value))
+            {
+                if write
+                    || !has_guard(
+                        function,
+                        &dom,
+                        inst,
+                        child.fallback,
+                        IntCC::NotEqual,
+                        base,
+                        None,
+                        Some(0),
+                    )
+                {
+                    return None;
+                }
+                let allowed = if same(function, base, child.target) {
+                    [
+                        offset_of!(MachineChildTarget<'static>, entry),
+                        offset_of!(MachineChildTarget<'static>, code),
+                        offset_of!(MachineChildTarget<'static>, view),
+                        offset_of!(MachineChildTarget<'static>, epoch),
+                        offset_of!(MachineChildTarget<'static>, source),
+                        offset_of!(MachineChildTarget<'static>, successor),
+                        offset_of!(MachineChildTarget<'static>, debit),
+                        offset_of!(MachineChildTarget<'static>, kind),
+                    ]
+                    .contains(&(offset as usize))
+                } else if same(function, base, child.frame) {
+                    [
+                        offset_of!(FramePrefix, x),
+                        offset_of!(FramePrefix, y),
+                        offset_of!(FramePrefix, metadata),
+                        offset_of!(FramePrefix, parent_capacity),
+                    ]
+                    .contains(&(offset as usize))
+                } else if same(function, base, child.code) {
+                    offset == offset_of!(CodePrefix, target) as i32
+                } else if same(function, base, child.receipt) {
+                    offset == offset_of!(MachineChildReceipt, entered) as i32
+                } else if same(function, base, child.x) {
+                    offset == 0
+                        && defined_after_call(
+                            function,
+                            child.call,
+                            function.dfg.inst_results(inst)[0],
+                        )
+                } else if same(function, base, child.metadata) {
+                    offset == 0
+                        && defined_after_call(
+                            function,
+                            child.call,
+                            function.dfg.inst_results(inst)[0],
+                        )
+                } else {
+                    false
+                };
+                if !allowed {
+                    return None;
+                }
+                continue;
+            }
+            if !write
+                && ((same(function, base, params[11])
+                    && offset == offset_of!(CodePrefix, target) as i32)
+                    || (same(function, base, params[12])
+                        && [
+                            offset_of!(FramePrefix, child),
+                            offset_of!(FramePrefix, receipt),
+                        ]
+                        .contains(&(offset as usize))))
+            {
+                continue;
+            }
+        }
+        if (same(function, base, params[0])
+            && word_offset(offset, dreamvm_native_statepoint::INTEGER_RUNNING_X_WORDS))
+            || (same(function, base, params[1])
+                && word_offset(offset, dreamvm_native_statepoint::INTEGER_CURRENT_Y_WORDS))
+            || (same(function, base, params[4]) && word_offset(offset, 4))
+        {
+            continue;
+        }
+        return None;
+    }
+    Some(())
 }
 
 pub(crate) fn verify_body(
@@ -137,224 +519,1267 @@ pub(crate) fn verify_body(
     let function = &draft.context.func;
     let entry_block = function.layout.blocks().next()?;
     let params = function.dfg.block_params(entry_block);
-    if params.len() != 13 || identity.role() != NativeFunctionRole::ExecutionWordIntegerBody { return None; }
-    let mut external = draft.execution.iter().flat_map(|ir| ir.instructions()).flat_map(|node| {
-        node.actions().iter().filter_map(move |action| match &action.kind {
-            ControlFlowEdgeKind::CallReturn { target: CallTarget::External { target } } => Some((node.source, target.arity, false)),
-            ControlFlowEdgeKind::TailTransfer { target: CallTarget::External { target } } => Some((node.source, target.arity, true)),
-            _ => None,
-        })
-    });
+    if params.len() != 13
+        || identity.role() != NativeFunctionRole::ExecutionWordIntegerBody
+        || function.signature.params != [AbiParam::new(I64); 13]
+        || function.signature.returns != [AbiParam::new(I32)]
+        || function.signature.call_conv != CallConv::SystemV
+    {
+        return None;
+    }
+    let InstructionData::Brif {
+        arg: bounded,
+        blocks,
+        ..
+    } = function.dfg.insts[function.layout.last_inst(entry_block)?]
+    else {
+        return None;
+    };
+    if !compared_constant(
+        function,
+        bounded,
+        IntCC::UnsignedLessThanOrEqual,
+        params[3],
+        1 << 20,
+    ) || !conjunction_contains(function, bounded, &|value| {
+        comparison(
+            function,
+            value,
+            IntCC::UnsignedLessThanOrEqual,
+            params[9],
+            params[3],
+        )
+    }) || blocks[1].block(&function.dfg.value_lists) != draft.refusal.block
+    {
+        return None;
+    }
+    let mut external = draft
+        .execution
+        .iter()
+        .flat_map(|ir| ir.instructions())
+        .flat_map(|node| {
+            node.actions()
+                .iter()
+                .filter_map(move |action| match &action.kind {
+                    ControlFlowEdgeKind::CallReturn {
+                        target: CallTarget::External { target },
+                    } => Some((node.source, target.arity, false)),
+                    ControlFlowEdgeKind::TailTransfer {
+                        target: CallTarget::External { target },
+                    } => Some((node.source, target.arity, true)),
+                    _ => None,
+                })
+        });
     let expected = match (external.next(), external.next()) {
         (Some((source, arity, false)), None) if (1..=2).contains(&arity) => Some((source, arity)),
         _ => None,
     };
     let mut calls = inventory(function);
     let call = calls.next();
-    if calls.next().is_some() { return None; }
-    let mut returns: BTreeSet<_> = draft.exits.iter().filter_map(|exit| function.layout.last_inst(exit.block)).collect();
-    returns.insert(function.layout.last_inst(draft.refusal.block)?);
+    if calls.next().is_some() {
+        return None;
+    }
+    let mut returns: BTreeSet<_> = draft
+        .exits
+        .iter()
+        .filter_map(|exit| function.layout.last_inst(exit.block))
+        .collect();
+    for exit in &draft.exits {
+        let inst = function.layout.last_inst(exit.block)?;
+        if function.dfg.insts[inst].opcode() != Opcode::Return
+            || function.dfg.inst_args(inst).len() != 1
+            || constant(function, function.dfg.inst_args(inst)[0]) != Some(exit.exit as u64)
+        {
+            return None;
+        }
+    }
+    let refused = function.layout.last_inst(draft.refusal.block)?;
+    if function.dfg.insts[refused].opcode() != Opcode::Return
+        || function.dfg.inst_args(refused).len() != 1
+        || constant(function, function.dfg.inst_args(refused)[0]) != Some(4)
+    {
+        return None;
+    }
+    returns.insert(refused);
+    let mut child_memory = None;
     match (expected, call) {
         (None, None) => {}
         (Some((source, arity)), Some((call, Opcode::CallIndirect))) => {
-            returns.insert(verify_call(draft, function, params, source, arity, call)?);
+            let (escaped, memory) = verify_call(draft, function, params, source, arity, call)?;
+            returns.insert(escaped);
+            child_memory = Some(memory);
         }
         _ => return None,
     }
+    verify_body_memory(draft, params, child_memory.as_ref())?;
     for index in 0..function.dfg.num_insts() {
         let inst = Inst::from_u32(u32::try_from(index).ok()?);
-        if function.dfg.insts[inst].opcode() == Opcode::Return && !returns.contains(&inst) { return None; }
+        if function.dfg.insts[inst].opcode() == Opcode::Return && !returns.contains(&inst) {
+            return None;
+        }
     }
-    Some(VerifiedIntegerMachineChildClif { identity, stencil: stencil_digest(function) })
+    Some(VerifiedIntegerMachineChildClif {
+        identity,
+        stencil: stencil_digest(function),
+    })
 }
 
 fn verify_call(
-    draft: &IntegerBodyDraft, function: &Function, params: &[Value],
-    source: InstructionSource, arity: u32, call: Inst,
-) -> Option<Inst> {
+    draft: &IntegerBodyDraft,
+    function: &Function,
+    params: &[Value],
+    source: InstructionSource,
+    arity: u32,
+    call: Inst,
+) -> Option<(Inst, ChildMemory)> {
     let cfg = ControlFlowGraph::with_function(function);
     let dom = DominatorTree::with_function(function, &cfg);
-    if !dom.dominates(function.layout.blocks().next()?, call, &function.layout) { return None; }
-    let fallback = draft.exits.iter().find(|exit| exit.source == source && exit.exit as u32 == 3)?;
+    if !dom.dominates(function.layout.blocks().next()?, call, &function.layout) {
+        return None;
+    }
+    let fallback = draft
+        .exits
+        .iter()
+        .find(|exit| exit.source == source && exit.exit as u32 == 3)?;
     let fallback_return = function.layout.last_inst(fallback.block)?;
     if function.dfg.insts[fallback_return].opcode() != Opcode::Return
-        || function.dfg.inst_args(fallback_return).first().and_then(|value| constant(function, *value)) != Some(3)
-    { return None; }
-    let successor = draft.semantic_site(source)?.actions().iter().find_map(|action| match action.kind {
-        ControlFlowEdgeKind::CallReturn { target: CallTarget::External { .. } } => action.target.map(|target| target.source()),
-        _ => None,
-    })?;
-    if successor.function != source.function || successor.offset.index() != source.offset.index().checked_add(1)? { return None; }
-    let InstructionData::CallIndirect { opcode: Opcode::CallIndirect, sig_ref, .. } = function.dfg.insts[call] else { return None; };
+        || function
+            .dfg
+            .inst_args(fallback_return)
+            .first()
+            .and_then(|value| constant(function, *value))
+            != Some(3)
+    {
+        return None;
+    }
+    let successor =
+        draft
+            .semantic_site(source)?
+            .actions()
+            .iter()
+            .find_map(|action| match action.kind {
+                ControlFlowEdgeKind::CallReturn {
+                    target: CallTarget::External { .. },
+                } => action.target.map(|target| target.source()),
+                _ => None,
+            })?;
+    if successor.function != source.function
+        || successor.offset.index() != source.offset.index().checked_add(1)?
+    {
+        return None;
+    }
+    let InstructionData::CallIndirect {
+        opcode: Opcode::CallIndirect,
+        sig_ref,
+        ..
+    } = function.dfg.insts[call]
+    else {
+        return None;
+    };
     let signature = &function.dfg.signatures[sig_ref];
-    if signature.params != [AbiParam::new(I64); 3] || signature.returns != [AbiParam::new(I32)] || signature.call_conv != CallConv::SystemV { return None; }
+    if signature.params != [AbiParam::new(I64); 3]
+        || signature.returns != [AbiParam::new(I32)]
+        || signature.call_conv != CallConv::SystemV
+    {
+        return None;
+    }
     let args = function.dfg.inst_args(call);
-    if args.len() != 4 || !same(function, args[1], params[10]) { return None; }
-    let target = loaded(function, args[0], offset_of!(MachineChildTarget<'static>, entry))?;
-    if !same(function, loaded(function, target, offset_of!(CodePrefix, target))?, params[11]) { return None; }
-    if !same(function, loaded(function, args[2], offset_of!(MachineChildTarget<'static>, code))?, target) { return None; }
+    if args.len() != 4 || !same(function, args[1], params[10]) {
+        return None;
+    }
+    let target = loaded(
+        function,
+        args[0],
+        offset_of!(MachineChildTarget<'static>, entry),
+    )?;
+    if !same(
+        function,
+        loaded(function, target, offset_of!(CodePrefix, target))?,
+        params[11],
+    ) {
+        return None;
+    }
+    if !same(
+        function,
+        loaded(
+            function,
+            args[2],
+            offset_of!(MachineChildTarget<'static>, code),
+        )?,
+        target,
+    ) {
+        return None;
+    }
     let child = args[3];
-    if !same(function, loaded(function, child, offset_of!(FramePrefix, child))?, params[12]) { return None; }
+    if !same(
+        function,
+        loaded(function, child, offset_of!(FramePrefix, child))?,
+        params[12],
+    ) {
+        return None;
+    }
     let call_block = function.layout.inst_block(call)?;
-    let mut values = function.layout.blocks().flat_map(|block| function.layout.block_insts(block)).flat_map(|inst| function.dfg.inst_results(inst).iter().copied());
-    let receipt = values.find(|value| loaded(function, *value, offset_of!(FramePrefix, receipt)).is_some_and(|base| same(function, base, params[12])))?;
-    let field = |offset| function.layout.blocks().flat_map(|block| function.layout.block_insts(block)).flat_map(|inst| function.dfg.inst_results(inst).iter().copied()).find(|value| loaded(function, *value, offset).is_some_and(|base| same(function, base, target)));
+    // The admission slice is a straight chain from the original unpaid site.
+    // Every side exit is the same before-instruction fallback; no other edge
+    // may enter after a guard, or carry mutation into an unpaid refusal.
+    let start = draft
+        .publications
+        .iter()
+        .find(|site| site.source == source)?
+        .resume_target;
+    let mut admission = BTreeSet::new();
+    let mut current_block = call_block;
+    loop {
+        if !admission.insert(current_block) {
+            return None;
+        }
+        if current_block == start {
+            break;
+        }
+        let mut predecessors = cfg.pred_iter(current_block);
+        let predecessor = predecessors.next()?;
+        if predecessors.next().is_some() {
+            return None;
+        }
+        let InstructionData::Brif { blocks, .. } = function.dfg.insts[predecessor.inst] else {
+            return None;
+        };
+        if blocks[0].block(&function.dfg.value_lists) != current_block
+            || blocks[1].block(&function.dfg.value_lists) != fallback.block
+        {
+            return None;
+        }
+        current_block = predecessor.block;
+    }
+    let mut values = function
+        .layout
+        .blocks()
+        .flat_map(|block| function.layout.block_insts(block))
+        .flat_map(|inst| function.dfg.inst_results(inst).iter().copied());
+    let receipt = values.find(|value| {
+        loaded(function, *value, offset_of!(FramePrefix, receipt))
+            .is_some_and(|base| same(function, base, params[12]))
+    })?;
+    let field = |offset| {
+        function
+            .layout
+            .blocks()
+            .flat_map(|block| function.layout.block_insts(block))
+            .flat_map(|inst| function.dfg.inst_results(inst).iter().copied())
+            .find(|value| {
+                loaded(function, *value, offset).is_some_and(|base| same(function, base, target))
+            })
+    };
     let epoch = field(offset_of!(MachineChildTarget<'static>, epoch))?;
     let view = field(offset_of!(MachineChildTarget<'static>, view))?;
     let debit = field(offset_of!(MachineChildTarget<'static>, debit))?;
-    let child_field = |offset| function.layout.blocks().flat_map(|block| function.layout.block_insts(block)).flat_map(|inst| function.dfg.inst_results(inst).iter().copied()).find(|value| loaded(function, *value, offset).is_some_and(|base| same(function, base, child)));
+    let child_field = |offset| {
+        function
+            .layout
+            .blocks()
+            .flat_map(|block| function.layout.block_insts(block))
+            .flat_map(|inst| function.dfg.inst_results(inst).iter().copied())
+            .find(|value| {
+                loaded(function, *value, offset).is_some_and(|base| same(function, base, child))
+            })
+    };
     let x = child_field(offset_of!(FramePrefix, x))?;
     let y = child_field(offset_of!(FramePrefix, y))?;
     let metadata = child_field(offset_of!(FramePrefix, metadata))?;
     let capacity = child_field(offset_of!(FramePrefix, parent_capacity))?;
     let paid = last_store(function, call, metadata, 0)?.1;
-    let ValueDef::Result(debit_inst, _) = function.dfg.value_def(paid) else { return None; };
-    let InstructionData::Binary { opcode: Opcode::Isub, args: debit_args } = function.dfg.insts[debit_inst] else { return None; };
-    if !same(function, debit_args[1], debit) || function.layout.inst_block(debit_inst) != Some(call_block) { return None; }
+    let ValueDef::Result(debit_inst, _) = function.dfg.value_def(paid) else {
+        return None;
+    };
+    let InstructionData::Binary {
+        opcode: Opcode::Isub,
+        args: debit_args,
+    } = function.dfg.insts[debit_inst]
+    else {
+        return None;
+    };
+    if !same(function, debit_args[1], debit)
+        || function.layout.inst_block(debit_inst) != Some(call_block)
+    {
+        return None;
+    }
     let original_remaining = fallback.scalar_stores.iter().find_map(|(offset, inst)| {
-        if *offset != 0 { return None; }
-        match function.dfg.insts[*inst] { InstructionData::Store { args, .. } => Some(args[0]), _ => None }
+        if *offset != 0 {
+            return None;
+        }
+        match function.dfg.insts[*inst] {
+            InstructionData::Store { args, .. } => Some(args[0]),
+            _ => None,
+        }
     })?;
-    if !same(function, debit_args[0], original_remaining) { return None; }
-    let guard = |condition, left, right, immediate| has_guard(function, &dom, call, fallback.block, condition, left, right, immediate);
-    for value in [target, child, receipt, args[0], args[2], view, debit, x, y, metadata] {
-        if !guard(IntCC::NotEqual, value, None, Some(0)) { return None; }
+    if !same(function, debit_args[0], original_remaining) {
+        return None;
+    }
+    let guard = |condition, left, right, immediate| {
+        has_guard(
+            function,
+            &dom,
+            call,
+            fallback.block,
+            condition,
+            left,
+            right,
+            immediate,
+        )
+    };
+    let entered_state = function
+        .layout
+        .blocks()
+        .flat_map(|block| function.layout.block_insts(block))
+        .flat_map(|inst| function.dfg.inst_results(inst).iter().copied())
+        .find(|value| {
+            loaded(function, *value, offset_of!(MachineChildReceipt, entered))
+                .is_some_and(|base| same(function, base, receipt))
+        })?;
+    let entered_load = definition(function, entered_state)?;
+    if !guard(IntCC::Equal, entered_state, None, Some(0))
+        || !dom.dominates(entered_load, call, &function.layout)
+        || cycle_bypasses(function, call, function.layout.inst_block(entered_load)?)
+    {
+        return None;
+    }
+    for value in [
+        target, child, receipt, args[0], args[2], view, debit, x, y, metadata,
+    ] {
+        if !guard(IntCC::NotEqual, value, None, Some(0)) {
+            return None;
+        }
     }
     for (offset, expected) in [
         (offset_of!(MachineChildTarget<'static>, kind), 1),
-        (offset_of!(MachineChildTarget<'static>, source), source.offset.index().checked_add(1)? as u64),
-        (offset_of!(MachineChildTarget<'static>, successor), successor.offset.index().checked_add(1)? as u64),
-    ] { if !guard(IntCC::Equal, field(offset)?, None, Some(expected)) { return None; } }
+        (
+            offset_of!(MachineChildTarget<'static>, source),
+            source.offset.index().checked_add(1)? as u64,
+        ),
+        (
+            offset_of!(MachineChildTarget<'static>, successor),
+            successor.offset.index().checked_add(1)? as u64,
+        ),
+    ] {
+        if !guard(IntCC::Equal, field(offset)?, None, Some(expected)) {
+            return None;
+        }
+    }
     if !guard(IntCC::Equal, epoch, Some(params[6]), None)
-        || !guard(IntCC::UnsignedLessThanOrEqual, debit, None, Some(i32::MAX as u64))
+        || !guard(
+            IntCC::UnsignedLessThanOrEqual,
+            debit,
+            None,
+            Some(i32::MAX as u64),
+        )
         || !guard(IntCC::SignedGreaterThan, debit_args[0], Some(debit), None)
-        || !guard(IntCC::UnsignedLessThanOrEqual, capacity, None, Some(1 << 20))
-    { return None; }
-    let current = function.layout.blocks().flat_map(|block| function.layout.block_insts(block)).find_map(|inst| match function.dfg.insts[inst] {
-        InstructionData::LoadNoOffset { opcode: Opcode::AtomicLoad, arg, .. } if same(function, arg, params[7]) => function.dfg.inst_results(inst).first().copied(),
-        _ => None,
-    })?;
-    if !guard(IntCC::Equal, current, Some(epoch), None) { return None; }
-    let nested = function.layout.blocks().flat_map(|block| function.layout.block_insts(block)).flat_map(|inst| function.dfg.inst_results(inst).iter().copied()).find(|value| loaded(function, *value, offset_of!(CodePrefix, target)).is_some_and(|base| same(function, base, args[2])))?;
-    if !guard(IntCC::Equal, nested, None, Some(0)) { return None; }
+        || !guard(
+            IntCC::UnsignedLessThanOrEqual,
+            capacity,
+            None,
+            Some(1 << 20),
+        )
+    {
+        return None;
+    }
+    // Both the comparison and its read must execute on every dynamic call.
+    // A loop-local comparison of a hoisted read is not a current epoch check.
+    let _current = function
+        .layout
+        .blocks()
+        .flat_map(|block| function.layout.block_insts(block))
+        .find_map(|inst| {
+            let InstructionData::LoadNoOffset {
+                opcode: Opcode::AtomicLoad,
+                arg,
+                ..
+            } = function.dfg.insts[inst]
+            else {
+                return None;
+            };
+            let value = *function.dfg.inst_results(inst).first()?;
+            (same(function, arg, params[7])
+                && function.dfg.value_type(value) == I64
+                && dom.dominates(inst, call, &function.layout)
+                && !cycle_bypasses(function, call, function.layout.inst_block(inst)?)
+                && guard(IntCC::Equal, value, Some(epoch), None))
+            .then_some(value)
+        })?;
+    // Presence must precede dereferencing optional contexts, rather than only
+    // dominate the eventual call. Inspect detached loads as well.
+    for index in 0..function.dfg.num_insts() {
+        let inst = Inst::from_u32(u32::try_from(index).ok()?);
+        if let InstructionData::Load { arg, .. } = function.dfg.insts[inst] {
+            for optional in [target, child, receipt, args[2], x, y, metadata] {
+                if same(function, arg, optional)
+                    && !has_guard(
+                        function,
+                        &dom,
+                        inst,
+                        fallback.block,
+                        IntCC::NotEqual,
+                        optional,
+                        None,
+                        Some(0),
+                    )
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    let nested = function
+        .layout
+        .blocks()
+        .flat_map(|block| function.layout.block_insts(block))
+        .flat_map(|inst| function.dfg.inst_results(inst).iter().copied())
+        .find(|value| {
+            loaded(function, *value, offset_of!(CodePrefix, target))
+                .is_some_and(|base| same(function, base, args[2]))
+        })?;
+    if !guard(IntCC::Equal, nested, None, Some(0)) {
+        return None;
+    }
     for (child_base, parent_base) in [(x, params[0]), (y, params[1]), (metadata, params[4])] {
-        if !guard(IntCC::NotEqual, child_base, Some(parent_base), None) { return None; }
+        if !guard(IntCC::NotEqual, child_base, Some(parent_base), None) {
+            return None;
+        }
     }
-    let expected_store = |base, offset, expected| last_store(function, call, base, offset).is_some_and(|(_, value)| same(function, value, expected));
-    let immediate_store = |base, offset, expected| last_store(function, call, base, offset).is_some_and(|(_, value)| constant(function, value) == Some(expected));
-    for (offset, expected) in [(offset_of!(FramePrefix, reductions), paid), (offset_of!(FramePrefix, observed_interrupt), epoch)] {
-        if !expected_store(child, offset, expected) { return None; }
+    let writes = std::cell::RefCell::new(BTreeSet::new());
+    let expected_store = |base, offset, expected| {
+        last_store(function, call, base, offset).is_some_and(|(inst, value)| {
+            if !same(function, value, expected) {
+                return false;
+            }
+            writes.borrow_mut().insert(inst);
+            true
+        })
+    };
+    let immediate_store = |base, offset, expected| {
+        last_store(function, call, base, offset).is_some_and(|(inst, value)| {
+            if constant(function, value) != Some(expected) {
+                return false;
+            }
+            writes.borrow_mut().insert(inst);
+            true
+        })
+    };
+    for (offset, expected) in [
+        (offset_of!(FramePrefix, reductions), paid),
+        (offset_of!(FramePrefix, observed_interrupt), epoch),
+    ] {
+        if !expected_store(child, offset, expected) {
+            return None;
+        }
     }
-    for offset in [offset_of!(FramePrefix, resume), offset_of!(FramePrefix, parent_count)] {
-        if !immediate_store(child, offset, 0) { return None; }
+    for offset in [
+        offset_of!(FramePrefix, resume),
+        offset_of!(FramePrefix, parent_count),
+    ] {
+        if !immediate_store(child, offset, 0) {
+            return None;
+        }
     }
-    if !expected_store(metadata, 0, paid) || !expected_store(metadata, 8, epoch)
-        || !immediate_store(metadata, 16, 0) || !immediate_store(metadata, 24, 0)
+    if !expected_store(metadata, 0, paid)
+        || !expected_store(metadata, 8, epoch)
+        || !immediate_store(metadata, 16, 0)
+        || !immediate_store(metadata, 24, 0)
         || !expected_store(params[4], 0, paid)
         || !expected_store(params[4], 8, params[6])
         || !immediate_store(params[4], 16, source.offset.index().checked_add(1)? as u64)
         || !expected_store(receipt, offset_of!(MachineChildReceipt, view), view)
-    { return None; }
+    {
+        return None;
+    }
     let original_parents = fallback.scalar_stores.iter().find_map(|(offset, inst)| {
-        if *offset != 24 { return None; }
-        match function.dfg.insts[*inst] { InstructionData::Store { args, .. } => Some(args[0]), _ => None }
+        if *offset != 24 {
+            return None;
+        }
+        match function.dfg.insts[*inst] {
+            InstructionData::Store { args, .. } => Some(args[0]),
+            _ => None,
+        }
     })?;
-    if !expected_store(params[4], 24, original_parents) { return None; }
-    let (entered, value) = last_store(function, call, receipt, offset_of!(MachineChildReceipt, entered))?;
-    if constant(function, value) != Some(1) || function.layout.prev_inst(call) != Some(entered) { return None; }
+    if !expected_store(params[4], 24, original_parents) {
+        return None;
+    }
+    let (entered, value) = last_store(
+        function,
+        call,
+        receipt,
+        offset_of!(MachineChildReceipt, entered),
+    )?;
+    if constant(function, value) != Some(1) || function.layout.prev_inst(call) != Some(entered) {
+        return None;
+    }
+    writes.borrow_mut().insert(entered);
     for index in 0..dreamvm_native_statepoint::INTEGER_RUNNING_X_WORDS {
-        let actual = last_store(function, call, x, index * 8)?.1;
+        let (store, actual) = last_store(function, call, x, index * 8)?;
+        writes.borrow_mut().insert(store);
         if index < arity as usize {
             let expected = fallback.term_stores.iter().find_map(|(location, _, value)| matches!(location.location, dreamvm_native_statepoint::StatepointLocation::RunningXBank { index: register } if register as usize == index).then_some(*value))?;
-            if !same(function, actual, expected) { return None; }
-        } else if constant(function, actual) != Some(dreamvm_term::fixnum::NIL_WORD) { return None; }
-        if !immediate_store(params[0], index * 8, dreamvm_term::fixnum::NIL_WORD) { return None; }
+            if !same(function, actual, expected) {
+                return None;
+            }
+        } else if constant(function, actual) != Some(dreamvm_term::fixnum::NIL_WORD) {
+            return None;
+        }
+        if !immediate_store(params[0], index * 8, dreamvm_term::fixnum::NIL_WORD) {
+            return None;
+        }
     }
     let word_proof = dreamvm_term::execution_word_proof();
     let non_value = word_proof.execution_bits(word_proof.non_value());
-    let initialized = draft.initialization.iter().find_map(|proof| proof.at(successor))?;
+    let initialized = draft
+        .initialization
+        .iter()
+        .find_map(|proof| proof.at(successor))?;
     let node = draft.semantic_site(successor)?;
-    let InstructionReachability::Reachable(state) = node.reachability else { return None; };
-    let frame_words = match state.frame { dreamvm_ir::FrameState::NoFrame => 0, dreamvm_ir::FrameState::Open { slots } => slots as usize };
+    let InstructionReachability::Reachable(state) = node.reachability else {
+        return None;
+    };
+    let frame_words = match state.frame {
+        dreamvm_ir::FrameState::NoFrame => 0,
+        dreamvm_ir::FrameState::Open { slots } => slots as usize,
+    };
     for index in 0..dreamvm_native_statepoint::INTEGER_CURRENT_Y_WORDS {
-        if !immediate_store(y, index * 8, non_value) { return None; }
+        if !immediate_store(y, index * 8, non_value) {
+            return None;
+        }
         if index < frame_words && initialized.contains(Register::Y(index as u16)) {
             let expected = fallback.term_stores.iter().find_map(|(location, _, value)| matches!(location.location, dreamvm_native_statepoint::StatepointLocation::ActivationWordSpill { word, .. } if word as usize == index).then_some(*value))?;
-            if !expected_store(params[1], index * 8, expected) { return None; }
-        } else if !immediate_store(params[1], index * 8, dreamvm_term::fixnum::NIL_WORD) { return None; }
-    }
-    // No instruction, including an unreachable one, may mutate the immutable
-    // target/code cell or any unrelated child-frame or receipt field.
-    for index in 0..function.dfg.num_insts() {
-        let inst = Inst::from_u32(u32::try_from(index).ok()?);
-        if let InstructionData::Store { args: store_args, offset, .. } = function.dfg.insts[inst] {
-            let base = store_args[1];
-            if same(function, base, target) || same(function, base, params[11]) || same(function, base, args[2]) { return None; }
-            if same(function, base, child) && ![
-                offset_of!(FramePrefix, reductions), offset_of!(FramePrefix, observed_interrupt),
-                offset_of!(FramePrefix, resume), offset_of!(FramePrefix, parent_count),
-            ].contains(&(i32::from(offset) as usize)) { return None; }
-            if same(function, base, receipt) && ![
-                offset_of!(MachineChildReceipt, entered), offset_of!(MachineChildReceipt, view), offset_of!(MachineChildReceipt, status),
-            ].contains(&(i32::from(offset) as usize)) { return None; }
+            if !expected_store(params[1], index * 8, expected) {
+                return None;
+            }
+        } else if !immediate_store(params[1], index * 8, dreamvm_term::fixnum::NIL_WORD) {
+            return None;
         }
     }
-    verify_return(function, call, receipt, x, metadata, params, successor, draft)
+    let mut writes = writes.into_inner();
+    let (escaped, status_store, success) = verify_return(
+        function,
+        call,
+        receipt,
+        x,
+        metadata,
+        params,
+        successor,
+        draft,
+        &mut writes,
+    )?;
+    Some((
+        escaped,
+        ChildMemory {
+            target,
+            code: args[2],
+            frame: child,
+            receipt,
+            x,
+            metadata,
+            writes,
+            guarded: vec![target, child, receipt, args[2], x, y, metadata],
+            fallback: fallback.block,
+            call,
+            debit: debit_inst,
+            admission,
+            status_store,
+            settlement: [success, function.layout.inst_block(escaped)?]
+                .into_iter()
+                .collect(),
+        },
+    ))
+}
+
+fn defined_after_call(function: &Function, call: Inst, value: Value) -> bool {
+    let ValueDef::Result(definition, _) =
+        function.dfg.value_def(function.dfg.resolve_aliases(value))
+    else {
+        return false;
+    };
+    let cfg = ControlFlowGraph::with_function(function);
+    let dom = DominatorTree::with_function(function, &cfg);
+    definition != call && dom.dominates(call, definition, &function.layout)
 }
 
 fn verify_return(
-    function: &Function, call: Inst, receipt: Value, child_x: Value, child_metadata: Value,
-    params: &[Value], successor: InstructionSource, draft: &IntegerBodyDraft,
-) -> Option<Inst> {
+    function: &Function,
+    call: Inst,
+    receipt: Value,
+    child_x: Value,
+    child_metadata: Value,
+    params: &[Value],
+    successor: InstructionSource,
+    draft: &IntegerBodyDraft,
+    writes: &mut BTreeSet<Inst>,
+) -> Option<(Inst, Inst, Block)> {
     let status = *function.dfg.inst_results(call).first()?;
     let block = function.layout.inst_block(call)?;
     let terminal = function.layout.last_inst(block)?;
-    let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[terminal] else { return None; };
-    let ValueDef::Result(compare, _) = function.dfg.value_def(arg) else { return None; };
-    if !matches!(function.dfg.insts[compare], InstructionData::IntCompare { opcode: Opcode::Icmp, args, cond: IntCC::Equal } if same(function, args[0], status) && constant(function, args[1]) == Some(0)) { return None; }
+    let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[terminal] else {
+        return None;
+    };
+    let ValueDef::Result(compare, _) = function.dfg.value_def(arg) else {
+        return None;
+    };
+    if !matches!(function.dfg.insts[compare], InstructionData::IntCompare { opcode: Opcode::Icmp, args, cond: IntCC::Equal } if same(function, args[0], status) && constant(function, args[1]) == Some(0))
+    {
+        return None;
+    }
     let success = blocks[0].block(&function.dfg.value_lists);
     let escape = blocks[1].block(&function.dfg.value_lists);
     let escaped = function.layout.last_inst(escape)?;
-    if function.dfg.insts[escaped].opcode() != Opcode::Return || function.dfg.inst_args(escaped) != [status] { return None; }
-    if function.layout.block_insts(escape).count() != 2 { return None; }
+    if function.dfg.insts[escaped].opcode() != Opcode::Return
+        || function.dfg.inst_args(escaped) != [status]
+    {
+        return None;
+    }
+    if function.layout.block_insts(escape).count() != 2 {
+        return None;
+    }
     let returned = function.layout.last_inst(success)?;
-    let InstructionData::Jump { destination, .. } = function.dfg.insts[returned] else { return None; };
-    let next = draft.publications.iter().find(|publication| publication.source == successor)?.resume_target;
-    if destination.block(&function.dfg.value_lists) != next { return None; }
-    let (_, result) = last_store(function, returned, params[0], 0)?;
-    if !same(function, loaded(function, result, 0)?, child_x) { return None; }
-    let (_, remaining) = last_store(function, returned, params[4], 0)?;
-    if !same(function, loaded(function, remaining, 0)?, child_metadata) { return None; }
-    let (_, remaining) = last_store(function, escaped, params[4], 0)?;
-    if !same(function, loaded(function, remaining, 0)?, child_metadata) { return None; }
-    let (reset, zero) = last_store(function, returned, receipt, offset_of!(MachineChildReceipt, entered))?;
-    if constant(function, zero) != Some(0) || function.layout.prev_inst(returned) != Some(reset) { return None; }
+    let InstructionData::Jump { destination, .. } = function.dfg.insts[returned] else {
+        return None;
+    };
+    let publication = draft
+        .publications
+        .iter()
+        .find(|publication| publication.source == successor)?;
+    let next = publication.reload_block;
+    if destination.block(&function.dfg.value_lists) != next
+        || destination.len(&function.dfg.value_lists) != 0
+    {
+        return None;
+    }
+    let reload = *function
+        .dfg
+        .inst_results(publication.reload_reductions)
+        .first()?;
+    if !same(function, loaded(function, reload, 0)?, params[4])
+        || function.layout.inst_block(publication.reload_reductions) != Some(next)
+    {
+        return None;
+    }
+    let (result_store, result) = last_store(function, returned, params[0], 0)?;
+    writes.insert(result_store);
+    if !same(function, loaded(function, result, 0)?, child_x)
+        || !defined_after_call(function, call, result)
+    {
+        return None;
+    }
+    let (remaining_store, remaining) = last_store(function, returned, params[4], 0)?;
+    writes.insert(remaining_store);
+    if !same(function, loaded(function, remaining, 0)?, child_metadata)
+        || !defined_after_call(function, call, remaining)
+    {
+        return None;
+    }
+    let (remaining_store, remaining) = last_store(function, escaped, params[4], 0)?;
+    writes.insert(remaining_store);
+    if !same(function, loaded(function, remaining, 0)?, child_metadata)
+        || !defined_after_call(function, call, remaining)
+    {
+        return None;
+    }
+    let (reset, zero) = last_store(
+        function,
+        returned,
+        receipt,
+        offset_of!(MachineChildReceipt, entered),
+    )?;
+    if constant(function, zero) != Some(0) || function.layout.prev_inst(returned) != Some(reset) {
+        return None;
+    }
+    writes.insert(reset);
     // Status must be the original child's actual result, without a renamed
     // parent Deopt or a synthetic success before the entered receipt settles.
-    let scalar_status = function.layout.block_insts(block).find_map(|inst| match function.dfg.insts[inst] {
-        InstructionData::Unary { opcode: Opcode::Uextend, arg } if same(function, arg, status) => function.dfg.inst_results(inst).first().copied(),
-        _ => None,
-    })?;
-    let (_, stored_status) = last_store(function, terminal, receipt, offset_of!(MachineChildReceipt, status))?;
-    if !same(function, stored_status, scalar_status) { return None; }
-    Some(escaped)
+    let scalar_status =
+        function
+            .layout
+            .block_insts(block)
+            .find_map(|inst| match function.dfg.insts[inst] {
+                InstructionData::Unary {
+                    opcode: Opcode::Uextend,
+                    arg,
+                } if same(function, arg, status) => {
+                    function.dfg.inst_results(inst).first().copied()
+                }
+                _ => None,
+            })?;
+    let (status_store, stored_status) = last_store(
+        function,
+        terminal,
+        receipt,
+        offset_of!(MachineChildReceipt, status),
+    )?;
+    if !same(function, stored_status, scalar_status) {
+        return None;
+    }
+    writes.insert(status_store);
+    Some((escaped, status_store, success))
 }
 
-pub(crate) fn verify_entry(function: &Function, identity: NativeFunctionIdentity) -> Option<VerifiedIntegerMachineChildClif> {
-    if identity.role() != NativeFunctionRole::ExecutionWordIntegerEntry { return None; }
+fn conjunction_contains(
+    function: &Function,
+    condition: Value,
+    predicate: &impl Fn(Value) -> bool,
+) -> bool {
+    if predicate(condition) {
+        return true;
+    }
+    definition(function, condition).is_some_and(|inst| match function.dfg.insts[inst] {
+        InstructionData::Binary {
+            opcode: Opcode::Band,
+            args,
+        } => {
+            conjunction_contains(function, args[0], predicate)
+                || conjunction_contains(function, args[1], predicate)
+        }
+        _ => false,
+    })
+}
+
+fn compared_constant(
+    function: &Function,
+    condition: Value,
+    kind: IntCC,
+    left: Value,
+    expected: u64,
+) -> bool {
+    conjunction_contains(function, condition, &|value| {
+        definition(function, value).is_some_and(|inst| matches!(function.dfg.insts[inst],
+        InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args }
+            if cond == kind && same(function, args[0], left) && constant(function, args[1]) == Some(expected)))
+    })
+}
+
+fn verify_entry_memory(
+    function: &Function,
+    params: &[Value],
+    call: Inst,
+    refused: Block,
+) -> Option<()> {
+    use cranelift_codegen::ir::types::I16;
+    use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
+    let entry = function.layout.blocks().next()?;
+    let InstructionData::Brif {
+        arg: present,
+        blocks,
+        ..
+    } = function.dfg.insts[function.layout.last_inst(entry)?]
+    else {
+        return None;
+    };
+    let headers = blocks[0].block(&function.dfg.value_lists);
+    if blocks[1].block(&function.dfg.value_lists) != refused {
+        return None;
+    }
+    let InstructionData::Brif {
+        arg: valid, blocks, ..
+    } = function.dfg.insts[function.layout.last_inst(headers)?]
+    else {
+        return None;
+    };
+    let body = blocks[0].block(&function.dfg.value_lists);
+    if blocks[1].block(&function.dfg.value_lists) != refused
+        || function.layout.inst_block(call) != Some(body)
+        || [entry, headers, body, refused]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .len()
+            != 4
+        || function.layout.blocks().count() != 4
+    {
+        return None;
+    }
+    for context in params {
+        if !compared_constant(function, present, IntCC::NotEqual, *context, 0) {
+            return None;
+        }
+    }
+    let mut header_loads = BTreeSet::new();
+    for (address, kind, layout) in [
+        (
+            params[0],
+            AbiKind::RUNTIME_CTX,
+            AbiLayout::of::<RuntimePrefix>(),
+        ),
+        (params[1], AbiKind::CODE_CTX, AbiLayout::of::<CodePrefix>()),
+        (
+            params[2],
+            AbiKind::NATIVE_FRAME,
+            AbiLayout::of::<FramePrefix>(),
+        ),
+    ] {
+        let field = |offset: usize, ty| {
+            function.layout.block_insts(headers).find_map(|inst| {
+                let InstructionData::Load {
+                    opcode: Opcode::Load,
+                    arg,
+                    offset: actual,
+                    ..
+                } = function.dfg.insts[inst]
+                else {
+                    return None;
+                };
+                let value = *function.dfg.inst_results(inst).first()?;
+                (same(function, arg, address)
+                    && i32::from(actual) == offset as i32
+                    && function.dfg.value_type(value) == ty)
+                    .then_some((inst, value))
+            })
+        };
+        for (offset, ty, condition, expected) in [
+            (
+                AbiHeader::magic_offset(),
+                I64,
+                IntCC::Equal,
+                u64::from_le_bytes(ABI_MAGIC),
+            ),
+            (
+                AbiHeader::kind_offset(),
+                I32,
+                IntCC::Equal,
+                u64::from(kind.get()),
+            ),
+            (
+                AbiHeader::version_offset() + AbiVersion::major_offset(),
+                I16,
+                IntCC::Equal,
+                2,
+            ),
+            (
+                AbiHeader::version_offset() + AbiVersion::minor_offset(),
+                I16,
+                IntCC::Equal,
+                1,
+            ),
+            (
+                AbiHeader::layout_offset() + AbiLayout::size_offset(),
+                I32,
+                IntCC::UnsignedGreaterThanOrEqual,
+                u64::from(layout.size()),
+            ),
+            (
+                AbiHeader::layout_offset() + AbiLayout::align_offset(),
+                I32,
+                IntCC::UnsignedGreaterThanOrEqual,
+                u64::from(layout.align()),
+            ),
+        ] {
+            let (inst, value) = field(offset, ty)?;
+            if !compared_constant(function, valid, condition, value, expected) {
+                return None;
+            }
+            header_loads.insert(inst);
+        }
+        let (_, align) = field(AbiHeader::layout_offset() + AbiLayout::align_offset(), I32)?;
+        let power_of_two = conjunction_contains(function, valid, &|condition| {
+            let Some(compare) = definition(function, condition) else {
+                return false;
+            };
+            let InstructionData::IntCompare {
+                opcode: Opcode::Icmp,
+                cond: IntCC::Equal,
+                args,
+            } = function.dfg.insts[compare]
+            else {
+                return false;
+            };
+            if constant(function, args[1]) != Some(0) {
+                return false;
+            }
+            let Some(bits) = definition(function, args[0]) else {
+                return false;
+            };
+            let InstructionData::Binary {
+                opcode: Opcode::Band,
+                args,
+            } = function.dfg.insts[bits]
+            else {
+                return false;
+            };
+            if !same(function, args[0], align) {
+                return false;
+            }
+            let Some(previous) = definition(function, args[1]) else {
+                return false;
+            };
+            matches!(function.dfg.insts[previous], InstructionData::Binary { opcode: Opcode::Iadd, args }
+                if same(function, args[0], align) && constant(function, args[1]) == Some(u64::MAX))
+        });
+        if !power_of_two {
+            return None;
+        }
+    }
+    let argument_loads: BTreeSet<_> = function
+        .dfg
+        .inst_args(call)
+        .iter()
+        .take(10)
+        .filter_map(|value| definition(function, *value))
+        .collect();
+    for index in 0..function.dfg.num_insts() {
+        let inst = Inst::from_u32(u32::try_from(index).ok()?);
+        let opcode = function.dfg.insts[inst].opcode();
+        if opcode.can_store() {
+            return None;
+        }
+        if !opcode.can_load() {
+            continue;
+        }
+        let block = function.layout.inst_block(inst)?;
+        if (header_loads.contains(&inst) && block == headers)
+            || (argument_loads.contains(&inst) && block == body)
+        {
+            continue;
+        }
+        return None;
+    }
+    Some(())
+}
+
+pub(crate) fn verify_entry(
+    function: &Function,
+    identity: NativeFunctionIdentity,
+) -> Option<VerifiedIntegerMachineChildClif> {
+    if identity.role() != NativeFunctionRole::ExecutionWordIntegerEntry {
+        return None;
+    }
     let entry = function.layout.blocks().next()?;
     let params = function.dfg.block_params(entry);
     let mut calls = inventory(function);
-    let (call, Opcode::Call) = calls.next()? else { return None; };
-    if calls.next().is_some() || params.len() != 3 { return None; }
-    let args = function.dfg.inst_args(call);
-    if args.len() != 13 || !same(function, args[10], params[0]) || !same(function, args[11], params[1]) || !same(function, args[12], params[2]) { return None; }
-    for (index, offset) in [offset_of!(FramePrefix, x), offset_of!(FramePrefix, y), offset_of!(FramePrefix, parents), offset_of!(FramePrefix, parent_capacity), offset_of!(FramePrefix, metadata), offset_of!(FramePrefix, reductions), offset_of!(FramePrefix, observed_interrupt)].into_iter().enumerate() {
-        if !same(function, loaded(function, args[index], offset)?, params[2]) { return None; }
+    let (call, Opcode::Call) = calls.next()? else {
+        return None;
+    };
+    if calls.next().is_some() || params.len() != 3 {
+        return None;
     }
-    if !same(function, loaded(function, args[7], offset_of!(RuntimePrefix, interrupt))?, params[0])
-        || !same(function, loaded(function, args[8], offset_of!(FramePrefix, resume))?, params[2])
-        || !same(function, loaded(function, args[9], offset_of!(FramePrefix, parent_count))?, params[2])
-    { return None; }
-    Some(VerifiedIntegerMachineChildClif { identity, stencil: stencil_digest(function) })
+    let InstructionData::Call { func_ref, .. } = function.dfg.insts[call] else {
+        return None;
+    };
+    let signature = &function.dfg.signatures[function.dfg.ext_funcs[func_ref].signature];
+    if signature.params != [AbiParam::new(I64); 13]
+        || signature.returns != [AbiParam::new(I32)]
+        || signature.call_conv != CallConv::SystemV
+        || function.signature.params != [AbiParam::new(I64); 3]
+        || function.signature.returns != [AbiParam::new(I32)]
+        || function.signature.call_conv != CallConv::SystemV
+    {
+        return None;
+    }
+    let result = *function.dfg.inst_results(call).first()?;
+    let returned = function.layout.next_inst(call)?;
+    if function.dfg.insts[returned].opcode() != Opcode::Return
+        || function.dfg.inst_args(returned) != [result]
+    {
+        return None;
+    }
+    let mut refusal = None;
+    for index in 0..function.dfg.num_insts() {
+        let inst = Inst::from_u32(u32::try_from(index).ok()?);
+        if function.dfg.insts[inst].opcode() == Opcode::Return && inst != returned {
+            if function.layout.inst_block(inst).is_none()
+                || function.dfg.inst_args(inst).len() != 1
+                || constant(function, function.dfg.inst_args(inst)[0]) != Some(4)
+            {
+                return None;
+            }
+            if refusal.replace(function.layout.inst_block(inst)?).is_some() {
+                return None;
+            }
+        }
+    }
+    let refusal = refusal?;
+    let args = function.dfg.inst_args(call);
+    if args.len() != 13
+        || !same(function, args[10], params[0])
+        || !same(function, args[11], params[1])
+        || !same(function, args[12], params[2])
+    {
+        return None;
+    }
+    for (index, offset) in [
+        offset_of!(FramePrefix, x),
+        offset_of!(FramePrefix, y),
+        offset_of!(FramePrefix, parents),
+        offset_of!(FramePrefix, parent_capacity),
+        offset_of!(FramePrefix, metadata),
+        offset_of!(FramePrefix, reductions),
+        offset_of!(FramePrefix, observed_interrupt),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !same(function, loaded(function, args[index], offset)?, params[2]) {
+            return None;
+        }
+    }
+    if !same(
+        function,
+        loaded(function, args[7], offset_of!(RuntimePrefix, interrupt))?,
+        params[0],
+    ) || !same(
+        function,
+        loaded(function, args[8], offset_of!(FramePrefix, resume))?,
+        params[2],
+    ) || !same(
+        function,
+        loaded(function, args[9], offset_of!(FramePrefix, parent_count))?,
+        params[2],
+    ) {
+        return None;
+    }
+    verify_entry_memory(function, params, call, refusal)?;
+    Some(VerifiedIntegerMachineChildClif {
+        identity,
+        stencil: stencil_digest(function),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    use cranelift_codegen::ir::{InstBuilder, MemFlagsData};
+
+    fn draft(fixture: &str, head: &str) -> (IntegerBodyDraft, NativeFunctionIdentity) {
+        let bifs = BifTable::new();
+        let beam =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture)).unwrap();
+        let module = dreamvm_ir::lower(&beam, &bifs).unwrap();
+        let head = module
+            .functions
+            .iter()
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == head)
+            })
+            .unwrap();
+        let identity =
+            NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::ExecutionWordIntegerBody);
+        let draft =
+            lower_execution_word_integer_body(&module, head, &bifs, CallConv::SystemV).unwrap();
+        (draft, identity)
+    }
+
+    fn machine_call(function: &Function) -> Inst {
+        inventory(function)
+            .find(|(_, opcode)| *opcode == Opcode::CallIndirect)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn real_closed_child_and_repeating_caller_close_the_memory_inventory() {
+        for (fixture, head) in [
+            ("fib", "fib"),
+            ("jit_callext_a", "run"),
+            ("jit_retained_recursive", "hold"),
+        ] {
+            let (draft, identity) = draft(fixture, head);
+            assert!(verify_body(&draft, identity).is_some(), "{fixture}:{head}");
+        }
+    }
+
+    #[test]
+    fn every_call_like_opcode_and_detached_call_is_accounted_for() {
+        for opcode in [
+            Opcode::Call,
+            Opcode::ReturnCall,
+            Opcode::ReturnCallIndirect,
+            Opcode::TryCall,
+            Opcode::TryCallIndirect,
+            Opcode::StackSwitch,
+        ] {
+            let (mut draft, identity) = draft("jit_callext_a", "run");
+            let call = machine_call(&draft.context.func);
+            let InstructionData::CallIndirect { opcode: actual, .. } =
+                &mut draft.context.func.dfg.insts[call]
+            else {
+                unreachable!()
+            };
+            *actual = opcode;
+            assert!(verify_body(&draft, identity).is_none(), "{opcode:?}");
+        }
+        let (mut draft, identity) = draft("jit_callext_a", "run");
+        let call = machine_call(&draft.context.func);
+        draft.context.func.layout.remove_inst(call);
+        assert!(verify_body(&draft, identity).is_none());
+    }
+
+    #[test]
+    fn aliases_narrow_stores_and_atomic_stores_refuse_in_every_body() {
+        for (fixture, head) in [("fib", "fib"), ("jit_callext_a", "run")] {
+            for mutation in 0..3 {
+                let (mut draft, identity) = draft(fixture, head);
+                let function = &mut draft.context.func;
+                let entry = function.layout.blocks().next().unwrap();
+                let code = function.dfg.block_params(entry)[11];
+                let terminal = function.layout.last_inst(draft.refusal.block).unwrap();
+                let mut cursor = FuncCursor::new(function).at_inst(terminal);
+                let value = cursor.ins().iconst(I64, 0);
+                let alias = cursor.ins().iadd_imm(code, 8);
+                match mutation {
+                    0 => {
+                        cursor.ins().store(MemFlagsData::new(), value, alias, 0);
+                    }
+                    1 => {
+                        cursor.ins().istore8(MemFlagsData::new(), value, code, 0);
+                    }
+                    _ => {
+                        cursor.ins().atomic_store(MemFlagsData::new(), value, code);
+                    }
+                }
+                assert!(
+                    verify_body(&draft, identity).is_none(),
+                    "{fixture}, mutation {mutation}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hoisted_epoch_and_unguarded_target_dereference_refuse() {
+        for move_epoch in [true, false] {
+            let (mut draft, identity) = draft("jit_callext_a", "run");
+            let function = &mut draft.context.func;
+            let call = machine_call(function);
+            let params = function.dfg.inst_args(call).to_vec();
+            let target_load = definition(function, params[0]).unwrap();
+            let moved = if move_epoch {
+                function
+                    .layout
+                    .blocks()
+                    .flat_map(|block| function.layout.block_insts(block))
+                    .filter(|inst| {
+                        function.dfg.insts[*inst].opcode() == Opcode::AtomicLoad
+                            && inst.as_u32() < call.as_u32()
+                    })
+                    .max_by_key(|inst| inst.as_u32())
+                    .unwrap()
+            } else {
+                target_load
+            };
+            let first = function
+                .layout
+                .first_inst(function.layout.blocks().next().unwrap())
+                .unwrap();
+            function.layout.remove_inst(moved);
+            function.layout.insert_inst(moved, first);
+            assert!(verify_body(&draft, identity).is_none());
+        }
+    }
+
+    #[test]
+    fn pre_call_result_and_budget_reads_cannot_settle_a_child() {
+        for budget in [false, true] {
+            let (mut draft, identity) = draft("jit_callext_a", "run");
+            let function = &mut draft.context.func;
+            let call = machine_call(function);
+            let terminal = function
+                .layout
+                .last_inst(function.layout.inst_block(call).unwrap())
+                .unwrap();
+            let InstructionData::Brif { blocks, .. } = function.dfg.insts[terminal] else {
+                unreachable!()
+            };
+            let success = blocks[0].block(&function.dfg.value_lists);
+            let returned = function.layout.last_inst(success).unwrap();
+            let entry = function.layout.blocks().next().unwrap();
+            let base = function.dfg.block_params(entry)[if budget { 4 } else { 0 }];
+            let (_, value) = last_store(function, returned, base, 0).unwrap();
+            let load = definition(function, value).unwrap();
+            let entered = function.layout.prev_inst(call).unwrap();
+            function.layout.remove_inst(load);
+            function.layout.insert_inst(load, entered);
+            assert!(verify_body(&draft, identity).is_none());
+        }
+    }
+
+    #[test]
+    fn parent_record_base_and_width_are_not_emitter_authority() {
+        let (mut draft, identity) = draft("fib", "fib");
+        let store = draft.parents[0].term_store;
+        let entry = draft.context.func.layout.blocks().next().unwrap();
+        let code = draft.context.func.dfg.block_params(entry)[11];
+        let address = draft.context.func.dfg.inst_args(store)[1];
+        let add = definition(&draft.context.func, address).unwrap();
+        draft.context.func.dfg.inst_args_mut(add)[0] = code;
+        assert!(verify_body(&draft, identity).is_none());
+    }
+
+    #[test]
+    fn wrapper_headers_returns_and_memory_are_a_closed_shape() {
+        use cranelift_codegen::settings;
+        use cranelift_module::{Linkage, Module, default_libcall_names};
+        use cranelift_object::{ObjectBuilder, ObjectModule};
+        for mutation in 0..4 {
+            let (body, identity) = draft("fib", "fib");
+            let isa = cranelift_native::builder()
+                .unwrap()
+                .finish(settings::Flags::new(settings::builder()))
+                .unwrap();
+            let mut object = ObjectModule::new(
+                ObjectBuilder::new(isa, "child-proof", default_libcall_names()).unwrap(),
+            );
+            let body = object
+                .declare_function("body", Linkage::Local, &body.context.func.signature)
+                .unwrap();
+            let mut adapter =
+                crate::execution_word_lowering::entry_adapter::emit_integer_entry_adapter(
+                    &mut object,
+                    body,
+                    "entry",
+                )
+                .unwrap();
+            let identity = NativeFunctionIdentity::new(
+                identity.entry_label(),
+                NativeFunctionRole::ExecutionWordIntegerEntry,
+            );
+            assert!(verify_entry(&adapter.context.func, identity).is_some());
+            let function = &mut adapter.context.func;
+            let call = adapter.body_call;
+            let returned = function.layout.next_inst(call).unwrap();
+            match mutation {
+                0 => {
+                    let value = FuncCursor::new(function)
+                        .at_inst(returned)
+                        .ins()
+                        .iconst(I32, 0);
+                    function.dfg.inst_args_mut(returned)[0] = value;
+                }
+                1 => {
+                    let value = FuncCursor::new(function)
+                        .at_inst(returned)
+                        .ins()
+                        .iconst(I32, 0);
+                    let extra = FuncCursor::new(function)
+                        .at_inst(returned)
+                        .ins()
+                        .return_(&[value]);
+                    function.layout.remove_inst(extra);
+                }
+                2 => {
+                    let code = function.dfg.inst_args(call)[11];
+                    let mut cursor = FuncCursor::new(function).at_inst(call);
+                    let value = cursor.ins().iconst(I64, 0);
+                    cursor.ins().store(MemFlagsData::new(), value, code, 0);
+                }
+                _ => {
+                    let headers = function.layout.blocks().nth(1).unwrap();
+                    let branch = function.layout.last_inst(headers).unwrap();
+                    let value = FuncCursor::new(function)
+                        .at_inst(branch)
+                        .ins()
+                        .iconst(cranelift_codegen::ir::types::I8, 1);
+                    function.dfg.inst_args_mut(branch)[0] = value;
+                }
+            }
+            assert!(
+                verify_entry(function, identity).is_none(),
+                "mutation {mutation}"
+            );
+        }
+    }
 }

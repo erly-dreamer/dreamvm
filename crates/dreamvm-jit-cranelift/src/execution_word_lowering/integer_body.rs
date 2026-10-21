@@ -66,6 +66,8 @@ pub(crate) struct IntegerBodyPublication {
     pub(crate) reload: Vec<Register>,
     pub(crate) reload_block: Block,
     pub(crate) reload_loads: Vec<Inst>,
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(crate) reload_reductions: Inst,
     pub(crate) reload_branch: Inst,
     pub(crate) reduction: StatepointReductionRule,
     pub(crate) resume_target: Block,
@@ -1014,6 +1016,20 @@ pub(crate) fn lower_integer_body(
             )?);
             reload.push(register);
         }
+        // The linked child returns through this same canonical reload arm.
+        // Its actual budget, like X0 and the retained Y words, comes from the
+        // bank just published by the synchronous child-return boundary.
+        #[cfg(feature = "integer-machine-child-jit")]
+        let reload_reductions = {
+            let remaining = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                inputs.metadata,
+                METADATA_REDUCTIONS,
+            );
+            builder.def_var(variables.reductions, remaining);
+            builder.func.dfg.value_def(remaining).unwrap_inst()
+        };
         let resume_target = after_debit.get(&ip).copied().unwrap_or(blocks[&ip]);
         let reload_branch = builder.ins().jump(resume_target, &[]);
         publications.push(IntegerBodyPublication {
@@ -1023,6 +1039,8 @@ pub(crate) fn lower_integer_body(
             reload,
             reload_block: block,
             reload_loads,
+            #[cfg(feature = "integer-machine-child-jit")]
+            reload_reductions,
             reload_branch,
             resume_target,
             reduction: match source_debit(&instructions[local_by_ip[&ip]]) {
@@ -1046,7 +1064,15 @@ pub(crate) fn lower_integer_body(
         .map_err(|_| RecursiveCallPublicationError::Storage)?;
     #[cfg(feature = "integer-machine-child-jit")]
     let machine_site = {
-        let mut external = instructions.iter().zip(source_ips).filter(|(instruction, _)| matches!(instruction, Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }));
+        let mut external = instructions
+            .iter()
+            .zip(source_ips)
+            .filter(|(instruction, _)| {
+                matches!(
+                    instruction,
+                    Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+                )
+            });
         match (external.next(), external.next()) {
             (Some((Instruction::CallExt { arity: 1..=2, .. }, ip)), None) => Some(*ip),
             _ => None,
@@ -1281,9 +1307,16 @@ pub(crate) fn lower_integer_body(
                     && let Instruction::CallExt { arity, .. } = instruction
                 {
                     machine_child::emit(
-                        &mut builder, site, sites[&next_ip], *arity,
-                        next.ok_or(RecursiveCallPublicationError::Semantic)?,
-                        &variables, inputs, &mut pending_exits,
+                        &mut builder,
+                        site,
+                        sites[&next_ip],
+                        *arity,
+                        *reload_blocks
+                            .get(&next_ip)
+                            .ok_or(RecursiveCallPublicationError::Semantic)?,
+                        &variables,
+                        inputs,
+                        &mut pending_exits,
                     )?;
                     continue;
                 }
@@ -1434,6 +1467,16 @@ pub(crate) fn lower_integer_body(
                 builder.ins().return_(&[status]);
                 builder.switch_to_block(restore);
                 let count = builder.ins().iadd_imm(count, -1);
+                #[cfg(feature = "integer-machine-child-jit")]
+                {
+                    let bounded =
+                        builder
+                            .ins()
+                            .icmp(IntCC::UnsignedLessThan, count, inputs.capacity);
+                    let accepted = builder.create_block();
+                    builder.ins().brif(bounded, accepted, &[], refused, &[]);
+                    builder.switch_to_block(accepted);
+                }
                 builder.def_var(variables.parent_count, count);
                 let address = record_address(&mut builder, inputs.parents, count);
                 let saved = builder.ins().load(I64, MemFlagsData::new(), address, 0);
@@ -1451,7 +1494,7 @@ pub(crate) fn lower_integer_body(
                     .map_err(|_| RecursiveCallPublicationError::Storage)?;
                 parent_restores.push(IntegerBodyParentRestore {
                     source: site.source,
-                    block: restore,
+                    block: builder.current_block().expect("parent restore block"),
                     term_load,
                     coordinate_load,
                     dispatch_block: return_dispatch,
