@@ -43,28 +43,28 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use tokio::runtime::Runtime;
 
+type CounterPair = (Arc<AtomicUsize>, Arc<AtomicUsize>);
 static NEXT_COUNTER_ID: AtomicI32 = AtomicI32::new(1);
-static COUNTER_REGISTRY: std::sync::Mutex<
-    Option<std::collections::HashMap<i32, (Arc<AtomicUsize>, Arc<AtomicUsize>)>>,
-> = std::sync::Mutex::new(None);
+static COUNTER_REGISTRY: std::sync::Mutex<std::collections::BTreeMap<i32, CounterPair>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn register_counters(drops: Arc<AtomicUsize>, resumes: Arc<AtomicUsize>) -> EtfTerm {
     let id = NEXT_COUNTER_ID.fetch_add(1, Ordering::SeqCst);
-    let mut guard = COUNTER_REGISTRY.lock().unwrap();
-    guard
-        .get_or_insert_with(std::collections::HashMap::new)
+    COUNTER_REGISTRY
+        .lock()
+        .unwrap()
         .insert(id, (drops, resumes));
     EtfTerm::Integer(id)
 }
 
-fn take_counters(args: &EtfTerm) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+fn take_counters(args: &EtfTerm) -> CounterPair {
     let EtfTerm::Integer(id) = args else {
         panic!("expected integer counter id in Cached init args, got {args:?}");
     };
-    let mut guard = COUNTER_REGISTRY.lock().unwrap();
-    guard
-        .as_mut()
-        .and_then(|map| map.remove(id))
+    COUNTER_REGISTRY
+        .lock()
+        .unwrap()
+        .remove(id)
         .expect("test counters must be registered before service init")
 }
 
