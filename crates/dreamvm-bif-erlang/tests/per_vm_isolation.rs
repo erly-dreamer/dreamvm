@@ -90,6 +90,66 @@ fn cookie_store_isolates_per_vm() {
 }
 
 #[test]
+fn per_node_cookie_bridge_publishes_only_selected_atom_values() {
+    use dreamvm_term::{PersistentRoot, PortableImmediate};
+
+    let vm = VmRegistries::new().expect("qualified test VM clock");
+    let peer = erly_symbols::Atom::from_utf8(b"peer@localhost").unwrap();
+    let cookie = erly_symbols::Atom::from_utf8(b"peer_cookie").unwrap();
+    let key = || PersistentRoot::inline(PortableImmediate::atom(peer.clone()));
+    let mut store = vm.cookies.write().unwrap();
+    store.default_cookie = Some(dreamvm_term::OwnedTerm::portable_atom(
+        erly_symbols::Atom::from_utf8(b"default_cookie").unwrap(),
+    ));
+    let selected = store
+        .per_node
+        .prepare_independent_put(
+            key(),
+            PersistentRoot::inline(PortableImmediate::atom(cookie.clone())),
+        )
+        .unwrap_or_else(|_| panic!("prepare exact atom override"));
+    assert_eq!(
+        store
+            .cookie_for(peer.clone())
+            .unwrap()
+            .unwrap()
+            .as_portable_atom()
+            .unwrap()
+            .as_str(),
+        "default_cookie"
+    );
+    let (next, unused, unused_key) = selected.into_point_parts();
+    let old = std::mem::replace(&mut store.per_node, next);
+    assert_eq!(
+        store
+            .cookie_for(peer.clone())
+            .unwrap()
+            .unwrap()
+            .as_portable_atom(),
+        Some(&cookie)
+    );
+    drop(store);
+    drop((old, unused, unused_key));
+
+    let mut store = vm.cookies.write().unwrap();
+    let invalid = store
+        .per_node
+        .prepare_independent_put(
+            key(),
+            PersistentRoot::inline(PortableImmediate::small(7).unwrap()),
+        )
+        .unwrap_or_else(|_| panic!("prepare invalid cookie projection control"));
+    let (next, unused, unused_key) = invalid.into_point_parts();
+    let old = std::mem::replace(&mut store.per_node, next);
+    assert!(matches!(
+        store.cookie_for(peer),
+        Err(dreamvm_bif_erlang::vm_registries::CookieProjectionError::InvalidCookie)
+    ));
+    drop(store);
+    drop((old, unused, unused_key));
+}
+
+#[test]
 fn is_alive_override_isolates_per_vm() {
     let vm_a = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
     let vm_b = Arc::new(VmRegistries::new().expect("qualified test VM clock"));

@@ -14,6 +14,7 @@ use super::persistent_map_store::{
     PersistentMapMutationError, PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
     PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapStore,
 };
+#[cfg(test)]
 use crate::VmIdentityDomain;
 
 /// One failure before a selected persistent-term Store version is published.
@@ -846,13 +847,7 @@ impl ResidentPersistentTermStoreVersion {
                 release: None,
             }),
             Ok(Some(false) | None) => {
-                let (key, value) = match detached_mutation_inputs(key, value) {
-                    Ok(pair) => pair,
-                    Err(failure) => {
-                        let (key, value, rejection) = failure.into_parts();
-                        return Err(cohort_owners_failure(key, value, storage, rejection));
-                    }
-                };
+                let (key, value) = (owned_into_root(key), owned_into_root(value));
                 match self
                     .store
                     .persistent_term_put_cohort(key, value, &self.publication)
@@ -911,7 +906,7 @@ impl ResidentPersistentTermStoreVersion {
                 release: None,
             }),
             Ok(Some(false) | None) => {
-                let (key, value) = detached_mutation_inputs(key, value)?;
+                let (key, value) = (owned_into_root(key), owned_into_root(value));
                 match self
                     .store
                     .persistent_term_put_with_release(key, value, &self.publication)
@@ -976,7 +971,7 @@ impl ResidentPersistentTermStoreVersion {
                 release: None,
             }),
             Ok(None) => {
-                let (key, value) = detached_mutation_inputs(key, value)?;
+                let (key, value) = (owned_into_root(key), owned_into_root(value));
                 match self
                     .store
                     .persistent_term_put_with_release(key, value, &self.publication)
@@ -1048,13 +1043,7 @@ impl ResidentPersistentTermStoreVersion {
                 release: None,
             }),
             Ok(None) => {
-                let (key, value) = match detached_mutation_inputs(key, value) {
-                    Ok(pair) => pair,
-                    Err(failure) => {
-                        let (key, value, rejection) = failure.into_parts();
-                        return Err(cohort_owners_failure(key, value, storage, rejection));
-                    }
-                };
+                let (key, value) = (owned_into_root(key), owned_into_root(value));
                 match self
                     .store
                     .persistent_term_put_cohort(key, value, &self.publication)
@@ -1167,13 +1156,6 @@ fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {
             PersistentRoot::from_persistent_term_source(source)
         }
     }
-}
-
-fn detached_mutation_inputs(
-    key: OwnedTerm,
-    value: OwnedTerm,
-) -> Result<(PersistentRoot, PersistentRoot), ResidentPersistentTermMutationFailure> {
-    Ok((owned_into_root(key), owned_into_root(value)))
 }
 
 pub(super) struct PreparedPersistentBindingInputs {
