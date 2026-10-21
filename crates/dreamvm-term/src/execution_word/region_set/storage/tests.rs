@@ -219,7 +219,6 @@ struct PanickingNativeAllocation {
     bytes: Box<[u8]>,
     reference: Ref,
     drops: Arc<AtomicUsize>,
-    payload_drops: Arc<AtomicUsize>,
 }
 
 impl crate::NativeResourceAllocationManifest for PanickingNativeAllocation {
@@ -239,9 +238,7 @@ impl crate::NativeResourceAllocationManifest for PanickingNativeAllocation {
 impl Drop for PanickingNativeAllocation {
     fn drop(&mut self) {
         self.drops.fetch_add(1, Ordering::SeqCst);
-        std::panic::panic_any(PanickingRetirementPayload {
-            drops: Arc::clone(&self.payload_drops),
-        });
+        std::panic::panic_any(DraftRecordDropPanicPayload);
     }
 }
 
@@ -295,10 +292,7 @@ fn native_binary_lease(bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> NativeResourc
     native_binary_lease_from_allocation(native_binary_allocation(bytes, drops))
 }
 
-fn panicking_native_binary_lease(
-    drops: Arc<AtomicUsize>,
-    payload_drops: Arc<AtomicUsize>,
-) -> NativeResourceBinaryLease {
+fn panicking_native_binary_lease(drops: Arc<AtomicUsize>) -> NativeResourceBinaryLease {
     let allocation =
         crate::NativeResourceAllocationLease::from_manifest(Arc::new(PanickingNativeAllocation {
             bytes: vec![0x51; 1_024].into_boxed_slice(),
@@ -307,7 +301,6 @@ fn panicking_native_binary_lease(
                     .expect("test reference"),
             ),
             drops,
-            payload_drops,
         }));
     NativeResourceBinaryLease::from_selector(allocation, |manifest| {
         &manifest

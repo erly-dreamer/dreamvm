@@ -349,11 +349,7 @@ fn b5_minor_refusal_preserves_original_survivor_and_cold_ages() {
 fn b5_retirement_contains_panicking_descriptor_and_panic_payload_drop() {
     let domain = Domain::new();
     let manifest_drops = Arc::new(AtomicUsize::new(0));
-    let panic_payload_drops = Arc::new(AtomicUsize::new(0));
-    let lease = panicking_native_binary_lease(
-        Arc::clone(&manifest_drops),
-        Arc::clone(&panic_payload_drops),
-    );
+    let lease = panicking_native_binary_lease(Arc::clone(&manifest_drops));
     let owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
@@ -374,6 +370,7 @@ fn b5_retirement_contains_panicking_descriptor_and_panic_payload_drop() {
     .unwrap();
     let weak_with_old_header = domain.lease.domain_weak_count();
     reset_test_lifecycle();
+    let payload_before = test_lifecycle().hostile_panic_payload_drops;
     let success = owner
         .collect_stopped(Box::new([]))
         .ok()
@@ -384,7 +381,10 @@ fn b5_retirement_contains_panicking_descriptor_and_panic_payload_drop() {
     );
     assert!(success.roots.is_empty());
     assert_eq!(manifest_drops.load(Ordering::SeqCst), 1);
-    assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        test_lifecycle().hostile_panic_payload_drops - payload_before,
+        0
+    );
     let snapshot = test_lifecycle();
     assert_eq!(snapshot.deallocations, 1);
     assert_eq!(snapshot.initialized_records_dropped, 1);
@@ -403,14 +403,13 @@ fn b5_retirement_contains_panicking_descriptor_and_panic_payload_drop() {
     );
     assert_eq!(test_lifecycle().deallocations, 2);
     assert_eq!(manifest_drops.load(Ordering::SeqCst), 1);
-    assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        test_lifecycle().hostile_panic_payload_drops - payload_before,
+        0
+    );
 
     let manifest_drops = Arc::new(AtomicUsize::new(0));
-    let panic_payload_drops = Arc::new(AtomicUsize::new(0));
-    let lease = panicking_native_binary_lease(
-        Arc::clone(&manifest_drops),
-        Arc::clone(&panic_payload_drops),
-    );
+    let lease = panicking_native_binary_lease(Arc::clone(&manifest_drops));
     let owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
@@ -434,7 +433,10 @@ fn b5_retirement_contains_panicking_descriptor_and_panic_payload_drop() {
     owner.close();
     let after = test_lifecycle();
     assert_eq!(manifest_drops.load(Ordering::SeqCst), 1);
-    assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        test_lifecycle().hostile_panic_payload_drops - payload_before,
+        0
+    );
     assert_eq!(
         domain.lease.domain_weak_count(),
         weak_with_terminal_header - 1,

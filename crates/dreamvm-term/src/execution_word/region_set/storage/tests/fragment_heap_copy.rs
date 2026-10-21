@@ -2005,13 +2005,10 @@ fn fragment_heap_copy_final_b5_close_contains_hostile_native_owner() {
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let drops = Arc::new(AtomicUsize::new(0));
-    let payload_drops = Arc::new(AtomicUsize::new(0));
+    let payload_before = test_lifecycle().hostile_panic_payload_drops;
     let manifest_before = fragments.manifest_domain.conservation();
     let fragment = fragments.sealed_leased_binary(
-        BinaryStorage::native_resource(panicking_native_binary_lease(
-            Arc::clone(&drops),
-            Arc::clone(&payload_drops),
-        )),
+        BinaryStorage::native_resource(panicking_native_binary_lease(Arc::clone(&drops))),
         ObjectKind::Binary,
         8_192,
         0,
@@ -2024,7 +2021,10 @@ fn fragment_heap_copy_final_b5_close_contains_hostile_native_owner() {
         .install_fragment_copy(&domain.lease, Box::new([]), transit)
         .unwrap_or_else(|_| panic!("the hostile native owner must install"));
     assert_eq!(drops.load(Ordering::SeqCst), 0);
-    assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        test_lifecycle().hostile_panic_payload_drops - payload_before,
+        0
+    );
     let manifest_after = fragments.manifest_domain.conservation();
     assert_eq!(
         manifest_after.acquired.binary,
@@ -2038,7 +2038,10 @@ fn fragment_heap_copy_final_b5_close_contains_hostile_native_owner() {
     success.owner.close();
     let after = test_lifecycle();
     assert_eq!(drops.load(Ordering::SeqCst), 1);
-    assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        test_lifecycle().hostile_panic_payload_drops - payload_before,
+        0
+    );
     assert_eq!(after.allocations, before.allocations);
     assert_eq!(after.deallocations, before.deallocations + 1);
     assert_eq!(
@@ -5843,12 +5846,9 @@ fn fragment_heap_copy_catches_unwind_after_drop_bearing_record() {
 fn draft_rollback_contains_real_descriptor_and_nested_fragment_panics() {
     let domain = Domain::new();
     let manifest_drops = Arc::new(AtomicUsize::new(0));
-    let manifest_payload_drops = Arc::new(AtomicUsize::new(0));
-    let lease = panicking_native_binary_lease(
-        Arc::clone(&manifest_drops),
-        Arc::clone(&manifest_payload_drops),
-    );
+    let lease = panicking_native_binary_lease(Arc::clone(&manifest_drops));
     reset_test_lifecycle();
+    let payload_before = test_lifecycle().hostile_panic_payload_drops;
     let rejection = RegionSetOwner::build_with_fault(
         &domain.lease,
         FreshB5Input {
@@ -5872,7 +5872,10 @@ fn draft_rollback_contains_real_descriptor_and_nested_fragment_panics() {
     ));
     let snapshot = test_lifecycle();
     assert_eq!(manifest_drops.load(Ordering::SeqCst), 1);
-    assert_eq!(manifest_payload_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        test_lifecycle().hostile_panic_payload_drops - payload_before,
+        0
+    );
     assert_eq!(snapshot.initialized_records_dropped, 0);
     assert_eq!(snapshot.draft_descriptor_retirement_incidents, 1);
     assert_eq!(
