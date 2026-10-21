@@ -4037,7 +4037,7 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
-    fn settle_selected_port_trace_change(
+    pub(crate) fn settle_selected_port_trace_change(
         &mut self,
         port: &dreamvm_term::Port,
         request: &dreamvm_error::YieldingTrace4Request,

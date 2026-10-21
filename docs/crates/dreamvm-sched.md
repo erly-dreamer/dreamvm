@@ -6713,8 +6713,10 @@ The row is not a coherent VM total and includes no external or borrowed owners.
 
 Selected `system_info` VM queries settle running introspection builds across
 heap sizes, scheduler state, sequential tracer settings, internal CPU topology,
-and whole-VM table dumps (`procs`, `loaded`, and `dist`). Process table dumps format
-tabular snapshots over live and registered processes; module dumps format loaded
+and whole-VM table dumps (`procs`, `loaded`, and `dist`). `system_info(procs)`
+queries resident processes across all scheduler homes via substrate queries,
+combining and sorting snapshots deterministically by PID and accounting for the
+calling process's active heap live words directly. Module dumps format loaded
 module metadata and binary sizes; distribution dumps format node identity and
 connected peer records.
 
@@ -7532,21 +7534,25 @@ repeated refusal at the same original head. Normal-release qualification with
 real interpreted controllers covers zero, one, eight and sixteen UDP Ports
 across one or four shared-VM scheduler homes.
 
-### Session process-domain trace changes
+### Bulk and session process/port trace changes
 
-Session process-domain trace changes use the original global lifecycle
-reservation and topology-minted home grants. Each grant owns its sole physical
-seat cursor and count. One optional home-local existing trace probe is scratch
-for that exact request, seat and PID; it cannot advance independently or survive
-revocation. Source comparison and old-tracer callbacks advance outside owner
-loans. Canonical trace-row and aggregate process-flag publication then revalidate
-the original generation and seat under the same grant. Active conflicting
-tracers are skipped without a match, as in OTP's bulk start_trace walk.
-Future-process defaults publish only after all existing visits and only for the
-processes domain, while existing_processes leaves them intact. Normal issuer
-signals wait behind Exclusive; terminal VM takeover revokes every later commit
-before the original input retires. This does not activate Port-domain enable or
-legacy all-domain enable.
+Bulk trace changes (`processes`, `existing_processes`, `ports`, `existing_ports`,
+`all`, `existing`, and `new`) use the original global lifecycle reservation and
+topology-minted home grants across both session-scoped (`trace:process/4`,
+`trace:port/4`) and legacy (`erlang:trace/3`) entry points. Each grant owns its
+physical seat cursor and count, visiting canonical process seats and local open
+ports. One optional home-local existing trace probe is scratch for that exact
+request, seat and PID; it cannot advance independently or survive revocation.
+Source comparison and old-tracer callbacks advance outside owner loans. Canonical
+trace-row and aggregate process-flag publication then revalidate the original
+generation and seat under the same grant. Active conflicting tracers are skipped
+without a match, matching OTP's bulk start_trace walk. Port trace changes validate
+against port-tracee flags, skipping process-only events. Future defaults publish
+atomically after all existing visits complete for domains with future semantics
+(`processes`, `ports`, `all`, `new`), while existing-only domains
+(`existing_processes`, `existing_ports`, `existing`) leave future defaults intact.
+Normal issuer signals wait behind Exclusive; terminal VM takeover revokes every
+later commit before the original input retires.
 
 ### Priority reception readback
 

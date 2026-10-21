@@ -4578,6 +4578,16 @@ impl Scheduler {
                         .service_process_heap_allocated_bytes(&domain, home),
                 );
             }
+            SubstrateQuery::ProcessSnapshots {
+                domain,
+                home,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.kernel
+                        .service_process_snapshots(&domain, home),
+                );
+            }
             SubstrateQuery::AllocatorObservation {
                 domain,
                 home,

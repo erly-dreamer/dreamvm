@@ -1023,6 +1023,16 @@ pub enum SubstrateQuery {
         reply: QueryReply<Option<(usize, usize)>>,
     },
 
+    /// Snapshot resident processes on `home` for `erlang:system_info(procs)`.
+    ProcessSnapshots {
+        /// Exact VM identity of the admitted requesting owner.
+        domain: dreamvm_term::VmIdentityDomain,
+        /// Original normal scheduler home.
+        home: usize,
+        /// Checked home and snapshot list, or refusal on mismatch.
+        reply: QueryReply<Option<(usize, Vec<dreamvm_process::ProcessSnapshot>)>>,
+    },
+
     /// Publish one allocation-complete allocator response from its exact home.
     ///
     /// The selected caller admits every source role and destination route before
@@ -1087,6 +1097,7 @@ impl SubstrateQuery {
 
             Self::AllocatorObservation { .. }
             | Self::ProcessHeapAllocatedBytes { .. }
+            | Self::ProcessSnapshots { .. }
             | Self::SchedulerBindChange { .. } => None,
             Self::CanonicalLocalPid { .. }
             | Self::Whereis { .. }

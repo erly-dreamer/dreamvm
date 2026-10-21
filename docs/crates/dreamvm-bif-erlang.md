@@ -323,7 +323,9 @@ composition across Tier A static and direct BIF returns (`max_integer`, `snifs`,
 (`decentralized_counter_groups_map`, `reader_groups_map`, `cpu_quota`, `check_io`,
 and `{internal_cpu_topology, _}`), and Tier C VM and scheduler state queries
 (`heap_sizes`, `schedulers_state`, `all_schedulers_state`, `sequential_tracer`,
-`procs`, `loaded`, `dist`). Invalid keys and unimplemented optional profiles
+`procs`, `loaded`, `dist`). `system_info(procs)` queries resident processes across
+all scheduler homes via substrate queries, sorting deterministically by PID and
+accounting for the executing caller's active heap words. Invalid keys and unimplemented optional profiles
 (`instruction_counts`) fail explicitly with `badarg`. `erlang:system_info(max_integer)`
 constructs the maximum bignum term directly into the caller's region set from
 statically pre-allocated limbs (`BIG_ARITY_MAX = (1 << 16) - 1`, 65,535 limbs of
@@ -2779,17 +2781,19 @@ loan. Relaxed counters on `VmRegistries` (`sessions_with_patterns`,
 dispatch, allowing untraced calls to bypass trace registry reads without lock
 contention.
 
-Session `erts_internal:trace/4` accepts the `processes` and
-`existing_processes` domains reached by `trace:process/4` with `all` and
-`existing`. Complete option and tracer-module validation precedes the original
-lifecycle reservation. Its installed home grants visit canonical physical
-seats with one bounded existing target probe; a live unequal old tracer is a
-skipped conflict rather than a bulk error or count. Equal compound module
-state and old trace_status callbacks retain the ordinary exact-target
-preparation. Future defaults publish after the visit and only for processes;
-existing_processes leaves them intact. Legacy bulk enable and Port-domain
-bulk enable remain outside this consumer. Exact and future-only controls keep
-their existing selected owners. Selected `trace_pattern` compiles
+Session `erts_internal:trace/4` and legacy `erts_internal:trace/3` accept the
+`processes`, `existing_processes`, `ports`, `existing_ports`, `all`,
+`existing`, `new`, `new_processes`, and `new_ports` domains reached by
+`erlang:trace/3`, `trace:process/4`, and `trace:port/4`. Complete option and
+tracer-module validation precedes the original lifecycle reservation; port
+targets validate that only port-tracee flags are passed. Installed home grants
+visit canonical physical seats and open ports with bounded target probes; a live
+unequal old tracer is a skipped conflict rather than a bulk error or count.
+Equal compound module state and old trace_status callbacks retain the ordinary
+exact-target preparation. Future defaults publish atomically upon completion of
+the domain walk (`processes`, `ports`, `all`, and `new`), while existing-only
+targets (`existing_processes`, `existing_ports`, `existing`) leave them intact.
+Exact and future-only controls keep their existing selected owners. Selected `trace_pattern` compiles
 nonempty source through one process-owned cohort detach and the owned ETS
 compiler, then publishes it only when the program is the live rootless
 local-call subset. Public `erlang:trace_pattern/3` runs the pinned BEAM

@@ -640,4 +640,24 @@ impl ProcessKernel {
             total_message_queue_len,
         }
     }
+
+    /// Snapshot resident processes on this kernel for `system_info(procs)`.
+    pub(crate) fn process_snapshots(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
+        let domain = self.state.identity_domain();
+        let names: HashMap<(u32, u32), AtomIndex> = self
+            .state
+            .registered_process_names()
+            .into_iter()
+            .filter_map(|(pid, name)| Some((pid.local_parts(domain)?, name)))
+            .collect();
+        let mut snapshots = Vec::new();
+        self.residents
+            .visit_residents_with_heap_observation(|process, heap| {
+                let live_words = heap.map(|heap| heap.live_words as u64).unwrap_or(0);
+                snapshots.push(crate::process_kernel::callbacks::snapshot_resident_process(
+                    domain, &names, process, live_words,
+                ));
+            });
+        snapshots
+    }
 }

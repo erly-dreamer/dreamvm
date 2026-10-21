@@ -1426,6 +1426,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             let mut target = Some(target);
             let mut built = Some(built);
             let mut displaced = None;
+            let mut displaced_ports = None;
             let mut sessions = vm
                 .trace
                 .write()
@@ -1442,28 +1443,19 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     return Err(YieldingResumeFailure::BackendInvariant);
                 }
             };
-            let port_only =
-                dreamvm_trace::flags::TRACE_PORTS | dreamvm_trace::flags::TRACE_SCHED_PORTS;
-            let ports = matches!(request.target, dreamvm_error::YieldingTraceTarget::NewPorts);
-            let mask = if ports {
-                request.flags
-                    & (dreamvm_trace::flags::TRACE_PORTS
-                        | dreamvm_trace::flags::TRACE_SILENT
-                        | dreamvm_trace::flags::TRACE_TS_TYPE_MASK
-                        | dreamvm_trace::flags::TRACE_SCHED_NO)
-            } else {
-                request.flags & !port_only
-            };
-            let old = if ports {
-                sessions.selected_new_port_trace(request.session_id)
-            } else {
-                sessions.selected_new_process_trace(request.session_id)
-            };
-            let flags = if request.enable {
-                old.map_or(0, |(flags, _)| *flags) | mask
-            } else {
-                old.map_or(0, |(flags, _)| *flags) & !mask
-            };
+            let affects_ports =
+                matches!(request.target, dreamvm_error::YieldingTraceTarget::NewPorts)
+                    || matches!(
+                        request.target,
+                        dreamvm_error::YieldingTraceTarget::NewProcesses {
+                            include_ports: true
+                        }
+                    );
+            let affects_processes = matches!(
+                request.target,
+                dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
+            );
+
             // erl_trace.c::erts_change_new_p_tracing always replaces the
             // default tracer, including on disable. A nil tracer clears all
             // remaining tracee flags in get_new_p_tracing.
@@ -1485,15 +1477,75 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     .map(|handle| Association::Session(Arc::downgrade(&handle))),
                 None => None,
             };
-            let flags = if association.is_some() { flags } else { 0 };
-            let mut publication = Some(if flags == 0 {
-                Publication::Remove
+
+            let mask_processes = if affects_processes {
+                request.flags & dreamvm_trace::flags::PROCESS_TRACEE_FLAGS
             } else {
-                Publication::Set {
-                    flags,
-                    association: association.ok_or(YieldingResumeFailure::BackendInvariant)?,
-                }
-            });
+                0
+            };
+            let old_processes = if affects_processes {
+                sessions.selected_new_process_trace(request.session_id)
+            } else {
+                None
+            };
+            let flags_processes = if request.enable {
+                old_processes.map_or(0, |(flags, _)| *flags) | mask_processes
+            } else {
+                old_processes.map_or(0, |(flags, _)| *flags) & !mask_processes
+            };
+            let flags_processes = if association.is_some() {
+                flags_processes
+            } else {
+                0
+            };
+            let mut publication_processes = if affects_processes {
+                Some(if flags_processes == 0 {
+                    Publication::Remove
+                } else {
+                    Publication::Set {
+                        flags: flags_processes,
+                        association: association
+                            .clone()
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?,
+                    }
+                })
+            } else {
+                None
+            };
+
+            let mask_ports = if affects_ports {
+                request.flags & dreamvm_trace::flags::PORT_TRACEE_FLAGS
+            } else {
+                0
+            };
+            let old_ports = if affects_ports {
+                sessions.selected_new_port_trace(request.session_id)
+            } else {
+                None
+            };
+            let flags_ports = if request.enable {
+                old_ports.map_or(0, |(flags, _)| *flags) | mask_ports
+            } else {
+                old_ports.map_or(0, |(flags, _)| *flags) & !mask_ports
+            };
+            let flags_ports = if association.is_some() {
+                flags_ports
+            } else {
+                0
+            };
+            let mut publication_ports = if affects_ports {
+                Some(if flags_ports == 0 {
+                    Publication::Remove
+                } else {
+                    Publication::Set {
+                        flags: flags_ports,
+                        association: association.ok_or(YieldingResumeFailure::BackendInvariant)?,
+                    }
+                })
+            } else {
+                None
+            };
+
             let domain = self.resident.services.identity_domain().clone();
             let result = admission.with_publication_permission(&domain, &mut || {
                 self.task
@@ -1502,19 +1554,26 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         target.take().expect("one future-process target"),
                     )
                     .publish(built.take().expect("one future-process scalar return"));
-                if mask != 0 {
-                    let source = publication
-                        .take()
-                        .expect("one original future-default publication");
+                if mask_processes != 0
+                    && let Some(source) = publication_processes.take()
+                {
                     displaced = Some(
-                        (if ports {
-                            sessions.publish_selected_new_port_trace(&reservation, source)
-                        } else {
-                            sessions.publish_selected_new_process_trace(&reservation, source)
-                        })
-                        .unwrap_or_else(|_| {
-                            panic!("reserved session remains locked through publication")
-                        }),
+                        sessions
+                            .publish_selected_new_process_trace(&reservation, source)
+                            .unwrap_or_else(|_| {
+                                panic!("reserved session remains locked through publication")
+                            }),
+                    );
+                }
+                if mask_ports != 0
+                    && let Some(source) = publication_ports.take()
+                {
+                    displaced_ports = Some(
+                        sessions
+                            .publish_selected_new_port_trace(&reservation, source)
+                            .unwrap_or_else(|_| {
+                                panic!("reserved session remains locked through publication")
+                            }),
                     );
                 }
             });
@@ -1536,11 +1595,21 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 &mut first,
             );
             retain_first_panic(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(publication))),
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(publication_processes)
+                })),
+                &mut first,
+            );
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(publication_ports))),
                 &mut first,
             );
             retain_first_panic(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))),
+                &mut first,
+            );
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced_ports))),
                 &mut first,
             );
             if let Some(incident) = first {
@@ -1554,12 +1623,16 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         if matches!(
             request.target,
             dreamvm_error::YieldingTraceTarget::Processes { .. }
+                | dreamvm_error::YieldingTraceTarget::Ports { .. }
+                | dreamvm_error::YieldingTraceTarget::All { .. }
                 | dreamvm_error::YieldingTraceTarget::DisableAllProcesses
                 | dreamvm_error::YieldingTraceTarget::DisableAll
         ) {
             if (!matches!(
                 request.target,
                 dreamvm_error::YieldingTraceTarget::Processes { .. }
+                    | dreamvm_error::YieldingTraceTarget::Ports { .. }
+                    | dreamvm_error::YieldingTraceTarget::All { .. }
             ) && request.enable)
                 || !matches!(request.purpose, YieldingTrace4Purpose::Ordinary)
             {
@@ -1586,6 +1659,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 let operation = if matches!(
                     request.target,
                     dreamvm_error::YieldingTraceTarget::Processes { .. }
+                        | dreamvm_error::YieldingTraceTarget::Ports { .. }
+                        | dreamvm_error::YieldingTraceTarget::All { .. }
                 ) {
                     let session = self.resident.vm_registries.and_then(|vm| {
                         vm.trace
@@ -1593,7 +1668,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .selected_session_handle(request.session_id)
                     });
-                    if session.is_none() {
+                    if session.is_none()
+                        && request.session_id != dreamvm_trace::registry::SESSION_DEFAULT
+                    {
                         self.task.interp.release_resident_yielding_root(returned)?;
                         drop(reservation);
                         self.install_trace_session_badarg()?;
@@ -1658,6 +1735,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         if !self.task.interp.has_resident_yielding_trace_change() {
             let tracee = match &request.target {
                 dreamvm_error::YieldingTraceTarget::Processes { .. }
+                | dreamvm_error::YieldingTraceTarget::Ports { .. }
+                | dreamvm_error::YieldingTraceTarget::All { .. }
                 | dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
                 | dreamvm_error::YieldingTraceTarget::NewPorts
                 | dreamvm_error::YieldingTraceTarget::DisableAllProcesses

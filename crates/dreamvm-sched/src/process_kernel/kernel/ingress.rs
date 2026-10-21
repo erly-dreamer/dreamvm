@@ -1531,6 +1531,30 @@ impl ProcessKernel {
         }
     }
 
+    /// Snapshot resident processes on this exact normal home for `system_info(procs)`.
+    pub(crate) fn service_process_snapshots(
+        &self,
+        domain: &dreamvm_term::VmIdentityDomain,
+        home: usize,
+    ) -> Option<(usize, Vec<dreamvm_process::ProcessSnapshot>)> {
+        #[cfg(feature = "beam")]
+        {
+            let router = self.query_router.as_ref()?;
+            if !self.state.identity_domain().same_vm(domain)
+                || router.home != home
+                || home >= router.senders.len()
+            {
+                return None;
+            }
+            Some((home, self.process_snapshots()))
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (domain, home);
+            None
+        }
+    }
+
     /// Observe one home's heap-backed live processes without exporting words.
     pub(crate) fn largest_local_process_memory(&self) -> Option<(DreamPid, usize)> {
         let mut largest: Option<(DreamPid, usize)> = None;
@@ -2503,6 +2527,13 @@ impl ProcessKernel {
                     reply,
                 } => {
                     let _ = reply.send(self.service_process_heap_allocated_bytes(&domain, home));
+                }
+                SubstrateQuery::ProcessSnapshots {
+                    domain,
+                    home,
+                    reply,
+                } => {
+                    let _ = reply.send(self.service_process_snapshots(&domain, home));
                 }
                 SubstrateQuery::AllocatorObservation {
                     domain,

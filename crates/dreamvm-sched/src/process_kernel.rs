@@ -263,7 +263,7 @@ pub(crate) use process_bif::{
 pub(crate) use resume_recipes::{
     SelectedAllocatedAreasResumeRecipe, SelectedAllocatorResumeRecipe,
     SelectedInetControlResumeRecipe, SelectedInetSubscriptionResumeRecipe,
-    SelectedSeqTraceResetResumeRecipe,
+    SelectedProcsResumeRecipe, SelectedSeqTraceResetResumeRecipe,
 };
 #[cfg(feature = "beam")]
 pub(crate) use root_authority::{

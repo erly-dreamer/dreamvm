@@ -4236,6 +4236,168 @@ fn allocated_areas_observes_original_caller_and_sibling_backings_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn system_info_procs_observes_processes_on_all_schedulers_with_caller_stack_heap() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("procs-two-homes");
+    compile(
+        &erlc,
+        &dir,
+        "procs_homes",
+        "-module(procs_homes).\n\
+         -export([run/0, idle/0]).\n\
+         run() ->\n\
+             Keep = erlang:make_tuple(8, active_heap_word),\n\
+             Res = erlang:system_info(procs),\n\
+             true = is_tuple(Keep),\n\
+             Res.\n\
+         idle() -> receive stop -> ok end.\n",
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("query completion runtime");
+    let _runtime = runtime.enter();
+    let mut primary = runtime_scheduler();
+    let module = install_module(&mut primary, &dir, "procs_homes");
+    let mut siblings = SchedulerSet::build_siblings_for(&mut primary, 2);
+    let mut sibling = siblings.remove(0);
+    let idle = sibling.atom_table().intern("idle").expect("idle atom");
+    let entry = sibling
+        .prepare_selected_direct_entry(idle, &[])
+        .expect("idle entry");
+    let idle_pid = sibling.spawn_activated_module(module.clone(), entry, SpawnOpts::default());
+    let mut quiescent = false;
+    for _ in 0..50_000 {
+        let primary_idle = matches!(primary.run_one(), RunResult::Drained);
+        let sibling_idle = matches!(sibling.run_one(), RunResult::Drained);
+        if primary_idle && sibling_idle {
+            quiescent = true;
+            break;
+        }
+    }
+    assert!(quiescent);
+    let run = primary.atom_table().intern("run").expect("run atom");
+    let entry = primary
+        .prepare_selected_direct_entry(run, &[])
+        .expect("query entry");
+    let caller = primary.spawn_activated_module(module, entry, SpawnOpts::default());
+    let mut result = None;
+    for _ in 0..50_000 {
+        sibling.run_one();
+        match primary.run_one() {
+            RunResult::Exited(pid, _, value) if pid == caller => {
+                result = Some(dreamvm_etf::owned_to_etf(value).expect("procs ETF"));
+                break;
+            }
+            RunResult::Exception(pid, error) if pid == caller => entry_exception(error),
+            _ => {}
+        }
+    }
+    let result = result.expect("procs query must complete");
+    let Term::Binary(ref bytes) = result else {
+        panic!("erlang:system_info(procs) must return a binary, got {result:?}");
+    };
+    let text = std::str::from_utf8(bytes).expect("procs binary is valid utf-8");
+    let idle_header = format!("=proc:{}", idle_pid);
+    let caller_header = format!("=proc:{}", caller);
+    assert!(
+        text.contains(&idle_header),
+        "system_info(procs) must include sibling process {idle_pid}\n{text}"
+    );
+    assert!(
+        text.contains(&caller_header),
+        "system_info(procs) must include caller process {caller}\n{text}"
+    );
+    let caller_section = text.split(&caller_header).nth(1).expect("caller section");
+    let stack_heap_line = caller_section
+        .lines()
+        .find(|l| l.starts_with("Stack+heap:"))
+        .expect("Stack+heap line");
+    let words: usize = stack_heap_line
+        .strip_prefix("Stack+heap:")
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("Stack+heap words integer");
+    assert!(
+        words > 0,
+        "caller stack_heap_words must be > 0, got {words}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bulk_trace_targets_processes_ports_all_and_validation() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("port runtime");
+    let _runtime = runtime.enter();
+    let dir = unique_tmpdir("bulk-trace-targets");
+    compile(
+        &erlc,
+        &dir,
+        "bulk_trace_test",
+        "-module(bulk_trace_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Port = erlang:open_port({spawn, \"cat\"}, [stream]),\n\
+             true = is_port(Port),\n\
+             ProcsCount = erlang:trace(processes, true, [procs]),\n\
+             true = is_integer(ProcsCount) andalso (ProcsCount >= 1),\n\
+             ExistProcsCount = erlang:trace(existing_processes, false, [procs]),\n\
+             true = is_integer(ExistProcsCount) andalso (ExistProcsCount >= 1),\n\
+             PortsCount = erlang:trace(ports, true, [ports]),\n\
+             true = is_integer(PortsCount) andalso (PortsCount >= 1),\n\
+             {flags, [ports]} = erlang:trace_info(Port, flags),\n\
+             ExistPortsCount = erlang:trace(existing_ports, false, [ports]),\n\
+             true = is_integer(ExistPortsCount) andalso (ExistPortsCount >= 1),\n\
+             {flags, []} = erlang:trace_info(Port, flags),\n\
+             AllCount = erlang:trace(all, true, [procs, ports]),\n\
+             true = is_integer(AllCount) andalso (AllCount >= ProcsCount + PortsCount),\n\
+             Self = self(),\n\
+             {flags, [procs]} = erlang:trace_info(Self, flags),\n\
+             {flags, [ports]} = erlang:trace_info(Port, flags),\n\
+             ExistAllCount = erlang:trace(existing, false, [procs, ports]),\n\
+             true = is_integer(ExistAllCount) andalso (ExistAllCount >= 1),\n\
+             {flags, []} = erlang:trace_info(Self, flags),\n\
+             {flags, []} = erlang:trace_info(Port, flags),\n\
+             NewCount = erlang:trace(new, true, [procs, ports]),\n\
+             0 = NewCount,\n\
+             NewProcsCount = erlang:trace(new_processes, false, [procs]),\n\
+             0 = NewProcsCount,\n\
+             NewPortsCount = erlang:trace(new_ports, false, [ports]),\n\
+             0 = NewPortsCount,\n\
+             BadargPort1 = try erlang:trace(ports, true, [call]) catch error:badarg -> ok end,\n\
+             ok = BadargPort1,\n\
+             BadargPort2 = try erlang:trace(existing_ports, true, [procs]) catch error:badarg -> ok end,\n\
+             ok = BadargPort2,\n\
+             BadargPort3 = try erlang:trace(new_ports, true, [set_on_spawn]) catch error:badarg -> ok end,\n\
+             ok = BadargPort3,\n\
+             S = erts_internal:trace_session_create(bulk_test_session, Self, []),\n\
+             SPortCount = erts_internal:trace(S, ports, true, [ports]),\n\
+             true = is_integer(SPortCount) andalso (SPortCount >= 1),\n\
+             SExistPortCount = erts_internal:trace(S, existing_ports, false, [ports]),\n\
+             true = is_integer(SExistPortCount) andalso (SExistPortCount >= 1),\n\
+             SNewPortCount = erts_internal:trace(S, new_ports, true, [ports]),\n\
+             0 = SNewPortCount,\n\
+             true = erts_internal:trace_session_destroy(S),\n\
+             erlang:port_close(Port),\n\
+             ok.\n",
+    );
+    let result = drive_caller(&dir, "bulk_trace_test");
+    assert_eq!(result, Term::Atom(erly_symbols::Atom::known("ok")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `erlang:system_info/1` pure, VM-configuration, and platform keys (F-0003 Step 1).
 /// Verifies newly wired keys match pinned OTP 29 semantics:
 /// - `compat_rel` -> integer (29)

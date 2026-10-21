@@ -5987,10 +5987,13 @@ impl Scheduler {
                         let _ = owner.acknowledge(&request);
                     }
                     if let Some(owner) = &mut self.trace_lifecycle_owner {
-                        match self
-                            .kernel
-                            .advance_exclusive_trace_process_visits(owner, &request, 32, live_ports)
-                        {
+                        match self.kernel.advance_exclusive_trace_process_visits(
+                            owner,
+                            &request,
+                            32,
+                            live_ports,
+                            Some(&self.io.port_table),
+                        ) {
                             Ok(Ok(_)) => {}
                             Ok(Err(incident)) => {
                                 let _ = owner.fail_process_visit(&request);

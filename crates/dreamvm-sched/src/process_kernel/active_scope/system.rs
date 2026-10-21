@@ -1582,6 +1582,118 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
+    fn settle_running_selected_procs(
+        &mut self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let obs = heap_scope.observation();
+        let active_live_words = obs.young_len + obs.old_len;
+        let local_snapshots = self
+            .context
+            .process_snapshots_with_active_heap(Some(active_live_words));
+
+        let Some(router) = self.query_router else {
+            let mut snapshots = local_snapshots;
+            snapshots.sort_by_key(|snap| pid_sort_key(&snap.pid));
+            snapshots.dedup_by(|a, b| a.pid == b.pid);
+            let future: dreamvm_error::TrapFuture = Box::pin(async move {
+                dreamvm_error::TrapCompletion::Resume(Box::new(SelectedProcsResumeRecipe {
+                    snapshots: Some(snapshots),
+                }))
+            });
+            return Ok(RunningSelectedProcessBifSettlement::Trap {
+                call,
+                future,
+                publication: None,
+            });
+        };
+
+        let Some(vm) = self.vm_registries else {
+            return Err(Failure::Dispatch);
+        };
+        let count = vm
+            .total_schedulers
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if count <= 1
+            || router.senders.len() != count
+            || router.notifies.len() != count
+            || router.home >= count
+        {
+            let mut snapshots = local_snapshots;
+            snapshots.sort_by_key(|snap| pid_sort_key(&snap.pid));
+            snapshots.dedup_by(|a, b| a.pid == b.pid);
+            let future: dreamvm_error::TrapFuture = Box::pin(async move {
+                dreamvm_error::TrapCompletion::Resume(Box::new(SelectedProcsResumeRecipe {
+                    snapshots: Some(snapshots),
+                }))
+            });
+            return Ok(RunningSelectedProcessBifSettlement::Trap {
+                call,
+                future,
+                publication: None,
+            });
+        }
+
+        let mut requests = Vec::new();
+        let mut waits = Vec::new();
+        requests
+            .try_reserve_exact(count - 1)
+            .map_err(|_| Failure::HolderAllocation)?;
+        waits
+            .try_reserve_exact(count - 1)
+            .map_err(|_| Failure::HolderAllocation)?;
+        for home in 0..count {
+            if home == router.home {
+                continue;
+            }
+            let (reply, wait) = tokio::sync::oneshot::channel();
+            requests.push((
+                router.senders[home].clone(),
+                router.notifies[home].clone(),
+                SubstrateQuery::ProcessSnapshots {
+                    domain: self.context.state.identity_domain().clone(),
+                    home,
+                    reply: reply.into(),
+                },
+            ));
+            waits.push((home, wait));
+        }
+        let containment = self.prepare_running_process_bif_postpublication_containment()?;
+        let future: dreamvm_error::TrapFuture = Box::pin(async move {
+            let mut all_snapshots = local_snapshots;
+            for (home, wait) in waits {
+                match wait.await {
+                    Ok(Some((observed, remote_snapshots))) if observed == home => {
+                        all_snapshots.extend(remote_snapshots);
+                    }
+                    _ => {}
+                }
+            }
+            all_snapshots.sort_by_key(|snap| pid_sort_key(&snap.pid));
+            all_snapshots.dedup_by(|a, b| a.pid == b.pid);
+            dreamvm_error::TrapCompletion::Resume(Box::new(SelectedProcsResumeRecipe {
+                snapshots: Some(all_snapshots),
+            }))
+        });
+        Ok(RunningSelectedProcessBifSettlement::Trap {
+            call,
+            future,
+            publication: Some(PreparedSelectedProcessBifPublication {
+                effect: PreparedSelectedProcessBifEffect {
+                    request: None,
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: Some(PreparedSelectedProcessBifRelationship::Procs { requests }),
+                },
+                containment,
+            }),
+        })
+    }
+
     /// Admit the complete scalar owner fanout before trapping and publication.
     #[allow(
         clippy::too_many_arguments,
@@ -1968,6 +2080,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if matches!(query, Query::AllocatedAreas) {
             return self.settle_running_selected_allocated_areas(heap_scope, call);
         }
+        if matches!(query, Query::Procs) {
+            return self.settle_running_selected_procs(heap_scope, call);
+        }
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
         if matches!(
             query,
@@ -2063,11 +2178,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ),
             _ => None,
         };
-        let procs_bytes = if matches!(query, Query::Procs) {
-            Some(build_procs_binary(&self.context.process_snapshots()))
-        } else {
-            None
-        };
         let loaded_bytes = if matches!(query, Query::Loaded) {
             let snapshots = self
                 .code_server
@@ -2087,7 +2197,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
-                Query::AllocatedAreas => unreachable!("allocated areas retains its owner fanout"),
+                Query::AllocatedAreas | Query::Procs => {
+                    unreachable!("allocated areas and procs retain their owner fanout")
+                }
                 Query::OsMonotonicTimeSource | Query::OsSystemTimeSource => {
                     let source =
                         host_source.expect("source metadata was qualified before building");
@@ -2368,9 +2480,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     let tag = builder.atom(erly_symbols::Atom::known("sequential_tracer"))?;
                     builder.tuple(&[tag, tracer_term])?
                 }
-                Query::Procs => builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(
-                    procs_bytes.expect("procs bytes captured"),
-                ))?,
                 Query::Loaded => builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(
                     loaded_bytes.expect("loaded bytes captured"),
                 ))?,
@@ -4036,7 +4145,16 @@ fn format_atom_ptt(name: &str) -> String {
     out
 }
 
-fn build_procs_binary(snapshots: &[dreamvm_process::ProcessSnapshot]) -> Vec<u8> {
+fn pid_sort_key(pid: &str) -> (u32, u32, u32) {
+    let trimmed = pid.trim_matches(|c| c == '<' || c == '>');
+    let mut parts = trimmed.split('.');
+    let a: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let b: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let c: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (a, b, c)
+}
+
+pub(crate) fn build_procs_binary(snapshots: &[dreamvm_process::ProcessSnapshot]) -> Vec<u8> {
     use std::io::Write;
     let mut buf: Vec<u8> = Vec::with_capacity(snapshots.len() * 256);
     for snap in snapshots {

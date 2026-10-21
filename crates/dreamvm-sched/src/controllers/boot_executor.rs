@@ -887,13 +887,8 @@ pub enum BootWaiter {
     Autoload,
     /// The caller's on-drain hook was still reporting progress.
     IdleHook,
-    /// A hosted Rust service could still queue a reply through host ingress.
-    ///
-    /// This is a CAPABILITY latch (`external_ingress_active` is set once and
-    /// never cleared, and a native driver stays installed), not evidence that a
-    /// host is mid-reply. It is tested ahead of the trap, port, and timer
-    /// branches, so on a booted node it answers for waiters it knows nothing
-    /// about; see the queued reordering note in this module's tests.
+    /// A hosted Rust service could still queue a reply through host ingress,
+    /// or a process is waiting on an external host condition.
     HostedIngress,
     /// Selected callback or trace-delivery work retained a bounded next step.
     SelectedContinuation,
@@ -906,6 +901,8 @@ pub enum BootWaiter {
     /// A waiting process held an unconsumed message and was repeatedly woken
     /// without consuming it.
     StuckWaiter,
+    /// An armed process timer was pending.
+    ProcessTimer,
     /// Nothing could wake the target: no autoload, trap, port, timer, sibling,
     /// or host ingress remained.
     Quiescent,
@@ -924,9 +921,217 @@ impl BootWaiter {
             Self::TrapCompletion => "an async-I/O trap completion",
             Self::OpenPort => "an open port",
             Self::StuckWaiter => "a waiting process that never consumed its message",
+            Self::ProcessTimer => "an armed process timer",
             Self::Quiescent => "nothing (the node was quiescent)",
         }
     }
+}
+
+/// Poll interval the deadline-sleep is capped to while a socket delivery is
+/// registered, so an in-flight `{tcp,..}`/`{ssl,..}` payload is re-checked
+/// promptly rather than stranded behind a far-off `receive...after` timer.
+/// Matches the `park_for_io(10)` idle-poll idiom used by the main scheduler
+/// loop in `Scheduler::run`/`run_entry`.
+const SOCKET_POLL_INTERVAL_MS: u64 = 10;
+/// Cross-scheduler work has a separate wall-clock budget because a sibling
+/// may legitimately compute while this scheduler's target is parked. The
+/// park wakes as soon as a result arrives.
+const MSCHEDULER_WAIT_BUDGET_MS: u64 = 600_000;
+const MSCHEDULER_POLL_INTERVAL_MS: u64 = 10;
+
+/// How the boot driver should park the thread before the next drain retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootDrainPark {
+    /// `park_idle(ms)`
+    Sleep(u64),
+    /// `scheduler.park_for_io_public(ms)`
+    Io(u64),
+    /// `park_scheduler_idle(scheduler, ms)`
+    IdleWake(u64),
+}
+
+/// Which timeout budget a drain retry charges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootDrainBudget {
+    /// Do not increment `retries` or `ms_waits` (e.g. idle hook made immediate progress,
+    /// or a future process timer deadline is still ahead).
+    Uncharged,
+    /// Legitimate external node/peer wait (`boot_external_wait_pending`); resets `ms_waits = 0`
+    /// and only checks wall-clock `deadline` if one was configured.
+    ExternalWait,
+    /// Standard retry (`retries += 1`, bounded by `MAX_RETRIES` or `deadline`).
+    Retry { reset_ms_waits: bool },
+    /// Multi-scheduler sibling wait (`ms_waits += 1`, bounded by `MSCHEDULER_WAIT_BUDGET_MS` or `deadline`).
+    SiblingWait,
+}
+
+/// Outcome of inspecting a drained scheduler for unresolved external conditions.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BootDrainDisposition {
+    /// Recoverable stuck waiters were found (`init:boot` barrier or linked wait); wake them with `ok`.
+    WakeStuck(Vec<dreamvm_term::Pid>),
+    /// At least one unresolved external condition can still wake the computation.
+    Wait {
+        waiter: BootWaiter,
+        park: BootDrainPark,
+        budget: BootDrainBudget,
+    },
+    /// No external condition can wake any resident process and `target` has not exited.
+    Quiescent,
+}
+
+/// Inspect a drained scheduler for unresolved external conditions.
+pub(crate) fn classify_boot_drain(
+    scheduler: &mut Scheduler,
+    target: &dreamvm_term::Pid,
+    observed_node_waiter: &mut Option<dreamvm_term::Pid>,
+    idle_hook_progressed: bool,
+) -> BootDrainDisposition {
+    if scheduler.has_active_autoload() {
+        return BootDrainDisposition::Wait {
+            waiter: BootWaiter::Autoload,
+            park: BootDrainPark::Sleep(1),
+            budget: BootDrainBudget::Retry {
+                reset_ms_waits: false,
+            },
+        };
+    }
+
+    if idle_hook_progressed {
+        return BootDrainDisposition::Wait {
+            waiter: BootWaiter::IdleHook,
+            park: BootDrainPark::Sleep(1),
+            budget: BootDrainBudget::Uncharged,
+        };
+    }
+
+    if scheduler.owner_transfer_pending() {
+        return BootDrainDisposition::Wait {
+            waiter: BootWaiter::SelectedContinuation,
+            park: BootDrainPark::Io(10),
+            budget: BootDrainBudget::Retry {
+                reset_ms_waits: true,
+            },
+        };
+    }
+
+    if scheduler.selected_native_continuation_pending() {
+        return BootDrainDisposition::Wait {
+            waiter: BootWaiter::SelectedContinuation,
+            park: BootDrainPark::Io(1),
+            budget: BootDrainBudget::Retry {
+                reset_ms_waits: true,
+            },
+        };
+    }
+
+    let hosted_io = scheduler.hosted_ingress_may_complete();
+    let external_wait = hosted_io && scheduler.boot_external_wait_pending(observed_node_waiter);
+    if external_wait {
+        return BootDrainDisposition::Wait {
+            waiter: BootWaiter::HostedIngress,
+            park: BootDrainPark::Io(1),
+            budget: BootDrainBudget::ExternalWait,
+        };
+    }
+
+    let has_trap_waiting = scheduler.has_trap_waiting_resident();
+    let sibling_may_compute = scheduler.sibling_may_compute_for(target);
+
+    if has_trap_waiting {
+        if sibling_may_compute {
+            return BootDrainDisposition::Wait {
+                waiter: BootWaiter::SiblingScheduler,
+                park: BootDrainPark::Io(1),
+                budget: BootDrainBudget::SiblingWait,
+            };
+        } else {
+            return BootDrainDisposition::Wait {
+                waiter: BootWaiter::TrapCompletion,
+                park: BootDrainPark::Io(1),
+                budget: BootDrainBudget::Retry {
+                    reset_ms_waits: false,
+                },
+            };
+        }
+    }
+
+    if sibling_may_compute {
+        let next_timer_deadline = scheduler.next_process_timer_deadline();
+        let poll_interval = if let Some(deadline) = next_timer_deadline {
+            let now = dreamvm_timer::now_ms();
+            if deadline > now {
+                (deadline - now).min(MSCHEDULER_POLL_INTERVAL_MS)
+            } else {
+                0
+            }
+        } else {
+            MSCHEDULER_POLL_INTERVAL_MS
+        };
+        let park = if hosted_io {
+            BootDrainPark::Io(1)
+        } else {
+            BootDrainPark::IdleWake(poll_interval)
+        };
+        return BootDrainDisposition::Wait {
+            waiter: BootWaiter::SiblingScheduler,
+            park,
+            budget: BootDrainBudget::SiblingWait,
+        };
+    }
+
+    if !scheduler.port_table_mut().is_empty() {
+        let park = if hosted_io {
+            BootDrainPark::Io(1)
+        } else {
+            BootDrainPark::Sleep(1)
+        };
+        return BootDrainDisposition::Wait {
+            waiter: BootWaiter::OpenPort,
+            park,
+            budget: BootDrainBudget::Retry {
+                reset_ms_waits: false,
+            },
+        };
+    }
+
+    if hosted_io {
+        return BootDrainDisposition::Wait {
+            waiter: BootWaiter::HostedIngress,
+            park: BootDrainPark::Io(1),
+            budget: BootDrainBudget::Retry {
+                reset_ms_waits: true,
+            },
+        };
+    }
+
+    if let Some(deadline) = scheduler.next_process_timer_deadline() {
+        let now = dreamvm_timer::now_ms();
+        if deadline > now {
+            let mut wait_ms = (deadline - now).min(60_000);
+            if scheduler.socket_delivery_registry().registration_count() > 0 {
+                wait_ms = wait_ms.min(SOCKET_POLL_INTERVAL_MS);
+            }
+            return BootDrainDisposition::Wait {
+                waiter: BootWaiter::ProcessTimer,
+                park: BootDrainPark::IdleWake(wait_ms),
+                budget: BootDrainBudget::Uncharged,
+            };
+        } else {
+            return BootDrainDisposition::Wait {
+                waiter: BootWaiter::ProcessTimer,
+                park: BootDrainPark::Sleep(0),
+                budget: BootDrainBudget::Uncharged,
+            };
+        }
+    }
+
+    let stuck_waiters = scheduler.recoverable_stuck_waiters();
+    if !stuck_waiters.is_empty() {
+        return BootDrainDisposition::WakeStuck(stuck_waiters);
+    }
+
+    BootDrainDisposition::Quiescent
 }
 
 /// Outcome of [`drive_until_exit`].
@@ -1036,17 +1241,6 @@ fn drive_until_exit(
     mut progress_hook: Option<&mut BootProgressHook<'_>>,
 ) -> DriveOutcome {
     let mut scheduler = scheduler.drive_context();
-    // Poll interval the deadline-sleep is capped to while a socket delivery is
-    // registered, so an in-flight `{tcp,..}`/`{ssl,..}` payload is re-checked
-    // promptly rather than stranded behind a far-off `receive...after` timer.
-    // Matches the `park_for_io(10)` idle-poll idiom used by the main scheduler
-    // loop in `Scheduler::run`/`run_entry`.
-    const SOCKET_POLL_INTERVAL_MS: u64 = 10;
-    // Cross-scheduler work has a separate wall-clock budget because a sibling
-    // may legitimately compute while this scheduler's target is parked. The
-    // park wakes as soon as a result arrives.
-    const MSCHEDULER_WAIT_BUDGET_MS: u64 = 600_000;
-    const MSCHEDULER_POLL_INTERVAL_MS: u64 = 10;
     let mut mscheduler_wait_ms_total: u64 = 0;
     let mut retry_sleep_ms_total: u64 = 0;
     let mut observed_node_waiter = None;
@@ -1114,280 +1308,92 @@ fn drive_until_exit(
                 return DriveOutcome::HaltRequested(code);
             }
             RunResult::Drained => {
-                // Every terminal snapshot below runs after `run_one` returned
-                // and while this drive loop still holds the scheduler's sole
-                // mutable borrow. No local slot can execute while the owned
-                // resident facts and Store-backed Task diagnostics are captured.
-                // A module-miss caller parks while code-path I/O, parsing, and
-                // lowering run off-thread. The typed completion is applied by
-                // the next `run_one`; an empty run queue during that interval
-                // is pending work, not a wedged boot driver.
-                if scheduler.has_active_autoload() {
-                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler.scheduler_mut(), BootWaiter::Autoload);
-                    }
-                    retry_sleep_ms_total += park_idle(1);
-                    continue;
-                }
-                // Give the caller first chance to service out-of-band work such
-                // as an on-demand `net_kernel:start`. This precedes the
-                // cross-scheduler wait so the hook still runs when sibling
-                // schedulers are present.
-                if let Some(hook) = idle_hook.as_deref_mut()
-                    && hook(scheduler.scheduler_mut())
-                {
-                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler.scheduler_mut(), BootWaiter::IdleHook);
-                    }
-                    retry_sleep_ms_total += park_idle(1);
-                    continue;
-                }
-                // A trace-delivered barrier and its marker can retain local
-                // work after every BEAM process parks. Advance its existing
-                // queues/stages before a distant receive timeout, and give an
-                // allocation refusal the same bounded notify-aware retry as
-                // selected host continuations.
-                if scheduler.owner_transfer_pending() {
-                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler.scheduler_mut(), BootWaiter::SelectedContinuation);
-                    }
-                    scheduler.park_for_io_public(10);
-                    retry_sleep_ms_total += 10;
-                    continue;
-                }
-                if scheduler.selected_native_continuation_pending() {
-                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler.scheduler_mut(), BootWaiter::SelectedContinuation);
-                    }
-                    scheduler.park_for_io_public(1);
-                    retry_sleep_ms_total += 1;
-                    continue;
-                }
-                // A hosted Rust service receives its mailbox message on a
-                // Tokio task and queues the reply through host ingress. The
-                // local run queue can therefore drain while the boot driver is
-                // legitimately waiting for that callback. Park on the same
-                // ingress notify as the main run loop, then poll `run_one`
-                // again so the queued reply is applied before timers or wedge
-                // detection take over.
-                if scheduler.hosted_ingress_may_complete() {
-                    if retry_sleep_ms_total >= retry_sleep_budget_ms
-                        && !scheduler
-                            .scheduler_mut()
-                            .boot_external_wait_pending(&mut observed_node_waiter)
-                    {
-                        return wedged(scheduler.scheduler_mut(), BootWaiter::HostedIngress);
-                    }
-                    scheduler.park_for_io_public(1);
-                    // Keep the short ingress park. A concrete external wait
-                    // does not restart the idle streak or choose another arm.
-                    retry_sleep_ms_total = retry_sleep_ms_total
-                        .saturating_add(1)
-                        .min(retry_sleep_budget_ms);
-                    continue;
-                }
-                // When the run queue is empty, check whether any processes are
-                // `TrapWaiting` (parked on a `NativeOutcome::Trap` async I/O BIF).
-                // If so, sleep briefly to let the tokio blocking thread
-                // complete and then retry -- `resume_completed_traps` fires
-                // at the top of the next `run_one` call and wakes the process.
-                //
-                // Without this retry a boot script that does async file I/O
-                // (e.g. `dets:open_file`) wedges: all processes wait on the
-                // trap result; Store lanes are empty; `Drained` exits the loop
-                // before tokio delivers the result.
-                //
-                // A 1 ms sleep is sufficient: `spawn_blocking` tasks on local
-                // SSDs complete in microseconds; the sleep just yields the
-                // thread so the tokio thread-pool can do its work.
-                let has_trap_waiting = scheduler.has_trap_waiting_resident();
-                // A sibling scheduler may still be computing while this run
-                // queue is empty and the target waits for its result. That wait
-                // gets its own, much larger budget, because a sibling may
-                // legitimately compute for minutes where a local retry loop
-                // should give up in seconds.
-                //
-                // It must not, however, decide the SLEEP LENGTH when a local
-                // trap is outstanding. `has_cross_sched_outbox` is a static
-                // capability check -- true on any multi-scheduler VM -- not
-                // evidence that a sibling is actually working, and this branch
-                // used to run first and park the full 10 ms poll interval. A
-                // trap completing on a blocking worker had no way to shorten
-                // that: `park_idle` is `thread::park_timeout`, and only the
-                // socket-delivery registry registers an `unpark` callback, so
-                // the completion waited out the interval. Every code-server
-                // round trip on an otherwise-idle VM therefore cost 10 ms, and
-                // `code:ensure_loaded/1` -- two round trips -- cost 20 ms
-                // against OTP's 5 microseconds. Elixir calls it on every
-                // `inspect/1` whose protocol is not consolidated, which is what
-                // made it visible: a `base_test` case doing it a few thousand
-                // times ran past ExUnit's 60-second timeout.
-                //
-                // So: a local trap picks the short interval and the sibling wait
-                // keeps its generous budget when both apply.
-                let sibling_may_compute = scheduler.sibling_may_compute_for(target);
-                if has_trap_waiting {
-                    if sibling_may_compute {
-                        if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
-                            return wedged(scheduler.scheduler_mut(), BootWaiter::SiblingScheduler);
-                        }
-                        mscheduler_wait_ms_total += 1;
-                    } else {
+                let idle_hook_progressed = if !scheduler.has_active_autoload() {
+                    idle_hook
+                        .as_deref_mut()
+                        .is_some_and(|hook| hook(scheduler.scheduler_mut()))
+                } else {
+                    false
+                };
+
+                match classify_boot_drain(
+                    scheduler.scheduler_mut(),
+                    target,
+                    &mut observed_node_waiter,
+                    idle_hook_progressed,
+                ) {
+                    BootDrainDisposition::WakeStuck(stuck_waiters) => {
                         if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                            return wedged(scheduler.scheduler_mut(), BootWaiter::TrapCompletion);
+                            return wedged(scheduler.scheduler_mut(), BootWaiter::StuckWaiter);
+                        }
+                        for pid in stuck_waiters {
+                            scheduler.queue_resident_wakeup(pid);
                         }
                         retry_sleep_ms_total += 1;
-                    }
-                    // `park_for_io` rather than `park_idle`: the completion of
-                    // a trap is an EVENT, and its producers already poke the
-                    // notifies this park selects on -- `sched_inbox_notify` for
-                    // a code-service reply, `socket_delivery_notify` for
-                    // `trap_io`. `park_idle` is `thread::park_timeout`, which
-                    // none of them can shorten, so it turns an event into a
-                    // poll and charges every trap the full interval. The
-                    // hosted-ingress branch above already parks this way inside
-                    // this same loop, so the "cannot nest an async runtime"
-                    // caveat on `park_idle` does not apply: `park_for_io`
-                    // checks the runtime flavor itself and falls back when
-                    // there is no multi-thread runtime to block on.
-                    //
-                    // The 1 ms cap stays as the backstop for a producer that
-                    // pokes nothing. The budget is charged 1 per trip, which is
-                    // exactly what `park_idle(1)` charged, so the accounting is
-                    // unchanged -- but the trips can now be faster than a
-                    // millisecond, which means the budget bounds fruitless
-                    // ITERATIONS rather than strictly wall time. Reaching it
-                    // still takes tens of thousands of wakes that each carried a
-                    // real producer's poke and still left the queue drained, and
-                    // a wedge report is the right answer to that.
-                    scheduler.park_for_io_public(1);
-                    continue;
-                }
-                if sibling_may_compute {
-                    let next_timer_deadline = scheduler.next_process_timer_deadline();
-                    if !scheduler.port_table_mut().is_empty() || next_timer_deadline.is_some() {
-                        mscheduler_wait_ms_total = 0;
-                    }
-                    if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
-                        return wedged(scheduler.scheduler_mut(), BootWaiter::SiblingScheduler);
-                    }
-                    let poll_interval = if let Some(deadline) = next_timer_deadline {
-                        let now = dreamvm_timer::now_ms();
-                        if deadline > now {
-                            (deadline - now).min(MSCHEDULER_POLL_INTERVAL_MS)
-                        } else {
-                            0
-                        }
-                    } else {
-                        MSCHEDULER_POLL_INTERVAL_MS
-                    };
-                    if poll_interval == 0 {
                         continue;
                     }
-                    // The thing this branch waits for is produced by ANOTHER
-                    // THREAD: a sibling scheduler routes a delivery signal
-                    // into this scheduler's inbox and pokes
-                    // `sched_inbox_notify`. `park_idle` cannot hear that poke,
-                    // so every cross-scheduler signal aimed at a process this
-                    // driver is waiting on cost the full poll interval --
-                    // killing 5 000 parked processes one at a time spent
-                    // ~10 ms per kill that crossed a scheduler, against OTP's
-                    // few microseconds. `park_scheduler_idle` parks on the
-                    // notify instead, keeping the interval as the backstop.
-                    mscheduler_wait_ms_total +=
-                        park_scheduler_idle(scheduler.scheduler_mut(), poll_interval);
-                    continue;
-                }
-                // When the run queue drains while a
-                // `{spawn, Cmd}` / `{spawn_executable, Path}` port is open, the
-                // owner is typically parked in a `receive` waiting for the port's
-                // `{data, _}` / `eof` / `{exit_status, _}` messages. Those are
-                // produced on a tokio reader thread and pushed into the port
-                // table asynchronously; `run_one` drains them into the owner's
-                // mailbox (`deliver_async_io_messages`) at the top of its next
-                // call, but only after the loop runs again. Treat an open port as
-                // possible in-flight work and retry within the idle budget. This
-                // covers the blocking port receives used by `os:cmd/1`,
-                // `rebar_utils:sh/2`, and Common Test's `test_server`.
-                if !scheduler.port_table_mut().is_empty() {
-                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler.scheduler_mut(), BootWaiter::OpenPort);
+                    BootDrainDisposition::Quiescent => {
+                        return wedged(scheduler.scheduler_mut(), BootWaiter::Quiescent);
                     }
-                    retry_sleep_ms_total += park_idle(1);
-                    continue;
-                }
-                // If a `receive ... after T` timer is pending,
-                // sleep until the nearest deadline and loop so `run_one`'s
-                // `expire_timers` fires the timer and wakes the parked process.
-                //
-                // This mirrors `Scheduler::run()` and `run_entry()` which both call
-                // `park_until_next_timer()` on `Drained` before surfacing the
-                // idle result. `park_until_next_timer` is private to `Scheduler`;
-                // replicate the essential logic (sleep + loop) inline here.
-                //
-                // The nap is NOT charged against `retry_sleep_budget_ms`. That
-                // budget is documented as how long the loop may sit on a drained
-                // queue "without the node moving", and a pending deadline is
-                // precisely the node scheduled to move: `expire_timers` fires it
-                // and its owner runs. Charging it made every boot-eval that slept
-                // longer than the budget report a wedge --
-                // `erl -noshell -eval 'timer:sleep(35000)'` was a false wedge
-                // where OTP simply sleeps. A `receive ... after infinity` leaves
-                // no deadline at all and still falls through to the quiescent
-                // wedge below, so nothing here removes the unwakeable-receive
-                // report.
-                if let Some(deadline) = scheduler.next_process_timer_deadline() {
-                    let now = dreamvm_timer::now_ms();
-                    if deadline > now {
-                        let mut wait_ms = (deadline - now).min(60_000);
-                        // Socket-delivery liveness: a `{tcp,..}`/`{ssl,..}` payload
-                        // can land in `socket_delivery_registry` between this drain
-                        // and the timer deadline. `run_one` re-drains the registry
-                        // and wakes the owner at the top of the next iteration, but
-                        // only once we loop back -- so when a registration is in
-                        // flight, cap the nap to a short poll interval instead of
-                        // sleeping all the way to a far-off `receive...after`
-                        // deadline (which would strand the payload until that timer
-                        // fired, or forever). No registrations: keep the full
-                        // deadline sleep so the common idle case does not busy-poll.
-                        // 10 ms matches the crate's `park_for_io(10)` idle-poll
-                        // idiom in `Scheduler::run`/`run_entry`.
-                        if scheduler.socket_delivery_registry().registration_count() > 0 {
-                            wait_ms = wait_ms.min(SOCKET_POLL_INTERVAL_MS);
+                    BootDrainDisposition::Wait {
+                        waiter,
+                        park,
+                        budget,
+                    } => {
+                        match budget {
+                            BootDrainBudget::Uncharged => {}
+                            BootDrainBudget::ExternalWait => {
+                                mscheduler_wait_ms_total = 0;
+                                retry_sleep_ms_total = retry_sleep_ms_total
+                                    .saturating_add(1)
+                                    .min(retry_sleep_budget_ms);
+                            }
+                            BootDrainBudget::Retry { reset_ms_waits } => {
+                                if reset_ms_waits {
+                                    mscheduler_wait_ms_total = 0;
+                                }
+                                if retry_sleep_ms_total >= retry_sleep_budget_ms {
+                                    return wedged(scheduler.scheduler_mut(), waiter);
+                                }
+                            }
+                            BootDrainBudget::SiblingWait => {
+                                let next_timer_deadline =
+                                    scheduler.next_process_timer_deadline();
+                                if !scheduler.port_table_mut().is_empty()
+                                    || next_timer_deadline.is_some()
+                                {
+                                    mscheduler_wait_ms_total = 0;
+                                }
+                                if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
+                                    return wedged(scheduler.scheduler_mut(), waiter);
+                                }
+                            }
                         }
-                        // A barrier completion can arrive after the pending
-                        // work check. Its canonical ingress notify must wake
-                        // this timer wait, as it wakes the ordinary driver.
-                        park_scheduler_idle(scheduler.scheduler_mut(), wait_ms);
+                        let elapsed = match park {
+                            BootDrainPark::Sleep(0)
+                            | BootDrainPark::Io(0)
+                            | BootDrainPark::IdleWake(0) => 0,
+                            BootDrainPark::Sleep(ms) => park_idle(ms),
+                            BootDrainPark::Io(ms) => {
+                                scheduler.park_for_io_public(ms);
+                                ms
+                            }
+                            BootDrainPark::IdleWake(ms) => {
+                                park_scheduler_idle(scheduler.scheduler_mut(), ms)
+                            }
+                        };
+                        match budget {
+                            BootDrainBudget::Uncharged | BootDrainBudget::ExternalWait => {}
+                            BootDrainBudget::Retry { .. } => {
+                                retry_sleep_ms_total += elapsed;
+                            }
+                            BootDrainBudget::SiblingWait => {
+                                mscheduler_wait_ms_total += elapsed;
+                            }
+                        }
+                        continue;
                     }
-                    continue;
                 }
-                // Enforce the process-status invariant that a waiting process
-                // with a pending mailbox message is runnable. This can occur at
-                // the receive-cursor boundary when delivery and parking cross.
-                //
-                // Push every such process onto `pending_wakeups`; the next
-                // `run_one`'s `drain_resident_signal_wakeups` flips it from
-                // `Waiting` to `Runnable`. Charge the retry budget so a process
-                // that repeatedly parks without consuming its message cannot
-                // spin forever.
-                let stuck_waiters = scheduler.recoverable_stuck_waiters();
-                if !stuck_waiters.is_empty() {
-                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler.scheduler_mut(), BootWaiter::StuckWaiter);
-                    }
-                    for pid in stuck_waiters {
-                        scheduler.queue_resident_wakeup(pid);
-                    }
-                    // No sleep needed -- the wakeup is local and immediate; the
-                    // next `run_one` drains `pending_wakeups` at slot entry. Spend
-                    // a small slice of the retry budget so a wakeup that does not
-                    // make progress (the process re-parks `Waiting` with the same
-                    // unconsumed message) cannot spin forever.
-                    retry_sleep_ms_total += 1;
-                    continue;
-                }
-                return wedged(scheduler.scheduler_mut(), BootWaiter::Quiescent);
             }
             // Yielded / Waiting / other process's Exited|Exception -- keep
             // driving.
@@ -3410,5 +3416,85 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_boot_drain_attributes_specific_waiter_when_hosted_ingress_latched() {
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new())
+            .expect("qualified test VM clock");
+        sched
+            .kernel
+            .claim_resident_home()
+            .expect("claim resident home");
+        latch_hosted_ingress(&mut sched);
+        assert!(sched.hosted_ingress_may_complete());
+
+        let target = sched.test_admit_resident(SpawnOpts::default());
+        let mut observed_node_waiter = None;
+
+        // 1. Unwakeable resident with no trap, sibling, or port classifies as HostedIngress.
+        let disposition = classify_boot_drain(&mut sched, &target, &mut observed_node_waiter, false);
+        assert_eq!(
+            disposition,
+            BootDrainDisposition::Wait {
+                waiter: BootWaiter::HostedIngress,
+                park: BootDrainPark::Io(1),
+                budget: BootDrainBudget::Retry {
+                    reset_ms_waits: true,
+                },
+            }
+        );
+
+        // 2. Resident in TrapWaiting classifies as TrapCompletion with BootDrainPark::Io(1).
+        let trap_pid = sched.test_admit_resident(SpawnOpts::default());
+        sched
+            .test_with_resident_mut_rescheduled(&trap_pid, |process| {
+                process.status = ProcessStatus::TrapWaiting;
+            })
+            .expect("target resident exists");
+        assert!(sched.has_trap_waiting_resident());
+
+        let disposition = classify_boot_drain(&mut sched, &target, &mut observed_node_waiter, false);
+        assert_eq!(
+            disposition,
+            BootDrainDisposition::Wait {
+                waiter: BootWaiter::TrapCompletion,
+                park: BootDrainPark::Io(1),
+                budget: BootDrainBudget::Retry {
+                    reset_ms_waits: false,
+                },
+            }
+        );
+
+        // Clean up trap resident back to normal
+        sched
+            .test_with_resident_mut_rescheduled(&trap_pid, |process| {
+                process.status = ProcessStatus::Exited;
+            })
+            .expect("target resident exists");
+        assert!(!sched.has_trap_waiting_resident());
+
+        // 3. Open port in port_table_mut() classifies as OpenPort with BootDrainPark::Io(1).
+        let owner = sched
+            .vm_identity_domain()
+            .mint_pid(1, 0)
+            .expect("owner pid");
+        sched
+            .port_table_mut()
+            .register_ram_file(true, owner)
+            .expect("open ram file port");
+        assert!(!sched.port_table_mut().is_empty());
+
+        let disposition = classify_boot_drain(&mut sched, &target, &mut observed_node_waiter, false);
+        assert_eq!(
+            disposition,
+            BootDrainDisposition::Wait {
+                waiter: BootWaiter::OpenPort,
+                park: BootDrainPark::Io(1),
+                budget: BootDrainBudget::Retry {
+                    reset_ms_waits: false,
+                },
+            }
+        );
     }
 }

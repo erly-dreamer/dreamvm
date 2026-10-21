@@ -37,6 +37,13 @@ pub(crate) enum PreparedSelectedProcessBifRelationship {
             SubstrateQuery,
         )>,
     },
+    Procs {
+        requests: Vec<(
+            SubstrateQuerySender,
+            Arc<tokio::sync::Notify>,
+            SubstrateQuery,
+        )>,
+    },
     NativeInfo {
         requests: Vec<dreamvm_process::PreparedResidentSignalDelivery>,
     },

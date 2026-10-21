@@ -214,8 +214,11 @@ defaults intact, while disabling `all` clears the selected future flags too.
 An empty flag list affects no process. Destroy the session when finished with
 `trace:session_destroy(Session)`.
 
-These process selectors do not establish support for Port-domain bulk enable
-or legacy `erlang:trace(all, true, Flags)`.
+Bulk selectors configure processes and ports across all scheduler homes:
+- In `trace:process/4`, `existing` alters current processes and `all` also sets defaults for future processes.
+- In `trace:port/4`, `existing` alters current ports and `all` sets defaults for future ports (validating against port-tracee flags like `ports`, `send`, and `receive`).
+- In legacy `erlang:trace/3`, `processes`, `existing_processes`, `ports`, and `existing_ports` configure the corresponding domain; `all` and `existing` configure both processes and ports, returning the combined count of affected entities.
+- Future-only targets `new`, `new_processes`, and `new_ports` update defaults for subsequent process spawns or port creations.
 
 To remove an exact Port's current legacy trace association, clear all its flags:
 
@@ -225,9 +228,7 @@ To remove an exact Port's current legacy trace association, clear all its flags:
 ```
 
 Use `trace:port(Session, Port, false, [all])` to clear a session association.
-The Port stays open and usable. This removal accepts recognized flags without
-enabling their event classes; exact Port `receive` and `running_ports` enable
-remain unsupported.
+The Port stays open and usable.
 
 `recon` and `redbug` are community packages rather than OTP applications. Add
 them to the Mix or rebar3 project in the usual way. DREAM's standard test suite
@@ -245,6 +246,10 @@ per-allocator instance carries only carrier totals: there is no per-block-type
 `blocks` list to report. `erts_debug:alloc_blocks_size/1` therefore answers
 `undefined` rather than a byte count, which is how OTP reports a build with no
 allocator instrumentation.
+
+`erlang:system_info(procs)` returns a formatted table of resident processes
+across all scheduler homes, sorted deterministically by PID and accounting for
+the calling process's active heap live words.
 
 `erlang:system_info(info)` returns a binary runtime diagnostic. Unknown
 memory and allocated-area totals are omitted. Its `dream_runtime` section

@@ -3652,7 +3652,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     self.context.state.commit_dist_group_leader(operation);
                 }
                 PreparedSelectedProcessBifRelationship::Allocator { requests }
-                | PreparedSelectedProcessBifRelationship::AllocatedAreas { requests } => {
+                | PreparedSelectedProcessBifRelationship::AllocatedAreas { requests }
+                | PreparedSelectedProcessBifRelationship::Procs { requests } => {
                     for (sender, notify, request) in requests {
                         sender.send(request).map_err(|_| ())?;
                         notify.notify_one();

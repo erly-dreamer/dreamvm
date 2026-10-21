@@ -17,6 +17,6 @@ mod send;
 #[cfg(feature = "beam")]
 mod spawn;
 #[cfg(feature = "beam")]
-mod system;
+pub(crate) mod system;
 #[cfg(feature = "beam")]
 mod trace;

@@ -2973,22 +2973,12 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             reductions,
                         );
                     }
-                    // OTP erl_process.h includes send/receive and timestamp modifiers
-                    // in the port domain. Until future-port publication is joined,
-                    // `new` must not silently apply those masks only to processes.
-                    let port_mask = dreamvm_trace::flags::TRACE_SILENT
-                        | dreamvm_trace::flags::TRACE_TS_TYPE_MASK
-                        | dreamvm_trace::flags::TRACE_SCHED_NO
-                        | dreamvm_trace::flags::TRACE_RECEIVE
-                        | dreamvm_trace::flags::TRACE_SEND
-                        | dreamvm_trace::flags::TRACE_PORTS
-                        | dreamvm_trace::flags::TRACE_SCHED_PORTS;
+                    // Validate port tracee flags for port-only targets.
                     if matches!(
                         target,
-                        dreamvm_error::YieldingTraceTarget::NewProcesses {
-                            include_ports: true
-                        }
-                    ) && parsed.flags & port_mask != 0
+                        dreamvm_error::YieldingTraceTarget::Ports { .. }
+                            | dreamvm_error::YieldingTraceTarget::NewPorts
+                    ) && parsed.flags & !dreamvm_trace::flags::PORT_TRACEE_FLAGS != 0
                     {
                         self.error = Some(SelectedTrace4Error::Badarg);
                         return selected_trace4_raise(
@@ -3023,20 +3013,6 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             reductions,
                         );
                     }
-                    if matches!(target, dreamvm_error::YieldingTraceTarget::NewPorts)
-                        && parsed.flags
-                            & (dreamvm_trace::flags::TRACE_SEND
-                                | dreamvm_trace::flags::TRACE_RECEIVE
-                                | dreamvm_trace::flags::TRACE_SCHED_PORTS)
-                            != 0
-                    {
-                        self.error = Some(SelectedTrace4Error::Badarg);
-                        return selected_trace4_raise(
-                            context,
-                            SelectedTrace4Error::Badarg,
-                            reductions,
-                        );
-                    }
                     // Future-default disable still replaces its tracer in OTP.
                     // Preserve an explicit tracer, but never supply the caller or
                     // session tracer for a false request with no tracer option.
@@ -3044,6 +3020,10 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                         || matches!(
                             target,
                             dreamvm_error::YieldingTraceTarget::Processes {
+                                include_future: true
+                            } | dreamvm_error::YieldingTraceTarget::Ports {
+                                include_future: true
+                            } | dreamvm_error::YieldingTraceTarget::All {
                                 include_future: true
                             } | dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
                                 | dreamvm_error::YieldingTraceTarget::NewPorts
@@ -3421,7 +3401,24 @@ pub fn bif_erts_internal_trace_3_selected<'call>(
         } else {
             term.as_atom().map(|atom| {
                 atom.and_then(|atom| match atom.as_str() {
-                    "all" => Some(dreamvm_error::YieldingTraceTarget::DisableAll),
+                    "processes" => Some(dreamvm_error::YieldingTraceTarget::Processes {
+                        include_future: true,
+                    }),
+                    "existing_processes" => Some(dreamvm_error::YieldingTraceTarget::Processes {
+                        include_future: false,
+                    }),
+                    "ports" => Some(dreamvm_error::YieldingTraceTarget::Ports {
+                        include_future: true,
+                    }),
+                    "existing_ports" => Some(dreamvm_error::YieldingTraceTarget::Ports {
+                        include_future: false,
+                    }),
+                    "all" => Some(dreamvm_error::YieldingTraceTarget::All {
+                        include_future: true,
+                    }),
+                    "existing" => Some(dreamvm_error::YieldingTraceTarget::All {
+                        include_future: false,
+                    }),
                     "new" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
                         include_ports: true,
                     }),
@@ -3515,7 +3512,18 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
                     "existing_processes" => Some(dreamvm_error::YieldingTraceTarget::Processes {
                         include_future: false,
                     }),
-                    "all" => Some(dreamvm_error::YieldingTraceTarget::DisableAll),
+                    "ports" => Some(dreamvm_error::YieldingTraceTarget::Ports {
+                        include_future: true,
+                    }),
+                    "existing_ports" => Some(dreamvm_error::YieldingTraceTarget::Ports {
+                        include_future: false,
+                    }),
+                    "all" => Some(dreamvm_error::YieldingTraceTarget::All {
+                        include_future: true,
+                    }),
+                    "existing" => Some(dreamvm_error::YieldingTraceTarget::All {
+                        include_future: false,
+                    }),
                     "new" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
                         include_ports: true,
                     }),

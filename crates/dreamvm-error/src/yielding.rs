@@ -573,6 +573,10 @@ pub enum YieldingTraceTarget {
     Registered(erly_symbols::Atom),
     /// Existing processes across homes, optionally including future defaults.
     Processes { include_future: bool },
+    /// Existing Ports across homes, optionally including future defaults.
+    Ports { include_future: bool },
+    /// All existing processes and ports across homes, optionally including future defaults.
+    All { include_future: bool },
     /// Future processes, optionally requested through the all-domain `new` atom.
     NewProcesses { include_ports: bool },
     /// Future Ports in the canonical session default.

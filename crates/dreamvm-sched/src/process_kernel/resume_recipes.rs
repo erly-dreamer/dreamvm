@@ -61,6 +61,35 @@ impl dreamvm_error::ResumeRecipe for SelectedAllocatedAreasResumeRecipe {
     }
 }
 
+/// Sole result owner of a node-wide process snapshot for `erlang:system_info(procs)`.
+#[cfg(feature = "beam")]
+pub(crate) struct SelectedProcsResumeRecipe {
+    pub(crate) snapshots: Option<Vec<dreamvm_process::ProcessSnapshot>>,
+}
+
+#[cfg(feature = "beam")]
+impl dreamvm_error::ResumeRecipe for SelectedProcsResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let Some(ref snapshots) = self.snapshots else {
+            return Err(dreamvm_error::ResumeFailure::new(
+                dreamvm_error::ResumeFailureKind::DestinationUnavailable,
+                false,
+            ));
+        };
+        let procs_bytes = super::active_scope::system::build_procs_binary(snapshots);
+        context.return_term_or_retry(self, |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(procs_bytes))?;
+            builder.select_result(binary)
+        })
+    }
+}
+
 /// Retain the checked reset outcome while all ordered owner fences settle.
 #[cfg(feature = "beam")]
 pub(crate) struct SelectedAllocatorResumeRecipe {
