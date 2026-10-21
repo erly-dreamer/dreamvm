@@ -15,7 +15,7 @@
 %% The test starts its caller only after this owner blocks in receive.
 member_table_owner() ->
     member_private_work = ets:new(member_private_work, [named_table, public, set]),
-    Deep = deep_key(96, leaf),
+    Deep = deep_key(4096, leaf),
     Shallow = deep_key(1, leaf),
     true = ets:insert(member_private_work, {Deep, present}),
     true = ets:insert(member_private_work, {Shallow, present}),
@@ -24,7 +24,7 @@ member_table_owner() ->
 %% The table is externally populated before this process starts. Build keys
 %% before either receipt bracket; the deep key exceeds one semantic work slice.
 member_private_work() ->
-    Deep = deep_key(96, leaf),
+    Deep = deep_key(4096, leaf),
     Shallow = deep_key(1, leaf),
     Table = member_private_work,
     DeepReds = member_reds(Table, Deep),

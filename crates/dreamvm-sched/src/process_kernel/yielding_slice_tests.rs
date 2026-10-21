@@ -270,12 +270,17 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                     .vm_registries
                     .runtime_metrics
                     .reductions_total();
-                if !matches!(&step, crate::RunResult::Yielded(pid) if pid == &caller)
-                    && after_step != before_step
-                {
+                if after_step != before_step {
+                    let source = match &step {
+                        crate::RunResult::Waiting(pid) if pid == &caller => "caller waiting",
+                        crate::RunResult::Yielded(pid) if pid == &caller => "caller yielded",
+                        crate::RunResult::Waiting(pid) if pid == &owner => "owner waiting",
+                        crate::RunResult::Yielded(pid) if pid == &owner => "owner yielded",
+                        _ => "other scheduler event",
+                    };
                     eprintln!(
-                        "noncaller runtime debit {} -> {} at {step:?}",
-                        before_step, after_step
+                        "runtime debit {} -> {} at {source}: {step:?}; owner={owner:?}, caller={caller:?}",
+                        before_step, after_step,
                     );
                 }
                 match step {
