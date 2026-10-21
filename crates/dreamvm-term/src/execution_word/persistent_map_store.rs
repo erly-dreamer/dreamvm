@@ -18118,6 +18118,35 @@ impl PersistentMapStore {
         self.lookup_root_checked(key).ok()
     }
 
+    /// Snapshot an atom-only Store without cloning arbitrary term owners.
+    ///
+    /// `Ok(None)` means a key or value is not an inline atom. The returned
+    /// atoms are independent of later Store mutations.
+    ///
+    /// # Errors
+    ///
+    /// Returns allocation refusal before returning a partial snapshot.
+    pub fn atom_pairs_snapshot(
+        &self,
+    ) -> Result<Option<Vec<(Atom, Atom)>>, std::collections::TryReserveError> {
+        let mut pairs = Vec::new();
+        pairs.try_reserve_exact(self.map.len())?;
+        for entry in self.map.iter() {
+            let Some(key) = entry.key().as_inline().and_then(PortableImmediate::as_atom) else {
+                return Ok(None);
+            };
+            let Some(value) = entry
+                .value()
+                .as_inline()
+                .and_then(PortableImmediate::as_atom)
+            else {
+                return Ok(None);
+            };
+            pairs.push((key.clone(), value.clone()));
+        }
+        Ok(Some(pairs))
+    }
+
     /// Prepare an independently owned point insertion before publication.
     /// Refusal returns both candidate roles unchanged.
     ///

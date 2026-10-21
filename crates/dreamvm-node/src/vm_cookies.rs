@@ -143,6 +143,7 @@ impl DistCookieResolver for VmCookieResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::{PersistentRoot, PortableImmediate};
 
     fn registries() -> Arc<VmRegistries> {
         Arc::new(VmRegistries::new().expect("qualified test VM clock"))
@@ -173,16 +174,17 @@ mod tests {
         store.default_cookie = Some(dreamvm_term::OwnedTerm::portable_atom(
             erly_symbols::Atom::known("construction_override"),
         ));
-        store.per_node = store
+        let selected = store
             .per_node
-            .put(
-                dreamvm_term::OwnedTerm::portable_atom(peer().into()),
-                dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("")),
+            .prepare_independent_put(
+                PersistentRoot::inline(PortableImmediate::atom(peer().into())),
+                PersistentRoot::inline(PortableImmediate::atom(erly_symbols::Atom::known(""))),
             )
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap_or_else(|_| panic!("prepare empty cookie override"));
+        let (next, unused_pair, unused_key) = selected.into_point_parts();
+        let old = std::mem::replace(&mut store.per_node, next);
         drop(store);
+        drop((old, unused_pair, unused_key));
         assert_eq!(
             native_cookie_for(&resolver.registries, &peer()),
             Ok(Some(String::new()))
@@ -210,15 +212,21 @@ mod tests {
             store.default_cookie = Some(dreamvm_term::OwnedTerm::portable_atom(
                 erly_symbols::Atom::known("shared"),
             ));
-            store.per_node = store
+            let selected = store
                 .per_node
-                .put(
-                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("peer@host")),
-                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("private")),
+                .prepare_independent_put(
+                    PersistentRoot::inline(PortableImmediate::atom(erly_symbols::Atom::known(
+                        "peer@host",
+                    ))),
+                    PersistentRoot::inline(PortableImmediate::atom(erly_symbols::Atom::known(
+                        "private",
+                    ))),
                 )
-                .unwrap()
-                .into_version()
-                .unwrap();
+                .unwrap_or_else(|_| panic!("prepare peer cookie override"));
+            let (next, unused_pair, unused_key) = selected.into_point_parts();
+            let old = std::mem::replace(&mut store.per_node, next);
+            drop(store);
+            drop((old, unused_pair, unused_key));
         }
         let resolver = VmCookieResolver::new(vm);
         assert_eq!(
@@ -247,15 +255,17 @@ mod tests {
             store.default_cookie = Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(
                 "shared",
             )));
-            store.per_node = store
+            let selected = store
                 .per_node
-                .put(
-                    OwnedTerm::portable_atom(peer().into()),
-                    OwnedTerm::portable_small(7).unwrap(),
+                .prepare_independent_put(
+                    PersistentRoot::inline(PortableImmediate::atom(peer().into())),
+                    PersistentRoot::inline(PortableImmediate::small(7).unwrap()),
                 )
-                .unwrap()
-                .into_version()
-                .unwrap();
+                .unwrap_or_else(|_| panic!("prepare invalid cookie control"));
+            let (next, unused_pair, unused_key) = selected.into_point_parts();
+            let old = std::mem::replace(&mut store.per_node, next);
+            drop(store);
+            drop((old, unused_pair, unused_key));
         }
         assert_eq!(
             native_cookie_for(&resolver.registries, &peer()),

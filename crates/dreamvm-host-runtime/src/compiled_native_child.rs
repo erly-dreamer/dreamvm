@@ -246,29 +246,23 @@ fn capture_auth_launch_initialization(scheduler: &dreamvm_sched::Scheduler) {
     let registries = scheduler.vm_registries();
     let (cookie, peers) = {
         let store = registries.cookies.read().expect("cookie store poisoned");
-        (store.default_cookie.clone(), store.per_node.clone())
+        let cookie = store.default_cookie.clone();
+        let peers = if cookie.is_some() {
+            store
+                .per_node
+                .atom_pairs_snapshot()
+                .map_err(|_| CookieProjectionError::Unavailable)
+                .and_then(|peers| peers.ok_or(CookieProjectionError::InvalidCookie))
+        } else {
+            Ok(Vec::new())
+        };
+        (cookie, peers)
     };
     let launch = (|| {
         let Some(cookie) = cookie else {
             return Ok(AuthLaunchInitialization::Otp);
         };
-        let source = peers
-            .snapshot()
-            .map_err(|_| CookieProjectionError::Unavailable)?;
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(source.len())
-            .map_err(|_| CookieProjectionError::Unavailable)?;
-        for (node, cookie) in source {
-            rows.push((
-                node.as_portable_atom()
-                    .ok_or(CookieProjectionError::InvalidCookie)?
-                    .clone(),
-                cookie
-                    .as_portable_atom()
-                    .ok_or(CookieProjectionError::InvalidCookie)?
-                    .clone(),
-            ));
-        }
+        let rows = peers?;
         Ok(AuthLaunchInitialization::Configured {
             cookie: cookie
                 .as_portable_atom()

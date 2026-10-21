@@ -259,3 +259,102 @@ fn a_registration_cannot_shadow_the_runtime_net_kernel() {
         RegistrationConflict(NET_KERNEL_TYPE)
     );
 }
+
+fn auth_launch_scheduler() -> dreamvm_sched::Scheduler {
+    dreamvm_sched::Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm_bif_erlang::BifTable::new(),
+    )
+    .expect("qualified auth launch VM")
+}
+
+fn set_auth_launch_peer(
+    scheduler: &dreamvm_sched::Scheduler,
+    key: dreamvm_term::PersistentRoot,
+    value: dreamvm_term::PersistentRoot,
+) {
+    let registries = scheduler.vm_registries();
+    let mut store = registries.cookies.write().unwrap();
+    let mutation = store
+        .per_node
+        .prepare_independent_put(key, value)
+        .unwrap_or_else(|_| panic!("auth launch peer inputs are independent"));
+    let (next, unused, unused_key) = mutation.into_point_parts();
+    let previous = std::mem::replace(&mut store.per_node, next);
+    drop(store);
+    drop((previous, unused, unused_key));
+}
+
+#[test]
+fn auth_launch_capture_keeps_explicit_empty_and_original_peer_atoms() {
+    use dreamvm_bif_erlang::vm_registries::AuthLaunchInitialization;
+    use dreamvm_term::{PersistentRoot, PortableImmediate};
+    let scheduler = auth_launch_scheduler();
+    let registries = scheduler.vm_registries();
+    registries.cookies.write().unwrap().default_cookie =
+        Some(OwnedTerm::portable_atom(Atom::known("")));
+    set_auth_launch_peer(
+        &scheduler,
+        PersistentRoot::inline(PortableImmediate::atom(Atom::known("peer@host"))),
+        PersistentRoot::inline(PortableImmediate::atom(Atom::known("original"))),
+    );
+    capture_auth_launch_initialization(&scheduler);
+    let previous = registries
+        .cookies
+        .write()
+        .unwrap()
+        .default_cookie
+        .replace(OwnedTerm::portable_atom(Atom::known("later")));
+    drop(previous);
+    set_auth_launch_peer(
+        &scheduler,
+        PersistentRoot::inline(PortableImmediate::atom(Atom::known("peer@host"))),
+        PersistentRoot::inline(PortableImmediate::atom(Atom::known("later"))),
+    );
+    let store = registries.cookies.read().unwrap();
+    let AuthLaunchInitialization::Configured { cookie, peers } =
+        store.auth_launch.get().unwrap().as_ref().unwrap()
+    else {
+        panic!("an explicit empty cookie remains configured");
+    };
+    assert_eq!(cookie.as_str(), "");
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].0.as_str(), "peer@host");
+    assert_eq!(peers[0].1.as_str(), "original");
+}
+
+#[test]
+fn auth_launch_capture_preserves_absence_and_invalid_cookie_errors() {
+    use dreamvm_bif_erlang::vm_registries::{AuthLaunchInitialization, CookieProjectionError};
+    use dreamvm_term::{PersistentRoot, PortableImmediate};
+    for invalid in 0..4 {
+        let scheduler = auth_launch_scheduler();
+        let registries = scheduler.vm_registries();
+        if invalid != 0 {
+            registries.cookies.write().unwrap().default_cookie = Some(if invalid == 3 {
+                OwnedTerm::portable_small(7).unwrap()
+            } else {
+                OwnedTerm::portable_atom(Atom::known("seed"))
+            });
+        }
+        let atom = || PersistentRoot::inline(PortableImmediate::atom(Atom::known("peer")));
+        let small = || PersistentRoot::inline(PortableImmediate::small(7).unwrap());
+        set_auth_launch_peer(
+            &scheduler,
+            if invalid == 1 { small() } else { atom() },
+            if invalid == 2 || invalid == 0 {
+                small()
+            } else {
+                atom()
+            },
+        );
+        capture_auth_launch_initialization(&scheduler);
+        let store = registries.cookies.read().unwrap();
+        let launch = store.auth_launch.get().unwrap();
+        if invalid == 0 {
+            assert!(matches!(launch, Ok(AuthLaunchInitialization::Otp)));
+        } else {
+            assert!(matches!(launch, Err(CookieProjectionError::InvalidCookie)));
+        }
+    }
+}

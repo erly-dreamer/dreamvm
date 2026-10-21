@@ -681,34 +681,40 @@ pub(super) fn configure_init_args(
                 .or_insert_with(|| Some(cookie.clone()));
         }
     }
-    {
-        let registries = scheduler.vm_registries();
-        let mut cookies = registries.cookies.write().expect("cookie store poisoned");
-        for (node, cookie) in peer_cookies {
-            if let Some(cookie) = cookie {
-                let node = dreamvm_term::OwnedTerm::portable_atom(
-                    erly_symbols::Atom::from_utf8(node.as_bytes())
-                        .map_err(|_| DaemonError::load("invalid per-node cookie key"))?,
-                );
-                let cookie = dreamvm_term::OwnedTerm::portable_atom(
+    let registries = scheduler.vm_registries();
+    for (node, cookie) in peer_cookies {
+        if let Some(cookie) = cookie {
+            let node = dreamvm_term::PersistentRoot::inline(dreamvm_term::PortableImmediate::atom(
+                erly_symbols::Atom::from_utf8(node.as_bytes())
+                    .map_err(|_| DaemonError::load("invalid per-node cookie key"))?,
+            ));
+            let cookie =
+                dreamvm_term::PersistentRoot::inline(dreamvm_term::PortableImmediate::atom(
                     erly_symbols::Atom::from_utf8(cookie.as_bytes())
                         .map_err(|_| DaemonError::load("invalid per-node cookie value"))?,
-                );
-                if cookies
-                    .per_node
-                    .lookup(node.clone())
-                    .map_err(|_| DaemonError::load("cookie lookup unavailable"))?
-                    .is_none()
-                {
-                    let next = cookies
-                        .per_node
-                        .put(node, cookie)
-                        .map_err(|_| DaemonError::load("cookie seed unavailable"))?
-                        .into_version()
-                        .expect("cookie point seed");
-                    cookies.per_node = next;
-                }
+                ));
+            let mut cookies = registries.cookies.write().expect("cookie store poisoned");
+            let existing = cookies
+                .per_node
+                .lookup_root(&node)
+                .ok_or_else(|| DaemonError::load("cookie lookup unavailable"))?;
+            if existing.is_some() {
+                drop(cookies);
+                drop(existing);
+                continue;
             }
+            let selected = match cookies.per_node.prepare_independent_put(node, cookie) {
+                Ok(selected) => selected,
+                Err(failure) => {
+                    drop(cookies);
+                    drop(failure);
+                    return Err(DaemonError::load("cookie seed unavailable"));
+                }
+            };
+            let (next, unused_pair, unused_key) = selected.into_point_parts();
+            let old = std::mem::replace(&mut cookies.per_node, next);
+            drop(cookies);
+            drop((old, unused_pair, unused_key));
         }
     }
 
