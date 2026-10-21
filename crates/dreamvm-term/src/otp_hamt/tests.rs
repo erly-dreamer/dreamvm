@@ -844,10 +844,13 @@ fn selected_first_collision_route_reserve_retries_from_original_map() {
         Ok(_) => panic!("first collision route reservation must reject"),
     };
     let (cause, route, key, value, insertion) = error.into_parts();
-    assert!(matches!(
-        cause,
-        OtpHamtError::Storage("point-insert collision route")
-    ));
+    assert!(
+        matches!(
+            &cause,
+            OtpHamtError::Storage("point-insert collision route")
+        ),
+        "selected first collision reserve ordinal 3 returned {cause:?}"
+    );
     assert_eq!(physical_trace(&source), original);
     let prepared = match route.try_prepare_missing_insert(key, value, insertion) {
         Ok(prepared) => prepared,
@@ -4148,10 +4151,14 @@ fn every_point_insert_reserve_fault_preserves_source_root_and_inputs() {
                 Ok(_) => panic!("reserve ordinal {ordinal} must fail"),
             };
             assert_eq!(input_drops.load(AtomicOrdering::SeqCst), 0);
-            assert!(matches!(
-                error.cause(),
-                OtpHamtError::Storage(stage) if stage == expected_stage
-            ));
+            assert!(
+                matches!(
+                    error.cause(),
+                    OtpHamtError::Storage(stage) if stage == expected_stage
+                ),
+                "point insert route {route:?}, key {semantic}, reserve ordinal {ordinal}: expected {expected_stage}, got {:?}",
+                error.cause()
+            );
             let (_, key, value) = error.into_parts();
             assert_eq!(key.identity, 10_000 + ordinal as u64);
             assert_eq!(value.identity, 20_000 + ordinal as u64);
