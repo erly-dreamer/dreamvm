@@ -9171,6 +9171,7 @@ fn fragment_forest_totals_fixed_work() {
             .wrapping_add(repetition as u64 + 1);
     }
     assert_eq!(digest, expected_digest);
+    println!("work_digest={digest}");
     eprintln!(
         "fragment_forest roles={roles} shared={shared} repetitions={repetitions} digest={digest} workspace_bytes={}",
         size_of::<PersistentSemanticWorkspace>()
