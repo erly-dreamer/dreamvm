@@ -5394,6 +5394,9 @@ mod tests {
 
     #[tokio::test]
     async fn opposite_direction_replacement_is_silent_only_before_initial_nodeup() {
+        use dreamvm_distribution::{DistClient, DistServer};
+        use dreamvm_resources::DistEvent;
+
         for (creation, announced) in [(39, false), (40, false), (39, true)] {
             let mut node = dream_node(&atom_table());
             // The greater-named peer's inbound connection wins over the
