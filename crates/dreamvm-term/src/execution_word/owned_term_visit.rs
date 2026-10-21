@@ -758,6 +758,8 @@ fn inline_event(value: PortableImmediate) -> OwnedTermVisitEvent {
         OwnedTermVisitEvent::Small(small)
     } else if let Some(atom) = value.as_atom() {
         OwnedTermVisitEvent::Atom(atom.clone())
+    } else if value.is_empty_tuple() {
+        OwnedTermVisitEvent::BeginTuple { arity: 0 }
     } else {
         debug_assert!(value.is_nil());
         OwnedTermVisitEvent::Nil
@@ -781,7 +783,9 @@ fn node_from_word<VisitorError>(
                 .clone();
             Ok(PortableNode::Inline(PortableImmediate::atom(atom)))
         }
-        DecodedFragmentStorageWord::EmptyTuple => Ok(PortableNode::Inline(PortableImmediate::empty_tuple())),
+        DecodedFragmentStorageWord::EmptyTuple => {
+            Ok(PortableNode::Inline(PortableImmediate::empty_tuple()))
+        }
         DecodedFragmentStorageWord::Nil => Ok(PortableNode::Inline(PortableImmediate::nil())),
         DecodedFragmentStorageWord::Local(reference) => {
             let resolved = backing.resolve_reference(reference).map_err(projection)?;
@@ -1234,6 +1238,14 @@ impl OwnedTermVisitCursor {
                         OwnedTermBoundedVisitEvent::Small(small)
                     } else if let Some(atom) = value.as_atom() {
                         OwnedTermBoundedVisitEvent::Atom(atom.clone())
+                    } else if value.is_empty_tuple() {
+                        require_slots!(
+                            self.work.len() + 1,
+                            BoundedVisitWork::Node(PortableNode::Inline(value)),
+                            work_charged
+                        );
+                        self.work.push(BoundedVisitWork::End);
+                        OwnedTermBoundedVisitEvent::BeginTuple { arity: 0 }
                     } else {
                         debug_assert!(value.is_nil());
                         OwnedTermBoundedVisitEvent::Nil
@@ -2287,7 +2299,11 @@ impl OwnedTerm {
             match next {
                 VisitWork::End => emit(visitor, OwnedTermVisitEvent::End)?,
                 VisitWork::Node(PortableNode::Inline(value)) => {
+                    let empty_tuple = value.is_empty_tuple();
                     emit(visitor, inline_event(value))?;
+                    if empty_tuple {
+                        emit(visitor, OwnedTermVisitEvent::End)?;
+                    }
                 }
                 VisitWork::Node(PortableNode::Store(store)) => {
                     let pairs = store

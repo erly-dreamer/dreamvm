@@ -1685,7 +1685,10 @@ pub(super) fn semantic_scalar_flat_copy_words(
         }
     };
     Ok(match scalar {
-        SemanticScalar::Small(_) | SemanticScalar::Atom(_) | SemanticScalar::EmptyTuple | SemanticScalar::Nil => 0,
+        SemanticScalar::Small(_)
+        | SemanticScalar::Atom(_)
+        | SemanticScalar::EmptyTuple
+        | SemanticScalar::Nil => 0,
         SemanticScalar::BigInt(value) => u64::try_from(value.limb_count())
             .ok()
             .and_then(|words| words.checked_add(1))
@@ -3450,7 +3453,9 @@ where
             DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
                 .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
-            DecodedFragmentStorageWord::EmptyTuple => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
+            DecodedFragmentStorageWord::EmptyTuple => {
+                Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
+            }
             DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             DecodedFragmentStorageWord::Local(reference) => self.object_value(
                 self.owner
@@ -4122,7 +4127,9 @@ impl<'source> PreparedSemanticSource<'source> {
             DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
                 .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
-            DecodedFragmentStorageWord::EmptyTuple => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
+            DecodedFragmentStorageWord::EmptyTuple => {
+                Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
+            }
             DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             DecodedFragmentStorageWord::Local(reference) => self.fragment_object_value(
                 owner,
@@ -4478,6 +4485,9 @@ impl<'source> PreparedSemanticSource<'source> {
                             .clone();
                         Ok(PersistentMapPairRoot::Inline(PortableImmediate::atom(atom)))
                     }
+                    DecodedFragmentStorageWord::EmptyTuple => Ok(PersistentMapPairRoot::Inline(
+                        PortableImmediate::empty_tuple(),
+                    )),
                     DecodedFragmentStorageWord::Nil => {
                         Ok(PersistentMapPairRoot::Inline(PortableImmediate::nil()))
                     }
@@ -4780,7 +4790,9 @@ impl<'root> PersistentRootSemanticSource<'root> {
             DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
                 .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
-            DecodedFragmentStorageWord::EmptyTuple => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
+            DecodedFragmentStorageWord::EmptyTuple => {
+                Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
+            }
             DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             DecodedFragmentStorageWord::Local(reference) => {
                 self.fragment_value(backing.resolve_reference(reference)?)
@@ -5710,6 +5722,15 @@ fn compare_bigints(left: CanonicalBigInt<'_>, right: CanonicalBigInt<'_>) -> Ord
     }
 }
 
+fn empty_tuple_header_order(
+    header: SemanticObjectHeader<'_>,
+) -> Result<Ordering, PersistentMapRejection> {
+    match header {
+        SemanticObjectHeader::Tuple { arity } => Ok(0_usize.cmp(&arity)),
+        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
+}
+
 pub(in crate::execution_word) fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
     match value {
         SemanticScalar::Small(_) | SemanticScalar::BigInt(_) => 0,
@@ -5975,6 +5996,19 @@ where
                         left_source.object_field_value(left, index)?,
                         right_source.object_field_value(right, index)?,
                     ));
+                }
+            }
+            (SemanticValue::Scalar(SemanticScalar::EmptyTuple), SemanticValue::Object(_)) => {
+                outcome = empty_tuple_header_order(right_header.expect("object has header"))?;
+                if outcome != Ordering::Equal {
+                    break;
+                }
+            }
+            (SemanticValue::Object(_), SemanticValue::Scalar(SemanticScalar::EmptyTuple)) => {
+                outcome =
+                    empty_tuple_header_order(left_header.expect("object has header"))?.reverse();
+                if outcome != Ordering::Equal {
+                    break;
                 }
             }
             _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
@@ -6793,6 +6827,29 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
                                         }
                                     };
                                 }
+                            }
+                        }
+                        (
+                            SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                            SemanticValue::Object(_),
+                        ) => {
+                            let order =
+                                empty_tuple_header_order(right_header.expect("object has header"))?;
+                            self.tasks.pop();
+                            if order != Ordering::Equal {
+                                self.outcome = Some(order);
+                            }
+                        }
+                        (
+                            SemanticValue::Object(_),
+                            SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                        ) => {
+                            let order =
+                                empty_tuple_header_order(left_header.expect("object has header"))?
+                                    .reverse();
+                            self.tasks.pop();
+                            if order != Ordering::Equal {
+                                self.outcome = Some(order);
                             }
                         }
                         _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
@@ -10830,6 +10887,25 @@ impl PersistentSemanticWorkspace {
                             None,
                         )?;
                         tasks.push(PreparedPairTask::Objects(left, right));
+                    }
+                    (
+                        SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                        SemanticValue::Object(object),
+                    ) => {
+                        outcome = empty_tuple_header_order(right_source.object_header(object)?)?;
+                        if outcome != Ordering::Equal {
+                            break;
+                        }
+                    }
+                    (
+                        SemanticValue::Object(object),
+                        SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                    ) => {
+                        outcome =
+                            empty_tuple_header_order(left_source.object_header(object)?)?.reverse();
+                        if outcome != Ordering::Equal {
+                            break;
+                        }
                     }
                     _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
                 }

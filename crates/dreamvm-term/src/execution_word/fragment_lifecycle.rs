@@ -3353,6 +3353,7 @@ pub(super) struct SelectedUniqueFragmentRootBatch {
 pub(super) enum DetachedInlineTerm {
     Small(i64),
     Atom(AtomIndex),
+    EmptyTuple,
     Nil,
 }
 
@@ -4121,6 +4122,8 @@ impl OwnedTerm {
                         ExecutionWord::atom(resolved.index())
                             .map_err(OwnedTermImportBatchPreparationRejection::AtomIndex)?;
                         DetachedInlineTerm::Atom(resolved)
+                    } else if value.is_empty_tuple() {
+                        DetachedInlineTerm::EmptyTuple
                     } else {
                         debug_assert!(value.is_nil());
                         DetachedInlineTerm::Nil
@@ -4224,7 +4227,9 @@ impl OwnedTerm {
 
     /// Retain the canonical zero-word empty tuple.
     pub fn portable_empty_tuple() -> Self {
-        Self { storage: OwnedTermStorage::Inline(PortableImmediate::empty_tuple()) }
+        Self {
+            storage: OwnedTermStorage::Inline(PortableImmediate::empty_tuple()),
+        }
     }
 
     /// Retain canonical nil.
@@ -4263,6 +4268,8 @@ impl OwnedTerm {
                     ExecutionWord::atom(resolved.index())
                         .map_err(OwnedTermInstallPreparationRejection::AtomIndex)?;
                     DetachedInlineTerm::Atom(resolved)
+                } else if value.is_empty_tuple() {
+                    DetachedInlineTerm::EmptyTuple
                 } else {
                     debug_assert!(value.is_nil());
                     DetachedInlineTerm::Nil
@@ -4838,6 +4845,9 @@ impl DetachedTerm {
             }
             DetachedTermStorage::Inline(DetachedInlineTerm::Atom(atom)) => {
                 Ok(OwnedTerm::portable_atom(atom.atom().clone()))
+            }
+            DetachedTermStorage::Inline(DetachedInlineTerm::EmptyTuple) => {
+                Ok(OwnedTerm::portable_empty_tuple())
             }
             DetachedTermStorage::Inline(DetachedInlineTerm::Nil) => Ok(OwnedTerm::portable_nil()),
             DetachedTermStorage::UniqueFragmentRoot(root) => root.into_owned(),

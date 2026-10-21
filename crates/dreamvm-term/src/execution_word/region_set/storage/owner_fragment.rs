@@ -2122,6 +2122,9 @@ impl RegionSetOwner {
                         ExecutionWord::atom(atom.index())
                             .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
                     }
+                    PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::EmptyTuple) => {
+                        ExecutionWord::empty_tuple()
+                    }
                     PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Nil) => {
                         ExecutionWord::nil()
                     }
@@ -2605,6 +2608,9 @@ impl RegionSetOwner {
                             ExecutionWord::atom(atom.index())
                                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
                         }
+                        PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::EmptyTuple) => {
+                            Ok(ExecutionWord::empty_tuple())
+                        }
                         PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Nil) => {
                             Ok(ExecutionWord::nil())
                         }
@@ -2870,6 +2876,7 @@ impl RegionSetOwner {
                     continue;
                 }
                 let unreferenced = match object.placement {
+                    FragmentCopyPlacement::EmptyTuple => false,
                     FragmentCopyPlacement::Direct { index, .. } => {
                         reachability.object_marks(DirectSpace::Young)[index] == 0
                     }
@@ -2909,6 +2916,7 @@ impl RegionSetOwner {
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
             for placement in plan.node_placements.iter().copied() {
                 let reachable = match placement {
+                    TermBuildNodePlacement::EmptyTuple => true,
                     TermBuildNodePlacement::Direct { offset, .. }
                     | TermBuildNodePlacement::Binary { offset, .. } => {
                         let index = fragment_direct_end

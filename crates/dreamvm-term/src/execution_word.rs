@@ -659,7 +659,9 @@ impl ExecutionWord {
                 self.raw >> TAG_BITS <= MAX_ATOM_INDEX as u64
             }
             tag if tag == ExecutionPrimaryTag::Special.bits() => {
-                self.raw == SelfWord::NIL || self.raw == SelfWord::NON_VALUE || self.raw == SelfWord::EMPTY_TUPLE
+                self.raw == SelfWord::NIL
+                    || self.raw == SelfWord::NON_VALUE
+                    || self.raw == SelfWord::EMPTY_TUPLE
             }
             _ => false,
         }
@@ -724,6 +726,12 @@ impl ExecutionWordProof {
     /// reserved upper payload bits.
     pub fn atom(&self, index: u32) -> Result<ExecutionWord, ExecutionWordError> {
         ExecutionWord::atom(index)
+    }
+
+    /// Mint the canonical zero-word empty tuple.
+    #[must_use]
+    pub const fn empty_tuple(&self) -> ExecutionWord {
+        ExecutionWord::empty_tuple()
     }
 
     /// Mint the canonical nil encoding.

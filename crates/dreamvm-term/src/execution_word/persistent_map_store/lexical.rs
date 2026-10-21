@@ -163,6 +163,7 @@ where
             SemanticScalar::Binary(binary) => LexicalTermClass::Binary {
                 bit_len: binary.bit_len(),
             },
+            SemanticScalar::EmptyTuple => LexicalTermClass::Tuple { arity: 0 },
             SemanticScalar::Nil => LexicalTermClass::Nil,
         },
         SemanticValue::Object(object) => match source.object_header(object)? {
@@ -199,6 +200,7 @@ where
             Atom::from_utf8(name.as_bytes())
                 .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
         ),
+        SemanticScalar::EmptyTuple => OtpUtfSizingRole::High,
         SemanticScalar::Nil => OtpUtfSizingRole::Nil,
         SemanticScalar::LocalIdentity(identity) => match identity {
             SemanticLocalIdentity::Pid { id, serial } => {
@@ -1229,7 +1231,9 @@ pub(in crate::execution_word) fn socket_persistent_field_with_plan<'root>(
                 DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
                     .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
                     .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
-                DecodedFragmentStorageWord::EmptyTuple => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
+                DecodedFragmentStorageWord::EmptyTuple => {
+                    Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
+                }
                 DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
                 DecodedFragmentStorageWord::Local(reference) => {
                     socket_persistent_fragment_value(root, backing.resolve_reference(reference)?)

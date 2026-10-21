@@ -111,11 +111,17 @@ impl PortableImmediate {
 
     /// Construct the canonical zero-word empty tuple.
     #[must_use]
-    pub const fn empty_tuple() -> Self { Self { repr: PortableImmediateRepr::EmptyTuple } }
+    pub const fn empty_tuple() -> Self {
+        Self {
+            repr: PortableImmediateRepr::EmptyTuple,
+        }
+    }
 
     /// Whether this is the canonical empty tuple.
     #[must_use]
-    pub const fn is_empty_tuple(&self) -> bool { matches!(self.repr, PortableImmediateRepr::EmptyTuple) }
+    pub const fn is_empty_tuple(&self) -> bool {
+        matches!(self.repr, PortableImmediateRepr::EmptyTuple)
+    }
 
     /// Construct the canonical nil root.
     #[must_use]
@@ -130,7 +136,9 @@ impl PortableImmediate {
     pub const fn as_small(&self) -> Option<i64> {
         match self.repr {
             PortableImmediateRepr::Small(value) => Some(value),
-            PortableImmediateRepr::Atom(_) | PortableImmediateRepr::Nil | PortableImmediateRepr::EmptyTuple => None,
+            PortableImmediateRepr::Atom(_)
+            | PortableImmediateRepr::Nil
+            | PortableImmediateRepr::EmptyTuple => None,
         }
     }
 
@@ -139,7 +147,9 @@ impl PortableImmediate {
     pub const fn as_atom(&self) -> Option<&Atom> {
         match &self.repr {
             PortableImmediateRepr::Atom(atom) => Some(atom),
-            PortableImmediateRepr::Small(_) | PortableImmediateRepr::Nil | PortableImmediateRepr::EmptyTuple => None,
+            PortableImmediateRepr::Small(_)
+            | PortableImmediateRepr::Nil
+            | PortableImmediateRepr::EmptyTuple => None,
         }
     }
 
@@ -161,7 +171,9 @@ impl fmt::Debug for PortableImmediate {
                 .debug_tuple("PortableImmediate::Atom")
                 .field(atom)
                 .finish(),
-            PortableImmediateRepr::EmptyTuple => formatter.write_str("PortableImmediate::EmptyTuple"),
+            PortableImmediateRepr::EmptyTuple => {
+                formatter.write_str("PortableImmediate::EmptyTuple")
+            }
             PortableImmediateRepr::Nil => formatter.write_str("PortableImmediate::Nil"),
         }
     }

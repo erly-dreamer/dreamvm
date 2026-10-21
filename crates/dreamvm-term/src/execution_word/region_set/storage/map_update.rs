@@ -3505,6 +3505,7 @@ pub(super) fn map_update_same_portable_word(word: ExecutionWord, root: &Persiste
             crate::atom_registry::resolve(index)
                 .is_some_and(|entry| entry.atom_index().atom().as_str() == atom.as_str())
         }),
+        Ok(DecodedExecutionWord::EmptyTuple) => stored.is_empty_tuple(),
         Ok(DecodedExecutionWord::Nil) => stored.is_nil(),
         Ok(
             DecodedExecutionWord::Direct(_)

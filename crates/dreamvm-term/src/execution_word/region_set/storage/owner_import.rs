@@ -240,6 +240,8 @@ impl RegionSetOwner {
                         }
                         ExecutionWord::atom(resolved.index())
                             .map_err(|_| fail(RegionSetPersistentMapPairRejection::Capacity))?
+                    } else if immediate.is_empty_tuple() {
+                        ExecutionWord::empty_tuple()
                     } else if immediate.is_nil() {
                         ExecutionWord::nil()
                     } else {
@@ -497,6 +499,7 @@ impl RegionSetOwner {
                 let exported_root = match inline {
                     DetachedInlineTerm::Small(value) => self.small_word(value),
                     DetachedInlineTerm::Atom(atom) => self.atom_word(&atom),
+                    DetachedInlineTerm::EmptyTuple => Ok(self.nil_word()),
                     DetachedInlineTerm::Nil => Ok(self.nil_word()),
                 }
                 .map_err(|_| RegionSetFragmentInstallFailure {
@@ -559,6 +562,7 @@ impl RegionSetOwner {
                 let exported_root = match inline {
                     DetachedInlineTerm::Small(value) => self.small_word(value),
                     DetachedInlineTerm::Atom(atom) => self.atom_word(&atom),
+                    DetachedInlineTerm::EmptyTuple => Ok(self.nil_word()),
                     DetachedInlineTerm::Nil => Ok(self.nil_word()),
                 }
                 .map_err(|_| RegionSetFragmentInstallFailure {
@@ -670,6 +674,9 @@ impl RegionSetOwner {
                 PreparedModuleLiteralValueBatchRole::Inline(
                     ActivatedModuleLiteralInline::Atom(atom),
                 ) => self.atom_word(atom),
+                PreparedModuleLiteralValueBatchRole::Inline(
+                    ActivatedModuleLiteralInline::EmptyTuple,
+                ) => Ok(self.nil_word()),
                 PreparedModuleLiteralValueBatchRole::Inline(ActivatedModuleLiteralInline::Nil) => {
                     Ok(self.nil_word())
                 }
@@ -859,6 +866,7 @@ impl RegionSetOwner {
                     ActivatedModuleLiteralInline::Atom(atom) => self
                         .atom_word(atom)
                         .map_err(|_| FragmentHeapCopyRejection::Destination),
+                    ActivatedModuleLiteralInline::EmptyTuple => Ok(self.nil_word()),
                     ActivatedModuleLiteralInline::Nil => Ok(self.nil_word()),
                 },
                 |_, _, _, _| {
@@ -1178,6 +1186,7 @@ impl RegionSetOwner {
                             )?
                             .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
                         *output = match coordinate {
+                            LiteralResidentCoordinate::EmptyTuple => ExecutionWord::empty_tuple(),
                             LiteralResidentCoordinate::Direct { space, index, kind } => {
                                 let word = source
                                     .direct_root_word(space, index)
@@ -1624,6 +1633,9 @@ impl RegionSetOwner {
                         }
                         PreparedOwnedTermImportRole::Inline(DetachedInlineTerm::Atom(atom)) => {
                             self.atom_word(atom)
+                        }
+                        PreparedOwnedTermImportRole::Inline(DetachedInlineTerm::EmptyTuple) => {
+                            Ok(ExecutionWord::empty_tuple())
                         }
                         PreparedOwnedTermImportRole::Inline(DetachedInlineTerm::Nil)
                         | PreparedOwnedTermImportRole::SharedRoot { .. } => Ok(self.nil_word()),
@@ -2895,6 +2907,9 @@ impl RegionSetOwner {
                                 atom,
                             )) => ExecutionWord::atom(atom.index())
                                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?,
+                            PreparedImportedTermBuildRole::Inline(
+                                DetachedInlineTerm::EmptyTuple,
+                            ) => ExecutionWord::empty_tuple(),
                             PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Nil) => {
                                 ExecutionWord::nil()
                             }
@@ -3337,6 +3352,7 @@ impl RegionSetOwner {
                 match role {
                     DetachedInlineTerm::Small(value) => ExecutionWord::small(*value),
                     DetachedInlineTerm::Atom(atom) => ExecutionWord::atom(atom.index()),
+                    DetachedInlineTerm::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
                     DetachedInlineTerm::Nil => Ok(ExecutionWord::nil()),
                 }
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?,
@@ -3571,6 +3587,9 @@ impl RegionSetOwner {
                 PreparedOwnedTermImportRole::Inline(DetachedInlineTerm::Atom(atom)) => {
                     self.atom_word(atom)
                 }
+                PreparedOwnedTermImportRole::Inline(DetachedInlineTerm::EmptyTuple) => {
+                    Ok(self.nil_word())
+                }
                 PreparedOwnedTermImportRole::Inline(DetachedInlineTerm::Nil) => Ok(self.nil_word()),
                 PreparedOwnedTermImportRole::SharedRoot { .. } => Ok(self.nil_word()),
             } {
@@ -3801,6 +3820,9 @@ impl RegionSetOwner {
             }
             RegionSetDetachedMessageRole::Inline(DetachedInlineTerm::Atom(atom)) => {
                 self.atom_word(atom).map(Some)
+            }
+            RegionSetDetachedMessageRole::Inline(DetachedInlineTerm::EmptyTuple) => {
+                Ok(Some(self.nil_word()))
             }
             RegionSetDetachedMessageRole::Inline(DetachedInlineTerm::Nil) => {
                 Ok(Some(self.nil_word()))

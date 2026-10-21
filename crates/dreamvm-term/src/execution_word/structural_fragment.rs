@@ -2268,6 +2268,9 @@ impl FragmentBackingV1 {
         &self,
         word: FragmentStorageWord,
     ) -> Result<&[FragmentStorageWord], FragmentProjectionRejection> {
+        if word == FragmentStorageWord::empty_tuple() {
+            return Ok(&[]);
+        }
         let DecodedFragmentStorageWord::Local(reference) = word
             .decode()
             .map_err(|_| FragmentProjectionRejection::MalformedObject)?
@@ -3686,7 +3689,11 @@ fn scan_all_fields(
             add(&mut report.published_words_scanned, 1)?;
             add(&mut report.fields_decoded, 1)?;
             match word.decode() {
-                Ok(DecodedFragmentStorageWord::Small(_) | DecodedFragmentStorageWord::Nil) => {}
+                Ok(
+                    DecodedFragmentStorageWord::Small(_)
+                    | DecodedFragmentStorageWord::EmptyTuple
+                    | DecodedFragmentStorageWord::Nil,
+                ) => {}
                 Ok(DecodedFragmentStorageWord::Atom(index)) => {
                     if atom_registry::resolve(index).is_none() {
                         return Err(StructuralFragmentSealRejection::UnknownCanonicalAtom {
@@ -3800,6 +3807,9 @@ fn scan_all_fields(
             &segment.words[object.field_start..field_end],
             &mut seen,
             |word| {
+                if word == FragmentStorageWord::empty_tuple() {
+                    return Some(&[]);
+                }
                 let DecodedFragmentStorageWord::Local(reference) = word.decode().ok()? else {
                     return None;
                 };

@@ -812,7 +812,7 @@ pub(super) fn canonical_map_semantic_source_work(
                 TermBuildValue::ExistingRoot(_) => {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
-                TermBuildValue::Small(_) | TermBuildValue::Nil => {}
+                TermBuildValue::Small(_) | TermBuildValue::EmptyTuple | TermBuildValue::Nil => {}
                 TermBuildValue::Atom(atom) => charge(&mut work, atom.as_str().len(), maximum)?,
                 TermBuildValue::Node(node) => {
                     let visited = seen_nodes
@@ -964,6 +964,8 @@ impl TermBuildNode {
     pub(super) fn allocation_words(&self) -> Result<usize, RegionSetTermBuildRejection> {
         match self {
             Self::Cons { .. } => Ok(2),
+            Self::Tuple { fields } if fields.is_empty() => Ok(0),
+            Self::TupleUpdate { fields, .. } if fields.is_empty() => Ok(0),
             Self::Tuple { fields } => fields
                 .len()
                 .checked_add(1)
@@ -1286,6 +1288,9 @@ impl TermBuildNode {
                     Self::TupleUpdate { fields, .. } => fields.len(),
                     _ => unreachable!("matched tuple family"),
                 };
+                if field_count == 0 {
+                    return Ok(TermBuildNodePlacement::EmptyTuple);
+                }
                 let placement = TermBuildNodePlacement::Direct {
                     offset: *direct_words,
                     kind: DirectKind::Boxed,
@@ -1361,6 +1366,8 @@ impl TermBuildNode {
         &self,
     ) -> Result<Option<(DirectStartShape, usize)>, RegionSetTermBuildRejection> {
         match self {
+            Self::Tuple { fields } if fields.is_empty() => Ok(None),
+            Self::TupleUpdate { fields, .. } if fields.is_empty() => Ok(None),
             Self::Cons { .. } => Ok(Some((DirectStartShape::Cons, 2))),
             Self::Tuple { .. } | Self::TupleUpdate { .. } => Ok(Some((
                 DirectStartShape::Boxed,
@@ -2629,6 +2636,9 @@ fn prepare_module_literal_term_build_roles(
         }
         PreparedModuleLiteralValueBatchRole::Inline(ActivatedModuleLiteralInline::Atom(atom)) => {
             PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Atom(atom))
+        }
+        PreparedModuleLiteralValueBatchRole::Inline(ActivatedModuleLiteralInline::EmptyTuple) => {
+            PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::EmptyTuple)
         }
         PreparedModuleLiteralValueBatchRole::Inline(ActivatedModuleLiteralInline::Nil) => {
             PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Nil)

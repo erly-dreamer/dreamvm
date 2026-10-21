@@ -3781,6 +3781,11 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Returns a projection rejection when the root or tuple descriptor is
     /// malformed for this exact owner.
     pub fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        if self.word == ExecutionWord::empty_tuple() {
+            qualified_immediate_term_class(self.owner, self.word, self.source)
+                .map_err(map_live_semantic_rejection)?;
+            return Ok(Some(0));
+        }
         let decoded = self
             .word
             .decode()
@@ -3812,6 +3817,14 @@ impl<'owner> RegionSetTermRef<'owner> {
         index: usize,
         read: impl for<'child> FnOnce(RegionSetTermRef<'child>) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        if self.word == ExecutionWord::empty_tuple() {
+            qualified_immediate_term_class(self.owner, self.word, self.source)
+                .map_err(map_live_semantic_rejection)?;
+            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                index,
+                arity: 0,
+            });
+        }
         let decoded = self
             .word
             .decode()
@@ -4461,6 +4474,14 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         index: usize,
     ) -> Result<Option<ExecutionWord>, RegionSetTermProjectionRejection> {
+        if self.word == ExecutionWord::empty_tuple() {
+            qualified_immediate_term_class(self.owner, self.word, self.source)
+                .map_err(map_live_semantic_rejection)?;
+            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                index,
+                arity: 0,
+            });
+        }
         let decoded = self
             .word
             .decode()
@@ -4511,6 +4532,9 @@ impl<'owner> RegionSetTermRef<'owner> {
                     DetachedInlineTerm::Atom(atom),
                 ))
             }
+            DecodedExecutionWord::EmptyTuple => Ok(RegionSetDetachedMessageRolePlan::Inline(
+                DetachedInlineTerm::EmptyTuple,
+            )),
             DecodedExecutionWord::Nil => Ok(RegionSetDetachedMessageRolePlan::Inline(
                 DetachedInlineTerm::Nil,
             )),
@@ -4647,6 +4671,8 @@ impl<'owner> RegionSetTermRef<'owner> {
                     builder.small(value)?
                 } else if let Some(atom) = immediate.as_atom() {
                     builder.atom(atom.clone())?
+                } else if immediate.is_empty_tuple() {
+                    builder.tuple(&[])?
                 } else if immediate.is_nil() {
                     builder.nil()?
                 } else {

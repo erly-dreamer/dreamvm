@@ -171,7 +171,9 @@ fn module_literal_persistent_root(
                 atom.atom_index().atom().clone(),
             )))
         }
-        DecodedFragmentStorageWord::EmptyTuple => Ok(PersistentRoot::inline(PortableImmediate::empty_tuple())),
+        DecodedFragmentStorageWord::EmptyTuple => {
+            Ok(PersistentRoot::inline(PortableImmediate::empty_tuple()))
+        }
         DecodedFragmentStorageWord::Nil => Ok(PersistentRoot::inline(PortableImmediate::nil())),
         DecodedFragmentStorageWord::Local(reference) => {
             let child = source
@@ -518,12 +520,14 @@ pub(in crate::execution_word) fn prepare_activated_module_literal_hamt_cohort(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FragmentCopyPlacement {
+    EmptyTuple,
     Direct { index: usize, kind: DirectKind },
     Cold { zero_based_slot: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LiteralResidentCoordinate {
+    EmptyTuple,
     Direct {
         space: DirectSpace,
         index: usize,
@@ -1066,6 +1070,7 @@ impl UnsealedFragmentCopyLayout {
                     .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
                 resolved.push(
                     object.reused.unwrap_or(match object.placement {
+                        FragmentCopyPlacement::EmptyTuple => LiteralResidentCoordinate::EmptyTuple,
                         FragmentCopyPlacement::Direct { index, kind } => {
                             LiteralResidentCoordinate::Direct {
                                 space: DirectSpace::Young,
@@ -1115,6 +1120,7 @@ impl UnsealedFragmentCopyLayout {
             .zip(resolved.iter().copied())
         {
             let placement = match coordinate {
+                LiteralResidentCoordinate::EmptyTuple => FragmentCopyPlacement::EmptyTuple,
                 LiteralResidentCoordinate::Direct { index, kind, .. } => {
                     FragmentCopyPlacement::Direct { index, kind }
                 }
@@ -1547,6 +1553,7 @@ impl FragmentCopyPlan {
             };
             if let Some(coordinate) = reused {
                 let placement = match coordinate {
+                    LiteralResidentCoordinate::EmptyTuple => FragmentCopyPlacement::EmptyTuple,
                     LiteralResidentCoordinate::Direct { index, kind, .. } => {
                         FragmentCopyPlacement::Direct { index, kind }
                     }
@@ -1602,6 +1609,18 @@ impl FragmentCopyPlan {
                         .storage()
                         .object_fields(root)
                         .map_err(FragmentHeapCopyRejection::Projection)?;
+                    if root.shape() == FragmentObjectShape::Tuple && fields.is_empty() {
+                        objects.push(PlannedFragmentObject {
+                            root,
+                            placement: FragmentCopyPlacement::EmptyTuple,
+                            reused: None,
+                            binary_lease_slot: None,
+                            initializes_binary_lease: false,
+                            allocation_binary_carrier: None,
+                        });
+                        binary_inputs.push(None);
+                        continue;
+                    }
                     let object_words = if root.shape() == FragmentObjectShape::Tuple {
                         fields
                             .len()
@@ -4216,6 +4235,10 @@ impl FragmentCopyPlan {
                     source,
                     object.root,
                 )?));
+            } else if object.reused.is_none()
+                && object.placement == FragmentCopyPlacement::EmptyTuple
+            {
+                // No destination shell or child occurrences.
             } else if object.reused.is_none() {
                 let fields = source
                     .storage()

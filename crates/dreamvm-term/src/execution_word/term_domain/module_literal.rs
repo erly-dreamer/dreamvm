@@ -250,6 +250,7 @@ enum ActivatedModuleLiteralTermCoordinate {
 enum ActivatedModuleLiteralTermSource<'activation> {
     Small(i64),
     Atom(&'activation AtomIndex),
+    EmptyTuple,
     Nil,
     Forest(PersistentSemanticForestRoot<'activation>),
 }
@@ -406,6 +407,7 @@ pub enum ModuleLiteralValueBatchPreparationRejection {
 pub(crate) enum ActivatedModuleLiteralInline {
     Small(i64),
     Atom(AtomIndex),
+    EmptyTuple,
     Nil,
 }
 
@@ -727,6 +729,7 @@ impl ActivatedModuleLiteralTermRef<'_> {
                 | SemanticScalar::CanonicalIdentity(_)
                 | SemanticScalar::Resource(_)
                 | SemanticScalar::Binary(_)
+                | SemanticScalar::EmptyTuple
                 | SemanticScalar::Nil,
             )
             | SemanticValue::Object(_) => None,
@@ -1119,6 +1122,11 @@ impl ActivatedModuleLiteralSelection<'_> {
             Some(ActivatedModuleLiteralInline::Atom(atom)) => {
                 RegionSetExactImmediate::Atom(atom.atom().clone())
             }
+            Some(ActivatedModuleLiteralInline::EmptyTuple) => {
+                return Ok(RegionSetExactProbe::OtherClass(LexicalTermClass::Tuple {
+                    arity: 0,
+                }));
+            }
             Some(ActivatedModuleLiteralInline::Nil) => RegionSetExactImmediate::Nil,
             None => {
                 return self.with_term_ref(|term| {
@@ -1162,6 +1170,9 @@ impl ActivatedModuleLiteralSelection<'_> {
             ActivatedModuleLiteralSelectionStorage::Inline(ActivatedModuleLiteralInline::Atom(
                 atom,
             )) => ActivatedModuleLiteralTermSource::Atom(atom),
+            ActivatedModuleLiteralSelectionStorage::Inline(
+                ActivatedModuleLiteralInline::EmptyTuple,
+            ) => ActivatedModuleLiteralTermSource::EmptyTuple,
             ActivatedModuleLiteralSelectionStorage::Inline(ActivatedModuleLiteralInline::Nil) => {
                 ActivatedModuleLiteralTermSource::Nil
             }
@@ -1172,6 +1183,9 @@ impl ActivatedModuleLiteralSelection<'_> {
                 ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Atom(
                     atom,
                 )) => ActivatedModuleLiteralTermSource::Atom(atom),
+                ActivatedModuleLiteralRoleStorage::Inline(
+                    ActivatedModuleLiteralInline::EmptyTuple,
+                ) => ActivatedModuleLiteralTermSource::EmptyTuple,
                 ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Nil) => {
                     ActivatedModuleLiteralTermSource::Nil
                 }
@@ -1224,6 +1238,9 @@ impl ExactMapKeySemanticSource for ActivatedModuleLiteralTermRef<'_> {
             ActivatedModuleLiteralTermSource::Atom(atom) => Ok(SemanticValue::Scalar(
                 SemanticScalar::Atom(atom.atom().as_str()),
             )),
+            ActivatedModuleLiteralTermSource::EmptyTuple => {
+                Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
+            }
             ActivatedModuleLiteralTermSource::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             ActivatedModuleLiteralTermSource::Forest(source) => match self.coordinate {
                 ActivatedModuleLiteralTermCoordinate::Root => source.root_value(),
@@ -1667,6 +1684,7 @@ enum RootRole {
 enum InlineValue<'image> {
     Small(i64),
     Atom(&'image Atom),
+    EmptyTuple,
     Nil,
 }
 
@@ -1942,6 +1960,11 @@ where
                             .ok_or(ModuleLiteralActivationRejection::AtomIdentity)?,
                     )));
             }
+            PlannedValue::Inline(InlineValue::EmptyTuple) => {
+                Self::reserve_vec(&mut self.roles, 1)?;
+                self.roles
+                    .push(RootRole::Inline(ActivatedModuleLiteralInline::EmptyTuple));
+            }
             PlannedValue::Inline(InlineValue::Nil) => {
                 Self::reserve_vec(&mut self.roles, 1)?;
                 self.roles
@@ -1993,6 +2016,9 @@ where
             Source::Etf(EtfTerm::List { elements, tail }) if elements.is_empty() => {
                 self.plan_value(Source::Etf(tail))
             }
+            Source::Etf(EtfTerm::Tuple(elements)) if elements.is_empty() => {
+                Ok(PlannedValue::Inline(InlineValue::EmptyTuple))
+            }
             Source::Etf(EtfTerm::Tuple(elements)) => self.add_node(NodeSource::Tuple(elements)),
             Source::Etf(EtfTerm::List { elements, tail }) => self.add_node(NodeSource::ListCell {
                 elements,
@@ -2022,10 +2048,15 @@ where
                 for (sorted, original) in fields.iter().copied().enumerate() {
                     order[original] = sorted;
                 }
-                let PlannedValue::Node { word: order } =
-                    self.add_node(NodeSource::RecordFieldOrder(order))?
-                else {
-                    unreachable!("an order tuple is boxed");
+                let order = if order.is_empty() {
+                    execution_word_proof().fragment_empty_tuple()
+                } else {
+                    let PlannedValue::Node { word } =
+                        self.add_node(NodeSource::RecordFieldOrder(order))?
+                    else {
+                        unreachable!("a nonempty order tuple is boxed");
+                    };
+                    word
                 };
                 let hash = crate::execution_word::native_record_definition_hash(
                     &record.module,
@@ -2418,6 +2449,9 @@ where
                 .fragment_small(value)
                 .map_err(ModuleLiteralActivationRejection::Word),
             PlannedValue::Inline(InlineValue::Atom(atom)) => self.atom_fragment_word(atom),
+            PlannedValue::Inline(InlineValue::EmptyTuple) => {
+                Ok(execution_word_proof().fragment_empty_tuple())
+            }
             PlannedValue::Inline(InlineValue::Nil) => Ok(execution_word_proof().fragment_nil()),
             PlannedValue::Node { word } => Ok(word),
         }
@@ -2432,6 +2466,9 @@ where
                 .fragment_small(value)
                 .map_err(ModuleLiteralActivationRejection::Word),
             PlannedValue::Inline(InlineValue::Atom(atom)) => self.atom_fragment_word(atom),
+            PlannedValue::Inline(InlineValue::EmptyTuple) => {
+                Ok(execution_word_proof().fragment_empty_tuple())
+            }
             PlannedValue::Inline(InlineValue::Nil) => Ok(execution_word_proof().fragment_nil()),
             PlannedValue::Node { word } => {
                 let reference = match word
@@ -3043,6 +3080,9 @@ fn activated_semantic_forest<Error>(
             ),
             ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Atom(atom)) => {
                 PersistentRoot::inline(PortableImmediate::atom(atom.atom().clone()))
+            }
+            ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::EmptyTuple) => {
+                PersistentRoot::inline(PortableImmediate::empty_tuple())
             }
             ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Nil) => {
                 PersistentRoot::inline(PortableImmediate::nil())

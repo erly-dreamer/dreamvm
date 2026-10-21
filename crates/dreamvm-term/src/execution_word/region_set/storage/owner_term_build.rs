@@ -514,6 +514,8 @@ impl RegionSetOwner {
                         }
                         ExecutionWord::atom(resolved.index())
                             .map_err(|_| fail(RegionSetPersistentMapPairRejection::Capacity))?
+                    } else if immediate.is_empty_tuple() {
+                        ExecutionWord::empty_tuple()
                     } else if immediate.is_nil() {
                         ExecutionWord::nil()
                     } else {
@@ -1431,6 +1433,10 @@ impl RegionSetOwner {
                     None
                 }
                 TermBuildNode::Tuple { fields } => {
+                    if fields.is_empty() && matches!(*placement, TermBuildNodePlacement::EmptyTuple)
+                    {
+                        continue;
+                    }
                     if !matches!(*placement, TermBuildNodePlacement::Direct {
                         offset, kind: DirectKind::Boxed
                     } if offset == words.len())

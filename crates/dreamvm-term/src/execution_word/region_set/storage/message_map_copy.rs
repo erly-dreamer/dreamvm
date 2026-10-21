@@ -216,6 +216,8 @@ impl RegionSetOwner {
                     let index = crate::atom_registry::try_intern_atom(atom)
                         .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
                     ExecutionWord::atom(index.index())
+                } else if value.is_empty_tuple() {
+                    Ok(ExecutionWord::empty_tuple())
                 } else if value.is_nil() {
                     Ok(ExecutionWord::nil())
                 } else {

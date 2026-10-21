@@ -1117,7 +1117,9 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
     }
 
     fn tuple_arity(&self, word: ExecutionWord) -> Result<usize, ()> {
-        if word == ExecutionWord::empty_tuple() { return Ok(0); }
+        if word == ExecutionWord::empty_tuple() {
+            return Ok(0);
+        }
         let (space, start) = self.tuple_coordinate(word)?;
         let header = match self
             .word_at(space, start)?
@@ -3473,6 +3475,7 @@ enum TermBuildBinaryPayload {
 
 #[derive(Clone, Copy)]
 enum TermBuildNodePlacement {
+    EmptyTuple,
     Direct {
         offset: usize,
         kind: DirectKind,
@@ -7381,6 +7384,7 @@ impl<'owner> LiveB5Source<'owner> {
                 }
                 return Ok(Some(
                     object.reused.unwrap_or(match object.placement {
+                        FragmentCopyPlacement::EmptyTuple => LiteralResidentCoordinate::EmptyTuple,
                         FragmentCopyPlacement::Direct { index, kind } => {
                             LiteralResidentCoordinate::Direct {
                                 space: DirectSpace::Young,
@@ -12433,6 +12437,10 @@ impl RegionSetOwner {
                     }
                 }
                 TermBuildNode::Tuple { fields } => {
+                    if fields.is_empty() && matches!(placement, TermBuildNodePlacement::EmptyTuple)
+                    {
+                        continue;
+                    }
                     let TermBuildNodePlacement::Direct {
                         offset,
                         kind: DirectKind::Boxed,
@@ -12491,12 +12499,13 @@ impl RegionSetOwner {
                     source: tuple_source,
                     fields,
                 } => {
-                    let TermBuildNodePlacement::Direct {
-                        offset,
-                        kind: DirectKind::Boxed,
-                    } = placement
-                    else {
-                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    let offset = match placement {
+                        TermBuildNodePlacement::EmptyTuple if fields.is_empty() => 0,
+                        TermBuildNodePlacement::Direct {
+                            offset,
+                            kind: DirectKind::Boxed,
+                        } => offset,
+                        _ => return Err(RegionSetTermBuildRejection::OwnerStorageInvariant),
                     };
                     initialize_term_build_tuple_update(
                         &mut draft,
@@ -12890,6 +12899,7 @@ impl RegionSetOwner {
             .map_err(map_term_build_relocation_rejection)?;
         for placement in plan.node_placements.iter().copied() {
             let reachable = match placement {
+                TermBuildNodePlacement::EmptyTuple => true,
                 TermBuildNodePlacement::Direct { offset, .. } => {
                     let index = source
                         .descriptor
@@ -15852,6 +15862,7 @@ fn resolve_term_build_value(
                 .copied()
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             match placement {
+                TermBuildNodePlacement::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
                 TermBuildNodePlacement::Direct { offset, kind } => {
                     let index = first_direct_index
                         .checked_add(offset)
@@ -16764,6 +16775,16 @@ fn initialize_term_build_tuple_update(
         },
         work,
     )?;
+    if tuple_word == ExecutionWord::empty_tuple() {
+        return if fields.is_empty() {
+            Ok(())
+        } else {
+            Err(RegionSetTermBuildRejection::TupleUpdateSource {
+                expected: fields.len(),
+                observed: Some(0),
+            })
+        };
+    }
     let DecodedExecutionWord::Direct(reference) = tuple_word
         .decode()
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
@@ -16804,6 +16825,9 @@ fn initialize_term_build_tuple_update(
         });
     }
 
+    if fields.is_empty() {
+        return Ok(());
+    }
     let payload_words =
         u64::try_from(fields.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
     let header = ObjectStorageWord::header(ObjectKind::Tuple, payload_words)
@@ -17119,6 +17143,9 @@ fn initialize_term_build_nodes(
                 }
             }
             TermBuildNode::Tuple { fields } => {
+                if fields.is_empty() && matches!(placement, TermBuildNodePlacement::EmptyTuple) {
+                    continue;
+                }
                 let TermBuildNodePlacement::Direct {
                     offset,
                     kind: DirectKind::Boxed,
@@ -17175,12 +17202,13 @@ fn initialize_term_build_nodes(
                 source: tuple_source,
                 fields,
             } => {
-                let TermBuildNodePlacement::Direct {
-                    offset,
-                    kind: DirectKind::Boxed,
-                } = placement
-                else {
-                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                let offset = match placement {
+                    TermBuildNodePlacement::EmptyTuple if fields.is_empty() => 0,
+                    TermBuildNodePlacement::Direct {
+                        offset,
+                        kind: DirectKind::Boxed,
+                    } => offset,
+                    _ => return Err(RegionSetTermBuildRejection::OwnerStorageInvariant),
                 };
                 initialize_term_build_tuple_update(
                     draft,
@@ -17566,6 +17594,7 @@ fn initialize_fragment_copy_objects(
             continue;
         }
         match object.placement {
+            FragmentCopyPlacement::EmptyTuple => {}
             FragmentCopyPlacement::Direct { index, kind } => {
                 if let Some(binary) = plan.take_binary_input(object_index)? {
                     if kind != DirectKind::Boxed {
@@ -18039,6 +18068,7 @@ fn fragment_placed_word(
 ) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
     if let Some(coordinate) = reused {
         return match coordinate {
+            LiteralResidentCoordinate::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
             LiteralResidentCoordinate::Direct { space, index, kind } => {
                 let pointer = destination_direct_pointer(destination_base, space, index)
                     .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
@@ -18052,6 +18082,7 @@ fn fragment_placed_word(
         };
     }
     match placement {
+        FragmentCopyPlacement::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
         FragmentCopyPlacement::Direct { index, kind } => {
             let pointer = destination_direct_pointer(destination_base, DirectSpace::Young, index)
                 .map_err(|_| FragmentHeapCopyRejection::Capacity)?;

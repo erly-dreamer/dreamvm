@@ -3161,7 +3161,9 @@ impl SelectedTermBuildMapCensus {
                             TermBuildValue::ExistingRoot(_) => {
                                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                             }
-                            TermBuildValue::Small(_) | TermBuildValue::Nil => {}
+                            TermBuildValue::Small(_)
+                            | TermBuildValue::EmptyTuple
+                            | TermBuildValue::Nil => {}
                             TermBuildValue::Atom(atom) => self.charge(atom.as_str().len())?,
                             TermBuildValue::Node(node_index) => {
                                 let node_index = *node_index;

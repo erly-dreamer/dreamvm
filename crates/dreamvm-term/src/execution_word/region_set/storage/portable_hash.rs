@@ -902,6 +902,15 @@ impl RegionSetOwner {
                                 work_charged
                             );
                         }
+                        DecodedExecutionWord::EmptyTuple => {
+                            need_traversal!(
+                                1,
+                                RegionSetPortableHashWork::Resident(root),
+                                work_charged
+                            );
+                            session.work.push(RegionSetPortableHashWork::End);
+                            emit!(PortableHashEvent::BeginTuple { arity: 0 }, work_charged);
+                        }
                         DecodedExecutionWord::Nil => {
                             emit!(PortableHashEvent::Nil, work_charged);
                         }
@@ -1674,6 +1683,16 @@ impl RegionSetOwner {
                             emit!(PortableHashEvent::Integer(value), work_charged);
                         } else if let Some(atom) = value.as_atom() {
                             emit!(PortableHashEvent::Atom(atom.as_bytes()), work_charged);
+                        } else if value.is_empty_tuple() {
+                            need_traversal!(
+                                1,
+                                RegionSetPortableHashWork::Persistent(
+                                    PersistentMapPairRoot::Inline(value)
+                                ),
+                                work_charged
+                            );
+                            session.work.push(RegionSetPortableHashWork::End);
+                            emit!(PortableHashEvent::BeginTuple { arity: 0 }, work_charged);
                         } else if value.is_nil() {
                             emit!(PortableHashEvent::Nil, work_charged);
                         } else {

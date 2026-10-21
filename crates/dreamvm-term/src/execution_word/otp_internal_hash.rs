@@ -349,6 +349,11 @@ pub(crate) fn otp_mix_non_immediate_scalar(
     scalar: &SemanticScalar<'_>,
 ) -> Result<(), PersistentMapRejection> {
     match scalar {
+        SemanticScalar::EmptyTuple => {
+            hasher.mix_alpha(IHASH_TYPE_TUPLE);
+            hasher.mix_beta(0);
+            Ok(())
+        }
         SemanticScalar::Float(val) => {
             hasher.mix_alpha(IHASH_TYPE_FLOAT);
             hasher.mix_beta(val.0);

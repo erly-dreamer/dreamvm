@@ -412,6 +412,24 @@ where
                     ));
                 }
             }
+            (SemanticValue::Scalar(SemanticScalar::EmptyTuple), SemanticValue::Object(object)) => {
+                if !matches!(
+                    right_source.object_header(object)?,
+                    SemanticObjectHeader::Tuple { arity: 0 }
+                ) {
+                    equal = false;
+                    break;
+                }
+            }
+            (SemanticValue::Object(object), SemanticValue::Scalar(SemanticScalar::EmptyTuple)) => {
+                if !matches!(
+                    left_source.object_header(object)?,
+                    SemanticObjectHeader::Tuple { arity: 0 }
+                ) {
+                    equal = false;
+                    break;
+                }
+            }
             (SemanticValue::Scalar(_), SemanticValue::Object(_))
             | (SemanticValue::Object(_), SemanticValue::Scalar(_)) => {
                 equal = false;
@@ -538,6 +556,10 @@ fn inline_step<LeftObject, RightObject>(
         }
         (SemanticValue::Object(left), SemanticValue::Object(right)) => {
             InlineStep::Descend(left, right)
+        }
+        (SemanticValue::Scalar(SemanticScalar::EmptyTuple), SemanticValue::Object(_))
+        | (SemanticValue::Object(_), SemanticValue::Scalar(SemanticScalar::EmptyTuple)) => {
+            InlineStep::Undecided
         }
         (SemanticValue::Scalar(_), SemanticValue::Object(_))
         | (SemanticValue::Object(_), SemanticValue::Scalar(_)) => InlineStep::Unequal,

@@ -156,6 +156,7 @@ pub(super) fn qualified_decoded_immediate_term_class(
             }
             LexicalTermClass::Atom
         }
+        DecodedExecutionWord::EmptyTuple => LexicalTermClass::Tuple { arity: 0 },
         DecodedExecutionWord::Nil => LexicalTermClass::Nil,
         DecodedExecutionWord::NonValue => return Err(PersistentMapRejection::InvalidFragmentWord),
         _ => unreachable!("only selected immediate kinds enter classification"),
@@ -373,7 +374,9 @@ impl<'source> LiveRegionSemanticSource<'source> {
                     .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?
                     .name(),
             ))),
-            DecodedExecutionWord::EmptyTuple => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
+            DecodedExecutionWord::EmptyTuple => {
+                Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
+            }
             DecodedExecutionWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             DecodedExecutionWord::NonValue => Err(PersistentMapRejection::InvalidFragmentWord),
             DecodedExecutionWord::Direct(reference) => {

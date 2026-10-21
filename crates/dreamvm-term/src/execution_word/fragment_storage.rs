@@ -316,7 +316,7 @@ impl FragmentStorageWord {
         Self::from_bits(ExecutionWord::nil().raw())
     }
 
-    const fn empty_tuple() -> Self {
+    pub(super) const fn empty_tuple() -> Self {
         Self::from_bits(ExecutionWord::empty_tuple().raw())
     }
 
@@ -508,6 +508,10 @@ impl ExecutionWordProof {
 
     /// Mint the proof-only Fragment nil encoding.
     #[must_use]
+    pub const fn fragment_empty_tuple(&self) -> FragmentStorageWord {
+        FragmentStorageWord::empty_tuple()
+    }
+
     pub const fn fragment_nil(&self) -> FragmentStorageWord {
         FragmentStorageWord::nil()
     }

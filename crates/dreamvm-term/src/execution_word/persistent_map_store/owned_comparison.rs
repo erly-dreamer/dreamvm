@@ -853,6 +853,7 @@ fn retain_source_locus(
                 .atom()
                 .clone(),
         ),
+        DecodedFragmentStorageWord::EmptyTuple => OwnedTerm::portable_empty_tuple(),
         DecodedFragmentStorageWord::Nil => OwnedTerm::portable_nil(),
         DecodedFragmentStorageWord::Local(reference) => {
             let edge = source.fragment_edge(owner)?;

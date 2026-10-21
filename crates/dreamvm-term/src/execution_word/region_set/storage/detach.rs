@@ -619,7 +619,9 @@ fn persistent_root_from_detach_word(
                 PersistentRoot::inline(PortableImmediate::atom(entry.atom_index().atom().clone()))
             })
             .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
-        DecodedExecutionWord::EmptyTuple => Ok(PersistentRoot::inline(PortableImmediate::empty_tuple())),
+        DecodedExecutionWord::EmptyTuple => {
+            Ok(PersistentRoot::inline(PortableImmediate::empty_tuple()))
+        }
         DecodedExecutionWord::Nil => Ok(PersistentRoot::inline(PortableImmediate::nil())),
         DecodedExecutionWord::NonValue => {
             Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)

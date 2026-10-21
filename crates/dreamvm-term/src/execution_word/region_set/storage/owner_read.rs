@@ -227,7 +227,9 @@ impl RegionSetOwner {
         match decoded {
             DecodedExecutionWord::NonValue => Err(RegionSetTermRefRejection::NonValue),
             DecodedExecutionWord::Small(value) => Ok(Some(value)),
-            DecodedExecutionWord::Atom(_) | DecodedExecutionWord::Nil => Ok(None),
+            DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
+            | DecodedExecutionWord::Nil => Ok(None),
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
                 let source = LiveB5Source::open_detach_in(self, geometry)
                     .map_err(map_root_storage_rejection)
@@ -277,6 +279,9 @@ impl RegionSetOwner {
                     ))
                 })
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)),
+            DecodedExecutionWord::EmptyTuple => Ok(Ok(RegionSetExactProbe::OtherClass(
+                LexicalTermClass::Tuple { arity: 0 },
+            ))),
             DecodedExecutionWord::Nil => Ok(Ok(RegionSetExactProbe::Immediate(
                 RegionSetExactImmediate::Nil,
             ))),

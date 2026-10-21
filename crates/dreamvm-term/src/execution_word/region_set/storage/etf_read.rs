@@ -135,6 +135,9 @@ fn capture_fragment_field(
                 .map(RegionSetEtfEncodeValue::resident)
                 .map_err(|_| invalid())
         }
+        DecodedFragmentStorageWord::EmptyTuple => {
+            Ok(RegionSetEtfEncodeValue::resident(proof.empty_tuple()))
+        }
         DecodedFragmentStorageWord::Nil => Ok(RegionSetEtfEncodeValue::resident(proof.nil())),
         DecodedFragmentStorageWord::Local(reference) => {
             let PersistentRootProjection::Fragment { backing, .. } =
