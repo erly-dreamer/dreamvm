@@ -18,6 +18,7 @@ struct Probe {
     pid: Option<DreamPid>,
     /// `fcalls` at the start of each resumed slice.
     fcalls_at_resume: Vec<i32>,
+    public_reductions_at_resume: Vec<u64>,
 }
 
 thread_local! {
@@ -52,6 +53,12 @@ pub(super) fn resume_reporting_no_work(
 ) {
     let fcalls = destination.task.interp.fcalls;
     PROBE.with(|probe| probe.borrow_mut().fcalls_at_resume.push(fcalls));
+    PROBE.with(|probe| {
+        probe
+            .borrow_mut()
+            .public_reductions_at_resume
+            .push(destination.task.interp.current_slot_reductions())
+    });
     let mut context = YieldingResumeContext::new(destination);
     let step = continuation.resume(&mut context);
     let terminal = context.into_terminal();
@@ -125,6 +132,7 @@ fn a_yielded_slice_continues_in_the_slot_and_spends_budget_every_second_slice() 
                 "{result:?}"
             );
             let fcalls = PROBE.with(|probe| probe.borrow().fcalls_at_resume.clone());
+            let public = PROBE.with(|probe| probe.borrow().public_reductions_at_resume.clone());
             assert!(
                 fcalls.len() >= 3,
                 "the provider yields several slices: {}",
@@ -138,6 +146,10 @@ fn a_yielded_slice_continues_in_the_slot_and_spends_budget_every_second_slice() 
                 fcalls.windows(3).all(|run| run[2] < run[0]),
                 "a continuation that reports no work gets one free slice, then spends \
                  budget on each: {fcalls:?}"
+            );
+            assert!(
+                public.windows(2).all(|pair| pair[1] == pair[0]),
+                "the synthetic budget floor must not bill public reductions: {public:?}"
             );
         })
         .unwrap()

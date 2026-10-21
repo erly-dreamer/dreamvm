@@ -7933,7 +7933,11 @@ impl Scheduler {
                                     } else {
                                         uncharged_yielded_slices += 1;
                                         if uncharged_yielded_slices > 1 {
-                                            task.interp.charge_resident_yielding_reductions(1);
+                                            // This floor limits physical scheduling work,
+                                            // not the BIF's public reduction receipt.
+                                            task.interp.bump_leave_reductions(
+                                                task.interp.fcalls.saturating_sub(1),
+                                            );
                                         }
                                     }
                                     // A refused heap reservation is a collection request:
