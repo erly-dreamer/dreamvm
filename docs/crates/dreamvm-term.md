@@ -260,7 +260,8 @@ authority. Ordinary preparation still seals the complete destination inventory.
 
 The plan's committed-allocation quantity (`allocation_words(&self)`) accounts all
 17 `TermBuildNode` variants and cold classes in exact accordance with OTP 29.0.5
-BEAM heap sizing: cons cells (2 words), tuples (`len + 1`), finite floats
+BEAM heap sizing: cons cells (2 words), nonempty tuples (`len + 1`), empty
+tuples (0), finite floats
 (`FLOAT_HEAP_WORDS` = 2), normalized boxed integers (`limbs.len() + 1`),
 canonical identities (`beam_heap_words`), magic references and native resources
 (3 words, `ERTS_MAGIC_REF_WORDS`), local funs (`2 + env.len()`), external funs
@@ -1864,10 +1865,20 @@ Generated ordinary definitions use the fitting tail. An imported definition
 that is still outside the published source selects the complete checked
 transaction, which validates its graph before publishing the record. Both
 retain the same plan on refusal and the original complete root inventory.
-Canonical zero-word empty tuple publication remains a foundation prerequisite:
-an empty order tuple must use that actual destination support rather than a
-Native-specific accounting subtraction. The empty-record control targets the
-pinned OTP geometry.
+Empty order tuples use the canonical intrinsic empty tuple, so an ordinary
+empty Native graph physically occupies the pinned OTP eight-word geometry.
+The empty tuple has no direct object, cold slot, start entry, literal origin,
+or callable lease. Ordinary builders and validated legacy Tuple0 imports
+publish the same constant. Tuple updates validate their source and every
+supplied update before publishing an empty result. Root and domain checks
+remain mandatory even though collection leaves the intrinsic unchanged.
+
+The intrinsic is semantically Tuple0, equal to a legacy empty tuple and
+ordered before nonempty tuples. Routing and OTP hashes consume tuple arity
+zero, and ETF emits the ordinary empty tuple bytes. Portable ownership and
+bounded visitors retain tuple begin/end events; the leaf encoding does not
+make the tuple an OTP immediate for hashing. Persistent literal admission now
+includes actual empty-tuple publication without charging a virtual shell.
 
 Immutable context-to-context cursor construction reuses the original context
 source view instead of constructing another identical binary window. The
@@ -1894,7 +1905,7 @@ current payloads and lifecycle state. Collection and replacement retain complete
 retained-graph traversal and their eager worklist reservation. No trace or
 validation proof survives append preparation.
 
-The B5 trace omits only canonical small, in-range atom, nil, and non-value
+The B5 trace omits only canonical small, in-range atom, empty tuple, nil, and non-value
 words from its pending worklist because those words have no reachability effect.
 Malformed words are not skipped; checked rejection retains their original
 locations and traversal order.

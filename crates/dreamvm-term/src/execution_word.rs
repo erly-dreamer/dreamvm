@@ -1431,8 +1431,8 @@ mod tests {
             ))
         );
         assert_eq!(
-            ExecutionWord::from_raw((2 << TAG_BITS) | ExecutionPrimaryTag::Special.bits()),
-            Err(ExecutionWordError::UnknownSpecial(2))
+            ExecutionWord::from_raw((3 << TAG_BITS) | ExecutionPrimaryTag::Special.bits()),
+            Err(ExecutionWordError::UnknownSpecial(3))
         );
         assert_eq!(
             ExecutionWord::non_value().decode_public(),
@@ -1733,4 +1733,27 @@ fn native_record_definition_hash<'atom>(
     Ok(hash
         .finish()
         .expect("the canonical definition tuple is complete"))
+}
+
+#[cfg(test)]
+#[test]
+fn canonical_empty_tuple_encoding_reserves_only_exact_special_two() {
+    let empty = ExecutionWord::empty_tuple();
+    assert_eq!(empty.raw(), 22);
+    assert_eq!(empty.decode_public(), Ok(DecodedExecutionWord::EmptyTuple));
+    assert!(empty.is_canonical_b5_trace_noop());
+    for raw in [30, 38, 22 | (1_u64 << 63)] {
+        assert!(matches!(
+            ExecutionWord::from_raw(raw),
+            Err(ExecutionWordError::UnknownSpecial(_))
+        ));
+    }
+    assert_eq!(
+        ExecutionWord::nil().decode_public(),
+        Ok(DecodedExecutionWord::Nil)
+    );
+    assert_eq!(
+        ExecutionWord::non_value().decode_public(),
+        Err(ExecutionWordError::InternalNonValueEscaped)
+    );
 }

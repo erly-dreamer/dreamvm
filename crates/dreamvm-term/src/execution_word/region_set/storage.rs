@@ -7423,7 +7423,8 @@ impl<'owner> LiveB5Source<'owner> {
         let mut additional = 0usize;
         for (fragment, plan) in fragments.iter().zip(plans) {
             for object in plan.objects() {
-                if object.reused.is_some() {
+                if object.reused.is_some() || object.placement == FragmentCopyPlacement::EmptyTuple
+                {
                     continue;
                 }
                 let Some((origin, _)) = Self::literal_origin_for_fragment(fragment, object.root)
@@ -7463,7 +7464,8 @@ impl<'owner> LiveB5Source<'owner> {
             .ok_or(FragmentHeapCopyRejection::Capacity)?;
         for (fragment, plan) in fragments.iter().zip(plans) {
             for object in plan.objects() {
-                if object.reused.is_some() {
+                if object.reused.is_some() || object.placement == FragmentCopyPlacement::EmptyTuple
+                {
                     continue;
                 }
                 let Some((origin, source_root)) =
@@ -7506,7 +7508,8 @@ impl<'owner> LiveB5Source<'owner> {
         for (fragment, plan) in fragments.iter().zip(plans) {
             for object in plan.objects() {
                 charge(128);
-                if object.reused.is_some() {
+                if object.reused.is_some() || object.placement == FragmentCopyPlacement::EmptyTuple
+                {
                     continue;
                 }
                 charge(

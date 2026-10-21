@@ -240,3 +240,198 @@ fn heap_word_observation_excludes_nested_module_literals() {
 
     assert_eq!(sender.heap_word_observation().young_words, 3);
 }
+
+#[test]
+fn canonical_empty_tuple_builder_clone_and_gc_have_zero_destination_extents() {
+    let domain = Domain::new();
+    let foreign = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let prepared = PreparedTermBuildPlan::build(0, |builder, _| {
+        let empty = builder.tuple(&[])?;
+        builder.select_result(empty)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(prepared.direct_words, 0);
+    assert!(prepared.nodes.is_empty());
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            prepared,
+        )
+        .unwrap()
+        .exported_root;
+    assert_eq!(root, ExecutionWord::empty_tuple());
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(
+        (
+            source.descriptor.young_len,
+            source.descriptor.old_len,
+            source.descriptor.young_capacity,
+            source.descriptor.old_capacity,
+            source.descriptor.cold_len,
+            source.descriptor.cold_capacity
+        ),
+        (0, 0, 0, 0, 0, 0)
+    );
+    owner
+        .with_term_ref(&domain.lease, root, |term| {
+            assert_eq!(term.tuple_arity(), Ok(Some(0)));
+            assert_eq!(term.class(), Ok(LexicalTermClass::Tuple { arity: 0 }));
+            assert_eq!(term.shared_copy_words(), Ok(0));
+            assert_eq!(term.flat_copy_words(), Ok(0));
+            assert!(matches!(
+                term.with_tuple_element(0, |_| ()),
+                Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { index: 0, arity: 0 })
+            ));
+        })
+        .unwrap();
+    assert!(owner.with_term_ref(&foreign.lease, root, |_| ()).is_err());
+    for mode in [B5CollectionMode::Minor, B5CollectionMode::Full] {
+        let collected = owner
+            .collect_stopped_for(&domain.lease, Box::new([root]), mode, None)
+            .ok()
+            .expect("canonical empty tuple survives each collection kind");
+        assert_eq!(collected.roots.as_ref(), [root]);
+        assert_eq!(collected.owner.generation_word_lens(), (0, 0));
+        owner = collected.owner;
+    }
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let copy = receiver
+        .try_copy_resident_graph_from(
+            &owner,
+            &domain.lease,
+            &[root],
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.exported_root, root);
+    assert_eq!(receiver.generation_word_lens(), (0, 0));
+    receiver.close();
+    owner.close();
+}
+
+#[test]
+fn canonical_empty_tuple_matches_legacy_tuple_and_sorts_before_nonempty_tuple() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input(1, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let legacy = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let root = ExecutionWord::empty_tuple();
+    owner
+        .with_term_ref(&domain.lease, root, |empty| {
+            owner
+                .with_term_ref(&domain.lease, legacy, |old| {
+                    assert_eq!(empty.exact_equal(&old), Ok(true));
+                    assert_eq!(old.exact_equal(&empty), Ok(true));
+                    assert_eq!(empty.total_cmp(&old), Ok(core::cmp::Ordering::Equal));
+                    assert_eq!(old.total_cmp(&empty), Ok(core::cmp::Ordering::Equal));
+                })
+                .unwrap();
+            owner
+                .with_term_ref(&domain.lease, ExecutionWord::nil(), |nil| {
+                    assert_eq!(empty.exact_equal(&nil), Ok(false));
+                    assert_eq!(empty.total_cmp(&nil), Ok(core::cmp::Ordering::Less));
+                })
+                .unwrap();
+        })
+        .unwrap();
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let copied = receiver
+        .try_copy_resident_graph_from(
+            &owner,
+            &domain.lease,
+            &[legacy],
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(copied.exported_root, root);
+    assert_eq!(receiver.generation_word_lens(), (0, 0));
+    receiver.close();
+    owner.close();
+}
+
+#[test]
+fn canonical_empty_tuple_module_inline_and_update_keep_zero_storage() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Tuple(vec![]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    assert_eq!(cohort.len(), 1);
+    assert_eq!(cohort.roles().len(), 1);
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    assert_eq!(root, ExecutionWord::empty_tuple());
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert!(source.literal_origins.is_empty());
+    assert_eq!(
+        (source.descriptor.young_len, source.descriptor.cold_len),
+        (0, 0)
+    );
+    for (source, valid) in [(root, true), (ExecutionWord::small(7).unwrap(), false)] {
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let source = builder.existing(roots.get(0).unwrap())?;
+            let updated = builder.tuple_update(source, 0, &[])?;
+            builder.select_result(updated)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let result = owner.install_prepared_term_build(
+            &domain.lease,
+            Box::new([source]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        );
+        if valid {
+            assert_eq!(result.unwrap().exported_root, root);
+        } else {
+            assert!(matches!(
+                result,
+                Err(RegionSetTermBuildRejection::TupleUpdateSource {
+                    expected: 0,
+                    observed: None
+                })
+            ));
+        }
+        assert_eq!(owner.generation_word_lens(), (0, 0));
+    }
+    owner.close();
+}

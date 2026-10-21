@@ -1773,6 +1773,9 @@ impl RegionSetOwner {
         let [TermBuildNode::Tuple { fields }] = plan.nodes.as_slice() else {
             return Ok(None);
         };
+        if fields.is_empty() {
+            return Ok(None);
+        }
         if plan.cold_descriptors != 0
             || plan.young_binary_words != 0
             || plan.active_writable_alias.is_some()

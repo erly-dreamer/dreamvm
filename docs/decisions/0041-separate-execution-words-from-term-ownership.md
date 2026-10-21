@@ -190,8 +190,8 @@ path may expose its lease, storage descriptor, or execution word. This is the
 required backing for `DecodeRef<'a>` on `&'a [u8]` and `&'a str`; copying into
 an unconstrained temporary `Vec` does not satisfy that lifetime contract.
 
-`PortableImmediate` admits only the portable small-integer, atom, and nil
-forms and never admits the interpreter non-value. Every compound or boxed
+`PortableImmediate` admits only portable small-integer, atom, empty-tuple,
+and nil forms and never admits the interpreter non-value. Every nonempty compound or boxed
 `OwnedTerm` is Fragment-backed. Borrowing an `OwnedTerm` creates a `TermRef`
 under an explicit scope. Converting a borrowed value to owned storage builds a
 Fragment, and cloning an `OwnedTerm` explicitly shares its sealed immutable
@@ -254,12 +254,19 @@ The low three bits select one class:
 | `011` | Atom | Canonical 24-bit registry index, with canonical zero upper bits |
 | `100` | External boxed | 28-bit one-based owner slot and 33-bit word offset |
 | `101` | External cons | 28-bit one-based owner slot and 33-bit word offset |
-| `110` | Special | Exact nil or interpreter-private non-value code |
+| `110` | Special | Exact nil (payload 0), non-value (1), or empty tuple (2) |
 | `111` | Heap control | Invalid as an execution value |
 
 Small admission follows OTP's `[-2^59, 2^59-1]` range. The remaining physical
 payload encodings are invalid, as specified by the canonical Small amendment
 in [ADR 0013](0013-narrow-term-representation.md). The tag layout is unchanged.
+
+The exact Special payload 2 encodes the intrinsic empty tuple as raw word 22.
+It has no destination object, header, pointer, registry, or ownership edge.
+All other Special payloads remain invalid. The intrinsic is BEAM Tuple0,
+including equality with legacy boxed Tuple0, tuple ordering, tuple hashing,
+and ordinary ETF encoding. Physical inline storage does not classify it as
+an OTP immediate. Owner and domain qualification still precede root use.
 
 The external owner field admits slots `1..=268435455`; slot zero is invalid.
 The offset field admits `0..=8589934591` words. Owner generation,
@@ -300,12 +307,12 @@ owner. Successful seal is the only operation that can place its words in an
 immutable `Send + Sync` `SealedFragmentBacking`.
 
 At term-bearing positions, `fragment-word-v1` reuses the canonical small
-integer, atom, nil, external-boxed, and external-cons bit patterns from
+integer, atom, empty-tuple, nil, external-boxed, and external-cons bit patterns from
 `execution-word-v1`. Its external field instead means a one-based 28-bit local
 `SegmentId` and a 33-bit `WordOffset` within the same Fragment backing. Segment
 zero is invalid. The direct-boxed and direct-cons classes are always invalid:
 a Fragment can never retain a process address. The special class admits nil
-only and rejects the interpreter non-value.
+and the canonical empty tuple, and rejects the interpreter non-value.
 
 Fragment object storage reuses canonical `object-header-v1` headers. A sealed
 segment rejects forwarding, uninitialized, free, reserved, and noncanonical
@@ -356,7 +363,7 @@ Each root is one immutable typed `FragmentRootLocation`, an exact private
 never a raw or synthetic `FragmentStorageWord`, and occupies no segment word.
 Compatible internal bit allocation does not permit conversion between those
 types. The root table is immutable after structural seal. Portable small
-integers, atoms, and nil remain `Inline(PortableImmediate)` owned values and do
+integers, atoms, empty tuples, and nil remain `Inline(PortableImmediate)` owned values and do
 not create a Fragment merely to supply a root.
 
 The union of exported roots reaches every initialized object in every segment.
@@ -529,8 +536,8 @@ Inline(PortableImmediate)
 FragmentRoot { backing: Arc<SealedFragmentBacking>, root: RootId }
 ```
 
-The inline arm admits only small integers, atoms, and nil. It rejects the
-interpreter non-value and every boxed or compound value. A key root and its
+The inline arm admits only small integers, atoms, empty tuples, and nil. It
+rejects the interpreter non-value and every other boxed or compound value. A key root and its
 independently replaceable value root cannot share one Fragment backing. A
 retained key must not keep the replaced value graph or its manifest alive.
 Multi-root storage is allowed only inside one semantic lifetime unit, such as

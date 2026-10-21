@@ -753,9 +753,9 @@ mod tests {
             ))
         );
         assert_eq!(
-            FragmentStorageWord::decode_raw((2 << TAG_BITS) | ExecutionPrimaryTag::Special.bits()),
+            FragmentStorageWord::decode_raw((3 << TAG_BITS) | ExecutionPrimaryTag::Special.bits()),
             Err(FragmentStorageWordError::Word(
-                ExecutionWordError::UnknownSpecial(2)
+                ExecutionWordError::UnknownSpecial(3)
             ))
         );
 

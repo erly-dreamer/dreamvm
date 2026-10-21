@@ -15,13 +15,13 @@ enum Work<'root> {
 }
 
 /// The graph families with both complete area and literal-copy support.
-/// An empty tuple still needs its canonical zero-word representation joined.
+/// Empty tuple imports publish the canonical zero-word intrinsic.
 pub(in crate::execution_word) fn persistent_literal_copy_shape_supported(
     shape: FragmentObjectShape,
-    fields: usize,
+    _fields: usize,
 ) -> bool {
     match shape {
-        FragmentObjectShape::Tuple => fields != 0,
+        FragmentObjectShape::Tuple => true,
         FragmentObjectShape::Cons
         | FragmentObjectShape::BigInt
         | FragmentObjectShape::Float

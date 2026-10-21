@@ -271,10 +271,6 @@ fn expand_message_graph(
                     }
                     FragmentObjectShape::Tuple => {
                         let count = plan.source_span - 1;
-                        if count == 0 {
-                            // The global empty tuple needs its semantic shell policy.
-                            return Ok(MessageExpansion::Unsupported);
-                        }
                         let mut fields = BuildVec::new_in(allocator.clone());
                         fields
                             .try_reserve_exact(count)
@@ -457,6 +453,9 @@ impl RegionSetOwner {
             {
                 let direct = detach_direct_plan(source, space, start)
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                if direct.source_span == 1 {
+                    return Ok(ScalarTupleCopyPreparation::OtherGraph);
+                }
                 let end = start
                     .checked_add(direct.source_span)
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
@@ -629,18 +628,13 @@ impl RegionSetOwner {
                 words,
                 outputs,
             } => {
-                if matches!(purpose, ResidentGraphCopyPurpose::Message(_)) && words.len() == 1 {
-                    // The preparer already refuses literal-origin roots.
-                    // A global empty tuple needs its zero-word shell policy.
-                    return Ok(callback(None));
-                }
                 // An off-heap queue never receives its message on the heap.
                 let without_fit = match purpose {
                     ResidentGraphCopyPurpose::Ordinary => HeapObjectPlacement::Heap,
                     ResidentGraphCopyPurpose::Message(_) => HeapObjectPlacement::Fragment,
                 };
                 stage.placement = incoming_message_allocation.map_or(without_fit, |allocation| {
-                    allocation.placement(Some(if words.len() == 1 { 0 } else { words.len() }))
+                    allocation.placement(Some(words.len()))
                 });
                 return Ok(callback(Some(RegionSetGraphCopyCommitLoan {
                     destination: self,

@@ -1458,6 +1458,9 @@ impl<'build> TermBuilder<'build> {
 
     /// Stage one tuple whose fields were minted by this builder.
     ///
+    /// An empty slice produces the canonical empty tuple without a destination
+    /// object or heap words. It retains ordinary tuple semantics and identity.
+    ///
     /// # Errors
     ///
     /// Returns a build rejection when a field belongs to another builder,

@@ -475,6 +475,9 @@ where
         SemanticValue::Scalar(SemanticScalar::Small(value)) => {
             Ok(LexicalBoundedMapField::Small(value.value()))
         }
+        SemanticValue::Scalar(SemanticScalar::EmptyTuple) => {
+            Ok(LexicalBoundedMapField::SmallTuple(Box::new([])))
+        }
         SemanticValue::Scalar(SemanticScalar::Binary(binary)) => {
             // The ioctl sockaddr maps use binary path/native data of at most
             // 255 bytes. Larger binaries cannot be consumed by that boundary.

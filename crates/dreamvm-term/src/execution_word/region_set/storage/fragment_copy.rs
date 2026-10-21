@@ -1536,6 +1536,29 @@ impl FragmentCopyPlan {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let mut pending_origins = PlanVec::new_in(allocator.clone());
         for root in discovered {
+            if root.shape() == FragmentObjectShape::Tuple
+                && source
+                    .storage()
+                    .object_fields(root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?
+                    .is_empty()
+            {
+                let index = objects.len();
+                if by_locus.insert(FragmentLocus::from(root), index).is_some() {
+                    return Err(FragmentHeapCopyRejection::DuplicateObject);
+                }
+                objects.push(PlannedFragmentObject {
+                    root,
+                    placement: FragmentCopyPlacement::EmptyTuple,
+                    reused: None,
+                    binary_lease_slot: None,
+                    initializes_binary_lease: false,
+                    allocation_binary_carrier: None,
+                });
+                binary_inputs.push(None);
+                continue;
+            }
+
             let mut binary_input = None;
             let mut binary_lease_slot = None;
             let mut initializes_binary_lease = false;
@@ -1609,18 +1632,6 @@ impl FragmentCopyPlan {
                         .storage()
                         .object_fields(root)
                         .map_err(FragmentHeapCopyRejection::Projection)?;
-                    if root.shape() == FragmentObjectShape::Tuple && fields.is_empty() {
-                        objects.push(PlannedFragmentObject {
-                            root,
-                            placement: FragmentCopyPlacement::EmptyTuple,
-                            reused: None,
-                            binary_lease_slot: None,
-                            initializes_binary_lease: false,
-                            allocation_binary_carrier: None,
-                        });
-                        binary_inputs.push(None);
-                        continue;
-                    }
                     let object_words = if root.shape() == FragmentObjectShape::Tuple {
                         fields
                             .len()
@@ -3745,6 +3756,11 @@ impl FragmentCopyPlan {
                 continue;
             }
             let mut extent = if object.reused.is_some() {
+                FragmentMessageExtent {
+                    objects: 1,
+                    ..Default::default()
+                }
+            } else if object.placement == FragmentCopyPlacement::EmptyTuple {
                 FragmentMessageExtent {
                     objects: 1,
                     ..Default::default()

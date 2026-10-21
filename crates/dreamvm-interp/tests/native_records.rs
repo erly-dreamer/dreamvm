@@ -134,7 +134,7 @@ fn update_preserves_unchanged_fields() {
 
 #[test]
 fn repeated_native_record_updates_match_pinned_otp() {
-    const ROWS: [(&str, i64, &str); 6] = [
+    const ROWS: [(&str, i64, &str); 8] = [
         ("update_register_fixed", 1, "{0, 1, 1, 99}"),
         ("update_register_fixed", 4096, "{0, 8390656, 1, 99}"),
         (
@@ -149,6 +149,16 @@ fn repeated_native_record_updates_match_pinned_otp() {
         ),
         ("create_fixed", 1, "{0, 1}"),
         ("create_fixed", 4096, "{0, 8390656}"),
+        (
+            "canonical_empty_tuple_probe",
+            7,
+            "{0, true, true, true, true, <<131,104,0>>, 0, true}",
+        ),
+        (
+            "canonical_empty_tuple_receiver",
+            7,
+            "{true, true, true, <<131,104,0>>}",
+        ),
     ];
 
     let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
@@ -170,7 +180,9 @@ fn repeated_native_record_updates_match_pinned_otp() {
         "native_records:update_literal_fixed(1),",
         "native_records:update_literal_fixed(4096),",
         "native_records:create_fixed(1),",
-        "native_records:create_fixed(4096)],",
+        "native_records:create_fixed(4096),",
+        "native_records:canonical_empty_tuple_probe(7),",
+        "native_records:canonical_empty_tuple_receiver(7)],",
         "ok=file:write_file(Output,term_to_binary(Rows)),halt(0)."
     );
     let erl = otp.executable("erl").expect("pinned erl executable");

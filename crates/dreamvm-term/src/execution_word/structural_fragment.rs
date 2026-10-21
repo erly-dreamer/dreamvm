@@ -6213,7 +6213,7 @@ mod tests {
             FragmentStorageWord::from_test_bits(ObjectStorageWord::uninitialized().raw()),
             FragmentStorageWord::from_test_bits(ObjectStorageWord::free().raw()),
             FragmentStorageWord::from_test_bits(
-                (2 << TAG_BITS) | ExecutionPrimaryTag::Special.bits(),
+                (3 << TAG_BITS) | ExecutionPrimaryTag::Special.bits(),
             ),
             FragmentStorageWord::from_test_bits(
                 (0x80 << HEADER_KIND_SHIFT) | ExecutionPrimaryTag::HeapControl.bits(),

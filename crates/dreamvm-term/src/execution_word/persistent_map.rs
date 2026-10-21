@@ -79,7 +79,7 @@ enum PortableImmediateRepr {
 /// Small integers are limited to the canonical signed 60-bit execution-word
 /// range. Atoms retain their canonical `erly-symbols` identity rather than a
 /// VM-local packed registry index. Empty tuples and nil are canonical leaves. Boxed terms,
-/// compounds, and the interpreter non-value have no constructor.
+/// nonempty compounds, and the interpreter non-value have no constructor.
 #[doc(hidden)]
 #[derive(Clone, PartialEq, Eq)]
 pub struct PortableImmediate {

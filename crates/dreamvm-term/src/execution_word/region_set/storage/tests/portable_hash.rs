@@ -562,3 +562,34 @@ fn resident_portable_hash_crosses_an_immutable_fragment_without_detaching_it() {
     assert_eq!(session.into_source(), source);
     owner.close();
 }
+
+#[test]
+fn canonical_empty_tuple_portable_hash_uses_tuple_events() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = ExecutionWord::empty_tuple();
+    for (algorithm, oracle) in [
+        (
+            RegionSetPortableHashAlgorithm::Hash2,
+            PortableHashAlgorithm::Hash2,
+        ),
+        (
+            RegionSetPortableHashAlgorithm::Legacy,
+            PortableHashAlgorithm::Legacy,
+        ),
+    ] {
+        let mut session = owner
+            .start_portable_hash_session(&domain.lease, root, algorithm)
+            .unwrap();
+        let actual = finish_resident_portable_hash_for_test(&owner, &domain.lease, &mut session);
+        let expected = expected_portable_hash(
+            oracle,
+            [
+                PortableHashEvent::BeginTuple { arity: 0 },
+                PortableHashEvent::End,
+            ],
+        );
+        assert_eq!(actual, expected);
+    }
+    owner.close();
+}

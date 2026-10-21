@@ -844,6 +844,20 @@ fn equal<'a>(
                         }
                     }
                 }
+                (
+                    SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                    SemanticValue::Object(object),
+                ) => matches!(
+                    right.object_header(object)?,
+                    SemanticObjectHeader::Tuple { arity: 0 }
+                ),
+                (
+                    SemanticValue::Object(object),
+                    SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                ) => matches!(
+                    left.object_header(object)?,
+                    SemanticObjectHeader::Tuple { arity: 0 }
+                ),
                 _ => false,
             };
         }

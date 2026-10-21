@@ -10060,3 +10060,48 @@ fn point_binary_validation_keeps_key_routing_and_refused_value_custody() {
     drop(inserted);
     assert!(value_probe.upgrade().is_none());
 }
+
+#[test]
+fn canonical_empty_tuple_and_legacy_fragment_share_exact_map_key_and_hashes() {
+    let domains = TestDomains::new();
+    let canonical = PersistentRoot::inline(PortableImmediate::empty_tuple());
+    let (legacy, _) = domains.tuple_of_smalls(&[]);
+    let canonical_source = PersistentRootSemanticSource::new(&canonical).unwrap();
+    let legacy_source = PersistentRootSemanticSource::new(&legacy).unwrap();
+    assert!(
+        exact_semantic_equal(&canonical_source, &legacy_source)
+            .unwrap()
+            .0
+    );
+    assert!(
+        exact_semantic_equal(&legacy_source, &canonical_source)
+            .unwrap()
+            .0
+    );
+    assert_eq!(
+        exact_semantic_hash(&FixedMapKeyState, &canonical_source)
+            .unwrap()
+            .0,
+        exact_semantic_hash(&FixedMapKeyState, &legacy_source)
+            .unwrap()
+            .0
+    );
+    let hash = |source: &PersistentRootSemanticSource<'_>| {
+        super::super::otp_internal_hash::otp_internal_hash_source(
+            source,
+            source.root_value().unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(hash(&canonical_source), hash(&legacy_source));
+    for (stored, query) in [(canonical.clone(), legacy.clone()), (legacy, canonical)] {
+        let store = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
+            .scope(&domains.vm)
+            .unwrap()
+            .put(stored, small(41))
+            .unwrap()
+            .store;
+        let (found, _) = store.scope(&domains.vm).unwrap().get(&query).unwrap();
+        assert_small(found.unwrap().value(), 41);
+    }
+}

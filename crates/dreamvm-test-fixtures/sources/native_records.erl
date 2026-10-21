@@ -18,7 +18,8 @@
          err_novalue/0, err_badfield_create/0, err_badfield_update/1,
          err_badfield_read/0, err_badrecord_read/1, err_badrecord_update/1,
          gc_stress/1,
-         update_register_fixed/1, update_literal_fixed/1, create_fixed/1]).
+         update_register_fixed/1, update_literal_fixed/1, create_fixed/1,
+         canonical_empty_tuple_probe/1, canonical_empty_tuple_receiver/1]).
 
 %% Local (unexported) records.
 -record #point{x=0, y=0}.
@@ -176,3 +177,26 @@ gc_stress(N) ->
     Bad = [I || {I, P} <- lists:zip(lists:seq(1, N), L),
                 (P#point.x =/= I) orelse (P#point.y =/= I * I)],
     length(Bad).
+
+%% Compare actual runtime producers with the module literal inside the receiver.
+canonical_empty_tuple_probe(N) ->
+    Empty = erlang:make_tuple(N - N, unused),
+    Decoded = erlang:binary_to_term(<<131,104,0>>),
+    Literal = id({}),
+    #{Empty := value} = #{Decoded => value},
+    {tuple_size(Empty), Empty =:= Literal, Empty < {one}, Empty =/= [],
+     erlang:phash2(Empty) =:= erlang:phash2(Literal),
+     term_to_binary(Empty), erts_debug:flat_size(Empty),
+     erts_debug:same(Empty, Decoded)}.
+
+canonical_empty_tuple_receiver(N) ->
+    Parent = self(),
+    Receiver = spawn(fun() ->
+        receive {First, Second} ->
+            Parent ! {erts_debug:same(First, Second),
+                      erts_debug:same(First, {}),
+                      First =:= {}, term_to_binary(First)}
+        end
+    end),
+    Receiver ! {erlang:make_tuple(N - N, unused), {}},
+    receive Result -> Result end.
