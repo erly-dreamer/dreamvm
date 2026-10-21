@@ -395,6 +395,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "jit_nested_external_a",
     "jit_nested_external_b",
     "jit_nested_external_drv",
+    "jit_machine_child",
     "jit_retained_external",
     "jit_retained_external_target",
     "jit_retained_external_observer",
