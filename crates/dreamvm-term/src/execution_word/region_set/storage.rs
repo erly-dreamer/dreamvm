@@ -10780,46 +10780,39 @@ impl RegionSetOwner {
             .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
 
         self.with_owned(|owner| {
-        match owner.collect_stopped_inner_with_admission(
-            Some(lease),
-            input,
-            kind.into(),
-            excluded,
-            RelocationFaultSelector::default(),
-            admit,
-            select_layout,
-        ) {
-            Ok(B5CollectionOutcome::Collected(success)) => {
-                roots.copy_from_slice(&success.roots);
-                let report = RegionSetCollectionReport {
-                    reachable_young_objects: success.report.reachable_young_objects,
-                    reachable_young_words: success.report.reachable_young_words,
-                    reachable_old_objects: success.report.reachable_old_objects,
-                    reachable_old_words: success.report.reachable_old_words,
-                    reachable_descriptors: success.report.reachable_descriptors,
-                    roots_rewritten: success.report.roots_rewritten,
-                    young_binary_words: success.report.binary_vheap.young_words,
-                    old_binary_words: success.report.binary_vheap.old_words,
-                    promoted_binary_words: success.report.promoted_binary_words,
-                    young_binary_leases: success.report.binary_vheap.young_leases,
-                    old_binary_leases: success.report.binary_vheap.old_leases,
-                    excluded: success.report.excluded,
-                };
-                let result = Ok(Ok(RegionSetCollectionCommit {
-                    report,
-                    retirement_incident: success.retirement_incident.is_some(),
-                }));
-                (success.owner, result)
-            }
-            Ok(B5CollectionOutcome::Refused {
-                owner,
-                roots: original_roots,
-                trace,
-            }) => {
-                debug_assert_eq!(roots, original_roots.as_ref());
-                let result = Ok(Err(RegionSetDeferredCollection {
-                    identity,
-                    kind,
+            match owner.collect_stopped_inner_with_admission(
+                Some(lease),
+                input,
+                kind.into(),
+                excluded,
+                RelocationFaultSelector::default(),
+                admit,
+                select_layout,
+            ) {
+                Ok(B5CollectionOutcome::Collected(success)) => {
+                    roots.copy_from_slice(&success.roots);
+                    let report = RegionSetCollectionReport {
+                        reachable_young_objects: success.report.reachable_young_objects,
+                        reachable_young_words: success.report.reachable_young_words,
+                        reachable_old_objects: success.report.reachable_old_objects,
+                        reachable_old_words: success.report.reachable_old_words,
+                        reachable_descriptors: success.report.reachable_descriptors,
+                        roots_rewritten: success.report.roots_rewritten,
+                        young_binary_words: success.report.binary_vheap.young_words,
+                        old_binary_words: success.report.binary_vheap.old_words,
+                        promoted_binary_words: success.report.promoted_binary_words,
+                        young_binary_leases: success.report.binary_vheap.young_leases,
+                        old_binary_leases: success.report.binary_vheap.old_leases,
+                        excluded: success.report.excluded,
+                    };
+                    let result = Ok(Ok(RegionSetCollectionCommit {
+                        report,
+                        retirement_incident: success.retirement_incident.is_some(),
+                    }));
+                    (success.owner, result)
+                }
+                Ok(B5CollectionOutcome::Refused {
+                    owner,
                     roots: original_roots,
                     trace,
                 }) => {
@@ -10961,47 +10954,47 @@ impl RegionSetOwner {
             }
         };
         self.with_owned(|owner| {
-        let success = if let Some(prepared) = prepared {
-            owner.commit_prepared_collection(prepared)
-        } else {
-            // Header-only owners have no reachability walk or destination.
-            owner
-                .collect_stopped_inner_with_admission(
-                    Some(lease),
-                    deferred.roots,
-                    deferred.kind.into(),
-                    None,
-                    RelocationFaultSelector::default(),
-                    |_| true,
-                    |_| 0,
-                )
-                .map(|outcome| match outcome {
-                    B5CollectionOutcome::Collected(success) => success,
-                    B5CollectionOutcome::Refused { .. } => {
-                        unreachable!("unconditional empty collection admission")
-                    }
-                })
-                .unwrap_or_else(|_| unreachable!("the exact header-only source remains valid"))
-        };
-        roots.copy_from_slice(&success.roots);
-        let result = Ok(RegionSetCollectionCommit {
-            report: RegionSetCollectionReport {
-                reachable_young_objects: success.report.reachable_young_objects,
-                reachable_young_words: success.report.reachable_young_words,
-                reachable_old_objects: success.report.reachable_old_objects,
-                reachable_old_words: success.report.reachable_old_words,
-                reachable_descriptors: success.report.reachable_descriptors,
-                roots_rewritten: success.report.roots_rewritten,
-                young_binary_words: success.report.binary_vheap.young_words,
-                old_binary_words: success.report.binary_vheap.old_words,
-                promoted_binary_words: success.report.promoted_binary_words,
-                young_binary_leases: success.report.binary_vheap.young_leases,
-                old_binary_leases: success.report.binary_vheap.old_leases,
-                excluded: success.report.excluded,
-            },
-            retirement_incident: success.retirement_incident.is_some(),
-        });
-        (success.owner, result)
+            let success = if let Some(prepared) = prepared {
+                owner.commit_prepared_collection(prepared)
+            } else {
+                // Header-only owners have no reachability walk or destination.
+                owner
+                    .collect_stopped_inner_with_admission(
+                        Some(lease),
+                        deferred.roots,
+                        deferred.kind.into(),
+                        None,
+                        RelocationFaultSelector::default(),
+                        |_| true,
+                        |_| 0,
+                    )
+                    .map(|outcome| match outcome {
+                        B5CollectionOutcome::Collected(success) => success,
+                        B5CollectionOutcome::Refused { .. } => {
+                            unreachable!("unconditional empty collection admission")
+                        }
+                    })
+                    .unwrap_or_else(|_| unreachable!("the exact header-only source remains valid"))
+            };
+            roots.copy_from_slice(&success.roots);
+            let result = Ok(RegionSetCollectionCommit {
+                report: RegionSetCollectionReport {
+                    reachable_young_objects: success.report.reachable_young_objects,
+                    reachable_young_words: success.report.reachable_young_words,
+                    reachable_old_objects: success.report.reachable_old_objects,
+                    reachable_old_words: success.report.reachable_old_words,
+                    reachable_descriptors: success.report.reachable_descriptors,
+                    roots_rewritten: success.report.roots_rewritten,
+                    young_binary_words: success.report.binary_vheap.young_words,
+                    old_binary_words: success.report.binary_vheap.old_words,
+                    promoted_binary_words: success.report.promoted_binary_words,
+                    young_binary_leases: success.report.binary_vheap.young_leases,
+                    old_binary_leases: success.report.binary_vheap.old_leases,
+                    excluded: success.report.excluded,
+                },
+                retirement_incident: success.retirement_incident.is_some(),
+            });
+            (success.owner, result)
         })
     }
 
