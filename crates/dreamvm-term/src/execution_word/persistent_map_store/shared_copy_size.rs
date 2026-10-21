@@ -20,20 +20,20 @@ pub(in crate::execution_word) fn persistent_literal_copy_shape_supported(
     shape: FragmentObjectShape,
     _fields: usize,
 ) -> bool {
-    match shape {
-        FragmentObjectShape::Tuple => true,
-        FragmentObjectShape::Cons
-        | FragmentObjectShape::BigInt
-        | FragmentObjectShape::Float
-        | FragmentObjectShape::Ref
-        | FragmentObjectShape::Pid
-        | FragmentObjectShape::Port
-        | FragmentObjectShape::Binary
-        | FragmentObjectShape::BitBinary
-        | FragmentObjectShape::FlatMap
-        | FragmentObjectShape::HamtMap => true,
-        _ => false,
-    }
+    matches!(
+        shape,
+        FragmentObjectShape::Tuple
+            | FragmentObjectShape::Cons
+            | FragmentObjectShape::BigInt
+            | FragmentObjectShape::Float
+            | FragmentObjectShape::Ref
+            | FragmentObjectShape::Pid
+            | FragmentObjectShape::Port
+            | FragmentObjectShape::Binary
+            | FragmentObjectShape::BitBinary
+            | FragmentObjectShape::FlatMap
+            | FragmentObjectShape::HamtMap
+    )
 }
 
 /// Include the actual enclosing key/value pair and each original boxed locus

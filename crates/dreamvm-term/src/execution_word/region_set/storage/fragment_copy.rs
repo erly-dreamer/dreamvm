@@ -3755,12 +3755,9 @@ impl FragmentCopyPlan {
             if !matches!(literal_bindings.get(index), Some(LiteralBinding::Pending)) {
                 continue;
             }
-            let mut extent = if object.reused.is_some() {
-                FragmentMessageExtent {
-                    objects: 1,
-                    ..Default::default()
-                }
-            } else if object.placement == FragmentCopyPlacement::EmptyTuple {
+            let mut extent = if object.reused.is_some()
+                || object.placement == FragmentCopyPlacement::EmptyTuple
+            {
                 FragmentMessageExtent {
                     objects: 1,
                     ..Default::default()
