@@ -13,6 +13,7 @@ pub(super) fn map_census_consumer(
     slice: usize,
     transfer: bool,
 ) -> (usize, usize, usize) {
+    assert!(repetitions > 0, "map census repetitions must be positive");
     assert!(matches!(
         family,
         "sibling" | "deep" | "shared" | "empty" | "nonmap"
