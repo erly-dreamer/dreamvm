@@ -72,8 +72,7 @@ an isolated float-object size measurement. Mixed 50K ranges from -0.484% to
 +0.922% and changes sign across counts; it is near flat and establishes
 neither a saving nor noninferiority. Each payload/count has only one memory
 A/A comparison, which is not a robust noise bound. RSS, private memory and
-high-water memory changes closely track PSS; anonymous memory is nearly the
-same.
+high-water and anonymous memory changes closely track the PSS changes.
 
 ## 100K viability
 
