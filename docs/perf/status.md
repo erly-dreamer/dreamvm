@@ -8,6 +8,15 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [map-key census stamps](runs/map-census-stamps-2026-10-21.md)
+use 42.915% to 45.975% less scheduled task CPU on the final observed Jemalloc
+host-thread 1,024-map construction commands. Singleton CPU costs +2.347% and
++4.562%; System-backed synchronous 32-map/deep/shared commands cost +5.282% to
++6.751%. Each builder and partial transfer grows by 24 bytes; keyed builders
+retain a 96-byte owner and larger mark capacities. These costs are accepted
+for repeated-map construction. Empty maps allocate no census scratch. Evidence
+does not establish scheduler or whole-runtime recovery or total peak savings.
+
 The selected [inline map match metadata](runs/inline-map-match-2026-10-21.md)
 uses 3.776% less scheduled task CPU on the final repeated wide-match consumer.
 The single-key control remains within noise. Each interpreter Task grows by

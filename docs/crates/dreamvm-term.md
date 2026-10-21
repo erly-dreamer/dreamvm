@@ -1197,6 +1197,18 @@ loses nested Fragment-map qualification.
 - `BifRef`, `BifResolver`, and `BifSymbolizer` carry the IR's stable BIF
   operand identity. `FunKind` is the shared lexical local/external fun kind.
 
+Map-key census shares two lazily allocated mark vectors across maps in one
+builder. Each keyed census reserves fresh visit stamps before fallible
+traversal; refusal burns that range. Checked stamp exhaustion clears old marks
+before growing either vector, with bounded reset progress retained through
+partial transfer and retry. Decoded construction keeps its original logical
+prefix-initialization charges even when existing marks need no physical work.
+Keyless maps retain budget preflight and those receipts without allocating
+marks or a traversal stack. Scratch uses the builder's captured allocation
+origin, survives partial custody and stays out of the sealed plan. The direct
+`map-census-consumer` feature exposes only a maintainer construction consumer;
+it does not select another production algorithm.
+
 The ordinary selected execution word requires a 64-bit pointer target and
 retains [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md).
 The safe physical owner conversion follows the bounded replacement cut in

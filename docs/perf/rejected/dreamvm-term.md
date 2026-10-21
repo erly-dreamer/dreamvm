@@ -1,5 +1,20 @@
 # Rejected term performance candidates
 
+## Touched-index map census reset
+
+**Idea:** Retain builder mark arrays and two touched-index vectors, resetting
+only entries reached by each map's keys.
+
+**Verdict:** reject this form. Extended ordinary System comparisons show
+paired-median CPU costs of +13.218% for one synchronous map and +10.631% for
+32 maps. Retain the revised monotonic-stamp form with its explicit singleton,
+System allocator and retained-storage costs.
+
+**Evidence:** The [selection report](../runs/map-census-stamps-2026-10-21.md)
+and [raw packet](../runs/map-census-stamps-2026-10-21.json.zst) retain rejected
+and revised products, final selector-free confirmation and separate resource
+diagnostics. The touched-index code and temporary feature are deleted.
+
 ## Universal literal-origin seal index
 
 **Idea:** Build an invocation-local first-origin table for every nonempty

@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Retained map-key census stamps, 2026-10-21](map-census-stamps-2026-10-21.md)
+
 - [Inline one-value map match metadata, 2026-10-21](inline-map-match-2026-10-21.md)
 
 - [Literal-origin sealing selection, 2026-10-21](literal-origin-sealing-2026-10-21.md)
