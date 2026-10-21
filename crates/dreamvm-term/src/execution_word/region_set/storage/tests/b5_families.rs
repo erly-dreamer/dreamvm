@@ -2463,7 +2463,6 @@ fn b5_empty_owner_is_header_only_and_terminalizes_once() {
     assert_eq!(test_lifecycle().deallocations, 1);
 }
 
-#[cfg(feature = "collection-lease-census")]
 #[test]
 fn collection_lease_receipts_keep_store_identity_and_retry_refusal() {
     let domain = Domain::new();
@@ -2508,7 +2507,6 @@ fn collection_lease_receipts_keep_store_identity_and_retry_refusal() {
     }
 }
 
-#[cfg(feature = "collection-lease-census")]
 #[test]
 fn collection_lease_receipts_reuse_source_totals_with_exact_generation_charges() {
     let domain = Domain::new();
@@ -2845,15 +2843,12 @@ mod collection_lease_resources {
                         &RelocationFaultSelector::default(),
                     )
                     .unwrap();
-                #[cfg(feature = "collection-lease-census")]
                 let receipt = (
                     trace.lease_totals.successful.len(),
                     trace.lease_totals.initial_capacity,
                     trace.lease_totals.successful.capacity(),
                     trace.lease_totals.reserve_allocation_calls,
                 );
-                #[cfg(not(feature = "collection-lease-census"))]
-                let receipt = (0usize, 0usize, 0usize, 0u64);
                 drop(trace);
                 (prepared, receipt.0, receipt.1, receipt.2, receipt.3)
             })

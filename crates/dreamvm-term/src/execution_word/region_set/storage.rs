@@ -6410,19 +6410,10 @@ struct PreparedB5Relocation {
 // The receipts retain no Store and expire with this preparation.
 #[derive(Default)]
 struct B5CollectionLeaseTotals {
-    #[cfg(feature = "collection-lease-census")]
     successful: HashMap<usize, PersistentMapExternalLeaseObservation>,
-    #[cfg(all(
-        test,
-        feature = "collection-lease-census",
-        feature = "collection-lease-observation"
-    ))]
+    #[cfg(all(test, feature = "collection-lease-observation"))]
     reserve_allocation_calls: u64,
-    #[cfg(all(
-        test,
-        feature = "collection-lease-census",
-        feature = "collection-lease-observation"
-    ))]
+    #[cfg(all(test, feature = "collection-lease-observation"))]
     initial_capacity: usize,
 }
 
@@ -6431,9 +6422,7 @@ impl B5CollectionLeaseTotals {
         &mut self,
         store: &PersistentMapStore,
     ) -> Result<PersistentMapExternalLeaseObservation, B5RelocationRejection> {
-        #[cfg(feature = "collection-lease-census")]
         let identity = std::ptr::from_ref(store).addr();
-        #[cfg(feature = "collection-lease-census")]
         if let Some(observation) = self.successful.get(&identity) {
             return Ok(*observation);
         }
@@ -6441,28 +6430,24 @@ impl B5CollectionLeaseTotals {
             .external_lease_census()
             .map_err(B5RelocationRejection::PersistentMap)?
             .observation;
-        #[cfg(feature = "collection-lease-census")]
+        #[cfg(all(test, feature = "collection-lease-observation"))]
+        let allocations_before = dreamvm_alloc::thread_allocations();
+        #[cfg(all(test, feature = "collection-lease-observation"))]
+        let reserve = dreamvm_alloc::with_current_category(
+            dreamvm_alloc::AllocationCategory::Other,
+            || self.successful.try_reserve(1),
+        );
+        #[cfg(not(all(test, feature = "collection-lease-observation")))]
+        let reserve = self.successful.try_reserve(1);
+        reserve.map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        #[cfg(all(test, feature = "collection-lease-observation"))]
         {
-            #[cfg(all(test, feature = "collection-lease-observation"))]
-            let allocations_before = dreamvm_alloc::thread_allocations();
-            #[cfg(all(test, feature = "collection-lease-observation"))]
-            let reserve = dreamvm_alloc::with_current_category(
-                dreamvm_alloc::AllocationCategory::Other,
-                || self.successful.try_reserve(1),
-            );
-            #[cfg(not(all(test, feature = "collection-lease-observation")))]
-            let reserve = self.successful.try_reserve(1);
-            reserve.map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-            #[cfg(all(test, feature = "collection-lease-observation"))]
-            {
-                self.reserve_allocation_calls +=
-                    dreamvm_alloc::thread_allocations() - allocations_before;
-                if self.initial_capacity == 0 {
-                    self.initial_capacity = self.successful.capacity();
-                }
+            self.reserve_allocation_calls += dreamvm_alloc::thread_allocations() - allocations_before;
+            if self.initial_capacity == 0 {
+                self.initial_capacity = self.successful.capacity();
             }
-            self.successful.insert(identity, observation);
         }
+        self.successful.insert(identity, observation);
         Ok(observation)
     }
 }

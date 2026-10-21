@@ -2120,3 +2120,12 @@ Borrowed literal leases contribute no shell. Physical direct extents remain
 separate relocation quantities and cannot substitute for semantic young,
 fragment, survivor or old occupancy. The marked cold-record directory supplies
 the semantic census without a parallel partial counter in the trace state.
+
+Collection preparation retains successful neutral external-lease totals by
+immutable Store identity across its source and candidate traces. The original
+owner retains each Store Arc; deferred resumption requires the same owner
+generation and roots. Receipt scratch reserves fallibly, caches no failure,
+and expires with preparation. Descriptor qualification, nested physical census
+deduplication and per-generation charging remain separate. The
+[collection census comparison](../perf/runs/collection-lease-census-2026-10-21.md)
+qualifies this private scaling change without a whole-runtime recovery claim.

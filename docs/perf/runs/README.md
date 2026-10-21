@@ -18,6 +18,8 @@ in [`../experiments/`](../experiments/README.md).
 
 - [Native parent storage, 2026-10-21](native-parent-storage-2026-10-21.md)
 
+- [Collection lease census receipts, 2026-10-21](collection-lease-census-2026-10-21.md)
+
 - [Custody and Dispatcher effects, 2026-10-20](custody-and-dispatcher-effects-2026-10-20.md)
 
 - [Scoped published-source opening, 2026-10-20](local-published-opener-2026-10-20.md)

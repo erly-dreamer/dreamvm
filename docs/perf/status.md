@@ -16,6 +16,14 @@ measured together. Ordinary external-call instructions increase 1.203%;
 Fibonacci CPU remains within noise. This does not refresh historical recovery
 or establish footprint savings.
 
+The selected [collection lease census receipts](runs/collection-lease-census-2026-10-21.md)
+reduce child CPU by 15.6% to 82.2% on the measured populated-map collection
+preparations. A longer direct-only control shows no measured regression.
+Separate allocation diagnostics reduce preparation calls while adding a bounded
+116 requested bytes of receipt scratch on these inputs, retired before return.
+This is owning-crate release libtest evidence, without whole-runtime recovery
+or total transient peak-memory claims.
+
 The [ready native call comparison](runs/native-ready-calls-2026-10-20.md)
 uses 26.0% fewer instructions and 35.9% less child CPU on 5,000 alternating
 recursive descents of depth 16, including startup and teardown. RSS ranges

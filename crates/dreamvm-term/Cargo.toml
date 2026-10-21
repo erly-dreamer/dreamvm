@@ -7,8 +7,6 @@ license.workspace = true
 description = "BEAM value storage and VM-level identity types for DREAM"
 
 [features]
-# Private collection lease-receipt experiment; no facade forwarding.
-collection-lease-census = []
 # Isolated owning-test allocation evidence; ordinary timing stays unobserved.
 collection-lease-observation = ["dreamvm-alloc/count-allocations", "test-observability"]
 # Runs the observing allocator tests against the jemalloc origin-arena provider.
