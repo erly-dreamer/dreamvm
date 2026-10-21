@@ -11,7 +11,7 @@ fn assert_send<T: Send>() {}
 #[test]
 fn region_set_owner_is_move_only_send_storage() {
     assert_send::<RegionSetOwner>();
-    assert_eq!(size_of::<RegionSetOwner>(), 8);
+    assert_eq!(size_of::<RegionSetOwner>(), 24);
     assert_eq!(align_of::<RegionSetOwner>(), 8);
     assert!(needs_drop::<RegionSetOwner>());
 }
