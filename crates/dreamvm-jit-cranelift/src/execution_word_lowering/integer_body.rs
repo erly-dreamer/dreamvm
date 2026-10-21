@@ -898,7 +898,7 @@ pub(crate) fn lower_integer_body(
     let variables = Variables {
         // Two-argument non-tail recursion can preserve an opaque second
         // argument in Y0. External returns and nil also need tagged transport.
-        // Existing scalar groups and tail cycles keep their payload mode.
+        // Feature-off scalar groups and tail cycles keep their payload mode.
         // ABI 2.1 accepts canonical words uniformly, including scalar leaves.
         // A non-Small arithmetic operand deopts at the original operation;
         // it must not refuse after a foreign caller has paid and entered.

@@ -4668,6 +4668,193 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "integer-machine-child-jit"
+    ))]
+    #[test]
+    fn real_scheduler_machine_child_non_small_stops_at_original_child_source() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+        let run = |native: bool, acc: Term| {
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let caller = lowered_fixture_module("jit_callext_a", &bifs);
+            let callee = lowered_fixture_module("jit_callext_b", &bifs);
+            let BeamSourceIdentity::RawBeam(source) = callee.metadata.source_identity else {
+                panic!("committed source");
+            };
+            let child_entry = callee
+                .resolve_exported_function(&erly_symbols::Atom::known("add"), 2)
+                .unwrap();
+            let guard_offset = callee
+                .function_instruction_range(callee.function_at_ip(child_entry).unwrap())
+                .unwrap()
+                .find(|offset| {
+                    matches!(
+                        callee.instructions[*offset],
+                        dreamvm_ir::Instruction::IsInteger { .. }
+                    )
+                })
+                .unwrap();
+            let expected_source = dreamvm_ir::InstructionSource {
+                function: dreamvm_ir::FunctionSourceIdentity {
+                    module: callee.semantic_identity(),
+                    entry: callee.function_at_ip(child_entry).unwrap().entry,
+                },
+                offset: dreamvm_ir::InstructionOffset::new(guard_offset),
+            };
+            let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                std::iter::empty::<(String, String)>(),
+            ));
+            let mut provider = None;
+            let mut scheduler = if native {
+                let plan = production_plan(&bifs);
+                let (construction, service) =
+                    execution_word_invocation::build_selected((*plan).clone());
+                let owner = service.upgrade().unwrap();
+                for (module, name, purpose) in [
+                    (&caller, "run", IntegerEntryPurpose::Nomination),
+                    (&callee, "add", IntegerEntryPurpose::MachineChild),
+                ] {
+                    let entry = module
+                        .resolve_exported_function(&erly_symbols::Atom::known(name), 2)
+                        .unwrap();
+                    let waiter = pending(owner.request_integer_head_for(
+                        module,
+                        entry,
+                        2,
+                        &bifs,
+                        declaration(plan.limits()),
+                        purpose,
+                    ));
+                    assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+                }
+                drop(owner);
+                provider = Some(service);
+                Scheduler::with_environment_and_native_code_service(
+                    dreamvm_atom_table::AtomTable::default(),
+                    bifs,
+                    environment,
+                    construction,
+                )
+                .unwrap()
+            } else {
+                Scheduler::with_environment(
+                    dreamvm_atom_table::AtomTable::default(),
+                    bifs,
+                    environment,
+                )
+                .unwrap()
+            };
+            scheduler.activate_portable_module(callee).unwrap();
+            let activated = scheduler.activate_portable_module(caller).unwrap();
+            let function = scheduler.atom_table().intern("run").unwrap();
+            let entry = scheduler
+                .prepare_selected_direct_entry(function, &[Term::SmallInteger(1), acc])
+                .unwrap();
+            let pid = scheduler
+                .try_spawn_activated_boot_driver(activated, entry)
+                .unwrap();
+            execution_word_invocation::observation::begin(source, 256);
+            let before = scheduler.vm_registries().runtime_metrics.reductions_total();
+            let gc_before = scheduler.vm_registries().gc_accounting.totals().0;
+            let mut outcome = None;
+            for _ in 0..10000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                        if owner == pid =>
+                    {
+                        outcome = Some(Ok(dreamvm_etf::owned_to_etf(value).unwrap()));
+                        break;
+                    }
+                    RunResult::Exited(owner, SchedulerExitReason::Abnormal(reason), _)
+                        if owner == pid =>
+                    {
+                        let Term::Tuple(mut fields) = dreamvm_etf::owned_to_etf(reason).unwrap()
+                        else {
+                            panic!("typed exit reason");
+                        };
+                        assert_eq!(fields.len(), 2);
+                        let trace = fields.pop().unwrap();
+                        outcome = Some(Err((fields.pop().unwrap(), trace)));
+                        break;
+                    }
+                    RunResult::Exception(
+                        owner,
+                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    ) if owner == pid => {
+                        let (_, _, reason, trace) = exception.into_parts();
+                        outcome = Some(Err((
+                            dreamvm_etf::owned_to_etf(reason).unwrap(),
+                            dreamvm_etf::owned_to_etf(trace).unwrap(),
+                        )));
+                        break;
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => {
+                        panic!("unexpected exception {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            let outcome = outcome.expect("bounded actual machine-child run");
+            let reductions = scheduler.vm_registries().runtime_metrics.reductions_total() - before;
+            assert_eq!(
+                scheduler.vm_registries().gc_accounting.totals().0,
+                gc_before,
+                "these short runs perform no GC"
+            );
+            let counts = execution_word_invocation::observation::snapshot();
+            if let Some(service) = provider.and_then(|provider| provider.upgrade()) {
+                service.close();
+                await_closed(&service);
+            }
+            (
+                outcome,
+                reductions,
+                counts.entered_child_stop,
+                expected_source,
+            )
+        };
+        let big = |value: u64| {
+            Term::BigInt(erly_etf::BigInt {
+                sign: erly_etf::Sign::Positive,
+                digits: value.to_le_bytes().to_vec(),
+            })
+        };
+        for (acc, expected) in [
+            (Term::SmallInteger(7), Some(Term::SmallInteger(8))),
+            (big(1u64 << 60), Some(big((1u64 << 60) + 1))),
+            (Term::Float(1.5), None),
+            (Term::Atom(erly_symbols::Atom::known("not_integer")), None),
+        ] {
+            let native = run(true, acc.clone());
+            let control = run(false, acc.clone());
+            assert_eq!(
+                native.0, control.0,
+                "full typed result/error and trace for {acc:?}"
+            );
+            assert_eq!(native.1, control.1, "semantic debits for {acc:?}");
+            if let Some(expected) = expected {
+                assert_eq!(native.0, Ok(expected));
+            } else {
+                assert_eq!(
+                    native.0.as_ref().unwrap_err().0,
+                    Term::Atom(erly_symbols::Atom::known("function_clause"))
+                );
+            }
+            if !matches!(acc, Term::SmallInteger(_)) {
+                assert_eq!(
+                    native.2,
+                    Some((3, native.3)),
+                    "actual entered child deopts at its original integer guard"
+                );
+            }
+        }
+    }
+
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]

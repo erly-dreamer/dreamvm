@@ -1201,6 +1201,8 @@ impl SelectedNativeContinuation for Continuation {
             {
                 let child = machine_child.take().expect("entered child owner");
                 let stopped = child.stopped();
+                #[cfg(test)]
+                let observed_stop = stopped.as_ref().ok().map(|stopped| stopped.source);
                 let status = child.receipt.status as u32;
                 let PreparedMachineChild {
                     site, continuation, ..
@@ -1241,6 +1243,10 @@ impl SelectedNativeContinuation for Continuation {
                         },
                         Some(continuation),
                     );
+                }
+                #[cfg(test)]
+                if let Some(source) = observed_stop {
+                    observation::record_entered_child_stop(status, source);
                 }
                 let prepared = self
                     .external
@@ -2316,6 +2322,7 @@ pub(super) mod observation {
     use super::*;
     #[derive(Clone, Copy, Debug)]
     pub(in crate::native_code_service) struct Counts {
+        pub entered_child_stop: Option<(u32, dreamvm_ir::InstructionSource)>,
         pub calls: u64,
         pub term_calls: u64,
         pub term_pending: u64,
@@ -2348,7 +2355,7 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,prepared_head:None,opaque_identity:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
+            source:None,capacity:256,term_head:None,prepared_head:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -2359,6 +2366,7 @@ pub(super) mod observation {
             prepared_head: None,
             opaque_identity: None,
             counts: Counts {
+                entered_child_stop: None,
                 calls: 0,
                 term_calls: 0,
                 term_pending: 0,
@@ -2397,6 +2405,12 @@ pub(super) mod observation {
         } else {
             watch.opaque_identity = Some(identity);
         }
+        WATCH.set(watch);
+    }
+
+    pub(super) fn record_entered_child_stop(status: u32, source: dreamvm_ir::InstructionSource) {
+        let mut watch = WATCH.get();
+        watch.counts.entered_child_stop = Some((status, source));
         WATCH.set(watch);
     }
 
