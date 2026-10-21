@@ -1226,14 +1226,16 @@ pub(super) fn prepare_persistent_binding_inputs(
                         .ok_or(PersistentMapRejection::CounterOverflow)
                 })
                 .transpose()?;
-        let literal_forest = literal_area_words.map(|_| Arc::new(forest));
         let super::persistent_map::PersistentMapPairRoot::Fragment(root) =
             prepared_value.into_map_pair_root()
         else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        let value =
-            PersistentRoot::from_persistent_term_value(root, literal_area_words, literal_forest);
+        let value = PersistentRoot::from_persistent_term_value(
+            root,
+            literal_area_words,
+            prepared_key.clone(),
+        );
         debug_assert!(value.has_exclusive_table_value_source());
         Ok((prepared_key, value))
     })();

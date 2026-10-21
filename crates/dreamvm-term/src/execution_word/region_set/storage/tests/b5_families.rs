@@ -3379,7 +3379,7 @@ fn b5_borrowed_original_detach_keeps_provenance_and_occurrence_aliases() {
     let binding = PersistentRoot::from_persistent_term_value(
         value.fragment_root().unwrap().clone(),
         std::num::NonZeroUsize::new(10),
-        Some(Arc::clone(&ordinary)),
+        persistent_small(7),
     );
     let inherited = PersistentSemanticForest::from_persistent_binding_roots(
         persistent_small(7),

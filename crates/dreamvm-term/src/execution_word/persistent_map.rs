@@ -36,9 +36,7 @@ use super::fragment_lifecycle::{
     JoinedFragmentMagicProjection, JoinedFragmentResourceIdentity, RootResolutionRejection,
     WeakSharedFragmentRoot,
 };
-use super::persistent_map_store::{
-    PersistentMapStore, PersistentNestedStoreEdge, PersistentSemanticForest,
-};
+use super::persistent_map_store::{PersistentMapStore, PersistentNestedStoreEdge};
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
 use super::{SMALL_MAX, SMALL_MIN, SharedFragmentRoot, SharedFragmentRootGroup};
 use crate::VmIdentityDomain;
@@ -281,7 +279,10 @@ enum PersistentRootRepr {
 pub(super) struct PersistentTermValueSource {
     pub(super) root: SharedFragmentRoot,
     pub(super) publication: Arc<PersistentTermValuePublication>,
-    pub(super) literal_forest: Option<Arc<PersistentSemanticForest>>,
+    // Eligible bindings own one complete original pair. The value root is
+    // above; Drop custody keeps an independently backed key alive until the
+    // last Source holder retires, even after the table Entry disappears.
+    _retained_key: Option<PersistentRoot>,
 }
 
 // The source and installed origins share this one publication authority.
@@ -534,12 +535,12 @@ impl PersistentRoot {
     pub(super) fn from_persistent_term_value(
         root: SharedFragmentRoot,
         literal_area_words: Option<core::num::NonZeroUsize>,
-        literal_forest: Option<Arc<PersistentSemanticForest>>,
+        key: PersistentRoot,
     ) -> Self {
         Self {
             repr: PersistentRootRepr::PersistentTermValue(Arc::new(PersistentTermValueSource {
                 root,
-                literal_forest,
+                _retained_key: literal_area_words.map(|_| key),
                 publication: Arc::new(PersistentTermValuePublication {
                     retired: std::sync::atomic::AtomicBool::new(false),
                     literal_area_words,

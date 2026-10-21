@@ -65,7 +65,7 @@ use super::persistent_map::{
 use super::region_set::{RegionSetFragmentDetachRejection, seal_nested_store_owned_fragment};
 use super::structural_fragment::{
     FragmentBackingV1, FragmentBigIntLimbs, FragmentBigIntSign, FragmentNumericProjection,
-    FragmentProjectionRejection, FragmentRootLocation, FragmentRootShape, ResolvedFragmentRoot,
+    FragmentProjectionRejection, ResolvedFragmentRoot,
 };
 use super::term_domain::SchedulerTermLease;
 use super::{
@@ -8785,7 +8785,7 @@ impl PersistentSemanticForest {
         identity: PersistentNestedStoreIdentity,
     ) -> Result<&PersistentNestedStoreEdge, PersistentMapRejection> {
         let store = *self
-            .plan
+            .source_for(0)?
             .nested_store_indices
             .get(&identity)
             .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
@@ -8900,7 +8900,7 @@ impl PersistentSemanticForest {
         index: usize,
     ) -> Result<PersistentLiteralProjection<'_>, PersistentMapRejection> {
         let store = *self
-            .plan
+            .source_for(0)?
             .nested_store_indices
             .get(&identity)
             .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
@@ -8955,7 +8955,7 @@ impl PersistentSemanticForest {
             .nested_store_edge()
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
         let store = *self
-            .plan
+            .source_for(0)?
             .nested_store_indices
             .get(&edge.identity())
             .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;

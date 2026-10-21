@@ -7947,3 +7947,103 @@ fn raw_large_map_key_routes_include_actual_opaque_store_children() {
         })
         .unwrap();
 }
+
+#[test]
+fn native_lookup_source_keeps_independent_original_resource_and_magic_keys() {
+    for magic in [false, true] {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let (key, query, erase, drops, closes) = if magic {
+            let identity = domain.vm.mint_ref_words(&[71, 73, 79]).unwrap();
+            let (payload, _, drops) = tracked_magic_payload(None);
+            let key = fragments.sealed_magic(identity.clone(), payload.clone(), 1);
+            let query = fragments.sealed_magic(identity.clone(), payload.clone(), 1);
+            let erase = fragments.sealed_magic(identity, payload, 1);
+            (key, query, erase, drops, None)
+        } else {
+            let (resource, closes, drops) = resource_fixture(None);
+            let key = fragments.sealed_resource(resource.clone(), 1);
+            let query = fragments.sealed_resource(resource.clone(), 1);
+            let erase = fragments.sealed_resource(resource, 1);
+            (key, query, erase, drops, Some(closes))
+        };
+        let owned = |fragment: SealedUniqueFragment| {
+            fragment
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap()
+        };
+        let value = owned(fragments.sealed_tuple(&[17]).0);
+        let version = crate::ResidentPersistentTermStoreVersion::new(
+            domain.owner.fragment_publication_domain(),
+        )
+        .put(owned(key), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
+        let retained = version.lookup(owned(query)).unwrap().unwrap();
+        let (next, release) = version.erase(owned(erase)).unwrap().into_parts();
+        let release = release.unwrap();
+        assert!(release.requires_literal_collection());
+        assert_eq!(release.original_area_words(), Ok(Some(8)));
+        release.retire();
+        drop((release, next, version));
+        assert_eq!(retained.persistent_value_is_published(), Some(false));
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "Source-only holder retains its complete original area"
+        );
+        let alias = retained.clone();
+        drop(retained);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(alias);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        if let Some(closes) = closes {
+            assert_eq!(closes.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[test]
+fn native_lookup_source_keeps_shared_cohort_resource_key_until_final_drop() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (resource, closes, resource_drops) = resource_fixture(None);
+    let query = fragments
+        .sealed_resource(resource.clone(), 1)
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let identity = domain.vm.mint_ref_words(&[83, 89, 97]).unwrap();
+    let (payload, _, magic_drops) = tracked_magic_payload(None);
+    let cohort = fragments
+        .sealed_resource_magic(resource, identity, payload, false)
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .collect::<Vec<_>>();
+    let version =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put_cohort(crate::OwnedTermCohort::new(cohort).unwrap())
+            .unwrap_or_else(|_| panic!("actual shared key/value cohort"))
+            .into_version()
+            .unwrap();
+    let retained = version.lookup(query).unwrap().unwrap();
+    let mut releases = version.prepare_all_releases().unwrap();
+    let release = releases.pop().unwrap();
+    assert!(releases.is_empty());
+    assert_eq!(release.original_area_words(), Ok(Some(9)));
+    release.retire();
+    drop((release, releases, version));
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
+    drop(retained);
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
+}

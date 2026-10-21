@@ -1351,7 +1351,7 @@ fn shared_persistent_value_source_refuses_independent_admission() {
         panic!("the tuple fixture retains its original Fragment");
     };
     let value =
-        PersistentRoot::from_persistent_term_value(root, core::num::NonZeroUsize::new(6), None);
+        PersistentRoot::from_persistent_term_value(root, core::num::NonZeroUsize::new(6), small(0));
     let retained = value.clone();
     assert!(value.same_storage(&retained));
     assert_eq!(value.fragment_backing_strong_count(), Some(1));

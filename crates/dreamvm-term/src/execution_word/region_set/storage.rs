@@ -86,11 +86,10 @@ use collection::{
 };
 use detach::{
     advance_detach_hybrid_materializer, detach_binary_mode, detach_direct_plan,
-    detach_hybrid_generation, detach_literal_descriptor_plan, detach_region_set_root_batch,
-    detach_vec_payload_bytes, encode_detached_execution_word_with_occurrence,
-    next_detach_manifest_id, prepare_detach_hybrid_materializer,
-    refresh_detach_traversal_after_collection, reserve_detach_vec, trace_region_set_detach_cohort,
-    validate_detach_binary_lease_key,
+    detach_hybrid_generation, detach_region_set_root_batch, detach_vec_payload_bytes,
+    encode_detached_execution_word_with_occurrence, next_detach_manifest_id,
+    prepare_detach_hybrid_materializer, refresh_detach_traversal_after_collection,
+    reserve_detach_vec, trace_region_set_detach_cohort, validate_detach_binary_lease_key,
 };
 #[cfg(test)]
 use lexical_semantic::validate_lexical_hash_object_arity;
@@ -197,7 +196,9 @@ use super::super::fragment_lifecycle::{
     arm_fragment_heap_copy_transfer_panic_for_test,
 };
 use super::super::otp_internal_hash_source;
-use super::super::persistent_map::{PersistentMapPairRoot, PersistentRoot, PortableImmediate};
+use super::super::persistent_map::{
+    PersistentMapPairRoot, PersistentRoot, PersistentTermValueSource, PortableImmediate,
+};
 use super::super::persistent_map_store::{
     CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource, FixedMapKeyState,
     LexicalBoundedMapField, LexicalSocketAddress, LexicalSocketControlMessage, LexicalSocketField,
@@ -5525,7 +5526,7 @@ enum RegionSetTermWalkFrame {
     },
     Leave {
         edge: RegionSetTermWalkEdge,
-        identity: RegionSetDetachCoordinate,
+        identity: (DirectSpace, usize),
     },
 }
 

@@ -7117,7 +7117,8 @@ fn run_fragment_head_memo_bindings(heads: usize, repetitions: usize) -> u64 {
     for _ in 0..repetitions {
         let mut values = Vec::new();
         for _ in 0..heads {
-            let bound = PersistentRoot::from_persistent_term_value(root.clone(), None, None);
+            let bound =
+                PersistentRoot::from_persistent_term_value(root.clone(), None, persistent_small(0));
             values.push(bound.clone().into_persistent_term_owned().ok().unwrap());
             values.push(bound.into_persistent_term_owned().ok().unwrap());
         }
