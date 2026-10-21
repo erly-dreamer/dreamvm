@@ -2937,9 +2937,11 @@ impl Dispatcher<'_, '_> {
         let parents = parent_capacity
             .checked_add(child_capacity)
             .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
+        // Attachment holes begin after retained/debugger storage, not y_top.
         let y = self
             .process
-            .y_top
+            .y_stack
+            .len()
             .checked_add(parents)
             .and_then(|n| n.checked_add(2 * INTEGER_CURRENT_Y_WORDS))
             .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
