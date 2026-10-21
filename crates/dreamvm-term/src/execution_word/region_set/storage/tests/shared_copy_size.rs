@@ -326,7 +326,7 @@ fn canonical_empty_tuple_matches_legacy_tuple_and_sorts_before_nonempty_tuple() 
         &domain.lease,
         FreshB5Input {
             young: direct_input(1, DirectStartShape::Boxed),
-            old: FreshDirectInput::empty(),
+            old: direct_input(2, DirectStartShape::Boxed),
             resident_descriptors: Box::new([]),
             hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
@@ -337,6 +337,10 @@ fn canonical_empty_tuple_matches_legacy_tuple_and_sorts_before_nonempty_tuple() 
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
         .unwrap();
     let root = ExecutionWord::empty_tuple();
+    let nonempty = owner
+        .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Boxed)
+        .unwrap();
+    assert!(!is_immediate_execution_word(root));
     owner
         .with_term_ref(&domain.lease, root, |empty| {
             owner
@@ -345,6 +349,18 @@ fn canonical_empty_tuple_matches_legacy_tuple_and_sorts_before_nonempty_tuple() 
                     assert_eq!(old.exact_equal(&empty), Ok(true));
                     assert_eq!(empty.total_cmp(&old), Ok(core::cmp::Ordering::Equal));
                     assert_eq!(old.total_cmp(&empty), Ok(core::cmp::Ordering::Equal));
+                    for limit in [0, 1] {
+                        assert_eq!(empty.bounded_structural_len(limit), Ok(0));
+                        assert_eq!(old.bounded_structural_len(limit), Ok(0));
+                    }
+                })
+                .unwrap();
+            owner
+                .with_term_ref(&domain.lease, nonempty, |one| {
+                    assert_eq!(empty.total_cmp(&one), Ok(core::cmp::Ordering::Less));
+                    assert_eq!(one.total_cmp(&empty), Ok(core::cmp::Ordering::Greater));
+                    assert_eq!(empty.arithmetic_cmp(&one), Ok(core::cmp::Ordering::Less));
+                    assert_eq!(one.arithmetic_cmp(&empty), Ok(core::cmp::Ordering::Greater));
                 })
                 .unwrap();
             owner
@@ -355,6 +371,63 @@ fn canonical_empty_tuple_matches_legacy_tuple_and_sorts_before_nonempty_tuple() 
                 .unwrap();
         })
         .unwrap();
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(&[], module_literal_activation_identity(), |atom| {
+            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let capability = cohort.lexical_semantic_capability();
+    for (left, right, purpose, expected) in [
+        (
+            root,
+            legacy,
+            PreparedLexicalSemanticPurpose::ExactEquality,
+            PreparedLexicalSemanticResult::Equality(true),
+        ),
+        (
+            legacy,
+            root,
+            PreparedLexicalSemanticPurpose::ExactEquality,
+            PreparedLexicalSemanticResult::Equality(true),
+        ),
+        (
+            root,
+            nonempty,
+            PreparedLexicalSemanticPurpose::TotalOrder,
+            PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Less),
+        ),
+        (
+            nonempty,
+            root,
+            PreparedLexicalSemanticPurpose::ArithmeticOrder,
+            PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Greater),
+        ),
+    ] {
+        let mut workspace = PreparedLexicalSemanticWorkspace::new();
+        loop {
+            match owner
+                .start_or_resume_lexical_semantic_pair(
+                    &mut workspace,
+                    &capability,
+                    purpose,
+                    PreparedLexicalSemanticOperandRef::Resident(left),
+                    PreparedLexicalSemanticOperandRef::Resident(right),
+                    1,
+                )
+                .unwrap()
+            {
+                PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+                PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                    workspace.try_reserve_pending_pair_capacity().unwrap()
+                }
+                PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
+                    assert_eq!(result, expected);
+                    break;
+                }
+            }
+        }
+    }
     let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let copied = receiver
         .try_copy_resident_graph_from(

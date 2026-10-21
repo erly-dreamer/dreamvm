@@ -3145,6 +3145,60 @@ mod tests {
     }
 
     #[test]
+    fn canonical_empty_tuple_visitors_preserve_two_events_and_bounded_charges() {
+        #[derive(Default)]
+        struct TupleEvents(Vec<u8>);
+        impl OwnedTermVisitor for TupleEvents {
+            type Error = u8;
+            fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), u8> {
+                self.0.push(match event {
+                    OwnedTermVisitEvent::BeginTuple { arity: 0 } => 0,
+                    OwnedTermVisitEvent::End => 1,
+                    _ => return Err(9),
+                });
+                Ok(())
+            }
+        }
+        impl OwnedTermBoundedVisitor for TupleEvents {
+            type Error = u8;
+            fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), u8> {
+                self.0.push(match event {
+                    OwnedTermBoundedVisitEvent::BeginTuple { arity: 0 } => 0,
+                    OwnedTermBoundedVisitEvent::End => 1,
+                    _ => return Err(9),
+                });
+                Ok(())
+            }
+        }
+        let mut consuming = TupleEvents::default();
+        OwnedTerm::portable_empty_tuple()
+            .visit_consuming(&mut consuming)
+            .unwrap_or_else(|_| panic!("empty tuple visits"));
+        assert_eq!(consuming.0, [0, 1]);
+        let mut bounded = TupleEvents::default();
+        let mut cursor = OwnedTermVisitCursor::new(OwnedTerm::portable_empty_tuple());
+        assert_eq!(
+            cursor.resume(&mut bounded, 1).unwrap(),
+            OwnedTermVisitCursorProgress::NeedCapacity {
+                work_charged: 0,
+                required: 1
+            }
+        );
+        assert!(bounded.0.is_empty());
+        cursor.reserve_work_capacity(1).unwrap();
+        assert_eq!(
+            cursor.resume(&mut bounded, 1).unwrap(),
+            OwnedTermVisitCursorProgress::Pending { work_charged: 1 }
+        );
+        assert_eq!(bounded.0, [0]);
+        assert_eq!(
+            cursor.resume(&mut bounded, 1).unwrap(),
+            OwnedTermVisitCursorProgress::Ready { work_charged: 1 }
+        );
+        assert_eq!(bounded.0, consuming.0);
+    }
+
+    #[test]
     fn bounded_cursor_requests_source_free_capacity_and_returns_exact_source() {
         let source = OwnedTerm::portable_small(41).unwrap();
         let mut cursor = OwnedTermVisitCursor::new(source);

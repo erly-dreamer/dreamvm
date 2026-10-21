@@ -773,7 +773,13 @@ impl RegionSetOwner {
                             .checked_add(fields)
                             .ok_or(RegionSetTermBuildRejection::Capacity)?,
                         starts
-                            .checked_add(node.source_span)
+                            .checked_add(
+                                if node.shape == FragmentObjectShape::Tuple && fields == 0 {
+                                    0
+                                } else {
+                                    node.source_span
+                                },
+                            )
                             .ok_or(RegionSetTermBuildRejection::Capacity)?,
                     ))
                 } else {

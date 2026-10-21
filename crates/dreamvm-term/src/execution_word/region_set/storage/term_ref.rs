@@ -921,9 +921,9 @@ impl<'owner> RegionSetTermRef<'owner> {
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         {
+            DecodedExecutionWord::EmptyTuple => Ok(0),
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
-            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => Ok(1),
             DecodedExecutionWord::NonValue => {
                 Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)

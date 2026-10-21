@@ -417,10 +417,27 @@ pub(super) fn order<'a>(
                     OrderMode::Arithmetic => compare_arithmetic_scalars(&a, &b)?,
                 },
                 (SemanticValue::Scalar(a), SemanticValue::Object(b)) => {
-                    scalar_rank(&a).cmp(&b_source.object_header(b)?.rank())
+                    let header = b_source.object_header(b)?;
+                    let rank = scalar_rank(&a).cmp(&header.rank());
+                    if rank == Ordering::Equal && matches!(a, SemanticScalar::EmptyTuple) {
+                        crate::execution_word::persistent_map_store::empty_tuple_header_order(
+                            header,
+                        )?
+                    } else {
+                        rank
+                    }
                 }
                 (SemanticValue::Object(a), SemanticValue::Scalar(b)) => {
-                    a_source.object_header(a)?.rank().cmp(&scalar_rank(&b))
+                    let header = a_source.object_header(a)?;
+                    let rank = header.rank().cmp(&scalar_rank(&b));
+                    if rank == Ordering::Equal && matches!(b, SemanticScalar::EmptyTuple) {
+                        crate::execution_word::persistent_map_store::empty_tuple_header_order(
+                            header,
+                        )?
+                        .reverse()
+                    } else {
+                        rank
+                    }
                 }
                 (SemanticValue::Object(a), SemanticValue::Object(b)) => {
                     if a_source.same_source(b_source) && a == b {

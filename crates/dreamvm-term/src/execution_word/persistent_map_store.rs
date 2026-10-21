@@ -5722,7 +5722,7 @@ fn compare_bigints(left: CanonicalBigInt<'_>, right: CanonicalBigInt<'_>) -> Ord
     }
 }
 
-fn empty_tuple_header_order(
+pub(in crate::execution_word) fn empty_tuple_header_order(
     header: SemanticObjectHeader<'_>,
 ) -> Result<Ordering, PersistentMapRejection> {
     match header {

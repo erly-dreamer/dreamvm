@@ -3461,6 +3461,59 @@ impl RegionSetOwner {
                                     });
                                 }
                             }
+                            let empty_tuple_order = match (&left_value, &right_value) {
+                                (
+                                    SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                                    SemanticValue::Object(object),
+                                ) => {
+                                    let header = right_source
+                                        .object_header(*object)
+                                        .map_err(map_lexical_semantic_rejection)?;
+                                    Some(match header {
+                                        SemanticObjectHeader::Tuple { arity } => {
+                                            0_usize.cmp(&arity)
+                                        }
+                                        _ => Ordering::Less,
+                                    })
+                                }
+                                (
+                                    SemanticValue::Object(object),
+                                    SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                                ) => {
+                                    let header = left_source
+                                        .object_header(*object)
+                                        .map_err(map_lexical_semantic_rejection)?;
+                                    Some(match header {
+                                        SemanticObjectHeader::Tuple { arity } => arity.cmp(&0),
+                                        _ => Ordering::Greater,
+                                    })
+                                }
+                                _ => None,
+                            };
+                            if let Some(order) = empty_tuple_order {
+                                workspace.pair_tasks.pop();
+                                work_charged += 1;
+                                *failure_work_charged = work_charged;
+                                if order != Ordering::Equal {
+                                    if relation.orders() {
+                                        workspace.clear();
+                                        return Ok(
+                                            PreparedLexicalSemanticWorkspaceProgress::Ready {
+                                                work_charged,
+                                                result: PreparedLexicalSemanticResult::Ordering(
+                                                    order,
+                                                ),
+                                            },
+                                        );
+                                    }
+                                    if let Some(progress) =
+                                        reject_lexical_semantic_pair(workspace, work_charged)?
+                                    {
+                                        return Ok(progress);
+                                    }
+                                }
+                                continue;
+                            }
                             match (left_value, right_value) {
                                 (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
                                     let chunked = relation.orders()

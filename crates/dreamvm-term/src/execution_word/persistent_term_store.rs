@@ -479,6 +479,7 @@ impl OwnedTermBoundedVisitor for PersistentTermWordMeter {
                         .ok_or(())?,
                 )?;
             }
+            OwnedTermBoundedVisitEvent::BeginTuple { arity: 0 } => {}
             OwnedTermBoundedVisitEvent::BeginTuple { arity } => {
                 self.add(1usize.checked_add(arity).ok_or(())?)?
             }
@@ -1227,16 +1228,17 @@ mod tests {
     }
 
     fn tuple_fixture(vm: VmIdentityDomain, value: i64) -> TupleFixture {
+        tuple_fixture_word(vm, execution_word_proof().fragment_small(value).unwrap())
+    }
+
+    fn tuple_fixture_word(vm: VmIdentityDomain, value: crate::FragmentStorageWord) -> TupleFixture {
         let (manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
         let (fragment_owner, fragment_domain) =
             FragmentVmOwner::new(vm, manifest_domain.clone()).unwrap();
         let proof = execution_word_proof();
         let segment_id = SegmentId::new(1).unwrap();
         let root_offset = WordOffset::new(0).unwrap();
-        let words = vec![
-            proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
-            proof.fragment_small(value).unwrap(),
-        ];
+        let words = vec![proof.fragment_header(ObjectKind::Tuple, 1).unwrap(), value];
         let starts = vec![proof.fragment_object_start(root_offset, FragmentObjectShape::Tuple)];
         let segment: StructuralFragmentSegment = proof.structural_fragment_segment(
             segment_id,
@@ -1270,6 +1272,50 @@ mod tests {
                 storage: OwnedTermStorage::FragmentRoot(root),
             },
             backing,
+        }
+    }
+
+    #[test]
+    fn canonical_empty_tuple_info_counts_empty_keys_values_and_nested_tuples() {
+        let vm = VmIdentityDomain::new();
+        let nested = tuple_fixture_word(vm.clone(), execution_word_proof().fragment_empty_tuple());
+        for (key, value, words) in [
+            (
+                OwnedTerm::portable_empty_tuple(),
+                OwnedTerm::portable_empty_tuple(),
+                4,
+            ),
+            (
+                OwnedTerm::portable_small(7).unwrap(),
+                OwnedTerm::portable_empty_tuple(),
+                4,
+            ),
+            (OwnedTerm::portable_empty_tuple(), nested.owned.clone(), 6),
+            (nested.owned.clone(), OwnedTerm::portable_empty_tuple(), 6),
+        ] {
+            let version = ResidentPersistentTermStoreVersion::new(vm.clone())
+                .put(key, value)
+                .unwrap()
+                .into_version()
+                .unwrap();
+            let mut info = version.begin_info();
+            loop {
+                match info.resume(1).unwrap() {
+                    ResidentPersistentTermInfoProgress::Pending { .. } => {}
+                    ResidentPersistentTermInfoProgress::NeedCapacity { required, .. } => {
+                        info.reserve_work_capacity(required).unwrap()
+                    }
+                    ResidentPersistentTermInfoProgress::Ready {
+                        count,
+                        memory_bytes,
+                        ..
+                    } => {
+                        assert_eq!(count, 1);
+                        assert_eq!(memory_bytes, words * size_of::<usize>() as u64);
+                        break;
+                    }
+                }
+            }
         }
     }
 

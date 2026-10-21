@@ -3516,12 +3516,13 @@ pub(super) fn map_update_same_portable_word(word: ExecutionWord, root: &Persiste
     }
 }
 
+// OTP immediate equality cannot include the intrinsic tuple: legacy Tuple0
+// remains an equal boxed key and must use semantic comparison.
 pub(super) fn is_immediate_execution_word(word: ExecutionWord) -> bool {
     matches!(
         word.decode(),
         Ok(DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
-            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil)
     )
 }
