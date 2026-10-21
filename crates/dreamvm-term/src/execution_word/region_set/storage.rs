@@ -20618,6 +20618,7 @@ pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
             stage: "persistent binding copy roots",
         })?;
     let mut roles = [None; 2];
+    let mut normalized_immediates = [None, None];
     for (role, root) in [key, value].into_iter().enumerate() {
         if root.as_inline().is_some() {
             continue;
@@ -20625,11 +20626,34 @@ pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
         let selection = source
             .original_projection(forest.literal_root_projection(role)?)
             .map_err(map_persistent_binding_copy_rejection)?;
+        if let RegionSetDetachSelection::Immediate(word) = selection {
+            if word
+                .decode()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+                != DecodedFragmentStorageWord::EmptyTuple
+            {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            normalized_immediates[role] = Some(PortableImmediate::empty_tuple());
+            continue;
+        }
         roles[role] = Some(roots.len());
         roots.push(selection);
     }
+    let retained_role = |role: usize, original: &PersistentRoot| {
+        normalized_immediates[role].as_ref().map_or_else(
+            || original.clone(),
+            |value| PersistentRoot::inline(value.clone()),
+        )
+    };
+    let normalized_pair = || {
+        normalized_immediates
+            .iter()
+            .any(Option::is_some)
+            .then(|| (retained_role(0, key), retained_role(1, value)))
+    };
     if roots.is_empty() {
-        return Ok(None);
+        return Ok(normalized_pair());
     }
     let traversal = trace_region_set_detach_source(
         capture_allocator(),
@@ -20647,7 +20671,7 @@ pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
             .map_err(map_persistent_binding_copy_rejection)?;
     }
     if !has_literal {
-        return Ok(None);
+        return Ok(normalized_pair());
     }
     let detached = seal_region_set_detach_borrowed_source(
         source,
@@ -20674,12 +20698,12 @@ pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
     let key = if roles[0].is_some() {
         PersistentRoot::from_owned_semantic_fragment(outputs.next().expect("one copied key role"))
     } else {
-        key.clone()
+        retained_role(0, key)
     };
     let value = if roles[1].is_some() {
         PersistentRoot::from_owned_semantic_fragment(outputs.next().expect("one copied value role"))
     } else {
-        value.clone()
+        retained_role(1, value)
     };
     assert!(outputs.next().is_none());
     Ok(Some((key, value)))

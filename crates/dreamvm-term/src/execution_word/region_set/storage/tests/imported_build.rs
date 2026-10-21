@@ -8059,13 +8059,31 @@ fn original_native_binding_copy_retains_definition_after_source_retirement() {
         .into_terms();
     let value = originals.next().unwrap();
     drop(originals);
-    let table =
-        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain());
-    let table = table
-        .put(OwnedTerm::portable_small(17).unwrap(), value)
+    let seed_value = fragments
+        .sealed_tuple(&[71])
+        .0
+        .into_owned_roots()
         .unwrap()
-        .into_version()
+        .into_terms()
+        .next()
         .unwrap();
+    let seed =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(OwnedTerm::portable_small(17).unwrap(), seed_value)
+            .unwrap()
+            .into_version()
+            .unwrap();
+    let inherited_key = seed
+        .lookup(OwnedTerm::portable_small(17).unwrap())
+        .unwrap()
+        .unwrap();
+    let table =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(inherited_key, value)
+            .unwrap()
+            .into_version()
+            .unwrap();
+    drop(seed);
     let (_, copied) = table.snapshot().unwrap().pop().unwrap();
     drop(table);
     let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
@@ -8129,6 +8147,63 @@ fn original_empty_tuple_binding_copy_imports_without_storage() {
         &*imported.exported_roots,
         &[ExecutionWord::empty_tuple(); 2]
     );
+    assert_eq!(imported.report.imported_allocation_words, 0);
+    owner.close();
+
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let seed_value = fragments
+        .sealed_tuple(&[71])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let seed =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(OwnedTerm::portable_small(17).unwrap(), seed_value)
+            .unwrap()
+            .into_version()
+            .unwrap();
+    let inherited_key = seed
+        .lookup(OwnedTerm::portable_small(17).unwrap())
+        .unwrap()
+        .unwrap();
+    let (legacy, probe) = fragments.sealed_tuple(&[]);
+    let legacy = legacy
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let table =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(inherited_key, legacy)
+            .unwrap()
+            .into_version()
+            .unwrap();
+    assert!(
+        probe.upgrade().is_none(),
+        "normalization retires the legacy tuple shell"
+    );
+    drop(seed);
+    let (_, value) = table.snapshot().unwrap().pop().unwrap();
+    drop(table);
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![value],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(&*imported.exported_roots, &[ExecutionWord::empty_tuple()]);
     assert_eq!(imported.report.imported_allocation_words, 0);
     owner.close();
 }

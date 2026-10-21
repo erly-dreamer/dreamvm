@@ -3571,10 +3571,6 @@ pub(super) fn fragment_heap_copy_normalizes_large_structural_maps_to_one_canonic
             1
         };
         assert_eq!(success.exported_roots.len(), expected_root_count);
-        let expected = (0..40_i64)
-            .flat_map(|key| [key, key * 10])
-            .map(|value| ExecutionWord::small(value).unwrap())
-            .collect::<Vec<_>>();
         let source = LiveB5Source::open(&success.owner).unwrap();
         let growth = B5Growth {
             young_capacity: source.descriptor.young_capacity + 1,
@@ -3599,16 +3595,31 @@ pub(super) fn fragment_heap_copy_normalizes_large_structural_maps_to_one_canonic
             .owner
             .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
             .unwrap();
-        let ResidentDescriptorView::FlatMap(descriptor) = collected
+        let descriptor = collected
             .owner
-            .project_descriptor(descriptor_reference)
-            .unwrap()
-        else {
-            panic!("structural map must normalize to the canonical resident map");
-        };
-        assert_eq!(descriptor.pair_count, 40);
-        assert_eq!(descriptor.order, FlatMapPhysicalOrder::CanonicalAtBuild);
-        assert_eq!(descriptor.children.slots.as_ref(), expected);
+            .project_hamt_descriptor(descriptor_reference)
+            .unwrap();
+        assert!(descriptor.store.is_empty());
+        assert_eq!(descriptor.origins.map.len(), 40);
+        let mut actual = Vec::new();
+        collected
+            .owner
+            .with_owner_term_ref(collected.roots[0], |map| {
+                assert_eq!(
+                    map.visit_map_entries(|key, value| {
+                        actual.push((key.as_small().unwrap(), value.as_small().unwrap()));
+                        true
+                    })
+                    .unwrap(),
+                    Some(40)
+                );
+            })
+            .unwrap();
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            (0..40_i64).map(|key| (key, key * 10)).collect::<Vec<_>>()
+        );
         collected.owner.close();
     }
 }
