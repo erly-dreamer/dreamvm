@@ -4411,13 +4411,25 @@ mod tests {
                 digits: (value as u64).to_le_bytes().to_vec(),
             })
         };
-        for (caller_name, function_name, args, expected, overflow) in [
+        for (caller_name, function_name, args, expected, overflow, prewarm) in [
+            // This mode starts with only the original code factory and module
+            // activation. Repeated fixture calls must nominate and enter the
+            // callee without a test-owned request, wait or readiness probe.
+            (
+                "jit_callext_a",
+                "run",
+                vec![erly_etf::Term::Integer(50000), erly_etf::Term::Integer(0)],
+                Some(erly_etf::Term::Integer(1250025000)),
+                false,
+                false,
+            ),
             (
                 "jit_callext_a",
                 "run",
                 vec![erly_etf::Term::Integer(2), erly_etf::Term::Integer(0)],
                 Some(erly_etf::Term::SmallInteger(3)),
                 false,
+                true,
             ),
             (
                 "jit_callext_native_a",
@@ -4425,12 +4437,14 @@ mod tests {
                 vec![erly_etf::Term::Integer(7)],
                 Some(erly_etf::Term::SmallInteger(17)),
                 false,
+                true,
             ),
             (
                 "jit_callext_native_a",
                 "hot",
                 vec![big(dreamvm_term::fixnum::FIXNUM_MAX - 5)],
                 Some(big(dreamvm_term::fixnum::FIXNUM_MAX + 5)),
+                true,
                 true,
             ),
             (
@@ -4441,6 +4455,7 @@ mod tests {
                 ))],
                 None,
                 false,
+                true,
             ),
         ] {
             let mut bifs = BifTable::new();
@@ -4454,18 +4469,20 @@ mod tests {
             };
             let (construction, provider) =
                 execution_word_invocation::build_selected((*plan).clone());
-            let service = provider.upgrade().expect("original service owner");
-            let request = service.request_module(&callee, &bifs, declaration(plan.limits()));
-            if cfg!(feature = "native-leaf-policy") {
-                let waiter = pending(request);
-                assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-            } else {
-                assert!(matches!(
-                    request,
-                    NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
-                ));
+            if prewarm {
+                let service = provider.upgrade().expect("original service owner");
+                let request = service.request_module(&callee, &bifs, declaration(plan.limits()));
+                if cfg!(feature = "native-leaf-policy") {
+                    let waiter = pending(request);
+                    assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+                } else {
+                    assert!(matches!(
+                        request,
+                        NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+                    ));
+                }
+                drop(service);
             }
-            drop(service);
             let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
                 std::iter::empty::<(String, String)>(),
             ));
@@ -4505,7 +4522,7 @@ mod tests {
                             );
                             let counts = execution_word_invocation::observation::snapshot();
                             if cfg!(feature = "native-leaf-policy") {
-                                assert!(counts.calls > 0, "actual callee entry: {counts:?}");
+                                assert!(counts.calls > 0, "actual callee entry (prewarm={prewarm}): {counts:?}");
                                 assert_eq!(counts.exits[4], 0, "valid entry: {counts:?}");
                                 if overflow {
                                     assert!(counts.exits[3] > 0, "original overflow deopt: {counts:?}");
