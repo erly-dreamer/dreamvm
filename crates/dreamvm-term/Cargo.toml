@@ -9,8 +9,6 @@ description = "BEAM value storage and VM-level identity types for DREAM"
 [features]
 # Owning normal-library workload, isolated from test fault instrumentation.
 map-census-consumer = []
-# Private matched map-census scratch experiment; no facade forwarding.
-map-census-scratch = []
 # Isolated owning-test allocation evidence; ordinary timing stays unobserved.
 collection-lease-observation = ["dreamvm-alloc/count-allocations", "test-observability"]
 # Selects the Jemalloc origin-arena provider for owning consumers and tests.

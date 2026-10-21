@@ -12,7 +12,7 @@ pub(super) fn map_census_consumer(
     repetitions: usize,
     slice: usize,
     transfer: bool,
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, usize) {
     assert!(repetitions > 0, "map census repetitions must be positive");
     assert!(matches!(
         family,
@@ -22,6 +22,7 @@ pub(super) fn map_census_consumer(
     let mut digest = 0usize;
     let mut logical_work = 0usize;
     let mut scratch_peak = 0usize;
+    let mut scratch_owner = 0usize;
     for _ in 0..repetitions {
         let plan = if producer == "sync" {
             let mut builder = TermBuilder::new(0);
@@ -41,24 +42,18 @@ pub(super) fn map_census_consumer(
                 if family == "nonmap" {
                     roots.push(builder.tuple(&[key, value]).unwrap());
                 } else {
-                    #[cfg(not(feature = "map-census-scratch"))]
-                    {
-                        scratch_peak = scratch_peak
-                            .max((builder.values.len() + builder.nodes.len()) * size_of::<usize>());
-                    }
                     let pairs = [(key, value)];
                     roots.push(
                         builder
                             .canonical_map(if family == "empty" { &[] } else { &pairs }, map_budget)
                             .unwrap(),
                     );
-                    #[cfg(feature = "map-census-scratch")]
-                    {
-                        let scratch = builder.map_census.as_ref().unwrap();
+                    if let Some(scratch) = &builder.map_census {
                         scratch_peak = scratch_peak.max(
                             (scratch.seen_values.capacity() + scratch.seen_nodes.capacity())
                                 * size_of::<usize>(),
                         );
+                        scratch_owner = core::mem::size_of_val(&**scratch);
                     }
                 }
             }
@@ -85,21 +80,10 @@ pub(super) fn map_census_consumer(
                             _ => unreachable!(),
                         };
                         let progress = session.apply_bounded(step, slice).unwrap();
-                        #[cfg(feature = "map-census-scratch")]
-                        {
-                            if let Some(scratch) = &session.builder.map_census {
-                                scratch_peak = scratch_peak.max(
-                                    (scratch.seen_values.capacity()
-                                        + scratch.seen_nodes.capacity())
-                                        * size_of::<usize>(),
-                                );
-                            }
-                        }
-                        #[cfg(not(feature = "map-census-scratch"))]
-                        if let Some(SelectedTermBuildPending::MapCensus(census)) = &session.pending
-                        {
+                        if let Some(scratch) = &session.builder.map_census {
+                            scratch_owner = core::mem::size_of_val(&**scratch);
                             scratch_peak = scratch_peak.max(
-                                (census.seen_values.capacity() + census.seen_nodes.capacity())
+                                (scratch.seen_values.capacity() + scratch.seen_nodes.capacity())
                                     * size_of::<usize>(),
                             );
                         }
@@ -210,7 +194,7 @@ pub(super) fn map_census_consumer(
         digest = digest.wrapping_add(plan.nodes.len().wrapping_mul(17) + plan.direct_words);
         drop(std::hint::black_box(plan));
     }
-    (digest, logical_work, scratch_peak)
+    (digest, logical_work, scratch_peak, scratch_owner)
 }
 
 /// Run the fixed-work owning map construction consumer.
@@ -233,7 +217,7 @@ pub fn run_map_census_consumer() {
     let transfer = parameter("DREAMVM_CENSUS_TRANSFER", 0) != 0;
     #[cfg(feature = "collection-lease-observation")]
     let allocations_before = dreamvm_alloc::thread_allocations();
-    let (digest, logical_work, scratch_peak) = map_census_consumer(
+    let (digest, logical_work, scratch_peak, scratch_owner) = map_census_consumer(
         &producer,
         &family,
         count,
@@ -247,14 +231,6 @@ pub fn run_map_census_consumer() {
         "allocation_and_reallocation_calls={}",
         dreamvm_alloc::thread_allocations() - allocations_before
     );
-    #[cfg(feature = "map-census-scratch")]
-    let scratch_owner = if count != 0 && family != "nonmap" {
-        size_of::<TermBuildMapCensusScratch>()
-    } else {
-        0
-    };
-    #[cfg(not(feature = "map-census-scratch"))]
-    let scratch_owner = 0;
     println!(
         "map_census producer={producer} family={family} count={count} depth={depth} repetitions={repetitions} slice={slice} transfer={transfer} logical_work={logical_work} work_digest={digest}:{logical_work} census_mark_capacity_peak_bytes={scratch_peak} census_scratch_owner_allocation_bytes={scratch_owner} builder_bytes={} partial_bytes={} pending_bytes={}",
         size_of::<TermBuilder<'static>>(),
