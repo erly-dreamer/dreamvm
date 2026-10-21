@@ -10143,9 +10143,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.resident_lexical_semantic.identity,
                 Some(ResidentLexicalSemanticIdentity::Pair { resume_ip, .. }
                     | ResidentLexicalSemanticIdentity::Hash { resume_ip, .. }) if resume_ip == ip
-            ) || self.process.resident_ets.as_ref().is_some_and(|holder| {
-                holder.resume_ip == ip && holder.owner.same_owner(self.cur_module.owner())
-            });
+            ) || self.process.resident_ets.as_ref().is_some_and(
+                |holder| holder.resume_ip == ip && holder.owner.same_owner(self.cur_module.owner()),
+            );
             let (
                 resumed_local_entry,
                 paid_call_source,
@@ -10175,9 +10175,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.gates.paid_call_source().is_none() || paid_call_source,
                     "unfinished call admission retains its exact paid source"
                 );
-                let semantic_continuation = lexical_continuation || self
-                    .process
-                    .selected_trace_pattern_call_cost_already_paid(ip)
+                let semantic_continuation = lexical_continuation
+                    || self
+                        .process
+                        .selected_trace_pattern_call_cost_already_paid(ip)
                     || self
                         .process
                         .native_instruction_already_paid(ip, self.cur_module.owner());

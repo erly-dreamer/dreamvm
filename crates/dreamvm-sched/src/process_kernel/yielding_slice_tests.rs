@@ -195,7 +195,18 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                 )
                 .unwrap();
             let module = fixture.unwrap();
-            let caller = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+            // Match the pinned OTP oracle's presized spawn. Importing the
+            // resident candidate otherwise triggers a public GC charge that
+            // is unrelated to ETS member's authored receipt.
+            let caller = scheduler.spawn_activated_module(
+                module,
+                entry,
+                SpawnOpts {
+                    min_heap_size: Some(1_000_000),
+                    ..SpawnOpts::default()
+                },
+            );
+            let collections_before = scheduler.kernel.gc_accounting.totals().0;
             let runtime_before = scheduler
                 .env
                 .vm_registries
@@ -218,6 +229,11 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                             .reductions_total()
                             - runtime_before;
                         assert_eq!(runtime_reductions, process_reductions);
+                        assert_eq!(
+                            scheduler.kernel.gc_accounting.totals().0,
+                            collections_before,
+                            "the OTP receipt bracket also runs without collection"
+                        );
                     }
                     crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value)
                         if pid == caller =>
@@ -231,6 +247,10 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                     _ => {}
                 }
             };
+            assert_eq!(
+                scheduler.kernel.gc_accounting.totals().0,
+                collections_before
+            );
             assert!(yielded > 0, "the nested key must resume semantic work");
             let Term::Tuple(ref receipts) = result else {
                 panic!("ETS fixture returned {result:?}");
