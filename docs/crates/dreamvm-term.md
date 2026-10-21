@@ -1173,10 +1173,15 @@ Original allocation origin follows the buffers through replacement and transfer.
 This conversion retains Minor, Full and Hibernate replacement, complete roots,
 Store/overlay and Fragment ownership, logical stocks and work receipts. It does
 not establish preserving Minor, complete OTP geometry or performance recovery.
-Dense typed-seat footprint and process density need fresh measurement; historical
-coallocation evidence does not qualify these allocations. Contained retirement
-withdraws each actual record before its destructor, reports the first incident
-and continues through later slots without reconstructing pointers.
+The [safe-owner comparison](../perf/runs/safe-region-owner-2026-10-21.md)
+selects this simpler owner with measured fixed-work CLI CPU gains and an
+explicit +9.727% median paired PSS cost for float-heavy receivers at 50K.
+All payload arms reach 100K, but repeated attempts prepare host state and
+single-pair viability does not establish cold-host reliability or an unbiased
+100K cost comparison. Historical coallocation evidence does not qualify these
+allocations. Contained retirement withdraws each actual record before its
+destructor, reports the first incident and continues through later slots
+without reconstructing pointers.
 
 ## Storage segment
 

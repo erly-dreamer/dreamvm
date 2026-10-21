@@ -342,10 +342,14 @@ append, growth, import, relocation, collection, observation, transfer and
 contained retirement consumers move together; raw allocation, offset
 reconstruction, typed casts, initialization ledgers and pointer retirement
 are deleted. No future young index or promotion custody is added at this
-boundary. Physical-byte reporting counts the actual new allocations, and
-typed cold-vector density remains an unresolved measurement gate. This cut
-does not establish preserving Minor, accepted performance or complete OTP
-geometry. Preserving Minor still requires literal areas, complete semantic
+boundary. Physical-byte reporting counts the actual new allocations. The
+[safe-owner comparison](../perf/runs/safe-region-owner-2026-10-21.md) selects
+this physical cut with fixed-work CLI CPU gains and an accepted +9.727%
+median paired PSS cost for float-heavy receivers at 50K. All A/B payload arms
+reach 100K; prepared-host retries and single-pair evidence establish viability,
+not cold-host reliability or an unbiased 100K cost comparison. This scoped
+selection does not establish preserving Minor, full S5 performance or complete
+OTP geometry. Preserving Minor still requires literal areas, complete semantic
 stocks and mixed-map node custody described here.
 
 The current admission view is not the proposed bounded metadata reader.

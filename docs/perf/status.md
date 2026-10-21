@@ -8,6 +8,15 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [safe RegionSet physical owner](runs/safe-region-owner-2026-10-21.md)
+removes the raw kernel and uses 2.837% to 5.053% less child CPU on the measured
+ordinary CLI fixed work. Float-heavy receivers cost +9.727% median paired PSS
+at 50K workers; that material whole-worker cost is accepted explicitly.
+All A/B payload cells reach 100K under the retained guards, but retries prepare
+host state and only one accepted pair per payload establishes viability.
+This does not establish cold-host reliability, an unbiased 100K cost comparison,
+preserving Minor, S5 completion or original-basket recovery.
+
 The selected [bounded Fragment head memo](runs/fragment-head-memo-2026-10-21.md)
 uses 2.0% to 6.3% less child CPU on the measured large independent-head
 commands. One-head nested commands cost 0.55% to 0.81% more CPU, and promotion

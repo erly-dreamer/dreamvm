@@ -115,9 +115,11 @@ Miri, property, and injected-fault CI, plus mandatory deletion after
 rejection.
 
 Necessary FFI and selected canonical foundation representations follow their
-own ADRs. ADR 0049 selects B5 as one audited foundation representation because
-no safe physical composition meets its mandatory contract; ordinary collectors
-and every other swappable algorithm retain ADR 0009's safe peer and evidence
+own ADRs. ADR 0049 historically selected coallocated B5 under its then-mandatory
+physical contract. The [safe RegionSet owner](../perf/runs/safe-region-owner-2026-10-21.md)
+supersedes that physical selection under ADR 0063's revised contract; the
+retired raw kernel grants no reusable exception. Ordinary collectors and every
+other swappable algorithm retain ADR 0009's safe peer and evidence
 requirements. None of these exceptions creates general permission for
 opportunistic unsafe code.
 

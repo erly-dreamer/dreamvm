@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Safe RegionSet physical owner, 2026-10-21](safe-region-owner-2026-10-21.md)
+
 - [Bounded Fragment head memo, 2026-10-21](fragment-head-memo-2026-10-21.md)
 
 - [Native leaf policy rejected, 2026-10-21](native-leaf-policy-2026-10-21.md)
