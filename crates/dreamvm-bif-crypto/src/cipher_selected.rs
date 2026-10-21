@@ -12,19 +12,15 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, RegionSetIntegerSignMagnitude, RegionSetListVisit, TermRef, TermRefListItem,
 };
-use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
-use dreamvm_term::{ErasedResource, ResourceRef};
 use dreamvm_term::{
-    LexicalTermClass, OwnedBinaryBytes, RegionSetTermBuildRejection,
-    RegionSetTermProjectionRejection,
+    ErasedResource, LexicalTermClass, RegionSetTermProjectionRejection, ResourceRef,
 };
 use erly_symbols::Atom;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CipherFailure {
     Badarg,
-    Notsup,
     Allocation,
     Invariant,
     Api {
@@ -165,59 +161,6 @@ impl CtrState {
             Self::Aes256(c) => c.apply_keystream(&mut out),
         }
         out
-    }
-}
-
-/// 3-key Triple-DES CBC state (8-byte block, 24-byte key, 8-byte IV).
-///
-/// Backs `crypto:crypto_one_time(des_ede3_cbc, ...)` -- the only non-AES block
-/// cipher DREAM wires, present because `beam_lib` encrypts/decrypts `debug_info`
-/// with it (`lib/stdlib/src/beam_lib.erl` `decrypt_chunk/5`, the compiler's
-/// `encrypt_debug_info/3`). Triple-DES has an 8-byte block, so the CBC chaining
-/// is a dedicated 8-byte loop mirroring the 16-byte AES-CBC path below.
-#[derive(Clone)]
-struct Des3CbcState {
-    key: [u8; 24],
-    iv: [u8; 8],
-    encrypt: bool,
-}
-
-impl Des3CbcState {
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
-        // Hand-rolled 8-byte CBC over the cipher-0.4 `des::TdesEde3` block
-        // cipher, mirroring the AES-CBC loop below (the `cbc` mode crate is on
-        // cipher 0.5, incompatible with the 0.4 ecosystem aes/ctr/des use).
-        use des::cipher::generic_array::GenericArray;
-        use des::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-        // Whole blocks only; a trailing partial block is dropped (OTP no-padding
-        // EVP: a sub-block input yields the block-aligned prefix, `<<>>` when
-        // shorter than a block). Probed live against OTP 29.0.5.
-        let badarg = || CipherFailure::Badarg;
-        let cipher = des::TdesEde3::new_from_slice(&self.key).map_err(|_| badarg())?;
-        let mut out = vec![0u8; data.len() / 8 * 8];
-        if self.encrypt {
-            for (block_in, block_out) in data.chunks_exact(8).zip(out.chunks_mut(8)) {
-                let mut xored = [0u8; 8];
-                for i in 0..8 {
-                    xored[i] = block_in[i] ^ self.iv[i];
-                }
-                let mut ga = GenericArray::clone_from_slice(&xored);
-                cipher.encrypt_block(&mut ga);
-                block_out.copy_from_slice(ga.as_slice());
-                self.iv.copy_from_slice(ga.as_slice());
-            }
-        } else {
-            for (block_in, block_out) in data.chunks_exact(8).zip(out.chunks_mut(8)) {
-                let next_iv: [u8; 8] = block_in.try_into().expect("8-byte chunk");
-                let mut ga = GenericArray::clone_from_slice(block_in);
-                cipher.decrypt_block(&mut ga);
-                for i in 0..8 {
-                    block_out[i] = ga[i] ^ self.iv[i];
-                }
-                self.iv = next_iv;
-            }
-        }
-        Ok(out)
     }
 }
 
@@ -593,8 +536,8 @@ enum LegacyMode {
 
 /// A legacy block cipher + mode state. The concrete block cipher is stateless,
 /// so it is reconstructed from `key` on each `update` call (the chaining lives
-/// entirely in `mode`); this mirrors `Des3CbcState` and keeps the state cheap
-/// to `Clone` for the resource machinery.
+/// entirely in `mode`); this keeps the state cheap to `Clone` for the resource
+/// machinery.
 #[derive(Clone)]
 struct LegacyCipherState {
     block: LegacyBlockKind,
@@ -789,7 +732,6 @@ where
 #[derive(Clone)]
 enum CipherStateInner {
     Cbc(CbcState),
-    Des3Cbc(Des3CbcState),
     Ctr(CtrState),
     Ecb(EcbState),
     ChaCha20(ChaCha20State),
@@ -804,7 +746,6 @@ impl CipherStateInner {
     fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
         match self {
             Self::Cbc(s) => s.update(data),
-            Self::Des3Cbc(s) => s.update(data),
             Self::Ctr(s) => Ok(s.update(data)),
             Self::Ecb(s) => s.update(data),
             Self::ChaCha20(s) => Ok(s.update(data)),
@@ -830,7 +771,6 @@ impl CipherStateInner {
     fn residual_block_size(&self) -> Option<usize> {
         match self {
             Self::Cbc(_) => Some(16),
-            Self::Des3Cbc(_) => Some(8),
             Self::Ecb(_) => Some(16),
             Self::Legacy(s) => match s.mode {
                 LegacyMode::Cbc { .. } | LegacyMode::Ecb { .. } => Some(s.block.block_size()),
@@ -851,6 +791,7 @@ impl CipherStateInner {
 // Cipher kind resolution
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 enum CipherKind {
     Aes128Cbc,
     Aes192Cbc,
@@ -861,9 +802,6 @@ enum CipherKind {
     Aes128Ecb,
     Aes192Ecb,
     Aes256Ecb,
-    /// 3-key Triple-DES CBC (8-byte block, 24-byte key, 8-byte IV). Wired
-    /// because `beam_lib` encrypts/decrypts `debug_info` with it.
-    DesEde3Cbc,
     /// Standalone ChaCha20 stream cipher (RFC 8439 / OpenSSL EVP_chacha20).
     /// 32-byte key, 16-byte IV = `[32-bit counter LE][96-bit nonce]`.
     ChaCha20,
@@ -887,7 +825,7 @@ enum CipherKind {
     /// with `badarg`, matching OTP's `AEAD_CIPHER` guard. AEAD operations run
     /// through the dedicated `crypto_one_time_aead/{6,7}` BIFs.
     Aead,
-    /// Legacy block ciphers OTP 29 exposes: single-DES, 3DES-CFB, Blowfish, RC2,
+    /// Legacy block ciphers OTP 29 exposes: single-DES, 3DES, Blowfish, RC2,
     /// SM4. Carries the block cipher + mode; the mode loop is hand-rolled over
     /// the cipher-0.4 block function (see `LegacyCipherState`).
     Legacy(LegacyBlockKind, LegacyModeKind),
@@ -902,194 +840,418 @@ enum LegacyModeKind {
     Ctr,
 }
 
-fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, CipherFailure> {
-    match name {
-        "aes_128_cbc" => Ok(CipherKind::Aes128Cbc),
-        "aes_192_cbc" => Ok(CipherKind::Aes192Cbc),
-        "aes_256_cbc" => Ok(CipherKind::Aes256Cbc),
-        "aes_cbc" => match key_len {
-            16 => Ok(CipherKind::Aes128Cbc),
-            24 => Ok(CipherKind::Aes192Cbc),
-            32 => Ok(CipherKind::Aes256Cbc),
-            _ => Err(CipherFailure::Badarg),
-        },
-        "aes_128_ctr" => Ok(CipherKind::Aes128Ctr),
-        "aes_192_ctr" => Ok(CipherKind::Aes192Ctr),
-        "aes_256_ctr" => Ok(CipherKind::Aes256Ctr),
-        "aes_ctr" => match key_len {
-            16 => Ok(CipherKind::Aes128Ctr),
-            24 => Ok(CipherKind::Aes192Ctr),
-            32 => Ok(CipherKind::Aes256Ctr),
-            _ => Err(CipherFailure::Badarg),
-        },
-        "aes_128_ecb" => Ok(CipherKind::Aes128Ecb),
-        "aes_192_ecb" => Ok(CipherKind::Aes192Ecb),
-        "aes_256_ecb" => Ok(CipherKind::Aes256Ecb),
-        "aes_ecb" => match key_len {
-            16 => Ok(CipherKind::Aes128Ecb),
-            24 => Ok(CipherKind::Aes192Ecb),
-            32 => Ok(CipherKind::Aes256Ecb),
-            _ => Err(CipherFailure::Badarg),
-        },
-        "chacha20" => Ok(CipherKind::ChaCha20),
-        // RC4 (ARC4): no-IV stream cipher, any non-empty key length.
-        "rc4" => Ok(CipherKind::Rc4),
-        // 3-key Triple-DES CBC. The `des3_cbc` alias is OTP's `alias/2`
-        // shorthand (`lib/crypto/src/crypto.erl`); both resolve to the same
-        // 24-byte-key 3DES-CBC primitive `beam_lib` uses.
-        "des_ede3_cbc" | "des3_cbc" => Ok(CipherKind::DesEde3Cbc),
-        // CFB8: 1-byte segment cipher feedback.
-        "aes_128_cfb8" => Ok(CipherKind::Aes128Cfb8),
-        "aes_192_cfb8" => Ok(CipherKind::Aes192Cfb8),
-        "aes_256_cfb8" => Ok(CipherKind::Aes256Cfb8),
-        "aes_cfb8" => match key_len {
-            16 => Ok(CipherKind::Aes128Cfb8),
-            24 => Ok(CipherKind::Aes192Cfb8),
-            32 => Ok(CipherKind::Aes256Cfb8),
-            _ => Err(CipherFailure::Badarg),
-        },
-        // CFB128: 16-byte segment (full-block) cipher feedback.
-        "aes_128_cfb128" => Ok(CipherKind::Aes128Cfb128),
-        "aes_192_cfb128" => Ok(CipherKind::Aes192Cfb128),
-        "aes_256_cfb128" => Ok(CipherKind::Aes256Cfb128),
-        "aes_cfb128" => match key_len {
-            16 => Ok(CipherKind::Aes128Cfb128),
-            24 => Ok(CipherKind::Aes192Cfb128),
-            32 => Ok(CipherKind::Aes256Cfb128),
-            _ => Err(CipherFailure::Badarg),
-        },
-        // OFB: Output Feedback Mode.
-        "aes_128_ofb" => Ok(CipherKind::Aes128Ofb),
-        "aes_192_ofb" => Ok(CipherKind::Aes192Ofb),
-        "aes_256_ofb" => Ok(CipherKind::Aes256Ofb),
-        // Generic `aes_ofb` length-alias: a DREAM extension (ADR 0037). OTP
-        // 29.0.5 has no such provider, so a default VM rejects it exactly as OTP
-        // does -- `{badarg,{"api_ng.c",244},"Unknown cipher"}` (the
-        // `one_time_impl` path propagates this directly; the `crypto_init` path
-        // remaps any resolve error to the same tuple). Enabled -> resolve by key
-        // length as a convenience. Keyed `aes_{128,192,256}_ofb` above are
-        // OTP-supported and stay unconditional.
-        "aes_ofb" if crate::extensions::dream_extensions_enabled() => match key_len {
-            16 => Ok(CipherKind::Aes128Ofb),
-            24 => Ok(CipherKind::Aes192Ofb),
-            32 => Ok(CipherKind::Aes256Ofb),
-            _ => Err(CipherFailure::Badarg),
-        },
-        "aes_ofb" => Err(crypto_api_error("badarg", 244, "Unknown cipher")),
-        // AEAD ciphers (GCM + CCM + ChaCha20-Poly1305). The streaming paths
-        // (`crypto_init` / `crypto_one_time`) reject these with `badarg`
-        // (OTP's `AEAD_CIPHER` guard). AEAD runs through `crypto_one_time_aead`.
-        "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "aes_128_ccm"
-        | "aes_192_ccm" | "aes_256_ccm" | "aes_ccm" | "sm4_gcm" | "sm4_ccm"
-        | "chacha20_poly1305" => Ok(CipherKind::Aead),
-        // Legacy block ciphers (OTP 29 crypto:supports(ciphers)). Hand-rolled
-        // modes over the cipher-0.4 block function.
-        "des_cbc" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Des,
-            LegacyModeKind::Cbc,
-        )),
-        "des_ecb" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Des,
-            LegacyModeKind::Ecb,
-        )),
-        "des_cfb" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Des,
-            LegacyModeKind::Cfb,
-        )),
-        "des_ede3_cfb" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::TripleDes,
-            LegacyModeKind::Cfb,
-        )),
-        "blowfish_cbc" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Blowfish,
-            LegacyModeKind::Cbc,
-        )),
-        "blowfish_ecb" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Blowfish,
-            LegacyModeKind::Ecb,
-        )),
-        "blowfish_cfb64" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Blowfish,
-            LegacyModeKind::Cfb,
-        )),
-        "blowfish_ofb64" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Blowfish,
-            LegacyModeKind::Ofb,
-        )),
-        "rc2_cbc" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Rc2,
-            LegacyModeKind::Cbc,
-        )),
-        "sm4_cbc" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Sm4,
-            LegacyModeKind::Cbc,
-        )),
-        "sm4_ecb" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Sm4,
-            LegacyModeKind::Ecb,
-        )),
-        "sm4_cfb" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Sm4,
-            LegacyModeKind::Cfb,
-        )),
-        "sm4_ofb" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Sm4,
-            LegacyModeKind::Ofb,
-        )),
-        "sm4_ctr" => Ok(CipherKind::Legacy(
-            LegacyBlockKind::Sm4,
-            LegacyModeKind::Ctr,
-        )),
-        _ => Err(CipherFailure::Notsup),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyLenRule {
+    Exact(usize),
+    AesAny,
+    Range(usize, usize),
+    NonEmpty,
+}
+
+impl KeyLenRule {
+    fn is_valid(self, len: usize) -> bool {
+        match self {
+            Self::Exact(n) => len == n,
+            Self::AesAny => matches!(len, 16 | 24 | 32),
+            Self::Range(min, max) => (min..=max).contains(&len),
+            Self::NonEmpty => len > 0,
+        }
     }
 }
 
-/// Return the key-length contract for a cipher name, or `None` when OTP does
-/// not know the name. This mirrors the provider lookup performed before IV
-/// validation by `api_ng.c:get_init_args`.
-fn cipher_key_len_is_valid(name: &str, key_len: usize) -> Option<bool> {
-    let valid = match name {
-        "aes_128_cbc" | "aes_128_ctr" | "aes_128_ecb" | "aes_128_cfb8" | "aes_128_cfb128"
-        | "aes_128_ofb" | "aes_128_gcm" | "aes_128_ccm" => key_len == 16,
-        "aes_192_cbc" | "aes_192_ctr" | "aes_192_ecb" | "aes_192_cfb8" | "aes_192_cfb128"
-        | "aes_192_ofb" | "aes_192_gcm" | "aes_192_ccm" => key_len == 24,
-        "aes_256_cbc" | "aes_256_ctr" | "aes_256_ecb" | "aes_256_cfb8" | "aes_256_cfb128"
-        | "aes_256_ofb" | "aes_256_gcm" | "aes_256_ccm" => key_len == 32,
-        "aes_cbc" | "aes_ctr" | "aes_ecb" | "aes_cfb8" | "aes_cfb128" | "aes_gcm" | "aes_ccm" => {
-            matches!(key_len, 16 | 24 | 32)
-        }
-        // `aes_ofb` is the one generic AES length-alias OTP 29.0.5 does NOT
-        // provide (it exposes only keyed `aes_{128,192,256}_ofb`). It is a DREAM
-        // extension (ADR 0037): off by default, so the provider lookup returns
-        // `None` and the caller raises `{badarg,{"api_ng.c",244},"Unknown
-        // cipher"}` byte-identically to OTP. Enabled -> resolve by key length.
-        "aes_ofb" if crate::extensions::dream_extensions_enabled() => {
-            matches!(key_len, 16 | 24 | 32)
-        }
-        "aes_ofb" => return None,
-        "chacha20" | "chacha20_poly1305" => key_len == 32,
-        "des_ede3_cbc" | "des3_cbc" | "des_ede3_cfb" => key_len == 24,
-        "des_cbc" | "des_ecb" | "des_cfb" => key_len == 8,
-        "sm4_cbc" | "sm4_ecb" | "sm4_cfb" | "sm4_ofb" | "sm4_ctr" | "sm4_gcm" | "sm4_ccm" => {
-            key_len == 16
-        }
-        "blowfish_cbc" | "blowfish_ecb" | "blowfish_cfb64" | "blowfish_ofb64" => {
-            (4..=56).contains(&key_len)
-        }
-        "rc2_cbc" => (1..=128).contains(&key_len),
-        "rc4" => key_len > 0,
-        _ => return None,
-    };
-    Some(valid)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AeadAlgorithm {
+    AesGcm,
+    AesCcm,
+    Sm4Gcm,
+    Sm4Ccm,
+    ChaCha20Poly1305,
 }
 
-fn cipher_iv_len(name: &str) -> usize {
+#[derive(Clone, Copy)]
+enum CipherFamily {
+    Fixed(CipherKind),
+    AesMode {
+        k128: CipherKind,
+        k192: CipherKind,
+        k256: CipherKind,
+    },
+    Aead(AeadAlgorithm),
+}
+
+impl CipherFamily {
+    fn resolve(self, key_len: usize) -> Result<CipherKind, CipherFailure> {
+        match self {
+            Self::Fixed(kind) => Ok(kind),
+            Self::AesMode { k128, k192, k256 } => match key_len {
+                16 => Ok(k128),
+                24 => Ok(k192),
+                32 => Ok(k256),
+                _ => Err(CipherFailure::Badarg),
+            },
+            Self::Aead(_) => Ok(CipherKind::Aead),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CipherDescriptor {
+    key_rule: KeyLenRule,
+    iv_len: usize,
+    family: CipherFamily,
+}
+
+fn lookup_cipher_descriptor(name: &str) -> Option<CipherDescriptor> {
+    use CipherFamily::*;
+    use KeyLenRule::*;
     match name {
-        "aes_128_ecb" | "aes_192_ecb" | "aes_256_ecb" | "aes_ecb" | "des_ecb" | "blowfish_ecb"
-        | "sm4_ecb" | "rc4" => 0,
-        "des_cbc" | "des_cfb" | "des_ede3_cbc" | "des3_cbc" | "des_ede3_cfb" | "blowfish_cbc"
-        | "blowfish_cfb64" | "blowfish_ofb64" | "rc2_cbc" => 8,
-        _ => 16,
+        "aes_128_cbc" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes128Cbc),
+        }),
+        "aes_192_cbc" => Some(CipherDescriptor {
+            key_rule: Exact(24),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes192Cbc),
+        }),
+        "aes_256_cbc" => Some(CipherDescriptor {
+            key_rule: Exact(32),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes256Cbc),
+        }),
+        "aes_cbc" => Some(CipherDescriptor {
+            key_rule: AesAny,
+            iv_len: 16,
+            family: AesMode {
+                k128: CipherKind::Aes128Cbc,
+                k192: CipherKind::Aes192Cbc,
+                k256: CipherKind::Aes256Cbc,
+            },
+        }),
+
+        "aes_128_ctr" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes128Ctr),
+        }),
+        "aes_192_ctr" => Some(CipherDescriptor {
+            key_rule: Exact(24),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes192Ctr),
+        }),
+        "aes_256_ctr" => Some(CipherDescriptor {
+            key_rule: Exact(32),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes256Ctr),
+        }),
+        "aes_ctr" => Some(CipherDescriptor {
+            key_rule: AesAny,
+            iv_len: 16,
+            family: AesMode {
+                k128: CipherKind::Aes128Ctr,
+                k192: CipherKind::Aes192Ctr,
+                k256: CipherKind::Aes256Ctr,
+            },
+        }),
+
+        "aes_128_ecb" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 0,
+            family: Fixed(CipherKind::Aes128Ecb),
+        }),
+        "aes_192_ecb" => Some(CipherDescriptor {
+            key_rule: Exact(24),
+            iv_len: 0,
+            family: Fixed(CipherKind::Aes192Ecb),
+        }),
+        "aes_256_ecb" => Some(CipherDescriptor {
+            key_rule: Exact(32),
+            iv_len: 0,
+            family: Fixed(CipherKind::Aes256Ecb),
+        }),
+        "aes_ecb" => Some(CipherDescriptor {
+            key_rule: AesAny,
+            iv_len: 0,
+            family: AesMode {
+                k128: CipherKind::Aes128Ecb,
+                k192: CipherKind::Aes192Ecb,
+                k256: CipherKind::Aes256Ecb,
+            },
+        }),
+
+        "aes_128_cfb8" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes128Cfb8),
+        }),
+        "aes_192_cfb8" => Some(CipherDescriptor {
+            key_rule: Exact(24),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes192Cfb8),
+        }),
+        "aes_256_cfb8" => Some(CipherDescriptor {
+            key_rule: Exact(32),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes256Cfb8),
+        }),
+        "aes_cfb8" => Some(CipherDescriptor {
+            key_rule: AesAny,
+            iv_len: 16,
+            family: AesMode {
+                k128: CipherKind::Aes128Cfb8,
+                k192: CipherKind::Aes192Cfb8,
+                k256: CipherKind::Aes256Cfb8,
+            },
+        }),
+
+        "aes_128_cfb128" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes128Cfb128),
+        }),
+        "aes_192_cfb128" => Some(CipherDescriptor {
+            key_rule: Exact(24),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes192Cfb128),
+        }),
+        "aes_256_cfb128" => Some(CipherDescriptor {
+            key_rule: Exact(32),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes256Cfb128),
+        }),
+        "aes_cfb128" => Some(CipherDescriptor {
+            key_rule: AesAny,
+            iv_len: 16,
+            family: AesMode {
+                k128: CipherKind::Aes128Cfb128,
+                k192: CipherKind::Aes192Cfb128,
+                k256: CipherKind::Aes256Cfb128,
+            },
+        }),
+
+        "aes_128_ofb" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes128Ofb),
+        }),
+        "aes_192_ofb" => Some(CipherDescriptor {
+            key_rule: Exact(24),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes192Ofb),
+        }),
+        "aes_256_ofb" => Some(CipherDescriptor {
+            key_rule: Exact(32),
+            iv_len: 16,
+            family: Fixed(CipherKind::Aes256Ofb),
+        }),
+        "aes_ofb" if crate::extensions::dream_extensions_enabled() => Some(CipherDescriptor {
+            key_rule: AesAny,
+            iv_len: 16,
+            family: AesMode {
+                k128: CipherKind::Aes128Ofb,
+                k192: CipherKind::Aes192Ofb,
+                k256: CipherKind::Aes256Ofb,
+            },
+        }),
+        "aes_ofb" => None,
+
+        "chacha20" => Some(CipherDescriptor {
+            key_rule: Exact(32),
+            iv_len: 16,
+            family: Fixed(CipherKind::ChaCha20),
+        }),
+        "rc4" => Some(CipherDescriptor {
+            key_rule: NonEmpty,
+            iv_len: 0,
+            family: Fixed(CipherKind::Rc4),
+        }),
+
+        "des_ede3_cbc" | "des3_cbc" => Some(CipherDescriptor {
+            key_rule: Exact(24),
+            iv_len: 8,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::TripleDes,
+                LegacyModeKind::Cbc,
+            )),
+        }),
+        "des_ede3_cfb" => Some(CipherDescriptor {
+            key_rule: Exact(24),
+            iv_len: 8,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::TripleDes,
+                LegacyModeKind::Cfb,
+            )),
+        }),
+
+        "des_cbc" => Some(CipherDescriptor {
+            key_rule: Exact(8),
+            iv_len: 8,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Des,
+                LegacyModeKind::Cbc,
+            )),
+        }),
+        "des_ecb" => Some(CipherDescriptor {
+            key_rule: Exact(8),
+            iv_len: 0,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Des,
+                LegacyModeKind::Ecb,
+            )),
+        }),
+        "des_cfb" => Some(CipherDescriptor {
+            key_rule: Exact(8),
+            iv_len: 8,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Des,
+                LegacyModeKind::Cfb,
+            )),
+        }),
+
+        "blowfish_cbc" => Some(CipherDescriptor {
+            key_rule: Range(4, 56),
+            iv_len: 8,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Blowfish,
+                LegacyModeKind::Cbc,
+            )),
+        }),
+        "blowfish_ecb" => Some(CipherDescriptor {
+            key_rule: Range(4, 56),
+            iv_len: 0,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Blowfish,
+                LegacyModeKind::Ecb,
+            )),
+        }),
+        "blowfish_cfb64" => Some(CipherDescriptor {
+            key_rule: Range(4, 56),
+            iv_len: 8,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Blowfish,
+                LegacyModeKind::Cfb,
+            )),
+        }),
+        "blowfish_ofb64" => Some(CipherDescriptor {
+            key_rule: Range(4, 56),
+            iv_len: 8,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Blowfish,
+                LegacyModeKind::Ofb,
+            )),
+        }),
+
+        "rc2_cbc" => Some(CipherDescriptor {
+            key_rule: Range(1, 128),
+            iv_len: 8,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Rc2,
+                LegacyModeKind::Cbc,
+            )),
+        }),
+
+        "sm4_cbc" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Sm4,
+                LegacyModeKind::Cbc,
+            )),
+        }),
+        "sm4_ecb" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 0,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Sm4,
+                LegacyModeKind::Ecb,
+            )),
+        }),
+        "sm4_cfb" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Sm4,
+                LegacyModeKind::Cfb,
+            )),
+        }),
+        "sm4_ofb" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Sm4,
+                LegacyModeKind::Ofb,
+            )),
+        }),
+        "sm4_ctr" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Fixed(CipherKind::Legacy(
+                LegacyBlockKind::Sm4,
+                LegacyModeKind::Ctr,
+            )),
+        }),
+
+        "aes_128_gcm" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::AesGcm),
+        }),
+        "aes_192_gcm" => Some(CipherDescriptor {
+            key_rule: Exact(24),
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::AesGcm),
+        }),
+        "aes_256_gcm" => Some(CipherDescriptor {
+            key_rule: Exact(32),
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::AesGcm),
+        }),
+        "aes_gcm" => Some(CipherDescriptor {
+            key_rule: AesAny,
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::AesGcm),
+        }),
+
+        "aes_128_ccm" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::AesCcm),
+        }),
+        "aes_192_ccm" => Some(CipherDescriptor {
+            key_rule: Exact(24),
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::AesCcm),
+        }),
+        "aes_256_ccm" => Some(CipherDescriptor {
+            key_rule: Exact(32),
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::AesCcm),
+        }),
+        "aes_ccm" => Some(CipherDescriptor {
+            key_rule: AesAny,
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::AesCcm),
+        }),
+
+        "sm4_gcm" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::Sm4Gcm),
+        }),
+        "sm4_ccm" => Some(CipherDescriptor {
+            key_rule: Exact(16),
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::Sm4Ccm),
+        }),
+
+        "chacha20_poly1305" => Some(CipherDescriptor {
+            key_rule: Exact(32),
+            iv_len: 16,
+            family: Aead(AeadAlgorithm::ChaCha20Poly1305),
+        }),
+
+        _ => None,
     }
 }
 
@@ -1207,22 +1369,6 @@ fn build_cipher_state(
                 key.into(),
                 iv.into(),
             ))))
-        }
-        // 3-key Triple-DES CBC: 24-byte key, 8-byte IV, 8-byte block. OTP
-        // rejects any other key/IV length with badarg.
-        CipherKind::DesEde3Cbc => {
-            if key.len() != 24 || iv.len() != 8 {
-                return Err(CipherFailure::Badarg);
-            }
-            let mut key_arr = [0u8; 24];
-            key_arr.copy_from_slice(key);
-            let mut iv_arr = [0u8; 8];
-            iv_arr.copy_from_slice(iv);
-            Ok(CipherStateInner::Des3Cbc(Des3CbcState {
-                key: key_arr,
-                iv: iv_arr,
-                encrypt,
-            }))
         }
         // ECB: key only (no IV chaining). OpenSSL accepts an IV argument but
         // ignores it for ECB; OTP's `crypto_one_time(aes_128_ecb, Key, Data,
@@ -1640,7 +1786,6 @@ impl StreamState {
         self.options.encrypt = encrypt;
         match &mut self.inner {
             CipherStateInner::Cbc(state) => state.encrypt = encrypt,
-            CipherStateInner::Des3Cbc(state) => state.encrypt = encrypt,
             CipherStateInner::Ecb(state) => state.encrypt = encrypt,
             CipherStateInner::Cfb8(state) => state.encrypt = encrypt,
             CipherStateInner::Cfb128(state) => state.encrypt = encrypt,
@@ -1673,9 +1818,9 @@ pub(crate) struct CipherStateResource {
 }
 
 impl CipherStateResource {
-    fn new(inner: CipherStateInner, options: CipherOptions) -> Arc<Self> {
+    fn new(state: StreamState) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(Some(StreamState::new(inner, options))),
+            state: Mutex::new(Some(state)),
         })
     }
 
@@ -1704,40 +1849,36 @@ impl ErasedResource for CipherStateResource {
     }
 }
 
-fn projection_failure(rejection: RegionSetTermProjectionRejection) -> CipherFailure {
-    match rejection {
-        RegionSetTermProjectionRejection::Allocation => CipherFailure::Allocation,
-        _ => CipherFailure::Invariant,
+impl From<RegionSetTermProjectionRejection> for CipherFailure {
+    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Invariant,
+        }
     }
 }
 
-fn access_failure(rejection: BifArgAccessRejection) -> CipherFailure {
-    match rejection {
-        BifArgAccessRejection::Projection(rejection) => projection_failure(rejection),
-        BifArgAccessRejection::OutOfRange { .. }
-        | BifArgAccessRejection::Resident(_)
-        | BifArgAccessRejection::BackendInvariant => CipherFailure::Invariant,
+impl From<BifArgAccessRejection> for CipherFailure {
+    fn from(rejection: BifArgAccessRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Invariant,
+        }
     }
 }
 
-fn install_failure(rejection: NativeCallInstallRejection) -> ExceptionSpec {
-    match rejection {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(
-            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-        ) => ExceptionSpec::SystemLimit,
-        NativeCallInstallRejection::ForeignCall
-        | NativeCallInstallRejection::ArgumentOutOfRange
-        | NativeCallInstallRejection::TerminalAlreadyInstalled
-        | NativeCallInstallRejection::BackendInvariant
-        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+impl From<NativeCallInstallRejection> for CipherFailure {
+    fn from(rejection: NativeCallInstallRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Invariant,
+        }
     }
 }
 
 fn exception(failure: CipherFailure) -> ExceptionSpec {
     match failure {
         CipherFailure::Badarg => ExceptionSpec::Badarg,
-        CipherFailure::Notsup => ExceptionSpec::ErrorName("notsup"),
         CipherFailure::Allocation => ExceptionSpec::SystemLimit,
         CipherFailure::Invariant => ExceptionSpec::RustPanic,
         CipherFailure::Api {
@@ -1765,7 +1906,7 @@ fn raise_install<'call>(
     call: &mut NativeCall<'call>,
     rejection: NativeCallInstallRejection,
 ) -> NativeOutcome<'call> {
-    call.raise(install_failure(rejection))
+    call.raise(ExceptionSpec::from(rejection))
         .expect("a rejected cipher build leaves the exception terminal available")
 }
 
@@ -1777,13 +1918,12 @@ impl crate::iodata::IodataFailure for CipherFailure {
         Self::Allocation
     }
     fn projection(rejection: RegionSetTermProjectionRejection) -> Self {
-        projection_failure(rejection)
+        rejection.into()
     }
 }
 
 fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, CipherFailure> {
-    args.with_term_ref(index, crate::iodata::copy_iodata)
-        .map_err(access_failure)?
+    args.with_term_ref(index, crate::iodata::copy_iodata::<CipherFailure>)?
 }
 
 #[cfg(feature = "borrow-direct-binary-data")]
@@ -1804,15 +1944,12 @@ impl CipherInputData {
 
 #[cfg(feature = "borrow-direct-binary-data")]
 fn read_cipher_data(args: BifArgs<'_>, index: usize) -> Result<CipherInputData, CipherFailure> {
-    let binary_len = args
-        .with_term_ref(index, |value| {
-            if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
-                return Ok(None);
-            }
-            value.with_binary_bytes(<[u8]>::len)
-        })
-        .map_err(access_failure)?
-        .map_err(projection_failure)?;
+    let binary_len = args.with_term_ref(index, |value| {
+        if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
+            return Ok(None);
+        }
+        value.with_binary_bytes(<[u8]>::len)
+    })???;
     match binary_len {
         Some(len) if len <= DIRECT_CIPHER_BYTES_MAX => Ok(CipherInputData::DirectBinary { len }),
         _ => read_iodata(args, index).map(CipherInputData::Owned),
@@ -1832,9 +1969,7 @@ fn with_cipher_data(
         // Original branded arguments remain immutable through projection and
         // owned state preparation. Re-lend only after those validations.
         CipherInputData::DirectBinary { .. } => args
-            .with_term_ref(index, |value| value.with_binary_bytes(read))
-            .map_err(access_failure)?
-            .map_err(projection_failure)?
+            .with_term_ref(index, |value| value.with_binary_bytes(read))??
             .ok_or_else(bad_data)?,
     }
 }
@@ -1855,15 +1990,11 @@ fn direct_cipher_data_retains_original_match_context_refusal() {
 }
 
 fn read_atom(args: BifArgs<'_>, index: usize) -> Result<Option<Atom>, CipherFailure> {
-    args.with_term_ref(index, |value| value.as_atom())
-        .map_err(access_failure)?
-        .map_err(projection_failure)
+    Ok(args.with_term_ref(index, |value| value.as_atom())??)
 }
 
 fn read_resource(args: BifArgs<'_>, index: usize) -> Result<Option<ResourceRef>, CipherFailure> {
-    args.with_term_ref(index, |value| value.retain_resource())
-        .map_err(access_failure)?
-        .map_err(projection_failure)
+    Ok(args.with_term_ref(index, |value| value.retain_resource())??)
 }
 
 fn state_resource(resource: &ResourceRef) -> Result<&CipherStateResource, CipherFailure> {
@@ -1877,11 +2008,10 @@ fn state_resource(resource: &ResourceRef) -> Result<&CipherStateResource, Cipher
 }
 
 fn option_atom(value: TermRef<'_>, index: usize) -> Result<Option<Atom>, CipherFailure> {
-    value
-        .with_tuple_element(index, |field| field.as_atom())
-        .map_err(projection_failure)?
-        .ok_or(CipherFailure::Invariant)?
-        .map_err(projection_failure)
+    let element = value
+        .with_tuple_element(index, |field| field.as_atom())?
+        .ok_or(CipherFailure::Invariant)?;
+    Ok(element?)
 }
 
 fn read_options(root: TermRef<'_>, option_index: i64) -> Result<CipherOptions, CipherFailure> {
@@ -1889,7 +2019,7 @@ fn read_options(root: TermRef<'_>, option_index: i64) -> Result<CipherOptions, C
         encrypt: true,
         padding: CipherPadding::Undefined,
     };
-    if let Some(value) = root.as_atom().map_err(projection_failure)? {
+    if let Some(value) = root.as_atom()? {
         return match value.as_str() {
             "true" => Ok(options),
             "false" | "undefined" => {
@@ -1903,14 +2033,13 @@ fn read_options(root: TermRef<'_>, option_index: i64) -> Result<CipherOptions, C
             )),
         };
     }
-    if root.class().map_err(projection_failure)? == LexicalTermClass::Nil {
+    if root.class()? == LexicalTermClass::Nil {
         return Ok(options);
     }
     // OTP checks the whole spine with enif_get_list_length before examining
     // any option. Preserve that validation order for improper or cyclic lists.
     if !matches!(
-        root.visit_list(usize::MAX, |_| true)
-            .map_err(projection_failure)?,
+        root.visit_list(usize::MAX, |_| true)?,
         RegionSetListVisit::Proper { .. }
     ) {
         return Err(api_badarg(
@@ -1928,7 +2057,7 @@ fn read_options(root: TermRef<'_>, option_index: i64) -> Result<CipherOptions, C
             return false;
         };
         let parsed = (|| {
-            if value.tuple_arity().map_err(projection_failure)? != Some(2) {
+            if value.tuple_arity()? != Some(2) {
                 return Err(api_badarg(
                     141,
                     option_index,
@@ -1999,16 +2128,14 @@ fn read_options(root: TermRef<'_>, option_index: i64) -> Result<CipherOptions, C
     if let Some(failure) = failure {
         return Err(failure);
     }
-    match visit {
-        Ok(RegionSetListVisit::Proper { .. }) => Ok(options),
-        Ok(_) => Err(CipherFailure::Invariant),
-        Err(error) => Err(projection_failure(error)),
+    match visit? {
+        RegionSetListVisit::Proper { .. } => Ok(options),
+        _ => Err(CipherFailure::Invariant),
     }
 }
 
 fn options_at(args: BifArgs<'_>, index: usize) -> Result<CipherOptions, CipherFailure> {
-    args.with_term_ref(index, |root| read_options(root, index as i64))
-        .map_err(access_failure)?
+    args.with_term_ref(index, |root| read_options(root, index as i64))?
 }
 
 fn return_binary<'call>(
@@ -2024,85 +2151,67 @@ fn return_binary<'call>(
 
 const DIRECT_CIPHER_BYTES_MAX: usize = 20_000;
 
-struct CipherTrapResumeRecipe {
-    result: Result<Vec<u8>, CipherFailure>,
-}
-
-impl ResumeRecipe for CipherTrapResumeRecipe {
-    fn resume(
-        self: Box<Self>,
-        context: &mut ResumeContext<'_>,
-    ) -> Result<ResumeDisposition, ResumeFailure> {
-        match self.result {
-            Ok(bytes) => context.return_term(|builder, roots| {
-                debug_assert!(roots.is_empty());
-                let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
-                builder.select_result(binary)
-            }),
-            Err(failure) => raise_cipher_trap_failure(context, failure),
+fn init_stream_state_from_args(
+    args: BifArgs<'_>,
+    cipher: Option<Atom>,
+    option_index: usize,
+) -> Result<StreamState, CipherFailure> {
+    let options = options_at(args, option_index)?;
+    let key = match read_iodata(args, 1) {
+        Ok(key) => key,
+        Err(CipherFailure::Badarg) => return Err(api_badarg(230, 1, "Bad key")),
+        Err(failure) => return Err(failure),
+    };
+    let cipher = match cipher {
+        Some(cipher) => cipher,
+        None => {
+            read_atom(args, 0)?.ok_or_else(|| api_badarg(237, 0, "Cipher id is not an atom"))?
         }
+    };
+    let name = cipher.as_str();
+    let desc = match lookup_cipher_descriptor(name) {
+        Some(desc) => desc,
+        None => return Err(api_badarg(244, 0, "Unknown cipher")),
+    };
+    if !desc.key_rule.is_valid(key.len()) {
+        return Err(api_badarg(246, 1, "Bad key size"));
     }
-}
-
-fn cipher_error_charlist<'build>(
-    builder: &mut dreamvm_term::TermBuilder<'build>,
-    text: &'static str,
-) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
-    let mut list = builder.nil()?;
-    for byte in text.bytes().rev() {
-        let byte = builder.small(i64::from(byte))?;
-        list = builder.cons(byte, list)?;
+    let kind = desc.family.resolve(key.len())?;
+    if matches!(kind, CipherKind::Aead) {
+        return Err(api_badarg(252, 0, "Missing arguments for this cipher"));
     }
-    Ok(list)
-}
-
-fn raise_cipher_trap_failure(
-    context: &mut ResumeContext<'_>,
-    failure: CipherFailure,
-) -> Result<ResumeDisposition, ResumeFailure> {
-    match failure {
-        CipherFailure::Api {
-            file,
-            kind,
-            line,
-            argument,
-            message,
-        } => context.raise_term(Class::Error, move |builder, roots| {
-            debug_assert!(roots.is_empty());
-            let kind = builder.atom(Atom::known(kind))?;
-            let file = cipher_error_charlist(builder, file)?;
-            let line = builder.small(line)?;
-            let argument = builder.small(argument)?;
-            let details = builder.ordered_atom_map(&[
-                (Atom::known("c_file_line_num"), line),
-                (Atom::known("c_file_name"), file),
-                (Atom::known("c_function_arg_num"), argument),
-            ])?;
-            let message = cipher_error_charlist(builder, message)?;
-            let reason = builder.tuple(&[kind, details, message])?;
-            builder.select_result(reason)
-        }),
-        CipherFailure::Badarg => context.raise_term(Class::Error, |builder, roots| {
-            debug_assert!(roots.is_empty());
-            let reason = builder.atom(Atom::known("badarg"))?;
-            builder.select_result(reason)
-        }),
-        CipherFailure::Notsup => context.raise_term(Class::Error, |builder, roots| {
-            debug_assert!(roots.is_empty());
-            let reason = builder.atom(Atom::known("notsup"))?;
-            builder.select_result(reason)
-        }),
-        CipherFailure::Allocation => context.raise_term(Class::Error, |builder, roots| {
-            debug_assert!(roots.is_empty());
-            let reason = builder.atom(Atom::known("system_limit"))?;
-            builder.select_result(reason)
-        }),
-        CipherFailure::Invariant => context.raise_term(Class::Error, |builder, roots| {
-            debug_assert!(roots.is_empty());
-            let reason = builder.atom(Atom::known("rust_panic"))?;
-            builder.select_result(reason)
-        }),
+    let iv_atom = read_atom(args, 2)?;
+    if matches!(iv_atom, Some(value) if value.as_str() == "undefined") {
+        return Err(CipherFailure::Api {
+            file: "api_ng.c",
+            kind: "notsup",
+            line: 295,
+            argument: -1,
+            message: "Dynamic IV is not supported since OTP 27.0",
+        });
     }
+    let expected_iv_len = desc.iv_len;
+    let iv = if expected_iv_len == 0 {
+        Vec::new()
+    } else {
+        match read_iodata(args, 2) {
+            Ok(iv) if iv.len() == expected_iv_len => iv,
+            Ok(_) => return Err(api_badarg(309, 2, "Bad iv size")),
+            Err(CipherFailure::Badarg) => return Err(api_badarg(303, 2, "Bad iv type")),
+            Err(failure) => return Err(failure),
+        }
+    };
+    let inner = match build_cipher_state(kind, &key, &iv, options.encrypt) {
+        Ok(inner) => inner,
+        Err(_) => {
+            return Err(crypto_api_error(
+                "error",
+                356,
+                "Can't initialize context, step 1",
+            ));
+        }
+    };
+    Ok(StreamState::new(inner, options))
 }
 
 fn run_one_time_cipher(mut state: StreamState, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
@@ -2184,69 +2293,11 @@ pub fn bif_ng_crypto_init_nif_4_selected<'call>(
         };
     }
     let cipher = cipher.expect("the resource branch handled a missing cipher atom");
-    // get_init_args validates options, key, provider, then IV in that order.
-    let options = match options_at(args, 3) {
-        Ok(options) => options,
+    let state = match init_stream_state_from_args(args, Some(cipher), 3) {
+        Ok(state) => state,
         Err(failure) => return raise(call, failure),
     };
-    let key = match read_iodata(args, 1) {
-        Ok(key) => key,
-        Err(CipherFailure::Badarg) => return raise(call, api_badarg(230, 1, "Bad key")),
-        Err(failure) => return raise(call, failure),
-    };
-    let name = cipher.as_str();
-    match cipher_key_len_is_valid(name, key.len()) {
-        None => return raise(call, api_badarg(244, 0, "Unknown cipher")),
-        Some(false) => return raise(call, api_badarg(246, 1, "Bad key size")),
-        Some(true) => {}
-    }
-    let kind = match resolve_cipher(name, key.len()) {
-        Ok(kind) => kind,
-        Err(_) => return raise(call, api_badarg(244, 0, "Unknown cipher")),
-    };
-    if matches!(kind, CipherKind::Aead) {
-        return raise(
-            call,
-            api_badarg(252, 0, "Missing arguments for this cipher"),
-        );
-    }
-    let iv_atom = match read_atom(args, 2) {
-        Ok(atom) => atom,
-        Err(failure) => return raise(call, failure),
-    };
-    if matches!(iv_atom, Some(value) if value.as_str() == "undefined") {
-        return raise(
-            call,
-            CipherFailure::Api {
-                file: "api_ng.c",
-                kind: "notsup",
-                line: 295,
-                argument: -1,
-                message: "Dynamic IV is not supported since OTP 27.0",
-            },
-        );
-    }
-    let expected_iv_len = cipher_iv_len(name);
-    let iv = if expected_iv_len == 0 {
-        Vec::new()
-    } else {
-        match read_iodata(args, 2) {
-            Ok(iv) if iv.len() == expected_iv_len => iv,
-            Ok(_) => return raise(call, api_badarg(309, 2, "Bad iv size")),
-            Err(CipherFailure::Badarg) => return raise(call, api_badarg(303, 2, "Bad iv type")),
-            Err(failure) => return raise(call, failure),
-        }
-    };
-    let inner = match build_cipher_state(kind, &key, &iv, options.encrypt) {
-        Ok(inner) => inner,
-        Err(_) => {
-            return raise(
-                call,
-                crypto_api_error("error", 356, "Can't initialize context, step 1"),
-            );
-        }
-    };
-    installed_resource(call, args, CipherStateResource::new(inner, options))
+    installed_resource(call, args, CipherStateResource::new(state))
 }
 
 /// OTP's private stateful cipher update. The iodata checks precede the state
@@ -2450,73 +2501,10 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
         }
         Err(failure) => return raise(call, failure),
     };
-    let options = match options_at(args, 4) {
-        Ok(options) => options,
+    let state = match init_stream_state_from_args(args, None, 4) {
+        Ok(state) => state,
         Err(failure) => return raise(call, failure),
     };
-    let key = match read_iodata(args, 1) {
-        Ok(key) => key,
-        Err(CipherFailure::Badarg) => return raise(call, api_badarg(230, 1, "Bad key")),
-        Err(failure) => return raise(call, failure),
-    };
-    let cipher = match read_atom(args, 0) {
-        Ok(Some(cipher)) => cipher,
-        Ok(None) => return raise(call, api_badarg(237, 0, "Cipher id is not an atom")),
-        Err(failure) => return raise(call, failure),
-    };
-    let name = cipher.as_str();
-    match cipher_key_len_is_valid(name, key.len()) {
-        None => return raise(call, api_badarg(244, 0, "Unknown cipher")),
-        Some(false) => return raise(call, api_badarg(246, 1, "Bad key size")),
-        Some(true) => {}
-    }
-    let kind = match resolve_cipher(name, key.len()) {
-        Ok(kind) => kind,
-        Err(_) => return raise(call, api_badarg(244, 0, "Unknown cipher")),
-    };
-    if matches!(kind, CipherKind::Aead) {
-        return raise(
-            call,
-            api_badarg(252, 0, "Missing arguments for this cipher"),
-        );
-    }
-    let iv_atom = match read_atom(args, 2) {
-        Ok(atom) => atom,
-        Err(failure) => return raise(call, failure),
-    };
-    if matches!(iv_atom, Some(value) if value.as_str() == "undefined") {
-        return raise(
-            call,
-            CipherFailure::Api {
-                file: "api_ng.c",
-                kind: "notsup",
-                line: 295,
-                argument: -1,
-                message: "Dynamic IV is not supported since OTP 27.0",
-            },
-        );
-    }
-    let expected_iv_len = cipher_iv_len(name);
-    let iv = if expected_iv_len == 0 {
-        Vec::new()
-    } else {
-        match read_iodata(args, 2) {
-            Ok(iv) if iv.len() == expected_iv_len => iv,
-            Ok(_) => return raise(call, api_badarg(309, 2, "Bad iv size")),
-            Err(CipherFailure::Badarg) => return raise(call, api_badarg(303, 2, "Bad iv type")),
-            Err(failure) => return raise(call, failure),
-        }
-    };
-    let inner = match build_cipher_state(kind, &key, &iv, options.encrypt) {
-        Ok(inner) => inner,
-        Err(_) => {
-            return raise(
-                call,
-                crypto_api_error("error", 356, "Can't initialize context, step 1"),
-            );
-        }
-    };
-    let state = StreamState::new(inner, options);
     if data.len() > DIRECT_CIPHER_BYTES_MAX {
         #[cfg(feature = "borrow-direct-binary-data")]
         let CipherInputData::Owned(data) = data else {
@@ -2535,13 +2523,11 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
         };
         return match trap_blocking_resume_future_with(
             work,
-            |result| -> Box<dyn ResumeRecipe + Send> {
-                Box::new(CipherTrapResumeRecipe { result })
-            },
-            || -> Box<dyn ResumeRecipe + Send> {
-                Box::new(CipherTrapResumeRecipe {
-                    result: Err(CipherFailure::Invariant),
-                })
+            |result| crate::trap_resume::binary_worker_resume_recipe(result.map_err(exception)),
+            || {
+                crate::trap_resume::binary_worker_resume_recipe(Err(exception(
+                    CipherFailure::Invariant,
+                )))
             },
         ) {
             Ok(future) => NativeOutcome::TrapFuture(future),
@@ -3031,68 +3017,57 @@ fn aead_run(
     tag: &AeadTag,
 ) -> Result<AeadOutput, CipherFailure> {
     let invalid = || aead_badarg(218, 0, "Unknown cipher or invalid key size");
-    match name {
-        "aes_128_gcm" if key.len() == 16 => gcm_op::<aes::Aes128>(key, iv, data, aad, tag),
-        "aes_192_gcm" if key.len() == 24 => gcm_op::<aes::Aes192>(key, iv, data, aad, tag),
-        "aes_256_gcm" if key.len() == 32 => gcm_op::<aes::Aes256>(key, iv, data, aad, tag),
-        "aes_gcm" => match key.len() {
+    let desc = lookup_cipher_descriptor(name).ok_or_else(invalid)?;
+    if !desc.key_rule.is_valid(key.len()) {
+        return Err(invalid());
+    }
+    let algo = match desc.family {
+        CipherFamily::Aead(algo) => algo,
+        _ => return Err(invalid()),
+    };
+    match algo {
+        AeadAlgorithm::AesGcm => match key.len() {
             16 => gcm_op::<aes::Aes128>(key, iv, data, aad, tag),
             24 => gcm_op::<aes::Aes192>(key, iv, data, aad, tag),
             32 => gcm_op::<aes::Aes256>(key, iv, data, aad, tag),
             _ => Err(invalid()),
         },
-        "aes_128_ccm" if key.len() == 16 => ccm_op::<aes::Aes128>(key, iv, data, aad, tag),
-        "aes_192_ccm" if key.len() == 24 => ccm_op::<aes::Aes192>(key, iv, data, aad, tag),
-        "aes_256_ccm" if key.len() == 32 => ccm_op::<aes::Aes256>(key, iv, data, aad, tag),
-        "aes_ccm" => match key.len() {
+        AeadAlgorithm::AesCcm => match key.len() {
             16 => ccm_op::<aes::Aes128>(key, iv, data, aad, tag),
             24 => ccm_op::<aes::Aes192>(key, iv, data, aad, tag),
             32 => ccm_op::<aes::Aes256>(key, iv, data, aad, tag),
             _ => Err(invalid()),
         },
-        "sm4_gcm" if key.len() == 16 => gcm_op::<sm4::Sm4>(key, iv, data, aad, tag),
-        "sm4_ccm" if key.len() == 16 => ccm_op::<sm4::Sm4>(key, iv, data, aad, tag),
-        "chacha20_poly1305" if key.len() == 32 => chacha20_poly1305_op(key, iv, data, aad, tag),
-        _ => Err(invalid()),
+        AeadAlgorithm::Sm4Gcm => gcm_op::<sm4::Sm4>(key, iv, data, aad, tag),
+        AeadAlgorithm::Sm4Ccm => ccm_op::<sm4::Sm4>(key, iv, data, aad, tag),
+        AeadAlgorithm::ChaCha20Poly1305 => chacha20_poly1305_op(key, iv, data, aad, tag),
     }
 }
 
 fn aead_cipher_valid(name: &str, key_len: usize, init: bool) -> Result<(), CipherFailure> {
     let unknown_line = if init { 116 } else { 218 };
     let non_aead_line = if init { 120 } else { 222 };
-    match cipher_key_len_is_valid(name, key_len) {
-        None | Some(false) => {
-            return Err(aead_badarg(
-                unknown_line,
-                0,
-                "Unknown cipher or invalid key size",
-            ));
-        }
-        Some(true) => {}
-    }
-    match resolve_cipher(name, key_len) {
-        Ok(CipherKind::Aead) => Ok(()),
-        Ok(_) => Err(aead_badarg(non_aead_line, 0, "Not aead cipher")),
-        Err(_) => Err(aead_badarg(
+    let desc = lookup_cipher_descriptor(name)
+        .ok_or_else(|| aead_badarg(unknown_line, 0, "Unknown cipher or invalid key size"))?;
+    if !desc.key_rule.is_valid(key_len) {
+        return Err(aead_badarg(
             unknown_line,
             0,
             "Unknown cipher or invalid key size",
-        )),
+        ));
+    }
+    match desc.family {
+        CipherFamily::Aead(_) => Ok(()),
+        _ => Err(aead_badarg(non_aead_line, 0, "Not aead cipher")),
     }
 }
 
 fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, CipherFailure> {
-    args.with_term_ref(index, |value| value.as_binary_bytes())
-        .map_err(access_failure)?
-        .map_err(projection_failure)
+    Ok(args.with_term_ref(index, |value| value.as_binary_bytes())??)
 }
 
 fn read_unsigned(args: BifArgs<'_>, index: usize) -> Result<Option<u32>, CipherFailure> {
-    let result = args.with_term_ref(index, |value| value.integer_sign_magnitude());
-    match result
-        .map_err(access_failure)?
-        .map_err(projection_failure)?
-    {
+    match args.with_term_ref(index, |value| value.integer_sign_magnitude())?? {
         RegionSetIntegerSignMagnitude::Nonnegative(value) => Ok(u32::try_from(value).ok()),
         _ => Ok(None),
     }
@@ -3585,5 +3560,122 @@ mod chacha20_counter_carry_tests {
         original.update(&[0; 100]);
         let mut cloned = original.clone();
         assert_eq!(cloned.update(&[0; 90]), original.update(&[0; 90]));
+    }
+}
+
+#[cfg(test)]
+mod des3_cbc_tests {
+    use super::*;
+
+    const KEY: [u8; 24] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+    ];
+    const IV: [u8; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+
+    #[test]
+    fn multi_block_round_trip() {
+        let plaintext = b"0123456789abcdef0123456789abcdef"; // 32 bytes = 4 blocks
+        let enc_inner = build_cipher_state(
+            CipherKind::Legacy(LegacyBlockKind::TripleDes, LegacyModeKind::Cbc),
+            &KEY,
+            &IV,
+            true,
+        )
+        .expect("build enc state");
+        let mut enc_state = StreamState::new(
+            enc_inner,
+            CipherOptions {
+                encrypt: true,
+                padding: CipherPadding::None,
+            },
+        );
+        let ciphertext = enc_state.update(plaintext).expect("encrypt update");
+        assert_eq!(ciphertext.len(), 32);
+
+        let dec_inner = build_cipher_state(
+            CipherKind::Legacy(LegacyBlockKind::TripleDes, LegacyModeKind::Cbc),
+            &KEY,
+            &IV,
+            false,
+        )
+        .expect("build dec state");
+        let mut dec_state = StreamState::new(
+            dec_inner,
+            CipherOptions {
+                encrypt: false,
+                padding: CipherPadding::None,
+            },
+        );
+        let recovered = dec_state.update(&ciphertext).expect("decrypt update");
+        assert_eq!(recovered, plaintext);
+    }
+
+    #[test]
+    fn sub_block_buffering_and_residual() {
+        let enc_inner = build_cipher_state(
+            CipherKind::Legacy(LegacyBlockKind::TripleDes, LegacyModeKind::Cbc),
+            &KEY,
+            &IV,
+            true,
+        )
+        .expect("build enc state");
+        let mut enc_state = StreamState::new(
+            enc_inner,
+            CipherOptions {
+                encrypt: true,
+                padding: CipherPadding::None,
+            },
+        );
+        // Feed 5 bytes: sub-block should return empty
+        let out1 = enc_state.update(b"hello").expect("update 5 bytes");
+        assert!(out1.is_empty());
+        // Feed 11 bytes: 5 + 11 = 16 bytes (2 blocks), residual 0
+        let out2 = enc_state.update(b"world123456").expect("update 11 bytes");
+        assert_eq!(out2.len(), 16);
+    }
+
+    #[test]
+    fn reset_direction_direction_flip_with_running_iv() {
+        let plaintext = b"12345678"; // 1 block
+        let enc_inner = build_cipher_state(
+            CipherKind::Legacy(LegacyBlockKind::TripleDes, LegacyModeKind::Cbc),
+            &KEY,
+            &IV,
+            true,
+        )
+        .expect("build enc state");
+        let mut state = StreamState::new(
+            enc_inner,
+            CipherOptions {
+                encrypt: true,
+                padding: CipherPadding::None,
+            },
+        );
+        let ciphertext = state.update(plaintext).expect("encrypt 1 block");
+        assert_eq!(ciphertext.len(), 8);
+
+        // Direction flip to decrypt: running IV is now the ciphertext of the first block
+        state.reset_direction(false);
+        // Encrypt another block with a separate state to produce ciphertext2
+        let enc_inner2 = build_cipher_state(
+            CipherKind::Legacy(LegacyBlockKind::TripleDes, LegacyModeKind::Cbc),
+            &KEY,
+            &ciphertext,
+            true,
+        )
+        .expect("build enc state 2");
+        let mut state2 = StreamState::new(
+            enc_inner2,
+            CipherOptions {
+                encrypt: true,
+                padding: CipherPadding::None,
+            },
+        );
+        let plaintext2 = b"abcdefgh";
+        let ciphertext2 = state2.update(plaintext2).expect("encrypt block 2");
+
+        // Now decrypt ciphertext2 with original state which has running IV == ciphertext
+        let decrypted = state.update(&ciphertext2).expect("decrypt block 2");
+        assert_eq!(decrypted, plaintext2);
     }
 }

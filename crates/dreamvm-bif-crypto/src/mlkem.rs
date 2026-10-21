@@ -9,7 +9,7 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome,
 };
-use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
+use dreamvm_term::RegionSetTermProjectionRejection;
 #[allow(deprecated)]
 use ml_kem::ExpandedKeyEncoding;
 use ml_kem::array::Array;
@@ -40,6 +40,33 @@ enum KemFailure {
     Cancelled,
 }
 
+impl From<RegionSetTermProjectionRejection> for KemFailure {
+    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+impl From<BifArgAccessRejection> for KemFailure {
+    fn from(rejection: BifArgAccessRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+impl From<NativeCallInstallRejection> for KemFailure {
+    fn from(rejection: NativeCallInstallRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
 fn raise<'call>(call: &mut NativeCall<'call>, failure: KemFailure) -> NativeOutcome<'call> {
     let reason = match failure {
         // OTP's evp.c and pkey.c use EXCP_ERROR and EXCP_ERROR_N here. The
@@ -52,46 +79,16 @@ fn raise<'call>(call: &mut NativeCall<'call>, failure: KemFailure) -> NativeOutc
         .expect("rejected ML-KEM call retains its exception terminal")
 }
 
-fn projection_failure(error: RegionSetTermProjectionRejection) -> KemFailure {
-    match error {
-        RegionSetTermProjectionRejection::Allocation => KemFailure::Allocation,
-        _ => KemFailure::Cancelled,
-    }
-}
-
-fn access_failure(error: BifArgAccessRejection) -> KemFailure {
-    match error {
-        BifArgAccessRejection::Projection(error) => projection_failure(error),
-        _ => KemFailure::Cancelled,
-    }
-}
-
-fn build_failure(error: NativeCallInstallRejection) -> KemFailure {
-    match error {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(
-            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-        ) => KemFailure::Allocation,
-        _ => KemFailure::Cancelled,
-    }
-}
-
 fn read_variant(args: BifArgs<'_>) -> Result<Variant, KemFailure> {
-    match args.with_term_ref(0, |value| value.as_atom()) {
-        Ok(Ok(Some(atom))) => Variant::from_atom(atom.as_str()).ok_or(KemFailure::Provider),
-        Ok(Ok(None)) => Err(KemFailure::Provider),
-        Ok(Err(error)) => Err(projection_failure(error)),
-        Err(error) => Err(access_failure(error)),
-    }
+    let atom = args
+        .with_term_ref(0, |value| value.as_atom())??
+        .ok_or(KemFailure::Provider)?;
+    Variant::from_atom(atom.as_str()).ok_or(KemFailure::Provider)
 }
 
 fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, KemFailure> {
-    match args.with_term_ref(index, |value| value.as_binary_bytes()) {
-        Ok(Ok(Some(bytes))) => Ok(bytes),
-        Ok(Ok(None)) => Err(KemFailure::Provider),
-        Ok(Err(error)) => Err(projection_failure(error)),
-        Err(error) => Err(access_failure(error)),
-    }
+    args.with_term_ref(index, |value| value.as_binary_bytes())??
+        .ok_or(KemFailure::Provider)
 }
 
 macro_rules! mlkem_ops {
@@ -177,7 +174,7 @@ pub fn bif_encapsulate_key_nif_2_selected<'call>(
         builder.select(pair)
     }) {
         Ok(outcome) => outcome,
-        Err(error) => raise(call, build_failure(error)),
+        Err(error) => raise(call, error.into()),
     }
 }
 
@@ -210,7 +207,7 @@ pub fn bif_decapsulate_key_nif_3_selected<'call>(
     };
     match call.return_binary(args, secret) {
         Ok(outcome) => outcome,
-        Err(error) => raise(call, build_failure(error)),
+        Err(error) => raise(call, error.into()),
     }
 }
 

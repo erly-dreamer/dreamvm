@@ -11,12 +11,11 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome,
 };
-use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::CancelToken;
 use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
-use dreamvm_term::{
-    OwnedBinaryBytes, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-};
+#[cfg(feature = "borrow-direct-binary-data")]
+use dreamvm_term::LexicalTermClass;
+use dreamvm_term::RegionSetTermProjectionRejection;
 use hmac::Hmac;
 use md4::Md4;
 use md5::Md5;
@@ -36,6 +35,33 @@ enum MacFailure {
     Cancelled,
 }
 
+impl From<RegionSetTermProjectionRejection> for MacFailure {
+    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+impl From<BifArgAccessRejection> for MacFailure {
+    fn from(rejection: BifArgAccessRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+impl From<NativeCallInstallRejection> for MacFailure {
+    fn from(rejection: NativeCallInstallRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
 type MacResult = Result<Vec<u8>, MacFailure>;
 
 fn exception(failure: MacFailure) -> ExceptionSpec {
@@ -52,34 +78,17 @@ fn raise<'call>(call: &mut NativeCall<'call>, failure: MacFailure) -> NativeOutc
         .expect("a rejected MAC call leaves its exception terminal available")
 }
 
-fn projection_error(error: RegionSetTermProjectionRejection) -> MacFailure {
-    match error {
-        RegionSetTermProjectionRejection::Allocation => MacFailure::Allocation,
-        _ => MacFailure::Cancelled,
-    }
-}
-
-fn access_error(error: BifArgAccessRejection) -> MacFailure {
-    match error {
-        BifArgAccessRejection::Projection(error) => projection_error(error),
-        _ => MacFailure::Cancelled,
-    }
-}
-
 fn read_atom(args: BifArgs<'_>, index: usize) -> Result<String, MacFailure> {
-    match args.with_term_ref(index, |value| value.as_atom()) {
-        Ok(Ok(Some(atom))) => Ok(atom.as_str().to_owned()),
-        Ok(Ok(None)) => Err(MacFailure::Badarg),
-        Ok(Err(error)) => Err(projection_error(error)),
-        Err(error) => Err(access_error(error)),
-    }
+    let atom = args
+        .with_term_ref(index, |value| value.as_atom())??
+        .ok_or(MacFailure::Badarg)?;
+    Ok(atom.as_str().to_owned())
 }
 
 /// Flatten nested iodata with the resident owner's stackless lexical walk.
 /// An integer is valid only as a list head; a binary is valid at any edge.
 fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, MacFailure> {
-    args.with_term_ref(index, crate::iodata::copy_iodata)
-        .map_err(access_error)?
+    args.with_term_ref(index, crate::iodata::copy_iodata::<MacFailure>)?
 }
 
 impl crate::iodata::IodataFailure for MacFailure {
@@ -90,7 +99,7 @@ impl crate::iodata::IodataFailure for MacFailure {
         Self::Allocation
     }
     fn projection(rejection: RegionSetTermProjectionRejection) -> Self {
-        projection_error(rejection)
+        rejection.into()
     }
 }
 
@@ -112,15 +121,12 @@ impl MacData {
 
 #[cfg(feature = "borrow-direct-binary-data")]
 fn read_mac_data(args: BifArgs<'_>, index: usize) -> Result<MacData, MacFailure> {
-    let binary_len = args
-        .with_term_ref(index, |value| {
-            if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
-                return Ok(None);
-            }
-            value.with_binary_bytes(<[u8]>::len)
-        })
-        .map_err(access_error)?
-        .map_err(projection_error)?;
+    let binary_len = args.with_term_ref(index, |value| {
+        if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
+            return Ok(None);
+        }
+        value.with_binary_bytes(<[u8]>::len)
+    })???;
     match binary_len {
         Some(len) if len <= DIRECT_TEXT_MAX => Ok(MacData::DirectBinary { len }),
         _ => read_iodata(args, index).map(MacData::Owned),
@@ -139,9 +145,7 @@ fn with_mac_data(
         // This branded argument stays immutable through the intervening
         // argument projections. No source loan spans those projections.
         MacData::DirectBinary { .. } => args
-            .with_term_ref(index, |value| value.with_binary_bytes(read))
-            .map_err(access_error)?
-            .map_err(projection_error)?
+            .with_term_ref(index, |value| value.with_binary_bytes(read))???
             .ok_or(MacFailure::Badarg)?,
     }
 }
@@ -162,41 +166,7 @@ fn return_binary<'call>(
 ) -> NativeOutcome<'call> {
     match call.return_binary(args, bytes) {
         Ok(outcome) => outcome,
-        Err(
-            NativeCallInstallRejection::Allocation
-            | NativeCallInstallRejection::Build(
-                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-            ),
-        ) => raise(call, MacFailure::Allocation),
-        Err(_) => raise(call, MacFailure::Cancelled),
-    }
-}
-
-struct MacResumeRecipe {
-    result: MacResult,
-}
-
-impl ResumeRecipe for MacResumeRecipe {
-    fn resume(
-        self: Box<Self>,
-        context: &mut ResumeContext<'_>,
-    ) -> Result<ResumeDisposition, ResumeFailure> {
-        match self.result {
-            Ok(bytes) => context.return_term(|builder, roots| {
-                debug_assert!(roots.is_empty());
-                let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
-                builder.select_result(binary)
-            }),
-            Err(failure) => {
-                let atom = match failure {
-                    MacFailure::Badarg => "badarg",
-                    MacFailure::Error => "error",
-                    MacFailure::Allocation => "system_limit",
-                    MacFailure::Cancelled => "rust_panic",
-                };
-                crate::trap_resume::raise_atom(context, erly_symbols::Atom::known(atom))
-            }
-        }
+        Err(rejection) => raise(call, rejection.into()),
     }
 }
 
@@ -261,12 +231,8 @@ pub fn bif_mac_nif_4_selected<'call>(
     let work = move |cancel| compute_mac(&mac_type, &subtype, &key, &data, &cancel);
     match trap_blocking_resume_future_with(
         work,
-        |result| -> Box<dyn ResumeRecipe + Send> { Box::new(MacResumeRecipe { result }) },
-        || -> Box<dyn ResumeRecipe + Send> {
-            Box::new(MacResumeRecipe {
-                result: Err(MacFailure::Cancelled),
-            })
-        },
+        |result| crate::trap_resume::binary_worker_resume_recipe(result.map_err(exception)),
+        || crate::trap_resume::binary_worker_resume_recipe(Err(exception(MacFailure::Cancelled))),
     ) {
         Ok(future) => NativeOutcome::TrapFuture(future),
         Err(_) => raise(call, MacFailure::Allocation),

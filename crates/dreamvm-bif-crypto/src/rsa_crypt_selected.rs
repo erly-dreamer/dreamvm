@@ -9,7 +9,7 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, RegionSetListVisit, TermRefListItem,
 };
-use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
+use dreamvm_term::RegionSetTermProjectionRejection;
 
 #[derive(Clone, Copy, Debug)]
 enum CryptFailure {
@@ -22,6 +22,33 @@ enum CryptFailure {
     Notsup,
     Allocation,
     Cancelled,
+}
+
+impl From<RegionSetTermProjectionRejection> for CryptFailure {
+    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+impl From<BifArgAccessRejection> for CryptFailure {
+    fn from(rejection: BifArgAccessRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+impl From<NativeCallInstallRejection> for CryptFailure {
+    fn from(rejection: NativeCallInstallRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
 }
 
 fn nif_badarg(line: i64, argument: i64, message: &'static str) -> CryptFailure {
@@ -67,35 +94,8 @@ fn raise<'call>(call: &mut NativeCall<'call>, failure: CryptFailure) -> NativeOu
         .expect("rejected RSA crypt NIF retains its exception terminal")
 }
 
-fn projection_failure(error: RegionSetTermProjectionRejection) -> CryptFailure {
-    match error {
-        RegionSetTermProjectionRejection::Allocation => CryptFailure::Allocation,
-        _ => CryptFailure::Cancelled,
-    }
-}
-
-fn access_failure(error: BifArgAccessRejection) -> CryptFailure {
-    match error {
-        BifArgAccessRejection::Projection(error) => projection_failure(error),
-        _ => CryptFailure::Cancelled,
-    }
-}
-
-fn install_failure(error: NativeCallInstallRejection) -> CryptFailure {
-    match error {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(
-            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-        ) => CryptFailure::Allocation,
-        _ => CryptFailure::Cancelled,
-    }
-}
-
 fn read_algorithm(args: BifArgs<'_>) -> Result<(), CryptFailure> {
-    let algorithm = args
-        .with_term_ref(0, |value| value.as_atom())
-        .map_err(access_failure)?
-        .map_err(projection_failure)?;
+    let algorithm = args.with_term_ref(0, |value| value.as_atom())??;
     match algorithm.as_ref().map(|atom| atom.as_str()) {
         Some("rsa") => Ok(()),
         Some("dss" | "ecdsa" | "eddsa") => Err(CryptFailure::Notsup),
@@ -104,17 +104,12 @@ fn read_algorithm(args: BifArgs<'_>) -> Result<(), CryptFailure> {
 }
 
 fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, CryptFailure> {
-    args.with_term_ref(index, |value| value.as_binary_bytes())
-        .map_err(access_failure)?
-        .map_err(projection_failure)?
+    args.with_term_ref(index, |value| value.as_binary_bytes())??
         .ok_or(nif_badarg(1342, index as i64, "Binary expected"))
 }
 
 fn read_flag(args: BifArgs<'_>, index: usize) -> Result<bool, CryptFailure> {
-    let atom = args
-        .with_term_ref(index, |value| value.as_atom())
-        .map_err(access_failure)?
-        .map_err(projection_failure)?;
+    let atom = args.with_term_ref(index, |value| value.as_atom())??;
     Ok(atom.as_ref().is_some_and(|value| value.as_str() == "true"))
 }
 
@@ -127,7 +122,7 @@ fn read_key_parts(args: BifArgs<'_>, private: bool) -> Result<Vec<Vec<u8>>, Cryp
                 TermRefListItem::Element(value) => match value.as_binary_bytes() {
                     Ok(Some(bytes)) => parts.push(bytes),
                     Ok(None) => failure = Some(key_error(private)),
-                    Err(error) => failure = Some(projection_failure(error)),
+                    Err(error) => failure = Some(error.into()),
                 },
                 TermRefListItem::ImproperTail(_) => failure = Some(key_error(private)),
             }
@@ -139,10 +134,10 @@ fn read_key_parts(args: BifArgs<'_>, private: bool) -> Result<Vec<Vec<u8>>, Cryp
         match visit {
             Ok(RegionSetListVisit::Proper { elements }) if elements <= 16 => Ok(parts),
             Ok(_) => Err(key_error(private)),
-            Err(error) => Err(projection_failure(error)),
+            Err(error) => Err(error.into()),
         }
     });
-    result.map_err(access_failure)?
+    result.map_err(CryptFailure::from)?
 }
 
 fn key_error(private: bool) -> CryptFailure {
@@ -305,27 +300,27 @@ fn read_options(args: BifArgs<'_>) -> Result<CryptOptions, CryptFailure> {
                 return true;
             };
             let option = (|| {
-                if value.tuple_arity().map_err(projection_failure)? != Some(2) {
+                if value.tuple_arity().map_err(CryptFailure::from)? != Some(2) {
                     return Err(nif_badarg(1214, 3, "Expect only two-tuples in the list"));
                 }
                 let name = value
                     .with_tuple_element(0, |key| key.as_atom())
-                    .map_err(projection_failure)?
+                    .map_err(CryptFailure::from)?
                     .ok_or(nif_badarg(1287, 3, "Unknown option"))?
-                    .map_err(projection_failure)?
+                    .map_err(CryptFailure::from)?
                     .ok_or(nif_badarg(1287, 3, "Unknown option"))?;
                 let option_name = name.as_str();
                 match option_name {
                     "rsa_padding" | "rsa_pad" => {
                         let value = value
                             .with_tuple_element(1, |item| item.as_atom())
-                            .map_err(projection_failure)?
+                            .map_err(CryptFailure::from)?
                             .ok_or(nif_badarg(
                                 1239,
                                 3,
                                 "Bad padding type in option rsa_padding",
                             ))?
-                            .map_err(projection_failure)?
+                            .map_err(CryptFailure::from)?
                             .ok_or(nif_badarg(
                                 1239,
                                 3,
@@ -343,9 +338,9 @@ fn read_options(args: BifArgs<'_>) -> Result<CryptOptions, CryptFailure> {
                         };
                         let value = value
                             .with_tuple_element(1, |item| item.as_atom())
-                            .map_err(projection_failure)?
+                            .map_err(CryptFailure::from)?
                             .ok_or(nif_badarg(1276, 3, wrong_type))?
-                            .map_err(projection_failure)?
+                            .map_err(CryptFailure::from)?
                             .ok_or(nif_badarg(1276, 3, wrong_type))?;
                         let digest_name = value.as_str().to_owned();
                         if !supported_digest(&digest_name) {
@@ -361,13 +356,13 @@ fn read_options(args: BifArgs<'_>) -> Result<CryptOptions, CryptFailure> {
                     "rsa_oaep_label" => {
                         label = value
                             .with_tuple_element(1, |item| item.as_binary_bytes())
-                            .map_err(projection_failure)?
+                            .map_err(CryptFailure::from)?
                             .ok_or(nif_badarg(
                                 1268,
                                 3,
                                 "Binary expected for option rsa_oaep_label",
                             ))?
-                            .map_err(projection_failure)?
+                            .map_err(CryptFailure::from)?
                             .ok_or(nif_badarg(
                                 1268,
                                 3,
@@ -391,7 +386,7 @@ fn read_options(args: BifArgs<'_>) -> Result<CryptOptions, CryptFailure> {
                 RegionSetListVisit::Proper { elements } | RegionSetListVisit::Improper { elements },
             ) if elements <= 1024 => {}
             Ok(_) => return Err(nif_badarg(1185, 3, "Expected a list")),
-            Err(error) => return Err(projection_failure(error)),
+            Err(error) => return Err(error.into()),
         }
         let padding = match padding.as_str() {
             "rsa_pkcs1_padding" => Padding::Pkcs1,
@@ -419,7 +414,7 @@ fn read_options(args: BifArgs<'_>) -> Result<CryptOptions, CryptFailure> {
             signature_md,
         })
     });
-    result.map_err(access_failure)?
+    result.map_err(CryptFailure::from)?
 }
 
 fn supported_digest(name: &str) -> bool {
@@ -924,7 +919,7 @@ pub fn bif_pkey_crypt_nif_6_selected<'call>(
     };
     match call.return_binary(args, bytes) {
         Ok(outcome) => outcome,
-        Err(error) => raise(call, install_failure(error)),
+        Err(error) => raise(call, error.into()),
     }
 }
 

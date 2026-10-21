@@ -12,9 +12,9 @@ use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell, YieldingResumeContext,
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif::owning_pid_attribution;
 use dreamvm_resources::native_trap::{BlockingSubmitError, trap_blocking_resume_future_with};
+use dreamvm_resources::{NifResource, Resource};
 use dreamvm_term::{
     BuiltTerm, CanonicalMapBuildBudget, OwnedBinaryBytes, Pid, RegionSetNumber,
     RegionSetTermBuildRejection, ResourceRef, TermBuilder,
@@ -532,24 +532,104 @@ fn resource<T: Send + Sync + 'static>(
     Ok(Ok(resource))
 }
 
-/// A backend context that records the process allowed to use it.
-trait OwnedContext {
+/// A backend context that records the process allowed to use it and exposes streaming codec operations.
+pub(crate) trait OwnedStreamingContext: NifResource + Send + Sync + 'static {
+    type Dict: NifResource + Send + Sync + 'static;
+    fn new(owner: Option<Pid>) -> Self;
     fn owner(&self) -> Option<&Pid>;
+    fn set_parameter(&mut self, key: &str, value: &ParamValue) -> Result<(), ParamError>;
+    fn get_parameter(&self, key: &str) -> Result<ParamGet, ParamError>;
+    fn ref_dict(&mut self, dict: &Resource<Self::Dict>) -> Result<(), backend::ZstdError>;
+    fn load_dictionary(&mut self, dict: &[u8]) -> Result<(), backend::ZstdError>;
+    fn reset(&mut self);
+    fn stream(
+        &mut self,
+        input: &[u8],
+        dir: EndDirective,
+    ) -> Result<CodecOutcome, backend::ZstdError>;
 }
 
-impl OwnedContext for CompressCtx {
+impl OwnedStreamingContext for CompressCtx {
+    type Dict = CompressDict;
+
+    fn new(owner: Option<Pid>) -> Self {
+        CompressCtx::new(owner)
+    }
+
     fn owner(&self) -> Option<&Pid> {
         CompressCtx::owner(self)
     }
-}
 
-impl OwnedContext for DecompressCtx {
-    fn owner(&self) -> Option<&Pid> {
-        DecompressCtx::owner(self)
+    fn set_parameter(&mut self, key: &str, value: &ParamValue) -> Result<(), ParamError> {
+        CompressCtx::set_parameter(self, key, value)
+    }
+
+    fn get_parameter(&self, key: &str) -> Result<ParamGet, ParamError> {
+        CompressCtx::get_parameter(self, key)
+    }
+
+    fn ref_dict(&mut self, dict: &Resource<Self::Dict>) -> Result<(), backend::ZstdError> {
+        self.ref_cdict(dict)
+    }
+
+    fn load_dictionary(&mut self, dict: &[u8]) -> Result<(), backend::ZstdError> {
+        CompressCtx::load_dictionary(self, dict)
+    }
+
+    fn reset(&mut self) {
+        CompressCtx::reset(self)
+    }
+
+    fn stream(
+        &mut self,
+        input: &[u8],
+        dir: EndDirective,
+    ) -> Result<CodecOutcome, backend::ZstdError> {
+        CompressCtx::stream(self, input, dir)
     }
 }
 
-fn guarded_context<C: OwnedContext + Send + Sync + 'static>(
+impl OwnedStreamingContext for DecompressCtx {
+    type Dict = DecompressDict;
+
+    fn new(owner: Option<Pid>) -> Self {
+        DecompressCtx::new(owner)
+    }
+
+    fn owner(&self) -> Option<&Pid> {
+        DecompressCtx::owner(self)
+    }
+
+    fn set_parameter(&mut self, key: &str, value: &ParamValue) -> Result<(), ParamError> {
+        DecompressCtx::set_parameter(self, key, value)
+    }
+
+    fn get_parameter(&self, key: &str) -> Result<ParamGet, ParamError> {
+        DecompressCtx::get_parameter(self, key)
+    }
+
+    fn ref_dict(&mut self, dict: &Resource<Self::Dict>) -> Result<(), backend::ZstdError> {
+        self.ref_ddict(dict)
+    }
+
+    fn load_dictionary(&mut self, dict: &[u8]) -> Result<(), backend::ZstdError> {
+        DecompressCtx::load_dictionary(self, dict)
+    }
+
+    fn reset(&mut self) {
+        DecompressCtx::reset(self)
+    }
+
+    fn stream(
+        &mut self,
+        input: &[u8],
+        dir: EndDirective,
+    ) -> Result<CodecOutcome, backend::ZstdError> {
+        DecompressCtx::stream(self, input, dir)
+    }
+}
+
+fn guarded_context<C: OwnedStreamingContext>(
     context: &mut YieldingResumeContext<'_>,
     root: YieldingRootId,
     owner: Option<&Pid>,
@@ -703,23 +783,15 @@ impl ZstdContinuation {
         }
     }
 
-    fn compress(
+    fn stream_context<C: OwnedStreamingContext>(
         &self,
         context: &mut YieldingResumeContext<'_>,
         root: YieldingRootId,
-    ) -> Result<Result<Resource<CompressCtx>, ResourceAccessFailure>, YieldingResumeFailure> {
+    ) -> Result<Result<Resource<C>, ResourceAccessFailure>, YieldingResumeFailure> {
         guarded_context(context, root, self.owner.as_ref())
     }
 
-    fn decompress(
-        &self,
-        context: &mut YieldingResumeContext<'_>,
-        root: YieldingRootId,
-    ) -> Result<Result<Resource<DecompressCtx>, ResourceAccessFailure>, YieldingResumeFailure> {
-        guarded_context(context, root, self.owner.as_ref())
-    }
-
-    fn finish_compress_result<T>(
+    fn finish_zstd_result<T>(
         &self,
         context: &mut YieldingResumeContext<'_>,
         result: Result<T, backend::ZstdError>,
@@ -731,66 +803,168 @@ impl ZstdContinuation {
         }
     }
 
+    fn init_streaming_context<C: OwnedStreamingContext>(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let resource = Resource::new(C::new(self.owner.clone()));
+        return_value(context, ZstdValue::Resource(resource.as_resource_ref()))
+    }
+
+    fn run_stream<C: OwnedStreamingContext>(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let roots = &self.roots;
+        let resource = match self.stream_context::<C>(context, roots[0])? {
+            Ok(resource) => resource,
+            Err(error) => return access_failure(context, error),
+        };
+        let Some(directive) = integer_i64(context, roots[2])?.and_then(EndDirective::from_i64)
+        else {
+            return badarg(context);
+        };
+        let bytes = self
+            .bytes
+            .take()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let result = resource
+            .with_value_mut(|ctx| ctx.stream(&bytes, directive))
+            .map_err(|_| ResourceAccessFailure::Badarg);
+        match result {
+            Ok(result) => self.finish_zstd_result(context, result, ZstdValue::Codec),
+            Err(error) => access_failure(context, error),
+        }
+    }
+
+    fn set_param<C: OwnedStreamingContext>(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let roots = &self.roots;
+        let key = atom_name(context, roots[1])?;
+        let value = param_value(context, roots[2])?;
+        let result = match (key.as_deref(), value.as_ref()) {
+            (None, _) => Err(ParamError::InvalidKey),
+            (Some(_), None) => Err(ParamError::InvalidValue),
+            (Some(key), Some(value)) => {
+                let resource = match self.stream_context::<C>(context, roots[0])? {
+                    Ok(resource) => resource,
+                    Err(error) => return access_failure(context, error),
+                };
+                match resource.with_value_mut(|ctx| ctx.set_parameter(key, value)) {
+                    Ok(result) => result,
+                    Err(_) => return badarg(context),
+                }
+            }
+        };
+        match result {
+            Ok(()) => return_value(context, ZstdValue::Atom("ok")),
+            Err(error) => finish_param_error(context, error, roots[1], roots[2]),
+        }
+    }
+
+    fn get_param<C: OwnedStreamingContext>(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let roots = &self.roots;
+        let Some(key) = atom_name(context, roots[1])? else {
+            return raise_param(context, "invalid_key", roots[1]);
+        };
+        let resource = match self.stream_context::<C>(context, roots[0])? {
+            Ok(resource) => resource,
+            Err(error) => return access_failure(context, error),
+        };
+        let result = resource
+            .with_value(|ctx| ctx.get_parameter(&key))
+            .map_err(|_| ResourceAccessFailure::Badarg);
+        match result {
+            Ok(Ok(value)) => return_value(context, ZstdValue::Param(value)),
+            Ok(Err(error)) => finish_param_error(context, error, roots[1], roots[1]),
+            Err(error) => access_failure(context, error),
+        }
+    }
+
+    fn ref_dictionary<C: OwnedStreamingContext>(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let roots = &self.roots;
+        let ctx = match self.stream_context::<C>(context, roots[0])? {
+            Ok(resource) => resource,
+            Err(error) => return access_failure(context, error),
+        };
+        let dict = match resource::<C::Dict>(context, roots[1])? {
+            Ok(resource) => resource,
+            Err(error) => return access_failure(context, error),
+        };
+        let result = ctx
+            .with_value_mut(|ctx| ctx.ref_dict(&dict))
+            .map_err(|_| ResourceAccessFailure::Badarg);
+        match result {
+            Ok(result) => self.finish_zstd_result(context, result, |_| ZstdValue::Atom("ok")),
+            Err(error) => access_failure(context, error),
+        }
+    }
+
+    fn reset_or_close<C: OwnedStreamingContext>(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        reset: bool,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let roots = &self.roots;
+        let resource = match self.stream_context::<C>(context, roots[0])? {
+            Ok(resource) => resource,
+            Err(error) => return access_failure(context, error),
+        };
+        if reset {
+            resource
+                .with_value_mut(C::reset)
+                .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+        } else {
+            resource.close();
+        }
+        return_value(context, ZstdValue::Atom("ok"))
+    }
+
+    fn load_dictionary<C: OwnedStreamingContext>(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let roots = &self.roots;
+        let resource = match self.stream_context::<C>(context, roots[0])? {
+            Ok(resource) => resource,
+            Err(error) => return access_failure(context, error),
+        };
+        let bytes = self
+            .bytes
+            .take()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        dirty_trap(context, move |cancel| {
+            if cancel.is_cancelled() {
+                return DetachedTerminal::RustPanic;
+            }
+            let result = resource
+                .with_value_mut(|ctx| ctx.load_dictionary(&bytes))
+                .map_err(|_| backend::ZstdError("context resource is closed".to_owned()))
+                .and_then(|result| result);
+            detached_zstd(result, |_| ZstdValue::Atom("ok"))
+        })
+    }
+
     fn run(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let roots = &self.roots;
         match self.operation {
-            Operation::InitCompress => {
-                let resource = Resource::new(CompressCtx::new(self.owner.clone()));
-                return_value(context, ZstdValue::Resource(resource.as_resource_ref()))
-            }
-            Operation::InitDecompress => {
-                let resource = Resource::new(DecompressCtx::new(self.owner.clone()));
-                return_value(context, ZstdValue::Resource(resource.as_resource_ref()))
-            }
-            Operation::CompressStream => {
-                let resource = match self.compress(context, roots[0])? {
-                    Ok(resource) => resource,
-                    Err(error) => return access_failure(context, error),
-                };
-                let Some(directive) =
-                    integer_i64(context, roots[2])?.and_then(EndDirective::from_i64)
-                else {
-                    return badarg(context);
-                };
-                let bytes = self
-                    .bytes
-                    .take()
-                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                let result = resource
-                    .with_value_mut(|ctx| ctx.stream(&bytes, directive))
-                    .map_err(|_| ResourceAccessFailure::Badarg);
-                match result {
-                    Ok(result) => self.finish_compress_result(context, result, ZstdValue::Codec),
-                    Err(error) => access_failure(context, error),
-                }
-            }
-            Operation::DecompressStream => {
-                let resource = match self.decompress(context, roots[0])? {
-                    Ok(resource) => resource,
-                    Err(error) => return access_failure(context, error),
-                };
-                let Some(directive) =
-                    integer_i64(context, roots[2])?.and_then(EndDirective::from_i64)
-                else {
-                    return badarg(context);
-                };
-                let bytes = self
-                    .bytes
-                    .take()
-                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                let result = resource
-                    .with_value_mut(|ctx| ctx.stream(&bytes, directive))
-                    .map_err(|_| ResourceAccessFailure::Badarg);
-                match result {
-                    Ok(result) => self.finish_compress_result(context, result, ZstdValue::Codec),
-                    Err(error) => access_failure(context, error),
-                }
-            }
+            Operation::InitCompress => self.init_streaming_context::<CompressCtx>(context),
+            Operation::InitDecompress => self.init_streaming_context::<DecompressCtx>(context),
+            Operation::CompressStream => self.run_stream::<CompressCtx>(context),
+            Operation::DecompressStream => self.run_stream::<DecompressCtx>(context),
             Operation::SetPledgedSourceSize => {
-                let resource = match self.compress(context, roots[0])? {
+                let resource = match self.stream_context::<CompressCtx>(context, roots[0])? {
                     Ok(resource) => resource,
                     Err(error) => return access_failure(context, error),
                 };
@@ -802,143 +976,21 @@ impl ZstdContinuation {
                     .map_err(|_| ResourceAccessFailure::Badarg);
                 match result {
                     Ok(result) => {
-                        self.finish_compress_result(context, result, |_| ZstdValue::Atom("ok"))
+                        self.finish_zstd_result(context, result, |_| ZstdValue::Atom("ok"))
                     }
                     Err(error) => access_failure(context, error),
                 }
             }
-            Operation::SetCompressParameter | Operation::SetDecompressParameter => {
-                let key = atom_name(context, roots[1])?;
-                let value = param_value(context, roots[2])?;
-                let result = match (key.as_deref(), value.as_ref()) {
-                    (None, _) => Err(ParamError::InvalidKey),
-                    (Some(_), None) => Err(ParamError::InvalidValue),
-                    (Some(key), Some(value)) => match self.operation {
-                        Operation::SetCompressParameter => {
-                            let resource = match self.compress(context, roots[0])? {
-                                Ok(resource) => resource,
-                                Err(error) => return access_failure(context, error),
-                            };
-                            match resource.with_value_mut(|ctx| ctx.set_parameter(key, value)) {
-                                Ok(result) => result,
-                                Err(_) => return badarg(context),
-                            }
-                        }
-                        Operation::SetDecompressParameter => {
-                            let resource = match self.decompress(context, roots[0])? {
-                                Ok(resource) => resource,
-                                Err(error) => return access_failure(context, error),
-                            };
-                            match resource.with_value_mut(|ctx| ctx.set_parameter(key, value)) {
-                                Ok(result) => result,
-                                Err(_) => return badarg(context),
-                            }
-                        }
-                        _ => unreachable!(),
-                    },
-                };
-                match result {
-                    Ok(()) => return_value(context, ZstdValue::Atom("ok")),
-                    Err(error) => finish_param_error(context, error, roots[1], roots[2]),
-                }
-            }
-            Operation::GetCompressParameter | Operation::GetDecompressParameter => {
-                let Some(key) = atom_name(context, roots[1])? else {
-                    return raise_param(context, "invalid_key", roots[1]);
-                };
-                let result = match self.operation {
-                    Operation::GetCompressParameter => {
-                        let resource = match self.compress(context, roots[0])? {
-                            Ok(resource) => resource,
-                            Err(error) => return access_failure(context, error),
-                        };
-                        resource
-                            .with_value(|ctx| ctx.get_parameter(&key))
-                            .map_err(|_| ResourceAccessFailure::Badarg)
-                    }
-                    Operation::GetDecompressParameter => {
-                        let resource = match self.decompress(context, roots[0])? {
-                            Ok(resource) => resource,
-                            Err(error) => return access_failure(context, error),
-                        };
-                        resource
-                            .with_value(|ctx| ctx.get_parameter(&key))
-                            .map_err(|_| ResourceAccessFailure::Badarg)
-                    }
-                    _ => unreachable!(),
-                };
-                match result {
-                    Ok(Ok(value)) => return_value(context, ZstdValue::Param(value)),
-                    Ok(Err(error)) => finish_param_error(context, error, roots[1], roots[1]),
-                    Err(error) => access_failure(context, error),
-                }
-            }
-            Operation::RefCompressDictionary => {
-                let ctx = match self.compress(context, roots[0])? {
-                    Ok(resource) => resource,
-                    Err(error) => return access_failure(context, error),
-                };
-                let dict = match resource::<CompressDict>(context, roots[1])? {
-                    Ok(resource) => resource,
-                    Err(error) => return access_failure(context, error),
-                };
-                let result = ctx
-                    .with_value_mut(|ctx| ctx.ref_cdict(&dict))
-                    .map_err(|_| ResourceAccessFailure::Badarg);
-                match result {
-                    Ok(result) => {
-                        self.finish_compress_result(context, result, |_| ZstdValue::Atom("ok"))
-                    }
-                    Err(error) => access_failure(context, error),
-                }
-            }
-            Operation::RefDecompressDictionary => {
-                let ctx = match self.decompress(context, roots[0])? {
-                    Ok(resource) => resource,
-                    Err(error) => return access_failure(context, error),
-                };
-                let dict = match resource::<DecompressDict>(context, roots[1])? {
-                    Ok(resource) => resource,
-                    Err(error) => return access_failure(context, error),
-                };
-                let result = ctx
-                    .with_value_mut(|ctx| ctx.ref_ddict(&dict))
-                    .map_err(|_| ResourceAccessFailure::Badarg);
-                match result {
-                    Ok(result) => {
-                        self.finish_compress_result(context, result, |_| ZstdValue::Atom("ok"))
-                    }
-                    Err(error) => access_failure(context, error),
-                }
-            }
-            Operation::CompressReset | Operation::CompressClose => {
-                let resource = match self.compress(context, roots[0])? {
-                    Ok(resource) => resource,
-                    Err(error) => return access_failure(context, error),
-                };
-                if self.operation == Operation::CompressReset {
-                    resource
-                        .with_value_mut(CompressCtx::reset)
-                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-                } else {
-                    resource.close();
-                }
-                return_value(context, ZstdValue::Atom("ok"))
-            }
-            Operation::DecompressReset | Operation::DecompressClose => {
-                let resource = match self.decompress(context, roots[0])? {
-                    Ok(resource) => resource,
-                    Err(error) => return access_failure(context, error),
-                };
-                if self.operation == Operation::DecompressReset {
-                    resource
-                        .with_value_mut(DecompressCtx::reset)
-                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-                } else {
-                    resource.close();
-                }
-                return_value(context, ZstdValue::Atom("ok"))
-            }
+            Operation::SetCompressParameter => self.set_param::<CompressCtx>(context),
+            Operation::SetDecompressParameter => self.set_param::<DecompressCtx>(context),
+            Operation::GetCompressParameter => self.get_param::<CompressCtx>(context),
+            Operation::GetDecompressParameter => self.get_param::<DecompressCtx>(context),
+            Operation::RefCompressDictionary => self.ref_dictionary::<CompressCtx>(context),
+            Operation::RefDecompressDictionary => self.ref_dictionary::<DecompressCtx>(context),
+            Operation::CompressReset => self.reset_or_close::<CompressCtx>(context, true),
+            Operation::CompressClose => self.reset_or_close::<CompressCtx>(context, false),
+            Operation::DecompressReset => self.reset_or_close::<DecompressCtx>(context, true),
+            Operation::DecompressClose => self.reset_or_close::<DecompressCtx>(context, false),
             Operation::CompressDictionaryId => {
                 let resource = match resource::<CompressDict>(context, roots[0])? {
                     Ok(resource) => resource,
@@ -983,46 +1035,8 @@ impl ZstdContinuation {
                 Ok(header) => return_value(context, ZstdValue::FrameHeader(header)),
                 Err(error) => raise_zstd(context, error),
             },
-            Operation::LoadCompressDictionary => {
-                let resource = match self.compress(context, roots[0])? {
-                    Ok(resource) => resource,
-                    Err(error) => return access_failure(context, error),
-                };
-                let bytes = self
-                    .bytes
-                    .take()
-                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                dirty_trap(context, move |cancel| {
-                    if cancel.is_cancelled() {
-                        return DetachedTerminal::RustPanic;
-                    }
-                    let result = resource
-                        .with_value_mut(|ctx| ctx.load_dictionary(&bytes))
-                        .map_err(|_| backend::ZstdError("context resource is closed".to_owned()))
-                        .and_then(|result| result);
-                    detached_zstd(result, |_| ZstdValue::Atom("ok"))
-                })
-            }
-            Operation::LoadDecompressDictionary => {
-                let resource = match self.decompress(context, roots[0])? {
-                    Ok(resource) => resource,
-                    Err(error) => return access_failure(context, error),
-                };
-                let bytes = self
-                    .bytes
-                    .take()
-                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                dirty_trap(context, move |cancel| {
-                    if cancel.is_cancelled() {
-                        return DetachedTerminal::RustPanic;
-                    }
-                    let result = resource
-                        .with_value_mut(|ctx| ctx.load_dictionary(&bytes))
-                        .map_err(|_| backend::ZstdError("context resource is closed".to_owned()))
-                        .and_then(|result| result);
-                    detached_zstd(result, |_| ZstdValue::Atom("ok"))
-                })
-            }
+            Operation::LoadCompressDictionary => self.load_dictionary::<CompressCtx>(context),
+            Operation::LoadDecompressDictionary => self.load_dictionary::<DecompressCtx>(context),
             Operation::CreateCompressDictionary => {
                 let Some(level) =
                     integer_i64(context, roots[1])?.and_then(|value| i32::try_from(value).ok())

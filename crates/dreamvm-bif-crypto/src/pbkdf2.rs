@@ -70,19 +70,12 @@ use num_traits::ToPrimitive;
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermNumber,
-};
-
-use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermNumber};
 
 use dreamvm_resources::CancelToken;
 use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 
 use crate::exception_map::{raise, return_binary};
-use dreamvm_term::{
-    OwnedBinaryBytes, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-};
 
 /// OTP's direct-call ceiling from `lib/crypto/c_src/pbkdf2_hmac.c`.
 const DIRECT_ITERATIONS_MAX: u64 = 100;
@@ -108,40 +101,27 @@ fn nif_error(line: i64, message: &'static str) -> ExceptionSpec {
     }
 }
 
-fn projection_error(error: BifArgAccessRejection) -> ExceptionSpec {
-    match error {
-        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
-            ExceptionSpec::SystemLimit
-        }
-        _ => ExceptionSpec::RustPanic,
-    }
-}
-
 fn read_positive_u64(
     args: BifArgs<'_>,
     index: usize,
     not_integer_line: i64,
     zero_line: i64,
 ) -> Result<u64, ExceptionSpec> {
-    match args.with_term_ref(index, |value| value.as_number()) {
-        Ok(Ok(Some(TermNumber::Integer(value)))) => match value.to_u64() {
+    match args.with_term_ref(index, |value| value.as_number())? {
+        Ok(Some(TermNumber::Integer(value))) => match value.to_u64() {
             Some(0) => Err(nif_badarg(zero_line, index as i64, "Must be > 0")),
             Some(value) => Ok(value),
             None => Err(nif_badarg(not_integer_line, index as i64, "Not integer")),
         },
-        Ok(Ok(_)) => Err(nif_badarg(not_integer_line, index as i64, "Not integer")),
-        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => Err(ExceptionSpec::SystemLimit),
-        Ok(Err(_)) => Err(ExceptionSpec::RustPanic),
-        Err(error) => Err(projection_error(error)),
+        Ok(_) => Err(nif_badarg(not_integer_line, index as i64, "Not integer")),
+        Err(rejection) => Err(ExceptionSpec::from(rejection)),
     }
 }
 
 fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
-    match args.with_term_ref(index, |value| value.as_binary_bytes()) {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => Err(ExceptionSpec::SystemLimit),
-        Ok(Err(_)) => Err(ExceptionSpec::RustPanic),
-        Err(error) => Err(projection_error(error)),
+    match args.with_term_ref(index, |value| value.as_binary_bytes())? {
+        Ok(bytes) => Ok(bytes),
+        Err(rejection) => Err(ExceptionSpec::from(rejection)),
     }
 }
 
@@ -179,11 +159,8 @@ pub fn bif_pbkdf2_hmac_nif_5_selected<'call>(
             None => return raise(call, nif_badarg(36, 0, "Bad digest type")),
         },
         Ok(Ok(None)) => return raise(call, nif_badarg(36, 0, "Bad digest type")),
-        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
-            return raise(call, ExceptionSpec::SystemLimit);
-        }
-        Ok(Err(_)) => return raise(call, ExceptionSpec::RustPanic),
-        Err(error) => return raise(call, projection_error(error)),
+        Ok(Err(rejection)) => return raise(call, ExceptionSpec::from(rejection)),
+        Err(rejection) => return raise(call, ExceptionSpec::from(rejection)),
     };
     let pw = match read_binary(args, 1) {
         Ok(Some(bytes)) => bytes,
@@ -210,16 +187,16 @@ pub fn bif_pbkdf2_hmac_nif_5_selected<'call>(
             &CancelToken::never(),
         ) {
             Ok(bytes) => return_binary(call, args, bytes),
-            Err(WorkError::LowLevel) => raise(call, nif_error(63, "Low-level call failed")),
-            Err(WorkError::Allocation) => raise(call, nif_error(56, "Can't allocate binary")),
-            Err(WorkError::Cancelled) => raise(call, ExceptionSpec::RustPanic),
+            Err(err) => raise(call, work_error_to_spec(err)),
         };
     }
     let work = move |cancel| derive_key(digest, &pw, &salt_bytes, iter_count, out_len, &cancel);
     match trap_blocking_resume_future_with(
         work,
-        |result| -> Box<dyn ResumeRecipe + Send> { Box::new(Pbkdf2ResumeRecipe { result }) },
-        || -> Box<dyn ResumeRecipe + Send> { Box::new(Pbkdf2ResumeRecipe::worker_dead()) },
+        |result| {
+            crate::trap_resume::binary_worker_resume_recipe(result.map_err(work_error_to_spec))
+        },
+        || crate::trap_resume::binary_worker_resume_recipe(Err(ExceptionSpec::RustPanic)),
     ) {
         Ok(future) => NativeOutcome::TrapFuture(future),
         Err(_) => raise(call, ExceptionSpec::SystemLimit),
@@ -289,76 +266,12 @@ enum WorkError {
     Cancelled,
 }
 
-type WorkResult = Result<Vec<u8>, WorkError>;
-
-struct Pbkdf2ResumeRecipe {
-    result: WorkResult,
-}
-
-impl Pbkdf2ResumeRecipe {
-    fn worker_dead() -> Self {
-        Self {
-            result: Err(WorkError::Cancelled),
-        }
+fn work_error_to_spec(err: WorkError) -> ExceptionSpec {
+    match err {
+        WorkError::LowLevel => nif_error(63, "Low-level call failed"),
+        WorkError::Allocation => nif_error(56, "Can't allocate binary"),
+        WorkError::Cancelled => ExceptionSpec::RustPanic,
     }
-}
-
-impl ResumeRecipe for Pbkdf2ResumeRecipe {
-    fn resume(
-        self: Box<Self>,
-        context: &mut ResumeContext<'_>,
-    ) -> Result<ResumeDisposition, ResumeFailure> {
-        match self.result {
-            Ok(bytes) => context.return_term(|builder, roots| {
-                debug_assert!(roots.is_empty());
-                let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
-                builder.select_result(binary)
-            }),
-            Err(WorkError::LowLevel) => {
-                raise_nif_error_on_resume(context, 63, "Low-level call failed")
-            }
-            Err(WorkError::Allocation) => {
-                raise_nif_error_on_resume(context, 56, "Can't allocate binary")
-            }
-            Err(WorkError::Cancelled) => {
-                crate::trap_resume::raise_atom(context, erly_symbols::Atom::known("rust_panic"))
-            }
-        }
-    }
-}
-
-fn raise_nif_error_on_resume(
-    context: &mut ResumeContext<'_>,
-    line: i64,
-    message: &'static str,
-) -> Result<ResumeDisposition, ResumeFailure> {
-    fn charlist<'build>(
-        builder: &mut dreamvm_term::TermBuilder<'build>,
-        text: &'static str,
-    ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        let mut list = builder.nil()?;
-        for byte in text.bytes().rev() {
-            let byte = builder.small(i64::from(byte))?;
-            list = builder.cons(byte, list)?;
-        }
-        Ok(list)
-    }
-
-    context.raise_term(Class::Error, move |builder, roots| {
-        debug_assert!(roots.is_empty());
-        let kind = builder.atom(erly_symbols::Atom::known("error"))?;
-        let file = charlist(builder, "pbkdf2_hmac.c")?;
-        let line = builder.small(line)?;
-        let argument = builder.small(-1)?;
-        let details = builder.ordered_atom_map(&[
-            (erly_symbols::Atom::known("c_file_line_num"), line),
-            (erly_symbols::Atom::known("c_file_name"), file),
-            (erly_symbols::Atom::known("c_function_arg_num"), argument),
-        ])?;
-        let message = charlist(builder, message)?;
-        let reason = builder.tuple(&[kind, details, message])?;
-        builder.select_result(reason)
-    })
 }
 
 /// Fill the derived key in one allocation.
@@ -375,7 +288,7 @@ fn derive_key(
     iterations: u64,
     out_len: u64,
     cancel: &CancelToken,
-) -> WorkResult {
+) -> Result<Vec<u8>, WorkError> {
     if cancel.is_cancelled() {
         return Err(WorkError::Cancelled);
     }
@@ -427,30 +340,31 @@ mod tests {
 
         let rows = [
             (
-                Pbkdf2ResumeRecipe {
-                    result: Ok(vec![0x42; 96]),
-                },
+                crate::trap_resume::binary_worker_resume_recipe(Ok(vec![0x42; 96])),
                 true,
             ),
             (
-                Pbkdf2ResumeRecipe {
-                    result: Err(WorkError::LowLevel),
-                },
+                crate::trap_resume::binary_worker_resume_recipe(Err(work_error_to_spec(
+                    WorkError::LowLevel,
+                ))),
                 false,
             ),
             (
-                Pbkdf2ResumeRecipe {
-                    result: Err(WorkError::Allocation),
-                },
+                crate::trap_resume::binary_worker_resume_recipe(Err(work_error_to_spec(
+                    WorkError::Allocation,
+                ))),
                 false,
             ),
             (
-                Pbkdf2ResumeRecipe {
-                    result: Err(WorkError::Cancelled),
-                },
+                crate::trap_resume::binary_worker_resume_recipe(Err(work_error_to_spec(
+                    WorkError::Cancelled,
+                ))),
                 false,
             ),
-            (Pbkdf2ResumeRecipe::worker_dead(), false),
+            (
+                crate::trap_resume::binary_worker_resume_recipe(Err(ExceptionSpec::RustPanic)),
+                false,
+            ),
         ];
         for (recipe, returns) in rows {
             let (terminal, return_count, raise_count) = crate::trap_resume::probe_recipe(recipe);

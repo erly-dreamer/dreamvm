@@ -7,7 +7,7 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, RegionSetListVisit, TermNumber, TermRefListItem,
 };
-use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+use dreamvm_error::ResumeRecipe;
 use dreamvm_resources::CancelToken;
 use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 use dreamvm_term::{
@@ -26,6 +26,33 @@ enum KeyFailure {
     UnknownKeyType,
     GenerateCurveDefinition,
     ComputeCurveDefinition,
+}
+
+impl From<RegionSetTermProjectionRejection> for KeyFailure {
+    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+impl From<BifArgAccessRejection> for KeyFailure {
+    fn from(rejection: BifArgAccessRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+impl From<NativeCallInstallRejection> for KeyFailure {
+    fn from(rejection: NativeCallInstallRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
 }
 
 fn reason(failure: KeyFailure) -> ExceptionSpec {
@@ -64,100 +91,60 @@ fn raise<'call>(call: &mut NativeCall<'call>, failure: KeyFailure) -> NativeOutc
         .expect("a rejected key operation leaves its exception terminal available")
 }
 
-fn projection_failure(error: RegionSetTermProjectionRejection) -> KeyFailure {
-    match error {
-        RegionSetTermProjectionRejection::Allocation => KeyFailure::Allocation,
-        _ => KeyFailure::Cancelled,
-    }
-}
-
-fn access_failure(error: BifArgAccessRejection) -> KeyFailure {
-    match error {
-        BifArgAccessRejection::Projection(error) => projection_failure(error),
-        _ => KeyFailure::Cancelled,
-    }
-}
-
-fn build_failure(error: NativeCallInstallRejection) -> KeyFailure {
-    match error {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(
-            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-        ) => KeyFailure::Allocation,
-        _ => KeyFailure::Cancelled,
-    }
-}
-
 fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, KeyFailure> {
-    match args.with_term_ref(index, |value| value.as_binary_bytes()) {
-        Ok(Ok(Some(bytes))) => Ok(bytes),
-        Ok(Ok(None)) => Err(KeyFailure::Badarg),
-        Ok(Err(error)) => Err(projection_failure(error)),
-        Err(error) => Err(access_failure(error)),
-    }
+    args.with_term_ref(index, |value| value.as_binary_bytes())??
+        .ok_or(KeyFailure::Badarg)
 }
 
 fn read_atom(args: BifArgs<'_>, index: usize) -> Result<erly_symbols::Atom, KeyFailure> {
-    match args.with_term_ref(index, |value| value.as_atom()) {
-        Ok(Ok(Some(atom))) => Ok(atom),
-        Ok(Ok(None)) => Err(KeyFailure::Badarg),
-        Ok(Err(error)) => Err(projection_failure(error)),
-        Err(error) => Err(access_failure(error)),
-    }
+    args.with_term_ref(index, |value| value.as_atom())??
+        .ok_or(KeyFailure::Badarg)
 }
 
 fn read_optional_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, KeyFailure> {
-    match args.with_term_ref(index, |value| {
-        if let Some(bytes) = value.as_binary_bytes().map_err(projection_failure)? {
+    args.with_term_ref(index, |value| {
+        if let Some(bytes) = value.as_binary_bytes().map_err(KeyFailure::from)? {
             return Ok(Some(bytes));
         }
         if value
             .as_atom()
-            .map_err(projection_failure)?
+            .map_err(KeyFailure::from)?
             .is_some_and(|atom| atom.as_str() == "undefined")
         {
             Ok(None)
         } else {
             Err(KeyFailure::Badarg)
         }
-    }) {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(error)) => Err(error),
-        Err(error) => Err(access_failure(error)),
-    }
+    })?
 }
 
 fn read_u32(args: BifArgs<'_>, index: usize) -> Result<u32, KeyFailure> {
-    match args.with_term_ref(index, |value| value.as_number()) {
-        Ok(Ok(Some(TermNumber::Integer(value)))) => value.to_u32().ok_or(KeyFailure::Badarg),
-        Ok(Ok(_)) => Err(KeyFailure::Badarg),
-        Ok(Err(error)) => Err(projection_failure(error)),
-        Err(error) => Err(access_failure(error)),
+    match args.with_term_ref(index, |value| value.as_number())?? {
+        Some(TermNumber::Integer(value)) => value.to_u32().ok_or(KeyFailure::Badarg),
+        _ => Err(KeyFailure::Badarg),
     }
 }
 
 fn read_curve_name(args: BifArgs<'_>, index: usize) -> Result<String, KeyFailure> {
-    let result = args.with_term_ref(index, |curve| {
+    args.with_term_ref(index, |curve| {
         let name = curve
             .with_tuple_element(1, |name| name.as_atom())
-            .map_err(projection_failure)?
+            .map_err(KeyFailure::from)?
             .ok_or(KeyFailure::Badarg)?;
-        name.map_err(projection_failure)?
+        name.map_err(KeyFailure::from)?
             .map(|atom| atom.as_str().to_owned())
             .ok_or(KeyFailure::Badarg)
-    });
-    result.map_err(access_failure)?
+    })?
 }
 
 fn has_curve_definition(args: BifArgs<'_>, index: usize) -> Result<bool, KeyFailure> {
     args.with_term_ref(index, |curve| {
         curve.with_tuple_element(0, |definition| definition.tuple_arity())
-    })
-    .map_err(access_failure)?
-    .map_err(projection_failure)?
+    })?
+    .map_err(KeyFailure::from)?
     .ok_or(KeyFailure::Badarg)?
     .map(|arity| arity == Some(5))
-    .map_err(projection_failure)
+    .map_err(KeyFailure::from)
 }
 
 fn read_dh_params(args: BifArgs<'_>, index: usize) -> Result<(BigUint, BigUint), KeyFailure> {
@@ -169,7 +156,7 @@ fn read_dh_params(args: BifArgs<'_>, index: usize) -> Result<(BigUint, BigUint),
                 TermRefListItem::Element(value) => match value.as_binary_bytes() {
                     Ok(Some(bytes)) => values.push(BigUint::from_bytes_be(&bytes)),
                     Ok(None) => error = Some(KeyFailure::Badarg),
-                    Err(rejection) => error = Some(projection_failure(rejection)),
+                    Err(rejection) => error = Some(rejection.into()),
                 },
                 TermRefListItem::ImproperTail(_) => error = Some(KeyFailure::Badarg),
             }
@@ -185,10 +172,10 @@ fn read_dh_params(args: BifArgs<'_>, index: usize) -> Result<(BigUint, BigUint),
                 Ok((prime, generator))
             }
             Ok(_) => Err(KeyFailure::Badarg),
-            Err(rejection) => Err(projection_failure(rejection)),
+            Err(rejection) => Err(rejection.into()),
         }
     });
-    result.map_err(access_failure)?
+    result.map_err(KeyFailure::from)?
 }
 
 fn return_binary<'call>(
@@ -198,7 +185,7 @@ fn return_binary<'call>(
 ) -> NativeOutcome<'call> {
     match call.return_binary(args, bytes) {
         Ok(outcome) => outcome,
-        Err(error) => raise(call, build_failure(error)),
+        Err(error) => raise(call, error.into()),
     }
 }
 
@@ -215,7 +202,7 @@ fn return_binary_pair<'call>(
         builder.select(pair)
     }) {
         Ok(outcome) => outcome,
-        Err(error) => raise(call, build_failure(error)),
+        Err(error) => raise(call, error.into()),
     }
 }
 
@@ -238,39 +225,26 @@ enum RsaWorkError {
 
 type RsaWorkResult = Result<RsaKeyBytes, RsaWorkError>;
 
-struct RsaResumeRecipe {
-    result: RsaWorkResult,
-}
-
-impl ResumeRecipe for RsaResumeRecipe {
-    fn resume(
-        self: Box<Self>,
-        context: &mut ResumeContext<'_>,
-    ) -> Result<ResumeDisposition, ResumeFailure> {
-        match self.result {
-            Ok(key) => context.return_term(|builder, roots| {
-                debug_assert!(roots.is_empty());
-                if key.components.len() != 8 {
-                    return Err(RegionSetTermBuildRejection::Capacity);
-                }
-                let mut values = Vec::new();
-                values
-                    .try_reserve_exact(8)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                for bytes in key.components {
-                    values.push(builder.binary(OwnedBinaryBytes::from_vec(bytes))?);
-                }
-                let private = crate::trap_resume::binary_list(builder, &values)?;
-                builder.select_result(private)
-            }),
-            Err(RsaWorkError::LowLevel) => {
-                crate::trap_resume::raise_atom(context, erly_symbols::Atom::known("error"))
+fn rsa_resume_recipe(result: RsaWorkResult) -> Box<dyn ResumeRecipe + Send> {
+    crate::trap_resume::custom_worker_resume_recipe(
+        result.map_err(|e| match e {
+            RsaWorkError::LowLevel => ExceptionSpec::ErrorName("error"),
+            RsaWorkError::Cancelled => ExceptionSpec::RustPanic,
+        }),
+        |builder, key| {
+            if key.components.len() != 8 {
+                return Err(RegionSetTermBuildRejection::Capacity);
             }
-            Err(RsaWorkError::Cancelled) => {
-                crate::trap_resume::raise_atom(context, erly_symbols::Atom::known("rust_panic"))
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(8)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for bytes in key.components {
+                values.push(builder.binary(OwnedBinaryBytes::from_vec(bytes))?);
             }
-        }
-    }
+            crate::trap_resume::binary_list(builder, &values)
+        },
+    )
 }
 
 fn rsa_generate_work(request: RsaRequest, cancel: CancelToken) -> RsaWorkResult {
@@ -348,12 +322,8 @@ pub fn bif_rsa_generate_key_nif_2_selected<'call>(
     };
     match trap_blocking_resume_future_with(
         move |cancel| rsa_generate_work(request, cancel),
-        |result| -> Box<dyn ResumeRecipe + Send> { Box::new(RsaResumeRecipe { result }) },
-        || -> Box<dyn ResumeRecipe + Send> {
-            Box::new(RsaResumeRecipe {
-                result: Err(RsaWorkError::Cancelled),
-            })
-        },
+        rsa_resume_recipe,
+        || rsa_resume_recipe(Err(RsaWorkError::Cancelled)),
     ) {
         Ok(future) => NativeOutcome::TrapFuture(future),
         Err(_) => raise(call, KeyFailure::Allocation),
@@ -918,25 +888,13 @@ mod tests {
         use dreamvm_error::ResumeContextTerminal;
         let rows = [
             (
-                RsaResumeRecipe {
-                    result: Ok(RsaKeyBytes {
-                        components: vec![vec![1]; 8],
-                    }),
-                },
+                rsa_resume_recipe(Ok(RsaKeyBytes {
+                    components: vec![vec![1]; 8],
+                })),
                 true,
             ),
-            (
-                RsaResumeRecipe {
-                    result: Err(RsaWorkError::LowLevel),
-                },
-                false,
-            ),
-            (
-                RsaResumeRecipe {
-                    result: Err(RsaWorkError::Cancelled),
-                },
-                false,
-            ),
+            (rsa_resume_recipe(Err(RsaWorkError::LowLevel)), false),
+            (rsa_resume_recipe(Err(RsaWorkError::Cancelled)), false),
         ];
         for (recipe, returns) in rows {
             let (terminal, return_count, raise_count) = crate::trap_resume::probe_recipe(recipe);

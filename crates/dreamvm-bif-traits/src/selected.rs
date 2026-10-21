@@ -1521,6 +1521,44 @@ pub enum ExceptionSpec {
     PgNotLocal,
 }
 
+impl From<RegionSetTermProjectionRejection> for ExceptionSpec {
+    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
+        match rejection {
+            RegionSetTermProjectionRejection::Allocation => Self::SystemLimit,
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch => Self::RustPanic,
+        }
+    }
+}
+
+impl From<BifArgAccessRejection> for ExceptionSpec {
+    fn from(rejection: BifArgAccessRejection) -> Self {
+        match rejection {
+            BifArgAccessRejection::Projection(rejection) => Self::from(rejection),
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::BackendInvariant => Self::RustPanic,
+        }
+    }
+}
+
+impl From<NativeCallInstallRejection> for ExceptionSpec {
+    fn from(rejection: NativeCallInstallRejection) -> Self {
+        match rejection {
+            NativeCallInstallRejection::Allocation
+            | NativeCallInstallRejection::Build(
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+            ) => Self::SystemLimit,
+            NativeCallInstallRejection::ForeignCall
+            | NativeCallInstallRejection::ArgumentOutOfRange
+            | NativeCallInstallRejection::TerminalAlreadyInstalled
+            | NativeCallInstallRejection::BackendInvariant
+            | NativeCallInstallRejection::Build(_) => Self::RustPanic,
+        }
+    }
+}
+
 /// One opaque value staged inside a destination-scoped native build.
 #[derive(Clone, Copy)]
 pub struct NativeBuilt<'build> {

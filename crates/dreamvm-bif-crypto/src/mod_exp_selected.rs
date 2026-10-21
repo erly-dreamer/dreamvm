@@ -1,22 +1,14 @@
 //! Selected private modular exponentiation NIF called by `crypto.beam:mod_pow/3`.
 
 use crate::exception_map::{raise, return_binary};
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeOutcome,
-};
-use dreamvm_term::RegionSetTermProjectionRejection;
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use num_bigint::BigUint;
 use num_traits::Zero;
 
 fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
-    match args.with_term_ref(index, |value| value.as_binary_bytes()) {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => Err(ExceptionSpec::SystemLimit),
-        Ok(Err(_)) => Err(ExceptionSpec::RustPanic),
-        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
-            Err(ExceptionSpec::SystemLimit)
-        }
-        Err(_) => Err(ExceptionSpec::RustPanic),
+    match args.with_term_ref(index, |value| value.as_binary_bytes())? {
+        Ok(bytes) => Ok(bytes),
+        Err(rejection) => Err(rejection.into()),
     }
 }
 

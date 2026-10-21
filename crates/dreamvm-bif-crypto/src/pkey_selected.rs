@@ -8,7 +8,7 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, RegionSetListVisit, TermRefListItem,
 };
-use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
+use dreamvm_term::RegionSetTermProjectionRejection;
 
 #[derive(Clone, Copy, Debug)]
 enum PkeyFailure {
@@ -23,6 +23,33 @@ enum PkeyFailure {
     Provider,
     Allocation,
     Cancelled,
+}
+
+impl From<RegionSetTermProjectionRejection> for PkeyFailure {
+    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+impl From<BifArgAccessRejection> for PkeyFailure {
+    fn from(rejection: BifArgAccessRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+impl From<NativeCallInstallRejection> for PkeyFailure {
+    fn from(rejection: NativeCallInstallRejection) -> Self {
+        match ExceptionSpec::from(rejection) {
+            ExceptionSpec::SystemLimit => Self::Allocation,
+            _ => Self::Cancelled,
+        }
+    }
 }
 
 fn exception(failure: PkeyFailure) -> ExceptionSpec {
@@ -82,30 +109,6 @@ fn raise<'call>(call: &mut NativeCall<'call>, failure: PkeyFailure) -> NativeOut
         .expect("rejected private pkey NIF retains its exception terminal")
 }
 
-fn projection_failure(error: RegionSetTermProjectionRejection) -> PkeyFailure {
-    match error {
-        RegionSetTermProjectionRejection::Allocation => PkeyFailure::Allocation,
-        _ => PkeyFailure::Cancelled,
-    }
-}
-
-fn access_failure(error: BifArgAccessRejection) -> PkeyFailure {
-    match error {
-        BifArgAccessRejection::Projection(error) => projection_failure(error),
-        _ => PkeyFailure::Cancelled,
-    }
-}
-
-fn build_failure(error: NativeCallInstallRejection) -> PkeyFailure {
-    match error {
-        NativeCallInstallRejection::Allocation
-        | NativeCallInstallRejection::Build(
-            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-        ) => PkeyFailure::Allocation,
-        _ => PkeyFailure::Cancelled,
-    }
-}
-
 fn backend_failure(error: crate::backend::BackendFailure) -> PkeyFailure {
     match error {
         #[cfg(feature = "c-openssl")]
@@ -115,21 +118,14 @@ fn backend_failure(error: crate::backend::BackendFailure) -> PkeyFailure {
 }
 
 fn atom_at(args: BifArgs<'_>, index: usize) -> Result<String, PkeyFailure> {
-    match args.with_term_ref(index, |value| value.as_atom()) {
-        Ok(Ok(Some(atom))) => Ok(atom.as_str().to_owned()),
-        Ok(Ok(None)) => Err(PkeyFailure::Badarg),
-        Ok(Err(error)) => Err(projection_failure(error)),
-        Err(error) => Err(access_failure(error)),
-    }
+    args.with_term_ref(index, |value| value.as_atom())??
+        .map(|atom| atom.as_str().to_owned())
+        .ok_or(PkeyFailure::Badarg)
 }
 
 fn binary_at(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, PkeyFailure> {
-    match args.with_term_ref(index, |value| value.as_binary_bytes()) {
-        Ok(Ok(Some(bytes))) => Ok(bytes),
-        Ok(Ok(None)) => Err(PkeyFailure::Badarg),
-        Ok(Err(error)) => Err(projection_failure(error)),
-        Err(error) => Err(access_failure(error)),
-    }
+    args.with_term_ref(index, |value| value.as_binary_bytes())??
+        .ok_or(PkeyFailure::Badarg)
 }
 
 impl crate::iodata::IodataFailure for PkeyFailure {
@@ -140,7 +136,7 @@ impl crate::iodata::IodataFailure for PkeyFailure {
         Self::Allocation
     }
     fn projection(rejection: RegionSetTermProjectionRejection) -> Self {
-        projection_failure(rejection)
+        rejection.into()
     }
 }
 
@@ -152,23 +148,23 @@ struct SignInput {
 
 fn read_input(args: BifArgs<'_>, index: usize) -> Result<SignInput, PkeyFailure> {
     let result = args.with_term_ref(index, |root| {
-        let arity = root.tuple_arity().map_err(projection_failure)?;
+        let arity = root.tuple_arity().map_err(PkeyFailure::from)?;
         if let Some(arity) = arity {
             if arity != 2 {
                 return Err(PkeyFailure::BadDigestList);
             }
             let tag = root
                 .with_tuple_element(0, |value| value.as_atom())
-                .map_err(projection_failure)?
+                .map_err(PkeyFailure::from)?
                 .ok_or(PkeyFailure::Badarg)?
-                .map_err(projection_failure)?
+                .map_err(PkeyFailure::from)?
                 .ok_or(PkeyFailure::ExpectedDigestHead)?;
             if tag.as_str() != "digest" {
                 return Err(PkeyFailure::ExpectedDigestHead);
             }
             let bytes = root
-                .with_tuple_element(1, crate::iodata::copy_iodata)
-                .map_err(projection_failure)?
+                .with_tuple_element(1, crate::iodata::copy_iodata::<PkeyFailure>)
+                .map_err(PkeyFailure::from)?
                 .ok_or(PkeyFailure::BadDigestElement)?
                 .map_err(|failure| match failure {
                     PkeyFailure::Badarg => PkeyFailure::BadDigestElement,
@@ -180,12 +176,12 @@ fn read_input(args: BifArgs<'_>, index: usize) -> Result<SignInput, PkeyFailure>
             })
         } else {
             Ok(SignInput {
-                bytes: crate::iodata::copy_iodata(root)?,
+                bytes: crate::iodata::copy_iodata::<PkeyFailure>(root)?,
                 prehashed: false,
             })
         }
     });
-    result.map_err(access_failure)?
+    result.map_err(PkeyFailure::from)?
 }
 
 fn read_binary_list(
@@ -201,7 +197,7 @@ fn read_binary_list(
                 TermRefListItem::Element(value) => match value.as_binary_bytes() {
                     Ok(Some(bytes)) => parts.push(bytes),
                     Ok(None) => failure = Some(PkeyFailure::Badarg),
-                    Err(error) => failure = Some(projection_failure(error)),
+                    Err(error) => failure = Some(error.into()),
                 },
                 TermRefListItem::ImproperTail(_) => failure = Some(PkeyFailure::Badarg),
             }
@@ -213,10 +209,10 @@ fn read_binary_list(
         match visit {
             Ok(RegionSetListVisit::Proper { elements }) if elements <= max => Ok(parts),
             Ok(_) => Err(PkeyFailure::Badarg),
-            Err(error) => Err(projection_failure(error)),
+            Err(error) => Err(error.into()),
         }
     });
-    result.map_err(access_failure)?
+    result.map_err(PkeyFailure::from)?
 }
 
 fn read_mldsa_private(
@@ -224,17 +220,17 @@ fn read_mldsa_private(
     index: usize,
 ) -> Result<(crate::mldsa::PrivateEncoding, Vec<u8>), PkeyFailure> {
     let result = args.with_term_ref(index, |root| {
-        if let Some(bytes) = root.as_binary_bytes().map_err(projection_failure)? {
+        if let Some(bytes) = root.as_binary_bytes().map_err(PkeyFailure::from)? {
             return Ok((crate::mldsa::PrivateEncoding::Expanded, bytes));
         }
-        if root.tuple_arity().map_err(projection_failure)? != Some(2) {
+        if root.tuple_arity().map_err(PkeyFailure::from)? != Some(2) {
             return Err(PkeyFailure::Badarg);
         }
         let kind = root
             .with_tuple_element(0, |value| value.as_atom())
-            .map_err(projection_failure)?
+            .map_err(PkeyFailure::from)?
             .ok_or(PkeyFailure::Badarg)?
-            .map_err(projection_failure)?
+            .map_err(PkeyFailure::from)?
             .ok_or(PkeyFailure::Badarg)?;
         let kind = match kind.as_str() {
             "seed" => crate::mldsa::PrivateEncoding::Seed,
@@ -243,13 +239,13 @@ fn read_mldsa_private(
         };
         let bytes = root
             .with_tuple_element(1, |value| value.as_binary_bytes())
-            .map_err(projection_failure)?
+            .map_err(PkeyFailure::from)?
             .ok_or(PkeyFailure::Badarg)?
-            .map_err(projection_failure)?
+            .map_err(PkeyFailure::from)?
             .ok_or(PkeyFailure::Badarg)?;
         Ok((kind, bytes))
     });
-    result.map_err(access_failure)?
+    result.map_err(PkeyFailure::from)?
 }
 
 fn digest_len(name: &str) -> Option<usize> {
@@ -326,30 +322,30 @@ fn resolve_input(algorithm: &str, digest: &str, input: SignInput) -> Result<Vec<
 
 fn read_ec_key(args: BifArgs<'_>, index: usize) -> Result<(String, Vec<u8>), PkeyFailure> {
     let result = args.with_term_ref(index, |root| {
-        if root.tuple_arity().map_err(projection_failure)? != Some(2) {
+        if root.tuple_arity().map_err(PkeyFailure::from)? != Some(2) {
             return Err(PkeyFailure::Badarg);
         }
         let curve = root
             .with_tuple_element(0, |params| {
                 params
                     .with_tuple_element(1, |name| name.as_atom())
-                    .map_err(projection_failure)?
+                    .map_err(PkeyFailure::from)?
                     .ok_or(PkeyFailure::Badarg)?
-                    .map_err(projection_failure)?
+                    .map_err(PkeyFailure::from)?
                     .map(|atom| atom.as_str().to_owned())
                     .ok_or(PkeyFailure::Badarg)
             })
-            .map_err(projection_failure)?
+            .map_err(PkeyFailure::from)?
             .ok_or(PkeyFailure::Badarg)??;
         let key = root
             .with_tuple_element(1, |value| value.as_binary_bytes())
-            .map_err(projection_failure)?
+            .map_err(PkeyFailure::from)?
             .ok_or(PkeyFailure::Badarg)?
-            .map_err(projection_failure)?
+            .map_err(PkeyFailure::from)?
             .ok_or(PkeyFailure::Badarg)?;
         Ok((curve, key))
     });
-    result.map_err(access_failure)?
+    result.map_err(PkeyFailure::from)?
 }
 
 fn read_eddsa_key(args: BifArgs<'_>, index: usize) -> Result<(String, Vec<u8>), PkeyFailure> {
@@ -364,11 +360,11 @@ fn read_eddsa_key(args: BifArgs<'_>, index: usize) -> Result<(String, Vec<u8>), 
                     match ordinal {
                         0 => match value.as_binary_bytes() {
                             Ok(bytes) => key = bytes,
-                            Err(error) => failure = Some(projection_failure(error)),
+                            Err(error) => failure = Some(error.into()),
                         },
                         1 => match value.as_atom() {
                             Ok(atom) => curve = atom.map(|atom| atom.as_str().to_owned()),
-                            Err(error) => failure = Some(projection_failure(error)),
+                            Err(error) => failure = Some(error.into()),
                         },
                         _ => failure = Some(PkeyFailure::Badarg),
                     }
@@ -387,10 +383,10 @@ fn read_eddsa_key(args: BifArgs<'_>, index: usize) -> Result<(String, Vec<u8>), 
                 key.ok_or(PkeyFailure::Badarg)?,
             )),
             Ok(_) => Err(PkeyFailure::Badarg),
-            Err(error) => Err(projection_failure(error)),
+            Err(error) => Err(error.into()),
         }
     });
-    result.map_err(access_failure)?
+    result.map_err(PkeyFailure::from)?
 }
 
 fn read_rsa_private(args: BifArgs<'_>, index: usize) -> Result<rsa::RsaPrivateKey, PkeyFailure> {
@@ -646,23 +642,23 @@ fn read_options(
                 return false;
             }
             let read = (|| {
-                if value.tuple_arity().map_err(projection_failure)? != Some(2) {
+                if value.tuple_arity().map_err(PkeyFailure::from)? != Some(2) {
                     return Err(PkeyFailure::Badarg);
                 }
                 let name = value
                     .with_tuple_element(0, |name| name.as_atom())
-                    .map_err(projection_failure)?
+                    .map_err(PkeyFailure::from)?
                     .ok_or(PkeyFailure::Badarg)?
-                    .map_err(projection_failure)?
+                    .map_err(PkeyFailure::from)?
                     .ok_or(PkeyFailure::Badarg)?;
                 let name = name.as_str();
                 match name {
                     "rsa_padding" => {
                         padding = value
                             .with_tuple_element(1, |option| option.as_atom())
-                            .map_err(projection_failure)?
+                            .map_err(PkeyFailure::from)?
                             .ok_or(PkeyFailure::Badarg)?
-                            .map_err(projection_failure)?
+                            .map_err(PkeyFailure::from)?
                             .ok_or(PkeyFailure::Badarg)?
                             .as_str()
                             .to_owned();
@@ -670,9 +666,9 @@ fn read_options(
                     "rsa_mgf1_md" => {
                         let name = value
                             .with_tuple_element(1, |option| option.as_atom())
-                            .map_err(projection_failure)?
+                            .map_err(PkeyFailure::from)?
                             .ok_or(PkeyFailure::Badarg)?
-                            .map_err(projection_failure)?
+                            .map_err(PkeyFailure::from)?
                             .ok_or(PkeyFailure::Badarg)?;
                         if digest_len(name.as_str()).is_none() {
                             return Err(PkeyFailure::BadDigestType(index as i64));
@@ -682,9 +678,9 @@ fn read_options(
                     "rsa_pss_saltlen" => {
                         let value = value
                             .with_tuple_element(1, |option| option.as_number())
-                            .map_err(projection_failure)?
+                            .map_err(PkeyFailure::from)?
                             .ok_or(PkeyFailure::Badarg)?
-                            .map_err(projection_failure)?
+                            .map_err(PkeyFailure::from)?
                             .ok_or(PkeyFailure::Badarg)?;
                         let dreamvm_bif_traits::TermNumber::Integer(value) = value else {
                             return Err(PkeyFailure::Badarg);
@@ -713,7 +709,7 @@ fn read_options(
         match visit {
             Ok(RegionSetListVisit::Proper { .. }) => {}
             Ok(_) => return Err(PkeyFailure::Badarg),
-            Err(error) => return Err(projection_failure(error)),
+            Err(error) => return Err(error.into()),
         }
         if algorithm != "rsa" {
             return Ok(RsaOptions {
@@ -740,7 +736,7 @@ fn read_options(
         };
         Ok(RsaOptions { padding })
     });
-    result.map_err(access_failure)?
+    result.map_err(PkeyFailure::from)?
 }
 
 fn rsa_sign_pss(
@@ -1132,7 +1128,7 @@ pub fn bif_pkey_sign_nif_5_selected<'call>(
     match sign_leaf(args) {
         Ok(signature) => match call.return_binary(args, signature) {
             Ok(outcome) => outcome,
-            Err(error) => raise(call, build_failure(error)),
+            Err(error) => raise(call, error.into()),
         },
         Err(failure) => raise(call, failure),
     }
@@ -1153,7 +1149,7 @@ pub fn bif_pkey_verify_nif_6_selected<'call>(
     match verify_leaf(args) {
         Ok(verified) => match call.return_bool(args, verified) {
             Ok(outcome) => outcome,
-            Err(error) => raise(call, build_failure(error)),
+            Err(error) => raise(call, error.into()),
         },
         Err(failure) => raise(call, failure),
     }
