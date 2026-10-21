@@ -2493,7 +2493,10 @@ fn detached_head_reuses_resident_literal_after_graft_discovery() {
                 plan,
             )
             .unwrap();
-        let parent = shell.rewritten_existing_roots.as_ref().map_or(parent, |roots| roots[0]);
+        let parent = shell
+            .rewritten_existing_roots
+            .as_ref()
+            .map_or(parent, |roots| roots[0]);
         let (roots, parent_index, shell_index) = if child_first {
             (vec![shell.exported_root, parent], 1, 0)
         } else {
