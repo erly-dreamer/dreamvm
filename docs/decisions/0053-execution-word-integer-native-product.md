@@ -51,6 +51,54 @@ by a non-term return coordinate. There are no owning `Term` fields.
 Concrete providers must satisfy the existing header magic, kind, major,
 minimum minor, size and power-of-two alignment checks after product equality.
 
+### Private bounded machine-child experiment
+
+The direct `dreamvm-jit-cranelift` feature `integer-machine-child-jit` is
+an unselected, default-off experiment. It does not change the selected
+product above or accept ADR 0062. Within that composition all integer
+products use `ExecutionWordIntegerMachineChildAbi21`, persistent
+discriminant `10`, ABI `2.1`. Discriminant `9` remains reserved by the
+proposed broader ABI 4.0. Exact product, provider fingerprint and layout
+matching refuse old ABI 2.0 views before entry, including already-ready
+and reloaded artifacts. There is no mixed-product execution fallback.
+
+The public entry remains three System V context pointers returning `u32`.
+The private body receives its existing ten scalar arguments followed by
+runtime, code and frame contexts. Runtime remains 32 bytes. Code is 32
+bytes and adds one optional immutable target pointer. Frame is 112 bytes
+and adds a separate child frame and entered-receipt pointer. A closed
+child has no target. One caller source may bind one closed child; no
+second outstanding cross-binding call or helper callback is permitted.
+
+Preparation owns the exact callable request and native binding while the
+service is Open and admits both disjoint banks and all eventual escape
+storage before the parent loan. It uses only an already-loaded target.
+A cold target may submit the existing pure compilation request; it cannot
+autoload, run on_load, trace or execute a skipped branch. Ordinary
+nomination keeps its existing short-leaf policy. Unused prepared child
+owners end after the machine loan and before quiet refill, observation,
+purge checks or resident release.
+
+Every dynamic generated call checks the original shared callable epoch
+and its qualified source poll before paying the original target debit.
+A mismatch resumes the actual unpaid CallExt with current caller words.
+Entered escape instead consumes the actual receipt, original child owners
+and stopped child packet exactly once after all machine frames unwind.
+It retains the caller at its sealed successor with the external debit
+already paid. Invalid entered state is an incident, never ordinary replay.
+Synchronous return consumes actual tagged child X0 and remaining budget
+and reuses the admitted child bank without allocating another call seat.
+
+The independent completed-CLIF consumer must qualify every call, return
+and memory write, including detached instructions; prove address origins,
+load and guard ordering, fresh loop epoch reads, actual result flow and
+all stopped-state stores; and seal the exact finished object. Execution
+requires separate review of that proof and its operand, offset, width,
+guard, signature and publication mutation regressions. This amendment
+records the bounded experimental contract, not completed qualification
+or performance evidence. The existing Rust entry transmute remains the
+sole audited seam and receives no new general unsafe permission.
+
 ### Canonical reconstruction and artifact join
 
 The reconstruction schema is the owned integer before-instruction packet's

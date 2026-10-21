@@ -106,19 +106,23 @@ source and makes an actual indirect call through one guarded immutable
 target. Synchronous return uses the real child X0 without a native exit.
 Child escape first unwinds every machine frame, then commits the
 already-started call before GC, observation, resident release or bytecode.
-This commit pins the exact entered child, parks the caller and installs the
-child stopped state and ordinary cross-module return frame from the caller's
-control owner. It cannot use `commit_ready_native_external_call`, whose new
-qualification and debit would replay the boundary. Post-execution refusal
-must materialize or terminate before barrier acknowledgement, never replay.
+This commit transfers the exact already-owned child request and binding,
+parks the caller and installs the actual stopped child state and ordinary
+cross-module return frame. It cannot use
+`commit_ready_native_external_call`, whose qualification and debit would
+replay the boundary. Invalid entered state must materialize or terminate,
+never replay.
 
-The proof must join two owners: a native `CodeBindingLease` does not supply
-the callable lease needed by `ExecutionModuleDispatchBorrow`. Native admission
-currently retains only a weak callable, and ordinary binding refuses Closing.
-An exact already-entered witness must pin both callable and native owners
-while Closing; purge scan and last-callable-owner release wait for all
-entered extents to pin or discard. This prospectively clarifies ADR 0050 only
-for witnessed in-slot borrows. It changes no accepted rule by itself.
+For this first bounded candidate, prepare the exact callable request and
+native binding eagerly while the service is Open. The request owns its
+`CallableGenerationLease` through `ExecutionModuleDispatchBorrow`; the
+binding owns text and packet. Both remain invocation-local under the
+parent's qualified run. No deferred Closing pin or joined close barrier is
+needed. Unentered owners drop after the machine loan and before CPC,
+quiet refill or resident release. On escape the same owners transfer
+without weak upgrade, resolution or new permission. The broader proposed
+borrow-and-pin design below does not govern this eager first boundary.
+ADR 0053 specifies its private ABI 2.1 experiment; this ADR remains Proposed.
 
 Closed-local-body entry safety and external-symbol checks do not qualify
 foreign indirect targets. Producer and independent completed-product consumer

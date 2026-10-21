@@ -558,7 +558,8 @@ caller bookkeeping must not overwrite the stopped child state.
 
 **Escape and ownership.** All machine frames unwind first. Before GC, frame
 observation, resident release or bytecode execution, consume the receipt to
-pin the entered child, move the caller bank into the existing
+transfer the already-owned exact child request and binding, move the
+caller bank into the existing
 `NativeExternalCallerAttachment`, install the ordinary cross-module
 `ReturnFrame::return_module` from the caller's Task control owner, install
 the child's actual active frozen state and continuation, and park the caller
@@ -581,18 +582,17 @@ pointers under fresh leases; no address, machine frame or loan survives a
 schedule. Cancellation, exception, hibernate and terminal paths retire the
 original controls outside the heap loan.
 
-**Two lifetime owners.** `CodeBindingLease` pins native text and packet;
-ordinary `NativeLocalCallEntryRequest` also needs a
-`CallableGenerationLease` through `ExecutionModuleDispatchBorrow`.
-`NativeGenerationAdmissionLease` retains only a weak callable reference, and
-`bind_callable_product_head` refuses Closing. Thus native-view retention
-alone cannot authorize the escape above. The proposal must join code-server
-callable-record and native-view close barriers. An exact already-entered
-witness can pin both owners while Closing without granting new entry. Purge
-scan and release of the registry's last callable owner wait until every
-affected slot has pinned or discarded its entered extents. This is a
-prospective clarification of ADR 0050's per-entry lease rule, limited to
-witnessed in-slot borrows, not an accepted amendment to that ADR.
+**Two lifetime owners.** Prepare the ordinary child request, including its
+`CallableGenerationLease` through `ExecutionModuleDispatchBorrow`, and its
+exact `CodeBindingLease` eagerly while the native service is Open. Retain
+both invocation-locally under the qualified parent run. Binding lifetime
+alone is not entry permission. On entered escape transfer those same
+owners without resolution, weak upgrade or a new Closing admission.
+Unused child owners drop after the read/bank loan and before quiet refill,
+CPC, observation or resident release. Reprepare after a successful refill.
+No unused child enters process frame inventory. This bounded eager design
+needs neither the later deferred pin protocol nor a new close barrier.
+The broader borrow-and-pin proposal remains separate.
 
 **Qualification before execution.** Existing closed-local-body entry safety
 does not cover a foreign binding target. `validate_completed_clif` external
@@ -613,7 +613,7 @@ or a lifetime tournament.
 **Evidence gate.** Use real BEAM fixtures with opaque caller Y, child
 allocation, local recursive child roots, forced actual slot end, nested minor
 and major GC, fresh resume, return, deopt, exception, frame observation,
-trace, reload, soft/hard purge and the close-borrow-pin race. Compare results,
+trace, reload, soft/hard purge and close with both unused prepared and entered child owners. Compare results,
 debits, reductions, context switches and stack/resource controls with the
 interpreter and pinned OTP 29.0.5. Test-only evidence must observe the actual
 emitted indirect call and zero native exits on synchronous success; host
