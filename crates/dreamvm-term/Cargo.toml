@@ -7,6 +7,8 @@ license.workspace = true
 description = "BEAM value storage and VM-level identity types for DREAM"
 
 [features]
+# Direct owning-crate candidate for inline Store association snapshot tails.
+snapshot-association-tail = []
 # Owning normal-library workload, isolated from test fault instrumentation.
 map-census-consumer = []
 # Isolated owning-test allocation evidence; ordinary timing stays unobserved.

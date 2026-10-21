@@ -246,7 +246,9 @@ impl<'o> RegionSetSegment<'o> {
         };
         self.owner.qualify_holder_in(&geometry, head)?;
         self.owner.qualify_holder_in(&geometry, tail)?;
-        let Some((word, descriptor)) = self.owner.append_cons_in_geometry(&geometry, head, tail)
+        let Some((word, descriptor)) =
+            self.owner
+                .append_cons_in_geometry(&geometry, SnapshotConsHead::Word(head), tail)
         else {
             return Ok(None);
         };

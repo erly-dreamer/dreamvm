@@ -6627,6 +6627,18 @@ enum PendingPersistentMapSnapshotRole {
     Root(PendingPersistentMapPairRoot),
 }
 
+// One cons head either already exists or is an inline Store association
+// constructed in the same atomic tail publication as its cons cell.
+#[derive(Clone, Copy)]
+enum SnapshotConsHead {
+    Word(ExecutionWord),
+    #[cfg(feature = "snapshot-association-tail")]
+    Association {
+        key: ExecutionWord,
+        value: ExecutionWord,
+    },
+}
+
 enum PersistentMapSnapshotBuildRole {
     Association {
         key: PersistentMapPairBuildRoot,
@@ -11226,15 +11238,15 @@ impl RegionSetOwner {
         Ok((bit_len, descriptor))
     }
 
-    /// Append one cons into vacant young capacity, from geometry the caller
-    /// qualified for this exact owner.
+    /// Append a cons and, for an inline association, its tuple head into
+    /// vacant young capacity qualified for this exact owner.
     ///
-    /// Returns the new cell and the descriptor it published, or `None` when
-    /// the cell does not fit. A miss changes nothing.
+    /// Returns the new cell and the descriptor it published. A capacity or
+    /// geometry miss changes nothing, including the complete association tail.
     fn append_cons_in_geometry(
         &mut self,
         geometry: &SegmentGeometry,
-        head: ExecutionWord,
+        head: SnapshotConsHead,
         tail: ExecutionWord,
     ) -> Option<(ExecutionWord, CanonicalDescriptor)> {
         let core = self.core.as_mut()?;
@@ -11243,36 +11255,73 @@ impl RegionSetOwner {
         if descriptor != geometry.descriptor {
             return None;
         }
-        let next_len = descriptor.young_len.checked_add(2)?;
-        if next_len > descriptor.young_capacity
-            || core.young.start(descriptor.young_len).ok()?.shape != DirectStartShape::Vacant
-            || core.young.start(descriptor.young_len + 1).ok()?.shape != DirectStartShape::Vacant
-        {
+        let cons_offset = match head {
+            SnapshotConsHead::Word(_) => 0,
+            #[cfg(feature = "snapshot-association-tail")]
+            SnapshotConsHead::Association { .. } => 3,
+        };
+        let words = cons_offset + 2;
+        let next_len = descriptor.young_len.checked_add(words)?;
+        if next_len > descriptor.young_capacity {
             return None;
         }
-        let pointer = core.young.pointer(descriptor.young_len).ok()?;
+        for offset in 0..words {
+            if core.young.start(descriptor.young_len + offset).ok()?.shape
+                != DirectStartShape::Vacant
+            {
+                return None;
+            }
+        }
+        let pointer = core
+            .young
+            .pointer(descriptor.young_len + cons_offset)
+            .ok()?;
         let result = ExecutionWord::direct(pointer, DirectKind::Cons).ok()?;
+        let mut initialized = [ObjectStorageWord::from_raw(0); 5];
+        match head {
+            SnapshotConsHead::Word(head) => {
+                initialized[0] = ObjectStorageWord::execution(head);
+                initialized[1] = ObjectStorageWord::execution(tail);
+            }
+            #[cfg(feature = "snapshot-association-tail")]
+            SnapshotConsHead::Association { key, value } => {
+                let tuple = ExecutionWord::direct(
+                    core.young.pointer(descriptor.young_len).ok()?,
+                    DirectKind::Boxed,
+                )
+                .ok()?;
+                initialized = [
+                    ObjectStorageWord::header(ObjectKind::Tuple, 2).ok()?,
+                    ObjectStorageWord::execution(key),
+                    ObjectStorageWord::execution(value),
+                    ObjectStorageWord::execution(tuple),
+                    ObjectStorageWord::execution(tail),
+                ];
+            }
+        }
+        // All slots, pointers, and values are prepared before the first write.
+        // The original initialized buffers stay in place. Publish the complete
+        // tuple-plus-cons (or single cons) live extent after all start metadata.
+        for (offset, word) in initialized[..words].iter().copied().enumerate() {
+            core.young.words[descriptor.young_len + offset] = word;
+            let shape = if offset == cons_offset {
+                DirectStartShape::Cons
+            } else if offset == 0 {
+                DirectStartShape::Boxed
+            } else {
+                DirectStartShape::Interior
+            };
+            core.young
+                .set_start(
+                    descriptor.young_len + offset,
+                    DirectStartMetadata::heap(shape),
+                )
+                .expect("the admitted snapshot tail remains in the original buffer");
+        }
         let published = CanonicalDescriptor {
             young_len: next_len,
             ..descriptor
         };
-        // Capacity and both vacant starts are qualified before the first
-        // write. The initialized buffers keep their original allocations;
-        // publishing the live extent last makes both fields visible together.
-        core.young.words[descriptor.young_len] = ObjectStorageWord::execution(head);
-        core.young.words[descriptor.young_len + 1] = ObjectStorageWord::execution(tail);
-        core.young
-            .set_start(
-                descriptor.young_len,
-                DirectStartMetadata::heap(DirectStartShape::Cons),
-            )
-            .expect("the admitted cons start remains in the original buffer");
-        core.young
-            .set_start(
-                descriptor.young_len + 1,
-                DirectStartMetadata::heap(DirectStartShape::Interior),
-            )
-            .expect("the admitted cons tail remains in the original buffer");
         core.descriptor = published;
         Some((result, published))
     }
@@ -11284,16 +11333,36 @@ impl RegionSetOwner {
         item: ExecutionWord,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Option<RegionSetTermBuildCommit> {
+        self.try_append_rooted_snapshot_head(
+            existing_roots,
+            accumulator_root_ordinal,
+            SnapshotConsHead::Word(item),
+            binary_vheap_base,
+        )
+    }
+
+    fn try_append_rooted_snapshot_head(
+        &mut self,
+        existing_roots: &[ExecutionWord],
+        accumulator_root_ordinal: usize,
+        head: SnapshotConsHead,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Option<RegionSetTermBuildCommit> {
         let accumulator = *existing_roots.get(accumulator_root_ordinal)?;
         let geometry = LiveB5Source::open_region_set_detach(self).ok()?.geometry();
-        let (result, _) = self.append_cons_in_geometry(&geometry, item, accumulator)?;
+        let (result, _) = self.append_cons_in_geometry(&geometry, head, accumulator)?;
+        let (constructed_objects, constructed_words) = match head {
+            SnapshotConsHead::Word(_) => (1, 2),
+            #[cfg(feature = "snapshot-association-tail")]
+            SnapshotConsHead::Association { .. } => (2, 5),
+        };
         Some(RegionSetTermBuildCommit {
             cohort_outputs: None,
             rewritten_existing_roots: None,
             exported_root: result,
-            constructed_objects: 1,
-            constructed_words: 2,
-            allocation_words: 2,
+            constructed_objects,
+            constructed_words,
+            allocation_words: constructed_words,
             fragment_words: 0,
             replacement_young_binary_words: binary_vheap_base.young_binary_words,
             replacement_old_binary_words: binary_vheap_base.old_binary_words,

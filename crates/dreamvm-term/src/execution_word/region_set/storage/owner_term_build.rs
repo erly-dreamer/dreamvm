@@ -647,10 +647,10 @@ impl RegionSetOwner {
                 PersistentMapSnapshotBuildRole::Root(finish_root(root)?)
             }
         };
-        // An inline key or value and the existing accumulator need only one
-        // direct cons. The published owner already contains every input root;
-        // a reserved young tail lets this step publish without relocating the
-        // complete B5 and rewriting unrelated roots for every association.
+        // Inline keys and values need one cons; an inline association adds
+        // its two-field tuple in the same tail transaction. The published
+        // owner already contains every retained input root. A fitting tail
+        // avoids relocating the complete B5 and rewriting unrelated roots.
         // Fault tests retain the full replacement route so their selected
         // precommit and retirement points stay observable.
         let append_allowed = {
@@ -663,16 +663,35 @@ impl RegionSetOwner {
                 true
             }
         };
-        if append_allowed
-            && let PersistentMapSnapshotBuildRole::Root(PersistentMapPairBuildRoot::Inline(item)) =
-                &build_role
-            && let Some(commit) = self.try_append_rooted_snapshot_cons(
-                &existing_roots,
-                accumulator_root_ordinal,
-                *item,
-                binary_vheap_base,
-            )
-        {
+        let append = if append_allowed {
+            match &build_role {
+                PersistentMapSnapshotBuildRole::Root(PersistentMapPairBuildRoot::Inline(item)) => {
+                    self.try_append_rooted_snapshot_cons(
+                        &existing_roots,
+                        accumulator_root_ordinal,
+                        *item,
+                        binary_vheap_base,
+                    )
+                }
+                #[cfg(feature = "snapshot-association-tail")]
+                PersistentMapSnapshotBuildRole::Association {
+                    key: PersistentMapPairBuildRoot::Inline(key),
+                    value: PersistentMapPairBuildRoot::Inline(value),
+                } => self.try_append_rooted_snapshot_head(
+                    &existing_roots,
+                    accumulator_root_ordinal,
+                    SnapshotConsHead::Association {
+                        key: *key,
+                        value: *value,
+                    },
+                    binary_vheap_base,
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(commit) = append {
             return Ok(RegionSetPersistentMapSnapshotStep::Advanced {
                 commit,
                 next_checkpoint: RegionSetPersistentMapSnapshotCheckpoint {

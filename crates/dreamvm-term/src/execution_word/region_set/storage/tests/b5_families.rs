@@ -2347,8 +2347,9 @@ fn persistent_map_snapshot_roles_preserve_large_representation_order_and_exact_e
         }
         assert_eq!(
             appended > 0,
-            role != RegionSetPersistentMapSnapshotRole::Association,
-            "inline key and value snapshots use reserved direct cons space"
+            role != RegionSetPersistentMapSnapshotRole::Association
+                || cfg!(feature = "snapshot-association-tail"),
+            "eligible inline snapshot roles use reserved direct tail space"
         );
 
         let end = owner
@@ -3449,4 +3450,269 @@ fn b5_borrowed_original_detach_keeps_provenance_and_occurrence_aliases() {
     drop(ordinary);
     drop(value);
     assert!(probe.upgrade().is_none());
+}
+
+#[cfg(feature = "snapshot-association-tail")]
+#[test]
+fn snapshot_association_tail_exact_fit_is_atomic_and_survives_collection() {
+    let domain = Domain::new();
+    for free_words in [4, 5, 8] {
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(2, 2 + free_words, DirectStartShape::Cons),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let retained = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        let before = owner_projection_state(&owner);
+        let commit = owner.try_append_rooted_snapshot_head(
+            &[retained],
+            0,
+            SnapshotConsHead::Association {
+                key: ExecutionWord::small(17).unwrap(),
+                value: ExecutionWord::small(23).unwrap(),
+            },
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 13,
+                old_binary_words: 19,
+            },
+        );
+        if free_words == 4 {
+            assert!(commit.is_none());
+            assert_eq!(owner_projection_state(&owner), before);
+            owner.close();
+            continue;
+        }
+        let commit = commit.expect("the whole five-word association fits");
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert_eq!(
+            (
+                commit.constructed_objects,
+                commit.constructed_words,
+                commit.allocation_words
+            ),
+            (2, 5, 5)
+        );
+        assert_eq!(
+            (
+                commit.replacement_young_binary_words,
+                commit.replacement_old_binary_words
+            ),
+            (13, 19)
+        );
+        assert_eq!(
+            owner_projection_state(&owner).base_address,
+            before.base_address
+        );
+        assert_eq!(owner.young_word_len(), 7);
+        let mut cursor = commit.exported_root;
+        let mut tuple = ExecutionWord::nil();
+        assert_eq!(
+            owner
+                .project_owner_list_cell_into(&mut cursor, &mut tuple)
+                .unwrap(),
+            RegionSetResidentListCell::Cons
+        );
+        assert_eq!(cursor, retained);
+        let collected = owner
+            .collect_stopped(Box::new([commit.exported_root, retained]))
+            .ok()
+            .unwrap();
+        let mut cursor = collected.roots[0];
+        let mut tuple = ExecutionWord::nil();
+        assert_eq!(
+            collected
+                .owner
+                .project_owner_list_cell_into(&mut cursor, &mut tuple)
+                .unwrap(),
+            RegionSetResidentListCell::Cons
+        );
+        assert_eq!(cursor, collected.roots[1]);
+        collected
+            .owner
+            .with_owner_term_ref(tuple, |tuple| {
+                assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
+                assert_eq!(
+                    tuple.with_tuple_element(0, |key| key.as_small()).unwrap(),
+                    Some(Some(17))
+                );
+                assert_eq!(
+                    tuple
+                        .with_tuple_element(1, |value| value.as_small())
+                        .unwrap(),
+                    Some(Some(23))
+                );
+            })
+            .unwrap();
+        collected.owner.close();
+    }
+}
+
+#[cfg(feature = "snapshot-association-tail")]
+#[test]
+fn snapshot_association_step_preserves_fallback_fault_and_complete_roots() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    for (free_words, compound, inject_fault) in [
+        (4, false, false),
+        (5, false, false),
+        (8, false, false),
+        (8, true, false),
+        (8, false, true),
+    ] {
+        let value = if compound {
+            fragments.tuple_root(&[77]).0
+        } else {
+            persistent_small(77)
+        };
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                vec![(persistent_small(7), value)],
+            )
+            .unwrap(),
+        );
+        let mut input = hamt_only_input(&store, 1, 4);
+        input.young = direct_input_with_capacity(2, 2 + free_words, DirectStartShape::Cons);
+        let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
+        let retained = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        let mut roots: Box<[ExecutionWord]> =
+            Box::new([external_word(1), ExecutionWord::nil(), retained]);
+        let before = owner_projection_state(&owner);
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 13,
+            old_binary_words: 19,
+        };
+        if inject_fault {
+            let refused = owner.install_persistent_map_snapshot_step_with_fault(
+                &domain.lease,
+                roots.clone(),
+                0,
+                1,
+                RegionSetPersistentMapSnapshotCheckpoint::initial(),
+                RegionSetPersistentMapSnapshotDirection::Forward,
+                RegionSetPersistentMapSnapshotRole::Association,
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                base,
+                FragmentHeapCopyFaultPoint::BeforeSwap,
+            );
+            assert!(
+                refused.is_err(),
+                "fault selection must retain replacement coverage"
+            );
+            assert_eq!(owner_projection_state(&owner), before);
+        }
+        let step = owner
+            .install_persistent_map_snapshot_step(
+                &domain.lease,
+                roots.clone(),
+                0,
+                1,
+                RegionSetPersistentMapSnapshotCheckpoint::initial(),
+                RegionSetPersistentMapSnapshotDirection::Forward,
+                RegionSetPersistentMapSnapshotRole::Association,
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                base,
+            )
+            .unwrap();
+        let RegionSetPersistentMapSnapshotStep::Advanced {
+            commit,
+            next_checkpoint,
+            has_more,
+        } = step
+        else {
+            panic!("the one-entry Store advances")
+        };
+        assert!(!has_more);
+        assert_eq!(
+            (commit.constructed_objects, commit.constructed_words),
+            (2, 5)
+        );
+        assert_eq!(
+            (
+                commit.replacement_young_binary_words,
+                commit.replacement_old_binary_words
+            ),
+            (13, 19)
+        );
+        let appended = commit.rewritten_existing_roots.is_none();
+        assert_eq!(appended, free_words >= 5 && !compound);
+        if appended {
+            assert_eq!(
+                owner_projection_state(&owner).base_address,
+                before.base_address
+            );
+            assert_eq!(roots[2], retained);
+        }
+        if let Some(rewritten) = commit.rewritten_existing_roots {
+            roots = rewritten;
+        }
+        roots[1] = commit.exported_root;
+        let mut retained_cursor = roots[2];
+        let mut retained_head = ExecutionWord::non_value();
+        assert_eq!(
+            owner
+                .project_owner_list_cell_into(&mut retained_cursor, &mut retained_head)
+                .unwrap(),
+            RegionSetResidentListCell::Cons
+        );
+        assert_eq!(retained_head, ExecutionWord::nil());
+        assert_eq!(retained_cursor, ExecutionWord::nil());
+        let mut cursor = roots[1];
+        let mut tuple = ExecutionWord::nil();
+        assert_eq!(
+            owner
+                .project_owner_list_cell_into(&mut cursor, &mut tuple)
+                .unwrap(),
+            RegionSetResidentListCell::Cons
+        );
+        assert_eq!(cursor, ExecutionWord::nil());
+        owner
+            .with_owner_term_ref(tuple, |tuple| {
+                assert_eq!(
+                    tuple.with_tuple_element(0, |key| key.as_small()).unwrap(),
+                    Some(Some(7))
+                );
+                tuple
+                    .with_tuple_element(1, |value| {
+                        if compound {
+                            assert_eq!(
+                                value
+                                    .with_tuple_element(0, |value| value.as_small())
+                                    .unwrap(),
+                                Some(Some(77))
+                            );
+                        } else {
+                            assert_eq!(value.as_small(), Some(77));
+                        }
+                    })
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        let end = owner
+            .install_persistent_map_snapshot_step(
+                &domain.lease,
+                roots,
+                0,
+                1,
+                next_checkpoint,
+                RegionSetPersistentMapSnapshotDirection::Forward,
+                RegionSetPersistentMapSnapshotRole::Association,
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                base,
+            )
+            .unwrap();
+        assert!(matches!(end, RegionSetPersistentMapSnapshotStep::End));
+        owner.close();
+    }
 }
