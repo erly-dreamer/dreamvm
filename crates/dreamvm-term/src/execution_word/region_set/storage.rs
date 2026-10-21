@@ -1063,22 +1063,28 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
         Ok(definition)
     }
 
-    fn validate_fields(&self, field_count: usize) -> Result<(), ()> {
-        let mut previous = None;
-        for index in 0..field_count {
-            let key = self.atom(5 + index)?;
-            if previous.is_some_and(|previous| previous > key.index()) {
-                return Err(());
+    fn validate_fields(&self, field_count: usize) -> Result<(), RegionSetTermBuildRejection> {
+        let mut seen = Vec::<u8>::new();
+        seen.try_reserve_exact(field_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        seen.resize(field_count, 0);
+        let mut validate = || -> Result<(), ()> {
+            let mut previous = None;
+            for index in 0..field_count {
+                let key = self.atom(5 + index)?;
+                if previous.is_some_and(|previous| previous > key.index()) {
+                    return Err(());
+                }
+                previous = Some(key.index());
+                let ordinal = self.value_index(index).ok_or(())?;
+                if ordinal >= field_count || seen[ordinal] != 0 {
+                    return Err(());
+                }
+                seen[ordinal] = 1;
             }
-            previous = Some(key.index());
-            let ordinal = self.value_index(index).ok_or(())?;
-            if ordinal >= field_count
-                || (0..index).any(|earlier| self.value_index(earlier) == Some(ordinal))
-            {
-                return Err(());
-            }
-        }
-        Ok(())
+            Ok(())
+        };
+        validate().map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)
     }
 
     fn tuple_coordinate(&self, word: ExecutionWord) -> Result<(DirectSpace, usize), ()> {
@@ -16126,9 +16132,7 @@ fn initialize_term_build_native_record(
         fields.len(),
     )
     .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-    definition
-        .validate_fields(fields.len())
-        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    definition.validate_fields(fields.len())?;
     if definition.module() != &resolve_term_build_atom(plan, module)?
         || definition.name() != &resolve_term_build_atom(plan, name)?
         || definition.is_exported() != is_exported

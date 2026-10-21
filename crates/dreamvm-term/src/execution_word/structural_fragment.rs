@@ -1377,6 +1377,7 @@ fn native_record_shape_layout(
 
 fn validate_native_record_definition<'words>(
     payload: &[FragmentStorageWord],
+    seen: &mut [u8],
     tuple: impl Fn(FragmentStorageWord) -> Option<&'words [FragmentStorageWord]>,
 ) -> Option<()> {
     let fields = tuple(*payload.first()?)?;
@@ -1409,9 +1410,10 @@ fn validate_native_record_definition<'words>(
             return None;
         };
         let ordinal = usize::try_from(ordinal).ok()?;
-        if ordinal >= count || order[..index].iter().any(|earlier| {
-            matches!(earlier.decode(), Ok(DecodedFragmentStorageWord::Small(value)) if usize::try_from(value) == Ok(ordinal))
-        }) { return None; }
+        if ordinal >= count || seen[ordinal] != 0 {
+            return None;
+        }
+        seen[ordinal] = 1;
     }
     Some(())
 }
@@ -2785,6 +2787,7 @@ struct TemporaryUsage {
     object_metadata: u64,
     segment_extents: u64,
     adjacency: u64,
+    native_order: u64,
     root_targets: u64,
     colors: u64,
     worklist: u64,
@@ -2817,6 +2820,7 @@ impl TemporaryUsage {
             self.object_metadata,
             self.segment_extents,
             self.adjacency,
+            self.native_order,
             self.root_targets,
             self.colors,
             self.worklist,
@@ -2838,6 +2842,7 @@ impl TemporaryUsage {
             self.start_lookup,
             self.object_metadata,
             self.segment_extents,
+            self.native_order,
             self.root_targets,
         ]
         .into_iter()
@@ -3770,6 +3775,7 @@ fn scan_all_fields(
     }
     // General term scanning diagnoses unknown atoms and invalid edges first.
     // Only then qualify the private definition graph of each native instance.
+    let mut seen = Vec::<u8>::new();
     for object in objects
         .iter()
         .copied()
@@ -3780,29 +3786,43 @@ fn scan_all_fields(
             .field_start
             .checked_add(object.field_count)
             .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-        validate_native_record_definition(&segment.words[object.field_start..field_end], |word| {
-            let DecodedFragmentStorageWord::Local(reference) = word.decode().ok()? else {
-                return None;
-            };
-            let target = resolve_target(
-                indexed_segments,
-                start_lookup,
-                objects,
-                reference.segment().get(),
-                reference.word_offset().get(),
-                FragmentRootShape::Boxed,
-            )?;
-            let target = objects.get(target)?;
-            if target.shape != FragmentObjectShape::Tuple {
-                return None;
-            }
-            segments
-                .get(target.segment_index)?
-                .words
-                .get(target.field_start..target.field_start.checked_add(target.field_count)?)
-        })
+        let count = object
+            .field_count
+            .checked_sub(1)
+            .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+        seen.clear();
+        reserve_exact(&mut seen, count)?;
+        seen.resize(count, 0);
+        temporary.native_order = requested_bytes::<u8>(seen.capacity())?;
+        temporary.observe(report)?;
+        validate_native_record_definition(
+            &segment.words[object.field_start..field_end],
+            &mut seen,
+            |word| {
+                let DecodedFragmentStorageWord::Local(reference) = word.decode().ok()? else {
+                    return None;
+                };
+                let target = resolve_target(
+                    indexed_segments,
+                    start_lookup,
+                    objects,
+                    reference.segment().get(),
+                    reference.word_offset().get(),
+                    FragmentRootShape::Boxed,
+                )?;
+                let target = objects.get(target)?;
+                if target.shape != FragmentObjectShape::Tuple {
+                    return None;
+                }
+                segments
+                    .get(target.segment_index)?
+                    .words
+                    .get(target.field_start..target.field_start.checked_add(target.field_count)?)
+            },
+        )
         .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
     }
+    temporary.native_order = 0;
     Ok(())
 }
 
@@ -4962,6 +4982,32 @@ mod tests {
             projection.value(1).unwrap().decode().unwrap(),
             DecodedFragmentStorageWord::Atom(value_atom)
         );
+    }
+
+    #[test]
+    fn native_record_scanner_validates_large_permutations_and_boundary_ordinals() {
+        const COUNT: usize = 8192;
+        let proof = super::super::execution_word_proof();
+        let module = registered_atom("native_permutation_module");
+        let name = registered_atom("native_permutation_name");
+        let field = registered_atom("native_permutation_field");
+        let fields = vec![(field, proof.fragment_nil()); COUNT];
+        let make = || {
+            let mut candidate = native_record_candidate(&proof, module, name, false, &fields);
+            for index in 0..COUNT {
+                candidate.segments[0].words[COUNT + 3 + index] =
+                    proof.fragment_small((COUNT - 1 - index) as i64).unwrap();
+            }
+            candidate
+        };
+        make().seal().unwrap();
+        // The final slot normally contains zero; duplicate one, upper bound,
+        // and negative ordinals must all reject without publishing a fragment.
+        for ordinal in [1, COUNT as i64, -1] {
+            let mut malformed = make();
+            malformed.segments[0].words[2 * COUNT + 2] = proof.fragment_small(ordinal).unwrap();
+            assert_rejection(malformed, StructuralFragmentSealRejection::MalformedWord);
+        }
     }
 
     #[test]

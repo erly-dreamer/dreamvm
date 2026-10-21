@@ -338,6 +338,63 @@ fn native_record_term_build_publishes_metadata_and_fields_together() {
     owner.close();
 }
 
+#[test]
+fn native_record_resident_definition_validates_large_permutations_and_boundaries() {
+    const COUNT: usize = 8192;
+    let domain = Domain::new();
+    for final_ordinal in [0, 1, COUNT as i64, -1] {
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let mut order = Vec::new();
+            for index in 0..COUNT {
+                let ordinal = if index + 1 == COUNT {
+                    final_ordinal
+                } else {
+                    (COUNT - 1 - index) as i64
+                };
+                order.push(builder.small(ordinal)?);
+            }
+            let order = builder.tuple(&order)?;
+            let hash = builder.small(0)?;
+            let module = builder.atom(Atom::known("resident_permutation_module"))?;
+            let name = builder.atom(Atom::known("resident_permutation_name"))?;
+            let exported = builder.atom(Atom::known("false"))?;
+            let key = builder.atom(Atom::known("resident_permutation_field"))?;
+            let mut definition = vec![order, hash, module, name, exported];
+            definition.resize(COUNT + 5, key);
+            let definition = builder.tuple(&definition)?;
+            builder.select_result(definition)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let root = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        let source = LiveB5Source::open(&owner).unwrap();
+        let definition = ResidentNativeRecordDefinition::new(
+            NativeRecordDefinitionSource::Live(&source),
+            root,
+            COUNT,
+        )
+        .unwrap();
+        assert_eq!(
+            definition.validate_fields(COUNT).is_ok(),
+            final_ordinal == 0
+        );
+        owner.close();
+    }
+}
+
 fn native_record_definition_graph_words(field_count: usize) -> (u64, usize) {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
