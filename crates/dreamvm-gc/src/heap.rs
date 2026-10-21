@@ -442,7 +442,7 @@ pub(crate) struct ProcessHeapPolicy {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: [(); 112] = [(); core::mem::size_of::<ProcessHeap>()];
+const _: [(); 128] = [(); core::mem::size_of::<ProcessHeap>()];
 
 /// Inert custody of the exact heap admitted for a complete resident handoff.
 ///
