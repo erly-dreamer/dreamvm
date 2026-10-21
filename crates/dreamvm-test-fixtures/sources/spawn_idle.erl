@@ -31,11 +31,18 @@
 %%     Emit bounded progress and read one 12-digit authorization count from the
 %%     named FIFO before each chunk. ControlPath is a charlist.
 %%
+%%   spawn_idle:run_chunked(Target, ChunkSize, ControlPath, HoldMs, Mode)
+%%     The same protocol with Mode=floats (256 floats) or mixed (64 tuples
+%%     holding floats, bignums, references and lists). Each worker constructs
+%%     its own payload from its population ordinal, performs a full GC and
+%%     answers a payload hash probe before its final waiting-status check.
+%%
 %% N >= 0; HoldMs >= 0.  N=0 provides the baseline (VM floor with no
 %% idle workers).
 
 -module(spawn_idle).
--export([run/1, run/2, run_chunked/4, idle_worker/1, idle_park/0]).
+-export([run/1, run/2, run_chunked/4, run_chunked/5,
+         idle_worker/1, idle_park/0, payload_worker/3]).
 
 run(N) ->
     run(N, 3000).
@@ -63,6 +70,23 @@ run_chunked(Target, ChunkSize, ControlPath, HoldMs)
     ok = prim_file:close(Control),
     Result.
 
+run_chunked(Target, ChunkSize, ControlPath, HoldMs, Mode)
+  when Target >= 0, ChunkSize > 0, is_list(ControlPath), HoldMs >= 0,
+       (Mode =:= floats orelse Mode =:= mixed) ->
+    emit_progress(Target, 0),
+    {ok, Control} = prim_file:open(ControlPath, [read, raw, binary]),
+    emit_progress(Target, 0),
+    Result = case Target of
+        0 ->
+            0 = read_authorization(Control, ChunkSize),
+            emit_progress(Target, 0),
+            hold(Target, HoldMs);
+        _ ->
+            payload_chunk_loop(Target, ChunkSize, 0, Control, HoldMs, Mode)
+    end,
+    ok = prim_file:close(Control),
+    Result.
+
 chunk_loop(Target, ChunkSize, Spawned, Control, HoldMs) ->
     Authorized = read_authorization(Control, ChunkSize),
     Remaining = Target - Spawned,
@@ -76,6 +100,21 @@ chunk_loop(Target, ChunkSize, Spawned, Control, HoldMs) ->
         _ ->
             emit_progress(Target, Next),
             chunk_loop(Target, ChunkSize, Next, Control, HoldMs)
+    end.
+
+payload_chunk_loop(Target, ChunkSize, Spawned, Control, HoldMs, Mode) ->
+    Authorized = read_authorization(Control, ChunkSize),
+    Remaining = Target - Spawned,
+    ThisChunk = erlang:min(Authorized, Remaining),
+    spawn_payload_ready(ThisChunk, Mode, Spawned + 1),
+    Next = Spawned + ThisChunk,
+    case Next of
+        Target ->
+            emit_progress(Target, Next),
+            hold(Target, HoldMs);
+        _ ->
+            emit_progress(Target, Next),
+            payload_chunk_loop(Target, ChunkSize, Next, Control, HoldMs, Mode)
     end.
 
 read_authorization(Control, ChunkSize) ->
@@ -128,3 +167,53 @@ idle_worker(Parent) ->
 
 idle_park() ->
     receive after infinity -> ok end.
+
+%% Payloads are built inside each worker, never sent from a parent or loaded
+%% as literals. The probe traverses the retained value after a receive, and
+%% the worker keeps that same value across subsequent receives. OTP's
+%% erlang:garbage_collect/0 requests a major collection before readiness.
+spawn_payload_ready(0, _Mode, _Seed) ->
+    ok;
+spawn_payload_ready(N, Mode, Seed) when N > 0 ->
+    Pid = spawn(spawn_idle, payload_worker, [self(), Mode, Seed]),
+    receive dreamvm_process_density_worker_ready -> ok end,
+    ok = wait_until_waiting(Pid, 2000),
+    Pid ! {probe, self()},
+    ExpectedLength = case Mode of floats -> 256; mixed -> 64 end,
+    receive
+        {dreamvm_process_density_payload, Pid, ExpectedLength, Digest}
+          when is_integer(Digest), Digest >= 0 -> ok
+    end,
+    ok = wait_until_waiting(Pid, 2000),
+    spawn_payload_ready(N - 1, Mode, Seed + 1).
+
+payload_worker(Parent, Mode, Seed) ->
+    Payload = case Mode of
+        floats -> float_payload(256, Seed, []);
+        mixed -> mixed_payload(64, Seed, [])
+    end,
+    true = erlang:garbage_collect(),
+    Parent ! dreamvm_process_density_worker_ready,
+    payload_park(Payload).
+
+float_payload(0, _Seed, Acc) ->
+    Acc;
+float_payload(N, Seed, Acc) ->
+    Value = (Seed * 257 + N) / 3,
+    float_payload(N - 1, Seed, [Value | Acc]).
+
+mixed_payload(0, _Seed, Acc) ->
+    Acc;
+mixed_payload(N, Seed, Acc) ->
+    Value = {Seed + N, (Seed * 65 + N) / 3,
+             (Seed bsl 64) + N, make_ref(), [Seed, N]},
+    mixed_payload(N - 1, Seed, [Value | Acc]).
+
+payload_park(Payload) ->
+    receive
+        {probe, From} ->
+            From ! {dreamvm_process_density_payload, self(),
+                    length(Payload), erlang:phash2(Payload)},
+            true = erlang:garbage_collect(),
+            payload_park(Payload)
+    end.

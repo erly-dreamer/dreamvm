@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure idle BEAM process density in DREAM and the pinned OTP runtime."""
+"""Measure BEAM process density, with optional retained payloads, in DREAM and OTP."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ MARKER = re.compile(
     rb"([0-9]+),([0-9]+)\}$"
 )
 METRICS = ("pss_kib", "rss_kib", "private_kib", "anonymous_kib", "hwm_kib")
+PAYLOAD_ENTRY_COUNTS = {"empty": 0, "floats": 256, "mixed": 64}
 STATUS_REQUIRED_FIELDS = ("VmRSS", "VmHWM", "RssAnon")
 STATUS_OPTIONAL_FIELDS = (
     "VmPeak",
@@ -1546,6 +1547,7 @@ def subject_commands(
     chunk_processes: int,
     control_path: pathlib.Path,
     hold_ms: int,
+    payload_mode: str = "empty",
 ) -> dict[str, list[str]]:
     fixture_charlist = (
         "[" + ",".join(str(byte) for byte in os.fsencode(FIXTURE.with_suffix(""))) + "]"
@@ -1553,16 +1555,20 @@ def subject_commands(
     control_charlist = (
         "[" + ",".join(str(byte) for byte in os.fsencode(control_path)) + "]"
     )
+    payload_arguments = [] if payload_mode == "empty" else [payload_mode]
+    payload_suffix = "" if payload_mode == "empty" else f",{payload_mode}"
+    arity = 4 if payload_mode == "empty" else 5
     return {
         "dream": [
             os.fspath(dream),
             "run",
             os.fspath(FIXTURE),
-            "spawn_idle:run_chunked/4",
+            f"spawn_idle:run_chunked/{arity}",
             str(count),
             str(chunk_processes),
             control_charlist,
             str(hold_ms),
+            *payload_arguments,
         ],
         "otp": [
             os.fspath(erl),
@@ -1574,7 +1580,7 @@ def subject_commands(
             "-eval",
             f"{{module,spawn_idle}}=code:load_abs({fixture_charlist}),"
             f"spawn_idle:run_chunked({count},{chunk_processes},"
-            f"{control_charlist},{hold_ms}),halt().",
+            f"{control_charlist},{hold_ms}{payload_suffix}),halt().",
         ],
     }
 
@@ -1823,6 +1829,12 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--counts", type=parse_counts, default=parse_counts("10000,100000")
     )
+    parser.add_argument(
+        "--payload",
+        choices=tuple(PAYLOAD_ENTRY_COUNTS),
+        default="empty",
+        help="retained worker payload: empty, 256 floats, or 64 mixed tuples",
+    )
     parser.add_argument("--repetitions", type=positive_integer, default=3)
     parser.add_argument(
         "--readiness-timeout-seconds", type=positive_integer, default=300
@@ -1977,6 +1989,8 @@ def packet_document(
         "provenance": provenance,
         "configuration": {
             "counts": list(args.counts),
+            "payload_mode": args.payload,
+            "payload_entries_per_worker": PAYLOAD_ENTRY_COUNTS[args.payload],
             "repetitions": args.repetitions,
             "readiness_timeout_seconds": args.readiness_timeout_seconds,
             "global_timeout_seconds": args.global_timeout_seconds,
@@ -2125,6 +2139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 args.chunk_processes,
                                 control_path,
                                 args.hold_ms,
+                                args.payload,
                             )[runtime]
                             measurement = measure_population(
                                 runtime,

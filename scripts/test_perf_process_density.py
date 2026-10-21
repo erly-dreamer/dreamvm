@@ -89,6 +89,34 @@ class PerfProcessDensityTest(unittest.TestCase):
         with self.assertRaises(Exception):
             HARNESS.parse_counts("10,-1")
 
+    def test_payload_commands_preserve_default_and_match_both_runtimes(self) -> None:
+        inputs = (
+            pathlib.Path("/dream"), pathlib.Path("/erl"), 10, 4,
+            pathlib.Path("c"), 20,
+        )
+        empty = HARNESS.subject_commands(*inputs)
+        self.assertEqual(
+            empty["dream"][3:],
+            ["spawn_idle:run_chunked/4", "10", "4", "[99]", "20"],
+        )
+        self.assertTrue(
+            empty["otp"][-1].endswith("spawn_idle:run_chunked(10,4,[99],20),halt().")
+        )
+        self.assertEqual(HARNESS.arguments([]).payload, "empty")
+        for mode in ("floats", "mixed"):
+            with self.subTest(mode=mode):
+                commands = HARNESS.subject_commands(*inputs, payload_mode=mode)
+                self.assertEqual(
+                    commands["dream"][3:],
+                    ["spawn_idle:run_chunked/5", "10", "4", "[99]", "20", mode],
+                )
+                self.assertEqual(commands["otp"][:-1], empty["otp"][:-1])
+                self.assertTrue(
+                    commands["otp"][-1].endswith(
+                        f"spawn_idle:run_chunked(10,4,[99],20,{mode}),halt()."
+                    )
+                )
+
     def test_marker_parser_requires_exact_progress_and_topology(self) -> None:
         self.assertEqual(
             HARNESS.marker_from_line(b"{dreamvm_process_density_ready,10,4,17,1,1}\n"),
@@ -515,11 +543,18 @@ class PerfProcessDensityTest(unittest.TestCase):
         self.assertIn("erlang:system_info(schedulers_online)", executable)
         self.assertIn("Parent ! dreamvm_process_density_worker_ready", executable)
         self.assertIn("idle_park().", executable)
-        self.assertEqual(executable.count("prim_file:close(Control)"), 1)
-        self.assertLess(
-            executable.index("Result = case Target"),
-            executable.index("prim_file:close(Control)"),
-        )
+        empty_entry = executable.split(
+            "run_chunked(Target, ChunkSize, ControlPath, HoldMs)\n", 1
+        )[1].split("run_chunked(Target, ChunkSize, ControlPath, HoldMs, Mode)", 1)[0]
+        payload_entry = executable.split(
+            "run_chunked(Target, ChunkSize, ControlPath, HoldMs, Mode)\n", 1
+        )[1].split("chunk_loop(Target, ChunkSize, Spawned", 1)[0]
+        for entry in (empty_entry, payload_entry):
+            self.assertEqual(entry.count("prim_file:close(Control)"), 1)
+            self.assertLess(
+                entry.index("Result = case Target"),
+                entry.index("prim_file:close(Control)"),
+            )
 
 
 if __name__ == "__main__":
