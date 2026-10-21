@@ -372,19 +372,32 @@ work. Ordinary roots precede unread roots. Finish/retry revalidates source
 identity and quiescence and consumes this same state without rediscovery.
 No whole-Store census or second address registry supplies these operations.
 
-The stable core owns one retention chain of original promoted-node Arcs.
-Fallible chunk preparation selects newly promoted handles from those memo
-rows. Commit prepends the initialized chunk and applies planned ages before
-young source retirement; Minor never scans, grows or copies earlier chunks.
-Refusal retires only candidates/clones and retains source ages, custody and
-deferred trace. This prevents a dead young head or rope from last-dropping an
-Old interior. Custody consumes no packed slots and is neither roots nor
-lookup/topology authority. Whole-owner transactions carry it on growth,
-refusal and transfer. Full, release and exit detach it in O(1) and drain it
-iteratively under contained retirement after loans, before release
-acknowledgement. Literal anchors keep each referenced area cohort Old with
-its Old node. Young dead-slot reclamation is separate, explicit work; hidden
-all-cold retirement prevalidation is forbidden during Minor.
+The stable core owns one custody chain retaining every actual published Old
+owned node Arc, including zero-charge ropes. This covers every first-Old
+producer, both Minor promotion and post-Major literal copy/release directly
+into Old. Fallible chunk preparation selects the memo rows' actual output
+handles after forwarding; a source handle cannot retain a distinct rewritten
+destination. Immutable original literal Arcs cannot substitute for those
+owned results. Minor selects only newly Old outputs and carries earlier
+chunks without scanning, growing or copying them. Its stopped publication
+links the chunk with roots and ages before source retirement.
+
+Full/Hibernate prepare a replacement chain from their output ages, normally
+empty because ordinary results are Survivor. Literal copy/release prepares
+custody for every actual Old destination even below a Survivor parent. Each
+replacement publishes destination custody, roots, ages and stocks together
+before source topology/chain retirement. Refusal retains source roots, ages,
+chain, stocks and deferred/pending work and retires only candidates. Growth
+and transfer carry unchanged custody when node identities stay unchanged;
+terminal replacement/exit detaches it without a live destination. Detached
+source chunks drain iteratively under contained retirement after loans, as
+do source visit rows, before release acknowledgement. This prevents a dead
+young head or rope from last-dropping an Old interior, including after
+literal release. Custody consumes no packed slots and is neither roots nor
+lookup/topology authority. Literal anchors keep each referenced area cohort
+Old with its Old node; released-area anchors cannot remain in the result.
+Young dead-slot reclamation is separate, explicit work; hidden all-cold
+retirement prevalidation is forbidden during Minor.
 
 Source-qualified Fragment heads stay distinct from semantic Store overrides.
 Module exact-pair/lineage construction and original manifest ownership prove

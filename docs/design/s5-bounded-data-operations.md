@@ -1012,14 +1012,14 @@ prepare (fallible, no mutation):
     trace ordinary roots, then exclusive off-heap unread roots
     validate every young field and prepare rewritten roots and cold children
     assign promoted objects to the old tail and fresh objects to new young
-    prepare a chunk retaining each promoted owned HAMT node once
+    prepare custody for each actual Old HAMT output not already retained
     place exclusive unread objects after the new young high-water mark
 commit (infallible):
     initialize only the prepared old tail and its start bytes
-    install prepared young cold-child rewrites and slot-age changes
-    publish prepared HAMT ages and prepend its retained-Arc chunk
+    install prepared young cold-child rewrites
     extract dead young payloads into the admitted retirement cohort
-    publish new young storage, roots, initialized extents and geometry once
+    publish young storage, roots, extents, geometry and slot/node ages once,
+        with the prior custody chain and its prepared new chunk
     retire replaced young storage and dead payloads through normal retirement
 ```
 
@@ -1305,32 +1305,44 @@ and is not a retained address registry or a second topology.
 quiescent-root contract, then uses these rows for node forwarding, age changes
 and promotion selection. Its map-edge work dispatches through the proposed
 projection; word work keeps the same direct/young-slot forwarding state.
-Minor keeps original node Arcs and stable origin slots; Full/release use
-destination handles in the same memo with their
-allowed complete traversal and the source keys of 3.5.1. Do not restart map
-discovery or create a second rewrite memo. Deferred traces retain only owned
-handles and planning state, never borrowed node views; refusal leaves source
-metadata unchanged. Candidate output handles are cleared under contained
-cleanup before returning the source visit rows and deferred trace for retry.
+Minor preserves stable origin slots and can reuse original node Arcs. Each
+row nevertheless records the actual output handle, including a new Arc if
+forwarding rewrites the node. Full/release use destination handles in the
+same memo with their allowed complete traversal and the source keys of
+3.5.1. The current `rewrite_hamt_*` functions allocate distinct destination
+Arcs; source handles cannot retain those results. Do not restart map discovery
+or create a second rewrite memo. Deferred traces retain only owned handles
+and planning state, never borrowed node views; refusal leaves source metadata
+unchanged. Candidate output handles are cleared under contained cleanup
+before returning the source visit rows and deferred trace for retry.
 
-The stable boxed core retains one private chain of promoted-node chunks.
-Fallible preparation takes each row whose planned age becomes Old once,
-including zero-charge rope nodes, and clones its original owning handle into
-an initialized allocator-aware slice. The existing safe BuildVec/exact-box
-primitives and `allocator_api2::Box::try_new_in` prepare the member storage
-and header with the process allocation origin. The new chunk has no previous
-link. Commit prepends it in O(1) and applies the planned node ages before any
-source young topology retires. Previous chunks are never traversed, grown,
-copied or replaced during Minor; empty promotion needs no chunk. Refusal
-retires only prepared candidate outputs/clones through contained cleanup,
-leaving source ages, old custody and geometry unchanged. The memo/workspace
-retires after commit or request abandonment, not as hidden work in a later
-Minor. Custody is neither roots nor a lookup index and consumes no packed
-slots; a private cold record per node would reduce admitted map limits.
+The stable boxed core retains one private Old-node custody chain. Every
+published Old owned node has its own exact owning handle in that chain,
+including heads, Entries and zero-charge rope nodes. This invariant applies
+to every first-Old producer: Minor promotion and copies placed directly into
+Old, including post-Major literal copy/release. Immutable original literal
+Arcs do not provide custody for newly owned destination nodes.
+
+After forwarding fills the visit rows, fallible chunk preparation clones each
+actual Old output handle once. Minor selects only its newly Old outputs;
+unchanged Old edges already have custody in the carried chain and stop before
+children. If a rewritten Young node has a new Old result Arc, select that
+result, not the row's original handle. The same memo preserves output sharing;
+no chain lookup, second discovery or registry performs this selection. The
+existing safe BuildVec/exact-box primitives and
+`allocator_api2::Box::try_new_in` prepare initialized members and the unlinked
+chunk header with the process allocation origin. An empty selection needs no
+chunk. Minor prepends it in O(1) with root/age publication, before any source
+topology retires. Previous chunks are never traversed, grown, copied or
+replaced during Minor. Refusal retires only candidate outputs/chunks through
+contained cleanup, leaving source roots, ages, custody and stocks unchanged.
+The workspace retires after commit or request abandonment, not as hidden work
+in a later Minor. Custody is neither roots nor a lookup index and consumes no
+packed slots; a private cold record per node would reduce admitted map limits.
 
 This custody closes the case where a fresh head is the sole parent of a
 promoted interior: a later young-head drop cannot become that Old node's last
-owner. Every promoted node kind has its own retained handle, so dropping a
+owner. Every Old owned node kind has its own retained handle, so dropping a
 young rope cannot cascade through an Old rope. Old origin slots retain their
 existing cold-owner custody. Semantic occupancy still follows actual node
 allocation and collection, never chunk membership or Rust last-drop events.
@@ -1342,21 +1354,33 @@ The chain lives inside the same core moved by every owner transaction.
 Current `storage.rs`, `owner_import.rs`, `owner_fragment.rs` and
 `owner_term_build.rs` repeatedly withdraw and restore only `.handle`; those
 paths must move the complete owner (3.4.7). Ordinary growth, refusal and
-transfer carry the chain unchanged. Full, Hibernate, literal release and exit
-detach it in O(1) only at successful publication/terminal retirement. An
-iterative contained drain takes each next link and advances its member cursor
-before destruction, after source loans end. It reuses the kernel's consuming
-visitor and the existing contained retirement policy; recursive linked-box
-Drop is insufficient. Refused Full/release retains the old chain and pending
-request. The current full-directory retirement prevalidation cannot be used
-by Minor. Young-directory reclamation separately visits dead young slots and
-retires their payloads; it is not survivor-only graph work.
+transfer carry the chain unchanged when they preserve node identities. A
+complete replacement prepares its destination chain from all actual Old
+result handles in the allowed full traversal. Ordinary Full/Hibernate results
+are Survivor and need an empty chain; subsequent literal copying into Old
+prepares new custody even when its parent remains Survivor. Literal release
+publishes that replacement chain with destination roots, ages and stocks
+before detaching source custody for retirement. No copied destination may
+rely on the source chain. Refused Full, Hibernate or release preserves source
+roots, ages, chain and any pending request. Terminal owner replacement/exit
+has no live destination and detaches all custody only after loans end.
+
+Successful replacement detaches the source chain in O(1). Its iterative
+contained drain takes each next link and advances its member cursor before
+destruction, after source loans end. It reuses the kernel's consuming visitor
+and the existing contained retirement policy; recursive linked-box Drop is
+insufficient. Source topology, chunks and visit rows retire before release
+acknowledgement. The current full-directory retirement prevalidation cannot
+be used by Minor. Young-directory reclamation separately visits dead young
+slots and retires their payloads; it is not survivor-only graph work.
 
 Each literal handle in an owned node carries its receiver-qualified area
 cohort anchor. Young marking keeps/ages the complete cohort without entering
 literal payloads, establishing Old node implies Old cohort. Holder lookup
-therefore sees areas retained by chunks. Full/release drains detached custody
-after loans and before release acknowledgement; no hidden area owner remains.
+therefore sees areas retained by chunks. Release results contain no anchor
+for the released area; other surviving literal edges retain their own aged
+cohorts. Draining source custody after loans leaves no hidden released-area
+owner at acknowledgement.
 Point publication and carrier commit retain the release-epoch gate. Full and
 literal release share one qualified topology/root forwarding authority across
 direct literal roots, grafted subtrees and all reachable map versions (3.5.1).
@@ -2095,12 +2119,17 @@ growth, post-peak shrink and repeated Minor with the same nonempty old block.
 Assert unchanged old allocations and zero old object-word and cold-child
 visits across preparation, commit and accounting. Count shallow start and
 slot-metadata checks separately, bounded by roots and young fields. Separately
-count young-index reclamation, prepared promoted-Arc retention and contained
+count young-index reclamation, prepared Old-result Arc retention and contained
 young retirement. Previous chunk links and members stay untouched by Minor;
 only the core's chain head changes in O(1). Retain a mature interior with only
-a fresh head, then kill that head. Cover
-zero-charge old rope branches, Full/refusal, owner transfer, literal release
-and exit, including chunk-allocation refusal and contained destructor panic.
+a fresh head, then kill that head. After Major, release a literal map beneath
+a Survivor parent, verify custody holds the actual copied Old node Arcs, then
+kill the parent and run Minor. No Old body or rope branch may be entered by
+young retirement. Exercise the same law when Minor forwarding creates a new
+Old result Arc. Cover zero-charge old ropes, Full/Hibernate replacement and
+refusal, owner transfer, literal release and exit. Refuse destination-chunk
+allocation and contain destructor panic; source roots/ages/chain survive
+refusal and release acknowledges only after source custody drains.
 Reject interior, vacant and wrong-kind old roots without mutation. Reject mismatched
 expected generations on binary-window and overlay coordinates that actually
 carry them; ordinary external root words carry no generation. Include
@@ -2217,8 +2246,15 @@ without landing the future physical representation or unused metadata.
 
 10. **refactor(dreamvm-gc)!: one OTP heap geometry model.** `OtpHeapGeometry`,
     every transition of 3.4.6, `gc_cost` with `adjust_size`, `process_info` and
-    trace readers; 3.4.7 sizing deletions. Lands before any physical change so
-    8.2 items 1 to 3 lock the geometry independently of storage. Files: gc
+    trace readers; 3.4.7 sizing deletions. Production cutover requires the
+    complete term ownership, routing and committed-stock producers of 3.4.6,
+    including shared map nodes/keys and copy/collection retirement. It lands
+    before physical preservation, coupled with or after the required literal
+    cuts below; no partial census supplies its inputs. Properties 8.2 items
+    1 to 3 lock geometry independently of physical capacity. Files: term
+    `otp_hamt.rs`, `persistent_map_store.rs`, `fragment_copy.rs`,
+    `region_set/storage.rs` and its `owner_*`, `direct_copy.rs` and
+    `collection.rs` children, plus the literal producers below; gc
     `heap.rs`, `heap/sizing.rs`, `heap/collection.rs`, `stats.rs`; process
     `process.rs` observation; sched `run_loop/mod.rs` minor/major selection
     and trace info (by range), `process_kernel/introspect.rs`.
