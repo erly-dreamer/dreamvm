@@ -1720,6 +1720,106 @@ fn b5_collection_faults_preserve_byte_exact_source_and_original_roots() {
 }
 
 #[test]
+fn collection_duplicate_root_inventory_preserves_modes_and_fault_rollback() {
+    let domain = Domain::new();
+    for mode in [
+        B5CollectionMode::Full,
+        B5CollectionMode::Hibernate,
+        B5CollectionMode::Minor,
+    ] {
+        for has_old in [false, true] {
+            for fault in [
+                None,
+                Some(RelocationFaultPoint::AfterRootRewrite(4096)),
+                Some(RelocationFaultPoint::AfterCandidateValidation),
+                Some(RelocationFaultPoint::BeforeSwap),
+            ] {
+                let mut young = direct_input(2, DirectStartShape::Cons);
+                young.words[0] = ObjectStorageWord::execution(ExecutionWord::small(41).unwrap());
+                let input = FreshB5Input {
+                    young,
+                    old: if has_old {
+                        direct_input(2, DirectStartShape::Cons)
+                    } else {
+                        FreshDirectInput::empty()
+                    },
+                    resident_descriptors: Box::new([]),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 0,
+                };
+                let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
+                let head = owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+                    .unwrap();
+                let scalar = ExecutionWord::small(-17).unwrap();
+                let roots = [head, scalar, head, ExecutionWord::nil()]
+                    .repeat(1024)
+                    .into_boxed_slice();
+                let original_roots = roots.clone();
+                let before = owner_projection_state(&owner);
+                let selector = fault.map_or_else(
+                    RelocationFaultSelector::default,
+                    RelocationFaultSelector::selected,
+                );
+                let result = owner.collect_stopped_inner(
+                    Some(&domain.lease),
+                    roots,
+                    mode,
+                    None,
+                    selector,
+                );
+                if let Some(fault) = fault {
+                    let failure = result.err().expect("selected collection boundary rejects");
+                    assert!(matches!(
+                        failure.rejection,
+                        B5RelocationRejection::Injected(observed) if observed == fault
+                    ));
+                    assert_eq!(failure.roots, original_roots);
+                    assert_eq!(owner_projection_state(&failure.owner), before);
+                    failure.owner.close();
+                    continue;
+                }
+                let success = result.ok().expect("duplicate inventory collects");
+                assert_eq!(success.roots.len(), original_roots.len());
+                assert_eq!(success.report.roots_rewritten, original_roots.len());
+                for chunk in success.roots.chunks_exact(4) {
+                    assert_eq!(
+                        chunk,
+                        &[success.roots[0], scalar, success.roots[0], ExecutionWord::nil()]
+                    );
+                }
+                let source = LiveB5Source::open(&success.owner).unwrap();
+                assert_eq!(source.descriptor.young_len, 2);
+                // Minor collection retains the unrooted old cons through its
+                // implicit suffix; full and hibernate discard it.
+                assert_eq!(
+                    source.descriptor.old_len,
+                    if mode == B5CollectionMode::Minor && has_old {
+                        2
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(
+                    source.word(DirectSpace::Young, 0).unwrap(),
+                    ObjectStorageWord::execution(ExecutionWord::small(41).unwrap())
+                );
+                assert_eq!(
+                    source.word(DirectSpace::Young, 1).unwrap(),
+                    ObjectStorageWord::execution(ExecutionWord::nil())
+                );
+                let expected_head = success
+                    .owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+                    .unwrap();
+                assert_eq!(success.roots[0], expected_head);
+                success.owner.close();
+            }
+        }
+    }
+}
+
+#[test]
 fn b5_collection_keeps_header_only_owner_without_replacement() {
     let domain = Domain::new();
     let owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();

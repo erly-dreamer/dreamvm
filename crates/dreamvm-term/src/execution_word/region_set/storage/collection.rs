@@ -800,13 +800,17 @@ impl RegionSetOwner {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
         faults.check(RelocationFaultPoint::AfterCandidateValidation)?;
-        let mut rewritten_roots = Vec::new();
-        rewritten_roots
-            .try_reserve_exact(roots.len())
-            .map_err(|_| B5RelocationRejection::RootAllocationFailure)?;
-        rewritten_roots.extend_from_slice(&rewritten_all_roots[..roots.len()]);
-        let rewritten_roots = finish_exact_box(rewritten_roots, roots.len())
-            .map_err(|_| B5RelocationRejection::RootAllocationFailure)?;
+        let rewritten_roots = if rewritten_all_roots.len() == roots.len() {
+            rewritten_all_roots
+        } else {
+            let mut rewritten_roots = Vec::new();
+            rewritten_roots
+                .try_reserve_exact(roots.len())
+                .map_err(|_| B5RelocationRejection::RootAllocationFailure)?;
+            rewritten_roots.extend_from_slice(&rewritten_all_roots[..roots.len()]);
+            finish_exact_box(rewritten_roots, roots.len())
+                .map_err(|_| B5RelocationRejection::RootAllocationFailure)?
+        };
         faults.check(RelocationFaultPoint::BeforeSwap)?;
 
         #[cfg(feature = "test-observability")]
