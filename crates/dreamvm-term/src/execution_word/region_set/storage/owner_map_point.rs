@@ -1849,8 +1849,8 @@ impl RegionSetOwner {
         if !has_exact_capacity(&children, child_count) {
             return Err(RegionSetMapUpdatePointRejection::Allocation);
         }
-        let draft_base = draft.core();
-        let rewrite_child = |source_index: usize,
+        let rewrite_child = |draft_core: &RegionSetCore,
+                             source_index: usize,
                              work: &mut B5RelocationWork|
          -> Result<ExecutionWord, RegionSetMapUpdatePointRejection> {
             let word = descriptor
@@ -1864,7 +1864,7 @@ impl RegionSetOwner {
                 index: source_index,
             };
             let rewritten = source
-                .rewrite_execution_word(word, location, draft_base, work)
+                .rewrite_execution_word(word, location, draft_core, work)
                 .map_err(map_map_update_point_relocation_rejection)?;
             work.interior_words_rewritten = work
                 .interior_words_rewritten
@@ -1888,11 +1888,12 @@ impl RegionSetOwner {
             let key_index = source_pair
                 .checked_mul(2)
                 .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
-            children.push(rewrite_child(key_index, &mut work)?);
+            children.push(rewrite_child(draft.core(), key_index, &mut work)?);
             if replace && output_pair == position {
                 children.push(rewritten_roots[receipt.value_role]);
             } else {
                 children.push(rewrite_child(
+                    draft.core(),
                     key_index
                         .checked_add(1)
                         .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?,
@@ -2409,8 +2410,8 @@ impl RegionSetOwner {
         )
         .map_err(map_map_update_point_relocation_rejection)?;
 
-        let draft_base = draft.core();
-        let rewrite_child = |source_index: usize,
+        let rewrite_child = |draft_core: &RegionSetCore,
+                             source_index: usize,
                              work: &mut B5RelocationWork|
          -> Result<ExecutionWord, RegionSetMapUpdatePointRejection> {
             let word = descriptor
@@ -2424,7 +2425,7 @@ impl RegionSetOwner {
                 index: source_index,
             };
             let rewritten = source
-                .rewrite_execution_word(word, location, draft_base, work)
+                .rewrite_execution_word(word, location, draft_core, work)
                 .map_err(map_map_update_point_relocation_rejection)?;
             work.interior_words_rewritten = work
                 .interior_words_rewritten
@@ -2448,8 +2449,9 @@ impl RegionSetOwner {
                     .checked_mul(2)
                     .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
                 [
-                    rewrite_child(key_index, &mut work)?,
+                    rewrite_child(draft.core(), key_index, &mut work)?,
                     rewrite_child(
+                        draft.core(),
                         key_index
                             .checked_add(1)
                             .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?,

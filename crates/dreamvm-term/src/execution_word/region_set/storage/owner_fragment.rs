@@ -2807,7 +2807,7 @@ impl RegionSetOwner {
         };
         debug_assert_eq!(first_direct, descriptor.young_len);
         debug_assert_eq!(first_descriptor, descriptor.cold_len);
-        for index in draft.young_words_initialized..descriptor.young_capacity {
+        for index in descriptor.young_len..descriptor.young_capacity {
             write_relocated_direct_word(
                 &mut draft,
                 DirectSpace::Young,
