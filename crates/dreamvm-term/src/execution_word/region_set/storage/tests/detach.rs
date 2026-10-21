@@ -2458,8 +2458,7 @@ fn literal_seal_preserves_first_match_vm_rejection() {
 }
 
 #[test]
-#[cfg(feature = "literal-origin-seal-index")]
-fn literal_seal_index_scratch_refusal_and_skips() {
+fn literal_seal_scratch_refusal_and_skips() {
     let domain = Domain::new();
     for (origins, nodes, selected, copy_literals) in [
         (3, 2, Some(1), false),
@@ -2534,7 +2533,6 @@ fn literal_seal_fixed_work_consumer() {
                                     .any(|origin| origin.word == node.word)
                         })
                         .count();
-                    #[cfg(feature = "literal-origin-seal-index")]
                     {
                         let selected = select_detach_literal_origins(
                             &source,
@@ -2705,10 +2703,7 @@ fn measure_literal_origin_sealing() {
     );
     assert_eq!(owner_projection_state(&owner), before);
     // Capacity evidence is outside the repeated ordinary consumer work.
-    #[cfg(all(
-        feature = "literal-origin-seal-index",
-        feature = "collection-lease-observation"
-    ))]
+    #[cfg(feature = "collection-lease-observation")]
     {
         let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
         source.literal_origins = &retained;

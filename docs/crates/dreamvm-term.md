@@ -9,16 +9,17 @@ contained Drop path and leaves the holder terminal; it does not reconstruct
 ownership from a handle or resume a partial owner. Pre-withdrawal validation
 and scratch reservation remain at each current consumer.
 
-The direct, default-off `literal-origin-seal-index` experiment selects detached
-literal provenance through the existing discovery coordinate index. Its
-fallible temporary table retains the first exact-word match and emits in node
-order; it adds no owner index or facade feature. A single actual traced node
-retains the ordinary linear scan without a selection allocation; runtime
-nodes and selected literal nodes both count. The ordinary nested scan is the
-control. Scratch refusal precedes output metadata allocation only when
-the table is needed; existing subsequent rejection order stays unchanged.
-The table is retired before word backing allocation. The existing planner
-Vec payload peak includes its actual simultaneous typed storage.
+Detached literal provenance uses the existing discovery coordinate index for
+multiple actual traced nodes. Its fallible temporary table retains the first
+exact-word match and emits in node order; it adds no owner index. A single
+actual traced node retains the ordinary linear scan without a selection
+allocation. Runtime nodes and selected literal nodes both count. Scratch
+refusal precedes output metadata allocation only when the table is needed;
+existing subsequent rejection order stays unchanged. The table is retired
+before word backing allocation. The existing planner Vec payload peak includes
+its actual simultaneous typed storage. The
+[selection evidence](../perf/runs/literal-origin-sealing-2026-10-21.md) retains
+the rejected universal-index precursor and explicit selected small-case costs.
 The ignored `measure_literal_origin_sealing` consumer accepts independently
 bounded `DREAMVM_LITERAL_SEAL_NODES`, `ORIGINS`, `REPS`, `COPY` and `CASE`
 parameters (each with that prefix). Cases are `none`, `early`, `late`, and
@@ -26,7 +27,7 @@ parameters (each with that prefix). Cases are `none`, `early`, `late`, and
 completed-work digests. Existing `collection-lease-observation` separately
 reports allocation counts and actual scratch capacity bytes, outside ordinary
 timing. No observer or persistent index is added.
-This is maintainer evidence work, with no performance claim or BEAM change.
+This consumer is maintainer evidence work, with no BEAM behavior change.
 
 Under `test-observability`, the existing per-thread storage-access snapshot
 counts entries to DREAM's full-lifecycle `Pid::local_parts` wrapper, including

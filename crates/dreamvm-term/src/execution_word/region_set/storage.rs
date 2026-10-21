@@ -6055,7 +6055,6 @@ enum RegionSetFragmentDetachFaultPoint {
     ReachableNodeAllocation,
     ReachableIndexAllocation,
     BinaryCarrierIndexAllocation,
-    #[cfg(feature = "literal-origin-seal-index")]
     LiteralOriginSelectionAllocation,
     WordBackingAllocation,
     ObjectLedgerAllocation,
@@ -18926,7 +18925,6 @@ struct RegionSetDetachHybridReplacement {
 }
 
 // The table is invocation-local and leaves discovery order and the trace index intact.
-#[cfg(feature = "literal-origin-seal-index")]
 fn select_detach_literal_origins(
     source: &LiveB5Source<'_>,
     nodes: &BuildVec<RegionSetDetachNode>,
@@ -19018,10 +19016,8 @@ fn seal_region_set_detach_source(
     })?;
     let object_count = nodes.len();
     let segment = SegmentId::new(1).expect("one is a valid Fragment segment");
-    #[cfg(feature = "literal-origin-seal-index")]
     let selected_origins =
         select_detach_literal_origins(source, &nodes, &index, copy_literals, faults)?;
-    #[cfg(feature = "literal-origin-seal-index")]
     let origin_count = if nodes.len() == 1 {
         usize::from(
             !copy_literals
@@ -19036,17 +19032,6 @@ fn seal_region_set_detach_source(
             .filter(|origin| origin.is_some())
             .count()
     };
-    #[cfg(not(feature = "literal-origin-seal-index"))]
-    let origin_count = nodes
-        .iter()
-        .filter(|node| {
-            !copy_literals
-                && source
-                    .literal_origins
-                    .iter()
-                    .any(|entry| entry.word == node.word)
-        })
-        .count();
     let allocator = nodes.allocator().clone();
     let mut literal_origins = BuildVec::new_in(allocator.clone());
     literal_origins
@@ -19058,8 +19043,7 @@ fn seal_region_set_detach_source(
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
     let literal_origin_metadata_requested_allocations = usize::from(origin_count != 0);
     let vm = lease.vm_identity_domain();
-    for (_node_ordinal, node) in nodes.iter().enumerate().filter(|_| !copy_literals) {
-        #[cfg(feature = "literal-origin-seal-index")]
+    for (node_ordinal, node) in nodes.iter().enumerate().filter(|_| !copy_literals) {
         let entry = if nodes.len() == 1 {
             source
                 .literal_origins
@@ -19067,16 +19051,11 @@ fn seal_region_set_detach_source(
                 .find(|entry| entry.word == node.word)
         } else {
             selected_origins
-                .get(_node_ordinal)
+                .get(node_ordinal)
                 .copied()
                 .flatten()
                 .map(|ordinal| &source.literal_origins[ordinal])
         };
-        #[cfg(not(feature = "literal-origin-seal-index"))]
-        let entry = source
-            .literal_origins
-            .iter()
-            .find(|entry| entry.word == node.word);
         let Some(entry) = entry else {
             continue;
         };
@@ -19098,7 +19077,6 @@ fn seal_region_set_detach_source(
             source_root: entry.source_root,
         });
     }
-    #[cfg(feature = "literal-origin-seal-index")]
     let literal_selection_vec_payload_requested_bytes_peak =
         detach_vec_payload_bytes::<RegionSetDetachNode>(nodes.capacity())?
             .checked_add(detach_vec_payload_bytes::<Option<usize>>(
@@ -19106,7 +19084,6 @@ fn seal_region_set_detach_source(
             )?)
             .and_then(|bytes| bytes.checked_add(literal_origin_metadata_requested_bytes))
             .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-    #[cfg(feature = "literal-origin-seal-index")]
     drop(selected_origins);
     let literal_origins = finish_exact_build_box(literal_origins, origin_count)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
@@ -20104,7 +20081,6 @@ fn seal_region_set_detach_source(
     let planner_vec_payload_requested_bytes_peak = planner_vec_payload_requested_bytes_peak
         .checked_add(literal_origin_metadata_requested_bytes)
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-    #[cfg(feature = "literal-origin-seal-index")]
     let planner_vec_payload_requested_bytes_peak = planner_vec_payload_requested_bytes_peak
         .max(literal_selection_vec_payload_requested_bytes_peak);
     let planner_vec_payload_requested_bytes_peak = match &literal_bindings {

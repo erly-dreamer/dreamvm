@@ -1,5 +1,21 @@
 # Rejected term performance candidates
 
+## Universal literal-origin seal index
+
+**Idea:** Build an invocation-local first-origin table for every nonempty
+trace using the existing coordinate index.
+
+**Verdict:** reject this universal form. The confirmed single unrelated
+runtime node with 1,024 origins costs roughly +59% CPU and +70% instructions.
+Large-input gains do not justify that tiny-command cost. Retain the revised
+structural single-actual-node scan with explicit remaining small-case costs.
+
+**Evidence:** The [selection report](../runs/literal-origin-sealing-2026-10-21.md)
+and [raw packet](../runs/literal-origin-sealing-2026-10-21.json.zst) preserve the
+precursor and revised campaigns separately, including frozen source/products
+and allocation-only diagnostics. The selector and retired control are deleted.
+No whole-runtime or heap-footprint gain is claimed.
+
 ## All-Map Fragment head memo
 
 **Idea:** Replace the invocation-local linear Store/binding memo with a PlanMap

@@ -8,6 +8,14 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [literal-origin sealing](runs/literal-origin-sealing-2026-10-21.md)
+uses about 81% less child CPU and 74% fewer instructions on the confirmed
+large unrelated/late commands. A single actual traced node keeps the original
+scan; larger indexed traces add one allocation. Tiny-hit CPU costs +3.740%,
+small-copy +1.479% and small-early +1.756%; these small costs are accepted
+explicitly. The universal-index precursor is rejected. These are owning Term
+libtests with no whole-runtime, heap-footprint or input-frequency claim.
+
 The selected [receiver forest totals](runs/fragment-forest-totals-2026-10-21.md)
 use 14.797% less child CPU and 14.467% fewer instructions on the measured
 1,024-role independent-backing command. The workspace adds 16 inline bytes;
