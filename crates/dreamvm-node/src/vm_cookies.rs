@@ -78,7 +78,10 @@ fn native_cookie_for(
         }
         store
             .cookie_for(peer_node.clone().into())
-            .map_err(|_| CookieResolverError::Unavailable)?
+            .map_err(|error| match error {
+                CookieProjectionError::InvalidCookie => CookieResolverError::InvalidCookie,
+                CookieProjectionError::Unavailable => CookieResolverError::Unavailable,
+            })?
     };
     CookieStore::project(value.as_ref()).map_err(|error| match error {
         CookieProjectionError::InvalidCookie => CookieResolverError::InvalidCookie,
