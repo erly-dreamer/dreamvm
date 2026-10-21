@@ -1759,7 +1759,7 @@ through refusal and retry.
 
 Process heap observation carries the actual requested extents of the published
 safe core, initialized word/start buffers, typed cold-vector capacity, selected
-Fun, NativeRecord and MagicRef payload boxes, and active literal-origin
+Fun and MagicRef payload boxes, and active literal-origin
 metadata. A private exact boxed-payload byte total is maintained when cold
 records gain or lose custody, so both requested extents and occupied cold
 payload pressure remain constant-time observations. Each concrete allocation
@@ -1843,11 +1843,31 @@ root reachability, literal attachment qualification and final destination
 binding remain required. The cumulative-layout fault checkpoint still runs
 before tail preparation; unused replacement allocation refusals disappear.
 
-Ordinary native-record construction prepares its original module, name, export
-flag, exact field-name storage and every field value before the existing
-nonmoving tail commit. Mixed graphs retain their original prepared placements
-and local roots. Slot or typed-record space misses retain the same plan for
-complete-root replacement; native-record updates keep their existing path.
+A native-record descriptor retains its actual definition tuple followed by
+physical value slots. The definition contains the original field-order tuple,
+full portable hash, module, name, export flag and atom-index-sorted keys. It is
+the sole metadata authority, matching OTP 29 `erl_record.h` and the definition
+construction in `beam_file.c`. Ordinary builders and ETF input construct real
+definition/order graph nodes; module construction imports the exact private
+definition from its activated literal cohort. No metadata registry or flattened
+per-instance definition copy substitutes for that child.
+
+Public record fields retain declaration ordinals through the original order
+tuple. Internal relocation, GC, detachment and copy visit the actual definition
+and every physical value. Shallow updates retain the original definition edge.
+Its small descriptor fits inline in the existing cold-record variant; no
+separate native descriptor box remains. Instance accounting is `2 + fields`,
+with actual ordinary definition children counted independently and Module
+children qualified through their original literal provenance.
+
+Generated ordinary definitions use the fitting tail. An imported definition
+that is still outside the published source selects the complete checked
+transaction, which validates its graph before publishing the record. Both
+retain the same plan on refusal and the original complete root inventory.
+Canonical zero-word empty tuple publication remains a foundation prerequisite:
+an empty order tuple must use that actual destination support rather than a
+Native-specific accounting subtraction. The empty-record control targets the
+pinned OTP geometry.
 
 Immutable context-to-context cursor construction reuses the original context
 source view instead of constructing another identical binary window. The

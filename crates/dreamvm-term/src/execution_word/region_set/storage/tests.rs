@@ -3507,6 +3507,22 @@ fn native_record(field_count: usize) -> ResidentDescriptorInput {
     )
 }
 
+fn with_native_record_definition<R>(
+    owner: &RegionSetOwner,
+    record: &ResidentNativeRecordDescriptor,
+    read: impl for<'source> FnOnce(ResidentNativeRecordDefinition<'source>) -> R,
+) -> R {
+    let source = LiveB5Source::open_region_set_detach(owner).unwrap();
+    let definition = ResidentNativeRecordDefinition::new(
+        NativeRecordDefinitionSource::Live(&source),
+        record.definition(),
+        record.field_count(),
+    )
+    .unwrap();
+    definition.validate_fields(record.field_count()).unwrap();
+    read(definition)
+}
+
 fn persistent_small(value: i64) -> PersistentRoot {
     PersistentRoot::inline(PortableImmediate::small(value).unwrap())
 }

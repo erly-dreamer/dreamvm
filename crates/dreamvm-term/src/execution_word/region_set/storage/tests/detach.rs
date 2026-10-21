@@ -623,9 +623,14 @@ fn production_b5_inverse_detach_round_trips_every_descriptor_family() {
         .unwrap()
     {
         ResidentDescriptorView::NativeRecord(record) => {
-            assert!(record.is_exported);
-            assert_eq!(record.field_names.len(), 3);
-            assert_eq!(record.children.slots[0], record.children.slots[2]);
+            with_native_record_definition(&record_owner, record, |definition| {
+                assert!(definition.is_exported());
+                assert_eq!(record.field_count(), 3);
+                assert_eq!(
+                    record.values()[definition.value_index(0).unwrap()],
+                    record.values()[definition.value_index(2).unwrap()]
+                );
+            });
         }
         _ => panic!("the round-trip must preserve NativeRecord descriptor kind"),
     }

@@ -997,10 +997,7 @@ struct ResidentNativeRecordDescriptor {
 impl ResidentNativeRecordDescriptor {
     fn new(children: Box<[ExecutionWord]>) -> Result<Self, DescriptorInputRejection> {
         if children.is_empty() {
-            return Err(DescriptorInputRejection::NativeRecordChildCount {
-                field_names: 0,
-                children: 0,
-            });
+            return Err(DescriptorInputRejection::NativeRecordDefinitionMissing);
         }
         Ok(Self {
             children: ResidentChildren::new(children),
@@ -1009,10 +1006,7 @@ impl ResidentNativeRecordDescriptor {
 
     fn validate(&self) -> Result<(), DescriptorPayloadRejection> {
         if self.children.len() == 0 {
-            return Err(DescriptorPayloadRejection::NativeRecordChildCount {
-                field_names: 0,
-                children: 0,
-            });
+            return Err(DescriptorPayloadRejection::NativeRecordDefinitionMissing);
         }
         Ok(())
     }
@@ -8682,7 +8676,7 @@ enum DescriptorInputRejection {
     Float(FloatPayloadRejection),
     FlatMapChildCount { pair_count: usize, children: usize },
     MatchContext(MatchContextPayloadRejection),
-    NativeRecordChildCount { field_names: usize, children: usize },
+    NativeRecordDefinitionMissing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8698,7 +8692,7 @@ enum DescriptorPayloadRejection {
     BorrowedBinaryWriter,
     BinaryWindow(BinaryWindowPayloadRejection),
     MatchContext(MatchContextPayloadRejection),
-    NativeRecordChildCount { field_names: usize, children: usize },
+    NativeRecordDefinitionMissing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

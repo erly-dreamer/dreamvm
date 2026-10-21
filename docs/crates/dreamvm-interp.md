@@ -2231,11 +2231,16 @@ Fresh `put_record` construction likewise yields before writing its
 destination. The interpreter resolves the complete definition and retains its
 exact activated owner, then the scheduler imports supplied literals and
 unsupplied defaults alongside supplied resident fields in one native-record
-term build. Validation follows OTP's ordering: an invalid or inaccessible
+term build. The same request selects the actual private definition through
+that exact defining generation, including external definitions; it does not
+rebuild metadata from the executing module. The resulting record retains the
+definition as a literal child after the temporary generation borrow retires.
+Validation follows OTP's ordering: an invalid or inaccessible
 definition is `badrecord`, an unknown supplied field overrides a delayed
 `novalue`, and neither failure publishes a partial record. The committed
 failure is a `ResidentException`; a committed record retries the same IP and
-writes its destination once. Record update remains on its existing path.
+writes its destination once. Record update retains the source instance's
+actual definition and maps public declaration ordinals to physical value slots.
 
 The `native_record_admission` Harness benchmark is a fixed-work consumer for
 native-record update and creation. It loads the committed `native_records`

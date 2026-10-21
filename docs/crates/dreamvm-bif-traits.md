@@ -127,7 +127,10 @@ as a boolean for `erts_debug:same/2`, without exposing either word.
 Flat or Hybrid map pairs for selected NIF argument decoding.
 Native-record metadata is borrowed through `TermRef::with_native_record`;
 `with_native_record_field` lends a field child only inside the same owner
-read, so a BIF can return that child without detaching it.
+read, so a BIF can return that child without detaching it. The metadata comes
+from the source record's actual definition tuple. A shallow native-record
+build retains that exact definition while applying field updates; it does not
+synthesize another definition from equal metadata.
 
 The runtime's `NativeCallBackend` joins the current process owner to the
 complete argument cohort. It prepares returns and exceptions under that

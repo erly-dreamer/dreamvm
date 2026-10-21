@@ -446,8 +446,8 @@ The selected `records` accessors implement OTP 29's native record functions:
 `create/4`, `update/4`, and `get_definition/2`. `records:get/2` lends the field
 value through the same owner and installs it directly as the call result;
 `records:create/4` stages a new native record with declared fields and options;
-`records:update/4` updates existing fields from a map while retaining unchanged
-fields; and `records:get_definition/2` resolves loaded module record definitions.
+`records:update/4` uses a shallow source-record build, retaining the exact
+original definition and unchanged fields while applying its field map; and `records:get_definition/2` resolves loaded module record definitions.
 Exact OTP error taxonomy is preserved: non-record inputs in `get_field_names/1`,
 `is_exported/1`, and `update/4` raise `{badrecord, Culprit}`; invalid module/name
 arguments in `create/4` and `update/4` raise `{badrecord, Name}`; non-map options

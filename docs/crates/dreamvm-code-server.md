@@ -120,6 +120,14 @@ lock. `PendingModule`, current, old, callable records, native generation
 records, on-load leases, and direct dispatch retain the same exact
 `Arc<ActivatedExecutionModule>`.
 
+Record definitions and their order tuples are actual private roots in that
+same literal cohort. The portable literal-image roles remain the unchanged
+prefix; private definitions are selected only through their exact activated
+module and record-table index. Atom resolution, full portable definition hash,
+key ordering and graph publication finish before the candidate enters the
+registry. Values retain literal ownership after import, rather than a callable
+code lease that would make soft purge treat them as executing code.
+
 The raw `Arc<DreamModule>` is preactivation input and remains private source
 storage inside the activated wrapper. `ActivatedExecutionModule::module`
 lends portable IR for execution and reflection, but no API recovers its owning

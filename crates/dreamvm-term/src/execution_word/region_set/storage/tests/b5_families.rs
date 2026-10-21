@@ -116,7 +116,7 @@ fn physical_boxed_requested_bytes(owner: &RegionSetOwner) -> usize {
         .iter()
         .map(|slot| match &slot.record {
             physical::ColdRecord::Fun(record) => size_of_val(&**record),
-            physical::ColdRecord::NativeRecord(record) => size_of_val(&**record),
+
             physical::ColdRecord::MagicRef(record) => size_of_val(&**record),
             _ => 0,
         })

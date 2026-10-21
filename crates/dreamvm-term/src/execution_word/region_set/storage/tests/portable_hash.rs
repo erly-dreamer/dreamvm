@@ -69,34 +69,36 @@ fn resident_portable_hash_preserves_repeated_native_record_occurrences() {
     assert!(low.index() < high.index());
     let module = atom_registry::intern_atom(&Atom::known("portable_hash_module"));
     let name = atom_registry::intern_atom(&Atom::known("portable_hash_record"));
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::NativeRecord(
-                ResidentNativeRecordDescriptor::new(
-                    module.clone(),
-                    name.clone(),
-                    true,
-                    vec![high.clone(), low.clone(), high.clone(), low.clone()].into_boxed_slice(),
-                    vec![
-                        ExecutionWord::small(high_value).unwrap(),
-                        ExecutionWord::small(low_value).unwrap(),
-                        ExecutionWord::small(high_value + 1).unwrap(),
-                        ExecutionWord::small(low_value + 1).unwrap(),
-                    ]
-                    .into_boxed_slice(),
-                )
-                .unwrap(),
-            ))]
-            .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
-            descriptor_capacity: 1,
-        },
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let prepared = PreparedTermBuildPlan::build(0, |builder, _| {
+        let module = builder.atom(module.atom().clone())?;
+        let name = builder.atom(name.atom().clone())?;
+        let high = builder.atom(high.atom().clone())?;
+        let low = builder.atom(low.atom().clone())?;
+        let fields = [
+            (high, builder.small(high_value)?),
+            (low, builder.small(low_value)?),
+            (high, builder.small(high_value + 1)?),
+            (low, builder.small(low_value + 1)?),
+        ];
+        let record = builder.native_record(module, name, true, &fields)?;
+        builder.select_result(record)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
     )
     .unwrap();
-    let source = external_word(1);
+    let source = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            prepared,
+        )
+        .unwrap()
+        .exported_root;
     let mut cancelled = owner
         .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
         .unwrap();

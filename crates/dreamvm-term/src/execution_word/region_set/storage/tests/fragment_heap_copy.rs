@@ -4757,25 +4757,39 @@ pub(super) fn fragment_heap_copy_preserves_native_record_metadata_values_and_ali
     let field_low = crate::atom_registry::intern("fragment_record_field_low").index();
     let field_high = crate::atom_registry::intern("fragment_record_field_high").index();
     let record = descriptor(&success.owner, success.exported_roots[0]);
-    assert_eq!(record.module.atom().as_str(), "fragment_record_module");
-    assert_eq!(record.name.atom().as_str(), "fragment_record_name");
-    assert!(record.is_exported);
-    assert_eq!(
-        record
-            .field_names
-            .iter()
-            .map(AtomIndex::index)
-            .collect::<Vec<_>>(),
-        [field_high, field_low, field_high]
-    );
-    assert_eq!(record.children.slots.len(), 3);
-    assert_eq!(record.children.slots[0], success.exported_roots[3]);
-    assert_eq!(record.children.slots[1], ExecutionWord::small(42).unwrap());
-    assert_eq!(record.children.slots[2], success.exported_roots[3]);
+    with_native_record_definition(&success.owner, record, |definition| {
+        assert_eq!(
+            definition.module().atom().as_str(),
+            "fragment_record_module"
+        );
+        assert_eq!(definition.name().atom().as_str(), "fragment_record_name");
+        assert!(definition.is_exported());
+        assert_eq!(
+            (0..record.field_count())
+                .map(|index| definition.field_name(index).unwrap().index())
+                .collect::<Vec<_>>(),
+            [field_high, field_low, field_high]
+        );
+        assert_eq!(record.children.slots.len(), 4);
+        assert_eq!(
+            record.values()[definition.value_index(0).unwrap()],
+            success.exported_roots[3]
+        );
+        assert_eq!(
+            record.values()[definition.value_index(1).unwrap()],
+            ExecutionWord::small(42).unwrap()
+        );
+        assert_eq!(
+            record.values()[definition.value_index(2).unwrap()],
+            success.exported_roots[3]
+        );
+    });
     let empty = descriptor(&success.owner, success.exported_roots[2]);
-    assert!(!empty.is_exported);
-    assert!(empty.field_names.is_empty());
-    assert!(empty.children.slots.is_empty());
+    with_native_record_definition(&success.owner, empty, |definition| {
+        assert!(!definition.is_exported());
+        assert_eq!(empty.field_count(), 0);
+        assert_eq!(empty.children.slots.len(), 1);
+    });
 
     let source = LiveB5Source::open(&success.owner).unwrap();
     assert_eq!(source.descriptor.cold_len, 2);
@@ -4793,16 +4807,22 @@ pub(super) fn fragment_heap_copy_preserves_native_record_metadata_values_and_ali
         Err(_) => panic!("the copied NativeRecord graph must collect"),
     };
     let record = descriptor(&collected.owner, collected.roots[0]);
-    assert_eq!(record.children.slots[0], collected.roots[3]);
-    assert_eq!(record.children.slots[2], collected.roots[3]);
-    assert_eq!(
-        record
-            .field_names
-            .iter()
-            .map(AtomIndex::index)
-            .collect::<Vec<_>>(),
-        [field_high, field_low, field_high]
-    );
+    with_native_record_definition(&collected.owner, record, |definition| {
+        assert_eq!(
+            record.values()[definition.value_index(0).unwrap()],
+            collected.roots[3]
+        );
+        assert_eq!(
+            record.values()[definition.value_index(2).unwrap()],
+            collected.roots[3]
+        );
+        assert_eq!(
+            (0..record.field_count())
+                .map(|index| definition.field_name(index).unwrap().index())
+                .collect::<Vec<_>>(),
+            [field_high, field_low, field_high]
+        );
+    });
     collected.owner.close();
 }
 

@@ -305,17 +305,16 @@ fn native_record_term_build_publishes_metadata_and_fields_together() {
     else {
         panic!("the published descriptor retains native-record kind");
     };
-    assert_eq!(record.module.atom().as_str(), "record_builder_module");
-    assert_eq!(record.name.atom().as_str(), "record_builder_name");
-    assert!(record.is_exported);
-    assert_eq!(
-        record.field_names[0].atom().as_str(),
-        "record_builder_field"
-    );
-    assert_eq!(
-        record.children.slots.as_ref(),
-        [ExecutionWord::small(29).unwrap()]
-    );
+    with_native_record_definition(&owner, record, |definition| {
+        assert_eq!(definition.module().atom().as_str(), "record_builder_module");
+        assert_eq!(definition.name().atom().as_str(), "record_builder_name");
+        assert!(definition.is_exported());
+        assert_eq!(
+            definition.field_name(0).unwrap().atom().as_str(),
+            "record_builder_field"
+        );
+        assert_eq!(record.values(), [ExecutionWord::small(29).unwrap()]);
+    });
     let lexical = RegionSetTermRef {
         owner: &owner,
         word: commit.exported_root,
@@ -529,24 +528,29 @@ fn fitting_native_record_term_tail_preserves_roots_and_field_aliases() {
     else {
         panic!("the fitting build retains native-record metadata");
     };
-    assert_eq!(record.module.atom().as_str(), "record_builder_module");
-    assert_eq!(record.name.atom().as_str(), "record_builder_name");
-    assert!(record.is_exported);
-    assert_eq!(
-        record.field_names[0].atom().as_str(),
-        "record_builder_field"
-    );
-    assert_eq!(
-        record.field_names[1].atom().as_str(),
-        "record_builder_nested"
-    );
-    assert_eq!(record.children.slots[0], original_roots[0]);
-    let nested = record.children.slots[1];
-    let mut alias = ExecutionWord::nil();
-    owner
-        .project_owner_tuple_element_into(nested, 0, &mut alias)
-        .unwrap();
-    assert_eq!(alias, original_roots[0]);
+    with_native_record_definition(&owner, record, |definition| {
+        assert_eq!(definition.module().atom().as_str(), "record_builder_module");
+        assert_eq!(definition.name().atom().as_str(), "record_builder_name");
+        assert!(definition.is_exported());
+        assert_eq!(
+            definition.field_name(0).unwrap().atom().as_str(),
+            "record_builder_field"
+        );
+        assert_eq!(
+            definition.field_name(1).unwrap().atom().as_str(),
+            "record_builder_nested"
+        );
+        assert_eq!(
+            record.values()[definition.value_index(0).unwrap()],
+            original_roots[0]
+        );
+        let nested = record.values()[definition.value_index(1).unwrap()];
+        let mut alias = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(nested, 0, &mut alias)
+            .unwrap();
+        assert_eq!(alias, original_roots[0]);
+    });
     for root in original_roots {
         owner.with_owner_term_ref(root, |_| ()).unwrap();
     }
@@ -676,7 +680,7 @@ fn native_record_field_batch_projection_is_atomic_and_ordered() {
 }
 
 #[test]
-fn native_record_update_copies_metadata_and_applies_final_field_value() {
+fn native_record_update_retains_definition_and_applies_final_field_value() {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let create = PreparedTermBuildPlan::build(0, |builder, _roots| {
@@ -767,13 +771,18 @@ fn native_record_update_copies_metadata_and_applies_final_field_value() {
     else {
         panic!("the updated descriptor retains native-record kind");
     };
-    assert_eq!(
-        record.children.slots.as_ref(),
-        [
-            ExecutionWord::small(29).unwrap(),
-            ExecutionWord::small(2).unwrap()
-        ]
-    );
+    let updated_definition = record.definition();
+    with_native_record_definition(&owner, record, |definition| {
+        assert_eq!(
+            (0..record.field_count())
+                .map(|index| record.values()[definition.value_index(index).unwrap()])
+                .collect::<Vec<_>>(),
+            [
+                ExecutionWord::small(29).unwrap(),
+                ExecutionWord::small(2).unwrap()
+            ]
+        );
+    });
     let rewritten = commit.rewritten_existing_roots.unwrap();
     let DecodedExecutionWord::External(reference) = rewritten[0].decode().unwrap() else {
         panic!("the source remains a native-record descriptor");
@@ -786,13 +795,18 @@ fn native_record_update_copies_metadata_and_applies_final_field_value() {
     else {
         panic!("the source retains native-record kind");
     };
-    assert_eq!(
-        record.children.slots.as_ref(),
-        [
-            ExecutionWord::small(1).unwrap(),
-            ExecutionWord::small(2).unwrap()
-        ]
-    );
+    assert_eq!(record.definition(), updated_definition);
+    with_native_record_definition(&owner, record, |definition| {
+        assert_eq!(
+            (0..record.field_count())
+                .map(|index| record.values()[definition.value_index(index).unwrap()])
+                .collect::<Vec<_>>(),
+            [
+                ExecutionWord::small(1).unwrap(),
+                ExecutionWord::small(2).unwrap()
+            ]
+        );
+    });
     owner.close();
 }
 

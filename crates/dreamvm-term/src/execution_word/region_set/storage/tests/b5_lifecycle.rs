@@ -5196,11 +5196,8 @@ fn b5_descriptor_projection_qualifies_generation_kind_and_exact_start() {
         .unwrap();
     match owner.project_descriptor(second).unwrap() {
         ResidentDescriptorView::NativeRecord(descriptor) => {
-            assert_eq!(descriptor.module, atom("module"));
-            assert_eq!(descriptor.name, atom("record"));
-            assert!(descriptor.is_exported);
-            assert_eq!(descriptor.field_names.len(), 2);
-            assert_eq!(descriptor.children.len(), 2);
+            assert_eq!(descriptor.field_count(), 2);
+            assert_eq!(descriptor.children.len(), 3);
         }
         ResidentDescriptorView::BigInt(_)
         | ResidentDescriptorView::Float(_)
@@ -6147,14 +6144,8 @@ fn descriptor_inputs_reject_inexact_child_ownership() {
         Err(DescriptorInputRejection::FlatMapChildCount { .. })
     ));
     assert!(matches!(
-        ResidentNativeRecordDescriptor::new(
-            atom("m"),
-            atom("r"),
-            false,
-            vec![atom("field")].into_boxed_slice(),
-            Box::new([]),
-        ),
-        Err(DescriptorInputRejection::NativeRecordChildCount { .. })
+        ResidentNativeRecordDescriptor::new(Box::new([])),
+        Err(DescriptorInputRejection::NativeRecordDefinitionMissing)
     ));
     let generation = DescriptorSlotGeneration::INITIAL.successor().unwrap();
     assert_eq!(generation.get(), 2);
