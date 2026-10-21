@@ -1543,7 +1543,7 @@ fn fitting_imported_term_build_preserves_owner_and_compound_aliases() {
 }
 
 #[test]
-fn fitting_imported_flat_map_pid_and_resource_share_one_record_tail() {
+fn fitting_imported_flat_map_pid_and_resource_share_reserved_cold_seats() {
     use core::convert::Infallible;
 
     let domain = Domain::new();

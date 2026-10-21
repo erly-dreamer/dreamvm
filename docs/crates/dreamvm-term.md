@@ -47,8 +47,7 @@ parent kernel's checked projections. Existing reexports retain the same API;
 these module boundaries add no owner or term behavior.
 
 Resident HAMT origin descriptors retain their key/value words in one fixed
-array inside the existing private record. Record extent, child offsets and
-slot-generation qualification stay unchanged. Point updates and promotion
+array inside the existing private record. Logical child offsets and slot-generation qualification stay unchanged. Point updates and promotion
 construct the pair directly; relocation rewrites a local pair with the same
 per-child work and fault receipts. Variable-width descriptor children keep
 their existing fallible buffers. This removes the origin pair's separate
@@ -136,19 +135,20 @@ including skipped families. Exact starts, boxed payload shape and cons bounds
 remain qualified in segment order; tuple fields and numeric payload interiors
 do not require separate start-index probes.
 
-Direct-coordinate qualification consumes the complete array geometry already
-checked when its immutable B5 source opens. It subtracts the original base
-and selected array offset, checks word capacity and alignment, then reads the
-same exact object-start tag. No source geometry, owner identity or locus
+Direct-coordinate qualification consumes the independent initialized word
+buffers already checked when its immutable source opens. It subtracts each
+actual word-buffer base, checks capacity and alignment, then reads the same
+exact object-start tag. No source geometry, owner identity or locus
 certificate is retained beyond that borrow.
 
 Loan-backed external HAMT map and referenced-binary-size projections reuse
-the loan's checked geometry and validate the selected root, descriptor, and
-traversed children. Their standalone counterparts open the full descriptor
-directory before projection, preserving refusal of malformed unrelated
-records. Other map representations retain their semantic-source traversal. Writable detach pinning first validates the full directory and
-every selected binary-lease kind before mutation, then opens each selected
-slot from local geometry and ends that source borrow before pinning it.
+the loan's checked geometry and validate the selected root, typed record and
+traversed children. Standalone projections qualify the same safe core and
+initialized buffer geometry. Record kinds come from the occupied enum variant;
+there is no encoded byte locator or malformed directory tag to reconstruct.
+Other map representations retain their semantic-source traversal. Writable
+detach pinning validates every selected binary-lease kind before the first
+mutation, ends its immutable source loan, then mutates those actual slots.
 
 Moving term-build preparation consumes Binary, Resource and MagicRef payloads
 directly from its exclusively owned plan at each original descriptor writer.
@@ -890,7 +890,7 @@ and map-origin pairs retain typed support projections, without becoming public
 BEAM values. Binary-vheap attribution and excluded-root totals use the same age
 transition and original alias marks. All changed age metadata belongs to the
 prepared replacement and publishes at the existing successful swap; refusal
-leaves source ages unchanged. Age is private coallocated metadata, not another
+leaves source ages unchanged. Age is private owner-held metadata, not another
 heap owner, semantic occupancy counter or persistent artifact format.
 
 Sparse-live full collection preserves admitted young and cold capacities
@@ -1160,16 +1160,30 @@ loses nested Fragment-map qualification.
 - `BifRef`, `BifResolver`, and `BifSymbolizer` carry the IR's stable BIF
   operand identity. `FunKind` is the shared lexical local/external fun kind.
 
-The ordinary selected representation requires a 64-bit pointer target. Its
-one-word encoding and coallocated B5 owner are governed by
-[ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)
-and [ADR 0049](../decisions/0049-coallocate-the-production-region-set.md).
+The ordinary selected execution word requires a 64-bit pointer target and
+retains [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md).
+The safe physical owner conversion follows the bounded replacement cut in
+[Proposed ADR 0063](../decisions/0063-bounded-data-operations.md). One optional
+allocator-aware box holds the publication marker, canonical geometry, active
+weak literal origins, independent initialized young and old word/start buffers,
+and one typed cold-record vector. Existing resident payload variants and the
+separately prepared HAMT variant share that sole record authority. Slots retain
+their original generation, age and placement; kind derives from the variant.
+Original allocation origin follows the buffers through replacement and transfer.
+
+This conversion retains Minor, Full and Hibernate replacement, complete roots,
+Store/overlay and Fragment ownership, logical stocks and work receipts. It does
+not establish preserving Minor, complete OTP geometry or performance recovery.
+Dense typed-seat footprint and process density need fresh measurement; historical
+coallocation evidence does not qualify these allocations. Contained retirement
+withdraws each actual record before its destructor, reports the first incident
+and continues through later slots without reconstructing pointers.
 
 ## Storage segment
 
 An exclusive scope opens its `RegionSetOwner` as one `RegionSetSegment`. The
-segment keeps the owner's qualified geometry (allocation layout, descriptor
-copy and direct layout) and a strong edge to its term domain, both taken at
+segment keeps the owner's qualified committed geometry and a strong edge to
+its term domain, both taken at
 the first read, and every read and append in the scope uses them instead of
 reopening the owner. The only route to the mutable owner is a guard that
 discards the geometry when it drops, so the next read qualifies again and no
@@ -1179,7 +1193,7 @@ came from.
 A holder word (register, stack slot, mailbox entry, pin, BIF argument) is
 qualified once when it enters the segment: a direct word for range, alignment,
 exact object start and shape, an external word for slot bound, root offset,
-kind and record locator. A child projected from a qualified object is checked
+occupied typed kind and child offset. A child projected from a qualified object is checked
 for range, with its exact start a debug assertion. Immediates are canonical by
 decode. VM wire identity is read lazily, once per identity-bearing operation.
 
@@ -1720,10 +1734,11 @@ root or vacant-start scratch is constructed. Atom resolution and compound
 charges retain their existing paths; the semantic plan remains the sole source
 through refusal and retry.
 
-Process heap observation carries the exact requested layout extent of the
-sole published B5 allocation. It includes the coallocated header and reserved
-spaces once, and excludes borrowed literal owners, external manifest backing
-and unpublished transaction candidates. It is neither allocator usable size
+Process heap observation carries the actual requested extents of the published
+safe core, initialized word/start buffers, typed cold-vector capacity and active
+literal-origin metadata. Each concrete allocation is counted once. It excludes
+borrowed literal owners, external payload/manifest backing and unpublished
+transaction candidates. It is neither allocator usable size
 nor a VM-wide memory total. The scalar follows the existing owner-qualified
 observation boundary without adding an allocation owner.
 

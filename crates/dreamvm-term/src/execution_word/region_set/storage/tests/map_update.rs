@@ -1452,7 +1452,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                 resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
                     .into_boxed_slice(),
                 hamt_descriptors: Box::new([]),
-                descriptor_capacity: 40,
+                descriptor_capacity: if insertion == 32 { 1 } else { 40 },
             },
         )
         .unwrap();
@@ -1542,7 +1542,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                 .unwrap()
             {
                 Err(pending) => pending,
-                Ok(_) => panic!("fresh cold slots have no typed-record reserve"),
+                Ok(_) => panic!("the full cold vector must return the pending promotion"),
             };
             assert!(
                 original_identity
@@ -1555,36 +1555,24 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             );
             assert_eq!(receipt.update_generation, 120);
             let promotion = receipt.take_flat_promotion().unwrap();
-            // The ordinary moving builder reserves typed records without
-            // changing the fixture's existing cold-slot capacity.
-            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-                let value = builder.small(17)?;
-                let tuple = builder.tuple(&[value])?;
-                builder.select_result(tuple)
-            })
-            .unwrap()
-            .prepare_same_vm_process_term_build(
-                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-                TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([]))
-                    .unwrap(),
-            )
-            .unwrap();
-            let warm = owner
-                .install_prepared_term_build(
-                    &domain.lease,
+            // Reserve actual typed cold seats through stopped growth. The
+            // refused promotion keeps its exact witness until retry.
+            let grown = owner
+                .grow_stopped_inner(
+                    Some(&domain.lease),
                     roots,
-                    RegionSetFragmentInstallVHeapBase::default(),
-                    plan,
+                    B5Growth {
+                        young_capacity: 0,
+                        old_capacity: 0,
+                        cold_capacity: 40,
+                    },
+                    RelocationFaultSelector::default(),
                 )
-                .unwrap();
-            let roots = warm
-                .rewritten_existing_roots
-                .expect("the empty young space moves for the tuple");
+                .unwrap_or_else(|failure| panic!("promotion reserve growth: {:?}", failure.rejection));
+            owner = grown.owner;
+            let roots = grown.roots;
             source = roots[0];
-            assert_eq!(
-                LiveB5Source::open(&owner).unwrap().descriptor.cold_capacity,
-                40
-            );
+            assert_eq!(super::b5_families::remaining_cold_slots(&owner), 39);
             original_identity = owner.root_scan_identity(&domain.lease).unwrap();
             original_allocation = super::b5_families::physical_identity(&owner);
             let receipt = owner
@@ -1614,7 +1602,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                     RegionSetFragmentInstallVHeapBase::default(),
                 )
                 .unwrap()
-                .unwrap_or_else(|_| panic!("the published typed-record reserve fits promotion"))
+                .unwrap_or_else(|_| panic!("the reserved cold seats fit promotion"))
         };
         let RegionSetMapUpdatePointCommit::Changed {
             rewritten_existing_roots,

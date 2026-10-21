@@ -2526,36 +2526,14 @@ fn assert_fragment_reserved_geometry(owner: &RegionSetOwner, young_capacity: usi
     let source = LiveB5Source::open(owner).unwrap();
     let descriptor = source.descriptor;
     assert_eq!(descriptor.young_capacity, young_capacity);
-    let mut layout = Layout::new::<B5Header>();
-    for section in [
-        Layout::new::<CanonicalDescriptor>(),
-        Layout::array::<ObjectStorageWord>(descriptor.young_capacity).unwrap(),
-        Layout::array::<u8>(descriptor.young_capacity.div_ceil(STARTS_PER_BYTE)).unwrap(),
-        Layout::array::<ObjectStorageWord>(descriptor.old_capacity).unwrap(),
-        Layout::array::<u8>(descriptor.old_capacity.div_ceil(STARTS_PER_BYTE)).unwrap(),
-        Layout::array::<ColdDescriptorSlot>(descriptor.cold_capacity).unwrap(),
-    ] {
-        layout = layout.extend(section).unwrap().0;
-    }
-    for kind in source.record_kinds() {
-        layout = layout.extend(kind.layout()).unwrap().0;
-    }
-    let vacant_record_extent = DescriptorRecordKind::ALL
-        .iter()
-        .map(|kind| kind.layout().size() + kind.layout().align() - 1)
-        .max()
-        .unwrap();
-    let reserve = (descriptor.cold_capacity - descriptor.cold_len) * vacant_record_extent;
-    let record_end = layout.size();
-    layout = layout
-        .extend(Layout::array::<u8>(reserve).unwrap())
-        .unwrap()
-        .0;
-    let expected_bytes = layout.pad_to_align().size();
-    assert_eq!(
-        source.unused_record_reserve().unwrap(),
-        expected_bytes - record_end
-    );
+    let core = source.core;
+    assert_eq!(core.young.words.len(), descriptor.young_capacity);
+    assert_eq!(core.old.words.len(), descriptor.old_capacity);
+    assert_eq!(core.young.starts.len(), descriptor.young_capacity.div_ceil(STARTS_PER_BYTE));
+    assert_eq!(core.old.starts.len(), descriptor.old_capacity.div_ceil(STARTS_PER_BYTE));
+    assert_eq!(core.cold.len(), descriptor.cold_len);
+    assert!(core.cold.capacity() >= descriptor.cold_capacity);
+    let expected_bytes = b5_families::physical_requested_bytes(owner);
     assert_eq!(owner.requested_bytes().unwrap(), expected_bytes);
     expected_bytes
 }
@@ -4305,6 +4283,7 @@ enum DescriptorProjectionState {
 #[derive(Debug, PartialEq, Eq)]
 struct OwnerProjectionState {
     base_address: usize,
+    backing_identity: (usize, usize, usize, usize, usize, usize),
     requested_bytes: usize,
     identity: (RegionOwnerGeneration, TermScopeEpoch),
     descriptor: CanonicalDescriptor,
@@ -4444,7 +4423,8 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
         });
     }
     OwnerProjectionState {
-        base_address: source.core.as_ptr().addr(),
+        base_address: b5_families::physical_identity(owner).0,
+        backing_identity: b5_families::physical_identity(owner),
         requested_bytes: source.core.requested_bytes(),
         identity: owner.owner_identity().unwrap(),
         descriptor: source.descriptor,
@@ -4549,7 +4529,7 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
         let before = exhausted
             .root_scan_identity(&exhausted_domain.lease)
             .unwrap();
-        let allocation = exhausted.live_base_and_layout().unwrap().1;
+        let allocation = (b5_families::physical_identity(&exhausted), exhausted.requested_bytes().unwrap());
         let value = ExecutionWord::small(next_value).unwrap();
         let receipt = exhausted
             .prepare_map_update_point_receipt(
@@ -4598,7 +4578,7 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
                 before.same_publication(&after),
                 "the next Flat update must fit"
             );
-            assert_eq!(exhausted.live_base_and_layout().unwrap().1, allocation);
+            assert_eq!((b5_families::physical_identity(&exhausted), exhausted.requested_bytes().unwrap()), allocation);
             assert_eq!(roots[0], aliases[0]);
             assert_eq!(roots[1], aliases[1]);
         }
@@ -4672,7 +4652,7 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
     owner = grown.owner;
     let source = grown.roots[0];
     let original_identity = owner.owner_identity().unwrap();
-    let original_allocation = owner.live_base_and_layout().unwrap().1;
+    let original_allocation = (b5_families::physical_identity(&owner), owner.requested_bytes().unwrap());
     let baseline = RegionSetFragmentInstallVHeapBase {
         young_binary_words: 41,
         old_binary_words: 43,
@@ -4774,7 +4754,7 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
     };
     assert_eq!(result_root_ordinal, 1);
     assert_eq!(owner.owner_identity().unwrap(), original_identity);
-    assert_eq!(owner.live_base_and_layout().unwrap().1, original_allocation);
+    assert_eq!((b5_families::physical_identity(&owner), owner.requested_bytes().unwrap()), original_allocation);
     assert_eq!(replaced_roots[0], source);
     assert_eq!(
         (replacement_young_binary_words, replacement_old_binary_words),
@@ -4842,7 +4822,7 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
     };
     assert_eq!(result_root_ordinal, 1);
     assert_eq!(owner.owner_identity().unwrap(), original_identity);
-    assert_eq!(owner.live_base_and_layout().unwrap().1, original_allocation);
+    assert_eq!((b5_families::physical_identity(&owner), owner.requested_bytes().unwrap()), original_allocation);
     assert_eq!(inserted_roots[0], source);
     let (_, inserted) = owner
         .map_update_flat_descriptor(inserted_roots[1])
@@ -4861,9 +4841,9 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
     );
     let live = LiveB5Source::open(&owner).unwrap();
     assert_eq!(live.descriptor.cold_capacity, 8);
-    assert!(
-        live.unused_record_reserve().unwrap()
-            >= B5LayoutPlan::resident_record_reserve(live.descriptor, 0).unwrap()
+    assert_eq!(
+        b5_families::remaining_cold_slots(&owner),
+        live.descriptor.cold_capacity - live.descriptor.cold_len,
     );
     drop(live);
     let identity = owner.owner_identity().unwrap();

@@ -905,7 +905,8 @@ fn b5_owner_moves_across_threads_with_all_admitted_storage() {
 
     assert_send::<RegionSetOwner>();
     let _ = <PhantomData<RegionSetOwner> as AmbiguousIfSync<_>>::proof;
-    let _ = <PhantomData<B5Draft> as AmbiguousIfSend<_>>::proof;
+    assert_send::<B5Draft>();
+    let _ = <PhantomData<B5Draft> as AmbiguousIfSync<_>>::proof;
     let domain = Domain::new();
     let (owner, roots) = all_admitted_relocation_fixture(&domain);
     let mut roots = roots.into_vec();
@@ -1254,7 +1255,7 @@ fn b5_empty_owner_build_preserves_failure_classes_before_the_callback() {
         .with_empty_region_set_owner(&live_domain.lease, |owner| {
             assert_eq!(size_of_val(owner), 8);
             assert_eq!(align_of_val(owner), 8);
-            assert_eq!(owner.requested_bytes().unwrap(), 56);
+            assert_eq!(owner.requested_bytes().unwrap(), size_of::<RegionSetCore>());
         })
         .unwrap();
     assert_eq!(

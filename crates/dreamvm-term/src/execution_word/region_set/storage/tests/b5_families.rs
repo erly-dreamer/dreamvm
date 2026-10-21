@@ -108,14 +108,21 @@ pub(super) fn physical_requested_bytes(owner: &RegionSetOwner) -> usize {
         + core.literal_origins.capacity() * size_of::<ResidentLiteralOrigin>()
 }
 
-pub(super) fn physical_identity(owner: &RegionSetOwner) -> (usize, usize, usize, usize) {
+pub(super) fn physical_identity(owner: &RegionSetOwner) -> (usize, usize, usize, usize, usize, usize) {
     let core = owner.core.as_ref().unwrap();
     (
         core::ptr::from_ref(&**core).addr(),
         core.young.words.as_ptr().addr(),
+        core.young.starts.as_ptr().addr(),
         core.old.words.as_ptr().addr(),
+        core.old.starts.as_ptr().addr(),
         core.cold.as_ptr().addr(),
     )
+}
+
+pub(super) fn remaining_cold_slots(owner: &RegionSetOwner) -> usize {
+    let core = owner.core.as_ref().unwrap();
+    core.cold.capacity() - core.cold.len()
 }
 
 fn fresh_requested_bytes(plan: &B5LayoutPlan) -> usize {
@@ -139,14 +146,41 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     assert!(core.old.words.is_empty());
     assert!(core.cold.is_empty());
     assert_eq!(core.cold.capacity(), 0);
+    assert_eq!(empty.occupied_cold_record_words(), 0);
     empty.close();
 
-    let input = inhabited_input();
+    let reserved = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 7,
+        },
+    ).unwrap();
+    assert_eq!(remaining_cold_slots(&reserved), 7);
+    assert_eq!(reserved.occupied_cold_record_words(), 0);
+    assert_eq!(reserved.requested_bytes().unwrap(), size_of::<RegionSetCore>() + 7 * size_of::<physical::ColdSlot>());
+    reserved.close();
+
+    let mut input = inhabited_input();
+    input.young.capacity = 7;
+    input.old.capacity = 5;
+    input.descriptor_capacity = 6;
     let plan = B5LayoutPlan::prepare(&input).unwrap();
     let expected = fresh_requested_bytes(&plan);
     let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
     let source = LiveB5Source::open(&owner).unwrap();
     assert_eq!(owner.requested_bytes().unwrap(), expected);
+    eprintln!(
+        "safe_region_owner owner_bytes={} core_bytes={} cold_record_bytes={} cold_slot_bytes={} fixture_requested_bytes={}",
+        size_of::<RegionSetOwner>(),
+        size_of::<RegionSetCore>(),
+        size_of::<physical::ColdRecord>(),
+        size_of::<physical::ColdSlot>(),
+        owner.requested_bytes().unwrap(),
+    );
     assert_eq!(owner.requested_bytes().unwrap(), physical_requested_bytes(&owner));
     for space in [DirectSpace::Young, DirectSpace::Old] {
         let buffer = source.core.direct(space);
@@ -160,8 +194,17 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
             assert_eq!(buffer.pointer(index).unwrap(), NonNull::from(&buffer.words[index]));
         }
         assert_eq!(buffer.pointer(capacity), Err(B5ProjectionRejection::IndexOutOfBounds));
+        let len = match space {
+            DirectSpace::Young => source.descriptor.young_len,
+            DirectSpace::Old => source.descriptor.old_len,
+        };
+        for index in len..capacity {
+            assert_eq!(buffer.words[index], ObjectStorageWord::uninitialized());
+            assert_eq!(buffer.start(index).unwrap(), DirectStartMetadata::heap(DirectStartShape::Vacant));
+        }
     }
     assert_eq!(plan.records.len(), 2);
+    assert_eq!(owner.occupied_cold_record_words(), 2 * size_of::<physical::ColdRecord>().div_ceil(BEAM_WORD_BYTES));
     for (index, plan_record) in plan.records.iter().enumerate() {
         let (_, qualified, record) = source.record_pointer(index).unwrap();
         assert_eq!(plan_record.index, index);

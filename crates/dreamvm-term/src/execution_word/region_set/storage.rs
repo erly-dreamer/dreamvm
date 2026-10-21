@@ -6542,13 +6542,13 @@ struct PreparedRegionSetTermBuild {
 #[derive(Clone)]
 struct B5RetirementPlan {
     publication: PublicationTargetReceipt,
+    #[cfg(feature = "test-observability")]
     requested_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum B5RetirementIncident {
     Descriptor(usize),
-    Header,
     FragmentSource,
 }
 
@@ -6952,9 +6952,6 @@ impl B5LayoutPlan {
         })
     }
 
-    fn canonical_descriptor(&self, _input: &FreshB5Input) -> Option<CanonicalDescriptor> {
-        self.descriptor
-    }
 }
 
 struct LiveB5Source<'owner> {
@@ -7597,6 +7594,7 @@ impl<'owner> LiveB5Source<'owner> {
     fn retirement_plan(&self) -> B5RetirementPlan {
         B5RetirementPlan {
             publication: self.marker().pin_receipt(),
+            #[cfg(feature = "test-observability")]
             requested_bytes: self.core.requested_bytes(),
         }
     }
@@ -9076,7 +9074,6 @@ struct TestLifecycleSnapshot {
     fragment_nested_memo_comparisons: usize,
     contained_resource_retirement_incidents: usize,
     draft_descriptor_retirement_incidents: usize,
-    draft_header_retirement_incidents: usize,
 }
 
 #[cfg(test)]
@@ -9099,7 +9096,6 @@ thread_local! {
             fragment_nested_memo_comparisons: 0,
             contained_resource_retirement_incidents: 0,
             draft_descriptor_retirement_incidents: 0,
-            draft_header_retirement_incidents: 0,
         }) };
     static DRAFT_RECORD_DROP_PANIC: std::cell::RefCell<
         Option<(DescriptorRecordKind, Arc<AtomicUsize>)>
@@ -11654,7 +11650,7 @@ impl RegionSetOwner {
         plan: B5LayoutPlan,
         faults: FaultSelector,
     ) -> Result<Self, B5BuildRejection> {
-        let expected_descriptor = plan.canonical_descriptor(&input);
+        let expected_descriptor = plan.descriptor;
         let marker = lease
             .mint_publication_target_marker()
             .map_err(B5BuildRejection::TermDomain)?;
@@ -13091,6 +13087,7 @@ impl RegionSetOwner {
         self.core.as_deref().ok_or(B5ProjectionRejection::Closed)
     }
 
+    #[cfg(test)]
     fn live_core_mut(&mut self) -> Result<&mut RegionSetCore, B5ProjectionRejection> {
         self.core.as_deref_mut().ok_or(B5ProjectionRejection::Closed)
     }
@@ -20844,6 +20841,7 @@ fn write_hamt_descriptor_record(
 }
 
 fn drop_cold_record(record: ResidentDescriptorInput) {
+    #[cfg(test)]
     let kind = record.kind();
     match record {
         ResidentDescriptorInput::Resource(record) => drop(record.into_inner()),

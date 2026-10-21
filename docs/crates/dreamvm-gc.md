@@ -945,8 +945,9 @@ limit and checked occupied direct-word extent. This narrow projection does not
 open cold records or copy unrelated collection policy. Collection decisions
 retain the complete ordinary observation, including cold allocation pressure.
 
-Cold record allocation pressure uses checked occupied record words, excluding
-vacant reserve, descriptor slot capacity and direct regions. The process heap
+Cold record allocation pressure uses checked occupied typed payload-enum
+seats, excluding vacant reserve, slot metadata and direct regions. This is
+the actual enum seat extent, independent of the selected payload family. The process heap
 retains the occupied-word baseline from its last successful collection. New
 record words above that baseline request the ordinary complete-root collection
 boundary when they exceed the existing young heap limit. Failed collection
@@ -1066,10 +1067,11 @@ limit agrees with the original pinned fallback/refusal oracle. It remains
 active beside the first-Minor refusal and ordinary Full controls; these
 bounded cases do not establish complete geometry or cadence parity.
 
-Process heap observation carries the exact requested layout extent of the
-sole published B5 allocation. It includes the coallocated header and reserved
-spaces once, and excludes borrowed literal owners, external manifest backing
-and unpublished transaction candidates. It is neither allocator usable size
+Process heap observation carries the actual requested extents of the published
+safe core, initialized word/start buffers, typed cold-vector capacity and active
+literal-origin metadata. Each concrete allocation is counted once. It excludes
+borrowed literal owners, external payload/manifest backing and unpublished
+transaction candidates. It is neither allocator usable size
 nor a VM-wide memory total. The scalar follows the existing owner-qualified
 observation boundary without adding an allocation owner.
 

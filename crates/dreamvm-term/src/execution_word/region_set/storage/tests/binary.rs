@@ -278,8 +278,8 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     let tuple = owner
         .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Boxed)
         .unwrap();
-    // A real stopped resident growth backs the already selected spare
-    // directory slots. Fresh owner density remains unchanged.
+    // Grow the actual direct buffers and typed cold vector so the following
+    // imports and term build append into reserved storage.
     let grown = owner
         .grow_stopped_inner(
             Some(&domain.lease),
@@ -296,12 +296,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     let binary = grown.roots[0];
     let tuple = grown.roots[1];
     let resident_bytes = owner.requested_bytes().unwrap();
-    let source = LiveB5Source::open(&owner).unwrap();
-    assert!(
-        source.unused_record_reserve().unwrap()
-            >= B5LayoutPlan::resident_record_reserve(source.descriptor, 0).unwrap()
-    );
-    drop(source);
+    assert_eq!(super::b5_families::remaining_cold_slots(&owner), 15);
     let base = RegionSetFragmentInstallVHeapBase {
         young_binary_words: bytes.len() / BEAM_WORD_BYTES,
         old_binary_words: 0,
@@ -312,10 +307,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     let transit = owner
         .prepare_fragment_heap_copy_transit(&domain.lease, first)
         .unwrap();
-    let before_import_reserve = LiveB5Source::open(&owner)
-        .unwrap()
-        .unused_record_reserve()
-        .unwrap();
+    let before_import_reserve = super::b5_families::remaining_cold_slots(&owner);
     let single = owner
         .install_fragment_copy_inner(
             &domain.lease,
@@ -330,13 +322,10 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
         .unwrap_or_else(|failure| panic!("single resident import: {:?}", failure.rejection));
     owner = single.owner;
     assert_eq!(owner.requested_bytes().unwrap(), resident_bytes);
-    let after_single_reserve = LiveB5Source::open(&owner)
-        .unwrap()
-        .unused_record_reserve()
-        .unwrap();
+    let after_single_reserve = super::b5_families::remaining_cold_slots(&owner);
     assert_eq!(
         before_import_reserve - after_single_reserve,
-        size_of::<ResidentResourceDescriptor>()
+        1
     );
     assert_eq!(
         single.replacement_young_binary_words,
@@ -371,11 +360,8 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     assert_eq!(owner.requested_bytes().unwrap(), resident_bytes);
     assert_eq!(
         after_single_reserve
-            - LiveB5Source::open(&owner)
-                .unwrap()
-                .unused_record_reserve()
-                .unwrap(),
-        2 * size_of::<ResidentResourceDescriptor>()
+            - super::b5_families::remaining_cold_slots(&owner),
+        2
     );
     assert_eq!(
         batch.replacement_young_binary_words,
@@ -384,7 +370,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     let mut roots = batch.existing_roots.into_vec();
     roots.extend(batch.exported_roots);
     let roots = roots.into_boxed_slice();
-    // A fitting float retains the original typed record reserve and roots.
+    // A fitting float retains the reserved cold seats and roots.
     let float = PreparedTermBuildPlan::build(0, |builder, _roots| {
         let result = builder.float(1.25)?;
         builder.select_result(result)

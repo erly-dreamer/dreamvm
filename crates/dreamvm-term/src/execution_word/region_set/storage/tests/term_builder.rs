@@ -3311,8 +3311,8 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
             },
         )
         .unwrap();
-        // A fresh owner backs no typed records. A stopped growth backs the spare
-        // directory slots, as every resident heap has after its first growth.
+        // Exercise the fitting copy after a real stopped growth enlarges both
+        // the direct buffer and the already backed typed cold vector.
         owner
             .grow_stopped_inner(
                 Some(&domain.lease),
@@ -3415,6 +3415,12 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
             assert!(
                 receiver.occupied_cold_record_words() > cold_before,
                 "identity records are cold descriptors"
+            );
+            let occurrences = [1, 1, 2, 3, 3, 2, 2, 3][usize::try_from(shape).unwrap()];
+            assert_eq!(
+                receiver.occupied_cold_record_words() - cold_before,
+                occurrences * size_of::<physical::ColdRecord>().div_ceil(BEAM_WORD_BYTES),
+                "physical payload seats, shape {shape}",
             );
             records_by_shape.push((shape, receiver.occupied_cold_record_words() - cold_before));
             assert_eq!(owner_projection_state(&sender), source_before);

@@ -174,7 +174,7 @@ pub(super) fn fragment_heap_copy_resource_aliases_share_one_fresh_cold_slot() {
     assert_eq!(success.exported_roots.as_ref(), [external_word(1); 2]);
     assert_eq!(alias.strong_count(), 2);
     let projection = owner_projection_state(&success.owner);
-    assert_eq!(projection.requested_bytes, 176);
+    assert_eq!(projection.requested_bytes, super::b5_families::physical_requested_bytes(&success.owner));
     assert_eq!(projection.descriptor.young_len, 0);
     assert_eq!(projection.descriptor.cold_len, 1);
     assert!(projection.direct_words.is_empty());
@@ -243,7 +243,7 @@ pub(super) fn fragment_heap_copy_distinct_resource_loci_keep_distinct_slots_and_
         );
         assert_eq!(alias.strong_count(), 3);
         let projection = owner_projection_state(&success.owner);
-        assert_eq!(projection.requested_bytes, 232);
+        assert_eq!(projection.requested_bytes, super::b5_families::physical_requested_bytes(&success.owner));
         assert_eq!(projection.descriptor.young_len, 0);
         assert_eq!(projection.descriptor.cold_len, 2);
         assert!(projection.direct_words.is_empty());
@@ -355,7 +355,7 @@ pub(super) fn fragment_heap_copy_resource_import_has_exact_inhabited_layout_delt
         )
         .unwrap();
         let before = owner_projection_state(&owner);
-        assert_eq!(before.requested_bytes, 328);
+        assert_eq!(before.requested_bytes, super::b5_families::physical_requested_bytes(&owner));
         let existing_roots = vec![
             owner
                 .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
@@ -378,14 +378,8 @@ pub(super) fn fragment_heap_copy_resource_import_has_exact_inhabited_layout_delt
             .unwrap_or_else(|_| panic!("the inhabited Resource import must install"));
         let after = owner_projection_state(&success.owner);
         assert_fragment_reserved_geometry(&success.owner, 7);
-        assert_eq!(
-            after.requested_bytes - before.requested_bytes,
-            resource_count * size_of::<ResidentResourceDescriptor>()
-                + LiveB5Source::open(&success.owner)
-                    .unwrap()
-                    .unused_record_reserve()
-                    .unwrap()
-        );
+        assert_eq!(after.requested_bytes, before.requested_bytes);
+        assert_eq!(after.requested_bytes, super::b5_families::physical_requested_bytes(&success.owner));
         assert_eq!(after.descriptor.young_len, 3);
         assert_eq!(after.descriptor.young_capacity, 7);
         assert_eq!(after.descriptor.cold_len, expected_cold_len);
@@ -426,7 +420,7 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
         .install_fragment_copy(&domain.lease, Box::new([]), transit)
         .unwrap_or_else(|_| panic!("aliased MagicRef roots must install once per locus"));
     let projection = owner_projection_state(&success.owner);
-    assert_eq!(projection.requested_bytes, 208);
+    assert_eq!(projection.requested_bytes, super::b5_families::physical_requested_bytes(&success.owner));
     assert_eq!(projection.descriptor.young_len, 0);
     assert_eq!(projection.descriptor.cold_len, 1);
     assert_eq!(
@@ -466,7 +460,7 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
         .install_fragment_copy(&domain.lease, Box::new([]), transit)
         .unwrap_or_else(|_| panic!("distinct equal-shell MagicRef loci must stay distinct"));
     let projection = owner_projection_state(&success.owner);
-    assert_eq!(projection.requested_bytes, 296);
+    assert_eq!(projection.requested_bytes, super::b5_families::physical_requested_bytes(&success.owner));
     assert_eq!(projection.descriptor.young_len, 0);
     assert_eq!(projection.descriptor.cold_len, 2);
     assert_eq!(
@@ -507,7 +501,7 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
     )
     .unwrap();
     let before = owner_projection_state(&owner);
-    assert_eq!(before.requested_bytes, 328);
+    assert_eq!(before.requested_bytes, super::b5_families::physical_requested_bytes(&owner));
     let (payload, saves, drops) = tracked_magic_payload(None);
     let payload_alias = payload.clone();
     let fragment = fragments.sealed_magic(domain.vm.mint_ref_words(&[129]).unwrap(), payload, 1);
@@ -519,15 +513,8 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
         .unwrap_or_else(|_| panic!("one inhabited MagicRef import must install"));
     let after = owner_projection_state(&success.owner);
     assert_fragment_reserved_geometry(&success.owner, 7);
-    assert_eq!(
-        after.requested_bytes - before.requested_bytes,
-        size_of::<ResidentMagicRefDescriptor>()
-            + LiveB5Source::open(&success.owner)
-                .unwrap()
-                .unused_record_reserve()
-                .unwrap(),
-        "the allocation includes typed storage for the vacant cold slots"
-    );
+    assert_eq!(after.requested_bytes, before.requested_bytes);
+    assert_eq!(after.requested_bytes, super::b5_families::physical_requested_bytes(&success.owner));
     assert_eq!(after.descriptor.cold_len, 2);
     assert_eq!(after.descriptor.cold_capacity, 4);
     assert_eq!(saves.load(Ordering::SeqCst), 0);
@@ -560,7 +547,7 @@ pub(super) fn fragment_heap_copy_resource_magic_order_preserves_exact_descriptor
             .install_fragment_copy(&domain.lease, Box::new([]), transit)
             .unwrap_or_else(|_| panic!("Resource and MagicRef must install in locus order"));
         let projection = owner_projection_state(&success.owner);
-        assert_eq!(projection.requested_bytes, 264);
+        assert_eq!(projection.requested_bytes, super::b5_families::physical_requested_bytes(&success.owner));
         assert_eq!(projection.descriptor.young_len, 0);
         assert_eq!(projection.descriptor.cold_len, 2);
         assert_eq!(
@@ -1788,7 +1775,7 @@ pub(super) fn fragment_heap_copy_binary_import_has_exact_inhabited_layout_delta(
     )
     .unwrap();
     let before = owner_projection_state(&owner);
-    assert_eq!(before.requested_bytes, 328);
+    assert_eq!(before.requested_bytes, super::b5_families::physical_requested_bytes(&owner));
     let existing_roots = vec![
         owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
@@ -5493,7 +5480,7 @@ fn fragment_heap_copy_pid_ref_fits_preserve_owner_roots_and_aliases() {
 }
 
 #[test]
-fn fragment_heap_copy_pid_ref_byte_tail_miss_uses_replacement() {
+fn fragment_heap_copy_pid_ref_cold_slot_miss_uses_replacement() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let owner = RegionSetOwner::build(
@@ -5503,7 +5490,7 @@ fn fragment_heap_copy_pid_ref_byte_tail_miss_uses_replacement() {
             old: direct_input(0, DirectStartShape::Cons),
             resident_descriptors: Box::new([]),
             hamt_descriptors: Box::new([]),
-            descriptor_capacity: 8,
+            descriptor_capacity: 0,
         },
     )
     .unwrap();
@@ -5511,12 +5498,13 @@ fn fragment_heap_copy_pid_ref_byte_tail_miss_uses_replacement() {
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
         .unwrap();
     let identity = owner.owner_identity().unwrap();
+    assert_eq!(super::b5_families::remaining_cold_slots(&owner), 0);
     let transit = owner
         .prepare_fragment_heap_copy_transit(&domain.lease, fragments.sealed_pid_ref_graph())
         .unwrap();
     let result = owner
         .install_fragment_copy(&domain.lease, vec![retained].into_boxed_slice(), transit)
-        .unwrap_or_else(|failure| panic!("typed byte miss: {:?}", failure.rejection));
+        .unwrap_or_else(|failure| panic!("cold slot miss: {:?}", failure.rejection));
     assert_ne!(result.owner.owner_identity().unwrap(), identity);
     assert_eq!(result.existing_roots.len(), 1);
     let source = LiveB5Source::open(&result.owner).unwrap();
