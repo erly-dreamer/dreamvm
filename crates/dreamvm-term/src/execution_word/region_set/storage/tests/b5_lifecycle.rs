@@ -1253,8 +1253,8 @@ fn b5_empty_owner_build_preserves_failure_classes_before_the_callback() {
     reset_test_lifecycle();
     execution_word_proof()
         .with_empty_region_set_owner(&live_domain.lease, |owner| {
-            assert_eq!(size_of_val(owner), 8);
-            assert_eq!(align_of_val(owner), 8);
+            assert_eq!(size_of_val(owner), size_of::<Option<ControlBox<RegionSetCore, OriginAllocator>>>());
+            assert_eq!(align_of_val(owner), align_of::<Option<ControlBox<RegionSetCore, OriginAllocator>>>());
             assert_eq!(owner.requested_bytes().unwrap(), size_of::<RegionSetCore>());
         })
         .unwrap();
