@@ -1019,6 +1019,13 @@ persistent-source binding. Resident literal reuse remains canonical. A later
 literal match redirects an earlier graft, flattens planned aliases, and prunes
 obsolete bodies and prepared payload owners before layout and publication.
 
+The invocation-local nested-head memo keeps a bounded linear prefix, then
+promotes once to a fallibly reserved PlanMap. Both admission paths use the
+same source/binding-qualified keys and retain strong original-edge custody.
+Promotion reserves before moving owners, so refusal preserves the prefix for
+retry. The [selection evidence](../perf/runs/fragment-head-memo-2026-10-21.md)
+records the large-input CPU benefit, small-case costs and larger scratch.
+
 ## Public surface
 
 The bounded detached visitor can optionally retain canonical node sources for

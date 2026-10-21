@@ -8,6 +8,14 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [bounded Fragment head memo](runs/fragment-head-memo-2026-10-21.md)
+uses 2.0% to 6.3% less child CPU on the measured large independent-head
+commands. One-head nested commands cost 0.55% to 0.81% more CPU, and promotion
+at 65 flat heads costs 0.35% CPU and 1.41% instructions. Large independent
+nested scratch grows by 135,184 requested bytes. The earlier all-Map form is
+rejected. This is an owning Term libtest tradeoff, with no input-frequency,
+whole-runtime recovery or memory-saving claim.
+
 The [short-leaf policy experiment](runs/native-leaf-policy-2026-10-21.md)
 is rejected: current-ABI callee handoff costs 53.94 times the child CPU and
 34.10 times the instructions of the existing host scalar projection on the

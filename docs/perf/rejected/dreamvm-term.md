@@ -1,5 +1,24 @@
 # Rejected term performance candidates
 
+## All-Map Fragment head memo
+
+**Idea:** Replace the invocation-local linear Store/binding memo with a PlanMap
+from its first entry, retaining exact qualified keys and strong edge custody.
+
+**Verdict:** reject the all-Map form. Confirmed release Term libtests cost
++4.492% child CPU at 32 independent flat heads and +4.550% CPU at 1,024
+bindings, with +11.486% whole-command peak RSS in the latter. Its paired CPU
+median 95% interval is +4.205% to +4.989%. These observations remain separate
+from later bounded measurements.
+
+**Evidence:** The [dated selection report](../runs/fragment-head-memo-2026-10-21.md)
+and [raw packet](../runs/fragment-head-memo-2026-10-21.json.zst) retain original
+source tags, ordinary System-allocator products, every A/A and A/B phase,
+confirmation and separate allocation diagnostics. The bounded linear-prefix
+form is selected for its large-input CPU and work bound with explicit tiny
+and promotion costs; the all-Map feature and control are deleted. No selected
+RSS saving or whole-runtime recovery is claimed.
+
 ## Fixed scratch for writable append
 
 **Idea:** Replace the fitting writable append's temporary seven-word BuildVec
