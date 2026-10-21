@@ -75,6 +75,7 @@ use support::{TempDir, otp_root, python3, tool_bin, toolchain_path};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// A controlling terminal is required: skip cleanly where the sandbox has no
 /// `/dev/ptmx` (the PTY driver could only `pty.fork()` and fail, proving nothing).
@@ -110,6 +111,7 @@ fn run_driver(
     bin: &Path,
     via_argv0: bool,
     dir: &Path,
+    backstop: Duration,
 ) -> String {
     let driver = dir.join("pty_driver.py");
     let mut f = std::fs::File::create(&driver).expect("write pty driver");
@@ -128,11 +130,8 @@ fn run_driver(
     };
 
     // Backstop only -- each driver self-caps internally via its own HARD_CAP.
-    // Generous (150s) so it clears the SIGSTOP/SIGCONT driver's raised HARD_CAP
-    // (120s): that driver's boot-to-prompt wait is CPU-starved under a saturated
-    // full-workspace run and needs the headroom (see #152 note on PTY_DRIVER_STOP).
     let out = Command::new("timeout")
-        .arg("150")
+        .arg(backstop.as_secs().to_string())
         .arg(py)
         .arg(&driver)
         .arg(&target)
@@ -234,7 +233,15 @@ fn sigwinch_resize_rewrap_matches_otp() {
     };
     let dir = tempdir("winch");
 
-    let otp_run = run_driver(&otp_root, &py, PTY_DRIVER_WINCH, &otp_erl, false, &dir);
+    let otp_run = run_driver(
+        &otp_root,
+        &py,
+        PTY_DRIVER_WINCH,
+        &otp_erl,
+        false,
+        &dir,
+        Duration::from_secs(70),
+    );
     let otp_geometry =
         line_value(&otp_run, "GEOMETRY").expect("OTP erl produced no GEOMETRY result over the pty");
     assert_eq!(otp_geometry, "{{ok,30},{ok,24}}");
@@ -266,6 +273,7 @@ fn sigwinch_resize_rewrap_matches_otp() {
         &support::dream_bin(),
         true,
         &dir,
+        Duration::from_secs(70),
     );
     let dream_geometry = line_value(&dream_run, "GEOMETRY")
         .expect("DREAM erl produced no GEOMETRY result over the pty");
@@ -350,7 +358,15 @@ fn ctrl_g_job_control_matches_otp() {
     };
     let dir = tempdir("ctrlg");
 
-    let otp_out = run_driver(&otp_root, &py, PTY_DRIVER_CTRLG, &otp_erl, false, &dir);
+    let otp_out = run_driver(
+        &otp_root,
+        &py,
+        PTY_DRIVER_CTRLG,
+        &otp_erl,
+        false,
+        &dir,
+        Duration::from_secs(70),
+    );
     let keys = ["MENU_HEX", "S_HEX", "JOBS_HEX", "CONN_HEX"];
     let otp: Vec<(&str, String)> = keys
         .iter()
@@ -385,6 +401,7 @@ fn ctrl_g_job_control_matches_otp() {
         &support::dream_bin(),
         true,
         &dir,
+        Duration::from_secs(70),
     );
     for (k, otp_v) in &otp {
         let dream_v = line_value(&dream_out, k)
@@ -505,6 +522,7 @@ fn sigstop_sigcont_resume_matches_otp() {
         &otp_erl,
         false,
         &dir,
+        Duration::from_secs(150),
     ));
 
     // Oracle sanity: OTP must NOT stop on the discarded SIGTSTP, MUST stop on
@@ -523,6 +541,7 @@ fn sigstop_sigcont_resume_matches_otp() {
         &support::dream_bin(),
         true,
         &dir,
+        Duration::from_secs(150),
     ));
 
     assert_eq!(

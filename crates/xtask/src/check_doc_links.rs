@@ -251,14 +251,14 @@ pub fn extract_links_from_line(line: &str) -> Vec<String> {
 
     // Check reference link definition: ^\s*\[([^\]]+)\]:\s*(\S+)
     let trimmed = stripped.trim();
-    if trimmed.starts_with('[') {
-        if let Some(idx) = trimmed.find("]:") {
-            let rest = trimmed[idx + 2..].trim();
-            if !rest.is_empty() {
-                let dest = rest.split_whitespace().next().unwrap_or("");
-                if !dest.is_empty() {
-                    links.push(dest.to_string());
-                }
+    if trimmed.starts_with('[')
+        && let Some(idx) = trimmed.find("]:")
+    {
+        let rest = trimmed[idx + 2..].trim();
+        if !rest.is_empty() {
+            let dest = rest.split_whitespace().next().unwrap_or("");
+            if !dest.is_empty() {
+                links.push(dest.to_string());
             }
         }
     }
@@ -267,21 +267,22 @@ pub fn extract_links_from_line(line: &str) -> Vec<String> {
     let bytes = stripped.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'[' {
-            if let Some(close_b_rel) = stripped[i + 1..].find(']') {
-                let close_b = i + 1 + close_b_rel;
-                if close_b + 1 < bytes.len() && bytes[close_b + 1] == b'(' {
-                    if let Some(close_p_rel) = stripped[close_b + 2..].find(')') {
-                        let close_p = close_b + 2 + close_p_rel;
-                        let raw_dest = stripped[close_b + 2..close_p].trim();
-                        let dest = raw_dest.split_whitespace().next().unwrap_or("");
-                        if !dest.is_empty() {
-                            links.push(dest.to_string());
-                        }
-                        i = close_p + 1;
-                        continue;
-                    }
+        if bytes[i] == b'['
+            && let Some(close_b_rel) = stripped[i + 1..].find(']')
+        {
+            let close_b = i + 1 + close_b_rel;
+            if close_b + 1 < bytes.len()
+                && bytes[close_b + 1] == b'('
+                && let Some(close_p_rel) = stripped[close_b + 2..].find(')')
+            {
+                let close_p = close_b + 2 + close_p_rel;
+                let raw_dest = stripped[close_b + 2..close_p].trim();
+                let dest = raw_dest.split_whitespace().next().unwrap_or("");
+                if !dest.is_empty() {
+                    links.push(dest.to_string());
                 }
+                i = close_p + 1;
+                continue;
             }
         }
         i += 1;
@@ -333,7 +334,7 @@ pub fn strip_markdown_links(text: &str) -> String {
 /// Generate a GitHub-style slug for a heading.
 pub fn github_slug(heading: &str) -> String {
     let text = strip_markdown_links(heading);
-    let text = text.replace('`', "").replace('*', "");
+    let text = text.replace(['`', '*'], "");
     let text = text.to_lowercase();
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -369,14 +370,14 @@ pub fn collect_anchors(content: &str) -> BTreeSet<String> {
             if rest.starts_with(' ') || rest.starts_with('\t') {
                 let mut heading = rest.trim();
                 // Check for custom heading anchor {#custom-id} at end
-                if let Some(brace_start) = heading.rfind("{#") {
-                    if heading.ends_with('}') {
-                        let custom_id = heading[brace_start + 2..heading.len() - 1].trim();
-                        if !custom_id.is_empty() {
-                            anchors.insert(custom_id.to_string());
-                        }
-                        heading = heading[..brace_start].trim();
+                if let Some(brace_start) = heading.rfind("{#")
+                    && heading.ends_with('}')
+                {
+                    let custom_id = heading[brace_start + 2..heading.len() - 1].trim();
+                    if !custom_id.is_empty() {
+                        anchors.insert(custom_id.to_string());
                     }
+                    heading = heading[..brace_start].trim();
                 }
                 let slug = github_slug(heading);
                 if !slug.is_empty() {
@@ -493,31 +494,28 @@ fn check_markdown_docs(
                     // Record reachability edge if target is in docs_set
                     if let Ok(rel_target) = target_path.strip_prefix(root) {
                         let rel_target_buf = rel_target.to_path_buf();
-                        if docs_set.contains(&rel_target_buf) {
-                            if let Some(edges) = doc_graph.get_mut(rel_doc) {
-                                edges.insert(rel_target_buf);
-                            }
+                        if docs_set.contains(&rel_target_buf)
+                            && let Some(edges) = doc_graph.get_mut(rel_doc)
+                        {
+                            edges.insert(rel_target_buf);
                         }
                     }
 
                     // Check heading anchor if present and target is markdown
-                    if let Some(fragment) = fragment {
-                        if target_path.extension().and_then(|s| s.to_str()) == Some("md") {
-                            let anchors = file_anchors.get(&target_path);
-                            if let Some(anchors) = anchors {
-                                if !anchors.contains(fragment) {
-                                    let rel_target_disp = target_path
-                                        .strip_prefix(root)
-                                        .unwrap_or(&target_path)
-                                        .display();
-                                    errors.push(format!(
-                                        "{}:{}: heading anchor `#{fragment}` not found in `{rel_target_disp}`",
-                                        rel_doc.display(),
-                                        line_no + 1
-                                    ));
-                                }
-                            }
-                        }
+                    if let Some(fragment) = fragment
+                        && target_path.extension().and_then(|s| s.to_str()) == Some("md")
+                        && let Some(anchors) = file_anchors.get(&target_path)
+                        && !anchors.contains(fragment)
+                    {
+                        let rel_target_disp = target_path
+                            .strip_prefix(root)
+                            .unwrap_or(&target_path)
+                            .display();
+                        errors.push(format!(
+                            "{}:{}: heading anchor `#{fragment}` not found in `{rel_target_disp}`",
+                            rel_doc.display(),
+                            line_no + 1
+                        ));
                     }
                 }
             }

@@ -419,8 +419,12 @@ fn session_cookie_round_trip_returns_200() {
         })
         .expect("spawn driver thread");
     ready_rx
-        .recv()
-        .expect("the scheduler owner reports boot completion")
+        .recv_timeout(Duration::from_secs(90))
+        .unwrap_or_else(|e| {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            drop(drive_handle);
+            panic!("the scheduler owner failed to report boot completion within 90s: {e}");
+        })
         .unwrap_or_else(|error| panic!("{error}"));
 
     assert!(
@@ -436,7 +440,7 @@ fn session_cookie_round_trip_returns_200() {
     // the server may not emit `Set-Cookie`. Both outcomes are valid.
     let result1 = runtime.block_on(async {
         tokio::time::timeout(
-            Duration::from_secs(120),
+            Duration::from_secs(30),
             http_get(https_port, leaf_der.clone(), None),
         )
         .await
@@ -452,7 +456,7 @@ fn session_cookie_round_trip_returns_200() {
         Err(_) => {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             drop(drive_handle);
-            panic!("session-cookie: request 1 timed out (120s)");
+            panic!("session-cookie: request 1 timed out (30s)");
         }
     };
 
@@ -500,19 +504,19 @@ fn session_cookie_round_trip_returns_200() {
     // A 500 would indicate Plug.Session crashed on the parse/verify path.
     let result2 = runtime.block_on(async {
         tokio::time::timeout(
-            Duration::from_secs(120),
+            Duration::from_secs(30),
             http_get(https_port, leaf_der.clone(), Some(&cookie_to_send)),
         )
         .await
     });
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    drop(drive_handle);
+    let _ = drive_handle.join();
 
     let resp2 = match result2 {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => panic!("session-cookie: request 2 failed: {e}"),
-        Err(_) => panic!("session-cookie: request 2 timed out (120s)"),
+        Err(_) => panic!("session-cookie: request 2 timed out (30s)"),
     };
 
     let body2 = resp2.body_str();
@@ -527,7 +531,4 @@ fn session_cookie_round_trip_returns_200() {
         "session-cookie: request 2 body must contain the LiveView mount marker \
          id=\"counter\"; body: {body2}"
     );
-
-    // Convince the test runner we passed before the driver thread exits.
-    std::process::exit(0);
 }

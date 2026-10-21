@@ -309,8 +309,8 @@ pub(super) fn tokenize_erlexec_string(input: &str, allow_comments: bool) -> Vec<
 /// at the token's position before any other processing: the file's flags replace
 /// the `-args_file <path>` pair, preserving the surrounding command-line flags in
 /// source order. Nested `-args_file` directives inside the referenced file chain
-/// via the same recursive reader used for vm.args files (`read_vm_args_recursive`
-/// with cycle detection).
+/// via the same recursive reader (`read_erlexec_args_file` with cycle and depth
+/// enforcement).
 ///
 /// ## Splice semantics (as OTP splices them)
 ///
@@ -323,11 +323,9 @@ pub(super) fn tokenize_erlexec_string(input: &str, allow_comments: bool) -> Vec<
 ///
 /// ## Relative paths
 ///
-/// Command-line `-args_file` paths are resolved from the process working
-/// directory at invocation time (OTP `erlexec.c` uses `open()` relative to
-/// the inherited CWD). Relative paths inside the referenced file are resolved
-/// relative to that file's own directory (the existing recursive reader's
-/// policy).
+/// Command-line and nested `-args_file` paths are resolved from the process
+/// working directory at invocation time (OTP `erlexec.c` uses `open()` relative
+/// to the inherited CWD).
 ///
 /// Reference: `erts/etc/common/erlexec.c::initial_argv_massage` (the
 /// `strcmp(av[ix], "-args_file") == 0` branch calls `get_file_args`, which

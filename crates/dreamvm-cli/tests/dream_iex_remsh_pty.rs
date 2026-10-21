@@ -215,7 +215,7 @@ fn dream_iex_remsh_matches_reference_iex_against_the_same_target() {
 
     let run_client = |argv: &[&str]| {
         let output = Command::new("timeout")
-            .arg("90")
+            .arg("75")
             .arg(&python)
             .arg(&driver)
             .args(argv)

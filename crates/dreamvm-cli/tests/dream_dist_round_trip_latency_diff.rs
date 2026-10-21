@@ -230,7 +230,7 @@ fn run_otp_client(otp_root: &Path, epmd_port: u16, node: &str, peer: &str) -> f6
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .args(["-noshell", "-setcookie", COOKIE])
         .args(["-eval", &client_eval(node, peer)]);
-    let run = support::run_bounded(command, scaled(Duration::from_secs(60)));
+    let run = support::run_bounded(command, Duration::from_secs(30));
     average_micros("pinned OTP client", &run)
 }
 
@@ -248,7 +248,7 @@ fn run_dream_client_eval(otp_root: &Path, epmd_port: u16, eval: &str) -> f64 {
         .env("RUST_LOG", "off")
         .args(["erl", "-noshell", "-setcookie", COOKIE])
         .args(["-eval", eval]);
-    let run = support::run_bounded(command, scaled(Duration::from_secs(120)));
+    let run = support::run_bounded(command, scaled(Duration::from_secs(12)));
     average_micros("DREAM client", &run)
 }
 

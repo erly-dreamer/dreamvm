@@ -222,7 +222,7 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
     drop(f);
 
     let out = Command::new("timeout")
-        .arg("90")
+        .arg("75")
         .arg(&py)
         .arg(&driver)
         .arg(&erl)
@@ -348,7 +348,7 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
 
     let run_client = |argv: &[&str]| {
         let out = Command::new("timeout")
-            .arg("90")
+            .arg("75")
             .arg(&py)
             .arg(&driver)
             .args(argv)

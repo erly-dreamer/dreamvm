@@ -129,7 +129,7 @@ use std::time::Duration;
 /// line of test source changing. The last of those found six, and their scoped
 /// caps are in `.config/nextest.toml` rather than here, because a cap that the
 /// measurement supports fixes the ordering where a waiver only records it.
-const WAIVED: &[&str] = &["session_cookie_round_trip_returns_200"];
+const WAIVED: &[&str] = &[];
 
 /// One `#[test]` and what it asks for.
 #[derive(Debug, PartialEq, Eq)]
