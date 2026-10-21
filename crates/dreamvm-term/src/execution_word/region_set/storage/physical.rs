@@ -55,7 +55,6 @@ impl ColdRecord {
                 ControlBox::try_new_in(record, allocator.clone())
                     .map_err(|_| B5BuildRejection::AllocationFailure)?,
             ),
-            ResidentDescriptorInput::Hamt(record) => Self::Hamt(record),
         })
     }
 

@@ -1609,7 +1609,6 @@ enum ResidentDescriptorInput {
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
-    Hamt(HamtDescriptor),
 }
 
 impl ResidentDescriptorInput {
@@ -1628,7 +1627,6 @@ impl ResidentDescriptorInput {
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
-            Self::Hamt(_) => DescriptorRecordKind::HamtMap,
         }
     }
 }
@@ -11764,11 +11762,13 @@ impl RegionSetOwner {
                 .descriptor_input_index(index)
                 .ok_or(B5BuildRejection::MissingDescriptorInput)?;
             let record = match input_index {
-                FreshDescriptorInputIndex::Resident(input_index) => input.resident_descriptors
-                    [input_index]
-                    .take()
-                    .ok_or(B5BuildRejection::MissingDescriptorInput)?,
-                FreshDescriptorInputIndex::Hamt(input_index) => ResidentDescriptorInput::Hamt(
+                FreshDescriptorInputIndex::Resident(input_index) => ColdRecord::prepare(
+                    input.resident_descriptors[input_index]
+                        .take()
+                        .ok_or(B5BuildRejection::MissingDescriptorInput)?,
+                    draft.core().cold.allocator(),
+                )?,
+                FreshDescriptorInputIndex::Hamt(input_index) => ColdRecord::Hamt(
                     input.hamt_descriptors[input_index]
                         .descriptor
                         .take()
@@ -11778,15 +11778,16 @@ impl RegionSetOwner {
                 ),
             };
             let age = match &record {
-                ResidentDescriptorInput::BinaryLease(record) => {
+                ColdRecord::BinaryLease(record) => {
                     HeapObjectAge::from_binary_generation(record.generation)
                 }
-                ResidentDescriptorInput::Hamt(record) => {
+                ColdRecord::Hamt(record) => {
                     HeapObjectAge::from_binary_generation(record.generation)
                 }
                 _ => HeapObjectAge::Fresh,
             };
-            write_resident_descriptor_record(&mut draft, index, record)?;
+            let record_plan = draft.plan.records[index];
+            write_resident_descriptor_record_at(draft.core_mut(), record_plan, record)?;
             #[cfg(test)]
             faults.check(BuildFaultPoint::AfterDescriptorRecord(index + 1))?;
             draft.core_mut().cold[index].age = age;
