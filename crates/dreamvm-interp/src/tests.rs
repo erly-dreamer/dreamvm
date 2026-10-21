@@ -10550,6 +10550,190 @@ fn debugger_inspection_post_body_settlement() {
             assert_eq!(pins.len(), 1);
         });
     }
+
+    // Part C: post-body returns and completed returns (Slice AF)
+    {
+        let mut process = make_process();
+        process.seed_activated_dispatch_module(&module);
+        let ret_val = proof.small(99).unwrap();
+        process.x_regs[0] = ret_val;
+        process.direct_tail_return_pending = true;
+
+        assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+        heap.with_term_scope(|mut scope| {
+            let mut pins = Vec::new();
+            let _plan = process
+                .prepare_debugger_inspection(
+                    &process_bifs,
+                    &mut scope,
+                    dreamvm_resources::DebuggerInspection::XRegister {
+                        index: 0,
+                        maximum_words: 1024,
+                    },
+                    true,
+                    &mut pins,
+                )
+                .unwrap();
+            assert_eq!(pins.len(), 1);
+        });
+
+        // completed_return
+        let mut process2 = make_process();
+        process2.seed_activated_dispatch_module(&module);
+        let ret_val2 = proof.small(88).unwrap();
+        process2.completed_return = Some(crate::resident::ResidentCompletedReturnHolder {
+            root: ret_val2,
+            detach: None,
+            source: None,
+        });
+        assert_eq!(process2.debugger_x_count(&process_bifs).unwrap(), 1);
+        heap.with_term_scope(|mut scope| {
+            let mut pins = Vec::new();
+            let _plan = process2
+                .prepare_debugger_inspection(
+                    &process_bifs,
+                    &mut scope,
+                    dreamvm_resources::DebuggerInspection::XRegister {
+                        index: 0,
+                        maximum_words: 1024,
+                    },
+                    true,
+                    &mut pins,
+                )
+                .unwrap();
+            assert_eq!(pins.len(), 1);
+        });
+    }
+
+    // Part D: active native local-call bank fallback (Slice AF)
+    {
+        let mut process = make_process();
+        process.seed_activated_dispatch_module(&module);
+        let val0 = proof.small(42).unwrap();
+        let val1 = proof.small(43).unwrap();
+        let mut bank = crate::selected_native_entry::NativeIntegerBank::try_new(
+            4,
+            process.nil_word,
+            dreamvm_term::ProcessWord::NON_VALUE,
+        )
+        .unwrap();
+        bank.x[0] = val0;
+        bank.x[1] = val1;
+        bank.live_x = 2;
+        let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+        process.native_local_call.active =
+            Some(crate::selected_native_entry::NativeLocalCallState {
+                owner,
+                generation: core::num::NonZeroU64::MIN,
+                entry_ip: 0,
+                arity: 2,
+                kind: crate::selected_native_entry::NativeLocalCallKind::Call,
+                entry_mode: crate::selected_native_entry::NativeLocalCallEntryMode::Direct,
+                base_y: 0,
+                base_words: 0,
+                base_calls: 0,
+                capacity: 4,
+                parents: 0,
+                frame_words: 0,
+                resume: 0,
+                source: crate::selected_native_entry::InstructionSource {
+                    function: crate::selected_native_entry::FunctionSourceIdentity {
+                        module: process
+                            .dispatch_module
+                            .as_ref()
+                            .unwrap()
+                            .module()
+                            .semantic_identity(),
+                        entry: Label::NO_FAIL,
+                    },
+                    offset: crate::selected_native_entry::InstructionOffset::new(0),
+                },
+                observed: 0,
+                paid: None,
+                returned_x_clobber: false,
+            });
+        process.native_local_call.bank = Some(bank);
+
+        assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 2);
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+        heap.with_term_scope(|mut scope| {
+            let mut pins = Vec::new();
+            let _plan0 = process
+                .prepare_debugger_inspection(
+                    &process_bifs,
+                    &mut scope,
+                    dreamvm_resources::DebuggerInspection::XRegister {
+                        index: 0,
+                        maximum_words: 1024,
+                    },
+                    true,
+                    &mut pins,
+                )
+                .unwrap();
+            assert_eq!(pins.len(), 1);
+            let _plan1 = process
+                .prepare_debugger_inspection(
+                    &process_bifs,
+                    &mut scope,
+                    dreamvm_resources::DebuggerInspection::XRegister {
+                        index: 1,
+                        maximum_words: 1024,
+                    },
+                    true,
+                    &mut pins,
+                )
+                .unwrap();
+            assert_eq!(pins.len(), 2);
+        });
+    }
+
+    // Part E: resident direct BIF trap stage Declined and RustlerReady (Slice AF)
+    {
+        let index = process_bifs
+            .lookup("erlang", "is_process_alive", 1)
+            .and_then(|idx| process_bifs.selected_index(idx))
+            .unwrap();
+        let mut process = make_process();
+        process.seed_activated_dispatch_module(&module);
+        let target = proof.small(55).unwrap();
+        process.x_regs[0] = target;
+
+        let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+        let call = process
+            .prepare_direct_process_bif_call(
+                index,
+                ResidentStatelessBifSite::CallExt,
+                Register::X(0),
+                Label::NO_FAIL,
+                false,
+                owner,
+                1,
+            )
+            .unwrap();
+
+        process.parked_direct_process_bif_trap =
+            Some(crate::resident::ParkedResidentProcessBifTrap {
+                call,
+                stage: crate::resident::ParkedResidentProcessBifTrapStage::Declined,
+                fallback: None,
+            });
+
+        assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
+        let prebody = process
+            .inspected_process_bif_prebody(&process_bifs)
+            .unwrap();
+        assert!(prebody.is_some());
+        assert_eq!(prebody.unwrap().1.len(), 1);
+    }
 }
 
 #[test]

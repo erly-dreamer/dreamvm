@@ -245,6 +245,22 @@ impl ProcessImpl {
         &self,
         process_bifs: &ProcessBifTable,
     ) -> Result<usize, ResidentStatelessBifFailure> {
+        if self.direct_tail_return_pending
+            || self.terminate_on_resume
+            || self.resume_via_sentinel_return
+            || self.completed_return.is_some()
+            || self
+                .parked_direct_process_bif_trap
+                .as_ref()
+                .is_some_and(|h| h.stage == ParkedResidentProcessBifTrapStage::Returned)
+        {
+            return Ok(1);
+        }
+        if self.native_local_call.active.is_some()
+            && let Some(bank) = self.native_local_call.bank.as_ref()
+        {
+            return Ok(bank.live_x as usize);
+        }
         if let Some((_, arguments)) = self.inspected_stateless_bif_prebody()? {
             return Ok(arguments.len());
         }
@@ -372,6 +388,38 @@ impl ProcessImpl {
     ) -> Result<Option<Slot>, ResidentStatelessBifFailure> {
         if index >= self.debugger_x_count(process_bifs)? {
             return Ok(None);
+        }
+        if let Some(holder) = self.completed_return.as_ref() {
+            if index == 0 {
+                return pin_slot(scope, holder.root, maximum_words, pins).map(Some);
+            }
+            return Ok(None);
+        }
+        if self.direct_tail_return_pending
+            || self.terminate_on_resume
+            || self.resume_via_sentinel_return
+            || self
+                .parked_direct_process_bif_trap
+                .as_ref()
+                .is_some_and(|h| h.stage == ParkedResidentProcessBifTrapStage::Returned)
+        {
+            if index == 0 {
+                let word = *self
+                    .x_regs
+                    .first()
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                return pin_slot(scope, word, maximum_words, pins).map(Some);
+            }
+            return Ok(None);
+        }
+        if self.native_local_call.active.is_some()
+            && let Some(bank) = self.native_local_call.bank.as_ref()
+        {
+            let word = *bank
+                .x
+                .get(index)
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+            return pin_slot(scope, word, maximum_words, pins).map(Some);
         }
         if let Some((_, arguments)) = self.inspected_stateless_bif_prebody()? {
             return pin_slot(scope, arguments[index], maximum_words, pins).map(Some);
@@ -543,9 +591,15 @@ impl ProcessImpl {
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::Dispatch)?
             .dispatch_borrow();
-        let mut ip = self.ip;
-        let mut returning = self.yielding_bif.is_some() && self.ip > 0;
-        let mut top = self.y_top;
+        let mut returning = (self.yielding_bif.is_some() && self.ip > 0)
+            || self.direct_tail_return_pending
+            || self.terminate_on_resume
+            || self.resume_via_sentinel_return
+            || self.completed_return.is_some()
+            || self
+                .parked_direct_process_bif_trap
+                .as_ref()
+                .is_some_and(|h| h.stage == ParkedResidentProcessBifTrapStage::Returned);
         let mut frames = Vec::new();
         frames
             .try_reserve(self.call_stack.len().saturating_mul(2).saturating_add(2))

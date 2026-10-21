@@ -245,12 +245,17 @@ impl ProcessImpl {
         };
         let call = &holder.call;
         if (holder.stage != ParkedResidentProcessBifTrapStage::BeforeBody
-            && holder.stage != ParkedResidentProcessBifTrapStage::Awaiting)
+            && holder.stage != ParkedResidentProcessBifTrapStage::Awaiting
+            && holder.stage != ParkedResidentProcessBifTrapStage::Declined
+            && holder.stage != ParkedResidentProcessBifTrapStage::RustlerReady)
             || !matches!(
                 call.site,
-                ResidentStatelessBifSite::CallExt | ResidentStatelessBifSite::CallExtOnly
+                ResidentStatelessBifSite::CallExt
+                    | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::Bif
+                    | ResidentStatelessBifSite::GcBif
+                    | ResidentStatelessBifSite::NifStartBifIntercept
             )
-            || call.materialized_target.is_some()
         {
             return Ok(None);
         }
@@ -261,10 +266,24 @@ impl ProcessImpl {
         if entry.arity as usize != call.argument_count {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        let arguments = self
-            .x_regs
-            .get(..call.argument_count)
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let arguments = match call.materialized_target {
+            Some(target) => {
+                let holder = self
+                    .gates
+                    .resident_stateless_bif()
+                    .as_ref()
+                    .filter(|holder| holder.generation == target.generation)
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                holder
+                    .arguments
+                    .get(..call.argument_count)
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+            }
+            None => self
+                .x_regs
+                .get(..call.argument_count)
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?,
+        };
         Ok(Some((entry, arguments)))
     }
 

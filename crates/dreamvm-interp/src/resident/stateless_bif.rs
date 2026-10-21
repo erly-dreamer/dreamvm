@@ -64,6 +64,24 @@ pub enum ResidentBifTarget {
     ErlDebuggerRerouteArgs,
 }
 
+impl ResidentBifTarget {
+    /// Inspectable module, function, and arity triple for non-stateless resident targets.
+    #[must_use]
+    pub fn inspected_mfa(&self) -> Option<(&'static str, &'static str, usize)> {
+        match self {
+            Self::InitGetArgument => Some(("init", "get_argument", 1)),
+            Self::InitConfigFd { set: false } => Some(("init", "get_configfd", 1)),
+            Self::InitConfigFd { set: true } => Some(("init", "set_configfd", 2)),
+            Self::CodeAtomicLoad => Some(("code", "atomic_load", 1)),
+            Self::SystemInfoSequentialTracer => Some(("erlang", "system_info", 1)),
+            Self::SystemLoggerSwap => Some(("erlang", "system_flag", 2)),
+            Self::NetKernelStartStopResult => Some(("net_kernel", "stop", 0)),
+            Self::ErlDebuggerBreakpointVerdict => Some(("erl_debugger", "breakpoint", 3)),
+            _ => None,
+        }
+    }
+}
+
 /// Failure to preserve one selected stateless-BIF transaction.
 #[doc(hidden)]
 #[derive(Debug, Error)]
@@ -992,20 +1010,30 @@ impl ProcessImpl {
         Ok(Some(holder))
     }
 
-    // Borrow the original admitted arguments only for actual external BIF
+    // Borrow the original admitted arguments for external and resident BIF
     // calls. Inline Bif/GcBif and compatibility recipes have different saved
     // context contracts and cannot use this external-call view.
     pub(crate) fn inspected_stateless_bif_prebody(
         &self,
-    ) -> Result<Option<(BifRef, &[ProcessWord])>, ResidentStatelessBifFailure> {
+    ) -> Result<Option<(ResidentBifTarget, &[ProcessWord])>, ResidentStatelessBifFailure> {
         let Some(owner) = self.dispatch_module.as_ref() else {
             return Ok(None);
         };
-        let Some(holder) = self.validated_stateless_bif_prebody(owner)? else {
-            return Ok(None);
-        };
-        let ResidentBifTarget::Stateless(bif) = holder.target else {
-            return Ok(None);
+        let holder = if let Some(holder) = self.validated_stateless_bif_prebody(owner)? {
+            holder
+        } else {
+            let Some(holder) = self.gates.resident_stateless_bif().as_ref() else {
+                return Ok(None);
+            };
+            if holder.terminal.is_some()
+                || holder.once_terminal.is_some()
+                || holder.exception.is_some()
+                || holder.resume_ip != self.ip
+                || !holder.owner.same_dispatch_owner(&owner.dispatch_borrow())
+            {
+                return Ok(None);
+            }
+            holder
         };
         if !matches!(
             holder.site,
@@ -1013,15 +1041,29 @@ impl ProcessImpl {
         ) {
             return Ok(None);
         }
-        let entry = self
-            .bif_table
-            .as_ref()
-            .and_then(|table| table.entry_view(bif))
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        if holder.arguments.len() != entry.arity as usize || !holder.opcode_paid {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
+        match holder.target {
+            ResidentBifTarget::Stateless(bif) => {
+                let entry = self
+                    .bif_table
+                    .as_ref()
+                    .and_then(|table| table.entry_view(bif))
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                if holder.arguments.len() != entry.arity as usize {
+                    return Err(ResidentStatelessBifFailure::StaleRequest);
+                }
+                Ok(Some((holder.target, &holder.arguments)))
+            }
+            other => {
+                if let Some((_, _, arity)) = other.inspected_mfa() {
+                    if holder.arguments.len() != arity {
+                        return Err(ResidentStatelessBifFailure::StaleRequest);
+                    }
+                    Ok(Some((other, &holder.arguments)))
+                } else {
+                    Ok(None)
+                }
+            }
         }
-        Ok(Some((bif, &holder.arguments)))
     }
 
     pub(crate) fn take_stateless_bif_prebody(

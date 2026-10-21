@@ -1173,19 +1173,30 @@ impl ProcessImpl {
             // A parked external BIF reports its selected export as current,
             // while stack frames keep the original caller PC and call stack.
             let (current, current_location) = if wants_current {
-                if let Some((bif, _)) = self.inspected_stateless_bif_prebody()? {
-                    let entry = self
-                        .bif_table
-                        .as_ref()
-                        .and_then(|table| table.entry_view(bif))
-                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                if let Some((target, _)) = self.inspected_stateless_bif_prebody()? {
+                    let (mod_name, func_name, arity) = match target {
+                        ResidentBifTarget::Stateless(bif) => {
+                            let entry = self
+                                .bif_table
+                                .as_ref()
+                                .and_then(|table| table.entry_view(bif))
+                                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                            (entry.module, entry.function, entry.arity)
+                        }
+                        other => {
+                            let (m, f, a) = other
+                                .inspected_mfa()
+                                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                            (m, f, a as u32)
+                        }
+                    };
                     (
                         Some((
-                            Atom::from_utf8(entry.module.as_bytes())
+                            Atom::from_utf8(mod_name.as_bytes())
                                 .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
-                            Atom::from_utf8(entry.function.as_bytes())
+                            Atom::from_utf8(func_name.as_bytes())
                                 .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
-                            entry.arity,
+                            arity,
                         )),
                         None,
                     )

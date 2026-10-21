@@ -2688,8 +2688,10 @@ phase supplies inspection only while the original external call is still
 BeforeBody. The snapshot borrows the scheduler's actual process-BIF table,
 validates the original call's owner, IP and generation, and projects that
 selected descriptor and its original X arguments. Caller frames remain at
-the saved callsite, without an extra BIF frame. Inline, declined, completed
-and asynchronous trap contexts remain open.
+the saved callsite, without an extra BIF frame. Inline, declined, Rustler-ready,
+and materialized trap contexts are inspectable through their validated prebody
+arguments, while completed returns, post-body tail returns, and Returned trap
+stages report X0 as their single live return register.
 
 A stateless callback's prebody budget stop publishes its existing argument
 admission into the same resident holder, then retains the original packet's
@@ -2698,12 +2700,12 @@ inline admission structurally, avoiding recursive ownership of its own holder.
 The holder retains the original paid opcode receipt through callback and
 terminal retry; ready replay does not debit that source again. Slot entry
 processes original signals before consuming the packet, and rejects a stale
-owner or IP without consuming it. Inspection of an external stateless BIF
-borrows that validated holder's admitted argument slice and original table
-descriptor. Its current function names the selected BIF, while the stack
-keeps the actual caller PC and Y slots without an invented BIF frame. Inline
-Bif/GcBif, post-body process-BIF, compatibility and asynchronous trap
-contexts still need their own authored save contract.
+owner or IP without consuming it. Inspection of an external or resident BIF
+borrows that validated holder's admitted argument slice and target MFA
+descriptor, covering stateless, init, code, and system BIF targets. Active
+native local calls fall back to reading live registers from their integer bank,
+while the stack keeps the actual caller PC and Y slots without an invented BIF
+frame.
 
 An exhausted external, fun or apply call retains its already paid source
 through the original same-IP preparation services. The receipt owns only its
