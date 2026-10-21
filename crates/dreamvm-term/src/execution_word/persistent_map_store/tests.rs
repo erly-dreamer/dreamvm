@@ -9125,14 +9125,52 @@ fn fragment_forest_totals_preserve_complete_distinct_and_shared_operations() {
 #[test]
 #[ignore = "fixed complete-operation consumer for paired private feature measurement"]
 fn fragment_forest_totals_fixed_work() {
-    let roles = std::env::var("DREAM_FOREST_ROLES").map_or(1024, |value| value.parse().unwrap());
-    let repetitions =
-        std::env::var("DREAM_FOREST_REPETITIONS").map_or(1, |value| value.parse().unwrap());
-    let shared = std::env::var("DREAM_FOREST_SHARED").is_ok_and(|value| value == "1");
-    let mut digest = 0;
-    for _ in 0..repetitions {
-        digest ^= run_fragment_forest_totals_consumer(roles, shared);
+    let read_count = |name: &str, default: usize, maximum: usize| {
+        let count = match std::env::var(name) {
+            Ok(value) => value
+                .parse::<usize>()
+                .expect("forest counts must be unsigned integers"),
+            Err(std::env::VarError::NotPresent) => default,
+            Err(error) => panic!("invalid {name}: {error}"),
+        };
+        assert!(
+            (1..=maximum).contains(&count),
+            "{name} must be in 1..={maximum}"
+        );
+        count
+    };
+    let roles = read_count("DREAM_FOREST_ROLES", 1024, 1024);
+    let repetitions = read_count("DREAM_FOREST_REPETITIONS", 1, 1000);
+    let shared = match std::env::var("DREAM_FOREST_SHARED") {
+        Ok(value) if value == "0" => false,
+        Ok(value) if value == "1" => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => panic!("DREAM_FOREST_SHARED must be 0 or 1"),
+    };
+    // Derive the expected hash from the known map fixture independently of
+    // receiver-forest construction, then check every complete operation.
+    let domains = TestDomains::new();
+    let (known_root, probe) = domains.flat_map_of_small_pairs(&[(1, 10), (2, 20)]);
+    let expected_hash = PersistentSemanticWorkspace::default()
+        .hash_root(&FixedMapKeyState, &known_root)
+        .unwrap();
+    drop(known_root);
+    assert!(probe.upgrade().is_none());
+    let mut digest = 0_u64;
+    let mut expected_digest = 0_u64;
+    for repetition in 0..repetitions {
+        let hash = run_fragment_forest_totals_consumer(roles, shared);
+        assert_eq!(hash, expected_hash);
+        digest = digest
+            .wrapping_mul(0x100_0000_01b3)
+            .wrapping_add(hash)
+            .wrapping_add(repetition as u64 + 1);
+        expected_digest = expected_digest
+            .wrapping_mul(0x100_0000_01b3)
+            .wrapping_add(expected_hash)
+            .wrapping_add(repetition as u64 + 1);
     }
+    assert_eq!(digest, expected_digest);
     eprintln!(
         "fragment_forest roles={roles} shared={shared} repetitions={repetitions} digest={digest} workspace_bytes={}",
         size_of::<PersistentSemanticWorkspace>()
