@@ -4212,6 +4212,14 @@ fn native_binary_graph_fixture(domain: &Domain) -> NativeBinaryGraphFixture {
 )]
 #[derive(Debug, PartialEq, Eq)]
 enum DescriptorProjectionState {
+    LiteralArea {
+        reference: DescriptorReference,
+        source_address: usize,
+        selection: PersistentLiteralSource,
+        first_slot: NonZeroU32,
+        slot_count: NonZeroU32,
+        published: bool,
+    },
     BigInt {
         reference: DescriptorReference,
         sign: ResidentBigIntSign,
@@ -4325,6 +4333,20 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
     for index in 0..source.descriptor.cold_len {
         let one_based_slot = NonZeroU32::new((index + 1) as u32).unwrap();
         let reference = owner.descriptor_reference(one_based_slot).unwrap();
+        if reference.kind == DescriptorRecordKind::ResidentLiteralArea {
+            let descriptor = owner
+                .project_literal_area_descriptor_in_source(reference, Some(&source))
+                .unwrap();
+            descriptors.push(DescriptorProjectionState::LiteralArea {
+                reference,
+                source_address: Arc::as_ptr(&descriptor.source).addr(),
+                selection: descriptor.selection,
+                first_slot: descriptor.first_slot,
+                slot_count: descriptor.slot_count,
+                published: descriptor.source.is_published(),
+            });
+            continue;
+        }
         if reference.kind == DescriptorRecordKind::HamtMap {
             let descriptor = owner.project_hamt_descriptor(reference).unwrap();
             descriptors.push(DescriptorProjectionState::HamtMap {
