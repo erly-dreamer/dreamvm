@@ -2219,6 +2219,10 @@ impl HamtFragmentDomain {
     }
 
     fn sealed_native_record_graph(&self) -> SealedUniqueFragment {
+        self.sealed_native_record_graph_with_probe().0
+    }
+
+    fn sealed_native_record_graph_with_probe(&self) -> (SealedUniqueFragment, Weak<()>) {
         let proof = execution_word_proof();
         let first = SegmentId::new(1).unwrap();
         let second = SegmentId::new(2).unwrap();
@@ -2287,17 +2291,22 @@ impl HamtFragmentDomain {
                 )
             })
             .collect();
-        let candidate =
+        let mut candidate =
             proof.fragment_storage_seal_candidate(vec![first_structural, second_structural], roots);
+        let drop_probe = Arc::new(());
+        let weak = Arc::downgrade(&drop_probe);
+        candidate.install_drop_probe(drop_probe);
         let (storage, _) = candidate.seal().unwrap().into_parts();
-        self.fragment_domain
+        let sealed = self
+            .fragment_domain
             .begin_local(
                 storage,
                 self.fragment_domain.empty_local_manifest().unwrap(),
             )
             .unwrap()
             .seal()
-            .unwrap()
+            .unwrap();
+        (sealed, weak)
     }
 
     fn sealed_native_record_chain(&self, depth: usize) -> SealedUniqueFragment {

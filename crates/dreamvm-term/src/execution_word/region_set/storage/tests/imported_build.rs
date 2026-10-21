@@ -8117,11 +8117,8 @@ fn native_lookup_source_keeps_shared_cohort_resource_key_until_final_drop() {
 fn original_native_binding_copy_retains_definition_after_source_retirement() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
-    let mut originals = fragments
-        .sealed_native_record_graph()
-        .into_owned_roots()
-        .unwrap()
-        .into_terms();
+    let (original, probe) = fragments.sealed_native_record_graph_with_probe();
+    let mut originals = original.into_owned_roots().unwrap().into_terms();
     let value = originals.next().unwrap();
     drop(originals);
     let seed_value = fragments
@@ -8148,6 +8145,10 @@ fn original_native_binding_copy_retains_definition_after_source_retirement() {
             .unwrap()
             .into_version()
             .unwrap();
+    assert!(
+        probe.upgrade().is_none(),
+        "the pair copier retires the original Native backing"
+    );
     drop(seed);
     let (_, copied) = table.snapshot().unwrap().pop().unwrap();
     drop(table);
@@ -8172,11 +8173,50 @@ fn original_native_binding_copy_retains_definition_after_source_retirement() {
                 assert_eq!(record.name().as_str(), "fragment_record_name");
                 assert!(record.is_exported());
                 assert_eq!(record.field_count(), 3);
+                assert_eq!(
+                    record.field_name(0).map(Atom::as_str),
+                    Some("fragment_record_field_high")
+                );
+                assert_eq!(
+                    record.field_name(1).map(Atom::as_str),
+                    Some("fragment_record_field_low")
+                );
+                assert_eq!(
+                    record.field_name(2).map(Atom::as_str),
+                    Some("fragment_record_field_high")
+                );
             })
             .unwrap()
             .unwrap();
         })
         .unwrap();
+    let mut fields = [ExecutionWord::nil(); 3];
+    owner
+        .with_owner_term_ref(imported.exported_roots[0], |record| {
+            for (index, field) in fields.iter_mut().enumerate() {
+                *field = record
+                    .with_native_record_field_at(index, |value| value.word)
+                    .unwrap()
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(fields[1], ExecutionWord::small(42).unwrap());
+    assert_eq!(
+        fields[0], fields[2],
+        "duplicate declaration fields retain their shared child"
+    );
+    let mut children = [ExecutionWord::nil(); 2];
+    for (index, child) in children.iter_mut().enumerate() {
+        owner
+            .project_owner_tuple_element_into(fields[0], index, child)
+            .unwrap();
+    }
+    assert_eq!(
+        children[0],
+        ExecutionWord::atom(atom_registry::intern("fragment_record_value_atom").index()).unwrap()
+    );
+    assert_eq!(children[1], ExecutionWord::nil());
     owner.close();
 }
 
