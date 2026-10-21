@@ -4943,36 +4943,67 @@ fn persistent_literal_area_counts_original_binary_carriers_across_roles() {
 }
 
 #[test]
-fn persistent_empty_tuple_binding_admits_zero_word_literal_copy() {
+fn persistent_empty_tuple_binding_keeps_global_value_without_literal_release() {
     let vm = VmIdentityDomain::new();
     let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
-    let value = domain
-        .begin_local(structural_proof().0, domain.empty_local_manifest().unwrap())
-        .unwrap()
-        .seal()
-        .unwrap()
-        .into_owned_roots()
-        .unwrap()
-        .into_terms()
-        .next()
-        .unwrap();
-    let version = crate::ResidentPersistentTermStoreVersion::new(domain.clone())
-        .put(OwnedTerm::portable_small(1).unwrap(), value)
-        .unwrap()
-        .into_version()
-        .unwrap();
-    let old = version
-        .lookup(OwnedTerm::portable_small(1).unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(old.persistent_value_is_published(), Some(true));
-    let (_, release) = version
-        .erase(OwnedTerm::portable_small(1).unwrap())
-        .unwrap()
-        .into_parts();
-    let release = release.unwrap();
-    assert!(release.requires_literal_collection());
-    assert_eq!(release.original_area_words(), Ok(Some(3)));
-    release.retire();
-    assert_eq!(old.persistent_value_is_published(), Some(false));
+    for legacy_fragment in [false, true] {
+        let mut donor = None;
+        let value = if legacy_fragment {
+            let (proof, _, probe) = structural_proof();
+            donor = Some(probe);
+            domain
+                .begin_local(proof, domain.empty_local_manifest().unwrap())
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap()
+        } else {
+            OwnedTerm::portable_empty_tuple()
+        };
+        let mut put = crate::ResidentPersistentTermStoreVersion::new(domain.clone())
+            .put(OwnedTerm::portable_small(1).unwrap(), value)
+            .unwrap();
+        let unused = put.take_unused_inputs().collect::<Vec<_>>();
+        let version = put.into_version().unwrap();
+        if let Some(probe) = &donor {
+            assert!(
+                probe.upgrade().is_some(),
+                "the unused input still owns its backing"
+            );
+        }
+        drop(unused);
+        if let Some(probe) = &donor {
+            assert!(
+                probe.upgrade().is_none(),
+                "the global value retains no donor backing"
+            );
+        }
+        let old = version
+            .lookup(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&old.storage, OwnedTermStorage::Inline(value) if value.is_empty_tuple()));
+        assert_eq!(old.persistent_value_is_published(), None);
+        let erased = version
+            .erase(OwnedTerm::portable_small(1).unwrap())
+            .unwrap();
+        assert!(erased.removed());
+        let (next, release) = erased.into_parts();
+        // OTP 29 copy.c excludes the global empty tuple from literal copying,
+        // even when copy_literals is set. It remains a boxed BEAM tuple, but
+        // no process borrows this entry's area through the global value.
+        assert!(release.is_none());
+        assert!(
+            next.lookup(OwnedTerm::portable_small(1).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        drop((version, next));
+        assert!(matches!(&old.storage, OwnedTermStorage::Inline(value) if value.is_empty_tuple()));
+        assert_eq!(old.persistent_value_is_published(), None);
+    }
 }
