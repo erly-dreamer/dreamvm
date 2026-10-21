@@ -89,7 +89,77 @@ fn wait_stage(
     }
 }
 
+#[cfg(feature = "test-observability")]
+fn check_inline_partition_and_appends(
+    scheduler: &mut crate::Scheduler,
+    pid: &DreamPid,
+    size: usize,
+    stage: i64,
+    expected: Option<(usize, usize)>,
+    previous_appends: &mut u64,
+) {
+    let (state, residents, _absence) = scheduler.kernel.split_resident_gc_owner(pid).unwrap();
+    let mut lease = residents.lease_pid(pid).unwrap().unwrap();
+    let partition = lease
+        .with_active_beam(|scope| {
+            let (task, mut heap, _store, _resident) = scope.into_parts();
+            let dictionary = task.interp.process_dictionary_for_home();
+            assert_eq!(dictionary.len(), 2);
+            let terms = dreamvm_process::ProcessTermContext::new(&mut heap);
+            let mut partition = None;
+            terms
+                .with_term_ref(dictionary[0].1, &mut |map| {
+                    partition = map.snapshot_store_partition().unwrap();
+                    let dreamvm_term::RegionSetBoundedMapProjection::Pairs(pairs) =
+                        map.bounded_map_pairs(size, 0).unwrap()
+                    else {
+                        panic!("the original inline map must project every pair");
+                    };
+                    assert_eq!(pairs.len(), size);
+                    assert!(pairs.iter().all(|(key, value)| matches!(
+                        (key, value),
+                        (
+                            dreamvm_term::LexicalBoundedMapField::Small(_),
+                            dreamvm_term::LexicalBoundedMapField::Small(_)
+                        )
+                    )));
+                })
+                .unwrap();
+            let appends = state
+                .term_domain_lease()
+                .fragment_lifecycle_snapshot()
+                .snapshot_inline_association_appends;
+            (partition, appends)
+        })
+        .unwrap();
+    lease.restore_origin().unwrap();
+    assert_eq!(
+        partition.0, expected,
+        "the original root retains its exact Store/overlay partition"
+    );
+    let successful = partition.1.checked_sub(*previous_appends).unwrap();
+    assert!(
+        successful <= size as u64,
+        "one traversal cannot append more than its population"
+    );
+    assert_eq!(successful > 0, expected.is_some_and(|(base, _)| base > 0));
+    eprintln!(
+        "snapshot_source stage={stage} size={size} partition={expected:?} successful_store_inline_association_appends={successful}/{size}"
+    );
+    *previous_appends = partition.1;
+}
+
 fn proof(builder: &'static str, keys: &'static str, size: usize, kind: Kind) {
+    proof_with_partition(builder, keys, size, kind, None);
+}
+
+fn proof_with_partition(
+    builder: &'static str,
+    keys: &'static str,
+    size: usize,
+    kind: Kind,
+    _expected_partition: Option<(usize, usize)>,
+) {
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
@@ -133,10 +203,39 @@ fn proof(builder: &'static str, keys: &'static str, size: usize, kind: Kind) {
                 )
                 .unwrap();
             let pid = scheduler.spawn_activated_module(fixture, entry, SpawnOpts::default());
+            #[cfg(feature = "test-observability")]
+            let mut previous_appends = scheduler
+                .kernel
+                .state()
+                .term_domain_lease()
+                .fragment_lifecycle_snapshot()
+                .snapshot_inline_association_appends;
             wait_stage(&mut scheduler, &pid, 0, kind, deadline);
+            #[cfg(feature = "test-observability")]
+            if keys == "inline" {
+                check_inline_partition_and_appends(
+                    &mut scheduler,
+                    &pid,
+                    size,
+                    0,
+                    _expected_partition,
+                    &mut previous_appends,
+                );
+            }
             let collections = scheduler.vm_registries().gc_accounting.totals().0;
             send(&mut scheduler, &pid, "collect");
             wait_stage(&mut scheduler, &pid, 1, kind, deadline);
+            #[cfg(feature = "test-observability")]
+            if keys == "inline" {
+                check_inline_partition_and_appends(
+                    &mut scheduler,
+                    &pid,
+                    size,
+                    1,
+                    _expected_partition,
+                    &mut previous_appends,
+                );
+            }
             // totals().0 counts all completed collections. The fixture's explicit
             // major request and returned stage establish the collection kind.
             assert!(scheduler.vm_registries().gc_accounting.totals().0 > collections);
@@ -145,6 +244,17 @@ fn proof(builder: &'static str, keys: &'static str, size: usize, kind: Kind) {
             assert_eq!(classify(&mut scheduler.kernel, &pid), Some((kind, 1)));
             send(&mut scheduler, &pid, "traverse");
             wait_stage(&mut scheduler, &pid, 2, kind, deadline);
+            #[cfg(feature = "test-observability")]
+            if keys == "inline" {
+                check_inline_partition_and_appends(
+                    &mut scheduler,
+                    &pid,
+                    size,
+                    2,
+                    _expected_partition,
+                    &mut previous_appends,
+                );
+            }
             send(&mut scheduler, &pid, "stop");
             loop {
                 assert!(
@@ -207,4 +317,24 @@ fn exact_builder_mutated10000_stays_hamt() {
 #[test]
 fn exact_builder_mutated_compound1024_stays_hamt() {
     proof("mutated", "compound", 1024, Kind::Hamt);
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+#[ignore = "requires direct dreamvm-term/snapshot-association-tail candidate"]
+fn snapshot_association_exact_live_source_partition_and_major_gc() {
+    for size in [3, 32] {
+        proof_with_partition("bulk", "inline", size, Kind::Flat, None);
+    }
+    for size in [33, 256, 1200] {
+        proof_with_partition("persistent", "inline", size, Kind::Hamt, Some((size, 0)));
+        proof_with_partition(
+            "mostly_base",
+            "inline",
+            size,
+            Kind::Hamt,
+            Some((size - 1, 1)),
+        );
+        proof_with_partition("mutated", "inline", size, Kind::Hamt, Some((0, size)));
+    }
 }

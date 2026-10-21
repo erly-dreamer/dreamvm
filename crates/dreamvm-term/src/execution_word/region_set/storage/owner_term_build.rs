@@ -692,6 +692,18 @@ impl RegionSetOwner {
             None
         };
         if let Some(commit) = append {
+            #[cfg(all(
+                feature = "snapshot-association-tail",
+                any(test, feature = "test-observability")
+            ))]
+            if matches!(
+                build_role,
+                PersistentMapSnapshotBuildRole::Association { .. }
+            ) {
+                lease
+                    .fragment_publication_domain()
+                    .record_snapshot_inline_association_append();
+            }
             return Ok(RegionSetPersistentMapSnapshotStep::Advanced {
                 commit,
                 next_checkpoint: RegionSetPersistentMapSnapshotCheckpoint {

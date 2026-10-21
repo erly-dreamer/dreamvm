@@ -4601,6 +4601,50 @@ impl<'owner> RegionSetTermRef<'owner> {
         }
     }
 
+    /// Observe the immutable Store and live overlay population of this root.
+    ///
+    /// Returns `None` for a non-HAMT root. Counts borrow the original checked
+    /// descriptor; this diagnostic neither copies nor retains its map owners.
+    ///
+    /// # Errors
+    /// Returns the ordinary source or descriptor qualification rejection.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn snapshot_store_partition(
+        &self,
+    ) -> Result<Option<(usize, usize)>, RegionSetTermProjectionRejection> {
+        self.with_published_source(|source| {
+            let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+            let DecodedExecutionWord::External(reference) =
+                self.word.decode().map_err(|_| malformed())?
+            else {
+                return Ok(None);
+            };
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| malformed())?;
+            if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+                return Ok(None);
+            }
+            let slot = NonZeroU32::new(reference.owner_slot()).ok_or_else(malformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(slot, Some(source))
+                .map_err(|_| malformed())?;
+            if qualified.kind != DescriptorRecordKind::HamtMap {
+                return Ok(None);
+            }
+            let descriptor = self
+                .owner
+                .project_hamt_descriptor_in_source(qualified, Some(source))
+                .map_err(|_| malformed())?;
+            descriptor
+                .validate_vm(source.marker())
+                .map_err(|_| malformed())?;
+            Ok(Some((descriptor.store.len(), descriptor.origins.len())))
+        })
+    }
+
     /// Prepare a cons for an immediate Store key or value without importing
     /// an immutable graph. Admitted roots are the exact map and accumulator.
     /// Noninline selections retain the ordinary snapshot import path.

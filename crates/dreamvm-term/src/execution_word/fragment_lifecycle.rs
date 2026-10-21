@@ -1705,6 +1705,8 @@ pub enum OwnedTermImportBatchPreparationRejection<ResolveError> {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FragmentLifecycleSnapshot {
+    /// Store inline-association snapshots committed in the original young tail.
+    pub snapshot_inline_association_appends: u64,
     /// Real Building owners created.
     pub builds: u64,
     /// Building owners consumed into `SealedUnique`.
@@ -1754,6 +1756,8 @@ struct FragmentDomainState {
 
 #[derive(Default)]
 struct FragmentDomainCounters {
+    #[cfg(any(test, feature = "test-observability"))]
+    snapshot_inline_association_appends: AtomicU64,
     #[cfg(any(test, feature = "test-observability"))]
     builds: AtomicU64,
     #[cfg(any(test, feature = "test-observability"))]
@@ -2533,12 +2537,26 @@ impl FragmentVmDomain {
         Ok(building)
     }
 
+    #[cfg(all(
+        feature = "snapshot-association-tail",
+        any(test, feature = "test-observability")
+    ))]
+    pub(in crate::execution_word) fn record_snapshot_inline_association_append(&self) {
+        increment(
+            &self.0.counters.snapshot_inline_association_appends,
+            "snapshot association append",
+        );
+    }
+
     #[cfg(any(test, feature = "test-observability"))]
     /// Snapshot exact cold-path lifecycle accounting.
     #[must_use]
     pub fn lifecycle_snapshot(&self) -> FragmentLifecycleSnapshot {
         let counters = &self.0.counters;
         FragmentLifecycleSnapshot {
+            snapshot_inline_association_appends: counters
+                .snapshot_inline_association_appends
+                .load(Ordering::Relaxed),
             builds: counters.builds.load(Ordering::Relaxed),
             seals: counters.seals.load(Ordering::Relaxed),
             seal_vm_terminal_rejections: counters
