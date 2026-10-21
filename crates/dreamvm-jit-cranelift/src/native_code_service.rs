@@ -3510,7 +3510,9 @@ fn canonical_integer_build(
                     .execution()
                     .iter()
                     .find(|member| member.source.entry == head.entry)
-                    .is_some_and(|member| integer_member_is_declined_short_scalar_leaf(module, member))
+                    .is_some_and(|member| {
+                        integer_member_is_declined_short_scalar_leaf(module, member)
+                    })
                 {
                     continue;
                 }
@@ -4522,14 +4524,28 @@ mod tests {
                             );
                             let counts = execution_word_invocation::observation::snapshot();
                             if cfg!(feature = "native-leaf-policy") {
-                                assert!(counts.calls > 0, "actual callee entry (prewarm={prewarm}): {counts:?}");
-                                assert_eq!(counts.exits[4], 0, "valid entry: {counts:?}");
+                                assert!(
+                                    counts.calls > 0,
+                                    "actual callee entry (prewarm={prewarm}): {counts:?}"
+                                );
+                                assert!(counts.exits[0] > 0, "actual callee return: {counts:?}");
                                 if overflow {
-                                    assert!(counts.exits[3] > 0, "original overflow deopt: {counts:?}");
+                                    assert!(
+                                        counts.exits[3] > 0,
+                                        "original overflow deopt: {counts:?}"
+                                    );
+                                    // Later calls receive the boxed result and
+                                    // refuse unchanged before ordinary dispatch.
+                                    assert!(counts.exits[4] > 0, "boxed input refusal: {counts:?}");
+                                } else {
+                                    assert_eq!(counts.exits[4], 0, "Small entry: {counts:?}");
                                 }
                             } else {
                                 // Ordinary policy retains projection or bytecode.
-                                assert_eq!(counts.calls, 0, "short leaf stays portable: {counts:?}");
+                                assert_eq!(
+                                    counts.calls, 0,
+                                    "short leaf stays portable: {counts:?}"
+                                );
                                 assert_eq!(counts.resumes, 0);
                                 assert_eq!(counts.exits, [0; 5]);
                             }
