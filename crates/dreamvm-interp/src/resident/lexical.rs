@@ -993,7 +993,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 else {
                     return LoanOutcome::Progress(progress);
                 };
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let mut admission = match process.prepare_resident_lexical_semantic_root(ip, need) {
                     Ok(admission) => admission,
                     Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
@@ -1067,7 +1071,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 work_charged,
                 rejection,
             } => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 process.finish_resident_lexical_semantic();
                 context.workspace.finish_instruction_barrier();
                 return Err(InterpError::LexicalSemanticFailure(rejection));
@@ -1084,7 +1092,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
         };
         return match progress {
             Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 Err(InterpError::LexicalSemanticService {
                     resume_ip: ip,
                     allocation_retry: false,
@@ -1094,7 +1106,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 work_charged,
                 ..
             }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let allocation_retry = match classify_resident_lexical_capacity_reservation(
                     process
                         .resident_lexical_semantic
@@ -1120,7 +1136,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 work_charged,
                 ..
             }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let allocation_retry = match classify_resident_lexical_capacity_reservation(
                     process
                         .resident_lexical_semantic
@@ -1145,7 +1165,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
             Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let allocation_retry = match classify_resident_lexical_capacity_reservation(
                     process
                         .resident_lexical_semantic
@@ -1170,7 +1194,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
             Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                 work_charged,
             }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let allocation_retry = match classify_resident_lexical_capacity_reservation(
                     process
                         .resident_lexical_semantic
@@ -1204,7 +1232,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 work_charged,
                 need,
             }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let admission = match process.prepare_resident_lexical_semantic_root(ip, need) {
                     Ok(admission) => admission,
                     Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
@@ -1229,7 +1261,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 duplicate_role,
                 canonical_role,
             }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let holder = &mut process.resident_lexical_semantic;
                 if duplicate_role.checked_add(1) != Some(holder.roots.len())
                     || canonical_role >= duplicate_role
@@ -1250,7 +1286,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 work_charged,
                 equal,
             }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 process.finish_resident_lexical_semantic();
                 context.workspace.finish_instruction_barrier();
                 release_completed_lexical_semantic_read(
@@ -1264,7 +1304,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 work_charged,
                 order,
             }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 process.finish_resident_lexical_semantic();
                 context.workspace.finish_instruction_barrier();
                 release_completed_lexical_semantic_read(
@@ -1278,7 +1322,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 work_charged,
                 selected,
             }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 process.finish_resident_lexical_semantic();
                 Ok(PreparedLexicalSemanticResult::Membership(selected))
             }
@@ -1293,7 +1341,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 ))
             }
             Err(failure) => {
-                charge_lexical_semantic_work(fcalls, failure.work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    failure.work_charged,
+                );
                 let rejection = match failure.rejection {
                     dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Plan(rejection) => {
                         map_map_update_semantic_plan_rejection_to_lexical(rejection)
@@ -1336,7 +1388,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
     };
     match attempt {
         Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged }) => {
-            charge_lexical_semantic_work(fcalls, work_charged);
+            charge_lexical_semantic_work(
+                fcalls,
+                &mut process.virtual_reduction_adjustment,
+                work_charged,
+            );
             Err(InterpError::LexicalSemanticService {
                 resume_ip: ip,
                 allocation_retry: false,
@@ -1347,7 +1403,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
             required_tasks: _,
             required_seen: _,
         }) => {
-            charge_lexical_semantic_work(fcalls, work_charged);
+            charge_lexical_semantic_work(
+                fcalls,
+                &mut process.virtual_reduction_adjustment,
+                work_charged,
+            );
             let allocation_retry = match context.workspace.try_reserve_pending_pair_capacity() {
                 Ok(()) => false,
                 Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => true,
@@ -1365,7 +1425,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
             work_charged,
             result,
         }) => {
-            charge_lexical_semantic_work(fcalls, work_charged);
+            charge_lexical_semantic_work(
+                fcalls,
+                &mut process.virtual_reduction_adjustment,
+                work_charged,
+            );
             if !matches!(
                 purpose,
                 PreparedLexicalSemanticPurpose::MapMembership
@@ -1381,7 +1445,11 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
             Ok(result)
         }
         Err(failure) => {
-            charge_lexical_semantic_work(fcalls, failure.work_charged);
+            charge_lexical_semantic_work(
+                fcalls,
+                &mut process.virtual_reduction_adjustment,
+                failure.work_charged,
+            );
             match failure.rejection {
                 PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
                 | PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged => {
@@ -1547,7 +1615,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
                 .map_err(|_| InterpError::MalformedLexicalOperand)?;
                 if let Some((hash, work_charged)) = ready {
-                    charge_lexical_semantic_work(fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        fcalls,
+                        &mut process.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     return Ok(hash);
                 }
             }
@@ -1625,7 +1697,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
             return match progress {
                 Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        fcalls,
+                        &mut process.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     Err(InterpError::LexicalSemanticService {
                         resume_ip: ip,
                         allocation_retry: false,
@@ -1635,7 +1711,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     work_charged,
                     ..
                 }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        fcalls,
+                        &mut process.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let allocation_retry = match classify_resident_lexical_capacity_reservation(
                         process
                             .resident_lexical_semantic
@@ -1661,7 +1741,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     work_charged,
                     ..
                 }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        fcalls,
+                        &mut process.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let allocation_retry = match classify_resident_lexical_capacity_reservation(
                         process
                             .resident_lexical_semantic
@@ -1686,7 +1770,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                     work_charged,
                 }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        fcalls,
+                        &mut process.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let allocation_retry = match classify_resident_lexical_capacity_reservation(
                         process
                             .resident_lexical_semantic
@@ -1711,7 +1799,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                     work_charged,
                 }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        fcalls,
+                        &mut process.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let allocation_retry = match classify_resident_lexical_capacity_reservation(
                         process
                             .resident_lexical_semantic
@@ -1745,7 +1837,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     work_charged,
                     need,
                 }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        fcalls,
+                        &mut process.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let admission = match process.prepare_resident_lexical_semantic_root(ip, need) {
                         Ok(admission) => admission,
                         Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
@@ -1770,7 +1866,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     duplicate_role,
                     canonical_role,
                 }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        fcalls,
+                        &mut process.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let holder = &mut process.resident_lexical_semantic;
                     if duplicate_role.checked_add(1) != Some(holder.roots.len())
                         || canonical_role >= duplicate_role
@@ -1791,7 +1891,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     work_charged,
                     hash,
                 }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        fcalls,
+                        &mut process.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     process.finish_resident_lexical_semantic();
                     context.workspace.finish_instruction_barrier();
                     release_completed_lexical_semantic_read(
@@ -1814,7 +1918,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ))
                 }
                 Err(failure) => {
-                    charge_lexical_semantic_work(fcalls, failure.work_charged);
+                    charge_lexical_semantic_work(
+                        fcalls,
+                        &mut process.virtual_reduction_adjustment,
+                        failure.work_charged,
+                    );
                     let rejection = match failure.rejection {
                         dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Plan(
                             rejection,
@@ -1855,14 +1963,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         match attempt {
             Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 Err(InterpError::LexicalSemanticService {
                     resume_ip: ip,
                     allocation_retry: false,
                 })
             }
             Ok(PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { work_charged, .. }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let allocation_retry = match context.workspace.try_reserve_pending_hash_capacity() {
                     Ok(()) => false,
                     Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => true,
@@ -1880,7 +1996,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 work_charged,
                 result: PreparedLexicalSemanticResult::Hash(hash),
             }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 context.workspace.finish_instruction_barrier();
                 release_completed_lexical_semantic_read(
                     &process.resident_lexical_semantic,
@@ -1896,7 +2016,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ))
             }
             Err(failure) => {
-                charge_lexical_semantic_work(fcalls, failure.work_charged);
+                charge_lexical_semantic_work(
+                    fcalls,
+                    &mut process.virtual_reduction_adjustment,
+                    failure.work_charged,
+                );
                 match failure.rejection {
                     PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
                     | PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged => {
@@ -2352,9 +2476,16 @@ pub(crate) fn release_completed_lexical_semantic_read(
     }
 }
 
-pub(crate) fn charge_lexical_semantic_work(fcalls: &mut i32, work_charged: usize) {
+pub(crate) fn charge_lexical_semantic_work(
+    fcalls: &mut i32,
+    virtual_reduction_adjustment: &mut i64,
+    work_charged: usize,
+) {
     let charge = i32::try_from(work_charged).unwrap_or(i32::MAX);
+    let before = *fcalls;
     *fcalls = fcalls.saturating_sub(charge);
+    *virtual_reduction_adjustment =
+        virtual_reduction_adjustment.saturating_add(i64::from(before) - i64::from(*fcalls));
 }
 
 pub(crate) fn map_map_update_semantic_plan_failure(

@@ -1801,12 +1801,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         let progress = progress.map_err(|failure| {
-            charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+            charge_lexical_semantic_work(
+                &mut self.fcalls,
+                &mut self.virtual_reduction_adjustment,
+                failure.work_charged,
+            );
             GetMapElementsSettlementFailure::StaleRequest
         })?;
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 Ok(GetMapElementsSettlementAction::Service {
                     allocation_retry: false,
                 })
@@ -1814,7 +1822,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity {
                 work_charged, ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_get_map_elements
                     .as_mut()
@@ -1836,7 +1848,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                 work_charged, ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_get_map_elements
                     .as_mut()
@@ -1859,7 +1875,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_get_map_elements
                     .as_mut()
@@ -1885,7 +1905,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 need,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let admission =
                     self.prepare_get_map_elements_semantic_root_admission(request, need)?;
                 Ok(GetMapElementsSettlementAction::NeedResidentSemanticRoot { admission })
@@ -1893,7 +1917,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_get_map_elements
                     .as_mut()
@@ -1915,7 +1943,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_get_map_elements
                     .as_mut()
@@ -1939,7 +1971,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 duplicate_role,
                 canonical_role,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 self.resident_get_map_elements
                     .as_mut()
                     .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
@@ -1983,7 +2019,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         work_charged: usize,
         found: bool,
     ) -> Result<GetMapElementsSettlementAction, GetMapElementsSettlementFailure> {
-        charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+        charge_lexical_semantic_work(
+            &mut self.fcalls,
+            &mut self.virtual_reduction_adjustment,
+            work_charged,
+        );
         if !found {
             let holder = self
                 .resident_get_map_elements
@@ -3423,12 +3463,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             };
             let progress = progress.map_err(|failure| {
-                charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    failure.work_charged,
+                );
                 MapUpdateSettlementFailure::InvalidInstruction
             })?;
             return match progress {
                 PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,
                     })
@@ -3437,7 +3485,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     ..
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -3460,7 +3512,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     ..
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -3486,7 +3542,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     need,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let admission =
                         self.prepare_map_update_semantic_root_admission(request, need)?;
                     Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
@@ -3494,7 +3554,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                     work_charged,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -3518,7 +3582,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     duplicate_role,
                     canonical_role,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     self.resident_map_update
                         .as_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -3531,7 +3599,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     selected,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let holder = self
                         .resident_map_update
                         .as_mut()
@@ -3569,7 +3641,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                     work_charged,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -3694,12 +3770,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             };
             let progress = progress.map_err(|failure| {
-                charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    failure.work_charged,
+                );
                 MapUpdateSettlementFailure::InvalidInstruction
             })?;
             return match progress {
                 PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,
                     })
@@ -3708,7 +3792,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     ..
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -3731,7 +3819,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     ..
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -3757,7 +3849,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     need,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let admission =
                         self.prepare_map_update_semantic_root_admission(request, need)?;
                     Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
@@ -3765,7 +3861,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                     work_charged,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -3787,7 +3887,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                     work_charged,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -3811,7 +3915,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     duplicate_role,
                     canonical_role,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     self.resident_map_update
                         .as_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -3838,7 +3946,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     {
                         return Err(MapUpdateSettlementFailure::StaleRequest);
                     }
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     holder.flat_promotion_hashes.push(hash);
                     holder.flat_promotion_roles.push(role);
                     holder.candidate_semantics.clear();
@@ -3944,12 +4056,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             };
             let progress = progress.map_err(|failure| {
-                charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    failure.work_charged,
+                );
                 MapUpdateSettlementFailure::InvalidInstruction
             })?;
             return match progress {
                 PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,
                     })
@@ -3958,7 +4078,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     ..
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -3981,7 +4105,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     ..
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -4007,7 +4135,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     need,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let admission =
                         self.prepare_map_update_semantic_root_admission(request, need)?;
                     Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
@@ -4015,7 +4147,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                     work_charged,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -4039,7 +4175,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     duplicate_role,
                     canonical_role,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     self.resident_map_update
                         .as_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -4055,7 +4195,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     if order == core::cmp::Ordering::Equal {
                         return Err(MapUpdateSettlementFailure::InvalidInstruction);
                     }
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let holder = self
                         .resident_map_update
                         .as_mut()
@@ -4097,7 +4241,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                     work_charged,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reserved = self
                         .resident_map_update
                         .as_mut()
@@ -4208,7 +4356,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_budget,
             );
             progress.map_err(|failure| {
-                charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    failure.work_charged,
+                );
                 match failure.rejection {
                     dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Plan(rejection) => {
                         map_map_update_semantic_plan_failure(rejection)
@@ -4253,13 +4405,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_budget,
                 )
                 .map_err(|failure| {
-                    charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        failure.work_charged,
+                    );
                     MapUpdateSettlementFailure::InvalidInstruction
                 })?
         };
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 Ok(MapUpdateSettlementAction::Service {
                     allocation_retry: false,
                 })
@@ -4267,7 +4427,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                 work_charged, ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -4290,7 +4454,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -4316,14 +4484,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 need,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let admission = self.prepare_map_update_semantic_root_admission(request, need)?;
                 Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -4347,7 +4523,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 duplicate_role,
                 canonical_role,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 self.resident_map_update
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -4360,7 +4540,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 order,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let holder = self
                     .resident_map_update
                     .as_mut()
@@ -4401,7 +4585,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -4588,12 +4776,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             };
             let progress = progress.map_err(|failure| {
-                charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    failure.work_charged,
+                );
                 MapUpdateSettlementFailure::InvalidInstruction
             })?;
             return match progress {
                 PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,
                     })
@@ -4602,7 +4798,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     ..
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reservation = self
                         .resident_map_update
                         .as_mut()
@@ -4625,7 +4825,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     ..
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reservation = self
                         .resident_map_update
                         .as_mut()
@@ -4651,7 +4855,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     need,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let admission =
                         self.prepare_map_update_semantic_root_admission(request, need)?;
                     Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
@@ -4659,7 +4867,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                     work_charged,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reservation = self
                         .resident_map_update
                         .as_mut()
@@ -4683,7 +4895,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     duplicate_role,
                     canonical_role,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     self.resident_map_update
                         .as_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -4696,7 +4912,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     work_charged,
                     equal,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let holder = self
                         .resident_map_update
                         .as_mut()
@@ -4981,12 +5201,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             )
         };
         let progress = progress.map_err(|failure| {
-            charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+            charge_lexical_semantic_work(
+                &mut self.fcalls,
+                &mut self.virtual_reduction_adjustment,
+                failure.work_charged,
+            );
             MapUpdateSettlementFailure::InvalidInstruction
         })?;
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 Ok(MapUpdateSettlementAction::Service {
                     allocation_retry: false,
                 })
@@ -4994,7 +5222,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                 work_charged, ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -5017,7 +5249,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -5043,14 +5279,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 need,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let admission = self.prepare_map_update_semantic_root_admission(request, need)?;
                 Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -5072,7 +5316,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -5096,7 +5344,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 duplicate_role,
                 canonical_role,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 self.resident_map_update
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -5109,7 +5361,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 order,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let holder = self
                     .resident_map_update
                     .as_mut()
@@ -5243,12 +5499,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         let progress = progress.map_err(|failure| {
-            charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+            charge_lexical_semantic_work(
+                &mut self.fcalls,
+                &mut self.virtual_reduction_adjustment,
+                failure.work_charged,
+            );
             MapUpdateSettlementFailure::InvalidInstruction
         })?;
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 Ok(MapUpdateSettlementAction::Service {
                     allocation_retry: false,
                 })
@@ -5256,7 +5520,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity {
                 work_charged, ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
@@ -5279,7 +5547,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
@@ -5305,14 +5577,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 need,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let admission = self.prepare_map_update_semantic_root_admission(request, need)?;
                 Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
@@ -5334,7 +5614,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
@@ -5358,7 +5642,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 duplicate_role,
                 canonical_role,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 self.resident_map_update
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -5368,7 +5656,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 })
             }
             PreparedMapUpdateCandidateSemanticProgress::ReadyHash { work_charged, hash } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let holder = self
                     .resident_map_update
                     .as_mut()
@@ -5602,12 +5894,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         let progress = progress.map_err(|failure| {
-            charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+            charge_lexical_semantic_work(
+                &mut self.fcalls,
+                &mut self.virtual_reduction_adjustment,
+                failure.work_charged,
+            );
             MapUpdateSettlementFailure::InvalidInstruction
         })?;
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 Ok(MapUpdateSettlementAction::Service {
                     allocation_retry: false,
                 })
@@ -5615,7 +5915,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                 work_charged, ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -5638,7 +5942,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -5664,14 +5972,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 need,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let admission = self.prepare_map_update_semantic_root_admission(request, need)?;
                 Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -5693,7 +6009,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -5717,7 +6037,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 duplicate_role,
                 canonical_role,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 self.resident_map_update
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -5730,7 +6054,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 equal,
             } if purpose == PreparedLexicalSemanticPurpose::ExactEquality => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let holder = self
                     .resident_map_update
                     .as_mut()
@@ -5747,7 +6075,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 order,
             } if purpose == PreparedLexicalSemanticPurpose::LoaderMapKeyOrder => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let holder = self
                     .resident_map_update
                     .as_mut()
@@ -5840,7 +6172,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             return Err(MapUpdateSettlementFailure::StaleRequest);
                         }
                         holder.advance_ordering(from_left)?;
-                        charge_lexical_semantic_work(&mut self.fcalls, 1);
+                        charge_lexical_semantic_work(
+                            &mut self.fcalls,
+                            &mut self.virtual_reduction_adjustment,
+                            1,
+                        );
                         Ok(MapUpdateSettlementAction::Service {
                             allocation_retry: false,
                         })
@@ -6320,12 +6656,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         let progress = progress.map_err(|failure| {
-            charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+            charge_lexical_semantic_work(
+                &mut self.fcalls,
+                &mut self.virtual_reduction_adjustment,
+                failure.work_charged,
+            );
             MapUpdateSettlementFailure::InvalidInstruction
         })?;
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 Ok(MapUpdateSettlementAction::Service {
                     allocation_retry: false,
                 })
@@ -6333,7 +6677,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                 work_charged, ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
@@ -6356,7 +6704,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 family: _,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
@@ -6382,14 +6734,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 need,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let admission = self.prepare_map_update_semantic_root_admission(request, need)?;
                 Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
@@ -6413,7 +6773,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 duplicate_role,
                 canonical_role,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 self.resident_map_update
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -6426,7 +6790,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 equal,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let holder = self
                     .resident_map_update
                     .as_mut()
@@ -6609,12 +6977,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         let progress = progress.map_err(|failure| {
-            charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+            charge_lexical_semantic_work(
+                &mut self.fcalls,
+                &mut self.virtual_reduction_adjustment,
+                failure.work_charged,
+            );
             MapUpdateSettlementFailure::InvalidInstruction
         })?;
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 Ok(MapUpdateSettlementAction::Service {
                     allocation_retry: false,
                 })
@@ -6622,7 +6998,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                 work_charged, ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
@@ -6645,7 +7025,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
@@ -6671,14 +7055,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 need,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let admission = self.prepare_map_update_semantic_root_admission(request, need)?;
                 Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
@@ -6702,7 +7094,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 duplicate_role,
                 canonical_role,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 self.resident_map_update
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -6715,7 +7111,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 selected,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let holder = self
                     .resident_map_update
                     .as_mut()
@@ -6745,7 +7145,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -6886,12 +7290,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         let progress = progress.map_err(|failure| {
-            charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
+            charge_lexical_semantic_work(
+                &mut self.fcalls,
+                &mut self.virtual_reduction_adjustment,
+                failure.work_charged,
+            );
             MapUpdateSettlementFailure::InvalidInstruction
         })?;
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 Ok(MapUpdateSettlementAction::Service {
                     allocation_retry: false,
                 })
@@ -6899,7 +7311,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                 work_charged, ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -6922,7 +7338,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 ..
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -6948,14 +7368,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 need,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let admission = self.prepare_map_update_semantic_root_admission(request, need)?;
                 Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -6977,7 +7405,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reserved = self
                     .resident_map_update
                     .as_mut()
@@ -7001,7 +7433,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 duplicate_role,
                 canonical_role,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 self.resident_map_update
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
@@ -7014,7 +7450,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 selected,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let holder = self
                     .resident_map_update
                     .as_mut()

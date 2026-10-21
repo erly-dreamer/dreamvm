@@ -5921,6 +5921,24 @@ fn bump_leave_reductions_clamps_budget_and_preserves_ordinary_work() {
     assert_eq!(process.current_slot_reductions(), 0);
 }
 
+#[test]
+fn lexical_semantic_work_spends_only_physical_budget() {
+    for before in [100, 1, 0, -23, i32::MIN + 2] {
+        let mut process = make_process();
+        process.fcalls = before;
+        let ordinary = process.current_slot_reductions();
+        super::resident::lexical::charge_lexical_semantic_work(
+            &mut process.fcalls,
+            &mut process.virtual_reduction_adjustment,
+            7,
+        );
+        assert_eq!(process.fcalls, before.saturating_sub(7));
+        assert_eq!(process.current_slot_reductions(), ordinary);
+        process.charge_reductions(3);
+        assert_eq!(process.current_slot_reductions(), ordinary + 3);
+    }
+}
+
 // -----------------------------------------------------------------------
 // dispatch_loop -> ProcessBifTable fallback: erlang:self/0
 //
