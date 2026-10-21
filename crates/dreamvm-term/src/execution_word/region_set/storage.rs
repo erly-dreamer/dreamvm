@@ -18997,8 +18997,7 @@ fn seal_region_set_detach_source(
     mut traversal: RegionSetDetachTraversal,
     faults: RegionSetFragmentDetachFaultSelector,
 ) -> Result<RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection> {
-    let literal_bindings =
-        persistent_literal_copy::prepare(&source, roots, &mut traversal, faults)?;
+    let literal_bindings = persistent_literal_copy::prepare(source, roots, &mut traversal, faults)?;
     let RegionSetDetachTraversal {
         copy_literals,
         nodes,
@@ -19019,7 +19018,7 @@ fn seal_region_set_detach_source(
     let segment = SegmentId::new(1).expect("one is a valid Fragment segment");
     #[cfg(feature = "literal-origin-seal-index")]
     let selected_origins =
-        select_detach_literal_origins(&source, &nodes, &index, copy_literals, faults)?;
+        select_detach_literal_origins(source, &nodes, &index, copy_literals, faults)?;
     #[cfg(feature = "literal-origin-seal-index")]
     let origin_count = selected_origins
         .iter()
@@ -19080,6 +19079,16 @@ fn seal_region_set_detach_source(
             source_root: entry.source_root,
         });
     }
+    #[cfg(feature = "literal-origin-seal-index")]
+    let literal_selection_vec_payload_requested_bytes_peak =
+        detach_vec_payload_bytes::<RegionSetDetachNode>(nodes.capacity())?
+            .checked_add(detach_vec_payload_bytes::<Option<usize>>(
+                selected_origins.capacity(),
+            )?)
+            .and_then(|bytes| bytes.checked_add(literal_origin_metadata_requested_bytes))
+            .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+    #[cfg(feature = "literal-origin-seal-index")]
+    drop(selected_origins);
     let literal_origins = finish_exact_build_box(literal_origins, origin_count)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     let mut words = BuildVec::new_in(allocator.clone());
@@ -19108,7 +19117,7 @@ fn seal_region_set_detach_source(
                         .decode_execution()
                         .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?;
                     words.push(encode_detached_execution_word_with_occurrence(
-                        &source,
+                        source,
                         &nodes,
                         &index,
                         segment,
@@ -19140,7 +19149,7 @@ fn seal_region_set_detach_source(
                         .decode_execution()
                         .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?;
                     words.push(encode_detached_execution_word_with_occurrence(
-                        &source,
+                        source,
                         &nodes,
                         &index,
                         segment,
@@ -19522,7 +19531,7 @@ fn seal_region_set_detach_source(
                             descriptor.children.slots.iter().copied().enumerate()
                         {
                             words.push(encode_detached_execution_word(
-                                &source,
+                                source,
                                 &nodes,
                                 &index,
                                 segment,
@@ -19560,7 +19569,7 @@ fn seal_region_set_detach_source(
                             descriptor.children.slots.iter().copied().enumerate()
                         {
                             words.push(encode_detached_execution_word_with_occurrence(
-                                &source,
+                                source,
                                 &nodes,
                                 &index,
                                 segment,
@@ -19633,7 +19642,7 @@ fn seal_region_set_detach_source(
                             descriptor.children.slots.iter().copied().enumerate()
                         {
                             words.push(encode_detached_execution_word(
-                                &source,
+                                source,
                                 &nodes,
                                 &index,
                                 segment,
@@ -20078,10 +20087,7 @@ fn seal_region_set_detach_source(
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
     #[cfg(feature = "literal-origin-seal-index")]
     let planner_vec_payload_requested_bytes_peak = planner_vec_payload_requested_bytes_peak
-        .checked_add(detach_vec_payload_bytes::<Option<usize>>(
-            selected_origins.capacity(),
-        )?)
-        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+        .max(literal_selection_vec_payload_requested_bytes_peak);
     let planner_vec_payload_requested_bytes_peak = match &literal_bindings {
         Some(bindings) => bindings
             .requested_peak(planner_vec_payload_requested_bytes_peak)

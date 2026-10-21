@@ -2327,7 +2327,7 @@ fn literal_seal_fixture(
     selected: Option<usize>,
 ) -> (RegionSetOwner, ExecutionWord) {
     let inputs: Vec<_> = (0..origin_count)
-        .map(|ordinal| EtfTerm::Tuple(vec![EtfTerm::SmallInteger(ordinal as u8)]))
+        .map(|ordinal| EtfTerm::Tuple(vec![EtfTerm::Integer(i32::try_from(ordinal).unwrap())]))
         .collect();
     let inputs: Vec<_> = inputs.iter().map(ModuleLiteralInput::etf).collect();
     let cohort = domain
@@ -2396,6 +2396,11 @@ fn literal_seal_preserves_first_match_vm_rejection() {
         .origin
         .clone();
     origins.insert(1, first);
+    // Neither a foreign coordinate nor an immediate word identifies a node.
+    let mut unrelated = foreign_owner.live_header().unwrap().literal_origins[0].clone();
+    origins.push(unrelated.clone());
+    unrelated.word = ExecutionWord::small(999).unwrap();
+    origins.push(unrelated);
     for foreign_first in [true, false] {
         if !foreign_first {
             origins.swap(1, 2);
@@ -2579,4 +2584,128 @@ fn literal_seal_fixed_work_consumer() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "matched owning-crate literal provenance sealing fixed-work consumer"]
+fn measure_literal_origin_sealing() {
+    let parameter = |name: &str, default: usize| {
+        std::env::var(name)
+            .map(|value| value.parse::<usize>().unwrap())
+            .unwrap_or(default)
+    };
+    let nodes = parameter("DREAMVM_LITERAL_SEAL_NODES", 8);
+    let origins = parameter("DREAMVM_LITERAL_SEAL_ORIGINS", 17);
+    let repetitions = parameter("DREAMVM_LITERAL_SEAL_REPS", 100);
+    let copy_literals = parameter("DREAMVM_LITERAL_SEAL_COPY", 0) != 0;
+    let case = std::env::var("DREAMVM_LITERAL_SEAL_CASE").unwrap_or_else(|_| "none".into());
+    assert!(nodes <= 1024 && origins <= 16384 && repetitions <= 100000);
+    let selected = match case.as_str() {
+        "none" => None,
+        "early" | "duplicate" => {
+            assert!(origins > 0);
+            Some(0)
+        }
+        "late" => {
+            assert!(origins > 0);
+            Some(origins - 1)
+        }
+        _ => panic!("unknown literal seal case"),
+    };
+    // Literal copying expands occurrences, so bound the exponential alias DAG.
+    assert!(!copy_literals || selected.is_none() || nodes <= 12);
+    let domain = Domain::new();
+    let (owner, root) = literal_seal_fixture(&domain, origins, nodes, selected);
+    let before = owner_projection_state(&owner);
+    let mut retained = owner.live_header().unwrap().literal_origins.clone();
+    if case == "duplicate" {
+        retained.push(retained[0].clone());
+    }
+    let mut digest = 0_usize;
+    #[cfg(feature = "collection-lease-observation")]
+    let allocations_before = dreamvm_alloc::thread_allocations();
+    for _ in 0..repetitions {
+        let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        source.literal_origins = &retained;
+        let mut traversal = trace_region_set_detach_cohort(
+            &source,
+            &[root],
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+        .unwrap();
+        traversal.copy_literals = copy_literals;
+        let sealed = seal_region_set_detach_source(
+            &source,
+            &domain.lease,
+            &[root],
+            traversal,
+            RegionSetFragmentDetachFaultSelector::default(),
+        );
+        if nodes == 0 && selected.is_none() {
+            assert!(matches!(
+                sealed,
+                Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
+                    TermFamily::Immediate
+                ))
+            ));
+            continue;
+        }
+        let sealed = sealed.unwrap();
+        let expected_origins = usize::from(!copy_literals && selected.is_some());
+        assert_eq!(
+            sealed.report.literal_origin_metadata_requested_bytes,
+            expected_origins * size_of::<DetachedModuleLiteralOrigin>()
+        );
+        assert_eq!(
+            sealed.report.literal_origin_metadata_requested_allocations,
+            expected_origins
+        );
+        digest = digest.wrapping_add(std::hint::black_box(sealed.report.segment_live_words));
+        assert_eq!(
+            sealed
+                .fragment
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .count(),
+            1
+        );
+    }
+    #[cfg(feature = "collection-lease-observation")]
+    eprintln!(
+        "literal_seal allocations={}",
+        dreamvm_alloc::thread_allocations() - allocations_before
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+    // Capacity evidence is outside the repeated ordinary consumer work.
+    #[cfg(all(
+        feature = "literal-origin-seal-index",
+        feature = "collection-lease-observation"
+    ))]
+    {
+        let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        source.literal_origins = &retained;
+        let traversal = trace_region_set_detach_cohort(
+            &source,
+            &[root],
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+        .unwrap();
+        let selected = select_detach_literal_origins(
+            &source,
+            &traversal.nodes,
+            &traversal.index,
+            copy_literals,
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+        .unwrap();
+        eprintln!(
+            "literal_seal scratch_capacity={} scratch_requested_bytes={}",
+            selected.capacity(),
+            selected.capacity() * size_of::<Option<usize>>()
+        );
+    }
+    eprintln!(
+        "literal_seal nodes={nodes} origins={origins} case={case} copy={copy_literals} repetitions={repetitions} digest={digest}"
+    );
 }

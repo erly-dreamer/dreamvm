@@ -15,7 +15,15 @@ fallible temporary table retains the first exact-word match and emits in node
 order; it adds no owner index or facade feature. The ordinary nested scan is
 the control. Scratch refusal precedes output metadata allocation only when
 the table is needed; existing subsequent rejection order stays unchanged.
-The existing planner Vec payload peak includes this temporary allocation.
+The table is retired before word backing allocation. The existing planner
+Vec payload peak includes its actual simultaneous typed storage.
+The ignored `measure_literal_origin_sealing` consumer accepts independently
+bounded `DREAMVM_LITERAL_SEAL_NODES`, `ORIGINS`, `REPS`, `COPY` and `CASE`
+parameters (each with that prefix). Cases are `none`, `early`, `late`, and
+`duplicate`; tuple children alias the same child. Ordinary products report
+completed-work digests. Existing `collection-lease-observation` separately
+reports allocation counts and actual scratch capacity bytes, outside ordinary
+timing. No observer or persistent index is added.
 This is maintainer evidence work, with no performance claim or BEAM change.
 
 Under `test-observability`, the existing per-thread storage-access snapshot
