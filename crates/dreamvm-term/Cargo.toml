@@ -9,8 +9,6 @@ description = "BEAM value storage and VM-level identity types for DREAM"
 [features]
 # Isolated owning-test allocation evidence; ordinary timing stays unobserved.
 collection-lease-observation = ["dreamvm-alloc/count-allocations", "test-observability"]
-# Private one-value match-metadata layout experiment; no facade forwarding.
-single-map-match = []
 # Runs the observing allocator tests against the jemalloc origin-arena provider.
 jemalloc-provider = ["dreamvm-alloc/jemalloc", "dep:tikv-jemallocator"]
 # Root-free checkpoints for isolated collection allocation evidence.

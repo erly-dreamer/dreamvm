@@ -1790,14 +1790,14 @@ work slices, collection refresh and seated/detached custody conversion preserve
 the phase and the existing root order; frame, pending-role and checked ordinal
 qualification remain at the original admission boundary.
 
-The private `single-map-match` feature evaluates inline zero/one selection
-metadata in the existing generic GetMapElements live/inert state. The selected
-value Vec still escapes through the same pin/import and completion consumers;
-routed HAMT selection retains no match metadata. Exact cardinality, supplied
-indices, value capacity, qualification and custody remain checked. The inline
-metadata can enlarge enclosing dormant interpreter holders, so acceptance must
-include actual live/inert workspace and Process/Task footprint as well as the
-removed allocation. No facade enables this experiment.
+GetMapElements retains zero or one inline match record in its generic seated
+and detached selection state. This removes a separate match allocation while
+increasing the enclosing dormant interpreter storage. The selected value Vec
+still escapes through the same pin/import and completion consumers; routed
+HAMT selection retains no match metadata. Exact cardinality, supplied indices,
+value capacity, qualification and custody remain checked. The footprint
+tradeoff is accepted for the measured wide-map consumer gain; it does not
+establish a full-runtime performance improvement.
 
 Each resumable session (lexical workspace, candidate map-update workspace,
 GetMapElements batch, Fragment detach, portable hash) is one generic type over

@@ -4823,10 +4823,8 @@ fn flat_immediate_lookup_retains_mixed_key_cursor_and_value_receipt() {
 #[test]
 fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
     eprintln!(
-        "single-map-match={} metadata={} vec={} option={} selection_live={} selection_inert={} lexical_live={} lexical_inert={} candidate_live={} candidate_inert={} boxed_task_field={}",
-        cfg!(feature = "single-map-match"),
+        "metadata={} inline_match={} selection_live={} selection_inert={} lexical_live={} lexical_inert={} candidate_live={} candidate_inert={} boxed_task_field={}",
         size_of::<PreparedGetMapElementsMatchedValue>(),
-        size_of::<Vec<PreparedGetMapElementsMatchedValue>>(),
         size_of::<Option<PreparedGetMapElementsMatchedValue>>(),
         size_of::<PreparedGetMapElementsSelection<Seated>>(),
         size_of::<PreparedGetMapElementsSelection<Detached>>(),

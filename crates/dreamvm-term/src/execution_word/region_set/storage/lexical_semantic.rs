@@ -426,7 +426,7 @@ impl PreparedLexicalSemanticWorkspace {
     /// # Errors
     ///
     /// Returns `PurposeMismatch` unless the current barrier and operand count
-    /// describe the exact selection, or `Allocation` if its value and match
+    /// describe the exact selection, or `Allocation` if its value
     /// storage cannot be reserved with the required capacity.
     pub fn begin_get_map_elements_selection(
         &mut self,
@@ -447,19 +447,7 @@ impl PreparedLexicalSemanticWorkspace {
                 values
                     .try_reserve_exact(total)
                     .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
-                #[cfg(feature = "single-map-match")]
                 let matches = None;
-                #[cfg(not(feature = "single-map-match"))]
-                let matches = {
-                    let mut matches = Vec::new();
-                    matches
-                        .try_reserve_exact(total)
-                        .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
-                    if matches.capacity() != total {
-                        return Err(PreparedLexicalSemanticWorkspaceRejection::Allocation);
-                    }
-                    matches
-                };
                 if values.capacity() != total {
                     return Err(PreparedLexicalSemanticWorkspaceRejection::Allocation);
                 }
@@ -497,12 +485,7 @@ impl PreparedLexicalSemanticWorkspace {
             }
             (Some(observed), Some(_)) if !observed.same_publication(identity) => {
                 state.values.clear();
-                #[cfg(feature = "single-map-match")]
-                {
-                    state.matches = None;
-                }
-                #[cfg(not(feature = "single-map-match"))]
-                state.matches.clear();
+                state.matches = None;
                 state.identity = Some(identity.clone());
                 state.qualification = Some(Arc::clone(qualification));
                 if let Some(sequence) = self.operand_sequence.as_mut() {
@@ -512,12 +495,7 @@ impl PreparedLexicalSemanticWorkspace {
             }
             (Some(_), Some(_)) => {
                 state.values.clear();
-                #[cfg(feature = "single-map-match")]
-                {
-                    state.matches = None;
-                }
-                #[cfg(not(feature = "single-map-match"))]
-                state.matches.clear();
+                state.matches = None;
                 state.identity = Some(identity.clone());
                 state.qualification = Some(Arc::clone(qualification));
                 if let Some(sequence) = self.operand_sequence.as_mut() {
@@ -540,20 +518,10 @@ impl PreparedLexicalSemanticWorkspace {
         if state.matches.as_slice().len() >= state.expected {
             return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
         }
-        #[cfg(feature = "single-map-match")]
-        {
-            if state.matches.is_some() {
-                return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
-            }
-            state.matches = Some(value);
+        if state.matches.is_some() {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
         }
-        #[cfg(not(feature = "single-map-match"))]
-        {
-            if state.matches.len() == state.matches.capacity() {
-                return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
-            }
-            state.matches.push(value);
-        }
+        state.matches = Some(value);
         Ok(())
     }
 
