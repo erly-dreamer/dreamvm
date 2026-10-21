@@ -826,6 +826,14 @@ fn process_info_dictionary_lookup_uses_exact_numeric_keys() {
 }
 
 #[test]
+fn process_info_duplicate_item_receipts_match_pinned_otp() {
+    assert_eq!(
+        run_fixture_entry("process_info_self_list_dict", "duplicate_receipts"),
+        Term::Tuple(vec![Term::SmallInteger(2), Term::SmallInteger(3)])
+    );
+}
+
+#[test]
 fn configured_backtrace_depth_limits_original_target_and_self_snapshots() {
     let fixture = "process_info_cross_stacktrace";
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");

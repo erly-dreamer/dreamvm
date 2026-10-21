@@ -18,7 +18,8 @@
 %%   list_dict/0     -> true        (list-form dict == single-key dict)
 %%   list_has_dict/0 -> [{a,1},{b,2}] (sorted; order-independent compare)
 -module(process_info_self_list_dict).
--export([run/0, list_dict/0, list_dict_sorted/0, duplicate_receipts/0]).
+-export([run/0, list_dict/0, list_dict_sorted/0,
+         duplicate_receipts/0, refusal_receipts/0]).
 
 %% The same compiled bracket measures duplicate atom keys and duplicate
 %% dictionary tuples. OTP caches the ordinary atom item by index but calls
@@ -32,6 +33,32 @@ receipt(Pid, Keys) ->
     {reductions, Before} = erlang:process_info(Pid, reductions),
     _ = erlang:process_info(Pid, Keys),
     {reductions, After} = erlang:process_info(Pid, reductions),
+    After - Before.
+
+%% The target exits before either call, so the number of requested keys must
+%% add no item fee. Invalid keys likewise fail validation before item work.
+refusal_receipts() ->
+    {Pid, Ref} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Ref, process, Pid, normal} -> ok end,
+    {dead_receipt(Pid, [status, reductions]),
+     dead_receipt(Pid, []),
+     bad_receipt([status, invalid_process_info_key]),
+     bad_receipt([invalid_process_info_key])}.
+
+dead_receipt(Pid, Keys) ->
+    {reductions, Before} = erlang:process_info(self(), reductions),
+    undefined = erlang:process_info(Pid, Keys),
+    {reductions, After} = erlang:process_info(self(), reductions),
+    After - Before.
+
+bad_receipt(Keys) ->
+    {reductions, Before} = erlang:process_info(self(), reductions),
+    try erlang:process_info(self(), Keys) of
+        _ -> erlang:error(expected_badarg)
+    catch
+        error:badarg -> ok
+    end,
+    {reductions, After} = erlang:process_info(self(), reductions),
     After - Before.
 
 list_dict() ->
