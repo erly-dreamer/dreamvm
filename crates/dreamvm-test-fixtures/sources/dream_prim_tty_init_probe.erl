@@ -14,6 +14,7 @@ step(Name) ->
     wait_ack(Name, 200).
 
 main() ->
+    true = register(dream_prim_tty_probe, self()),
     ok = prim_tty:load(),
     %% The outer tuples and nested values must be ignored by tty_init's
     %% `input` lookup even when the option map is no longer flat.
