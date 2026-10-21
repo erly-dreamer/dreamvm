@@ -210,15 +210,8 @@ impl AcceptedStream {
             Self::External(io) => io.with_descriptor(|descriptor| {
                 crate::tcp::ConnectKernelOpt::Priority(priority).apply_external(descriptor)
             }),
-            _ => socket_set_priority(self.owned_fd().expect("owned stream variant"), priority),
-        }
-    }
-
-    pub(super) fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
-        match self {
-            Self::Tcp(s) => Some(s.as_fd()),
-            Self::Unix(s) => Some(s.as_fd()),
-            Self::External(_) => None,
+            Self::Tcp(s) => socket_set_priority(s.as_fd(), priority),
+            Self::Unix(s) => socket_set_priority(s.as_fd(), priority),
         }
     }
 }

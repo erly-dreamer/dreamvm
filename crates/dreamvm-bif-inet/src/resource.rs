@@ -237,10 +237,10 @@ pub(crate) struct SocketInner {
     /// A committed write blocked on a silent peer ends on seeing both flags;
     /// an ordinary close lets it finish, as OTP flushes the queue first.
     pub(crate) discard_output: Arc<std::sync::atomic::AtomicBool>,
-    /// Dup of the underlying TCP socket fd, captured before `into_split`.
-    /// Used by `inet:setopts/2` and `inet:getopts/2` to apply and read kernel
-    /// socket options synchronously via `socket2::SockRef` without needing to
-    /// lock the async read/write mutexes.
+    /// Shared descriptor of the underlying TCP socket, kept across read and
+    /// write halves. Used by `inet:setopts/2` and `inet:getopts/2` to apply and
+    /// read kernel socket options synchronously via `socket2::SockRef` without
+    /// needing to lock the async read/write mutexes.
     pub(crate) socket_fd: Arc<SocketDescriptor>,
     /// Birth endpoint used only to retain the original inet_db backend module.
     /// Runtime endpoint queries inspect the current selected descriptor.
@@ -1963,7 +1963,7 @@ pub async fn socket_closed_signal(inner: &SocketInner) {
     }
 }
 
-/// Half-close a socket via the duplicated fd kept for socket options.
+/// Half-close a socket via the shared descriptor kept for socket options.
 ///
 /// OTP: `prim_inet:shutdown/2` maps `read`, `write`, and `read_write` to the
 /// platform `shutdown(2)` operation. We keep the Tokio halves in place so

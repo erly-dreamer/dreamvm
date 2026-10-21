@@ -729,10 +729,13 @@ A framed packet whose complete header can never become valid (a TPKT version
 other than 3, a CDR header without `GIOP`, an FCGI version other than 1, or an
 ASN.1 length-of-length over 4) fails like an oversized one with
 `{error, emsgsize}` rather than waiting for more bytes, as the pinned OTP
-`packet_parser` takes its error branch. `gen_tcp:recv/2,3` with a `Length`
-over OTP's 64 MiB `TCP_MAX_PACKET_SIZE` answers `{error, enomem}`, and bytes an
-exact-length receive had already read when its timeout fired stay buffered for
-the next receive.
+`packet_parser` takes its error branch. `gen_tcp:recv/2,3` lengths wrap as a
+signed 32-bit integer matching OTP's `prim_inet` `?int32` macro and `inet_drv.c`
+`get_int32`. Non-negative lengths with bit 31 set wrap to negative signed values,
+which behave as 0 (read any available bytes) in raw mode and return `{error, einval}`
+in framed packet mode. Wrapped positive lengths over OTP's 64 MiB
+`TCP_MAX_PACKET_SIZE` answer `{error, enomem}`, and bytes an exact-length receive
+had already read when its timeout fired stay buffered for the next receive.
 
 Classic UDP sends make one non-blocking attempt, as OTP's inet driver does: a
 full send buffer answers `{error, eagain}` and nothing parks on writability,

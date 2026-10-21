@@ -346,10 +346,8 @@ impl SocketState {
     /// exits before any `controlling_process/2` handoff. `controlling_process/2`
     /// later re-targets it through the internal owner update. `None` is used for
     /// off-slot construction (unit tests), which the sweep never runs against.
-    ///
-    /// Fails with the OS error (`EMFILE` at the descriptor limit) when the
-    /// option-handle dup cannot be made, so accept and connect answer
-    /// `{error, emfile}` as OTP does instead of panicking.
+    /// Wraps the stream in a shared `SocketDescriptor` across read and write
+    /// halves without duplicating the descriptor.
     pub(crate) fn new(
         stream: AcceptedStream,
         owner: Option<Pid>,

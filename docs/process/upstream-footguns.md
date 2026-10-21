@@ -759,6 +759,24 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   getter, and the inet crate scope states why the named getter is excluded.
 - **Upstream status:** [noted for reporting](upstream-issues.md#otp-inet-ipv6-multicast-if-read).
 
+### `gen_tcp:recv/2,3` length wraps as a signed 32-bit integer
+
+- **Audit:** does a test or caller pass a `Length` of 2^31 or larger to `gen_tcp:recv/2,3`
+  expecting validation to reject it or treat it as a 64-bit byte count?
+- **What bit us:** in OTP (`prim_inet.erl` line 821 and `inet_drv.c` line 12289),
+  `Length` is encoded as `?int32(Length)` and parsed in C with `get_int32(buf)` as
+  a signed 32-bit `int n`. Non-negative values with bit 31 set wrap to negative
+  integers (`n <= 0`), which raw mode treats as `0` (read any available bytes) while
+  framed packet mode rejects with `{error, einval}`. Values `2^32 + K` wrap modulo
+  `2^32` to `K`.
+- **DREAM behavior:** match OTP by decoding the low 32 bits as a signed `i32` for
+  non-negative integer inputs (negative inputs fail the `Length >= 0` guard with `badarg`).
+  Values with wrapped `n <= 0` map to length 0 in raw mode and `{error, einval}` in
+  framed mode; positive wrapped `n > TCP_MAX_PACKET_SIZE` fail with `{error, enomem}`.
+- **Mitigation and proof:** `decode_tcp_recv_length_i32` unit tests verify small and
+  bignum inputs at 2^31, 2^32 + 5, 2^32 + 0x4000001, and (1 << 64) + 3.
+- **Upstream status:** intentional C driver int32 wire encoding; documented as footgun.
+
 ## Distribution cookie resolution
 
 ### Two `-setcookie` flags are worth less than one

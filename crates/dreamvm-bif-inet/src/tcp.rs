@@ -3871,7 +3871,7 @@ const TCP_MAX_PACKET_SIZE: usize = 0x400_0000;
 
 fn validate_classic_tcp_receive(
     socket: &Resource<SocketState>,
-    length: Option<usize>,
+    length: Option<i32>,
 ) -> Result<(crate::resource::SocketInner, Option<FrameMode>, bool, u32), erly_symbols::Atom> {
     let (inner, packet, binary_mode, header) = socket
         .with_value(|state| {
@@ -3898,10 +3898,10 @@ fn validate_classic_tcp_receive(
         return Err(atom_einval());
     }
     let length = length.ok_or_else(atom_einval)?;
-    if length > 0 && frame_mode.is_some() {
+    if length != 0 && frame_mode.is_some() {
         return Err(atom_einval());
     }
-    if length > TCP_MAX_PACKET_SIZE {
+    if length > TCP_MAX_PACKET_SIZE as i32 {
         return Err(erly_symbols::Atom::known("enomem"));
     }
     Ok((inner, frame_mode, binary_mode, header))
@@ -3932,10 +3932,11 @@ pub(crate) fn prepare_banked_classic_tcp_receive(
     socket: &Resource<SocketState>,
     data: &[u8],
 ) -> Result<ClassicTcpReceiveRequest, erly_symbols::Atom> {
-    let length = (data.len() == 8)
-        .then(|| u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize);
+    let length =
+        (data.len() == 8).then(|| i32::from_be_bytes([data[4], data[5], data[6], data[7]]));
     let _ = validate_classic_tcp_receive(socket, length)?;
     let length = length.expect("validated original RECV width");
+    let length = if length <= 0 { 0 } else { length as usize };
     let timeout = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     let timeout = (timeout != u32::MAX).then_some(u64::from(timeout));
     Ok(ClassicTcpReceiveRequest { length, timeout })
@@ -3943,11 +3944,12 @@ pub(crate) fn prepare_banked_classic_tcp_receive(
 
 pub(crate) fn prepare_classic_tcp_receive(
     socket: &Resource<SocketState>,
-    length: usize,
+    length: i32,
     timeout: Option<u64>,
 ) -> Result<PreparedClassicTcpReceive, erly_symbols::Atom> {
     let (inner, frame_mode, binary_mode, header) =
         validate_classic_tcp_receive(socket, Some(length))?;
+    let length = if length <= 0 { 0 } else { length as usize };
     let permit = inner
         .passive_receive
         .acquire()
@@ -3977,17 +3979,45 @@ fn selected_tcp_recv_terminal<'call>(
     .unwrap_or_else(|failure| selected_tcp_raise(call, selected_tcp_install_exception(failure)))
 }
 
-fn selected_tcp_recv_length(value: TermRef<'_>) -> Result<usize, ExceptionSpec> {
-    value
-        .as_small()
-        .and_then(|number| usize::try_from(number).ok())
-        .ok_or(ExceptionSpec::Badarg)
+pub(crate) fn decode_tcp_recv_length_i32(
+    value: &dreamvm_term::RegionSetTermRef<'_>,
+) -> Result<i32, ExceptionSpec> {
+    if let Some(small) = value.as_small() {
+        if small < 0 {
+            return Err(ExceptionSpec::Badarg);
+        }
+        return Ok((small as u32) as i32);
+    }
+    match value.integer_sign_magnitude() {
+        Ok(dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(magnitude)) => {
+            Ok((magnitude as u32) as i32)
+        }
+        Ok(dreamvm_term::RegionSetIntegerSignMagnitude::Negative(_))
+        | Ok(dreamvm_term::RegionSetIntegerSignMagnitude::NegativeOverflow)
+        | Ok(dreamvm_term::RegionSetIntegerSignMagnitude::Float)
+        | Ok(dreamvm_term::RegionSetIntegerSignMagnitude::NotInteger) => Err(ExceptionSpec::Badarg),
+        Ok(dreamvm_term::RegionSetIntegerSignMagnitude::PositiveOverflow) => {
+            match value.as_number() {
+                Ok(Some(dreamvm_term::RegionSetNumber::BigInt(bigint))) => {
+                    let (_, digits) = bigint.to_u32_digits();
+                    let low = digits.first().copied().unwrap_or(0);
+                    Ok(low as i32)
+                }
+                _ => Err(ExceptionSpec::Badarg),
+            }
+        }
+        Err(_) => Err(ExceptionSpec::Badarg),
+    }
+}
+
+fn selected_tcp_recv_length(value: TermRef<'_>) -> Result<i32, ExceptionSpec> {
+    value.with_joined(decode_tcp_recv_length_i32)
 }
 
 fn selected_tcp_recv<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
-    length: usize,
+    length: i32,
     timeout: Option<u64>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let resource = match args.with_term_ref(0, selected_tcp_socket_input) {
@@ -5950,7 +5980,7 @@ fn fresh_socket_monitor_identity(
 #[cfg(test)]
 mod receive_length_tests {
     use super::*;
-    use crate::resource::{AcceptedStream, SocketState};
+    use crate::resource::{AcceptedStream, PacketMode, SocketState};
 
     #[tokio::test]
     async fn receive_length_above_otp_packet_bound_is_enomem() {
@@ -5967,14 +5997,105 @@ mod receive_length_tests {
             )
             .expect("socket state"),
         );
-        let at_bound = prepare_classic_tcp_receive(&socket, TCP_MAX_PACKET_SIZE, None);
+        let at_bound = prepare_classic_tcp_receive(&socket, TCP_MAX_PACKET_SIZE as i32, None);
         assert!(at_bound.is_ok());
         drop(at_bound);
-        let over = prepare_classic_tcp_receive(&socket, TCP_MAX_PACKET_SIZE + 1, None);
+        let over = prepare_classic_tcp_receive(&socket, TCP_MAX_PACKET_SIZE as i32 + 1, None);
         assert_eq!(
             over.err().map(|atom| atom.as_str().to_owned()),
             Some("enomem".to_owned())
         );
+
+        let wrapped_neg = prepare_classic_tcp_receive(&socket, i32::MIN, None);
+        assert!(wrapped_neg.is_ok());
+        assert_eq!(wrapped_neg.unwrap().length, 0);
+
+        socket
+            .with_value(|state| {
+                state.update_soft_opts(|so| so.packet = PacketMode::Size(2));
+            })
+            .unwrap();
+        let framed_wrapped = prepare_classic_tcp_receive(&socket, i32::MIN, None);
+        assert_eq!(
+            framed_wrapped.err().map(|atom| atom.as_str().to_owned()),
+            Some("einval".to_owned())
+        );
+        let framed_zero = prepare_classic_tcp_receive(&socket, 0, None);
+        assert!(framed_zero.is_ok());
+    }
+
+    #[test]
+    fn decode_tcp_recv_length_i32_matches_otp_int32_wrap() {
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).expect("test heap");
+        let decode = |heap: &mut dreamvm_gc::ProcessHeap, w| {
+            heap.with_term_scope(|mut scope| {
+                scope
+                    .with_term_ref(w, |r| decode_tcp_recv_length_i32(&r))
+                    .unwrap()
+            })
+        };
+
+        // 0 -> 0
+        let w0 = heap.with_term_scope(|scope| scope.small(0).unwrap());
+        assert_eq!(decode(&mut heap, w0), Ok(0));
+
+        // 5 -> 5
+        let w5 = heap.with_term_scope(|scope| scope.small(5).unwrap());
+        assert_eq!(decode(&mut heap, w5), Ok(5));
+
+        // -1 -> Badarg
+        let w_neg = heap.with_term_scope(|scope| scope.small(-1).unwrap());
+        assert_eq!(decode(&mut heap, w_neg), Err(ExceptionSpec::Badarg));
+
+        // 1 << 31 -> -2147483648
+        let w_wrap_neg = heap.with_term_scope(|scope| scope.small(1i64 << 31).unwrap());
+        assert_eq!(decode(&mut heap, w_wrap_neg), Ok(i32::MIN));
+
+        // (1 << 32) + 5 -> 5
+        let w_wrap_5 = heap.with_term_scope(|scope| scope.small((1i64 << 32) + 5).unwrap());
+        assert_eq!(decode(&mut heap, w_wrap_5), Ok(5));
+
+        // (1 << 32) + 0x4000001 -> 0x4000001
+        let w_wrap_enomem =
+            heap.with_term_scope(|scope| scope.small((1i64 << 32) + 0x4000001).unwrap());
+        assert_eq!(decode(&mut heap, w_wrap_enomem), Ok(0x4000001));
+
+        // Bignum: (1 << 64) + 3 -> 3
+        let big = num_bigint::BigInt::from(1u128 << 64) + 3u32;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+            let term = builder.bigint(big)?;
+            builder.select_result(term)
+        })
+        .expect("plan builds");
+        let mut w_big = heap.with_term_scope(|scope| scope.nil());
+        heap.with_term_scope(|mut scope| {
+            scope
+                .prepare_term_build(
+                    &lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |atom| {
+                        Ok::<_, std::convert::Infallible>(dreamvm_term::atom_registry::intern_atom(
+                            &atom,
+                        ))
+                    },
+                    |_| Ok::<_, std::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+                .publish_into(&mut w_big);
+        });
+        assert_eq!(decode(&mut heap, w_big), Ok(3));
     }
 }
 

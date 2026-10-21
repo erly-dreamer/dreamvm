@@ -349,7 +349,7 @@ impl ClassicPortResource {
     #[doc(hidden)]
     pub fn prepare_tcp_receive(
         &self,
-        length: usize,
+        length: i32,
         timeout: Option<u64>,
     ) -> Result<crate::tcp::PreparedClassicTcpReceive, erly_symbols::Atom> {
         match &self.resource {
