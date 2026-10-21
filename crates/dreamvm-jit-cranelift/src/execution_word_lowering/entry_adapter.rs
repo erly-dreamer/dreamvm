@@ -27,52 +27,52 @@ pub(crate) const INTEGER_EXECUTION_PRODUCT: dreamvm_native_code::NativeExecution
 pub(crate) const INTEGER_EXECUTION_PRODUCT: dreamvm_native_code::NativeExecutionProduct =
     dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21;
 #[cfg(not(feature = "integer-machine-child-jit"))]
-pub(super) const INTEGER_BODY_ARGUMENTS: usize = 10;
+pub(crate) const INTEGER_BODY_ARGUMENTS: usize = 10;
 #[cfg(feature = "integer-machine-child-jit")]
-pub(super) const INTEGER_BODY_ARGUMENTS: usize = 13;
+pub(crate) const INTEGER_BODY_ARGUMENTS: usize = 13;
 
 #[repr(C)]
-struct RuntimePrefix {
-    header: AbiHeader,
-    interrupt: *const AtomicU64,
+pub(crate) struct RuntimePrefix {
+    pub(crate) header: AbiHeader,
+    pub(crate) interrupt: *const AtomicU64,
 }
 
 #[repr(C)]
 pub(crate) struct CodePrefix {
-    pub(super) header: AbiHeader,
+    pub(crate) header: AbiHeader,
     #[cfg(feature = "integer-machine-child-jit")]
-    pub(super) target: *const MachineChildTarget<'static>,
+    pub(crate) target: *const MachineChildTarget<'static>,
 }
 
 #[repr(C)]
 pub(crate) struct FramePrefix {
-    pub(super) header: AbiHeader,
-    pub(super) x: *mut u64,
-    pub(super) y: *mut u64,
-    pub(super) parents: *mut u64,
-    pub(super) parent_capacity: u64,
-    pub(super) metadata: *mut [u64; 4],
-    pub(super) reductions: u64,
-    pub(super) observed_interrupt: u64,
-    pub(super) resume: u64,
-    pub(super) parent_count: u64,
+    pub(crate) header: AbiHeader,
+    pub(crate) x: *mut u64,
+    pub(crate) y: *mut u64,
+    pub(crate) parents: *mut u64,
+    pub(crate) parent_capacity: u64,
+    pub(crate) metadata: *mut [u64; 4],
+    pub(crate) reductions: u64,
+    pub(crate) observed_interrupt: u64,
+    pub(crate) resume: u64,
+    pub(crate) parent_count: u64,
     #[cfg(feature = "integer-machine-child-jit")]
-    pub(super) child: *mut FramePrefix,
+    pub(crate) child: *mut FramePrefix,
     #[cfg(feature = "integer-machine-child-jit")]
-    pub(super) receipt: *mut MachineChildReceipt,
+    pub(crate) receipt: *mut MachineChildReceipt,
 }
 
 #[cfg(feature = "integer-machine-child-jit")]
 #[repr(C)]
 pub(crate) struct MachineChildTarget<'borrow> {
-    pub(super) entry: *const u8,
-    pub(super) code: *const CodePrefix,
-    pub(super) view: usize,
-    pub(super) epoch: u64,
-    pub(super) source: u64,
-    pub(super) successor: u64,
-    pub(super) debit: u64,
-    pub(super) kind: u64,
+    pub(crate) entry: *const u8,
+    pub(crate) code: *const CodePrefix,
+    pub(crate) view: usize,
+    pub(crate) epoch: u64,
+    pub(crate) source: u64,
+    pub(crate) successor: u64,
+    pub(crate) debit: u64,
+    pub(crate) kind: u64,
     borrowed: core::marker::PhantomData<(&'borrow [u8], &'borrow CodePrefix)>,
 }
 #[cfg(feature = "integer-machine-child-jit")]

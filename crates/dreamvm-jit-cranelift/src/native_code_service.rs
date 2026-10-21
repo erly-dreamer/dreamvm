@@ -3626,6 +3626,8 @@ fn build_product(
                 artifact,
                 SelectedPacket::Integer(statepoints),
                 0,
+                #[cfg(feature = "integer-machine-child-jit")]
+                Some(emitted.machine_child_proof),
             )
         }
         #[cfg(feature = "scoped-term-control-jit")]
@@ -3648,6 +3650,8 @@ fn build_product(
                 emitted.artifact,
                 SelectedPacket::Term(emitted.packet),
                 0,
+                #[cfg(feature = "integer-machine-child-jit")]
+                None,
             )
         }
         #[cfg(feature = "prepared-effect-loop-jit")]
@@ -3683,6 +3687,8 @@ fn build_product(
                     effect_bif: emitted.effect_bif,
                 },
                 emitted.transient_source_snapshot_bytes,
+                #[cfg(feature = "integer-machine-child-jit")]
+                None,
             )
         }
         #[cfg(test)]
@@ -3700,7 +3706,16 @@ fn finish_selected_product(
     artifact: crate::StaticModuleArtifact,
     packet: SelectedPacket,
     transient_input_bytes: u64,
+    #[cfg(feature = "integer-machine-child-jit")]
+    machine_child_proof: Option<crate::compiler::integer_machine_child_proof::IntegerMachineChildObjectProof>,
 ) -> Result<(BuildProduct, bool), NativeTextTerminal> {
+    #[cfg(feature = "integer-machine-child-jit")]
+    let artifact = match machine_child_proof {
+        Some(proof) => crate::safe_artifact_loader::load_machine_child_artifact_for_store(artifact, proof, &inner.accounting),
+        None if key.dimensions().product != crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => load_static_module_artifact_for_store(artifact, &inner.accounting),
+        None => return Err(NativeTextTerminal::BackendRejected),
+    }.map_err(|_| NativeTextTerminal::BackendRejected)?;
+    #[cfg(not(feature = "integer-machine-child-jit"))]
     let artifact = load_static_module_artifact_for_store(artifact, &inner.accounting)
         .map_err(|_| NativeTextTerminal::BackendRejected)?;
     if text_artifact_digest(&artifact) != key.digest() {

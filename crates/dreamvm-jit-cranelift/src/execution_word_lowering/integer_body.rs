@@ -1048,7 +1048,7 @@ pub(crate) fn lower_integer_body(
     let machine_site = {
         let mut external = instructions.iter().zip(source_ips).filter(|(instruction, _)| matches!(instruction, Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }));
         match (external.next(), external.next()) {
-            (Some((Instruction::CallExt { .. }, ip)), None) => Some(*ip),
+            (Some((Instruction::CallExt { arity: 1..=2, .. }, ip)), None) => Some(*ip),
             _ => None,
         }
     };

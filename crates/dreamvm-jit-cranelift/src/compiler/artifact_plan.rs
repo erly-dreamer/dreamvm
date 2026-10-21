@@ -415,6 +415,9 @@ pub(super) enum ArtifactConsumerError {
         definition: NativeFunctionIdentity,
         opcode: cranelift_codegen::ir::Opcode,
     },
+    #[cfg(feature = "integer-machine-child-jit")]
+    #[error("completed integer machine-child proof differs for {definition:?}")]
+    IntegerMachineChildProof { definition: NativeFunctionIdentity },
     #[error("cranelift module error: {0}")]
     Module(#[from] cranelift_module::ModuleError),
 }
@@ -1109,26 +1112,6 @@ impl ArtifactModuleBindingArena {
         definition: NativeFunctionIdentity,
         function: &Function,
     ) -> Result<(), ArtifactConsumerError> {
-        let bound = self
-            .definitions
-            .get(&definition)
-            .ok_or(ArtifactConsumerError::UnknownDefinition { definition })?;
-
-        let Some(name) = function.name.get_user() else {
-            return Err(ArtifactConsumerError::UnsupportedDefinitionName { definition });
-        };
-        if name.namespace != 0 || name.index != bound.func_id.as_u32() {
-            return Err(ArtifactConsumerError::DefinitionNameMismatch {
-                definition,
-                namespace: name.namespace,
-                index: name.index,
-                expected: bound.func_id.as_u32(),
-            });
-        }
-        if function.signature != bound.signature {
-            return Err(ArtifactConsumerError::DefinitionSignatureMismatch { definition });
-        }
-
         if matches!(
             definition.role(),
             NativeFunctionRole::ExecutionWordIntegerEntry
@@ -1149,6 +1132,47 @@ impl ArtifactModuleBindingArena {
                     });
                 }
             }
+        }
+
+        self.validate_completed_clif_imports(definition, function)
+    }
+
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(super) fn validate_completed_machine_child_clif(
+        &self,
+        definition: NativeFunctionIdentity,
+        function: &Function,
+        proof: &super::integer_machine_child_proof::VerifiedIntegerMachineChildClif,
+    ) -> Result<(), ArtifactConsumerError> {
+        if !proof.matches(definition, function) {
+            return Err(ArtifactConsumerError::IntegerMachineChildProof { definition });
+        }
+        self.validate_completed_clif_imports(definition, function)
+    }
+
+    fn validate_completed_clif_imports(
+        &self,
+        definition: NativeFunctionIdentity,
+        function: &Function,
+    ) -> Result<(), ArtifactConsumerError> {
+        let bound = self
+            .definitions
+            .get(&definition)
+            .ok_or(ArtifactConsumerError::UnknownDefinition { definition })?;
+
+        let Some(name) = function.name.get_user() else {
+            return Err(ArtifactConsumerError::UnsupportedDefinitionName { definition });
+        };
+        if name.namespace != 0 || name.index != bound.func_id.as_u32() {
+            return Err(ArtifactConsumerError::DefinitionNameMismatch {
+                definition,
+                namespace: name.namespace,
+                index: name.index,
+                expected: bound.func_id.as_u32(),
+            });
+        }
+        if function.signature != bound.signature {
+            return Err(ArtifactConsumerError::DefinitionSignatureMismatch { definition });
         }
 
         for external in function.dfg.ext_funcs.values() {
