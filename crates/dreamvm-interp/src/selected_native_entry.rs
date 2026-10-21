@@ -2756,6 +2756,7 @@ impl Dispatcher<'_, '_> {
             || self.process.save_calls_depth.is_some()
             || self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS != 0
             || observations
+            || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
             || dreamvm_bif_erlang::debugger::attached()
             || self.process.selected_call_trace.is_some()
             || self
@@ -2788,6 +2789,7 @@ impl Dispatcher<'_, '_> {
                 .gates
                 .selected_completed_call_trace_entry()
                 .is_some()
+            || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
             || dreamvm_bif_erlang::debugger::attached()
             || self.slot_steps.saturating_add(1) >= SLOT_STEP_CAP
             || dreamvm_gc::young_alloc_pressure()
@@ -3767,7 +3769,10 @@ impl Dispatcher<'_, '_> {
                 .sessions_with_call_memory
                 .load(std::sync::atomic::Ordering::Relaxed)
                 != 0;
-        if has_process_call_flag || has_independent_patterns {
+        if has_process_call_flag
+            || has_independent_patterns
+            || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+        {
             return None;
         }
         let generation = self

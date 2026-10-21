@@ -4678,15 +4678,19 @@ mod tests {
     fn real_scheduler_machine_child_non_small_stops_at_original_child_source() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;
-        let run = |native: bool, acc: Term| {
+        let run = |native: bool, acc: Term, interpreted: bool| {
             let mut bifs = BifTable::new();
             bifs.extend_process_bif_resolver();
             let caller = lowered_fixture_module("jit_machine_child", &bifs);
             let callee = lowered_fixture_module("jit_callext_b", &bifs);
-            let call_offset = caller.instructions.iter().position(|instruction| {
-                matches!(instruction, dreamvm_ir::Instruction::CallExt { dest, .. }
-                    if caller.atom(dest.module).atom().as_str() == "jit_callext_b")
-            }).unwrap();
+            let call_offset = caller
+                .instructions
+                .iter()
+                .position(|instruction| {
+                    matches!(instruction, dreamvm_ir::Instruction::CallExt { dest, .. }
+                    if caller.atom(dest.module).is_some_and(|module| module.as_str() == "jit_callext_b"))
+                })
+                .unwrap();
             let BeamSourceIdentity::RawBeam(source) = caller.metadata.source_identity else {
                 panic!("committed source");
             };
@@ -4766,13 +4770,31 @@ mod tests {
             }
             let activated = scheduler.activate_portable_module(caller).unwrap();
             let function = scheduler.atom_table().intern("scalar_entry").unwrap();
-            assert!(!activated.is_plain_user_site(call_offset), "fresh source has no ordinary no-BIF hint");
+            assert!(
+                !activated.is_plain_user_site(call_offset),
+                "fresh source has no ordinary no-BIF hint"
+            );
             let entry = scheduler
                 .prepare_selected_direct_entry(function, &[acc])
                 .unwrap();
             let pid = scheduler
                 .try_spawn_activated_boot_driver(activated, entry)
                 .unwrap();
+            if interpreted {
+                struct Restore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        dreamvm_bif_erlang::restore_current_vm(self.0.take());
+                    }
+                }
+                let _restore = Restore(dreamvm_bif_erlang::snapshot_current_vm());
+                let environment = scheduler.arc_environment();
+                dreamvm_bif_erlang::set_current_vm(Arc::clone(&environment.vm_registries));
+                assert!(dreamvm_bif_erlang::breakpoint::set_interpreted(
+                    erly_symbols::Atom::known("jit_callext_b"),
+                    environment.code_load_epoch.as_atomic(),
+                ));
+            }
             execution_word_invocation::observation::begin(source, 256);
             let before = scheduler.vm_registries().runtime_metrics.reductions_total();
             let gc_before = scheduler.vm_registries().gc_accounting.totals().0;
@@ -4850,8 +4872,8 @@ mod tests {
             ),
             (Term::Atom(erly_symbols::Atom::known("not_integer")), None),
         ] {
-            let native = run(true, acc.clone());
-            let control = run(false, acc.clone());
+            let native = run(true, acc.clone(), false);
+            let control = run(false, acc.clone(), false);
             assert_eq!(
                 native.0, control.0,
                 "full typed result/error and trace for {acc:?}"
@@ -4893,6 +4915,20 @@ mod tests {
                 );
             }
         }
+        let native = run(true, big(1u64 << 60), true);
+        let control = run(false, big(1u64 << 60), true);
+        assert_eq!(
+            native.0, control.0,
+            "active registry retains ordinary dispatch"
+        );
+        assert_eq!(
+            native.1, control.1,
+            "active registry retains semantic debits"
+        );
+        assert_eq!(
+            native.2, None,
+            "active interpretation excludes machine entry"
+        );
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

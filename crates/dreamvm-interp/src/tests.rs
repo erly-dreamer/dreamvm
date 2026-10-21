@@ -935,6 +935,57 @@ fn derive_otp_root_returns_none_when_no_lib_layout() {
     assert_eq!(derive_otp_root_from_code_path(&cp), None);
 }
 
+#[test]
+fn debugger_breakpoint_commit_invalidates_existing_callable_epoch() {
+    struct Restore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            dreamvm_bif_erlang::restore_current_vm(self.0.take());
+        }
+    }
+    let _restore = Restore(dreamvm_bif_erlang::snapshot_current_vm());
+    dreamvm_bif_erlang::set_current_vm(Arc::new(
+        dreamvm_bif_erlang::VmRegistries::new().expect("actual independent VM registry"),
+    ));
+    let epoch = CodeLoadEpoch::new();
+    let original = epoch.shared_atomic();
+    assert!(std::ptr::eq(epoch.as_atomic(), original.as_ref()));
+    let module = erly_symbols::Atom::known("jit_callext_b");
+    let verdict = |install, count| ErlDebuggerBreakpointVerdict::MatchCount {
+        module: module.clone(),
+        install,
+        count,
+    };
+    let prepared = epoch.load();
+    assert!(!dreamvm_bif_erlang::breakpoint::any_breakpoint_active());
+    verdict(true, 0).commit(epoch.as_atomic());
+    assert_eq!(epoch.load(), prepared, "no matching code changes no policy");
+    verdict(true, 1).commit(epoch.as_atomic());
+    assert!(dreamvm_bif_erlang::breakpoint::is_interpreted(&module));
+    assert_ne!(
+        original.load(std::sync::atomic::Ordering::Acquire),
+        prepared,
+        "a policy install invalidates an already prepared native observation"
+    );
+    let installed = epoch.load();
+    verdict(true, 1).commit(epoch.as_atomic());
+    assert_eq!(
+        epoch.load(),
+        installed,
+        "idempotent install changes no policy"
+    );
+    verdict(false, 1).commit(epoch.as_atomic());
+    assert!(!dreamvm_bif_erlang::breakpoint::any_breakpoint_active());
+    assert_ne!(
+        epoch.load(),
+        installed,
+        "clear also invalidates old observations"
+    );
+    let cleared = epoch.load();
+    verdict(false, 1).commit(epoch.as_atomic());
+    assert_eq!(epoch.load(), cleared, "absent removal changes no policy");
+}
+
 fn lower_test_module(bytes: &[u8], bif_table: &BifTable) -> DreamModule {
     let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
     lower(&module_repr, bif_table).expect("lower must succeed")

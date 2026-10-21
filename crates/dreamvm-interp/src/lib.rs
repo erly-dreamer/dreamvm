@@ -5800,7 +5800,7 @@ impl ErlDebuggerBreakpointVerdict {
         })
     }
 
-    fn commit(&self) {
+    fn commit(&self, callable_epoch: &std::sync::atomic::AtomicU64) {
         let Self::MatchCount {
             module,
             install,
@@ -5813,9 +5813,9 @@ impl ErlDebuggerBreakpointVerdict {
             return;
         }
         if *install {
-            dreamvm_bif_erlang::breakpoint::set_interpreted(module.clone());
+            dreamvm_bif_erlang::breakpoint::set_interpreted(module.clone(), callable_epoch);
         } else {
-            dreamvm_bif_erlang::breakpoint::clear_interpreted(module);
+            dreamvm_bif_erlang::breakpoint::clear_interpreted(module, callable_epoch);
         }
     }
 }
@@ -8391,10 +8391,12 @@ fn dispatch_shard(module: &AtomIndex) -> usize {
     hasher.finish() as usize & (MODULE_DISPATCH_SHARD_COUNT - 1)
 }
 
-/// VM-owned monotonic code-load epoch.
+/// VM-owned monotonic callable-code and call-policy epoch.
 ///
-/// Bumped -- RELEASE-ordered, AFTER the new code is installed -- by the
-/// scheduler-side module registry's composite publication and delete removal.
+/// Release-ordered bumps follow the scheduler-side module registry's composite
+/// publication and delete removal.
+/// Call-observer publications advance the same counter before releasing their
+/// registry transaction so guarded native calls revalidate the current policy.
 ///
 /// Readers observe the new epoch with Acquire ordering after publication.
 #[derive(Debug, Default)]
@@ -19131,7 +19133,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                                     )
                                     .commit(module.clone(), *line, *install);
                             }
-                            _ => verdict.commit(),
+                            _ => verdict.commit(self.process.code_load_epoch().as_atomic()),
                         }
                     }
                     self.process

@@ -2133,6 +2133,12 @@ work must capture an explicit `Arc`; it must not rely on scheduler-thread
 context. Independent `Vm` instances therefore receive independent mutable
 BIF state even when they share one OS process.
 
+The interpreted-module breakpoint registry belongs to that same VM.
+Its install and clear functions require the original callable epoch shared
+by the VM's code server and native guards. A changed registry and its fast
+count publish with a release-ordered epoch advance under the existing
+registry write lock. Idempotent updates leave the epoch unchanged.
+
 Dirty-CPU scheduler counts use that same ownership. Stable logical execution
 seats are initialized from the finalized normal-scheduler total, with the
 configured normal online count as their initial admission limit. The existing

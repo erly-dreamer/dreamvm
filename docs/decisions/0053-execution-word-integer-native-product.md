@@ -76,6 +76,11 @@ storage before the parent loan. It uses only an already-loaded target.
 The sealed future source need not have an ordinary dispatch cache entry.
 Preparation independently excludes both canonical BIF tables and module
 intercepts before resolving the exact loaded export.
+Any active interpreted-module breakpoint also excludes native admission.
+The final entry commit checks this policy after its original epoch snapshot.
+Breakpoint install and clear publish the per-VM registry and advance that
+same callable epoch under the existing write lock. A later change therefore
+invalidates already prepared machine calls through their original guards.
 A cold target may submit the existing pure compilation request; it cannot
 autoload, run on_load, trace or execute a skipped branch. Ordinary
 nomination keeps its existing short-leaf policy. Unused prepared child
