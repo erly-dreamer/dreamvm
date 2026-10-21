@@ -446,6 +446,42 @@ fn canonical_empty_tuple_matches_legacy_tuple_and_sorts_before_nonempty_tuple() 
 }
 
 #[test]
+fn canonical_empty_tuple_nested_update_counts_only_outer_destination() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let source = builder.existing(roots.get(0).unwrap())?;
+        let updated = builder.tuple_update(source, 0, &[])?;
+        let result = builder.tuple(&[updated])?;
+        builder.select_result(result)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([ExecutionWord::empty_tuple()]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            commit.constructed_objects,
+            commit.constructed_words,
+            commit.allocation_words
+        ),
+        (1, 2, 2)
+    );
+    assert_eq!(owner.young_word_len(), 2);
+    owner.close();
+}
+
+#[test]
 fn canonical_empty_tuple_module_inline_and_update_keep_zero_storage() {
     let domain = Domain::new();
     let literal = EtfTerm::Tuple(vec![]);

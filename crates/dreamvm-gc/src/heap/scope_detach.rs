@@ -492,7 +492,7 @@ impl ProcessTermScope<'_> {
 
     /// Detach one exact process-owned value into immutable ownership.
     ///
-    /// Canonical atom, small, and nil immediates become portable values. A
+    /// Canonical atom, small, nil, and empty tuple leaves become portable values. A
     /// compound source uses the RegionSet root-batch detach and complete
     /// immutable publication path. Neither branch exposes the source word,
     /// heap owner, Fragment coordinate, or a legacy term representation.
@@ -523,6 +523,11 @@ impl ProcessTermScope<'_> {
                 if term.is_nil() {
                     return Ok(ProcessOwnedTermProjection::Inline(Ok(
                         OwnedTerm::portable_nil(),
+                    )));
+                }
+                if term.tuple_arity()? == Some(0) {
+                    return Ok(ProcessOwnedTermProjection::Inline(Ok(
+                        OwnedTerm::portable_empty_tuple(),
                     )));
                 }
                 Ok(ProcessOwnedTermProjection::Compound)
@@ -648,6 +653,14 @@ impl ProcessTermScope<'_> {
                     if term.is_nil() {
                         return Ok(ProcessOwnedTermCohortProjection::Inline(
                             OwnedTerm::portable_nil(),
+                        ));
+                    }
+                    if term.tuple_arity().map_err(|rejection| {
+                        ProcessOwnedTermCohortDetachFailure::Projection { index, rejection }
+                    })? == Some(0)
+                    {
+                        return Ok(ProcessOwnedTermCohortProjection::Inline(
+                            OwnedTerm::portable_empty_tuple(),
                         ));
                     }
                     Ok(ProcessOwnedTermCohortProjection::Compound)

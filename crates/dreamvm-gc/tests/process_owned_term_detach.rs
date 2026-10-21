@@ -141,3 +141,38 @@ fn compound_detach_domain_rejection_rolls_back_source_and_can_retry() {
     drop(owned);
     assert_aliased_compound(&mut source, word);
 }
+
+#[test]
+fn process_detach_empty_tuple_preserves_single_and_cohort_shape() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let root = dreamvm_term::execution_word_proof().empty_tuple();
+    let single = heap
+        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, root))
+        .unwrap();
+    let cohort = heap
+        .with_term_scope(|mut scope| scope.detach_owned_term_cohort(&lease, &[root, root]))
+        .unwrap();
+    for owned in std::iter::once(single).chain(cohort.into_terms()) {
+        let mut shape = dreamvm_term::OwnedTermExactCompareWorkspace::for_container_shape(
+            owned,
+            Default::default(),
+        );
+        loop {
+            match shape
+                .resume_container_shape(1)
+                .unwrap_or_else(|_| panic!("detached empty tuple must remain readable"))
+            {
+                dreamvm_term::OwnedTermContainerShapeProgress::Pending { .. } => {}
+                dreamvm_term::OwnedTermContainerShapeProgress::Ready { shape, .. } => {
+                    assert_eq!(
+                        shape,
+                        dreamvm_term::OwnedTermContainerShape::Tuple { arity: 0 }
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}

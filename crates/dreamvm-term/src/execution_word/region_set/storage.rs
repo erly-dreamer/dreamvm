@@ -12951,7 +12951,12 @@ impl RegionSetOwner {
             candidate,
             existing_roots: rewritten_existing_roots,
             exported_root,
-            constructed_objects: plan.nodes.len() + usize::from(active_writable_alias.is_some()),
+            constructed_objects: plan
+                .node_placements
+                .iter()
+                .filter(|placement| !matches!(placement, TermBuildNodePlacement::EmptyTuple))
+                .count()
+                + usize::from(active_writable_alias.is_some()),
             constructed_words: plan.direct_words,
             allocation_words: plan.allocation_words,
             replacement_young_binary_words,

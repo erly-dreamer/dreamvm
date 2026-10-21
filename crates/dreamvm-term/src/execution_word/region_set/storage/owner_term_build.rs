@@ -1029,7 +1029,11 @@ impl RegionSetOwner {
             cohort_outputs,
             rewritten_existing_roots: None,
             exported_root,
-            constructed_objects: plan.nodes.len(),
+            constructed_objects: plan
+                .node_placements
+                .iter()
+                .filter(|placement| !matches!(placement, TermBuildNodePlacement::EmptyTuple))
+                .count(),
             constructed_words: plan.direct_words,
             allocation_words: plan.allocation_words,
             fragment_words: if placement == HeapObjectPlacement::Fragment {

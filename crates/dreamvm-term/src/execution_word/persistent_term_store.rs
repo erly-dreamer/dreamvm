@@ -568,9 +568,11 @@ impl ResidentPersistentTermInfoCursor {
                             });
                         }
                         ResidentPersistentTermSnapshotStep::Pair { key, value, .. } => {
+                            // OTP's literal area has two owner words and a
+                            // three-word enclosing key/value tuple.
                             self.memory_words = self
                                 .memory_words
-                                .checked_add(4)
+                                .checked_add(5)
                                 .ok_or(ResidentPersistentTermRejection::SystemLimit)?;
                             self.current =
                                 Some(OwnedTermVisitCursor::new_for_memory_measurement(key));
@@ -1313,15 +1315,15 @@ mod tests {
                 0 => (
                     OwnedTerm::portable_empty_tuple(),
                     OwnedTerm::portable_empty_tuple(),
-                    4,
+                    5,
                 ),
                 1 => (
                     OwnedTerm::portable_small(7).unwrap(),
                     OwnedTerm::portable_empty_tuple(),
-                    4,
+                    5,
                 ),
-                2 => (OwnedTerm::portable_empty_tuple(), nested.owned, 6),
-                _ => (nested.owned, OwnedTerm::portable_empty_tuple(), 6),
+                2 => (OwnedTerm::portable_empty_tuple(), nested.owned, 7),
+                _ => (nested.owned, OwnedTerm::portable_empty_tuple(), 7),
             };
             let version = ResidentPersistentTermStoreVersion::new(vm.clone())
                 .put(key, value)

@@ -1,5 +1,10 @@
 # dreamvm-gc
 
+Owned value detachment projects the canonical empty tuple to its portable
+zero-word leaf after the same source and domain validation as other roots.
+Single and cohort detachment preserve tuple semantics without publishing an
+empty Fragment shell.
+
 Ownership integration tests enable the term crate's `test-observability`
 feature for Fragment lifecycle snapshots. Ordinary GC dependencies retain
 resource accounting without recording lifecycle event evidence.
