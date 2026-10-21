@@ -236,9 +236,14 @@ fn verify_effect_inventory(function: &Function) -> Option<()> {
             || opcode.can_store()
             || opcode.can_trap()
             || opcode.other_side_effects();
-        // Every admitted effect has a separate exact call, memory or control
-        // proof below. Pure SSA operations cannot introduce another effect.
-        // Inspect the entire DFG so detached conditional traps also refuse.
+        // All admitted effects must belong to the emitted layout. Calls,
+        // memory operations and protocol boundaries have exact proofs below;
+        // ordinary Jump/Brif instructions use that attached CFG. Pure SSA
+        // operations cannot introduce another effect. Inspect the full DFG
+        // so detached effects cannot escape this inventory.
+        if effect && function.layout.inst_block(inst).is_none() {
+            return None;
+        }
         if effect
             && !matches!(
                 opcode,
@@ -1862,6 +1867,28 @@ mod tests {
     }
 
     #[test]
+    fn canonical_branches_must_remain_attached() {
+        for (fixture, head) in [("fib", "fib"), ("jit_callext_a", "run")] {
+            for opcode in [Opcode::Jump, Opcode::Brif] {
+                let (mut draft, identity) = draft(fixture, head);
+                assert!(verify_body(&draft, identity).is_some());
+                let function = &mut draft.context.func;
+                let branch = function
+                    .layout
+                    .blocks()
+                    .flat_map(|block| function.layout.block_insts(block))
+                    .find(|inst| function.dfg.insts[*inst].opcode() == opcode)
+                    .unwrap();
+                function.layout.remove_inst(branch);
+                assert!(
+                    verify_body(&draft, identity).is_none(),
+                    "{fixture}, {opcode}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn canonical_stores_need_exact_publication_membership() {
         for (fixture, head) in [("fib", "fib"), ("jit_callext_a", "run")] {
             for refusal in [false, true] {
@@ -2235,7 +2262,7 @@ mod tests {
         use cranelift_codegen::settings;
         use cranelift_module::{Linkage, Module, default_libcall_names};
         use cranelift_object::{ObjectBuilder, ObjectModule};
-        for mutation in 0..11 {
+        for mutation in 0..12 {
             let (body, identity) = draft("fib", "fib");
             let isa = cranelift_native::builder()
                 .unwrap()
@@ -2295,6 +2322,12 @@ mod tests {
                         .ins()
                         .iconst(cranelift_codegen::ir::types::I8, 1);
                     function.dfg.inst_args_mut(branch)[0] = value;
+                }
+                11 => {
+                    let entry = function.layout.blocks().next().unwrap();
+                    let branch = function.layout.last_inst(entry).unwrap();
+                    assert_eq!(function.dfg.insts[branch].opcode(), Opcode::Brif);
+                    function.layout.remove_inst(branch);
                 }
                 10 => {
                     function.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
