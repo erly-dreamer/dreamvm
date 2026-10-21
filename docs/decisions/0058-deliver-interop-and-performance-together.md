@@ -4,9 +4,16 @@ Status: Accepted for planning. No replacement runtime layout is selected.
 Date: 2026-10-14
 
 Amends: ADR 0051's sequencing and ADR 0049's treatment of physical layout as a
-settled prerequisite. Preserves the current B5 implementation and its narrow
-safety exception. Clarifies ADRs 0041, 0043, 0045, and 0050 without replacing
+settled prerequisite. Originally preserves the coallocated B5 implementation
+and its narrow safety exception. Clarifies ADRs 0041, 0043, 0045, and 0050 without replacing
 their ownership, identity, or code-lifetime contracts.
+
+Current-source amendment: ADR 0049 now records retirement of the raw B5 kernel.
+The sole current RegionSet uses a safe boxed core, initialized independent
+buffers and typed cold slots. The original B5 control and investigation
+sequence below are historical; no raw peer or unsafe permission remains.
+This implementation cut does not close resource or performance acceptance.
+Its provenance, failure, retirement, accounting and density obligations remain.
 
 ## Context
 
@@ -45,9 +52,8 @@ The endpoint preserves:
 Physical allocation count, coallocation, growth, descriptor packing, mailbox
 backing, register placement, helper ABI, and poll placement are design choices
 to evaluate against complete consumers. An old selection does not prove that
-its constraints still produce the best product. B5 remains current production
-until a qualified replacement exists; it is not a permanent constraint on all
-future designs.
+its constraints still produce the best product. The original B5 selection is not a permanent constraint on future designs;
+the current-source amendment above records its physical replacement.
 
 Investigate preserving old storage and eliminating unnecessary replacement
 within B5 before assuming that separate allocations are necessary. A changed

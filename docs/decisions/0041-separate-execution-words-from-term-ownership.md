@@ -22,8 +22,10 @@ Design homes:
 
 Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
 preserves inert words, explicit owners, and exact roots while reopening physical
-layout and consumer sequencing. Current schemas and audited B5 remain the
-implementation control; a future replacement must qualify its own boundary.
+layout and consumer sequencing. The current schemas retain one owner and exact
+roots. ADR 0049 now records the sole safe physical owner and retirement of the
+raw B5 control. Resource and performance acceptance remain open; historical
+B5 evidence does not qualify its replacement.
 
 ## Completion-shape clarification
 
@@ -38,8 +40,10 @@ without adding an ownership capability.
 
 ## ADR 0049 amendment
 
-ADR 0049 supersedes ADR 0046's nonselected tournament posture and selects
-coallocated B5 as the sole physical `RegionSetOwner` representation. The safe
+ADR 0049 supersedes ADR 0046's nonselected tournament posture and originally
+selects coallocated B5 as the sole physical `RegionSetOwner` representation.
+Its current amendment retires that kernel in favor of safe owned buffers and
+typed cold slots without changing this holder and semantic contract. The safe
 semantic and placement evidence remain decision inputs, while the rejected
 source, tournament feature, candidate selector, and production-ineligible
 scaffolding are deleted.
