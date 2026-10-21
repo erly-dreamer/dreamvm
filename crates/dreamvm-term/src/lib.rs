@@ -25,6 +25,9 @@ mod binary_window_allocation_fault;
 #[doc(hidden)]
 pub use binary_window_allocation_fault::with_binary_window_normalization_allocation_failure;
 
+#[cfg(feature = "map-census-consumer")]
+#[doc(hidden)]
+pub use execution_word::run_map_census_consumer;
 mod arena;
 mod atom_index;
 /// Process-wide atom identities used by immediate atom terms.

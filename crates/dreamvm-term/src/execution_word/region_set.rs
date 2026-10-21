@@ -19,6 +19,9 @@ pub(in crate::execution_word) use storage::{
     copy_persistent_binding_original_roots, seal_nested_store_owned_fragment,
 };
 
+#[cfg(feature = "map-census-consumer")]
+#[doc(hidden)]
+pub use storage::run_map_census_consumer;
 pub use storage::{
     BuiltTerm, CanonicalMapBuildBudget, ModuleLiteralTermBuildPreparationRejection,
     OwnedBinaryBytes, OwnedBitstringBytes, OwnedTermTermBuildPreparationRejection,

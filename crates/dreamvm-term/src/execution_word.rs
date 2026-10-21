@@ -28,6 +28,9 @@ pub use persistent_map_store::{
     OwnedTermContainerShapeProgress, OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
     OwnedTermValueProjectionProgress, RegionSetOwnerResourceMapFields,
 };
+#[cfg(feature = "map-census-consumer")]
+#[doc(hidden)]
+pub use region_set::run_map_census_consumer;
 mod persistent_term_store;
 mod portable_hash_stream;
 mod region_set;

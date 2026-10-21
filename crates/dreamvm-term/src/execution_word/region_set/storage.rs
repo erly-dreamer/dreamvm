@@ -39,6 +39,9 @@ mod flat_copy_size;
 mod fragment_copy;
 mod shared_copy_size;
 mod term_build;
+#[cfg(feature = "map-census-consumer")]
+#[doc(hidden)]
+pub use term_build::run_map_census_consumer;
 #[cfg(test)]
 use term_build::{SelectedTermBuildMapPhase, SelectedTermBuildMapSort, SelectedTermBuildPending};
 pub use term_build::{
