@@ -3535,7 +3535,7 @@ fn lexical_peer_message_copy_reuses_flat_map_word_receipt() {
     let domain = Domain::new();
     let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let key = builder.atom(Atom::from_utf8(b"key").unwrap())?;
+        let key = builder.small(1)?;
         let field = builder.small(7)?;
         let value = builder.tuple(&[field])?;
         let map = builder.singleton_map(key, value)?;
