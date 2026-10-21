@@ -492,7 +492,9 @@ impl TermBuildSemanticSource<'_> {
             Some(TermBuildValue::Atom(atom)) => {
                 Ok(SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str())))
             }
-            Some(TermBuildValue::EmptyTuple) => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
+            Some(TermBuildValue::EmptyTuple) => {
+                Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
+            }
             Some(TermBuildValue::Nil) => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             Some(TermBuildValue::Node(node)) => self.node_value(*node),
             Some(TermBuildValue::ExistingRoot(_)) | None => {
@@ -1177,16 +1179,22 @@ impl TermBuildNode {
                 ..
             } => {
                 replace(definition)?;
-                if let Some(rows) = definition_fields {
-                    for row in rows.iter_mut() {
-                        replace(&mut row.name)?;
-                        replace(&mut row.value)?;
-                    }
-                }
                 replace(module)?;
                 replace(name)?;
                 for value in field_names.iter_mut().chain(fields.iter_mut()) {
                     replace(value)?;
+                }
+                if let Some(rows) = definition_fields {
+                    for row in rows.iter_mut() {
+                        // Construction rows borrow the canonical recipe edges;
+                        // they are not additional graph occurrences.
+                        row.name = *field_names
+                            .get(row.original)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        row.value = *fields
+                            .get(row.original)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    }
                 }
             }
             Self::NativeRecordUpdate {
@@ -2342,7 +2350,9 @@ impl PreparedTermBuildPlan {
                             .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?;
                         PreparedTermBuildValue::Inline(word)
                     }
-                    TermBuildValue::EmptyTuple => PreparedTermBuildValue::Inline(ExecutionWord::empty_tuple()),
+                    TermBuildValue::EmptyTuple => {
+                        PreparedTermBuildValue::Inline(ExecutionWord::empty_tuple())
+                    }
                     TermBuildValue::Nil => PreparedTermBuildValue::Inline(ExecutionWord::nil()),
                     TermBuildValue::Node(node) => PreparedTermBuildValue::Node(*node),
                 };
@@ -2419,7 +2429,9 @@ impl PreparedTermBuildPlan {
                 }
                 _ => continue,
             };
-            if rows.is_empty() { continue; }
+            if rows.is_empty() {
+                continue;
+            }
             rows.sort_unstable_by_key(|row| match values[row.name] {
                 PreparedTermBuildValue::Inline(word) => (word.raw(), row.original),
                 _ => unreachable!("record field atoms resolve to inline atom words"),

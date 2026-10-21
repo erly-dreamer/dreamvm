@@ -395,6 +395,67 @@ fn native_record_resident_definition_validates_large_permutations_and_boundaries
     }
 }
 
+#[test]
+fn native_record_incoming_recipe_remaps_only_canonical_edges() {
+    let domain = Domain::new();
+    let first = atom_registry::intern_atom(&Atom::known("incoming_native_first"));
+    let second = atom_registry::intern_atom(&Atom::known("incoming_native_second"));
+    let (low, high) = if first.index() < second.index() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let recipe = PreparedTermBuildPlan::build(0, |builder, _| {
+        let module = builder.atom(Atom::known("incoming_native_module"))?;
+        let name = builder.atom(Atom::known("incoming_native_name"))?;
+        let high_key = builder.atom(high.atom().clone())?;
+        let low_key = builder.atom(low.atom().clone())?;
+        let high_value = builder.small(71)?;
+        let low_value = builder.small(29)?;
+        let record = builder.native_record(
+            module,
+            name,
+            true,
+            &[(high_key, high_value), (low_key, low_value)],
+        )?;
+        builder.select_result(record)
+    })
+    .unwrap();
+    let (expanded, roles) = recipe.prepare_incoming_message_copy(&[]).unwrap();
+    assert!(roles.is_empty());
+    let prepared = expanded
+        .prepare_same_vm_owned_term_term_build(roles, |atom| {
+            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = receiver
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    receiver
+        .with_term_ref(&domain.lease, commit.exported_root, |record| {
+            assert_eq!(
+                record
+                    .with_native_record_field(high.atom(), |value| value.as_small())
+                    .unwrap(),
+                Some(Some(71))
+            );
+            assert_eq!(
+                record
+                    .with_native_record_field(low.atom(), |value| value.as_small())
+                    .unwrap(),
+                Some(Some(29))
+            );
+        })
+        .unwrap();
+    receiver.close();
+}
+
 fn native_record_definition_graph_words(field_count: usize) -> (u64, usize) {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
