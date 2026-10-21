@@ -403,7 +403,7 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
             }
             let entry = scheduler
                 .prepare_selected_direct_entry(
-                    scheduler.atom_table().intern("sort_receipt").unwrap(),
+                    scheduler.atom_table().intern("oracle").unwrap(),
                     &[],
                 )
                 .unwrap();
@@ -419,10 +419,55 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
             scheduler.test_surrender_slot_per_yielded_slice(true);
             let mut printer_slices = 0;
             let mut public_at_first_slice = None;
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut observed_pids = Vec::new();
+            let mut recent_steps = Vec::new();
             let result = loop {
-                assert!(Instant::now() < deadline, "printer sort receipt deadline");
+                if Instant::now() >= deadline {
+                    let states: Vec<_> = observed_pids
+                        .iter()
+                        .map(|pid| {
+                            (
+                                pid,
+                                scheduler.kernel.resident_execution_kind(pid),
+                                scheduler.test_with_resident(pid, |process| process.status.clone()),
+                                scheduler.kernel.with_beam_task(pid, |task| {
+                                    let ip = task.interp.ip;
+                                    let module = task.interp.current_dispatch_activated_module();
+                                    let name = module
+                                        .and_then(|module| module.atom(module.module().name))
+                                        .map(|atom| atom.atom().as_str().to_string());
+                                    let instruction = module
+                                        .and_then(|module| module.module().instructions.get(ip));
+                                    format!("module={name:?}, ip={ip}, instruction={instruction:?}")
+                                }),
+                            )
+                        })
+                        .collect();
+                    panic!(
+                        "printer oracle diagnostic deadline: states={states:?}, pending={:?}, recent={recent_steps:?}",
+                        scheduler.kernel.pending_beam_intent_front()
+                    );
+                }
                 let step = scheduler.run_one();
+                if !matches!(step, crate::RunResult::Drained) {
+                    let observed = match &step {
+                        crate::RunResult::Yielded(pid)
+                        | crate::RunResult::Waiting(pid)
+                        | crate::RunResult::Exited(pid, _, _)
+                        | crate::RunResult::Exception(pid, _) => Some(pid),
+                        _ => None,
+                    };
+                    if let Some(pid) = observed {
+                        if !observed_pids.contains(pid) {
+                            observed_pids.push(pid.clone());
+                        }
+                    }
+                    recent_steps.push(format!("{step:?}"));
+                    if recent_steps.len() > 12 {
+                        recent_steps.remove(0);
+                    }
+                }
                 if matches!(&step, crate::RunResult::Yielded(pid) if pid == &caller) {
                     let at_printer = scheduler
                         .kernel
