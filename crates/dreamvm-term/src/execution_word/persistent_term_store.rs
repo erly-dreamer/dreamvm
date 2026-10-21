@@ -1110,21 +1110,34 @@ fn detached_mutation_inputs(
             rejection: ResidentPersistentTermRejection::Invariant,
         });
     }
-    let area = {
-        let key = key.clone_persistent_root_for_semantics();
-        let value = value.clone_persistent_root_for_semantics();
-        super::persistent_map_store::persistent_literal_area_words(&key, &value)
-            .map_err(ResidentPersistentTermRejection::from)
-            .and_then(|area| {
-                area.map(|words| {
-                    usize::try_from(words)
-                        .ok()
-                        .and_then(core::num::NonZeroUsize::new)
-                        .ok_or(ResidentPersistentTermRejection::SystemLimit)
-                })
-                .transpose()
+    // Prepare the original forest and raw map routes before selecting the
+    // area size. Raw large maps must not be excluded by the old copy census.
+    // No binding source exists yet, so this forest cannot retain its owner.
+    let forest =
+        match super::persistent_map_store::PersistentSemanticForest::from_persistent_binding_roots(
+            key.clone_persistent_root_for_semantics(),
+            value.clone_persistent_root_for_semantics(),
+        ) {
+            Ok(forest) => forest,
+            Err(rejection) => {
+                return Err(ResidentPersistentTermMutationFailure {
+                    key,
+                    value,
+                    rejection: rejection.into(),
+                });
+            }
+        };
+    let area = super::persistent_map_store::persistent_literal_area_words(&forest)
+        .map_err(ResidentPersistentTermRejection::from)
+        .and_then(|area| {
+            area.map(|words| {
+                usize::try_from(words)
+                    .ok()
+                    .and_then(core::num::NonZeroUsize::new)
+                    .ok_or(ResidentPersistentTermRejection::SystemLimit)
             })
-    };
+            .transpose()
+        });
     let literal_area_words = match area {
         Ok(area) => area,
         Err(rejection) => {
@@ -1135,25 +1148,7 @@ fn detached_mutation_inputs(
             });
         }
     };
-    // Construct the immutable forest from detached roots before the binding
-    // source exists. Its ownership can never point back to that source.
-    let literal_forest = if literal_area_words.is_some() {
-        match super::persistent_map_store::PersistentSemanticForest::from_persistent_binding_roots(
-            key.clone_persistent_root_for_semantics(),
-            value.clone_persistent_root_for_semantics(),
-        ) {
-            Ok(forest) => Some(Arc::new(forest)),
-            Err(rejection) => {
-                return Err(ResidentPersistentTermMutationFailure {
-                    key,
-                    value,
-                    rejection: rejection.into(),
-                });
-            }
-        }
-    } else {
-        None
-    };
+    let literal_forest = literal_area_words.map(|_| Arc::new(forest));
     Ok((
         owned_into_root(key),
         owned_value_into_root(value, literal_area_words, literal_forest),

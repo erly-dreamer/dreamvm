@@ -71,7 +71,7 @@ use super::term_domain::SchedulerTermLease;
 use super::{
     DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWord, FragmentStorageWordError,
     LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass, ObjectKind, OtpUtfSizingRole,
-    SMALL_MAX, SMALL_MIN, UniqueFragmentIdentity,
+    SMALL_MAX, SMALL_MIN, SharedFragmentRoot, UniqueFragmentIdentity,
 };
 
 mod semantic_kernel;
@@ -7137,6 +7137,8 @@ struct PersistentSemanticWorkspace {
     fragment_schedule_builder_peak: u64,
     retain_fragment_schedules: bool,
     complete_literal_roots: bool,
+    prepare_literal_routes: bool,
+    pending_literal_overrides: Vec<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot, usize)>,
     nested_stores: Vec<PersistentNestedStoreEdge>,
     nested_store_indices: SemanticTable<PersistentNestedStoreIdentity, usize>,
     nested_plan_store_roots: Vec<usize>,
@@ -7202,6 +7204,8 @@ impl Default for PersistentSemanticWorkspace {
             fragment_schedule_builder_peak: 0,
             retain_fragment_schedules: false,
             complete_literal_roots: false,
+            prepare_literal_routes: false,
+            pending_literal_overrides: Vec::new(),
             nested_stores: Vec::new(),
             nested_store_indices: SemanticTable::default(),
             nested_plan_store_roots: Vec::new(),
@@ -8600,12 +8604,17 @@ impl PersistentSemanticForest {
         root_refs.extend(roots.iter());
         let mut workspace = PersistentSemanticWorkspace {
             complete_literal_roots,
+            prepare_literal_routes: complete_literal_roots,
             ..PersistentSemanticWorkspace::default()
         };
         if let Some(stores) = module_literal_stores {
             workspace.prepare_module_literal_fragment_schedule(&root_refs, stores, Some(budget))?;
         }
         workspace.prepare_nested_maps(&root_refs, Some(budget))?;
+        // Nested ordering sees original Fragment keys until every newly built
+        // Store is prepared. Publishing raw overrides earlier can redirect a
+        // key through a Store whose nested order does not exist yet.
+        workspace.publish_literal_fragment_stores(Some(budget))?;
         let mut census_stack = Vec::new();
         preparation_scratch.reserve_vec(
             &mut census_stack,
@@ -9274,6 +9283,9 @@ impl PersistentSemanticWorkspace {
                     });
                 }
             }
+            if self.prepare_literal_routes {
+                self.prepare_literal_fragment_stores(root, owner, budget)?;
+            }
             return Ok(Some((owner, resolved)));
         };
         let edge = root
@@ -9289,6 +9301,104 @@ impl PersistentSemanticWorkspace {
         self.fragment_owner_schedule_indices.push(schedule);
         self.fragment_edge_peak = self.fragment_edge_peak.max(self.fragment_edges.len());
         Ok(Some((owner, resolved)))
+    }
+
+    fn prepare_literal_fragment_stores(
+        &mut self,
+        root: &PersistentRoot,
+        owner: usize,
+        budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<(), PersistentMapRejection> {
+        let Some(schedule) = self.fragment_owner_schedule_indices[owner] else {
+            return Ok(());
+        };
+        let fragment = root
+            .fragment_root()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        for position in 0..self.fragment_schedules[schedule].postorder.len() {
+            let map = self.fragment_schedules[schedule].postorder[position];
+            let locus = self.fragment_schedules[schedule].maps[map];
+            let order = self.fragment_schedules[schedule]
+                .order(map)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            if (order.pair_count <= PERSISTENT_FLAT_MAP_LIMIT
+                && locus.shape() == FragmentObjectShape::FlatMap)
+                || self
+                    .fragment_map_store_overrides
+                    .contains_key(&(SemanticFragmentOwnerLocus(owner), locus))
+            {
+                continue;
+            }
+            let mut pairs = Vec::new();
+            Self::reserve_vec(
+                &mut pairs,
+                order.pair_count,
+                true,
+                "persistent literal map pairs",
+                budget,
+            )?;
+            for pair in 0..order.pair_count {
+                let (key, value) = self.fragment_schedules[schedule].ordered_pair(
+                    &self.fragment_edges[owner],
+                    locus,
+                    pair,
+                )?;
+                pairs.push((
+                    literal_fragment_child_root(fragment, key)?,
+                    literal_fragment_child_root(fragment, value)?,
+                ));
+            }
+            let store = build_immutable_literal_hamt_store(
+                fragment.vm().clone(),
+                fragment.fragment_identity(),
+                fragment.literal_area_roots().len(),
+                pairs,
+            )?;
+            let edge = PersistentNestedStoreEdge::from_shared(store);
+            let store = self.register_nested_edge(edge, budget)?;
+            Self::reserve_vec(
+                &mut self.pending_literal_overrides,
+                1,
+                true,
+                "pending persistent literal map routes",
+                budget,
+            )?;
+            self.pending_literal_overrides
+                .push((SemanticFragmentOwnerLocus(owner), locus, store));
+        }
+        Ok(())
+    }
+
+    fn publish_literal_fragment_stores(
+        &mut self,
+        budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<(), PersistentMapRejection> {
+        for &(_, _, store) in &self.pending_literal_overrides {
+            if self.nested_dependency_ranges.get(store).is_none()
+                || self.nested_orders.get(store).is_none_or(Option::is_none)
+            {
+                return Err(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "literal routing Store publishes only after nested preparation",
+                });
+            }
+        }
+        Self::reserve_table(
+            &mut self.fragment_map_store_overrides,
+            self.pending_literal_overrides.len(),
+            true,
+            "persistent literal map Store overrides",
+            budget,
+        )?;
+        for (owner, locus, store) in self.pending_literal_overrides.drain(..) {
+            if self
+                .fragment_map_store_overrides
+                .insert((owner, locus), store)
+                .is_some()
+            {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+        }
+        Ok(())
     }
 
     fn prepare_module_literal_fragment_schedule(
@@ -16972,14 +17082,62 @@ pub(super) fn build_module_literal_hamt_store(
     let lineage = source
         .module_literal_map_lineage()
         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-    PersistentMapStore::from_pair_vec(
+    build_immutable_literal_hamt_store(
         source.vm().clone(),
+        source.fragment_identity(),
+        lineage.declared_root_count(),
+        pairs,
+    )
+}
+
+fn literal_fragment_child_root(
+    source: &SharedFragmentRoot,
+    word: FragmentStorageWord,
+) -> Result<PersistentRoot, PersistentMapRejection> {
+    match word
+        .decode()
+        .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+    {
+        DecodedFragmentStorageWord::Small(value) => Ok(PersistentRoot::inline(
+            PortableImmediate::small(value)
+                .map_err(|_| PersistentMapRejection::NonCanonicalSmallInteger)?,
+        )),
+        DecodedFragmentStorageWord::Atom(index) => {
+            let atom = crate::atom_registry::resolve(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            Ok(PersistentRoot::inline(PortableImmediate::atom(
+                atom.atom_index().atom().clone(),
+            )))
+        }
+        DecodedFragmentStorageWord::Nil => Ok(PersistentRoot::inline(PortableImmediate::nil())),
+        DecodedFragmentStorageWord::Local(reference) => {
+            let (backing, _) = source
+                .projection()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+            let child = backing.resolve_reference(reference)?;
+            let root = source
+                .select_internal_root(child)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+            Ok(PersistentRoot::from_module_literal_fragment(root))
+        }
+        DecodedFragmentStorageWord::Header(_) => Err(PersistentMapRejection::InvalidFragmentWord),
+    }
+}
+
+fn build_immutable_literal_hamt_store(
+    vm: VmIdentityDomain,
+    identity: UniqueFragmentIdentity,
+    declared_root_count: usize,
+    pairs: Vec<(PersistentRoot, PersistentRoot)>,
+) -> Result<Arc<PersistentMapStore>, PersistentMapRejection> {
+    PersistentMapStore::from_pair_vec(
+        vm,
         pairs,
         PutPolicy::RejectDuplicate,
         PersistentMapSourceOrder::HamtDynamic,
-        PersistentMapBulkCohortPolicy::ModuleLiteralShared {
-            identity: source.fragment_identity(),
-            declared_root_count: lineage.declared_root_count(),
+        PersistentMapBulkCohortPolicy::ImmutableLiteralShared {
+            identity,
+            declared_root_count,
         },
         None,
         None,
@@ -17365,7 +17523,7 @@ enum PersistentMapBulkCohortPolicy {
         allow(dead_code, reason = "constructed only by test-gated constructors")
     )]
     ExclusiveIndependent,
-    ModuleLiteralShared {
+    ImmutableLiteralShared {
         identity: UniqueFragmentIdentity,
         declared_root_count: usize,
     },
@@ -18083,7 +18241,7 @@ impl PersistentMapStore {
                                     return Err(PersistentMapRejection::AliasedIndependentCohorts);
                                 }
                             }
-                            PersistentMapBulkCohortPolicy::ModuleLiteralShared {
+                            PersistentMapBulkCohortPolicy::ImmutableLiteralShared {
                                 identity: expected,
                                 declared_root_count,
                             } => {
@@ -18104,7 +18262,7 @@ impl PersistentMapStore {
                     &mut shared_fragment_roots,
                     shared_fragment_root_count,
                     true,
-                    "module literal bulk Fragment roots",
+                    "immutable literal bulk Fragment roots",
                     None,
                 )?;
                 shared_fragment_roots.extend(
@@ -18116,11 +18274,8 @@ impl PersistentMapStore {
                 // Hashing one key at a time shares a backing-identity cache.
                 // Prepare only the qualified Fragment operands before the
                 // first hash; immediate and nested Store roots need no slot.
-                workspace.prepare_module_literal_fragment_schedule(
-                    &shared_fragment_roots,
-                    &[],
-                    None,
-                )?;
+                workspace.complete_literal_roots = true;
+                workspace.prepare_nested_maps(&shared_fragment_roots, None)?;
                 workspace.finish_nested_operation()?;
             }
             let mut key_hashes = Vec::new();

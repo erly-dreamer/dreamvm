@@ -5503,6 +5503,76 @@ fn store_semantic_operation_budget_covers_preparation_planners_and_retry() {
 }
 
 #[test]
+fn persistent_binding_forest_routes_raw_maps_without_replacing_original_heads() {
+    let domains = TestDomains::new();
+    for shape in [FragmentObjectShape::FlatMap, FragmentObjectShape::HamtMap] {
+        let pairs = (0..40).map(|key| (key, key + 100)).collect::<Vec<_>>();
+        let (root, probe) = domains.structural_map_of_small_pairs(shape, &pairs);
+        let original = root.clone();
+        let locus = root.resolve_fragment().unwrap().unwrap();
+        let forest =
+            PersistentSemanticForest::from_persistent_binding_roots(small(1), root).unwrap();
+        assert!(forest.roots[1].same_storage(&original));
+        let store = forest
+            .borrowed_fragment_map_store(&original, locus)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.len(), 40);
+        assert!(matches!(
+            forest.root_value_at(1).unwrap(),
+            SemanticValue::Object(PreparedSemanticObject::Map(SemanticMapLocation::Store(_)))
+        ));
+        assert!(persistent_literal_area_words(&forest).unwrap().is_some());
+        assert_eq!(forest.fragment_map_store_overrides.len(), 1);
+        assert_eq!(forest.nested_stores.len(), 1);
+        drop(original);
+        assert!(probe.upgrade().is_some());
+        drop(forest);
+        assert!(probe.upgrade().is_none());
+    }
+}
+
+#[test]
+fn persistent_binding_raw_store_children_keep_the_original_fragment_loci() {
+    let domains = TestDomains::new();
+    let (root, probe) = domains.nested_structural_map_chain(FragmentObjectShape::HamtMap, 3);
+    let original = root.clone();
+    let forest = PersistentSemanticForest::from_persistent_binding_roots(small(1), root).unwrap();
+    assert_eq!(forest.fragment_map_store_overrides.len(), 3);
+    for ((owner, locus), store) in forest.fragment_map_store_overrides.iter() {
+        let backing = forest.fragment_edges[owner.0].semantic_backing().unwrap();
+        let fields = backing.structural_map_projection(*locus).unwrap();
+        let (_, original_value) = fields.pair(0).unwrap();
+        let entry = forest.nested_stores[*store]
+            .store()
+            .map
+            .iter()
+            .next()
+            .unwrap();
+        match original_value.decode().unwrap() {
+            DecodedFragmentStorageWord::Local(reference) => {
+                let expected = backing.resolve_reference(reference).unwrap();
+                assert_eq!(entry.value().resolve_fragment().unwrap().unwrap(), expected);
+                assert!(entry.value().shares_fragment_backing_with(&original));
+            }
+            DecodedFragmentStorageWord::Small(value) => {
+                assert_eq!(
+                    entry
+                        .value()
+                        .as_inline()
+                        .and_then(PortableImmediate::as_small),
+                    Some(value)
+                )
+            }
+            _ => panic!("the original chain contains only a map or its terminal scalar"),
+        }
+    }
+    drop(original);
+    drop(forest);
+    assert!(probe.upgrade().is_none());
+}
+
+#[test]
 fn persistent_semantic_forest_reuses_one_preparation_and_kernel_budget() {
     let domains = TestDomains::new();
     let resource_drops = Arc::new(AtomicUsize::new(0));
@@ -9772,17 +9842,17 @@ fn module_literal_map_lineage_source_guard_keeps_one_ownerless_authority() {
         store_production
             .matches("PersistentRoot::from_module_literal_fragment(root)")
             .count(),
-        1
+        2
     );
     assert_eq!(
         store_production
             .matches("PersistentNestedStoreEdge::from_shared(store)")
             .count(),
-        2,
-        "module literals and the prepared semantic forest own the only shared Store imports"
+        3,
+        "module and persistent literal producers plus the forest own shared Store imports"
     );
     let literal_store_start = store_production
-        .find("pub(super) fn build_module_literal_hamt_store(")
+        .find("fn build_immutable_literal_hamt_store(")
         .unwrap();
     let literal_store_end = store_production[literal_store_start..]
         .find("\n}\n")
@@ -9794,18 +9864,18 @@ fn module_literal_map_lineage_source_guard_keeps_one_ownerless_authority() {
             .matches("PersistentMapStore::from_pair_vec(")
             .count(),
         1,
-        "module literal HAMTs must use the sole bulk Store authority"
+        "immutable literal HAMTs must use the sole bulk Store authority"
     );
     assert_eq!(
         literal_store
-            .matches("PersistentMapBulkCohortPolicy::ModuleLiteralShared {")
+            .matches("PersistentMapBulkCohortPolicy::ImmutableLiteralShared {")
             .count(),
         1,
         "only the purpose Store constructor may select shared literal cohorts"
     );
     assert_eq!(
         store_production
-            .matches("PersistentMapBulkCohortPolicy::ModuleLiteralShared {")
+            .matches("PersistentMapBulkCohortPolicy::ImmutableLiteralShared {")
             .count(),
         2,
         "the shared literal cohort policy has one mint and one qualification role"

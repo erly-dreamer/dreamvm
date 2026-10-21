@@ -44,9 +44,11 @@ pub(in crate::execution_word) fn persistent_literal_copy_shape_supported(
 /// Other graph families retain ordinary copied imports for the whole binding;
 /// no partial quantity can admit literal OLD storage.
 pub(in crate::execution_word) fn persistent_literal_area_words(
-    key: &PersistentRoot,
-    value: &PersistentRoot,
+    forest: &PersistentSemanticForest,
 ) -> Result<Option<u64>, PersistentMapRejection> {
+    let [key, value] = forest.roots.as_ref() else {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    };
     let mut words = 3_u64;
     let mut pending = Vec::new();
     pending
@@ -154,17 +156,23 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
             let map = backing.structural_map_projection(resolved)?;
             let pair_count = map.pair_count();
             if pair_count > 32 {
-                return Ok(None);
+                let store = forest
+                    .borrowed_fragment_map_store(root, resolved)?
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                (
+                    store.flat_copy_hamt_words(std::iter::empty())?,
+                    map.fields().len(),
+                )
+            } else {
+                let own_words = (pair_count as u64)
+                    .checked_mul(2)
+                    .and_then(|words| words.checked_add(if pair_count == 0 { 3 } else { 4 }))
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                (own_words, map.fields().len())
             }
-            let own_words = (pair_count as u64)
-                .checked_mul(2)
-                .and_then(|words| words.checked_add(if pair_count == 0 { 3 } else { 4 }))
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            (own_words, map.fields().len())
         } else if resolved.shape() == FragmentObjectShape::HamtMap {
-            let store = root
-                .borrow_joined_persistent_map_for_lexical(resolved)
-                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+            let store = forest
+                .borrowed_fragment_map_store(root, resolved)?
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             visited_hamt_stores
                 .try_reserve(1)
