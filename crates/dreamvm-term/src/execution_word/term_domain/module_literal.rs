@@ -205,6 +205,7 @@ struct ActivatedModuleLiteralState {
     qualification: Arc<()>,
     vm: VmIdentityDomain,
     roles: Box<[ActivatedModuleLiteralRole]>,
+    image_role_count: usize,
     roots: Box<[SharedFragmentRoot]>,
     hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
     semantic: Arc<PersistentSemanticForest>,
@@ -412,13 +413,13 @@ impl ActivatedModuleLiteralCohort {
     /// Number of portable image entries, including inline values.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.state.roles.len()
+        self.state.image_role_count
     }
 
     /// Whether this module carries no term image entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.state.roles.is_empty()
+        self.state.image_role_count == 0
     }
 
     /// Whether this cohort was activated in the exact VM domain.
@@ -438,7 +439,38 @@ impl ActivatedModuleLiteralCohort {
     #[doc(hidden)]
     #[must_use]
     pub fn roles(&self) -> &[ActivatedModuleLiteralRole] {
-        &self.state.roles
+        &self.state.roles[..self.state.image_role_count]
+    }
+
+    /// Number of private record definitions retained beside the public image.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn record_definition_count(&self) -> usize {
+        self.state.roles.len() - self.state.image_role_count
+    }
+
+    /// Select one private record definition from this exact activation.
+    ///
+    /// # Errors
+    /// Rejects an index outside this module's retained definition suffix.
+    #[doc(hidden)]
+    pub fn select_record_definition(
+        &self,
+        index: usize,
+    ) -> Result<ActivatedModuleLiteralSelection<'_>, ModuleLiteralValueBatchPreparationRejection>
+    {
+        let ordinal = self
+            .state
+            .image_role_count
+            .checked_add(index)
+            .ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)?;
+        let role = self
+            .state
+            .roles
+            .get(ordinal)
+            .ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)?;
+        self.select_role(role)
+            .ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)
     }
 
     /// Bind one dense role borrowed from this exact activation.
@@ -1682,7 +1714,18 @@ enum NodeSource<'image> {
         tail: &'image EtfTerm,
     },
     Map(&'image [(EtfTerm, EtfTerm)]),
-    NativeRecord(&'image NativeRecord),
+    NativeRecord {
+        record: &'image NativeRecord,
+        definition: FragmentStorageWord,
+        fields: Vec<usize>,
+    },
+    RecordDefinition {
+        record: &'image NativeRecord,
+        order: FragmentStorageWord,
+        fields: Vec<usize>,
+        hash: u32,
+    },
+    RecordFieldOrder(Vec<usize>),
     Float(f64),
     BigInt(&'image EtfBigInt),
     Binary {
@@ -1768,7 +1811,7 @@ where
 
     fn resolve_atoms(
         &mut self,
-        inputs: &'image [ModuleLiteralInput<'image>],
+        inputs: &[ModuleLiteralInput<'image>],
     ) -> Result<(), ModuleLiteralActivationRejection<Resolve::Error>> {
         let mut work = Vec::new();
         Self::reserve_vec(&mut work, inputs.len())?;
@@ -1806,6 +1849,11 @@ where
                 EtfTerm::NativeRecord(record) => {
                     self.resolve_one_atom(&record.module)?;
                     self.resolve_one_atom(&record.name)?;
+                    self.resolve_one_atom(&Atom::known(if record.is_exported {
+                        "true"
+                    } else {
+                        "false"
+                    }))?;
                     Self::reserve_vec(&mut work, record.fields.len())?;
                     for (name, value) in record.fields.iter().rev() {
                         self.resolve_one_atom(name)?;
@@ -1962,7 +2010,47 @@ where
             }),
             Source::Etf(EtfTerm::Map(pairs)) => self.add_node(NodeSource::Map(pairs)),
             Source::Etf(EtfTerm::NativeRecord(record)) => {
-                self.add_node(NodeSource::NativeRecord(record))
+                let mut fields = Vec::new();
+                Self::reserve_vec(&mut fields, record.fields.len())?;
+                fields.extend(0..record.fields.len());
+                fields.sort_unstable_by_key(|index| self.atoms[&record.fields[*index].0].index());
+                let mut order = Vec::new();
+                Self::reserve_vec(&mut order, fields.len())?;
+                order.resize(fields.len(), 0);
+                for (sorted, original) in fields.iter().copied().enumerate() {
+                    order[original] = sorted;
+                }
+                let PlannedValue::Node { word: order } =
+                    self.add_node(NodeSource::RecordFieldOrder(order))?
+                else {
+                    unreachable!("an order tuple is boxed");
+                };
+                let hash = crate::execution_word::native_record_definition_hash(
+                    &record.module,
+                    &record.name,
+                    record.is_exported,
+                    record.fields.len(),
+                    record.fields.iter().map(|(name, _)| name),
+                )
+                .map_err(|_| ModuleLiteralActivationRejection::Allocation)?;
+                let mut keys = Vec::new();
+                Self::reserve_vec(&mut keys, fields.len())?;
+                keys.extend_from_slice(&fields);
+                let PlannedValue::Node { word: definition } =
+                    self.add_node(NodeSource::RecordDefinition {
+                        record,
+                        order,
+                        fields: keys,
+                        hash,
+                    })?
+                else {
+                    unreachable!("a definition tuple is boxed");
+                };
+                self.add_node(NodeSource::NativeRecord {
+                    record,
+                    definition,
+                    fields,
+                })
             }
             Source::Etf(EtfTerm::Float(value)) => self.add_node(NodeSource::Float(value.value())),
             Source::Etf(EtfTerm::Binary(bytes)) => self.add_binary(
@@ -2234,27 +2322,51 @@ where
                         self.words[offset + 2 + pair * 2] = self.map_field(Source::Etf(value))?;
                     }
                 }
-                NodeSource::NativeRecord(record) => {
-                    let field_count = record.fields.len();
-                    self.header(
-                        offset,
-                        ObjectKind::NativeRecord,
-                        3_usize
-                            .checked_add(
-                                field_count
-                                    .checked_mul(2)
-                                    .ok_or(ModuleLiteralActivationRejection::Capacity)?,
+                NodeSource::NativeRecord {
+                    record,
+                    definition,
+                    fields,
+                } => {
+                    self.header(offset, ObjectKind::NativeRecord, record.fields.len() + 1)?;
+                    self.words[offset + 1] = definition;
+                    for (physical, original) in fields.into_iter().enumerate() {
+                        self.words[offset + 2 + physical] =
+                            self.field_word(Source::Etf(&record.fields[original].1))?;
+                    }
+                }
+                NodeSource::RecordFieldOrder(order) => {
+                    self.header(offset, ObjectKind::Tuple, order.len())?;
+                    for (original, sorted) in order.into_iter().enumerate() {
+                        self.words[offset + 1 + original] = execution_word_proof()
+                            .fragment_small(
+                                i64::try_from(sorted)
+                                    .map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
                             )
-                            .ok_or(ModuleLiteralActivationRejection::Capacity)?,
-                    )?;
-                    self.words[offset + 1] = self.atom_fragment_word(&record.module)?;
-                    self.words[offset + 2] = self.atom_fragment_word(&record.name)?;
-                    self.words[offset + 3] =
-                        execution_word_proof().fragment_bigint_limb(u64::from(record.is_exported));
-                    for (field, (name, value)) in record.fields.iter().enumerate() {
-                        self.words[offset + 4 + field] = self.atom_fragment_word(name)?;
-                        self.words[offset + 4 + field_count + field] =
-                            self.field_word(Source::Etf(value))?;
+                            .map_err(ModuleLiteralActivationRejection::Word)?;
+                    }
+                }
+                NodeSource::RecordDefinition {
+                    record,
+                    order,
+                    fields,
+                    hash,
+                } => {
+                    self.header(offset, ObjectKind::Tuple, record.fields.len() + 5)?;
+                    self.words[offset + 1] = order;
+                    self.words[offset + 2] = execution_word_proof()
+                        .fragment_small(i64::from(hash))
+                        .map_err(ModuleLiteralActivationRejection::Word)?;
+                    self.words[offset + 3] = self.atom_fragment_word(&record.module)?;
+                    self.words[offset + 4] = self.atom_fragment_word(&record.name)?;
+                    self.words[offset + 5] =
+                        self.atom_fragment_word(&Atom::known(if record.is_exported {
+                            "true"
+                        } else {
+                            "false"
+                        }))?;
+                    for (physical, original) in fields.into_iter().enumerate() {
+                        self.words[offset + 6 + physical] =
+                            self.atom_fragment_word(&record.fields[original].0)?;
                     }
                 }
                 NodeSource::Float(value) => {
@@ -2558,12 +2670,17 @@ where
 
     fn finish(
         mut self,
-        inputs: &'image [ModuleLiteralInput<'image>],
+        inputs: &[ModuleLiteralInput<'image>],
+        definitions: &'image [EtfTerm],
         activation: ModuleLiteralActivationIdentity,
     ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
     {
         let qualification = Arc::new(());
         self.resolve_atoms(inputs)?;
+        let mut definition_inputs = Vec::new();
+        Self::reserve_vec(&mut definition_inputs, definitions.len())?;
+        definition_inputs.extend(definitions.iter().map(ModuleLiteralInput::etf));
+        self.resolve_atoms(&definition_inputs)?;
         Self::reserve_vec(&mut self.roles, inputs.len())?;
         for input in inputs {
             match input.storage {
@@ -2572,6 +2689,10 @@ where
                     self.plan_root(Source::LocalFun(fun))?
                 }
             }
+        }
+        let image_role_count = self.roles.len();
+        for definition in definitions {
+            self.plan_root(Source::Etf(definition))?;
         }
         let public_root_count = self.roots.len();
         self.encode_nodes()?;
@@ -2597,6 +2718,7 @@ where
                     qualification,
                     vm: self.lease.state.vm.clone(),
                     roles: roles.into_boxed_slice(),
+                    image_role_count,
                     roots: Box::new([]),
                     hamts: None,
                     semantic: Arc::new(semantic),
@@ -2744,6 +2866,7 @@ where
                 qualification,
                 vm: self.lease.state.vm.clone(),
                 roles,
+                image_role_count,
                 roots,
                 hamts,
                 semantic,
@@ -2775,14 +2898,17 @@ fn node_shape_span<Error>(
                 .checked_mul(2)
                 .and_then(|fields| fields.checked_add(1)),
         ),
-        NodeSource::NativeRecord(record) => (
+        NodeSource::NativeRecord { record, .. } => (
             FragmentObjectShape::NativeRecord,
-            record
-                .fields
-                .len()
-                .checked_mul(2)
-                .and_then(|fields| fields.checked_add(4)),
+            record.fields.len().checked_add(2),
         ),
+        NodeSource::RecordDefinition { record, .. } => (
+            FragmentObjectShape::Tuple,
+            record.fields.len().checked_add(6),
+        ),
+        NodeSource::RecordFieldOrder(order) => {
+            (FragmentObjectShape::Tuple, order.len().checked_add(1))
+        }
         NodeSource::Float(_) => (FragmentObjectShape::Float, Some(2)),
         NodeSource::BigInt(value) => (
             FragmentObjectShape::BigInt,
@@ -3014,7 +3140,88 @@ impl SchedulerTermLease {
     where
         Resolve: AtomResolver,
     {
-        ModuleLiteralPlanner::new(self, resolve_atom).finish(inputs, activation)
+        ModuleLiteralPlanner::new(self, resolve_atom).finish(inputs, &[], activation)
+    }
+
+    /// Activate the public image and private actual record definition roots.
+    ///
+    /// Private roots share the exact immutable activation and remain outside
+    /// the portable image prefix. They retain literal storage, not code leases.
+    ///
+    /// # Errors
+    /// Returns the same complete activation refusals as the image-only method.
+    #[doc(hidden)]
+    pub fn activate_module_literal_image_with_record_definitions<'image, Resolve>(
+        &self,
+        inputs: &[ModuleLiteralInput<'image>],
+        definitions: &'image [EtfTerm],
+        activation: ModuleLiteralActivationIdentity,
+        resolve_atom: Resolve,
+    ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
+    where
+        Resolve: AtomResolver,
+    {
+        ModuleLiteralPlanner::new(self, resolve_atom).finish(inputs, definitions, activation)
+    }
+
+    /// Construct the actual tuple graph for one admitted module definition.
+    ///
+    /// # Errors
+    /// Refuses native scratch allocation or unrepresentable field geometry.
+    #[doc(hidden)]
+    pub fn native_record_definition_literal<ResolveError>(
+        module: &AtomIndex,
+        name: &AtomIndex,
+        exported: bool,
+        fields: &[AtomIndex],
+    ) -> Result<EtfTerm, ModuleLiteralActivationRejection<ResolveError>> {
+        let count = fields.len();
+        let hash = crate::execution_word::native_record_definition_hash(
+            module.atom(),
+            name.atom(),
+            exported,
+            count,
+            fields.iter().map(AtomIndex::atom),
+        )
+        .map_err(|_| ModuleLiteralActivationRejection::Allocation)?;
+        let mut sorted = empty_exact_vec(count)?;
+        sorted.extend(0..count);
+        sorted.sort_unstable_by_key(|index| fields[*index].index());
+        let mut order = empty_exact_vec(count)?;
+        order.resize(count, EtfTerm::Integer(0));
+        for (physical, original) in sorted.iter().copied().enumerate() {
+            order[original] = EtfTerm::Integer(
+                i32::try_from(physical).map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+            );
+        }
+        let hash = if let Ok(hash) = i32::try_from(hash) {
+            EtfTerm::Integer(hash)
+        } else {
+            let mut digits = empty_exact_vec(4)?;
+            digits.extend_from_slice(&hash.to_le_bytes());
+            EtfTerm::BigInt(EtfBigInt {
+                sign: EtfSign::Positive,
+                digits,
+            })
+        };
+        let mut definition = empty_exact_vec(
+            count
+                .checked_add(5)
+                .ok_or(ModuleLiteralActivationRejection::Capacity)?,
+        )?;
+        definition.extend([
+            EtfTerm::Tuple(order),
+            hash,
+            EtfTerm::Atom(module.atom().clone()),
+            EtfTerm::Atom(name.atom().clone()),
+            EtfTerm::Atom(Atom::known(if exported { "true" } else { "false" })),
+        ]);
+        definition.extend(
+            sorted
+                .into_iter()
+                .map(|index| EtfTerm::Atom(fields[index].atom().clone())),
+        );
+        Ok(EtfTerm::Tuple(definition))
     }
 }
 

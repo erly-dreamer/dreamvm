@@ -399,7 +399,7 @@ pub(crate) fn prepare_module_info_literals(
                 .attributes
                 .map(|index| {
                     let role = literals.len();
-                    literals.push(ResidentActivatedOperandCoordinate {
+                    literals.push(ResidentActivatedOperandCoordinate::Literal {
                         owner: ResidentActivatedOperandOwner::Execution,
                         value: ModuleValue::Image(index),
                     });
@@ -415,7 +415,7 @@ pub(crate) fn prepare_module_info_literals(
             .compile
             .map(|index| {
                 let role = literals.len();
-                literals.push(ResidentActivatedOperandCoordinate {
+                literals.push(ResidentActivatedOperandCoordinate::Literal {
                     owner: ResidentActivatedOperandOwner::Execution,
                     value: ModuleValue::Image(index),
                 });
@@ -431,7 +431,7 @@ pub(crate) fn prepare_module_info_literals(
             .debug_info()
             .map(|index| {
                 let role = literals.len();
-                literals.push(ResidentActivatedOperandCoordinate {
+                literals.push(ResidentActivatedOperandCoordinate::Literal {
                     owner: ResidentActivatedOperandOwner::Execution,
                     value: ModuleValue::Image(index),
                 });
@@ -446,7 +446,7 @@ pub(crate) fn prepare_module_info_literals(
     {
         for field in &def.fields {
             if let Some(ModuleValue::Image(index)) = field.default {
-                literals.push(ResidentActivatedOperandCoordinate {
+                literals.push(ResidentActivatedOperandCoordinate::Literal {
                     owner: ResidentActivatedOperandOwner::Execution,
                     value: ModuleValue::Image(index),
                 });

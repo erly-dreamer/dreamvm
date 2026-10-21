@@ -1342,13 +1342,9 @@ fn fragment_binary_payload(
     }
 }
 
-const NATIVE_RECORD_FIXED_METADATA_WORDS: usize = 3;
-
 #[derive(Clone, Copy)]
 struct FragmentNativeRecordLayout {
     field_count: usize,
-    field_names_start: usize,
-    values_start: usize,
 }
 
 fn decoded_atom_index(word: FragmentStorageWord) -> Option<u32> {
@@ -1374,34 +1370,50 @@ fn require_canonical_atom_word(
 fn native_record_shape_layout(
     payload: &[FragmentStorageWord],
 ) -> Option<FragmentNativeRecordLayout> {
-    let variable_words = payload
-        .len()
-        .checked_sub(NATIVE_RECORD_FIXED_METADATA_WORDS)?;
-    if variable_words % 2 != 0 {
-        return None;
-    }
-    let field_count = variable_words / 2;
-    let field_names_start = NATIVE_RECORD_FIXED_METADATA_WORDS;
-    let values_start = field_names_start.checked_add(field_count)?;
-    decoded_atom_index(*payload.first()?)?;
-    decoded_atom_index(*payload.get(1)?)?;
-    match payload.get(2)?.scalar_payload_bits() {
-        0 | 1 => {}
-        _ => return None,
-    }
     Some(FragmentNativeRecordLayout {
-        field_count,
-        field_names_start,
-        values_start,
+        field_count: payload.len().checked_sub(1)?,
     })
 }
 
-fn native_record_layout(payload: &[FragmentStorageWord]) -> Option<FragmentNativeRecordLayout> {
-    let layout = native_record_shape_layout(payload)?;
-    for word in payload.get(layout.field_names_start..layout.values_start)? {
-        decoded_atom_index(*word)?;
+fn validate_native_record_definition<'words>(
+    payload: &[FragmentStorageWord],
+    tuple: impl Fn(FragmentStorageWord) -> Option<&'words [FragmentStorageWord]>,
+) -> Option<()> {
+    let fields = tuple(*payload.first()?)?;
+    let count = payload.len().checked_sub(1)?;
+    if fields.len() != count.checked_add(5)? {
+        return None;
     }
-    Some(layout)
+    let order = tuple(fields[0])?;
+    if order.len() != count {
+        return None;
+    }
+    match fields[1].decode().ok()? {
+        DecodedFragmentStorageWord::Small(hash) if u32::try_from(hash).is_ok() => {}
+        _ => return None,
+    }
+    canonical_atom_word(fields[2])?;
+    canonical_atom_word(fields[3])?;
+    match canonical_atom_word(fields[4])?.name() {
+        "true" | "false" => {}
+        _ => return None,
+    }
+    let mut previous = None;
+    for (index, word) in fields[5..].iter().copied().enumerate() {
+        let key = canonical_atom_word(word)?.atom_index().index();
+        if previous.is_some_and(|previous| previous > key) {
+            return None;
+        }
+        previous = Some(key);
+        let DecodedFragmentStorageWord::Small(ordinal) = order[index].decode().ok()? else {
+            return None;
+        };
+        let ordinal = usize::try_from(ordinal).ok()?;
+        if ordinal >= count || order[..index].iter().any(|earlier| {
+            matches!(earlier.decode(), Ok(DecodedFragmentStorageWord::Small(value)) if usize::try_from(value) == Ok(ordinal))
+        }) { return None; }
+    }
+    Some(())
 }
 
 struct FragmentFunShape<'payload> {
@@ -2215,40 +2227,56 @@ impl FragmentBackingV1 {
         let offset = usize::try_from(resolved.word_offset())
             .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
         let payload = boxed_payload(segment, offset, ObjectKind::NativeRecord)?;
-        // Sealing already validated every field-name atom. Recompute only the
-        // constant-time slice layout here so indexed semantic consumers do not
-        // rescan all names for every record value.
         let layout = native_record_shape_layout(payload)
             .ok_or(FragmentProjectionRejection::MalformedObject)?;
-        let module = canonical_atom_word(payload[0])
-            .ok_or(FragmentProjectionRejection::MalformedObject)?
-            .atom_index()
-            .clone();
-        let name = canonical_atom_word(payload[1])
-            .ok_or(FragmentProjectionRejection::MalformedObject)?
-            .atom_index()
-            .clone();
-        let is_exported = match payload[2].scalar_payload_bits() {
-            0 => false,
-            1 => true,
-            _ => return Err(FragmentProjectionRejection::MalformedObject),
-        };
-        let field_names = payload
-            .get(layout.field_names_start..layout.values_start)
-            .ok_or(FragmentProjectionRejection::MalformedObject)?;
-        let values = payload
-            .get(layout.values_start..)
-            .ok_or(FragmentProjectionRejection::MalformedObject)?;
-        if field_names.len() != layout.field_count || values.len() != layout.field_count {
+        let definition = payload[0];
+        let fields = self.native_record_definition_tuple(definition)?;
+        if fields.len() != layout.field_count + 5 {
             return Err(FragmentProjectionRejection::MalformedObject);
         }
+        let order = self.native_record_definition_tuple(fields[0])?;
+        if order.len() != layout.field_count {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        }
+        let atom = |word| {
+            canonical_atom_word(word)
+                .map(|entry| entry.atom_index().clone())
+                .ok_or(FragmentProjectionRejection::MalformedObject)
+        };
+        let module = atom(fields[2])?;
+        let name = atom(fields[3])?;
+        let is_exported = match atom(fields[4])?.atom().as_str() {
+            "true" => true,
+            "false" => false,
+            _ => return Err(FragmentProjectionRejection::MalformedObject),
+        };
         Ok(FragmentNativeRecordProjection {
             module,
             name,
             is_exported,
-            field_names,
-            values,
+            definition,
+            order,
+            field_names: &fields[5..],
+            values: &payload[1..],
+            physical_children: payload,
         })
+    }
+
+    fn native_record_definition_tuple(
+        &self,
+        word: FragmentStorageWord,
+    ) -> Result<&[FragmentStorageWord], FragmentProjectionRejection> {
+        let DecodedFragmentStorageWord::Local(reference) = word
+            .decode()
+            .map_err(|_| FragmentProjectionRejection::MalformedObject)?
+        else {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        };
+        let root = self.resolve_reference(reference)?;
+        if root.shape() != FragmentObjectShape::Tuple {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        }
+        self.object_fields(root)
     }
 
     pub(super) fn binary_projection(
@@ -2359,7 +2387,10 @@ pub(super) struct FragmentNativeRecordProjection<'backing> {
     pub(super) module: AtomIndex,
     pub(super) name: AtomIndex,
     pub(super) is_exported: bool,
+    pub(super) definition: FragmentStorageWord,
+    order: &'backing [FragmentStorageWord],
     field_names: &'backing [FragmentStorageWord],
+    pub(super) physical_children: &'backing [FragmentStorageWord],
     pub(super) values: &'backing [FragmentStorageWord],
 }
 
@@ -2381,15 +2412,26 @@ impl FragmentNativeRecordProjection<'_> {
     }
 
     pub(super) fn field_name(&self, index: usize) -> Option<AtomIndex> {
-        canonical_atom_word(*self.field_names.get(index)?).map(|entry| entry.atom_index().clone())
+        canonical_atom_word(*self.field_names.get(self.value_index(index)?)?)
+            .map(|entry| entry.atom_index().clone())
     }
 
     pub(super) fn field_name_str(&self, index: usize) -> Option<&'static str> {
-        canonical_atom_word(*self.field_names.get(index)?).map(atom_registry::AtomEntry::name)
+        canonical_atom_word(*self.field_names.get(self.value_index(index)?)?)
+            .map(atom_registry::AtomEntry::name)
+    }
+
+    pub(super) fn value_index(&self, index: usize) -> Option<usize> {
+        let DecodedFragmentStorageWord::Small(index) = self.order.get(index)?.decode().ok()? else {
+            return None;
+        };
+        usize::try_from(index)
+            .ok()
+            .filter(|index| *index < self.values.len())
     }
 
     pub(super) fn value(&self, index: usize) -> Option<FragmentStorageWord> {
-        self.values.get(index).copied()
+        self.values.get(self.value_index(index)?).copied()
     }
 }
 
@@ -3553,29 +3595,14 @@ fn scan_object_layout(
                 .words
                 .get(payload_start..payload_end)
                 .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
-            let layout = native_record_layout(payload)
+            native_record_shape_layout(payload)
                 .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
-            require_canonical_atom_word(payload[0])?;
-            require_canonical_atom_word(payload[1])?;
-            for word in &payload[layout.field_names_start..layout.values_start] {
-                require_canonical_atom_word(*word)?;
-            }
-            let metadata_words = layout.values_start;
-            add(
-                &mut report.published_words_scanned,
-                usize_u64(metadata_words)?,
-            )?;
             let span = payload_words
                 .checked_add(1)
                 .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-            (
-                payload_start
-                    .checked_add(layout.values_start)
-                    .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?,
-                layout.field_count,
-                span,
-            )
+            (payload_start, payload_words, span)
         }
+
         FragmentObjectShape::Fun => {
             let header_word = segment
                 .words
@@ -3650,6 +3677,32 @@ fn scan_all_fields(
             .field_start
             .checked_add(object.field_count)
             .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+        if object.shape == FragmentObjectShape::NativeRecord {
+            validate_native_record_definition(
+                &segment.words[object.field_start..field_end],
+                |word| {
+                    let DecodedFragmentStorageWord::Local(reference) = word.decode().ok()? else {
+                        return None;
+                    };
+                    let target = resolve_target(
+                        indexed_segments,
+                        start_lookup,
+                        objects,
+                        reference.segment().get(),
+                        reference.word_offset().get(),
+                        FragmentRootShape::Boxed,
+                    )?;
+                    let target = objects.get(target)?;
+                    if target.shape != FragmentObjectShape::Tuple {
+                        return None;
+                    }
+                    segments.get(target.segment_index)?.words.get(
+                        target.field_start..target.field_start.checked_add(target.field_count)?,
+                    )
+                },
+            )
+            .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+        }
         let adjacency_start = adjacency.len();
         for word in &segment.words[object.field_start..field_end] {
             add(&mut report.published_words_scanned, 1)?;

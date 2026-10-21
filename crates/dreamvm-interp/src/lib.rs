@@ -588,9 +588,14 @@ enum ResidentActivatedOperandOwner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ResidentActivatedOperandCoordinate {
-    owner: ResidentActivatedOperandOwner,
-    value: ModuleValue,
+enum ResidentActivatedOperandCoordinate {
+    Literal {
+        owner: ResidentActivatedOperandOwner,
+        value: ModuleValue,
+    },
+    RecordDefinition {
+        index: usize,
+    },
 }
 
 fn prepare_resident_module_literal_batch<I>(
@@ -614,19 +619,27 @@ where
         return Err(ModuleLiteralValueBatchPreparationRejection::Storage);
     }
     for coordinate in coordinates {
-        let owner = match coordinate.owner {
-            ResidentActivatedOperandOwner::Execution => execution_owner,
-            ResidentActivatedOperandOwner::Definition => {
-                definition_owner.ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)?
+        let selection = match coordinate {
+            ResidentActivatedOperandCoordinate::Literal { owner, value } => {
+                let owner = match owner {
+                    ResidentActivatedOperandOwner::Execution => execution_owner,
+                    ResidentActivatedOperandOwner::Definition => definition_owner
+                        .ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)?,
+                };
+                owner
+                    .activated_module()
+                    .operand(&value)
+                    .map_err(|_| ModuleLiteralValueBatchPreparationRejection::InvalidRole)?
+                    .into_selection()
             }
-        };
-        selections.push(
-            owner
+            ResidentActivatedOperandCoordinate::RecordDefinition { index } => definition_owner
+                .ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)?
                 .activated_module()
-                .operand(&coordinate.value)
-                .map_err(|_| ModuleLiteralValueBatchPreparationRejection::InvalidRole)?
+                .record_definition(index)
+                .ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)?
                 .into_selection(),
-        );
+        };
+        selections.push(selection);
     }
     ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
         selections, lease,
@@ -3384,7 +3397,7 @@ impl OperandMaterializationRequest {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
-        let coordinates = [ResidentActivatedOperandCoordinate {
+        let coordinates = [ResidentActivatedOperandCoordinate::Literal {
             owner: ResidentActivatedOperandOwner::Execution,
             value: self.value,
         }];
@@ -3506,7 +3519,7 @@ impl ListDeconstructionRequest {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
-        let coordinates = [ResidentActivatedOperandCoordinate {
+        let coordinates = [ResidentActivatedOperandCoordinate::Literal {
             owner: ResidentActivatedOperandOwner::Execution,
             value: self.value,
         }];
@@ -3566,7 +3579,7 @@ impl TupleElementProjectionRequest {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
-        let coordinates = [ResidentActivatedOperandCoordinate {
+        let coordinates = [ResidentActivatedOperandCoordinate::Literal {
             owner: ResidentActivatedOperandOwner::Execution,
             value: self.value,
         }];

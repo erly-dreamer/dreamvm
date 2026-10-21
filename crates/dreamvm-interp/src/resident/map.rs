@@ -1601,7 +1601,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             .get(activated_ordinal)
                             .copied()
                             .ok_or(GetMapElementsSettlementFailure::RootInventory)?;
-                        let coordinates = [ResidentActivatedOperandCoordinate {
+                        let coordinates = [ResidentActivatedOperandCoordinate::Literal {
                             owner: ResidentActivatedOperandOwner::Execution,
                             value,
                         }];
@@ -5943,7 +5943,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .and_then(|holder| holder.activated_values.get(activated_ordinal))
                         .copied()
                         .ok_or(MapUpdateSettlementFailure::RootInventory)?;
-                    let coordinate = [ResidentActivatedOperandCoordinate {
+                    let coordinate = [ResidentActivatedOperandCoordinate::Literal {
                         owner: ResidentActivatedOperandOwner::Execution,
                         value,
                     }];

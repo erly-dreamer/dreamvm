@@ -434,13 +434,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(SelectValMaterializationFailure::HolderAllocation.into());
         }
         if let Operand::Literal(value) = source {
-            activated.push(ResidentActivatedOperandCoordinate {
+            activated.push(ResidentActivatedOperandCoordinate::Literal {
                 owner: ResidentActivatedOperandOwner::Execution,
                 value: **value,
             });
         }
         for (value, _) in cases {
-            activated.push(ResidentActivatedOperandCoordinate {
+            activated.push(ResidentActivatedOperandCoordinate::Literal {
                 owner: ResidentActivatedOperandOwner::Execution,
                 value: *value,
             });

@@ -333,12 +333,16 @@ impl ResidentStatelessBifRequest {
             .activated
             .get(index)
             .ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)?;
-        if !matches!(coordinate.owner, ResidentActivatedOperandOwner::Execution) {
+        let ResidentActivatedOperandCoordinate::Literal {
+            owner: ResidentActivatedOperandOwner::Execution,
+            value,
+        } = coordinate
+        else {
             return Err(ModuleLiteralValueBatchPreparationRejection::InvalidRole);
-        }
+        };
         self.owner
             .activated_module()
-            .operand(&coordinate.value)
+            .operand(value)
             .map(|operand| operand.into_selection())
             .map_err(|_| ModuleLiteralValueBatchPreparationRejection::InvalidRole)
     }

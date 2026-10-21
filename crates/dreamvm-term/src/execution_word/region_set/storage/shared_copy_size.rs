@@ -359,7 +359,7 @@ fn traverse(
                                 if count_words {
                                     let rec_words = u64::try_from(desc.children.len())
                                         .ok()
-                                        .and_then(|w| w.checked_add(2))
+                                        .and_then(|w| w.checked_add(1))
                                         .ok_or(RegionSetTermProjectionRejection::Allocation)?;
                                     *total_words = total_words
                                         .checked_add(rec_words)

@@ -241,6 +241,7 @@ pub(crate) enum PutRecordBuildRecipe {
         name: Atom,
         is_exported: bool,
         fields: Box<[(Atom, usize)]>,
+        definition: usize,
         local_root_count: usize,
     },
     RecordUpdate {
@@ -286,6 +287,7 @@ impl PutRecordBuildRecipe {
                 name,
                 is_exported,
                 fields,
+                definition,
                 local_root_count,
             } => PreparedTermBuildPlan::build(*local_root_count, |builder, roots| {
                 let module = builder.atom(module.clone())?;
@@ -306,7 +308,18 @@ impl PutRecordBuildRecipe {
                     )?;
                     built_fields.push((field, value));
                 }
-                let record = builder.native_record(module, name, *is_exported, &built_fields)?;
+                let definition = builder.existing(
+                    roots
+                        .get(*definition)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let record = builder.native_record_with_definition(
+                    module,
+                    name,
+                    *is_exported,
+                    &built_fields,
+                    definition,
+                )?;
                 builder.select_result(record)
             }),
             Self::RecordUpdate {
@@ -1062,7 +1075,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         })
                         .unwrap_or_else(|| {
                             let index = activated.len();
-                            activated.push(ResidentActivatedOperandCoordinate {
+                            activated.push(ResidentActivatedOperandCoordinate::Literal {
                                 owner: ResidentActivatedOperandOwner::Execution,
                                 value: **value,
                             });

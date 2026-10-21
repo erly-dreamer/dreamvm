@@ -930,36 +930,31 @@ impl RegionSetOwner {
         let Some(projected) =
             term.with_native_record(|record| -> Result<bool, RegionSetTermProjectionRejection> {
                 for field in fields {
-                    if record
-                        .descriptor
-                        .field_names
-                        .iter()
-                        .all(|candidate| candidate.atom() != field.atom())
-                    {
+                    if record.field_index(field.atom()).is_none() {
                         return Ok(false);
                     }
                 }
                 for field in fields {
                     let index = record
-                        .descriptor
-                        .field_names
-                        .iter()
-                        .position(|candidate| candidate.atom() == field.atom())
+                        .field_index(field.atom())
                         .expect("every native-record field was prevalidated");
                     self.validate_owner_term_word_in_source(
-                        record.descriptor.children.slots[index],
+                        record.descriptor.values()[record
+                            .definition
+                            .value_index(index)
+                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?],
                         source.as_ref(),
                     )
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 }
                 for (field, output) in fields.iter().zip(output_slots) {
                     let index = record
-                        .descriptor
-                        .field_names
-                        .iter()
-                        .position(|candidate| candidate.atom() == field.atom())
+                        .field_index(field.atom())
                         .expect("every native-record field was prevalidated");
-                    *output = record.descriptor.children.slots[index];
+                    *output = record.descriptor.values()[record
+                        .definition
+                        .value_index(index)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?];
                 }
                 Ok(true)
             })?
@@ -997,7 +992,12 @@ impl RegionSetOwner {
             _thread_bound: PhantomData,
         };
         let Some(projected) = term.with_native_record(|record| {
-            let Some(child) = record.descriptor.children.slots.get(index).copied() else {
+            let Some(child) = record
+                .definition
+                .value_index(index)
+                .and_then(|index| record.descriptor.values().get(index))
+                .copied()
+            else {
                 return Ok(false);
             };
             self.validate_owner_term_word_in_source(child, source.as_ref())
@@ -1045,30 +1045,26 @@ impl RegionSetOwner {
         let Some(projected) = term.with_native_record(|record| {
             let identity_matches = match identity {
                 RegionSetNativeRecordFieldIdentity::Any => true,
-                RegionSetNativeRecordFieldIdentity::Local(name) => {
-                    record.descriptor.name.atom() == name.atom()
-                }
+                RegionSetNativeRecordFieldIdentity::Local(name) => record.name() == name.atom(),
                 RegionSetNativeRecordFieldIdentity::External { module, name } => {
-                    record.descriptor.module.atom() == module.atom()
-                        && record.descriptor.name.atom() == name.atom()
-                        && record.descriptor.is_exported
+                    record.module() == module.atom()
+                        && record.name() == name.atom()
+                        && record.is_exported()
                 }
             };
             if !identity_matches {
                 return Ok(RegionSetNativeRecordFieldProjection::BadRecord);
             }
-            let Some(index) = record
-                .descriptor
-                .field_names
-                .iter()
-                .position(|candidate| candidate.atom() == field.atom())
-            else {
+            let Some(index) = record.field_index(field.atom()) else {
                 return Ok(RegionSetNativeRecordFieldProjection::Missing {
-                    module: record.descriptor.module.clone(),
-                    name: record.descriptor.name.clone(),
+                    module: record.definition.module().clone(),
+                    name: record.definition.name().clone(),
                 });
             };
-            let value = record.descriptor.children.slots[index];
+            let value = record.descriptor.values()[record
+                .definition
+                .value_index(index)
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?];
             self.validate_owner_term_word_in_source(value, source.as_ref())
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             *output_slot = value;

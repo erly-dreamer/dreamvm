@@ -670,16 +670,23 @@ pub fn bif_records_update_selected<'call>(
         Err(rejection) => return selected_failure(call, selected_access_failure(rejection)),
     }
 
-    let outcome = call.return_built_with_pins(args, &[], &final_pins, |builder| {
-        let mut field_built_pairs = Vec::new();
-        field_built_pairs
+    let outcome = call.return_built_with_pins(args, &[0], &final_pins, |builder| {
+        let source = builder.argument(0)?;
+        let mut updates = Vec::new();
+        updates
             .try_reserve_exact(field_names.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        for (i, name) in field_names.iter().enumerate() {
-            let val = builder.pinned(i)?;
-            field_built_pairs.push((name.clone(), val));
+        for index in 0..field_names.len() {
+            updates.push((index, builder.pinned(index)?));
         }
-        let record = builder.native_record(src_mod, src_name, is_exported, &field_built_pairs)?;
+        let record = builder.native_record_update(
+            source,
+            src_mod,
+            src_name,
+            is_exported,
+            field_names.len(),
+            &updates,
+        )?;
         builder.select(record)
     });
     match outcome {

@@ -1776,7 +1776,7 @@ impl OwnedTermVisitCursor {
                         FragmentObjectShape::NativeRecord => backing
                             .native_record_projection(resolved)
                             .ok()
-                            .and_then(|record| record.values.get(next).copied()),
+                            .and_then(|record| record.value(next)),
                         _ => None,
                     };
                     let Some(word) = word else {
@@ -2060,7 +2060,7 @@ impl OwnedTermVisitCursor {
                         },
                         work_charged
                     );
-                    let Some(word) = record.values.get(field).copied() else {
+                    let Some(word) = record.value(field) else {
                         fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
                     };
                     let node = match node_from_word::<()>(&owner, backing, word) {
@@ -2485,7 +2485,10 @@ impl OwnedTerm {
                                 ),
                             )?;
                             work.push(VisitWork::End);
-                            for word in record.values.iter().copied().rev() {
+                            for index in (0..record.field_count()).rev() {
+                                let word = record
+                                    .value(index)
+                                    .ok_or(OwnedTermVisitFailure::Projection)?;
                                 work.push(VisitWork::Node(node_from_word(&owner, backing, word)?));
                             }
                         }

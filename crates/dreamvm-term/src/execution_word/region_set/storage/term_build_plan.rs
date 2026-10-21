@@ -136,7 +136,10 @@ fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
             fields,
         } => Ok(TermBuildNode::NativeRecord {
             definition: *definition,
-            definition_fields: definition_fields.as_ref().map(exact_copy_control_box).transpose()?,
+            definition_fields: definition_fields
+                .as_ref()
+                .map(exact_copy_control_box)
+                .transpose()?,
             module: *module,
             name: *name,
             is_exported: *is_exported,
@@ -1059,7 +1062,7 @@ impl TermBuildNode {
             } => field_names
                 .len()
                 .checked_add(fields.len())
-                .and_then(|count| count.checked_add(2)),
+                .and_then(|count| count.checked_add(3)),
             Self::NativeRecordUpdate { updates, .. } => updates.len().checked_add(3),
             Self::FlatMap { children, .. } => Some(children.len()),
             Self::MatchContext { .. } | Self::BinaryView { .. } => Some(1),
@@ -1093,17 +1096,12 @@ impl TermBuildNode {
                     fields.get(index - 1).copied().flatten()
                 }
             }
-            Self::NativeRecord {
-                module,
-                name,
-                field_names,
-                fields,
-                ..
-            } => match index {
-                0 => Some(*module),
-                1 => Some(*name),
-                _ if index - 2 < field_names.len() => field_names.get(index - 2).copied(),
-                _ => fields.get(index - 2 - field_names.len()).copied(),
+            Self::NativeRecord { definition, module, name, field_names, fields, .. } => match index {
+                0 => Some(*definition),
+                1 => Some(*module),
+                2 => Some(*name),
+                _ if index - 3 < field_names.len() => field_names.get(index - 3).copied(),
+                _ => fields.get(index - 3 - field_names.len()).copied(),
             },
             Self::NativeRecordUpdate {
                 source,
@@ -1162,12 +1160,21 @@ impl TermBuildNode {
                 }
             }
             Self::NativeRecord {
+                definition,
+                definition_fields,
                 module,
                 name,
                 field_names,
                 fields,
                 ..
             } => {
+                replace(definition)?;
+                if let Some(rows) = definition_fields {
+                    for row in rows.iter_mut() {
+                        replace(&mut row.name)?;
+                        replace(&mut row.value)?;
+                    }
+                }
                 replace(module)?;
                 replace(name)?;
                 for value in field_names.iter_mut().chain(fields.iter_mut()) {
@@ -2388,8 +2395,14 @@ impl PreparedTermBuildPlan {
         // order changes once the destination VM's atom indices are known.
         for record in 0..nodes.len() {
             let (definition, mut rows) = match &mut nodes[record] {
-                TermBuildNode::NativeRecord { definition, definition_fields, .. } => {
-                    let Some(rows) = definition_fields.take() else { continue; };
+                TermBuildNode::NativeRecord {
+                    definition,
+                    definition_fields,
+                    ..
+                } => {
+                    let Some(rows) = definition_fields.take() else {
+                        continue;
+                    };
                     (*definition, rows)
                 }
                 _ => continue,
@@ -2398,31 +2411,39 @@ impl PreparedTermBuildPlan {
                 PreparedTermBuildValue::Inline(word) => word.raw(),
                 _ => unreachable!("record field atoms resolve to inline atom words"),
             });
-            let PreparedTermBuildValue::Node(definition) = values[definition] else {
-                unreachable!("a generated definition retains its ordinary tuple node");
-            };
-            let TermBuildNode::Tuple { fields } = &mut nodes[definition] else {
-                unreachable!("a generated definition remains a tuple");
-            };
-            let order = fields[0];
-            for (key, row) in fields[5..].iter_mut().zip(rows.iter()) {
-                *key = row.name;
-            }
-            let PreparedTermBuildValue::Node(order) = values[order] else {
-                unreachable!("a generated definition retains its order tuple");
-            };
-            let TermBuildNode::Tuple { fields } = &mut nodes[order] else {
-                unreachable!("a generated field order remains a tuple");
-            };
-            if let Some(base) = fields.first().copied() {
-                for (sorted, row) in rows.iter().enumerate() {
-                    fields[row.original] = base + sorted;
+            if let PreparedTermBuildValue::Node(definition) = values[definition] {
+                let TermBuildNode::Tuple { fields } = &mut nodes[definition] else {
+                    unreachable!("a generated definition remains a tuple");
+                };
+                let order = fields[0];
+                for (key, row) in fields[5..].iter_mut().zip(rows.iter()) {
+                    *key = row.name;
+                }
+                let PreparedTermBuildValue::Node(order) = values[order] else {
+                    unreachable!("a generated definition retains its order tuple");
+                };
+                let TermBuildNode::Tuple { fields } = &mut nodes[order] else {
+                    unreachable!("a generated field order remains a tuple");
+                };
+                if let Some(base) = fields.first().copied() {
+                    for (sorted, row) in rows.iter().enumerate() {
+                        fields[row.original] = base + sorted;
+                    }
                 }
             }
-            let TermBuildNode::NativeRecord { fields, field_names, .. } = &mut nodes[record] else {
+            let TermBuildNode::NativeRecord {
+                fields,
+                field_names,
+                ..
+            } = &mut nodes[record]
+            else {
                 unreachable!("the selected record retains its node kind");
             };
-            for ((field, name), row) in fields.iter_mut().zip(field_names.iter_mut()).zip(rows.iter()) {
+            for ((field, name), row) in fields
+                .iter_mut()
+                .zip(field_names.iter_mut())
+                .zip(rows.iter())
+            {
                 *field = row.value;
                 *name = row.name;
             }

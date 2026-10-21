@@ -375,7 +375,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ordinal
                 }
                 ResidentRecordFieldSource::Activated { owner, value } => {
-                    activated.push(ResidentActivatedOperandCoordinate {
+                    activated.push(ResidentActivatedOperandCoordinate::Literal {
                         owner: *owner,
                         value: *value,
                     });
@@ -510,7 +510,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if activated.capacity() != 1 {
                 return Err(PutRecordMaterializationFailure::HolderAllocation.into());
             }
-            activated.push(ResidentActivatedOperandCoordinate {
+            activated.push(ResidentActivatedOperandCoordinate::Literal {
                 owner: ResidentActivatedOperandOwner::Execution,
                 value: id_value,
             });
@@ -572,12 +572,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             execution_owner.shared()
         };
-        let Some(definition) = definition_owner.module().records.iter().find(|definition| {
-            definition_owner
-                .activated_module()
-                .atom(definition.name)
-                .is_some_and(|name| name.atom() == &record_name)
-        }) else {
+        let Some((definition_index, definition)) = definition_owner
+            .module()
+            .records
+            .iter()
+            .enumerate()
+            .find(|(_, definition)| {
+                definition_owner
+                    .activated_module()
+                    .atom(definition.name)
+                    .is_some_and(|name| name.atom() == &record_name)
+            })
+        else {
             return badrecord(self.process, *id_value, execution_owner.shared());
         };
         let is_exported = definition.is_exported;
@@ -687,7 +693,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let existing_values_count = existing_count
             .checked_add(1)
             .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
-        let activated_count = sources.len() - existing_count;
+        let activated_count = sources.len() - existing_count + 1;
         let mut existing = Vec::new();
         let mut activated = Vec::new();
         existing
@@ -703,13 +709,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             match source {
                 ResidentRecordFieldSource::Existing(word) => existing.push(*word),
                 ResidentRecordFieldSource::Activated { owner, value } => {
-                    activated.push(ResidentActivatedOperandCoordinate {
+                    activated.push(ResidentActivatedOperandCoordinate::Literal {
                         owner: *owner,
                         value: *value,
                     });
                 }
             }
         }
+        activated.push(ResidentActivatedOperandCoordinate::RecordDefinition {
+            index: definition_index,
+        });
         existing.push(self.process.nil_word);
         let mut recipe_fields = Vec::new();
         recipe_fields
@@ -753,7 +762,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 name: record_name,
                 is_exported,
                 fields: recipe_fields.into_boxed_slice(),
-                local_root_count: sources.len(),
+                definition: sources.len(),
+                local_root_count: sources.len() + 1,
             },
         )
     }

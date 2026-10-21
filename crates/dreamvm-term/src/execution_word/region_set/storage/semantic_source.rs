@@ -703,11 +703,17 @@ impl<'source> LiveRegionSemanticSource<'source> {
                     else {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
                     };
+                    let definition = ResidentNativeRecordDefinition::new(
+                        NativeRecordDefinitionSource::Live(&self.source),
+                        record.definition(),
+                        record.field_count(),
+                    )
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                     Ok(SemanticObjectHeader::NativeRecord {
-                        module: record.module.atom().as_str(),
-                        name: record.name.atom().as_str(),
-                        is_exported: record.is_exported,
-                        field_count: record.children.len(),
+                        module: definition.module().atom().as_str(),
+                        name: definition.name().atom().as_str(),
+                        is_exported: definition.is_exported(),
+                        field_count: record.field_count(),
                     })
                 }
                 _ => Err(PersistentMapRejection::InvalidFragmentProjection),
@@ -955,10 +961,19 @@ impl<'source> LiveRegionSemanticSource<'source> {
                     else {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
                     };
+                    let definition = ResidentNativeRecordDefinition::new(
+                        NativeRecordDefinitionSource::Live(&self.source),
+                        record.definition(),
+                        record.field_count(),
+                    )
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                     record
-                        .children
-                        .slots
-                        .get(index)
+                        .values()
+                        .get(
+                            definition
+                                .value_index(index)
+                                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                        )
                         .copied()
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)
                 }
@@ -1032,9 +1047,14 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
                 else {
                     return Err(PersistentMapRejection::InvalidFragmentProjection);
                 };
-                record
-                    .field_names
-                    .get(index)
+                let definition = ResidentNativeRecordDefinition::new(
+                    NativeRecordDefinitionSource::Live(&self.source),
+                    record.definition(),
+                    record.field_count(),
+                )
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                definition
+                    .field_name(index)
                     .map(|name| name.atom().as_str())
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)
             }

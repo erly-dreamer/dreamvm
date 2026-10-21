@@ -193,7 +193,7 @@ impl WritableConstructionActivatedSource {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
-        let coordinates = [ResidentActivatedOperandCoordinate {
+        let coordinates = [ResidentActivatedOperandCoordinate::Literal {
             owner: ResidentActivatedOperandOwner::Execution,
             value: self.value,
         }];

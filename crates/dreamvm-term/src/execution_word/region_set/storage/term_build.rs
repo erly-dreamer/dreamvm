@@ -1580,6 +1580,42 @@ impl<'build> TermBuilder<'build> {
         is_exported: bool,
         fields: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.native_record_with_optional_definition(module, name, is_exported, fields, None)
+    }
+
+    /// Stage a record that retains its exact original activated definition.
+    ///
+    /// # Errors
+    /// Rejects foreign build handles or refused exact plan storage.
+    #[doc(hidden)]
+    pub fn native_record_with_definition(
+        &mut self,
+        module: BuiltTerm<'build>,
+        name: BuiltTerm<'build>,
+        is_exported: bool,
+        fields: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
+        definition: BuiltTerm<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.native_record_with_optional_definition(
+            module,
+            name,
+            is_exported,
+            fields,
+            Some(definition),
+        )
+    }
+
+    fn native_record_with_optional_definition(
+        &mut self,
+        module: BuiltTerm<'build>,
+        name: BuiltTerm<'build>,
+        is_exported: bool,
+        fields: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
+        definition: Option<BuiltTerm<'build>>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let definition = definition
+            .map(|value| self.validate_value(value))
+            .transpose()?;
         let module = self.validate_value(module)?;
         let name = self.validate_value(name)?;
         let mut field_names = BuildVec::new_in(self.values.allocator().clone());
@@ -1605,6 +1641,7 @@ impl<'build> TermBuilder<'build> {
             is_exported,
             field_names,
             field_values,
+            definition,
         )
     }
 
@@ -1615,17 +1652,26 @@ impl<'build> TermBuilder<'build> {
         is_exported: bool,
         field_names: BuildVec<usize>,
         field_values: BuildVec<usize>,
+        definition: Option<usize>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let field_count = field_names.len();
         if field_values.len() != field_count {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let definition = self.stage_native_record_definition(module, name, is_exported, &field_names)?;
+        let definition = match definition {
+            Some(definition) => definition,
+            None => self.stage_native_record_definition(module, name, is_exported, &field_names)?,
+        };
         let mut definition_fields = BuildVec::new_in(self.values.allocator().clone());
-        definition_fields.try_reserve_exact(field_count)
+        definition_fields
+            .try_reserve_exact(field_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         for (original, (&name, &value)) in field_names.iter().zip(field_values.iter()).enumerate() {
-            definition_fields.push(NativeRecordDefinitionField { name, value, original });
+            definition_fields.push(NativeRecordDefinitionField {
+                name,
+                value,
+                original,
+            });
         }
         let definition_fields = finish_exact_build_box(definition_fields, field_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -1656,43 +1702,42 @@ impl<'build> TermBuilder<'build> {
         is_exported: bool,
         names: &[usize],
     ) -> Result<usize, RegionSetTermBuildRejection> {
-        use erly_term_hash::{PortableHashAlgorithm, PortableHashEvent, PortableHashStream};
-        // OTP beam_file.c hashes the unsorted definition before arranging keys
-        // by atom index. The order tuple preserves the original field order.
-        let mut hash = PortableHashStream::new(PortableHashAlgorithm::Hash2);
-        hash.try_reserve_events(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let accept = |hash: &mut PortableHashStream, event| {
-            hash.accept(event)
-                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)
+        let atom = |value| match self.values.get(value) {
+            Some(TermBuildValue::Atom(atom)) => Ok(atom),
+            _ => Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
         };
-        accept(&mut hash, PortableHashEvent::BeginTuple { arity: names.len() + 3 })?;
-        for value in [module, name] {
-            let Some(TermBuildValue::Atom(atom)) = self.values.get(value) else {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-            };
-            accept(&mut hash, PortableHashEvent::Atom(atom.as_bytes()))?;
-        }
-        accept(&mut hash, PortableHashEvent::Atom(if is_exported { b"true" } else { b"false" }))?;
+        let module_atom = atom(module)?;
+        let name_atom = atom(name)?;
         for value in names {
-            let Some(TermBuildValue::Atom(atom)) = self.values.get(*value) else {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-            };
-            accept(&mut hash, PortableHashEvent::Atom(atom.as_bytes()))?;
+            atom(*value)?;
         }
-        accept(&mut hash, PortableHashEvent::End)?;
-        let hash = hash.finish().map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let hash = crate::execution_word::native_record_definition_hash(
+            module_atom,
+            name_atom,
+            is_exported,
+            names.len(),
+            names
+                .iter()
+                .map(|value| atom(*value).expect("field atoms were validated")),
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let mut order = BuildVec::new_in(self.values.allocator().clone());
-        order.try_reserve_exact(names.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        order
+            .try_reserve_exact(names.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         for ordinal in 0..names.len() {
-            let value = self.small(i64::try_from(ordinal).map_err(|_| RegionSetTermBuildRejection::Capacity)?)?;
+            let value = self.small(
+                i64::try_from(ordinal).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+            )?;
             order.push(value.value);
         }
         let order = self.tuple_from_prepared_children(order)?;
         let hash = self.small(i64::from(hash))?;
         let exported = self.atom(Atom::known(if is_exported { "true" } else { "false" }))?;
         let mut fields = BuildVec::new_in(self.values.allocator().clone());
-        fields.try_reserve_exact(names.len() + 5).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        fields
+            .try_reserve_exact(names.len() + 5)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         fields.extend([order.value, hash.value, module, name, exported.value]);
         fields.extend_from_slice(names);
         Ok(self.tuple_from_prepared_children(fields)?.value)
@@ -4085,6 +4130,7 @@ impl SelectedTermBuildSession {
             is_exported,
             field_names,
             fields,
+            None,
         )?;
         self.finish_stack_step(start, value)?;
         Ok(SelectedTermBuildProgress::Complete { work: work.max(1) })

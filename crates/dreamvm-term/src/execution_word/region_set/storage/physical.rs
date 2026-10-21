@@ -23,7 +23,7 @@ pub(super) enum ColdRecord {
     MapOrigin(ResidentMapOriginDescriptor),
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
-    NativeRecord(ControlBox<ResidentNativeRecordDescriptor, OriginAllocator>),
+    NativeRecord(ResidentNativeRecordDescriptor),
     Hamt(HamtDescriptor),
 }
 
@@ -51,10 +51,7 @@ impl ColdRecord {
             ResidentDescriptorInput::MapOrigin(record) => Self::MapOrigin(record),
             ResidentDescriptorInput::BinaryLease(record) => Self::BinaryLease(record),
             ResidentDescriptorInput::MatchContext(record) => Self::MatchContext(record),
-            ResidentDescriptorInput::NativeRecord(record) => Self::NativeRecord(
-                ControlBox::try_new_in(record, allocator.clone())
-                    .map_err(|_| B5BuildRejection::AllocationFailure)?,
-            ),
+            ResidentDescriptorInput::NativeRecord(record) => Self::NativeRecord(record),
         })
     }
 
@@ -78,16 +75,13 @@ impl ColdRecord {
     }
 
     fn maximum_boxed_bytes() -> usize {
-        size_of::<ResidentFunDescriptor>()
-            .max(size_of::<ResidentNativeRecordDescriptor>())
-            .max(size_of::<ContainedMagicRefDescriptor>())
+        size_of::<ResidentFunDescriptor>().max(size_of::<ContainedMagicRefDescriptor>())
     }
 
     pub(super) fn boxed_requested_bytes(&self) -> usize {
         match self {
             Self::MagicRef(_) => size_of::<ContainedMagicRefDescriptor>(),
             Self::Fun(_) => size_of::<ResidentFunDescriptor>(),
-            Self::NativeRecord(_) => size_of::<ResidentNativeRecordDescriptor>(),
             _ => 0,
         }
     }

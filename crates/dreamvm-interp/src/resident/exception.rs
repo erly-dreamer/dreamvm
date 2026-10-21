@@ -554,13 +554,12 @@ impl ResidentExceptionRootSelection {
             return prepare_resident_module_literal_batch(
                 owner,
                 None,
-                activated_values
-                    .iter()
-                    .copied()
-                    .map(|value| ResidentActivatedOperandCoordinate {
+                activated_values.iter().copied().map(|value| {
+                    ResidentActivatedOperandCoordinate::Literal {
                         owner: ResidentActivatedOperandOwner::Execution,
                         value,
-                    }),
+                    }
+                }),
                 lease,
             )
             .map(Some);
@@ -578,7 +577,7 @@ impl ResidentExceptionRootSelection {
             } => (owner, *value),
             _ => return Ok(None),
         };
-        let coordinates = [ResidentActivatedOperandCoordinate {
+        let coordinates = [ResidentActivatedOperandCoordinate::Literal {
             owner: ResidentActivatedOperandOwner::Execution,
             value,
         }];

@@ -187,6 +187,8 @@ pub(crate) enum ActivatedExecutionModuleBuildRejection {
     /// The activated cohort and portable image do not describe the same
     /// complete set of stable image loci.
     LiteralImageArity { image: usize, activated: usize },
+    /// The private definition suffix does not cover this module record table.
+    RecordDefinitionArity { records: usize, activated: usize },
     /// Retained typed-locus storage could not be reserved before publication.
     Allocation,
 }
@@ -262,6 +264,15 @@ impl ActivatedExecutionModule {
                 image: image_len,
                 activated: activated_len,
             });
+        }
+
+        if module.records.len() != cohort.record_definition_count() {
+            return Err(
+                ActivatedExecutionModuleBuildRejection::RecordDefinitionArity {
+                    records: module.records.len(),
+                    activated: cohort.record_definition_count(),
+                },
+            );
         }
 
         let nif_count = module
@@ -751,6 +762,18 @@ impl ActivatedExecutionModule {
             .project_dense(index, self.literals.roles())?;
         self.literals
             .select_role(role)
+            .map(|selection| ActivatedModuleOperandRef { selection })
+    }
+
+    /// Select an actual private definition through this exact generation.
+    ///
+    /// The selection retains literal storage rather than a callable code lease.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn record_definition(&self, index: usize) -> Option<ActivatedModuleOperandRef<'_>> {
+        self.literals
+            .select_record_definition(index)
+            .ok()
             .map(|selection| ActivatedModuleOperandRef { selection })
     }
 

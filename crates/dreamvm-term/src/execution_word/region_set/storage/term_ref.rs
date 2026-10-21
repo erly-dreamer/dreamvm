@@ -301,40 +301,37 @@ impl RegionSetNativeRecordRef<'_> {
     /// Canonical defining module identity.
     #[must_use]
     pub fn module(&self) -> &Atom {
-        self.descriptor.module.atom()
+        self.definition.module().atom()
     }
 
     /// Canonical record name identity.
     #[must_use]
     pub fn name(&self) -> &Atom {
-        self.descriptor.name.atom()
+        self.definition.name().atom()
     }
 
     /// Whether the source record is exported from its defining module.
     #[must_use]
     pub fn is_exported(&self) -> bool {
-        self.descriptor.is_exported
+        self.definition.is_exported()
     }
 
     /// Exact number of value fields in the source instance.
     #[must_use]
     pub fn field_count(&self) -> usize {
-        self.descriptor.children.len()
+        self.descriptor.field_count()
     }
 
     /// Canonical field identity at one definition-order index.
     #[must_use]
     pub fn field_name(&self, index: usize) -> Option<&Atom> {
-        self.descriptor.field_names.get(index).map(AtomIndex::atom)
+        self.definition.field_name(index).map(AtomIndex::atom)
     }
 
     /// Resolve one canonical field identity to its zero-based value index.
     #[must_use]
     pub fn field_index(&self, field: &Atom) -> Option<usize> {
-        self.descriptor
-            .field_names
-            .iter()
-            .position(|name| name.atom() == field)
+        (0..self.field_count()).position(|index| self.field_name(index) == Some(field))
     }
 }
 
@@ -1159,7 +1156,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     }
                     ResidentDescriptorView::NativeRecord(record) => {
                         LexicalTermClass::NativeRecord {
-                            fields: record.children.len(),
+                            fields: record.field_count(),
                         }
                     }
                     ResidentDescriptorView::BinaryLease(_)
@@ -1782,23 +1779,21 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         read: impl for<'record> FnOnce(RegionSetNativeRecordRef<'record>) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
-        Ok(match self.external_descriptor()? {
-            Some(ResidentDescriptorView::NativeRecord(descriptor)) => {
-                Some(read(RegionSetNativeRecordRef { descriptor }))
-            }
-            Some(
-                ResidentDescriptorView::BigInt(_)
-                | ResidentDescriptorView::Float(_)
-                | ResidentDescriptorView::Ref(_)
-                | ResidentDescriptorView::MagicRef(_)
-                | ResidentDescriptorView::Port(_)
-                | ResidentDescriptorView::Resource(_)
-                | ResidentDescriptorView::Pid(_)
-                | ResidentDescriptorView::FlatMap(_)
-                | ResidentDescriptorView::BinaryLease(_)
-                | ResidentDescriptorView::MatchContext(_),
+        let Some(ResidentDescriptorView::NativeRecord(descriptor)) = self.external_descriptor()?
+        else {
+            return Ok(None);
+        };
+        self.with_published_source(|source| {
+            let definition = ResidentNativeRecordDefinition::new(
+                NativeRecordDefinitionSource::Live(source),
+                descriptor.definition(),
+                descriptor.field_count(),
             )
-            | None => None,
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            Ok(Some(read(RegionSetNativeRecordRef {
+                descriptor,
+                definition,
+            })))
         })
     }
 
@@ -1819,14 +1814,17 @@ impl<'owner> RegionSetTermRef<'owner> {
         let Some(ResidentDescriptorView::NativeRecord(record)) = self.external_descriptor()? else {
             return Ok(None);
         };
-        let Some(index) = record
-            .field_names
-            .iter()
-            .position(|candidate| candidate.atom() == field)
+        let Some(index) = self
+            .with_native_record(|record| {
+                record
+                    .field_index(field)
+                    .and_then(|index| record.definition.value_index(index))
+            })?
+            .flatten()
         else {
             return Ok(None);
         };
-        let word = record.children.slots[index];
+        let word = record.values()[index];
         self.owner
             .validate_owner_term_word(word)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -1855,7 +1853,13 @@ impl<'owner> RegionSetTermRef<'owner> {
         let Some(ResidentDescriptorView::NativeRecord(record)) = self.external_descriptor()? else {
             return Ok(None);
         };
-        let Some(&word) = record.children.slots.get(index) else {
+        let Some(index) = self
+            .with_native_record(|record| record.definition.value_index(index))?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let Some(&word) = record.values().get(index) else {
             return Ok(None);
         };
         self.owner

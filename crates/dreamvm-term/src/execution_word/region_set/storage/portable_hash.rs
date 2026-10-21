@@ -1214,7 +1214,13 @@ impl RegionSetOwner {
                                     else {
                                         return Err(RegionSetPortableHashRejection::Projection);
                                     };
-                                    let count = record.children.len();
+                                    let definition = ResidentNativeRecordDefinition::new(
+                                        NativeRecordDefinitionSource::Live(&live),
+                                        record.definition(),
+                                        record.field_count(),
+                                    )
+                                    .map_err(|_| RegionSetPortableHashRejection::Projection)?;
+                                    let count = record.field_count();
                                     let additional = 1 + usize::from(count != 0) * 2;
                                     need_traversal!(
                                         additional,
@@ -1243,9 +1249,9 @@ impl RegionSetOwner {
                                     }
                                     emit!(
                                         PortableHashEvent::BeginNativeRecord {
-                                            module: record.module.atom().as_bytes(),
-                                            name: record.name.atom().as_bytes(),
-                                            exported: record.is_exported,
+                                            module: definition.module().atom().as_bytes(),
+                                            name: definition.name().atom().as_bytes(),
+                                            exported: definition.is_exported(),
                                             field_count: count,
                                         },
                                         work_charged
@@ -1504,9 +1510,14 @@ impl RegionSetOwner {
                     else {
                         return Err(RegionSetPortableHashRejection::Projection);
                     };
-                    let field = record
-                        .field_names
-                        .get(next)
+                    let definition = ResidentNativeRecordDefinition::new(
+                        NativeRecordDefinitionSource::Live(&live),
+                        record.definition(),
+                        record.field_count(),
+                    )
+                    .map_err(|_| RegionSetPortableHashRejection::Projection)?;
+                    let field = definition
+                        .field_name(next)
                         .ok_or(RegionSetPortableHashRejection::Projection)?;
                     if next + 1 < count {
                         session
@@ -1555,13 +1566,18 @@ impl RegionSetOwner {
                     else {
                         return Err(RegionSetPortableHashRejection::Projection);
                     };
-                    if record.children.len() != count {
+                    if record.field_count() != count {
                         return Err(RegionSetPortableHashRejection::Projection);
                     }
+                    let definition = ResidentNativeRecordDefinition::new(
+                        NativeRecordDefinitionSource::Live(&live),
+                        record.definition(),
+                        record.field_count(),
+                    )
+                    .map_err(|_| RegionSetPortableHashRejection::Projection)?;
                     if scan < count {
-                        let index = record
-                            .field_names
-                            .get(scan)
+                        let index = definition
+                            .field_name(scan)
                             .ok_or(RegionSetPortableHashRejection::Projection)?
                             .index();
                         if after.is_none_or(|after| (index, scan) > after)

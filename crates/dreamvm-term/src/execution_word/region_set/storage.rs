@@ -987,47 +987,195 @@ impl ResidentFlatMapDescriptor {
     }
 }
 
-/// Exact resident child and field-name owner for one native record.
+/// Physical record edges: the actual definition tuple, then stored values.
+/// Public record projections enumerate values in definition order only.
 #[repr(C)]
 struct ResidentNativeRecordDescriptor {
-    module: AtomIndex,
-    name: AtomIndex,
-    field_names: Box<[AtomIndex]>,
     children: ResidentChildren,
-    is_exported: bool,
 }
 
 impl ResidentNativeRecordDescriptor {
-    fn new(
-        module: AtomIndex,
-        name: AtomIndex,
-        is_exported: bool,
-        field_names: Box<[AtomIndex]>,
-        children: Box<[ExecutionWord]>,
-    ) -> Result<Self, DescriptorInputRejection> {
-        if field_names.len() != children.len() {
+    fn new(children: Box<[ExecutionWord]>) -> Result<Self, DescriptorInputRejection> {
+        if children.is_empty() {
             return Err(DescriptorInputRejection::NativeRecordChildCount {
-                field_names: field_names.len(),
-                children: children.len(),
+                field_names: 0,
+                children: 0,
             });
         }
         Ok(Self {
-            module,
-            name,
-            field_names,
             children: ResidentChildren::new(children),
-            is_exported,
         })
     }
 
     fn validate(&self) -> Result<(), DescriptorPayloadRejection> {
-        if self.field_names.len() != self.children.len() {
+        if self.children.len() == 0 {
             return Err(DescriptorPayloadRejection::NativeRecordChildCount {
-                field_names: self.field_names.len(),
-                children: self.children.len(),
+                field_names: 0,
+                children: 0,
             });
         }
         Ok(())
+    }
+
+    fn definition(&self) -> ExecutionWord {
+        self.children.slots[0]
+    }
+    fn field_count(&self) -> usize {
+        self.children.len() - 1
+    }
+    fn values(&self) -> &[ExecutionWord] {
+        &self.children.slots[1..]
+    }
+}
+
+/// A lexical projection of the sole metadata authority. The actual definition
+/// and order tuples are ordinary graph children, retained by copying and GC.
+#[derive(Clone, Copy)]
+struct ResidentNativeRecordDefinition<'source> {
+    source: NativeRecordDefinitionSource<'source>,
+    word: ExecutionWord,
+}
+
+#[derive(Clone, Copy)]
+enum NativeRecordDefinitionSource<'source> {
+    Live(&'source LiveB5Source<'source>),
+    Draft(&'source B5Draft),
+}
+
+impl<'source> ResidentNativeRecordDefinition<'source> {
+    fn new(
+        source: NativeRecordDefinitionSource<'source>,
+        word: ExecutionWord,
+        field_count: usize,
+    ) -> Result<Self, ()> {
+        let definition = Self { source, word };
+        if definition.tuple_arity(word)? != field_count.checked_add(5).ok_or(())? {
+            return Err(());
+        }
+        let order = definition.field(0)?;
+        if definition.tuple_arity(order)? != field_count {
+            return Err(());
+        }
+        match definition.field(1)?.decode().map_err(|_| ())? {
+            DecodedExecutionWord::Small(value) if u32::try_from(value).is_ok() => {}
+            _ => return Err(()),
+        }
+        definition.atom(2)?;
+        definition.atom(3)?;
+        match definition.atom(4)?.atom().as_str() {
+            "true" | "false" => {}
+            _ => return Err(()),
+        }
+        let mut previous = None;
+        for index in 0..field_count {
+            let key = definition.atom(5 + index)?;
+            if previous.is_some_and(|previous| previous > key.index()) {
+                return Err(());
+            }
+            previous = Some(key.index());
+            let ordinal = definition.value_index(index).ok_or(())?;
+            if ordinal >= field_count
+                || (0..index).any(|earlier| definition.value_index(earlier) == Some(ordinal))
+            {
+                return Err(());
+            }
+        }
+        Ok(definition)
+    }
+
+    fn tuple_coordinate(&self, word: ExecutionWord) -> Result<(DirectSpace, usize), ()> {
+        let DecodedExecutionWord::Direct(reference) = word.decode().map_err(|_| ())? else {
+            return Err(());
+        };
+        match self.source {
+            NativeRecordDefinitionSource::Live(source) => {
+                let (space, start, kind) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| ())?;
+                if kind != DirectKind::Boxed {
+                    return Err(());
+                }
+                Ok((space, start))
+            }
+            NativeRecordDefinitionSource::Draft(draft) => {
+                initialized_draft_direct_coordinate(draft, reference).map_err(|_| ())
+            }
+        }
+    }
+
+    fn word_at(&self, space: DirectSpace, index: usize) -> Result<ObjectStorageWord, ()> {
+        match self.source {
+            NativeRecordDefinitionSource::Live(source) => source.word(space, index).map_err(|_| ()),
+            NativeRecordDefinitionSource::Draft(draft) => {
+                read_initialized_draft_direct_word(draft, space, index).map_err(|_| ())
+            }
+        }
+    }
+
+    fn tuple_arity(&self, word: ExecutionWord) -> Result<usize, ()> {
+        let (space, start) = self.tuple_coordinate(word)?;
+        let header = match self
+            .word_at(space, start)?
+            .decode_control()
+            .map_err(|_| ())?
+        {
+            ObjectStorageControl::Header(header) if header.kind() == ObjectKind::Tuple => header,
+            _ => return Err(()),
+        };
+        usize::try_from(header.payload_words()).map_err(|_| ())
+    }
+
+    fn tuple_field(&self, word: ExecutionWord, index: usize) -> Result<ExecutionWord, ()> {
+        if index >= self.tuple_arity(word)? {
+            return Err(());
+        }
+        let (space, start) = self.tuple_coordinate(word)?;
+        self.word_at(space, start + 1 + index)?
+            .decode_execution()
+            .map_err(|_| ())
+    }
+
+    fn field(&self, index: usize) -> Result<ExecutionWord, ()> {
+        self.tuple_field(self.word, index)
+    }
+
+    fn atom(&self, index: usize) -> Result<&'static AtomIndex, ()> {
+        let DecodedExecutionWord::Atom(index) = self.field(index)?.decode().map_err(|_| ())? else {
+            return Err(());
+        };
+        atom_registry::resolve(index)
+            .map(|entry| entry.atom_index())
+            .ok_or(())
+    }
+
+    fn module(&self) -> &'static AtomIndex {
+        self.atom(2)
+            .expect("validated immutable native-record module")
+    }
+    fn name(&self) -> &'static AtomIndex {
+        self.atom(3)
+            .expect("validated immutable native-record name")
+    }
+    fn is_exported(&self) -> bool {
+        self.atom(4)
+            .expect("validated immutable native-record export flag")
+            .atom()
+            .as_str()
+            == "true"
+    }
+
+    fn value_index(&self, index: usize) -> Option<usize> {
+        let order = self.field(0).ok()?;
+        let DecodedExecutionWord::Small(value) =
+            self.tuple_field(order, index).ok()?.decode().ok()?
+        else {
+            return None;
+        };
+        usize::try_from(value).ok()
+    }
+
+    fn field_name(&self, index: usize) -> Option<&'static AtomIndex> {
+        self.atom(5 + self.value_index(index)?).ok()
     }
 }
 
@@ -1843,7 +1991,7 @@ const _: () = {
     assert!(align_of::<HamtDescriptor>() == 8);
     assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 48);
     assert!(size_of::<ResidentMatchContextDescriptor>() == 24);
-    assert!(size_of::<ResidentNativeRecordDescriptor>() == 88);
+    assert!(size_of::<ResidentNativeRecordDescriptor>() == 16);
 };
 
 /// Plain logical geometry retained in every inhabited B5 allocation.
@@ -5438,6 +5586,7 @@ pub enum RegionSetResidentListCell {
 #[doc(hidden)]
 pub struct RegionSetNativeRecordRef<'owner> {
     descriptor: &'owner ResidentNativeRecordDescriptor,
+    definition: ResidentNativeRecordDefinition<'owner>,
 }
 
 /// Rootless callable metadata for one exact resident fun value.
@@ -12417,11 +12566,13 @@ impl RegionSetOwner {
                     )?;
                 }
                 TermBuildNode::NativeRecord {
+                    definition,
                     module,
                     name,
                     is_exported,
                     field_names,
                     fields,
+                    ..
                 } => {
                     let TermBuildNodePlacement::Cold { ordinal } = placement else {
                         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -12432,6 +12583,7 @@ impl RegionSetOwner {
                         &plan,
                         existing_roots,
                         &[],
+                        *definition,
                         *module,
                         *name,
                         *is_exported,
@@ -14982,18 +15134,6 @@ fn initialize_relocated_descriptors(
                 // concrete record for the duration of the source borrow.
                 let source_descriptor = source_record.native_record();
                 source_descriptor.validate()?;
-                let mut field_names = Vec::new();
-                field_names
-                    .try_reserve_exact(source_descriptor.field_names.len())
-                    .map_err(|_| B5RelocationRejection::DescriptorAllocationFailure {
-                        one_based_slot,
-                    })?;
-                if !has_exact_capacity(&field_names, source_descriptor.field_names.len()) {
-                    return Err(B5RelocationRejection::DescriptorAllocationFailure {
-                        one_based_slot,
-                    });
-                }
-                field_names.extend(source_descriptor.field_names.iter().cloned());
                 let children = rewrite_descriptor_children(
                     &source_descriptor.children.slots,
                     one_based_slot,
@@ -15004,14 +15144,7 @@ fn initialize_relocated_descriptors(
                     work,
                 )?;
                 ResidentDescriptorInput::NativeRecord(ResidentNativeRecordDescriptor {
-                    module: source_descriptor.module.clone(),
-                    name: source_descriptor.name.clone(),
-                    field_names: finish_exact_box(field_names, source_descriptor.field_names.len())
-                        .map_err(|_| B5RelocationRejection::DescriptorAllocationFailure {
-                            one_based_slot,
-                        })?,
                     children: ResidentChildren::new(children),
-                    is_exported: source_descriptor.is_exported,
                 })
             }
         };
@@ -15930,6 +16063,7 @@ fn initialize_term_build_native_record(
     plan: &PreparedTermBuild,
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
+    definition: usize,
     module: usize,
     name: usize,
     is_exported: bool,
@@ -15941,27 +16075,34 @@ fn initialize_term_build_native_record(
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), RegionSetTermBuildRejection> {
-    if field_names.len() != fields.len() {
-        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-    }
     let (destination_index, one_based_slot) =
         term_build_descriptor_slot(first_descriptor_index, descriptor_ordinal)?;
-    let mut names = Vec::new();
+    let child_count = fields
+        .len()
+        .checked_add(1)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
     let mut children = Vec::new();
-    names
-        .try_reserve_exact(field_names.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     children
-        .try_reserve_exact(fields.len())
+        .try_reserve_exact(child_count)
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    if !has_exact_capacity(&names, field_names.len())
-        || !has_exact_capacity(&children, fields.len())
-    {
+    if !has_exact_capacity(&children, child_count) {
         return Err(RegionSetTermBuildRejection::Allocation);
     }
-    for field_name in field_names.iter().copied() {
-        names.push(resolve_term_build_atom(plan, field_name)?);
-    }
+    children.push(resolve_term_build_value(
+        plan,
+        existing_roots,
+        imported_module_literals,
+        definition,
+        source,
+        draft.core(),
+        first_direct_index,
+        first_descriptor_index,
+        RelocationWordLocation::DescriptorChild {
+            one_based_slot,
+            index: 0,
+        },
+        work,
+    )?);
     for (index, field) in fields.iter().copied().enumerate() {
         children.push(resolve_term_build_value(
             plan,
@@ -15974,24 +16115,38 @@ fn initialize_term_build_native_record(
             first_descriptor_index,
             RelocationWordLocation::DescriptorChild {
                 one_based_slot,
-                index,
+                index: index + 1,
             },
             work,
         )?);
     }
-    let names = finish_exact_box(names, field_names.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    let children = finish_exact_box(children, fields.len())
+    let definition = ResidentNativeRecordDefinition::new(
+        NativeRecordDefinitionSource::Draft(draft),
+        children[0],
+        fields.len(),
+    )
+    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    if definition.module() != &resolve_term_build_atom(plan, module)?
+        || definition.name() != &resolve_term_build_atom(plan, name)?
+        || definition.is_exported() != is_exported
+        || field_names.len() != fields.len()
+    {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    }
+    for (index, field) in field_names.iter().copied().enumerate() {
+        if definition
+            .atom(5 + index)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+            != &resolve_term_build_atom(plan, field)?
+        {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+    }
+    let children = finish_exact_box(children, child_count)
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     let record = ResidentDescriptorInput::NativeRecord(
-        ResidentNativeRecordDescriptor::new(
-            resolve_term_build_atom(plan, module)?,
-            resolve_term_build_atom(plan, name)?,
-            is_exported,
-            names,
-            children,
-        )
-        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+        ResidentNativeRecordDescriptor::new(children)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
     );
     install_initial_term_build_descriptor(draft, destination_index, record, faults)
 }
@@ -16318,31 +16473,38 @@ fn initialize_term_build_native_record_update(
         work,
     )?;
     let source_record = initialized_draft_native_record(draft, source_word)?;
-    if source_record.module != resolve_term_build_atom(plan, module)?
-        || source_record.name != resolve_term_build_atom(plan, name)?
-        || source_record.is_exported != is_exported
-        || source_record.children.len() != field_count
-        || source_record.field_names.len() != field_count
+    let definition = ResidentNativeRecordDefinition::new(
+        NativeRecordDefinitionSource::Draft(draft),
+        source_record.definition(),
+        field_count,
+    )
+    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    if definition.module() != &resolve_term_build_atom(plan, module)?
+        || definition.name() != &resolve_term_build_atom(plan, name)?
+        || definition.is_exported() != is_exported
+        || source_record.field_count() != field_count
     {
         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
     }
-    let mut field_names = Vec::new();
+    let child_count = field_count
+        .checked_add(1)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
     let mut children = Vec::new();
-    field_names
-        .try_reserve_exact(field_count)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     children
-        .try_reserve_exact(field_count)
+        .try_reserve_exact(child_count)
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    if !has_exact_capacity(&field_names, field_count) || !has_exact_capacity(&children, field_count)
-    {
+    if !has_exact_capacity(&children, child_count) {
         return Err(RegionSetTermBuildRejection::Allocation);
     }
-    field_names.extend(source_record.field_names.iter().cloned());
-    children.extend(source_record.children.slots.iter().copied());
+    // Preserve the exact definition edge, including its source provenance.
+    children.extend_from_slice(&source_record.children.slots);
     for (field, value) in updates.iter().copied() {
+        let physical = definition
+            .value_index(field)
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?
+            + 1;
         let child = children
-            .get_mut(field)
+            .get_mut(physical)
             .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         *child = resolve_term_build_value(
             plan,
@@ -16355,19 +16517,14 @@ fn initialize_term_build_native_record_update(
             first_descriptor_index,
             RelocationWordLocation::DescriptorChild {
                 one_based_slot,
-                index: field,
+                index: physical,
             },
             work,
         )?;
     }
     let record = ResidentDescriptorInput::NativeRecord(
         ResidentNativeRecordDescriptor::new(
-            resolve_term_build_atom(plan, module)?,
-            resolve_term_build_atom(plan, name)?,
-            is_exported,
-            finish_exact_box(field_names, field_count)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-            finish_exact_box(children, field_count)
+            finish_exact_box(children, child_count)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
         )
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
@@ -17081,11 +17238,13 @@ fn initialize_term_build_nodes(
                 )?;
             }
             TermBuildNode::NativeRecord {
+                definition,
                 module,
                 name,
                 is_exported,
                 field_names,
                 fields,
+                ..
             } => {
                 let TermBuildNodePlacement::Cold { ordinal } = placement else {
                     return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -17096,6 +17255,7 @@ fn initialize_term_build_nodes(
                     plan,
                     existing_roots,
                     imported_module_literals,
+                    *definition,
                     *module,
                     *name,
                     *is_exported,
@@ -17657,14 +17817,8 @@ fn initialize_fragment_copy_objects(
                         let children = finish_exact_box(record.destination_children, child_count)
                             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                         ResidentDescriptorInput::NativeRecord(
-                            ResidentNativeRecordDescriptor::new(
-                                record.module,
-                                record.name,
-                                record.is_exported,
-                                record.field_names,
-                                children,
-                            )
-                            .map_err(|_| FragmentHeapCopyRejection::InvalidNativeRecord)?,
+                            ResidentNativeRecordDescriptor::new(children)
+                                .map_err(|_| FragmentHeapCopyRejection::InvalidNativeRecord)?,
                         )
                     }
                     PreparedFragmentDescriptor::Fun(mut fun) => {
@@ -18463,10 +18617,9 @@ fn detach_descriptor_plan<'source, 'owner>(
             Ok(RegionSetDetachDescriptorPlan {
                 shape: FragmentObjectShape::NativeRecord,
                 fragment_span: descriptor
-                    .field_names
+                    .children
                     .len()
-                    .checked_add(descriptor.children.len())
-                    .and_then(|span| span.checked_add(4))
+                    .checked_add(1)
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
                 manifest: None,
                 children: &descriptor.children.slots,
@@ -19599,12 +19752,7 @@ fn seal_region_set_detach_source(
                         descriptor
                             .validate()
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                        let payload = descriptor
-                            .field_names
-                            .len()
-                            .checked_add(descriptor.children.len())
-                            .and_then(|len| len.checked_add(3))
-                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                        let payload = descriptor.children.len();
                         words.push(
                             FragmentStorageWord::from_region_set_header(
                                 ObjectKind::NativeRecord,
@@ -19613,29 +19761,6 @@ fn seal_region_set_detach_source(
                             )
                             .map_err(RegionSetFragmentDetachRejection::Word)?,
                         );
-                        for atom in [&descriptor.module, &descriptor.name] {
-                            words.push(
-                                FragmentStorageWord::from_region_set_immediate(
-                                    ExecutionWord::atom(atom.index()).map_err(|error| {
-                                        RegionSetFragmentDetachRejection::Word(error.into())
-                                    })?,
-                                )
-                                .map_err(RegionSetFragmentDetachRejection::Word)?,
-                            );
-                        }
-                        words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
-                            descriptor.is_exported,
-                        )));
-                        for atom in &descriptor.field_names {
-                            words.push(
-                                FragmentStorageWord::from_region_set_immediate(
-                                    ExecutionWord::atom(atom.index()).map_err(|error| {
-                                        RegionSetFragmentDetachRejection::Word(error.into())
-                                    })?,
-                                )
-                                .map_err(RegionSetFragmentDetachRejection::Word)?,
-                            );
-                        }
                         let one_based_slot = NonZeroU32::new(
                             u32::try_from(slot_index)
                                 .ok()

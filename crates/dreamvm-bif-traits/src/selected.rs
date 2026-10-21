@@ -1917,6 +1917,37 @@ impl<'build> NativeBuild<'_, 'build> {
             .map(|inner| NativeBuilt { inner })
     }
 
+    /// Copy a native record while retaining its exact original definition.
+    ///
+    /// # Errors
+    /// Rejects invalid field indices, foreign build handles or refused storage.
+    #[doc(hidden)]
+    pub fn native_record_update(
+        &mut self,
+        source: NativeBuilt<'build>,
+        module: Atom,
+        name: Atom,
+        is_exported: bool,
+        field_count: usize,
+        updates: &[(usize, NativeBuilt<'build>)],
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(updates.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        fields.extend(updates.iter().map(|(index, value)| (*index, value.inner)));
+        self.inner
+            .native_record_update(
+                source.inner,
+                module,
+                name,
+                is_exported,
+                field_count,
+                &fields,
+            )
+            .map(|inner| NativeBuilt { inner })
+    }
+
     /// Select the sole result of this return transaction.
     ///
     /// # Errors

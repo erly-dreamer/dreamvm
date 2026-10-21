@@ -344,6 +344,7 @@ impl ModuleActivationClaim {
             | crate::activated_module::ActivatedExecutionModuleBuildRejection::AtomImageArity {
                 ..
             }
+            | crate::activated_module::ActivatedExecutionModuleBuildRejection::RecordDefinitionArity { .. }
             | crate::activated_module::ActivatedExecutionModuleBuildRejection::LiteralImageArity {
                 ..
             } => ModuleActivationFailure::AtomIdentity,
@@ -490,9 +491,47 @@ impl ModuleActivationClaim {
                 }
             }
         }
+        let mut record_definitions = Vec::new();
+        record_definitions
+            .try_reserve_exact(payload.module.records.len())
+            .map_err(|_| ModuleActivationFailure::Allocation)?;
+        if !payload.module.records.is_empty() {
+            // Definition booleans are private tuple fields, outside the portable
+            // atom image but admitted through this VM's ordinary atom owner.
+            for flag in [Atom::known("true"), Atom::known("false")] {
+                let atom = self.domain.atoms.intern(flag.as_str())?;
+                atom_resolver.insert(flag, atom);
+            }
+        }
+        let definition_atom = |index| {
+            payload
+                .module
+                .atom_image
+                .project_dense(index, &activated_atoms)
+                .ok_or(ModuleActivationFailure::AtomIdentity)
+        };
+        for record in &payload.module.records {
+            let mut fields = Vec::new();
+            fields
+                .try_reserve_exact(record.fields.len())
+                .map_err(|_| ModuleActivationFailure::Allocation)?;
+            for field in &record.fields {
+                fields.push(definition_atom(field.name)?.clone());
+            }
+            record_definitions.push(
+                dreamvm_term::SchedulerTermLease::native_record_definition_literal(
+                    definition_atom(payload.module.name)?,
+                    definition_atom(record.name)?,
+                    record.is_exported,
+                    &fields,
+                )
+                .map_err(ModuleActivationFailure::Literal)?,
+            );
+        }
         let literals = lease
-            .activate_module_literal_image(
+            .activate_module_literal_image_with_record_definitions(
                 &inputs,
+                &record_definitions,
                 dreamvm_term::ModuleLiteralActivationIdentity::new(
                     self.code_server_id,
                     self.generation,

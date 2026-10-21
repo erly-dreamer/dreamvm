@@ -365,7 +365,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         continue;
                     }
                     arguments.push(self.nil_word);
-                    activated.push(ResidentActivatedOperandCoordinate {
+                    activated.push(ResidentActivatedOperandCoordinate::Literal {
                         owner: ResidentActivatedOperandOwner::Execution,
                         value: **value,
                     });

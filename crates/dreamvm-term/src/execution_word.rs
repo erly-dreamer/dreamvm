@@ -1682,3 +1682,37 @@ mod tests {
         }
     }
 }
+
+/// Hash the portable definition-order tuple before atom-index arrangement.
+/// OTP beam_file.c hashes module, name, export flag and original field names.
+fn native_record_definition_hash<'atom>(
+    module: &erly_symbols::Atom,
+    name: &erly_symbols::Atom,
+    exported: bool,
+    field_count: usize,
+    fields: impl IntoIterator<Item = &'atom erly_symbols::Atom>,
+) -> Result<u32, ()> {
+    use erly_term_hash::{PortableHashAlgorithm, PortableHashEvent, PortableHashStream};
+    let arity = field_count.checked_add(3).ok_or(())?;
+    let mut hash = PortableHashStream::new(PortableHashAlgorithm::Hash2);
+    hash.try_reserve_events(1).map_err(|_| ())?;
+    let mut accept = |event| {
+        hash.accept(event)
+            .expect("one admitted canonical definition tuple hashes without further storage")
+    };
+    accept(PortableHashEvent::BeginTuple { arity });
+    accept(PortableHashEvent::Atom(module.as_bytes()));
+    accept(PortableHashEvent::Atom(name.as_bytes()));
+    accept(PortableHashEvent::Atom(if exported {
+        b"true"
+    } else {
+        b"false"
+    }));
+    for field in fields {
+        accept(PortableHashEvent::Atom(field.as_bytes()));
+    }
+    accept(PortableHashEvent::End);
+    Ok(hash
+        .finish()
+        .expect("the canonical definition tuple is complete"))
+}

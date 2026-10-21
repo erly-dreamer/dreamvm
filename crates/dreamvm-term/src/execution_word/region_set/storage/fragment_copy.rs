@@ -109,7 +109,7 @@ fn push_module_literal_local_children(
             .storage()
             .native_record_projection(root)
             .map_err(FragmentHeapCopyRejection::Projection)?
-            .values
+            .physical_children
     } else if matches!(
         root.shape(),
         FragmentObjectShape::Tuple
@@ -627,12 +627,8 @@ enum UnplacedFragmentBinary {
 }
 
 pub(super) struct PreparedFragmentNativeRecord {
-    pub(super) module: AtomIndex,
-    pub(super) name: AtomIndex,
-    pub(super) is_exported: bool,
-    pub(super) field_names: Box<[AtomIndex]>,
-    pub(super) source_children: Box<[FragmentStorageWord]>,
-    pub(super) destination_children: Vec<ExecutionWord>,
+    source_children: Box<[FragmentStorageWord]>,
+    destination_children: Vec<ExecutionWord>,
 }
 
 pub(super) struct PreparedFragmentFlatMap {
@@ -1802,26 +1798,7 @@ impl FragmentCopyPlan {
                                 .storage()
                                 .native_record_projection(root)
                                 .map_err(FragmentHeapCopyRejection::Projection)?;
-                            let field_count = projection.field_count();
-                            let mut field_names = Vec::new();
-                            field_names
-                                .try_reserve_exact(field_count)
-                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                            if !has_exact_capacity(&field_names, field_count) {
-                                return Err(FragmentHeapCopyRejection::Allocation);
-                            }
-                            for index in 0..field_count {
-                                field_names.push(projection.field_name(index).ok_or(
-                                    FragmentHeapCopyRejection::Projection(
-                                        FragmentProjectionRejection::MalformedObject,
-                                    ),
-                                )?);
-                            }
-                            if field_names.len() != field_count
-                                || field_names.capacity() != field_count
-                            {
-                                return Err(FragmentHeapCopyRejection::Allocation);
-                            }
+                            let field_count = projection.physical_children.len();
                             let mut source_children = Vec::new();
                             source_children
                                 .try_reserve_exact(field_count)
@@ -1829,7 +1806,7 @@ impl FragmentCopyPlan {
                             if !has_exact_capacity(&source_children, field_count) {
                                 return Err(FragmentHeapCopyRejection::Allocation);
                             }
-                            source_children.extend_from_slice(projection.values);
+                            source_children.extend_from_slice(projection.physical_children);
                             if source_children.len() != field_count
                                 || source_children.capacity() != field_count
                             {
@@ -1844,16 +1821,6 @@ impl FragmentCopyPlan {
                             }
                             PreparedFragmentDescriptor::NativeRecord(
                                 PreparedFragmentNativeRecord {
-                                    module: projection.module,
-                                    name: projection.name,
-                                    is_exported: projection.is_exported,
-                                    field_names: {
-                                        copy_faults.check_allocation(
-                                            FragmentHeapCopyFaultPoint::BeforeNativeRecordFieldNamesBox,
-                                        )?;
-                                        finish_exact_box(field_names, field_count)
-                                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?
-                                    },
                                     source_children: finish_exact_box(
                                         {
                                             copy_faults.check_allocation(
@@ -2242,7 +2209,6 @@ impl FragmentCopyPlan {
                     | PreparedFragmentDescriptor::CopiedFlatMap(_) => {}
                     PreparedFragmentDescriptor::NativeRecord(record) => {
                         for (count, element) in [
-                            (record.field_names.len(), size_of::<AtomIndex>()),
                             (
                                 record.source_children.len(),
                                 size_of::<FragmentStorageWord>(),
@@ -2306,10 +2272,9 @@ impl FragmentCopyPlan {
                     PreparedFragmentDescriptor::Resident(
                         ResidentDescriptorInput::NativeRecord(record),
                     ) => {
-                        for (count, element) in [
-                            (record.field_names.len(), size_of::<AtomIndex>()),
-                            (record.children.slots.len(), size_of::<ExecutionWord>()),
-                        ] {
+                        for (count, element) in
+                            [(record.children.slots.len(), size_of::<ExecutionWord>())]
+                        {
                             owned_payload_bytes = owned_payload_bytes
                                 .checked_add(planning_payload_bytes(count, element)?)
                                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
@@ -3088,12 +3053,12 @@ impl FragmentCopyPlan {
                 .native_record_projection(frame.root)
                 .map_err(FragmentHeapCopyRejection::Projection)?;
             if let Some(charge) = charge.as_mut() {
-                charge(projection.values.len().saturating_mul(128));
+                charge(projection.physical_children.len().saturating_mul(128));
             }
             stack
-                .try_reserve(projection.values.len())
+                .try_reserve(projection.physical_children.len())
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            for field in projection.values.iter().rev() {
+            for field in projection.physical_children.iter().rev() {
                 match field.decode().map_err(FragmentHeapCopyRejection::Word)? {
                     DecodedFragmentStorageWord::Local(reference) => {
                         let child = source
