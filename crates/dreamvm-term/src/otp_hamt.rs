@@ -3046,8 +3046,13 @@ struct PreparedSplit<K, V> {
     len: usize,
 }
 
+struct PreparedCollisionLayer<K, V> {
+    bitmap: u16,
+    children: Vec<Child<K, V>>,
+}
+
 struct PreparedCollisionPath<K, V> {
-    layers: [Option<(u16, Vec<Child<K, V>>)>; LEVELS],
+    layers: [Option<PreparedCollisionLayer<K, V>>; LEVELS],
     len: usize,
 }
 
@@ -3056,7 +3061,10 @@ impl<K, V> PreparedCollisionPath<K, V> {
         let mut child = Child::Collision(collision);
         while self.len > 0 {
             self.len -= 1;
-            let (bitmap, mut children) = self.layers[self.len]
+            let PreparedCollisionLayer {
+                bitmap,
+                mut children,
+            } = self.layers[self.len]
                 .take()
                 .expect("prepared collision route has no hole");
             children.push(child);
@@ -3080,10 +3088,10 @@ fn prepare_collision_path<K, V, E>(
     let mut layers = std::array::from_fn(|_| None);
     let len = LEVELS - start_depth;
     for (position, depth) in (start_depth..LEVELS).enumerate() {
-        layers[position] = Some((
-            route_bit(hash, depth),
-            control.reserve(1, "point-insert collision route")?,
-        ));
+        layers[position] = Some(PreparedCollisionLayer {
+            bitmap: route_bit(hash, depth),
+            children: control.reserve(1, "point-insert collision route")?,
+        });
     }
     Ok(PreparedCollisionPath { layers, len })
 }

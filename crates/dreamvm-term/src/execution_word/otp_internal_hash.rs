@@ -1,9 +1,11 @@
-//! Canonical implementation of ERTS 29.0.5 `erts_internal_hash` and `make_internal_hash`.
+//! ERTS 29.0.5 internal-hash stream for qualified semantic values.
 //!
 //! Pinned OTP hashes map keys using `erts_map_hash(key)`, which forwards to
 //! `erts_internal_hash(key)`. Immediate terms take the fast path `ihash_mix64(tagged)`,
 //! while non-immediates traverse a streaming hash state (`alpha`, `beta`, `ticks`)
-//! with MurmurHash3-style mixing.
+//! with MurmurHash3-style mixing. The current semantic map branch always
+//! emits the flat-map tag, and external funs still use a Rust hash. These
+//! branches do not establish exact OTP map-key routes.
 
 use core::hash::{Hash, Hasher};
 use std::collections::HashSet;
