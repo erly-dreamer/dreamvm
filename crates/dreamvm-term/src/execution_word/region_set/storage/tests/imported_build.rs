@@ -3967,6 +3967,11 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
                     before.requested_bytes
                         + (after.literal_origin_capacity - before.literal_origin_capacity)
                             * size_of::<ResidentLiteralOrigin>()
+                        + if literal_index >= 2 {
+                            size_of::<ResidentFunDescriptor>()
+                        } else {
+                            0
+                        }
                 );
                 assert_eq!(
                     after.requested_bytes,

@@ -3635,22 +3635,10 @@ fn binary_context_cursor_build_reuses_source_view_without_mutating_aliases() {
     for fitting in [false, true] {
         if fitting {
             let descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
-            let grown = owner
-                .grow_stopped_inner(
-                    Some(&domain.lease),
-                    roots.into_boxed_slice(),
-                    B5Growth {
-                        young_capacity: descriptor.young_capacity,
-                        old_capacity: descriptor.old_capacity,
-                        cold_capacity: descriptor.cold_len + 1,
-                    },
-                    RelocationFaultSelector::default(),
-                )
-                .unwrap_or_else(|failure| {
-                    panic!("fitting cursor fixture reserve: {:?}", failure.rejection)
-                });
-            owner = grown.owner;
-            roots = grown.roots.into_vec();
+            assert!(
+                descriptor.cold_len < descriptor.cold_capacity,
+                "the replacement reserves an actual cold slot for the fitting control"
+            );
         }
         let original = roots[context_ordinal];
         let mut source = owner
