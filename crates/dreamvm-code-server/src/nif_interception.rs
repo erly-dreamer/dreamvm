@@ -44,39 +44,31 @@ pub enum FakeLoad {
     Reload,
 }
 
-/// The package version(s) an interception was validated against.
+/// The package version an interception was validated against.
 ///
 /// `provenance` is the human-readable label a `native_info` surface shows
-/// (for example `"OTP 29.0.5"`, `"hex bcrypt_elixir 3.3.2"`). `min`/`max` bound
-/// the validated version range for the drift check; today each interception is
-/// pinned to a single validated version, so `min == max`, but the range shape
-/// is what the design commits to (packages get validated across a span over
-/// time).
+/// (for example `"OTP 29.0.5"`, `"hex bcrypt_elixir 3.3.2"`). `version` is
+/// the validated version (dotted-numeric) for the exact-match drift check.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifiedAgainst {
     /// Human-readable provenance shown by introspection.
     pub provenance: &'static str,
-    /// Inclusive lower bound of the validated version range (dotted-numeric).
-    pub min: &'static str,
-    /// Inclusive upper bound of the validated version range (dotted-numeric).
-    pub max: &'static str,
+    /// Exact validated version (dotted-numeric).
+    pub version: &'static str,
 }
 
 impl VerifiedAgainst {
-    /// Whether a loaded module's `vsn` sits outside the validated range.
+    /// Whether a loaded module's `vsn` differs from the validated version.
     ///
     /// Returns `false` (no drift verdict) when `loaded_vsn` is not a
     /// dotted-numeric version, the common case, since an OTP/Elixir module
     /// with no explicit `-vsn` carries an MD5 fingerprint that cannot be
-    /// range-checked. A drift check that cannot be made is not a drift:
+    /// checked. A drift check that cannot be made is not a drift:
     /// warn-not-fail, never a false alarm.
     pub fn is_drift(&self, loaded_vsn: &str) -> bool {
         matches!(
-            (
-                cmp_dotted(loaded_vsn, self.min),
-                cmp_dotted(loaded_vsn, self.max),
-            ),
-            (Some(Ordering::Less), _) | (_, Some(Ordering::Greater))
+            cmp_dotted(loaded_vsn, self.version),
+            Some(Ordering::Less | Ordering::Greater)
         )
     }
 }
@@ -123,8 +115,7 @@ pub struct NifInterception {
 ///     functions: [ADD_BIF, RESET_BIF],
 ///     load: already_loaded,
 ///     verified: {
-///         min: "1.0.0",
-///         max: "1.0.0",
+///         version: "1.0.0",
 ///         provenance: "counter 1.0.0",
 ///     },
 /// }
@@ -143,15 +134,14 @@ macro_rules! register_nif_interception {
         functions: [$($function:path),+ $(,)?],
         load: already_loaded,
         verified: {
-            min: $min:literal,
-            max: $max:literal,
+            version: $version:literal,
             provenance: $provenance:literal $(,)?
         } $(,)?
     ) => {
         $crate::register_nif_interception!(@submit
             $package, [$($module),+], $library, [$($function),+],
             $crate::nif_interception::FakeLoad::AlreadyLoaded,
-            $min, $max, $provenance
+            $version, $provenance
         );
     };
     (
@@ -161,21 +151,20 @@ macro_rules! register_nif_interception {
         functions: [$($function:path),+ $(,)?],
         load: reload,
         verified: {
-            min: $min:literal,
-            max: $max:literal,
+            version: $version:literal,
             provenance: $provenance:literal $(,)?
         } $(,)?
     ) => {
         $crate::register_nif_interception!(@submit
             $package, [$($module),+], $library, [$($function),+],
             $crate::nif_interception::FakeLoad::Reload,
-            $min, $max, $provenance
+            $version, $provenance
         );
     };
     (@submit
         $package:literal, [$($module:literal),+], $library:literal,
         [$($function:path),+],
-        $fake_load:expr, $min:literal, $max:literal, $provenance:literal
+        $fake_load:expr, $version:literal, $provenance:literal
     ) => {
         $crate::inventory::submit! {
             $crate::nif_interception::NifInterception {
@@ -187,8 +176,7 @@ macro_rules! register_nif_interception {
                 fake_load: $fake_load,
                 verified_against: $crate::nif_interception::VerifiedAgainst {
                     provenance: $provenance,
-                    min: $min,
-                    max: $max,
+                    version: $version,
                 },
             }
         }
@@ -207,8 +195,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
-            min: "29.0.5",
-            max: "29.0.5",
+            version: "29.0.5",
         },
     },
     NifInterception {
@@ -220,8 +207,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
-            min: "29.0.5",
-            max: "29.0.5",
+            version: "29.0.5",
         },
     },
     NifInterception {
@@ -233,8 +219,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
-            min: "29.0.5",
-            max: "29.0.5",
+            version: "29.0.5",
         },
     },
     NifInterception {
@@ -246,8 +231,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
-            min: "29.0.5",
-            max: "29.0.5",
+            version: "29.0.5",
         },
     },
     NifInterception {
@@ -259,8 +243,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
             provenance: "hex bcrypt_elixir 3.3.2",
-            min: "3.3.2",
-            max: "3.3.2",
+            version: "3.3.2",
         },
     },
     NifInterception {
@@ -272,8 +255,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
             provenance: "hex argon2_elixir 4.1.3",
-            min: "4.1.3",
-            max: "4.1.3",
+            version: "4.1.3",
         },
     },
     NifInterception {
@@ -285,8 +267,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         fake_load: FakeLoad::Reload,
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
-            min: "29.0.5",
-            max: "29.0.5",
+            version: "29.0.5",
         },
     },
     // prim_net records load_nif's answer in persistent_term even though
@@ -301,8 +282,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
-            min: "29.0.5",
-            max: "29.0.5",
+            version: "29.0.5",
         },
     },
     // `prim_socket`'s `on_load/1` commits either way -- it stores the load
@@ -323,8 +303,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
-            min: "29.0.5",
-            max: "29.0.5",
+            version: "29.0.5",
         },
     },
 ];
@@ -399,8 +378,8 @@ pub struct ModuleNifInterception {
     /// Rustler compatibility owner. Generated Rustler code supplies this
     /// field; DREAM-native registrations use [`NifInterception`].
     pub native_impl: &'static str,
-    /// The package version(s) the Rustler shim consumer declared. Advisory
-    /// only for a module-keyed interception (nothing external to range-check).
+    /// The package version the Rustler shim consumer declared. Advisory
+    /// only for a module-keyed interception (nothing external to check).
     pub verified_against: VerifiedAgainst,
 }
 
@@ -933,8 +912,7 @@ mod tests {
             fake_load: FakeLoad::AlreadyLoaded,
             verified_against: VerifiedAgainst {
                 provenance: "test 1.0.0",
-                min: "1.0.0",
-                max: "1.0.0",
+                version: "1.0.0",
             },
         };
         static TWO: NifInterception = NifInterception {
@@ -946,8 +924,7 @@ mod tests {
             fake_load: FakeLoad::AlreadyLoaded,
             verified_against: VerifiedAgainst {
                 provenance: "test 1.0.0",
-                min: "1.0.0",
-                max: "1.0.0",
+                version: "1.0.0",
             },
         };
 
@@ -984,8 +961,7 @@ mod tests {
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
             provenance: "covered 1.0.0",
-            min: "1.0.0",
-            max: "1.0.0",
+            version: "1.0.0",
         },
     };
 
@@ -1045,8 +1021,7 @@ mod tests {
         native_impl: "first-shim",
         verified_against: VerifiedAgainst {
             provenance: "shim 1.0.0",
-            min: "1.0.0",
-            max: "1.0.0",
+            version: "1.0.0",
         },
     };
 
@@ -1103,24 +1078,22 @@ mod tests {
             native_impl: "missing-native",
             verified_against: VerifiedAgainst {
                 provenance: "test",
-                min: "0",
-                max: "0",
+                version: "0",
             },
         };
         assert!(!module_has_owned_native_bifs(&MISSING));
     }
 
     #[test]
-    fn drift_only_fires_outside_the_range() {
+    fn drift_only_fires_on_version_mismatch() {
         let v = VerifiedAgainst {
             provenance: "hex bcrypt_elixir 3.3.2",
-            min: "3.3.2",
-            max: "3.3.2",
+            version: "3.3.2",
         };
         assert!(v.is_drift("0.0.1"), "older vsn drifts");
         assert!(v.is_drift("3.4.0"), "newer vsn drifts");
         assert!(!v.is_drift("3.3.2"), "the validated vsn does not drift");
-        // An MD5/opaque vsn is not range-checkable -- no false alarm.
+        // An MD5/opaque vsn is not checkable -- no false alarm.
         assert!(!v.is_drift("270534...md5..."), "opaque vsn is silent");
         assert!(!v.is_drift(""), "empty vsn is silent");
     }

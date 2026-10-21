@@ -812,7 +812,7 @@ pub fn init(input: TokenStream) -> TokenStream {
         // Register the module-keyed load_nif interception (commit 3). The
         // provenance/version are the consuming crate's own -- advisory only for
         // a module-keyed entry, since there is no external `.so` ABI to
-        // range-check. Reached through the shim's `__private` re-exports so a
+        // check. Reached through the shim's `__private` re-exports so a
         // crate that depends only on `rustler` still registers it.
         ::rustler::__private::inventory::submit! {
             ::rustler::__private::code_server::nif_interception::ModuleNifInterception {
@@ -821,8 +821,7 @@ pub fn init(input: TokenStream) -> TokenStream {
                 verified_against:
                     ::rustler::__private::code_server::nif_interception::VerifiedAgainst {
                         provenance: concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")),
-                        min: env!("CARGO_PKG_VERSION"),
-                        max: env!("CARGO_PKG_VERSION"),
+                        version: env!("CARGO_PKG_VERSION"),
                     },
             }
         }

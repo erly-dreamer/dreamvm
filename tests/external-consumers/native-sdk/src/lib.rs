@@ -57,8 +57,7 @@ register_nif_interception! {
     ],
     load: already_loaded,
     verified: {
-        min: "1.0.0",
-        max: "1.0.0",
+        version: "1.0.0",
         provenance: "native-sdk consumer fixture 1.0.0",
     },
 }

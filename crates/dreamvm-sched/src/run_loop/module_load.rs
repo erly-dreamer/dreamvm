@@ -809,8 +809,7 @@ mod tests {
             native_impl: env!("CARGO_PKG_NAME"),
             verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
                 provenance: "scheduler uncommitted wrapper test",
-                min: "0.0.0",
-                max: "0.0.0",
+                version: "0.0.0",
             },
         }
     }

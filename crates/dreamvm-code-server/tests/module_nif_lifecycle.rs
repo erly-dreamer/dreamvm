@@ -54,8 +54,7 @@ dreamvm_code_server::inventory::submit! {
         native_impl: "module-nif-lifecycle-test",
         verified_against: VerifiedAgainst {
             provenance: "module NIF lifecycle test",
-            min: "0.1.0",
-            max: "0.1.0",
+            version: "0.1.0",
         },
     }
 }
@@ -66,8 +65,7 @@ dreamvm_code_server::inventory::submit! {
         native_impl: "module-nif-lifecycle-test",
         verified_against: VerifiedAgainst {
             provenance: "resource-only lifecycle test",
-            min: "0.1.0",
-            max: "0.1.0",
+            version: "0.1.0",
         },
     }
 }
@@ -87,8 +85,7 @@ dreamvm_code_server::inventory::submit! {
         native_impl: "module-nif-lifecycle-test",
         verified_against: VerifiedAgainst {
             provenance: "callback-only lifecycle test",
-            min: "0.1.0",
-            max: "0.1.0",
+            version: "0.1.0",
         },
     }
 }
@@ -116,8 +113,7 @@ dreamvm_code_server::inventory::submit! {
         native_impl: "missing-owner",
         verified_against: VerifiedAgainst {
             provenance: "module NIF lifecycle owner test",
-            min: "0.1.0",
-            max: "0.1.0",
+            version: "0.1.0",
         },
     }
 }

@@ -83,8 +83,8 @@ fn intercepted_module_load_records_collision_and_detects_drift() {
         "fixture module name must collide"
     );
 
-    // The `zstd` interception exists and its validated range excludes the
-    // source fixture's declared version. Private unit evidence covers portable
+    // The `zstd` interception exists and its validated version differs from
+    // the source fixture's declared version. Private unit evidence covers portable
     // Attr extraction itself without publishing a compatibility parser.
     let entry = by_module("zstd").expect("zstd is an intercepted package");
     assert!(

@@ -58,8 +58,7 @@ struct ModuleReport {
 struct InterceptionReport {
     load_callback: bool,
     owner_provenance: String,
-    owner_version_min: String,
-    owner_version_max: String,
+    owner_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -91,8 +90,7 @@ struct LinkedModule {
     native_impl: &'static str,
     load_callback: bool,
     owner_provenance: &'static str,
-    owner_version_min: &'static str,
-    owner_version_max: &'static str,
+    owner_version: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -138,8 +136,7 @@ fn collect_report() -> Result<Report, String> {
             )
             .is_some(),
             owner_provenance: entry.verified_against.provenance,
-            owner_version_min: entry.verified_against.min,
-            owner_version_max: entry.verified_against.max,
+            owner_version: entry.verified_against.version,
         })
         .collect();
     let resources = inventory::iter::<dreamvm_resources::NativeResourceDeclaration>
@@ -210,8 +207,7 @@ fn collect_from(
         report.interception = Some(InterceptionReport {
             load_callback: entry.load_callback,
             owner_provenance: entry.owner_provenance.to_owned(),
-            owner_version_min: entry.owner_version_min.to_owned(),
-            owner_version_max: entry.owner_version_max.to_owned(),
+            owner_version: entry.owner_version.to_owned(),
         });
     }
     for entry in nifs {
@@ -625,8 +621,7 @@ mod tests {
             native_impl: "demo-native",
             load_callback: true,
             owner_provenance: "demo-native 0.1.0",
-            owner_version_min: "0.1.0",
-            owner_version_max: "0.1.0",
+            owner_version: "0.1.0",
         }];
         let resources = vec![LinkedResource {
             module: "Elixir.Demo.Native",

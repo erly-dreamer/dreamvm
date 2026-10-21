@@ -608,8 +608,8 @@ functions. Duplicate package, module, or basename registrations fail during
 `#[bif]` functions their crate supplies for those wrapper modules; ownership,
 module, missing-function, and extra-function mismatches fail at the same point
 with the offending MFA. Committing a matching wrapper records and logs the
-interception; staging or aborting one does not. A comparable version outside
-the verified range warns but does not reject the module.
+interception; staging or aborting one does not. A comparable version differing
+from the verified version warns but does not reject the module.
 
 A wrapper's version comes from its `vsn` attribute in either shape the compiler
 produces: a charlist stored verbatim (`-vsn("1.2.3")`) or a one-element list

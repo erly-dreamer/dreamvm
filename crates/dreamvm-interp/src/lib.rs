@@ -23352,8 +23352,7 @@ dreamvm_code_server::inventory::submit! {
         native_impl: env!("CARGO_PKG_NAME"),
         verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
             provenance: "interpreter loaded-resource route test",
-            min: "0.0.0",
-            max: "0.0.0",
+            version: "0.0.0",
         },
     }
 }
@@ -23375,8 +23374,7 @@ dreamvm_code_server::inventory::submit! {
         native_impl: "mismatched-native-owner",
         verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
             provenance: "interpreter mismatched-owner route test",
-            min: "0.0.0",
-            max: "0.0.0",
+            version: "0.0.0",
         },
     }
 }
@@ -23398,8 +23396,7 @@ dreamvm_code_server::inventory::submit! {
         native_impl: env!("CARGO_PKG_NAME"),
         verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
             provenance: "interpreter cross-module resource route test",
-            min: "0.0.0",
-            max: "0.0.0",
+            version: "0.0.0",
         },
     }
 }

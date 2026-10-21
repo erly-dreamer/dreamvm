@@ -862,7 +862,7 @@ impl CodeServer {
         }
         // Drift is a real per-load signal (a drifted reload is worth re-flagging),
         // so it is not gated on first_seen -- but it only fires for a module that
-        // carries a range-checkable `-vsn`; an implicit MD5 vsn stays silent.
+        // carries a checkable `-vsn`; an implicit MD5 vsn stays silent.
         if let Some(vsn) = vsn
             && entry.verified_against.is_drift(vsn)
         {
@@ -871,8 +871,8 @@ impl CodeServer {
                 module,
                 loaded_vsn = vsn,
                 verified_against = entry.verified_against.provenance,
-                "Native NIF interception: loaded module version is outside the \
-                 verified-against range; native kernels may not match this \
+                "Native NIF interception: loaded module version differs from the \
+                 verified version; native kernels may not match this \
                  package version (warn-not-fail)"
             );
         }
