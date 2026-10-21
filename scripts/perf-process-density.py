@@ -1660,7 +1660,8 @@ def measure_population(
 
     def retain_rejected_window(
         scope: str,
-        count: int,
+        process_count: int,
+        spawned_workers: int,
         snapshot: Mapping[str, Any],
         before: Mapping[str, Any],
         after: Mapping[str, Any],
@@ -1669,7 +1670,8 @@ def measure_population(
         if failure_evidence is not None:
             failure_evidence["rejected_memory_window"] = {
                 "scope": scope,
-                "observed_worker_count": count,
+                "observed_process_count": process_count,
+                "spawned_worker_count": spawned_workers,
                 "snapshot": snapshot,
                 "host_before": before,
                 "host_after": after,
@@ -1713,6 +1715,7 @@ def measure_population(
                 retain_rejected_window(
                     "zero-worker",
                     final_count,
+                    0,
                     final_snapshot,
                     host_before,
                     host_after,
@@ -1738,6 +1741,7 @@ def measure_population(
                 retain_rejected_window(
                     "whole-child",
                     final_count,
+                    0,
                     final_snapshot,
                     host_before_child,
                     host_after,
@@ -1800,6 +1804,7 @@ def measure_population(
                 retain_rejected_window(
                     "chunk",
                     process_count,
+                    spawned,
                     next_snapshot,
                     host_before,
                     host_after,
@@ -1848,6 +1853,7 @@ def measure_population(
             retain_rejected_window(
                 "whole-child",
                 process_count,
+                target,
                 current_snapshot,
                 host_before_child,
                 progress[-1]["host_after"],

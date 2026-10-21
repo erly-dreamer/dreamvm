@@ -92,7 +92,11 @@ class PerfProcessDensityTest(unittest.TestCase):
             with self.subTest(target=target, whole_child=whole_child):
                 session = mock.Mock()
                 session.process.pid = 123
-                session.wait_for_progress.side_effect = [(0, 1), (0, 1), (target, 2)]
+                baseline_count = 13
+                session.wait_for_progress.side_effect = [
+                    (baseline_count, 1), (baseline_count, 1),
+                    (baseline_count + target, 2),
+                ]
                 snapshot = {
                     "proc": {"status": {"VmSize": 100, "VmSwap": 0}},
                     "metrics_kib": metrics(100),
@@ -182,7 +186,11 @@ class PerfProcessDensityTest(unittest.TestCase):
                         if target == 0
                         else "chunk",
                     )
-                    self.assertEqual(evidence["observed_worker_count"], target)
+                    self.assertEqual(
+                        evidence["observed_process_count"], baseline_count + target
+                    )
+                    self.assertEqual(evidence["spawned_worker_count"], target)
+                    self.assertNotIn("observed_worker_count", evidence)
                     self.assertEqual(evidence["snapshot"], snapshot)
                     self.assertEqual(
                         evidence["host_before"], hosts[2 if whole_child else 3]
