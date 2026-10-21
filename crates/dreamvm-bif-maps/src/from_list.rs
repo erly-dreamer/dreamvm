@@ -413,10 +413,8 @@ impl YieldingBifContinuation for Construction {
                     } else if self.left == self.left_end {
                         false
                     } else {
-                        let order = context.roots_total_cmp(
-                            self.rows[self.left].key,
-                            self.rows[self.right].key,
-                        )?;
+                        let order = context
+                            .roots_total_cmp(self.rows[self.left].key, self.rows[self.right].key)?;
                         // Stable equality preserves source ordinal order, so
                         // adjacent deduplication still selects the last value.
                         order != Ordering::Greater

@@ -16,7 +16,7 @@
 %% filter/2, filtermap/2, map/2, fold/3, foreach/2, with/2, without/2) and the
 %% erts map BIFs for the native surface.
 -module(maps_advanced_diff).
--export([run/0, iterator_contract/0]).
+-export([run/0, iterator_contract/0, constructor_nested_hybrid/0]).
 
 -define(M3, #{1 => 10, 2 => 20, 3 => 30}).
 
@@ -51,28 +51,7 @@ run() ->
                  maps:get({key, 60}, Merged) =:= {right, [60]}
          end},
         %% Nested Hybrid map keys exercise the shared constructor comparator.
-        {constructor_nested_hybrid,
-         begin
-             Base = lists:foldl(fun(I, M) -> maps:put(I, I, M) end,
-                                #{}, lists:seq(1, 40)),
-             Keys = [#{base => Base, changed => maps:put(17, {I, I}, Base)}
-                     || I <- lists:reverse(lists:seq(1, 256))],
-             Pairs = [{K, first} || K <- Keys] ++
-                     [{1, integer}, {1.0, float}] ++
-                     [{K, last} || K <- Keys],
-             Built = maps:from_list(Pairs),
-             Common = maps:from_keys(Keys ++ [1, 1.0] ++ Keys, common),
-             Right = maps:from_list([{K, right} || K <- lists:reverse(Keys)] ++
-                                    [{1.0, right_float}]),
-             Merged = maps:merge(Built, Right),
-             maps:size(Built) =:= 258 andalso maps:size(Common) =:= 258 andalso
-                 maps:size(Merged) =:= 258 andalso
-                 maps:get(1, Merged) =:= integer andalso
-                 maps:get(1.0, Merged) =:= right_float andalso
-                 lists:all(fun(K) -> maps:get(K, Built) =:= last andalso
-                                    maps:get(K, Common) =:= common andalso
-                                    maps:get(K, Merged) =:= right end, Keys)
-         end},
+        {constructor_nested_hybrid, constructor_nested_hybrid()},
         %% --- groups_from_list/2: group by key fun ----------------------------
         {g2_even_odd,
          norm(maps:groups_from_list(fun(X) -> X rem 2 end, [1, 2, 3, 4, 5, 6, 7]))},
@@ -252,3 +231,24 @@ consume_associations(I) ->
 finish_map_list([Path, M | Acc]) when is_integer(Path), is_map(M) ->
     finish_map_list(erts_internal:map_next(Path, M, Acc));
 finish_map_list(Acc) -> Acc.
+
+constructor_nested_hybrid() ->
+    Base = lists:foldl(fun(I, M) -> maps:put(I, I, M) end,
+                       #{}, lists:seq(1, 40)),
+    Keys = [#{base => Base, changed => maps:put(17, {I, I}, Base)}
+            || I <- lists:reverse(lists:seq(1, 256))],
+    Pairs = [{K, first} || K <- Keys] ++
+            [{1, integer}, {1.0, float}] ++
+            [{K, last} || K <- Keys],
+    Built = maps:from_list(Pairs),
+    Common = maps:from_keys(Keys ++ [1, 1.0] ++ Keys, common),
+    Right = maps:from_list([{K, right} || K <- lists:reverse(Keys)] ++
+                           [{1.0, right_float}]),
+    Merged = maps:merge(Built, Right),
+    maps:size(Built) =:= 258 andalso maps:size(Common) =:= 258 andalso
+        maps:size(Merged) =:= 258 andalso
+        maps:get(1, Merged) =:= integer andalso
+        maps:get(1.0, Merged) =:= right_float andalso
+        lists:all(fun(K) -> maps:get(K, Built) =:= last andalso
+                           maps:get(K, Common) =:= common andalso
+                           maps:get(K, Merged) =:= right end, Keys).
