@@ -620,7 +620,7 @@ impl PreparedMachineChild {
             .ok_or(())?;
         if self.receipt.entered != 1
             || self.receipt.view != Arc::as_ptr(&continuation.binding.binding) as usize
-            || !matches!(self.receipt.status, 1..=4)
+            || !matches!(self.receipt.status, 1..=3)
             || scratch.metadata[1] != self.site.observed_epoch()
         {
             return Err(());
@@ -630,19 +630,10 @@ impl PreparedMachineChild {
         if parent_count > scratch.capacity {
             return Err(());
         }
-        let (source, frame_words) = if self.receipt.status == 4 {
-            if scratch.metadata[2] != 0 || parent_count != 0 {
-                return Err(());
-            }
-            (self.site.child_entry_source(), 0)
-        } else {
-            let site = packet
-                .sites()
-                .iter()
-                .find(|site| site.source().offset.index() as u64 + 1 == scratch.metadata[2])
-                .ok_or(())?;
-            (site.source(), site.frame_words())
-        };
+        let site = packet.sites().iter()
+            .find(|site| site.source().offset.index() as u64 + 1 == scratch.metadata[2])
+            .ok_or(())?;
+        let (source, frame_words) = (site.source(), site.frame_words());
         Ok(dreamvm_interp::NativeIntegerBankResume {
             source,
             frame_words,
@@ -1239,7 +1230,10 @@ impl SelectedNativeContinuation for Continuation {
                     let prepared = self.external.take().expect("preadmitted incident caller seat");
                     scope.park_ready_native_caller(prepared.park(self));
                     return SelectedNativeScopedRunResult::new(
-                        SelectedNativeOutcome::ProtocolFailure { displaced: None },
+                        SelectedNativeOutcome::FrameworkPanic {
+                            payload: Box::new("entered native child publication is invalid"),
+                            displaced: None,
+                        },
                         Some(continuation),
                     );
                 }
@@ -1248,12 +1242,6 @@ impl SelectedNativeContinuation for Continuation {
                     .take()
                     .expect("preadmitted entered caller attachment");
                 scope.park_ready_native_caller(prepared.park(self));
-                if status == 4 {
-                    return SelectedNativeScopedRunResult::new(
-                        SelectedNativeOutcome::ContinueBytecode,
-                        Some(continuation),
-                    );
-                }
                 self = continuation;
                 continue;
             }

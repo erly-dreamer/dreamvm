@@ -376,10 +376,6 @@ impl NativeMachineChildSite {
     pub fn observed_epoch(&self) -> u64 {
         self.commit.observed
     }
-    /// Exact already-admitted child entry for an unchanged fresh refusal.
-    pub fn child_entry_source(&self) -> InstructionSource {
-        self.commit.source
-    }
     /// Original selected instruction charge, paid by generated admission once.
     pub fn debit(&self) -> u32 {
         self.debit
@@ -3018,7 +3014,7 @@ impl Dispatcher<'_, '_> {
             || stopped.reductions != self.process.fcalls
             || stopped.observed_epoch != site.commit.observed
             || child_packet.has_external_calls()
-            || !(1..=4).contains(&status)
+            || !(1..=3).contains(&status)
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
@@ -3056,30 +3052,14 @@ impl Dispatcher<'_, '_> {
                 .as_ref()
                 .and_then(|attachment| attachment.bank.as_ref())
                 .is_none_or(|bank| {
-                    bank.parents.len() != child_capacity || bank.frozen != (status != 4)
+                    bank.parents.len() != child_capacity || !bank.frozen
                 })
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        let child_site = if status == 4 {
-            if stopped.source != site.commit.source
-                || stopped.frame_words != 0
-                || stopped.parent_count != 0
-            {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            }
-            None
-        } else {
-            Some(
-                child_packet
-                    .verify_current_frame(
-                        stopped.source,
-                        INTEGER_RUNNING_X_WORDS,
-                        INTEGER_CURRENT_Y_WORDS,
-                    )
-                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
-            )
-        };
+        let child_site = child_packet.verify_current_frame(
+            stopped.source, INTEGER_RUNNING_X_WORDS, INTEGER_CURRENT_Y_WORDS,
+        ).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
         let child_words = self
             .process
             .stack_words
@@ -3092,7 +3072,7 @@ impl Dispatcher<'_, '_> {
             .and_then(|words| words.checked_add(usize::from(stopped.frame_words)))
             .and_then(|words| {
                 words.checked_add(usize::from(
-                    child_site.is_some_and(|site| site.frame_open()),
+                    child_site.frame_open(),
                 ))
             })
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
@@ -3140,28 +3120,6 @@ impl Dispatcher<'_, '_> {
         self.slot_steps = child.slot_steps;
         self.process.gates.clear_paid_call_source();
         self.commit_native_local_call_entry(child, site.commit);
-        if status == 4 {
-            // The child's public entry refused before changing its bank. Its
-            // CallExt is already paid; ordinary bytecode starts at that child.
-            let bank = self
-                .process
-                .native_local_call
-                .bank
-                .as_mut()
-                .expect("actual refused child bank");
-            self.process.x_regs.fill(self.process.nil_word);
-            self.process.x_regs[..child.arity as usize]
-                .copy_from_slice(&bank.x[..child.arity as usize]);
-            bank.x.fill(self.process.nil_word);
-            bank.y
-                .fill(dreamvm_term::execution_word_proof().non_value());
-            bank.live_x = 0;
-            bank.live_y = 0;
-            bank.frozen = false;
-            self.process.native_local_call.active = None;
-            self.process.record_gc_live(child.arity);
-        } else {
-            let child_site = child_site.expect("stopped child source is certified");
             let state = self
                 .process
                 .native_local_call
@@ -3176,7 +3134,6 @@ impl Dispatcher<'_, '_> {
             state.paid = child_site.debit().paid_reductions();
             self.process.ip = stopped.source.offset.index();
             self.process.stack_words = child_words;
-        }
         self.process.gates.note_native_state();
         Ok(())
     }
@@ -4653,22 +4610,13 @@ impl NativeLocalCallLoan<'_, '_> {
             || stopped.reductions != caller_frame.reductions
             || stopped.source.function.module != child.owner.module().semantic_identity()
             || stopped.parent_count > child_capacity
-            || !(1..=4).contains(&status)
+            || !(1..=3).contains(&status)
             || child_packet.has_external_calls()
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         let mut live_x = 0u8;
         let mut live_y = 0u8;
-        if status == 4 {
-            if stopped.source != site.commit.source
-                || stopped.parent_count != 0
-                || stopped.frame_words != 0
-            {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            }
-            live_x = (1u8 << child.arity) - 1;
-        } else {
             let current = child_packet
                 .verify_current_frame(
                     stopped.source,
@@ -4694,7 +4642,6 @@ impl NativeLocalCallLoan<'_, '_> {
                     _ => return Err(NativeLocalCallEntryRefusal::Publication),
                 }
             }
-        }
         let bank = self
             .process
             .native_local_call
@@ -4768,7 +4715,7 @@ impl NativeLocalCallLoan<'_, '_> {
         }
         bank.live_x = live_x;
         bank.live_y = live_y;
-        bank.frozen = status != 4;
+        bank.frozen = true;
         let successor = caller_packet
             .verify_current_frame(
                 site.successor,
