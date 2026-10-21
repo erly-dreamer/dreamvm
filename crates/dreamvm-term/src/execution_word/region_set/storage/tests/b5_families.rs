@@ -2548,8 +2548,14 @@ fn b5_miri_hamt_alias_fault_commit_and_fragment_teardown_are_exact() {
 fn b5_empty_owner_is_header_only_and_terminalizes_once() {
     let domain = Domain::new();
 
-    assert_eq!(size_of::<RegionSetOwner>(), 8);
-    assert_eq!(align_of::<RegionSetOwner>(), 8);
+    assert_eq!(
+        size_of::<RegionSetOwner>(),
+        size_of::<Option<ControlBox<RegionSetCore, OriginAllocator>>>()
+    );
+    assert_eq!(
+        align_of::<RegionSetOwner>(),
+        align_of::<Option<ControlBox<RegionSetCore, OriginAllocator>>>()
+    );
     reset_test_lifecycle();
     let owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
     assert!(owner.is_empty().unwrap());
