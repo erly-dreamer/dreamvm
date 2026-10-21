@@ -2415,7 +2415,7 @@ impl PreparedTermBuildPlan {
                 _ => continue,
             };
             rows.sort_unstable_by_key(|row| match values[row.name] {
-                PreparedTermBuildValue::Inline(word) => word.raw(),
+                PreparedTermBuildValue::Inline(word) => (word.raw(), row.original),
                 _ => unreachable!("record field atoms resolve to inline atom words"),
             });
             if let PreparedTermBuildValue::Node(definition) = values[definition] {

@@ -2013,7 +2013,9 @@ where
                 let mut fields = Vec::new();
                 Self::reserve_vec(&mut fields, record.fields.len())?;
                 fields.extend(0..record.fields.len());
-                fields.sort_unstable_by_key(|index| self.atoms[&record.fields[*index].0].index());
+                fields.sort_unstable_by_key(|index| {
+                    (self.atoms[&record.fields[*index].0].index(), *index)
+                });
                 let mut order = Vec::new();
                 Self::reserve_vec(&mut order, fields.len())?;
                 order.resize(fields.len(), 0);
@@ -3186,7 +3188,7 @@ impl SchedulerTermLease {
         .map_err(|_| ModuleLiteralActivationRejection::Allocation)?;
         let mut sorted = empty_exact_vec(count)?;
         sorted.extend(0..count);
-        sorted.sort_unstable_by_key(|index| fields[*index].index());
+        sorted.sort_unstable_by_key(|index| (fields[*index].index(), *index));
         let mut order = empty_exact_vec(count)?;
         order.resize(count, EtfTerm::Integer(0));
         for (physical, original) in sorted.iter().copied().enumerate() {
@@ -3294,7 +3296,8 @@ mod tests {
             visited,
             [
                 Atom::known("literal_record_module"),
-                Atom::known("literal_record_name")
+                Atom::known("literal_record_name"),
+                Atom::known("false")
             ]
         );
         assert_eq!(lease.fragment_lifecycle_snapshot_for_test(), before);
@@ -3311,6 +3314,7 @@ mod tests {
         let mut expected = vec![
             Atom::known("literal_record_module"),
             Atom::known("literal_record_name"),
+            Atom::known("false"),
         ];
         expected.extend(
             (0..16)

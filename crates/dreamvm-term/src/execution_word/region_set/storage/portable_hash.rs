@@ -1638,9 +1638,12 @@ impl RegionSetOwner {
                         work_charged
                     );
                     let child = record
-                        .children
-                        .slots
-                        .get(field_index)
+                        .values()
+                        .get(
+                            definition
+                                .value_index(field_index)
+                                .ok_or(RegionSetPortableHashRejection::Projection)?,
+                        )
                         .copied()
                         .ok_or(RegionSetPortableHashRejection::Projection)?;
                     let child_index = session.descendants.len();

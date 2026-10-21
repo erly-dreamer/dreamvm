@@ -338,6 +338,58 @@ fn native_record_term_build_publishes_metadata_and_fields_together() {
     owner.close();
 }
 
+fn native_record_definition_graph_words(field_count: usize) -> u64 {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let module = builder.atom(Atom::known("record_geometry_module"))?;
+        let name = builder.atom(Atom::known("record_geometry_name"))?;
+        let mut fields = Vec::new();
+        for index in 0..field_count {
+            let key = builder.atom(Atom::known(&format!("record_geometry_field_{index}")))?;
+            let value = builder.small(index as i64)?;
+            fields.push((key, value));
+        }
+        let record = builder.native_record(module, name, false, &fields)?;
+        builder.select_result(record)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let words = owner
+        .with_term_ref(&domain.lease, root, |term| term.shared_copy_words())
+        .unwrap()
+        .unwrap();
+    owner.close();
+    words
+}
+
+#[test]
+fn native_record_nonempty_definition_graph_matches_otp_geometry() {
+    // OTP instance n+2, definition n+6, and nonempty order tuple n+1.
+    assert_eq!(native_record_definition_graph_words(1), 12);
+    assert_eq!(native_record_definition_graph_words(3), 18);
+}
+
+#[test]
+fn native_record_empty_definition_graph_requires_canonical_empty_order() {
+    // OTP uses its canonical zero-word empty tuple for field order.
+    // Keep this oracle at eight until the common tuple producer supports it.
+    assert_eq!(native_record_definition_graph_words(0), 8);
+}
+
 #[test]
 fn fitting_float_term_tail_preserves_aliases_and_capacity_miss() {
     let domain = Domain::new();

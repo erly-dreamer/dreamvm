@@ -3416,11 +3416,11 @@ fn native_record_exact_boxes_are_named_failure_atomic_sites() {
         transit,
         FragmentHeapCopyFaultPoint::AfterImportedNativeRecordChild {
             record: 2,
-            child: 1,
+            child: 2,
         },
     ) {
         Ok(success) => success,
-        Err(_) => panic!("an empty record has no child rewrite seam"),
+        Err(_) => panic!("an empty record has no field child rewrite seam"),
     };
     assert_eq!(success.exported_roots.len(), 4);
     success.owner.close();
@@ -4875,8 +4875,8 @@ fn fragment_heap_copy_plans_deep_native_record_chains_iteratively() {
             ResidentDescriptorView::NativeRecord(descriptor) => descriptor,
             _ => panic!("NativeRecord chain entry {index} changed kind"),
         };
-        assert_eq!(descriptor.children.slots.len(), 1);
-        word = descriptor.children.slots[0];
+        assert_eq!(descriptor.children.slots.len(), 2);
+        word = descriptor.values()[0];
     }
     assert_eq!(word, ExecutionWord::nil());
     collected.owner.close();
