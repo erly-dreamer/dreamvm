@@ -338,7 +338,7 @@ fn native_record_term_build_publishes_metadata_and_fields_together() {
     owner.close();
 }
 
-fn native_record_definition_graph_words(field_count: usize) -> u64 {
+fn native_record_definition_graph_words(field_count: usize) -> (u64, usize) {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -372,22 +372,24 @@ fn native_record_definition_graph_words(field_count: usize) -> u64 {
         .with_term_ref(&domain.lease, root, |term| term.shared_copy_words())
         .unwrap()
         .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    let physical_words = source.descriptor.young_len + source.descriptor.old_len + field_count + 2;
     owner.close();
-    words
+    (words, physical_words)
 }
 
 #[test]
 fn native_record_nonempty_definition_graph_matches_otp_geometry() {
     // OTP instance n+2, definition n+6, and nonempty order tuple n+1.
-    assert_eq!(native_record_definition_graph_words(1), 12);
-    assert_eq!(native_record_definition_graph_words(3), 18);
+    assert_eq!(native_record_definition_graph_words(1), (12, 12));
+    assert_eq!(native_record_definition_graph_words(3), (18, 18));
 }
 
 #[test]
 fn native_record_empty_definition_graph_requires_canonical_empty_order() {
     // OTP uses its canonical zero-word empty tuple for field order.
     // Keep this oracle at eight until the common tuple producer supports it.
-    assert_eq!(native_record_definition_graph_words(0), 8);
+    assert_eq!(native_record_definition_graph_words(0), (8, 8));
 }
 
 #[test]
