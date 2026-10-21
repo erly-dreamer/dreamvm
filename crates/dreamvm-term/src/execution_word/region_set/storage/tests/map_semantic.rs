@@ -2328,19 +2328,35 @@ fn check_nested_shared_hybrid_detach(child_first: bool, collect: bool) {
     owner.close();
 }
 
-fn rooted_hash_for_detach_test(owner: &RegionSetOwner, domain: &Domain, root: ExecutionWord) -> u64 {
-    let qualification = domain.lease.activate_module_literal_image(
-        &[ModuleLiteralInput::etf(&EtfTerm::Nil)], module_literal_activation_identity(),
-        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
-    ).unwrap();
+fn rooted_hash_for_detach_test(
+    owner: &RegionSetOwner,
+    domain: &Domain,
+    root: ExecutionWord,
+) -> u64 {
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
     let capability = qualification.lexical_semantic_capability();
     let mut roots = vec![root];
     let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
     loop {
-        match owner.start_or_resume_map_update_rooted_hash(
-            &domain.lease, 83, 0, PreparedMapUpdateResidentRootSet::new(&roots, &[]),
-            &mut workspace, &capability, 64,
-        ).unwrap() {
+        match owner
+            .start_or_resume_map_update_rooted_hash(
+                &domain.lease,
+                83,
+                0,
+                PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                &mut workspace,
+                &capability,
+                64,
+            )
+            .unwrap()
+        {
             PreparedMapUpdateCandidateSemanticProgress::Pending { .. } => {}
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. } => {
                 workspace.try_reserve_pending_hash_capacity().unwrap();
@@ -2349,21 +2365,37 @@ fn rooted_hash_for_detach_test(owner: &RegionSetOwner, domain: &Domain, root: Ex
                 workspace.try_reserve_pending_binding_capacity().unwrap();
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity { .. } => {
-                workspace.try_reserve_pending_resident_identity_capacity().unwrap();
+                workspace
+                    .try_reserve_pending_resident_identity_capacity()
+                    .unwrap();
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. } => {
-                workspace.try_reserve_pending_hybrid_schedule_capacity().unwrap();
+                workspace
+                    .try_reserve_pending_hybrid_schedule_capacity()
+                    .unwrap();
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { need, .. } => {
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                need, ..
+            } => {
                 let mut child = ExecutionWord::nil();
-                owner.fulfill_map_update_resident_semantic_root(
-                    &domain.lease, roots[need.source_role()], 83, need.source_role(), &need, &mut child,
-                ).unwrap();
+                owner
+                    .fulfill_map_update_resident_semantic_root(
+                        &domain.lease,
+                        roots[need.source_role()],
+                        83,
+                        need.source_role(),
+                        &need,
+                        &mut child,
+                    )
+                    .unwrap();
                 let role = roots.len();
                 roots.push(child);
                 workspace.bind_resident_semantic_root(&need, role).unwrap();
             }
-            PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot { duplicate_role, .. } => {
+            PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                duplicate_role,
+                ..
+            } => {
                 assert_eq!(duplicate_role + 1, roots.len());
                 roots.pop();
             }
@@ -2461,7 +2493,7 @@ fn detached_head_reuses_resident_literal_after_graft_discovery() {
                 plan,
             )
             .unwrap();
-        let parent = shell.rewritten_existing_roots.as_ref().unwrap()[0];
+        let parent = shell.rewritten_existing_roots.as_ref().map_or(parent, |roots| roots[0]);
         let (roots, parent_index, shell_index) = if child_first {
             (vec![shell.exported_root, parent], 1, 0)
         } else {

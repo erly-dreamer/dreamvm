@@ -901,16 +901,35 @@ fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
         }
     }
 
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let inspected = owner.detach_fragment_root_batch(&domain.lease, &roots).unwrap();
+    let transit = receiver.prepare_fragment_heap_copy_transit(&domain.lease, inspected.fragment).unwrap();
+    let (destination, _) = receiver.begin_fragment_heap_copy(&domain.lease).unwrap();
+    let inspected = transit.into_heap_copy_source(&destination).ok().unwrap();
+    {
+        let head = inspected.detached_map_head(inspected.resolve_root(0).unwrap()).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(head, &store));
+        let physical_identity = |map: &PersistentMapStore| map.physical_events()
+            .filter_map(|event| event.allocation_identity()).collect::<Vec<_>>();
+        assert_eq!(physical_identity(head), physical_identity(&store),
+            "the certified detached head shares the original physical kernel");
+        assert_eq!(head.observe().unwrap(), store_before);
+        assert_eq!(head.external_lease_census().unwrap(), census_before);
+        assert!(fragment_probe.upgrade().is_some());
+    }
+    assert!(!inspected.retire_contained());
     let detached = owner
         .detach_fragment_root_batch(&domain.lease, &roots)
         .unwrap();
-    assert_eq!(Arc::strong_count(&store), 4,
-        "the fresh head wrapper shares the kernel without retaining its old Store wrapper");
+    assert_eq!(
+        Arc::strong_count(&store),
+        4,
+        "the fresh head wrapper shares the kernel without retaining its old Store wrapper"
+    );
     assert!(fragment_probe.upgrade().is_some());
     owner.close();
     assert_eq!(Arc::strong_count(&store), 1);
 
-    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let received = receiver
         .install_fragment_root_batch(
             &domain.lease,
@@ -928,22 +947,47 @@ fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
         ))
         .unwrap();
     assert!(!Arc::ptr_eq(&descriptor.store, &store));
-    let physical_identity = |map: &PersistentMapStore| map.physical_events()
-        .filter_map(|event| event.allocation_identity()).collect::<Vec<_>>();
-    assert_eq!(physical_identity(&descriptor.store), physical_identity(&store),
-        "the qualified fresh head keeps the original physical HAMT kernel");
-    assert_eq!(descriptor.store.observe().unwrap(), store_before);
-    assert_eq!(
-        descriptor.store.external_lease_census().unwrap(),
-        census_before
-    );
+    assert!(descriptor.store.is_empty(), "the current large-map copy has only resident origins");
+    assert_eq!(descriptor.origins.len(), 129);
+    let copied_pairs = {
+        let source = LiveB5Source::open(&receiver).unwrap();
+        descriptor.origins.entries().map(|entry| {
+            let word = |token, role| {
+                let qualified = source.qualify_resident_map_origin(
+                    descriptor, token, role, RelocationWordLocation::Root(0),
+                ).unwrap();
+                qualified.descriptor.child(qualified.offset).unwrap()
+            };
+            (word(*entry.key(), ResidentMapOriginRole::Key),
+             word(*entry.value(), ResidentMapOriginRole::Value))
+        }).collect::<Vec<_>>()
+    };
+    for value in 0_i64..128 {
+        assert!(copied_pairs.contains(&(ExecutionWord::small(value).unwrap(),
+            ExecutionWord::small(value + 1000).unwrap())));
+    }
+    let (compound_key, nested_value) = copied_pairs.iter().copied()
+        .find(|(key, _)| !matches!(key.decode().unwrap(), DecodedExecutionWord::Small(_))).unwrap();
+    receiver.with_term_ref(&domain.lease, compound_key, |term| {
+        assert_eq!(term.tuple_arity().unwrap(), Some(3));
+        for (index, value) in [211, 223, 227].into_iter().enumerate() {
+            assert_eq!(term.tuple_element_word(index).unwrap(), Some(ExecutionWord::small(value).unwrap()));
+        }
+    }).unwrap();
+    let ResidentDescriptorView::FlatMap(nested) = receiver.project_descriptor(
+        root_descriptor_reference(&receiver, nested_value),
+    ).unwrap() else { panic!("the copied nested one-pair map is FlatMap"); };
+    assert_eq!(nested.children.slots.as_ref(),
+        [ExecutionWord::small(5).unwrap(), ExecutionWord::small(7).unwrap()]);
     assert_eq!(Arc::strong_count(&store), 1);
-    assert_eq!(Arc::strong_count(&nested_store), 3);
+    assert_eq!(Arc::strong_count(&nested_store), 2);
     let original_wrapper = Arc::downgrade(&store);
     drop(store);
     assert!(original_wrapper.upgrade().is_none());
-    assert!(fragment_probe.upgrade().is_some(),
-        "the receiver kernel retains its qualified Fragment payload after the original wrapper retires");
+    assert!(
+        fragment_probe.upgrade().is_none(),
+        "canonical receiver rows no longer need the original Fragment backing"
+    );
     receiver.close();
     assert_eq!(Arc::strong_count(&nested_store), 1);
     assert!(fragment_probe.upgrade().is_none());
