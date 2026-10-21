@@ -1972,7 +1972,7 @@ fn execute(
     if status == 4 {
         #[cfg(feature = "integer-machine-child-jit")]
         if scratch.metadata[2] == u64::MAX {
-            return Err(());
+            return Ok(NativeExit::PrivateInvariant);
         }
         // Ordinary input refusal leaves all original words and scalars
         // unchanged. Candidate late defensive failures carry the impossible
