@@ -1,8 +1,7 @@
 //! Term-free owned BER document used by the BER BIF renderer.
 //!
-//! This module is public only so same-layer workspace consumers can share the
-//! exact BER acceptance and source-boundary authority. It is hidden from the
-//! generated public documentation and is not a raw `Term` construction API.
+//! Internal representation used by `decode_ber_tlv` to parse BER TLV bytes
+//! into an intermediate node tree before term construction.
 
 use std::ops::Range;
 
@@ -21,7 +20,7 @@ const MAX_DEPTH: usize = 511;
 /// subtrees. Bytes after the first complete root are retained as the document's
 /// rest range, matching `asn1rt_nif:decode_ber_tlv/1`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BerDocument {
+pub(crate) struct BerDocument {
     source: Vec<u8>,
     nodes: Vec<BerNode>,
     root: BerNodeId,
@@ -35,7 +34,7 @@ impl BerDocument {
     /// used by DREAM's `asn1rt_nif:decode_ber_tlv/1` BIF. The parser uses an
     /// explicit heap-backed frame stack, so constructed nesting does not use
     /// the Rust call stack.
-    pub fn decode(source: Vec<u8>) -> Result<Self, BerDecodeFailure> {
+    pub(crate) fn decode(source: Vec<u8>) -> Result<Self, BerDecodeFailure> {
         let (nodes, root, rest_range) = {
             let mut parser = Parser::new(&source);
             let root = parser.parse_one()?;
@@ -50,19 +49,9 @@ impl BerDocument {
         })
     }
 
-    /// Return the complete retained source bytes.
-    pub fn source(&self) -> &[u8] {
-        &self.source
-    }
-
     /// Return the root node ID.
-    pub fn root(&self) -> BerNodeId {
+    pub(crate) fn root(&self) -> BerNodeId {
         self.root
-    }
-
-    /// Resolve a node ID owned by this document.
-    pub fn node(&self, id: BerNodeId) -> Option<&BerNode> {
-        self.nodes.get(id.0)
     }
 
     /// Iterate over nodes in source preorder for the immediate BIF renderer.
@@ -76,13 +65,8 @@ impl BerDocument {
     }
 
     /// Return the source bytes after the decoded root element.
-    pub fn rest(&self) -> &[u8] {
+    pub(crate) fn rest(&self) -> &[u8] {
         &self.source[self.rest_range.clone()]
-    }
-
-    /// Return the source range after the decoded root element.
-    pub fn rest_range(&self) -> Range<usize> {
-        self.rest_range.clone()
     }
 
     /// Return a node's content bytes.
@@ -90,15 +74,15 @@ impl BerDocument {
     /// For a constructed indefinite element this excludes its end-of-contents
     /// marker. For a constructed definite element it is the complete encoded
     /// child sequence. Primitive nodes return their payload bytes.
-    pub fn content(&self, id: BerNodeId) -> Option<&[u8]> {
-        let node = self.node(id)?;
+    pub(crate) fn content(&self, id: BerNodeId) -> Option<&[u8]> {
+        let node = self.nodes.get(id.0)?;
         Some(&self.source[node.content_range.clone()])
     }
 }
 
 /// An opaque node ID qualified by its owning [`BerDocument`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct BerNodeId(usize);
+pub(crate) struct BerNodeId(usize);
 
 impl BerNodeId {
     pub(crate) fn index(self) -> usize {
@@ -106,147 +90,43 @@ impl BerNodeId {
     }
 }
 
-/// ASN.1 tag class.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BerTagClass {
-    /// Universal tag class.
-    Universal,
-    /// Application tag class.
-    Application,
-    /// Context-specific tag class.
-    ContextSpecific,
-    /// Private tag class.
-    Private,
-}
-
-impl BerTagClass {
-    pub(crate) fn otp_class_bits(self) -> u32 {
-        match self {
-            Self::Universal => 0,
-            Self::Application => 1 << 16,
-            Self::ContextSpecific => 2 << 16,
-            Self::Private => 3 << 16,
-        }
-    }
-}
-
 /// Primitive or constructed tag form.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BerForm {
+pub(crate) enum BerForm {
     /// The content is an uninterpreted byte string.
     Primitive,
     /// The content is an ordered sequence of nested BER elements.
     Constructed,
 }
 
-/// Physical tag-number encoding used by the source.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BerTagEncoding {
-    /// The tag number is carried in the first tag octet.
-    Short,
-    /// The tag number uses subsequent base-128 octets.
-    Long {
-        /// Number of tag-number octets after the first tag octet.
-        octets: usize,
-    },
-}
-
-/// Physical length encoding used by the source.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BerLengthEncoding {
-    /// Definite length carried in the first length octet.
-    Short,
-    /// Definite length carried in subsequent big-endian octets.
-    Long {
-        /// Number of length octets after the first length octet.
-        octets: usize,
-    },
-    /// Constructed indefinite length terminated by end-of-contents.
-    Indefinite,
-}
-
 /// One BER element in an owned [`BerDocument`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BerNode {
-    class: BerTagClass,
-    number: u32,
+pub(crate) struct BerNode {
+    otp_tag_uint: u32,
     form: BerForm,
-    tag_encoding: BerTagEncoding,
-    length_encoding: BerLengthEncoding,
-    tag_range: Range<usize>,
-    length_range: Range<usize>,
     content_range: Range<usize>,
-    source_range: Range<usize>,
-    end_of_contents_range: Option<Range<usize>>,
     children: Vec<BerNodeId>,
 }
 
 impl BerNode {
-    /// Return the tag class.
-    pub fn class(&self) -> BerTagClass {
-        self.class
-    }
-
-    /// Return the decoded tag number without class or form bits.
-    pub fn number(&self) -> u32 {
-        self.number
-    }
-
     /// Return the primitive or constructed form.
-    pub fn form(&self) -> BerForm {
+    pub(crate) fn form(&self) -> BerForm {
         self.form
     }
 
-    /// Return the physical tag-number encoding.
-    pub fn tag_encoding(&self) -> BerTagEncoding {
-        self.tag_encoding
-    }
-
-    /// Return the physical length encoding.
-    pub fn length_encoding(&self) -> BerLengthEncoding {
-        self.length_encoding
-    }
-
-    /// Return the tag field's source range.
-    pub fn tag_range(&self) -> Range<usize> {
-        self.tag_range.clone()
-    }
-
-    /// Return the length field's source range.
-    pub fn length_range(&self) -> Range<usize> {
-        self.length_range.clone()
-    }
-
-    /// Return the content field's source range.
-    pub fn content_range(&self) -> Range<usize> {
-        self.content_range.clone()
-    }
-
-    /// Return the complete element's source range.
-    ///
-    /// An indefinite element's range includes its end-of-contents marker.
-    pub fn source_range(&self) -> Range<usize> {
-        self.source_range.clone()
-    }
-
-    /// Return the end-of-contents source range for an indefinite element.
-    pub fn end_of_contents_range(&self) -> Option<Range<usize>> {
-        self.end_of_contents_range.clone()
-    }
-
     /// Return ordered direct child IDs.
-    pub fn children(&self) -> &[BerNodeId] {
+    pub(crate) fn children(&self) -> &[BerNodeId] {
         &self.children
     }
 
     pub(crate) fn otp_tag_uint(&self) -> u32 {
-        self.class.otp_class_bits() | self.number
+        self.otp_tag_uint
     }
 }
 
 /// OTP-compatible BER decode failure reason.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BerFailureReason {
+pub(crate) enum BerFailureReason {
     /// The tag field is invalid.
     InvalidTag,
     /// The length field or indefinite boundary is invalid.
@@ -270,19 +150,19 @@ impl BerFailureReason {
 
 /// A BER failure with the exact cursor position reported by the BIF parser.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BerDecodeFailure {
+pub(crate) struct BerDecodeFailure {
     reason: BerFailureReason,
     position: usize,
 }
 
 impl BerDecodeFailure {
     /// Return the failure reason.
-    pub fn reason(self) -> BerFailureReason {
+    pub(crate) fn reason(self) -> BerFailureReason {
         self.reason
     }
 
     /// Return the byte cursor at which the failure was detected.
-    pub fn position(self) -> usize {
+    pub(crate) fn position(self) -> usize {
         self.position
     }
 
@@ -379,8 +259,6 @@ impl<'a> Parser<'a> {
                         self.cursor += 2;
                         let node = &mut self.nodes[parent.node.0];
                         node.content_range = content_start..eoc_start;
-                        node.source_range.end = self.cursor;
-                        node.end_of_contents_range = Some(eoc_start..self.cursor);
                         let finished = frames.pop().expect("observed parent frame");
                         debug_assert_eq!(finished.node, parent.node);
                         completed = Some(parent.node);
@@ -403,21 +281,19 @@ impl<'a> Parser<'a> {
         depth: usize,
         active_bound: usize,
     ) -> Result<(BerNodeId, Option<ConstructedFrame>), BerDecodeFailure> {
-        let node_start = self.cursor;
         if self.cursor + 2 > active_bound {
             return Err(BerDecodeFailure::value(self.cursor));
         }
 
-        let (class, number, form, tag_encoding, tag_range) = self.decode_tag()?;
+        let (otp_tag_uint, form) = self.decode_tag()?;
         if self.cursor >= active_bound {
             return Err(BerDecodeFailure::tag(self.cursor));
         }
         if depth > MAX_DEPTH {
             return Err(BerDecodeFailure::unknown(self.cursor));
         }
-        let length_start = self.cursor;
         let len_byte = self.source[self.cursor];
-        let (length_encoding, content_start, boundary) = if len_byte & 0x80 == 0 {
+        let (content_start, boundary) = if len_byte & 0x80 == 0 {
             let len = usize::from(len_byte);
             if len > active_bound.saturating_sub(self.cursor + 1) {
                 return Err(BerDecodeFailure::value(self.cursor));
@@ -425,7 +301,6 @@ impl<'a> Parser<'a> {
             self.cursor += 1;
             let content_start = self.cursor;
             (
-                BerLengthEncoding::Short,
                 content_start,
                 ParsedBoundary::Definite {
                     end: content_start + len,
@@ -436,11 +311,7 @@ impl<'a> Parser<'a> {
             if self.cursor + 1 >= active_bound || form == BerForm::Primitive {
                 return Err(BerDecodeFailure::length(self.cursor));
             }
-            (
-                BerLengthEncoding::Indefinite,
-                self.cursor,
-                ParsedBoundary::Indefinite,
-            )
+            (self.cursor, ParsedBoundary::Indefinite)
         } else {
             let lenoflen = usize::from(len_byte & 0x7f);
             if lenoflen > active_bound.saturating_sub(self.cursor + 1) {
@@ -460,29 +331,20 @@ impl<'a> Parser<'a> {
             self.cursor += 1;
             let content_start = self.cursor;
             (
-                BerLengthEncoding::Long { octets: lenoflen },
                 content_start,
                 ParsedBoundary::Definite {
                     end: content_start + len as usize,
                 },
             )
         };
-        let length_range = length_start..content_start;
 
         let node = BerNodeId(self.nodes.len());
         match (form, boundary) {
             (BerForm::Primitive, ParsedBoundary::Definite { end }) => {
                 self.nodes.push(BerNode {
-                    class,
-                    number,
+                    otp_tag_uint,
                     form,
-                    tag_encoding,
-                    length_encoding,
-                    tag_range,
-                    length_range,
                     content_range: content_start..end,
-                    source_range: node_start..end,
-                    end_of_contents_range: None,
                     children: Vec::new(),
                 });
                 self.cursor = end;
@@ -490,16 +352,9 @@ impl<'a> Parser<'a> {
             }
             (BerForm::Constructed, ParsedBoundary::Definite { end }) => {
                 self.nodes.push(BerNode {
-                    class,
-                    number,
+                    otp_tag_uint,
                     form,
-                    tag_encoding,
-                    length_encoding,
-                    tag_range,
-                    length_range,
                     content_range: content_start..end,
-                    source_range: node_start..end,
-                    end_of_contents_range: None,
                     children: Vec::new(),
                 });
                 Ok((
@@ -514,16 +369,9 @@ impl<'a> Parser<'a> {
             }
             (BerForm::Constructed, ParsedBoundary::Indefinite) => {
                 self.nodes.push(BerNode {
-                    class,
-                    number,
+                    otp_tag_uint,
                     form,
-                    tag_encoding,
-                    length_encoding,
-                    tag_range,
-                    length_range,
                     content_range: content_start..content_start,
-                    source_range: node_start..content_start,
-                    end_of_contents_range: None,
                     children: Vec::new(),
                 });
                 Ok((
@@ -542,16 +390,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn decode_tag(
-        &mut self,
-    ) -> Result<(BerTagClass, u32, BerForm, BerTagEncoding, Range<usize>), BerDecodeFailure> {
-        let tag_start = self.cursor;
+    fn decode_tag(&mut self) -> Result<(u32, BerForm), BerDecodeFailure> {
         let first = self.source[self.cursor];
-        let class = match first & 0xc0 {
-            0x00 => BerTagClass::Universal,
-            0x40 => BerTagClass::Application,
-            0x80 => BerTagClass::ContextSpecific,
-            0xc0 => BerTagClass::Private,
+        let class_bits = match first & 0xc0 {
+            0x00 => 0u32,
+            0x40 => 1 << 16,
+            0x80 => 2 << 16,
+            0xc0 => 3 << 16,
             _ => unreachable!("class mask is exhaustive"),
         };
         let form = if first & 0x20 == 0 {
@@ -562,13 +407,7 @@ impl<'a> Parser<'a> {
         let short_number = u32::from(first & 0x1f);
         if short_number < 31 {
             self.cursor += 1;
-            return Ok((
-                class,
-                short_number,
-                form,
-                BerTagEncoding::Short,
-                tag_start..self.cursor,
-            ));
+            return Ok((class_bits | short_number, form));
         }
 
         // Match OTP's narrow decoder and the former BIF parser exactly: the
@@ -590,15 +429,7 @@ impl<'a> Parser<'a> {
         }
         number |= final_number_octet;
         self.cursor += 1;
-        Ok((
-            class,
-            number,
-            form,
-            BerTagEncoding::Long {
-                octets: self.cursor - tag_start - 1,
-            },
-            tag_start..self.cursor,
-        ))
+        Ok((class_bits | number, form))
     }
 }
 
@@ -619,4 +450,141 @@ enum ConstructedBoundary {
 enum ParsedBoundary {
     Definite { end: usize },
     Indefinite,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nested_indefinite_ber(depth: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(depth * 4 + 3);
+        for _ in 0..depth {
+            bytes.extend_from_slice(&[0xa0, 0x80]);
+        }
+        bytes.extend_from_slice(&[0x02, 0x01, 0x00]);
+        for _ in 0..depth {
+            bytes.extend_from_slice(&[0x00, 0x00]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn definite_tree_retains_preorder_children_and_rest() {
+        let document = BerDocument::decode(vec![
+            0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0xde, 0xad,
+        ])
+        .expect("definite sequence must decode");
+        let root = document.root();
+        let nodes: Vec<_> = document.nodes().collect();
+        let root_node = nodes[root.0].1;
+
+        assert_eq!(root_node.otp_tag_uint(), 16);
+        assert_eq!(root_node.form(), BerForm::Constructed);
+        assert_eq!(root_node.children().len(), 2);
+        assert_eq!(document.rest(), [0xde, 0xad]);
+
+        let child0 = root_node.children()[0];
+        let child1 = root_node.children()[1];
+        let first = nodes[child0.0].1;
+        let second = nodes[child1.0].1;
+        assert_eq!(first.otp_tag_uint(), 2);
+        assert_eq!(first.form(), BerForm::Primitive);
+        assert_eq!(second.otp_tag_uint(), 2);
+        assert_eq!(second.form(), BerForm::Primitive);
+        assert_eq!(document.content(child0), Some(&[1][..]));
+        assert_eq!(document.content(child1), Some(&[2][..]));
+    }
+
+    #[test]
+    fn indefinite_tree_retains_content_and_rest() {
+        let document = BerDocument::decode(vec![0xa0, 0x80, 0x02, 0x01, 0x07, 0x00, 0x00, 0xaa])
+            .expect("indefinite constructed element must decode");
+        let nodes: Vec<_> = document.nodes().collect();
+        let root = nodes[document.root().0].1;
+
+        assert_eq!(root.otp_tag_uint(), 2 << 16);
+        assert_eq!(root.form(), BerForm::Constructed);
+        assert_eq!(root.children().len(), 1);
+        let child = root.children()[0];
+        assert_eq!(nodes[child.0].1.otp_tag_uint(), 2);
+        assert_eq!(document.content(child), Some(&[7][..]));
+        assert_eq!(document.rest(), [0xaa]);
+    }
+
+    #[test]
+    fn long_tag_and_long_length_forms_decode_expected_tags_and_content() {
+        let long_tag = BerDocument::decode(vec![0x9f, 0x81, 0x01, 0x01, 0xaa])
+            .expect("two-octet long tag number must decode");
+        let nodes: Vec<_> = long_tag.nodes().collect();
+        let node = nodes[long_tag.root().0].1;
+        assert_eq!(node.otp_tag_uint(), (2 << 16) | 129);
+        assert_eq!(node.form(), BerForm::Primitive);
+        assert_eq!(long_tag.content(long_tag.root()), Some(&[0xaa][..]));
+
+        let long_length = BerDocument::decode(vec![0x04, 0x81, 0x01, 0xff])
+            .expect("long definite length must decode");
+        let nodes: Vec<_> = long_length.nodes().collect();
+        let node = nodes[long_length.root().0].1;
+        assert_eq!(node.otp_tag_uint(), 4);
+        assert_eq!(node.form(), BerForm::Primitive);
+        assert_eq!(long_length.content(long_length.root()), Some(&[0xff][..]));
+    }
+
+    #[test]
+    fn malformed_inputs_keep_the_existing_reason_and_position_contract() {
+        let cases = [
+            (
+                vec![0x02],
+                BerFailureReason::InvalidValue,
+                0,
+                "truncated TLV",
+            ),
+            (
+                vec![0x02, 0x05, 0x00],
+                BerFailureReason::InvalidValue,
+                1,
+                "value overrun",
+            ),
+            (
+                vec![0x02, 0x80, 0x00, 0x00],
+                BerFailureReason::InvalidLength,
+                2,
+                "primitive indefinite length",
+            ),
+            (
+                vec![0x1f, 0xff, 0xff, 0xff],
+                BerFailureReason::InvalidTag,
+                2,
+                "oversized long tag",
+            ),
+            (
+                vec![0x02, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                BerFailureReason::InvalidLength,
+                6,
+                "length accumulator overflow",
+            ),
+            (
+                vec![0xa0, 0x80, 0x02, 0x01, 0x01],
+                BerFailureReason::InvalidLength,
+                5,
+                "missing indefinite EOC",
+            ),
+        ];
+
+        for (bytes, expected_reason, expected_position, label) in cases {
+            let failure = BerDocument::decode(bytes).expect_err(label);
+            assert_eq!(failure.reason(), expected_reason, "{label}");
+            assert_eq!(failure.position(), expected_position, "{label}");
+        }
+    }
+
+    #[test]
+    fn pinned_otp_decode_depth_boundary_is_exact() {
+        BerDocument::decode(nested_indefinite_ber(511))
+            .expect("pinned OTP accepts 511 constructed wrappers");
+        let failure = BerDocument::decode(nested_indefinite_ber(512))
+            .expect_err("pinned OTP rejects the next recursive child");
+        assert_eq!(failure.reason(), BerFailureReason::Unknown);
+        assert_eq!(failure.position(), 1_025);
+    }
 }

@@ -32,12 +32,11 @@ for the narrow TLV-tree BIF surface. If a future chunk needs schema-driven
 decoding (e.g. for OTP-generated ASN.1 modules), the choice should be
 revisited then.
 
-The decoder first produces a hidden, Term-free owned `BerDocument`. Its flat
-node table retains source ranges, ordered children, physical tag and length
-forms, indefinite end-of-contents boundaries, and the trailing input range.
-The BIF is the immediate renderer of that document into OTP's nested term
-shape. Same-layer workspace consumers may use this hidden byte-tree boundary
-to share BER acceptance, but it exposes neither raw `Term` construction nor
+The decoder first produces an internal, Term-free owned `BerDocument`. Its flat
+node table retains content ranges, ordered children, and the trailing input
+range. The BIF is the immediate renderer of that document into OTP's nested term
+shape; the document representation is internal to `dreamvm-bif-asn1`, has no
+external workspace consumers, and exposes neither raw `Term` construction nor
 certificate-schema interpretation.
 
 The ordinary provider has no migration selector.

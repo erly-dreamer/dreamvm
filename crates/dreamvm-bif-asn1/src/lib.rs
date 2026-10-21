@@ -74,9 +74,7 @@
 #![warn(missing_docs)]
 
 mod ber;
-/// Hidden Term-free BER tree authority for same-layer workspace consumers.
-#[doc(hidden)]
-pub mod ber_document;
+mod ber_document;
 mod iolist;
 mod per;
 
