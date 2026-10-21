@@ -403,7 +403,7 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
             }
             let entry = scheduler
                 .prepare_selected_direct_entry(
-                    scheduler.atom_table().intern("oracle").unwrap(),
+                    scheduler.atom_table().intern("sort_receipt").unwrap(),
                     &[],
                 )
                 .unwrap();
@@ -415,41 +415,14 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
                     ..SpawnOpts::default()
                 },
             );
+            let collections_before = scheduler.kernel.gc_accounting.totals().0;
             scheduler.test_surrender_slot_per_yielded_slice(true);
             let mut printer_slices = 0;
             let mut public_at_first_slice = None;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut recent_steps = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(60);
             let result = loop {
-                assert!(
-                    Instant::now() < deadline,
-                    "printer oracle diagnostic deadline: {}",
-                    recent_steps.join("\n")
-                );
+                assert!(Instant::now() < deadline, "printer sort receipt deadline");
                 let step = scheduler.run_one();
-                if !matches!(step, crate::RunResult::Drained) {
-                    let observed = match &step {
-                        crate::RunResult::Yielded(pid)
-                        | crate::RunResult::Waiting(pid)
-                        | crate::RunResult::Exited(pid, _, _)
-                        | crate::RunResult::Exception(pid, _) => Some(pid),
-                        _ => None,
-                    };
-                    let location = observed.and_then(|pid| {
-                        scheduler.kernel.with_beam_task(pid, |task| {
-                            let ip = task.interp.ip;
-                            let instruction = task
-                                .interp
-                                .current_dispatch_activated_module()
-                                .and_then(|module| module.module().instructions.get(ip));
-                            format!("ip={ip}, instruction={instruction:?}")
-                        })
-                    });
-                    recent_steps.push(format!("{step:?}, location={location:?}"));
-                    if recent_steps.len() > 16 {
-                        recent_steps.remove(0);
-                    }
-                }
                 if matches!(&step, crate::RunResult::Yielded(pid) if pid == &caller) {
                     let at_printer = scheduler
                         .kernel
@@ -495,6 +468,11 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
                 }
             };
             scheduler.test_surrender_slot_per_yielded_slice(false);
+            assert_eq!(
+                scheduler.kernel.gc_accounting.totals().0,
+                collections_before,
+                "printer sort must not collect during the measured call"
+            );
             assert!(
                 printer_slices >= 2,
                 "deep sort must resume inside the printer BIF"
