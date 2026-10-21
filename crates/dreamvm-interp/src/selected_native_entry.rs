@@ -365,13 +365,21 @@ pub struct NativeMachineChildSite {
 #[cfg(feature = "integer-machine-child-jit")]
 impl NativeMachineChildSite {
     /// Exact unpaid original source; this is never the caller entry IP.
-    pub fn source(&self) -> InstructionSource { self.source }
+    pub fn source(&self) -> InstructionSource {
+        self.source
+    }
     /// Exact original CallReturn successor.
-    pub fn successor(&self) -> InstructionSource { self.successor }
+    pub fn successor(&self) -> InstructionSource {
+        self.successor
+    }
     /// Shared callable/code policy epoch observed while resolving the target.
-    pub fn observed_epoch(&self) -> u64 { self.commit.observed }
+    pub fn observed_epoch(&self) -> u64 {
+        self.commit.observed
+    }
     /// Original selected instruction charge, paid by generated admission once.
-    pub fn debit(&self) -> u32 { self.debit }
+    pub fn debit(&self) -> u32 {
+        self.debit
+    }
 }
 struct QualifiedNativeExternalCall {
     callable: CallableGenerationLease,
@@ -2775,7 +2783,11 @@ impl Dispatcher<'_, '_> {
             || self.call_prebody_stop_due()
             || self.process.save_calls_depth.is_some()
             || self.process.selected_call_trace.is_some()
-            || self.process.gates.selected_completed_call_trace_entry().is_some()
+            || self
+                .process
+                .gates
+                .selected_completed_call_trace_entry()
+                .is_some()
             || dreamvm_bif_erlang::debugger::attached()
             || self.slot_steps.saturating_add(1) >= SLOT_STEP_CAP
             || dreamvm_gc::young_alloc_pressure()
@@ -2783,20 +2795,26 @@ impl Dispatcher<'_, '_> {
             return None;
         }
         let state = self.process.native_local_call.active.as_ref()?;
-        if state.generation != caller.generation
-            || !Arc::ptr_eq(&state.owner.0, &caller.owner.0)
-        {
+        if state.generation != caller.generation || !Arc::ptr_eq(&state.owner.0, &caller.owner.0) {
             return None;
         }
         let module = caller.owner.activated_module();
         if source.function.module != module.module().semantic_identity()
             || !module.is_plain_user_site(source.offset.index())
-            || packet.sites().iter().filter(|site| packet.external_call(site.source()).is_some()).count() != 1
+            || packet
+                .sites()
+                .iter()
+                .filter(|site| packet.external_call(site.source()).is_some())
+                .count()
+                != 1
         {
             return None;
         }
         let action = packet.external_call(source)?;
-        if !matches!(action.kind, dreamvm_ir::ControlFlowEdgeKind::CallReturn { .. }) {
+        if !matches!(
+            action.kind,
+            dreamvm_ir::ControlFlowEdgeKind::CallReturn { .. }
+        ) {
             return None;
         }
         let successor = action.target?.source();
@@ -2806,14 +2824,19 @@ impl Dispatcher<'_, '_> {
             return None;
         }
         let instruction = caller.owner.instructions.get(source.offset.index())?;
-        let Instruction::CallExt { dest, arity } = instruction else { return None; };
+        let Instruction::CallExt { dest, arity } = instruction else {
+            return None;
+        };
         if *arity != dest.arity || !(1..=2).contains(arity) {
             return None;
         }
         let target_module = caller.owner.atom(dest.module);
         let target_function = caller.owner.atom(dest.function);
         if Self::module_may_intercept(target_module.atom().as_str())
-            || self.bif_table.resolve_bif(target_module.atom(), target_function.atom(), *arity).is_some()
+            || self
+                .bif_table
+                .resolve_bif(target_module.atom(), target_function.atom(), *arity)
+                .is_some()
         {
             return None;
         }
@@ -2823,14 +2846,26 @@ impl Dispatcher<'_, '_> {
         // Check the original atomic tie before consulting any cached route.
         let observed = self.process.code_load_epoch().load();
         let callable = {
-            let server = server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if Arc::as_ptr(server.callable_epoch()) as usize != self.process.code_load_epoch().atomic_addr() {
+            let server = server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if Arc::as_ptr(server.callable_epoch()) as usize
+                != self.process.code_load_epoch().atomic_addr()
+            {
                 return None;
             }
             server.admit_current_module(target_module.atom())?
         };
-        let entry_ip = callable.module().module().resolve_exported_function(target_function.atom(), *arity)?;
-        if callable.module().nif_descriptors().iter().any(|nif| nif.name() == target_function && nif.arity() == *arity) {
+        let entry_ip = callable
+            .module()
+            .module()
+            .resolve_exported_function(target_function.atom(), *arity)?;
+        if callable
+            .module()
+            .nif_descriptors()
+            .iter()
+            .any(|nif| nif.name() == target_function && nif.arity() == *arity)
+        {
             return None;
         }
         if callable.module().is_coverage_instrumented() {
@@ -2840,11 +2875,16 @@ impl Dispatcher<'_, '_> {
         if commit.observed != observed {
             return None;
         }
-        let debit = self.selected_instruction_cost(instruction, &caller.owner, source.offset.index());
+        let debit =
+            self.selected_instruction_cost(instruction, &caller.owner, source.offset.index());
         let target = ExecutionModuleOwner::callable(callable);
         let request = NativeLocalCallEntryRequest {
             owner: target.dispatch_borrow(),
-            generation: self.process.native_local_call.next.unwrap_or(core::num::NonZeroU64::MIN),
+            generation: self
+                .process
+                .native_local_call
+                .next
+                .unwrap_or(core::num::NonZeroU64::MIN),
             entry_ip,
             arity: *arity,
             kind: NativeLocalCallKind::Call,
@@ -2852,14 +2892,17 @@ impl Dispatcher<'_, '_> {
             return_resume: false,
             slot_steps: self.slot_steps.saturating_add(1),
         };
-        Some((request, NativeMachineChildSite {
-            caller_generation: caller.generation,
-            source,
-            successor,
-            commit,
-            debit,
-            capacity: None,
-        }))
+        Some((
+            request,
+            NativeMachineChildSite {
+                caller_generation: caller.generation,
+                source,
+                successor,
+                commit,
+                debit,
+                capacity: None,
+            },
+        ))
     }
 
     /// Reserve both extents before the first child instruction can execute.
@@ -2871,30 +2914,58 @@ impl Dispatcher<'_, '_> {
         parent_capacity: usize,
         child_capacity: usize,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
-        if parent_capacity > 1 << 20 || child_capacity > 1 << 20
+        if parent_capacity > 1 << 20
+            || child_capacity > 1 << 20
             || self.process.native_local_call.pending_external.is_some()
             || self.process.native_local_call.external_spare.is_none()
-            || self.process.native_local_call.active.as_ref().is_none_or(|state| state.generation != site.caller_generation)
+            || self
+                .process
+                .native_local_call
+                .active
+                .as_ref()
+                .is_none_or(|state| state.generation != site.caller_generation)
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
-        let parents = parent_capacity.checked_add(child_capacity)
+        let parents = parent_capacity
+            .checked_add(child_capacity)
             .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
-        let y = self.process.y_top.checked_add(parents)
+        let y = self
+            .process
+            .y_top
+            .checked_add(parents)
             .and_then(|n| n.checked_add(2 * INTEGER_CURRENT_Y_WORDS))
             .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
-        self.process.try_reserve_y_words(y.saturating_sub(self.process.y_stack.len()))
+        self.process
+            .try_reserve_y_words(y.saturating_sub(self.process.y_stack.len()))
             .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
-        self.process.try_reserve_return_frames(parents.checked_add(1).ok_or(NativeLocalCallEntryRefusal::Allocation)?)
+        self.process
+            .try_reserve_return_frames(
+                parents
+                    .checked_add(1)
+                    .ok_or(NativeLocalCallEntryRefusal::Allocation)?,
+            )
             .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
-        self.process.x_regs.try_reserve(INTEGER_RUNNING_X_WORDS.saturating_sub(self.process.x_regs.len()))
+        self.process
+            .x_regs
+            .try_reserve(INTEGER_RUNNING_X_WORDS.saturating_sub(self.process.x_regs.len()))
             .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
-        let spare = self.process.native_local_call.external_spare.as_mut()
+        let spare = self
+            .process
+            .native_local_call
+            .external_spare
+            .as_mut()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        if spare.bank.as_ref().is_none_or(|bank| bank.parents.len() != child_capacity) {
+        if spare
+            .bank
+            .as_ref()
+            .is_none_or(|bank| bank.parents.len() != child_capacity)
+        {
             let proof = dreamvm_term::execution_word_proof();
-            spare.bank = Some(NativeIntegerBank::try_new(child_capacity, proof.nil(), proof.non_value())
-                .ok_or(NativeLocalCallEntryRefusal::Allocation)?);
+            spare.bank = Some(
+                NativeIntegerBank::try_new(child_capacity, proof.nil(), proof.non_value())
+                    .ok_or(NativeLocalCallEntryRefusal::Allocation)?,
+            );
         }
         site.capacity = Some((parent_capacity, child_capacity));
         Ok(())
@@ -3948,12 +4019,16 @@ impl NativeLocalCallLoan<'_, '_> {
             NativeLocalCallReader<'reader, 'owner, 'effect, P>,
         ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
-        let (parent_capacity, child_capacity) = site.capacity.ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let (parent_capacity, child_capacity) =
+            site.capacity.ok_or(NativeLocalCallEntryRefusal::Stale)?;
         if self.request.generation != site.caller_generation {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         let process = &mut *self.process;
-        let child = process.native_local_call.external_spare.as_mut()
+        let child = process
+            .native_local_call
+            .external_spare
+            .as_mut()
             .and_then(|attachment| attachment.bank.as_mut())
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         let bank = process
@@ -3961,8 +4036,11 @@ impl NativeLocalCallLoan<'_, '_> {
             .bank
             .as_mut()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        if bank.parents.len() != parent_capacity || child.parents.len() != child_capacity
-            || child.frozen || child.live_x != 0 || child.live_y != 0
+        if bank.parents.len() != parent_capacity
+            || child.parents.len() != child_capacity
+            || child.frozen
+            || child.live_x != 0
+            || child.live_y != 0
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }

@@ -393,9 +393,14 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         caller: &dreamvm_interp::NativeLocalCallEntryRequest,
         packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
         source: dreamvm_ir::InstructionSource,
-    ) -> Option<(dreamvm_interp::NativeLocalCallEntryRequest, dreamvm_interp::NativeMachineChildSite)> {
+    ) -> Option<(
+        dreamvm_interp::NativeLocalCallEntryRequest,
+        dreamvm_interp::NativeMachineChildSite,
+    )> {
         self.parked_native_callers.as_ref()?;
-        let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &self.source else { return None; };
+        let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &self.source else {
+            return None;
+        };
         dispatcher.prepare_native_machine_child(caller, packet, source)
     }
 
@@ -408,13 +413,20 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         parent_capacity: usize,
         child_capacity: usize,
     ) -> Result<(), SelectedNativeLoanRefusal> {
-        let callers = self.parked_native_callers.as_deref_mut()
+        let callers = self
+            .parked_native_callers
+            .as_deref_mut()
             .ok_or(SelectedNativeLoanRefusal::NotBeam)?;
         let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &mut self.source else {
             return Err(SelectedNativeLoanRefusal::NotBeam);
         };
-        callers.try_reserve(1).map_err(|_| SelectedNativeLoanRefusal::Entry(dreamvm_interp::NativeLocalCallEntryRefusal::Allocation))?;
-        dispatcher.admit_native_machine_child(site, parent_capacity, child_capacity)
+        callers.try_reserve(1).map_err(|_| {
+            SelectedNativeLoanRefusal::Entry(
+                dreamvm_interp::NativeLocalCallEntryRefusal::Allocation,
+            )
+        })?;
+        dispatcher
+            .admit_native_machine_child(site, parent_capacity, child_capacity)
             .map_err(SelectedNativeLoanRefusal::Entry)
     }
 
