@@ -1464,7 +1464,7 @@ impl RegionSetOwner {
             .copied()
             .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
         if result_plan.kind != DescriptorRecordKind::HamtMap
-            || new_result_index != draft.descriptor_records_initialized
+            || new_result_index != draft.core().cold.len()
         {
             return Err(RegionSetMapUpdatePointRejection::OwnerStorage);
         }
@@ -1472,7 +1472,6 @@ impl RegionSetOwner {
         // the initialized prefix excludes it.
         write_hamt_descriptor_record(draft.core_mut(), result_plan, replacement)
             .expect("the private draft reserves the checked HAMT extent");
-        draft.descriptor_records_initialized += 1;
         initialize_relocated_descriptor_slot(
             &mut draft,
             new_result_index,
@@ -2391,7 +2390,7 @@ impl RegionSetOwner {
             .copied()
             .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
         if result_plan.kind != DescriptorRecordKind::HamtMap
-            || new_result_index != draft.descriptor_records_initialized
+            || new_result_index != draft.core().cold.len()
         {
             return Err(RegionSetMapUpdatePointRejection::OwnerStorage);
         }
@@ -2399,7 +2398,6 @@ impl RegionSetOwner {
         // descriptor slot in the private draft.
         write_hamt_descriptor_record(draft.core_mut(), result_plan, replacement)
             .expect("the private draft reserves the checked HAMT extent");
-        draft.descriptor_records_initialized += 1;
         initialize_relocated_descriptor_slot(
             &mut draft,
             new_result_index,
@@ -2463,7 +2461,7 @@ impl RegionSetOwner {
             let origin_index = origin_start
                 .checked_add(output_pair)
                 .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
-            if origin_index != draft.descriptor_records_initialized {
+            if origin_index != draft.core().cold.len() {
                 return Err(RegionSetMapUpdatePointRejection::OwnerStorage);
             }
             let origin_plan = write_resident_descriptor_record(

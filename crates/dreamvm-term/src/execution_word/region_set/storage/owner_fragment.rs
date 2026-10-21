@@ -2519,7 +2519,7 @@ impl RegionSetOwner {
             }
         }
         let faults = copy_faults.relocation();
-        let (mut draft, direct) = begin_stopped_replacement(
+        let mut draft = begin_stopped_replacement(
             Some(lease),
             &source,
             Some(descriptor),
