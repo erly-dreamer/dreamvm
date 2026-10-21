@@ -702,6 +702,107 @@ fn verify_body_memory(
     Some(())
 }
 
+/// Ordinary Refused belongs only to the closed entry prefix. Match that
+/// actual prefix, including every incoming edge, so uncharged body code cannot
+/// relay a numeric mismatch into its final selector-dispatch fallthrough.
+fn verify_refusal_frontier(
+    draft: &IntegerBodyDraft,
+    params: &[Value],
+    cfg: &ControlFlowGraph,
+) -> Option<()> {
+    let function = &draft.context.func;
+    let entry = function.layout.blocks().next()?;
+    let refused = draft.refusal.block;
+    let predecessors = |block, expected: &[Inst]| {
+        cfg.pred_iter(block)
+            .map(|pred| pred.inst)
+            .collect::<BTreeSet<_>>()
+            == expected.iter().copied().collect()
+    };
+    let equal_branch = |block, left, expected| {
+        let branch = function.layout.last_inst(block)?;
+        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else {
+            return None;
+        };
+        let InstructionData::IntCompare {
+            opcode: Opcode::Icmp,
+            cond: IntCC::Equal,
+            args,
+        } = function.dfg.insts[definition(function, arg)?]
+        else {
+            return None;
+        };
+        if !same(function, args[0], left) || constant(function, args[1]) != Some(expected) {
+            return None;
+        }
+        Some((
+            branch,
+            [
+                blocks[0].block(&function.dfg.value_lists),
+                blocks[1].block(&function.dfg.value_lists),
+            ],
+        ))
+    };
+    let bounds = function.layout.last_inst(entry)?;
+    let InstructionData::Brif { blocks, .. } = function.dfg.insts[bounds] else {
+        return None;
+    };
+    let dispatch = blocks[0].block(&function.dfg.value_lists);
+    if !predecessors(entry, &[])
+        || blocks[1].block(&function.dfg.value_lists) != refused
+        || !predecessors(dispatch, &[bounds])
+    {
+        return None;
+    }
+    let (selection, [fresh, mut resume]) = equal_branch(dispatch, params[8], 0)?;
+    let (fresh_guard, [fresh_load, fresh_refused]) = equal_branch(fresh, params[9], 0)?;
+    if fresh_refused != refused
+        || !predecessors(fresh, &[selection])
+        || !predecessors(fresh_load, &[fresh_guard])
+    {
+        return None;
+    }
+    let mut prefix = BTreeSet::new();
+    for block in [entry, refused, dispatch, fresh] {
+        if !prefix.insert(block) {
+            return None;
+        }
+    }
+    let mut incoming = selection;
+    let mut sites: Vec<_> = draft.publications.iter().collect();
+    sites.sort_unstable_by_key(|site| site.source.offset.index());
+    for site in sites {
+        if !prefix.insert(resume) || !predecessors(resume, &[incoming]) {
+            return None;
+        }
+        let selector = site.source.offset.index().checked_add(1)? as u64;
+        let (branch, [reload, next]) = equal_branch(resume, params[8], selector)?;
+        if reload != site.reload_block {
+            return None;
+        }
+        incoming = branch;
+        resume = next;
+    }
+    if !prefix.insert(resume) || !predecessors(resume, &[incoming]) {
+        return None;
+    }
+    let final_jump = function.layout.last_inst(resume)?;
+    let InstructionData::Jump { destination, .. } = function.dfg.insts[final_jump] else {
+        return None;
+    };
+    if destination.block(&function.dfg.value_lists) != refused
+        || !predecessors(refused, &[bounds, fresh_guard, final_jump])
+        || prefix.contains(&fresh_load)
+        || draft
+            .publications
+            .iter()
+            .any(|site| prefix.contains(&site.reload_block))
+    {
+        return None;
+    }
+    Some(())
+}
+
 pub(crate) fn verify_body(
     draft: &IntegerBodyDraft,
     identity: NativeFunctionIdentity,
@@ -817,26 +918,7 @@ pub(crate) fn verify_body(
     // No executed debit, call or non-refusal publication may flow into the
     // ordinary input-eligibility refusal. Late failures use the marker block.
     let cfg = ControlFlowGraph::with_function(function);
-    // ABI 2.1 transports canonical words at entry. The ordinary refusal
-    // frontier has structural guards only; Small checks belong to the real
-    // arithmetic source's Deopt path, including closed scalar children.
-    for predecessor in cfg.pred_iter(draft.refusal.block) {
-        match function.dfg.insts[predecessor.inst] {
-            InstructionData::Jump { .. } => {}
-            InstructionData::Brif { arg, blocks, .. } => {
-                if blocks[1].block(&function.dfg.value_lists) != draft.refusal.block {
-                    return None;
-                }
-                let structural = predecessor.block == entry_block
-                    || definition(function, arg).is_some_and(|inst| matches!(function.dfg.insts[inst], InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::Equal, args }
-                        if same(function, args[0], params[9]) && constant(function, args[1]) == Some(0)));
-                if !structural {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
+    verify_refusal_frontier(draft, params, &cfg)?;
     let mut pending = Vec::new();
     for index in 0..function.dfg.num_insts() {
         let inst = Inst::from_u32(u32::try_from(index).ok()?);
@@ -2230,6 +2312,74 @@ mod tests {
             .unwrap()
             .instruction;
         draft.context.func.dfg.inst_args_mut(debit)[0] = initial;
+        assert!(verify_body(&draft, identity).is_none());
+    }
+
+    #[test]
+    fn numeric_deopt_cannot_relay_into_ordinary_refusal() {
+        use cranelift_codegen::ir::BlockCall;
+        let (mut draft, identity) = draft("jit_callext_b", "add");
+        assert!(verify_body(&draft, identity).is_some());
+        let function = &draft.context.func;
+        let entry = function.layout.blocks().next().unwrap();
+        let params = function.dfg.block_params(entry).to_vec();
+        let cfg = ControlFlowGraph::with_function(function);
+        let guard = draft
+            .exits
+            .iter()
+            .filter(|exit| exit.exit as u32 == 3)
+            .find_map(|exit| {
+                cfg.pred_iter(exit.block).find_map(|pred| {
+                    let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[pred.inst]
+                    else {
+                        return None;
+                    };
+                    let InstructionData::IntCompare { args, .. } =
+                        function.dfg.insts[definition(function, arg)?]
+                    else {
+                        return None;
+                    };
+                    (blocks[1].block(&function.dfg.value_lists) == exit.block
+                        && constant(function, args[1]) == Some(dreamvm_term::fixnum::SMALL_TAG))
+                    .then_some((pred.block, pred.inst))
+                })
+            })
+            .expect("actual Small arithmetic guard");
+        let state = draft.scalar_entries[&guard.0];
+        let refusal_state = draft.scalar_entries[&draft.refusal.block];
+        let function = &mut draft.context.func;
+        let arguments: Vec<_> = function
+            .dfg
+            .block_params(draft.refusal.block)
+            .iter()
+            .map(|param| {
+                let slot = (0..2)
+                    .find(|slot| same(function, *param, refusal_state[*slot]))
+                    .expect("refusal carries only scalar entry phis");
+                state[slot].into()
+            })
+            .collect();
+        let relay = function.dfg.make_block();
+        function.layout.append_block(relay);
+        FuncCursor::new(function)
+            .at_bottom(relay)
+            .ins()
+            .jump(draft.refusal.block, &arguments);
+        draft.scalar_entries.insert(relay, state);
+        let edge = BlockCall::new(relay, [], &mut function.dfg.value_lists);
+        let InstructionData::Brif { blocks, .. } = &mut function.dfg.insts[guard.1] else {
+            unreachable!()
+        };
+        blocks[1] = edge;
+        assert!(
+            scalar_flow::verify(&draft, &params, None).is_some(),
+            "relay retains valid scalar flow"
+        );
+        cranelift_codegen::verify_function(
+            &draft.context.func,
+            &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+        )
+        .expect("relay mutation is well-formed CLIF");
         assert!(verify_body(&draft, identity).is_none());
     }
 

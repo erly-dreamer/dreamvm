@@ -94,6 +94,9 @@ including closed scalar leaves. Fresh entry accepts canonical argument
 words; a non-Small arithmetic operand deopts at its actual source before
 the operation. Ordinary Refused remains an unchanged input or selector
 failure, never an expected numeric mismatch after a caller pays entry.
+The completed consumer closes every predecessor of the structural entry
+and canonical selector chain, including its final refusal fallthrough.
+Body code cannot relay an arithmetic mismatch back into that prefix.
 ABI 2.0 retains its existing payload selection. The candidate's transport
 cost must be measured on the matched scalar and Fib controls before any
 performance acceptance.
