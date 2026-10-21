@@ -13129,6 +13129,10 @@ impl Scheduler {
             return;
         }
 
+        if self.env.halt_cell.is_halted() && !self.env.halt_cell.has_stop_action() {
+            return;
+        }
+
         self.capture_scheduler_profile_waiting();
 
         // An idle worker can park here while waiting for a cross-scheduler

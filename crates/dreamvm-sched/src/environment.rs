@@ -445,6 +445,11 @@ impl SharedHaltCell {
     pub fn is_pending(&self) -> bool {
         self.published.load(Ordering::Relaxed) != Self::UNSET
     }
+
+    /// Whether an observable halt is currently active.
+    pub fn is_halted(&self) -> bool {
+        self.get().is_some()
+    }
 }
 
 impl Default for SharedHaltCell {

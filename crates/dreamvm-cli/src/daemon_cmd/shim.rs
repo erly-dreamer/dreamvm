@@ -1,5 +1,6 @@
 //! The `-s/-run/-S/-eval` shim and dynamic-distribution worker lane.
 
+use super::on_demand::finish_on_demand_dist;
 use super::*;
 
 /// Bound for dynamic-distribution worker activation and applied quiescence.
@@ -247,7 +248,7 @@ impl ShimSiblings {
     /// parked sibling wakes and returns, then join (bounded -- a genuinely wedged
     /// sibling must not hang shutdown, so on the deadline we detach and let process
     /// exit reap it).
-    pub(super) fn shutdown(self, observations: &mut Vec<StoppedRuntimeObservation>) {
+    pub(super) fn shutdown_in_place(&mut self, observations: &mut Vec<StoppedRuntimeObservation>) {
         use std::sync::atomic::Ordering;
         if let Some(dynamic_dist) = &self.dynamic_dist {
             debug_assert!(matches!(
@@ -261,7 +262,7 @@ impl ShimSiblings {
             n.notify_one();
         }
         let join_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        for h in self.handles {
+        for h in std::mem::take(&mut self.handles) {
             while !h.is_finished() && std::time::Instant::now() < join_deadline {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
@@ -270,6 +271,18 @@ impl ShimSiblings {
             {
                 observations.push(observation);
             }
+        }
+    }
+
+    pub(super) fn shutdown(mut self, observations: &mut Vec<StoppedRuntimeObservation>) {
+        self.shutdown_in_place(observations);
+    }
+}
+
+impl Drop for ShimSiblings {
+    fn drop(&mut self) {
+        if !self.handles.is_empty() {
+            self.shutdown_in_place(&mut Vec::new());
         }
     }
 }
@@ -361,6 +374,9 @@ pub(super) fn spawn_sibling_scheduler(
                         // safe only because the primary makes bounded transition
                         // or FIFO progress while this endpoint retains no newly
                         // generated ordinary work.
+                        if forced_scheduler_stop_requested(&stop, &sib) {
+                            break;
+                        }
                         sib.park_for_io_public(10);
                         continue;
                     }
@@ -386,6 +402,9 @@ pub(super) fn spawn_sibling_scheduler(
                         }
                     }
                     if !run_ordinary_slot {
+                        if forced_scheduler_stop_requested(&stop, &sib) {
+                            break;
+                        }
                         sib.park_for_io_public(10);
                         continue;
                     }
@@ -396,6 +415,9 @@ pub(super) fn spawn_sibling_scheduler(
                         RunResult::ResidentActionWait(_)
                         | RunResult::ProfileDeliveryWait
                         | RunResult::TraceLifecycleWait => {
+                            if forced_scheduler_stop_requested(&stop, &sib) {
+                                break;
+                            }
                             sib.park_for_io_public(10);
                         }
                         // An empty process batch can retain native work. Keep it
@@ -511,13 +533,28 @@ pub(super) fn run_erl_shim_flags_scaled(
 
     // Run the shim synchronously on the primary while the final sibling topology
     // remains available for routed control work.
-    let exit = run_erl_shim_flags(
+    let exit = match run_erl_shim_flags(
         &mut scheduler,
         args,
         effective_vm_args,
         on_demand_dist,
         shim_siblings.dynamic_dist(),
-    )?;
+    ) {
+        Ok(exit) => exit,
+        Err(err) => {
+            if let Some(distribution) = on_demand_dist.take() {
+                tokio::task::block_in_place(|| {
+                    finish_on_demand_dist(
+                        distribution,
+                        &mut scheduler,
+                        &tokio::runtime::Handle::current(),
+                    );
+                });
+            }
+            shim_siblings.shutdown(&mut Vec::new());
+            return Err(err);
+        }
+    };
 
     // Keep siblings alive after a halt result. An active dynamic node still
     // owes worker quiescence and its final primary drain before teardown.
