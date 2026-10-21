@@ -355,6 +355,11 @@ fn verify_body_memory(
         if !opcode.can_load() && !opcode.can_store() {
             continue;
         }
+        if function.dfg.insts[inst].memflags_data(&function.dfg)
+            != Some(cranelift_codegen::ir::MemFlagsData::new())
+        {
+            return None;
+        }
         function.layout.inst_block(inst)?;
         let (base, offset, write) = match function.dfg.insts[inst] {
             InstructionData::Load {
@@ -1426,6 +1431,11 @@ fn verify_entry_memory(
         }
         if !opcode.can_load() {
             continue;
+        }
+        if function.dfg.insts[inst].memflags_data(&function.dfg)
+            != Some(cranelift_codegen::ir::MemFlagsData::new())
+        {
+            return None;
         }
         let block = function.layout.inst_block(inst)?;
         if (header_loads.contains(&inst) && block == headers)

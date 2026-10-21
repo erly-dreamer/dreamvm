@@ -445,7 +445,8 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &mut self.source else {
             return Err(SelectedNativeLoanRefusal::NotBeam);
         };
-        dispatcher.commit_entered_native_machine_child(caller, child, site, packet, stopped, status)
+        dispatcher
+            .commit_entered_native_machine_child(caller, child, site, packet, stopped, status)
             .map_err(SelectedNativeLoanRefusal::Entry)
     }
 

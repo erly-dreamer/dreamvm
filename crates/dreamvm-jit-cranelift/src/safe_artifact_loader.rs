@@ -1082,7 +1082,10 @@ impl Drop for FinalOwnerTerminal {
 pub(super) struct TextArtifact {
     descriptor: TextArtifactDescriptor,
     #[cfg(feature = "integer-machine-child-jit")]
-    machine_child_commitment: Option<(dreamvm_native_code::ArtifactKeyDigest, dreamvm_native_code::Fingerprint)>,
+    machine_child_commitment: Option<(
+        dreamvm_native_code::ArtifactKeyDigest,
+        dreamvm_native_code::Fingerprint,
+    )>,
     text: TrackedMap<Mmap>,
     material: Option<TrackedMap<Mmap>>,
     final_owner: FinalOwnerTerminal,
@@ -1113,7 +1116,11 @@ impl TextArtifact {
             return None;
         }
         #[cfg(feature = "integer-machine-child-jit")]
-        if self.machine_child_commitment.as_ref().is_none_or(|(key, _)| *key != text_artifact_digest(self)) {
+        if self
+            .machine_child_commitment
+            .as_ref()
+            .is_none_or(|(key, _)| *key != text_artifact_digest(self))
+        {
             return None;
         }
         let definition = self
@@ -4222,14 +4229,19 @@ pub(super) fn load_machine_child_artifact_for_store(
     proof: crate::compiler::integer_machine_child_proof::IntegerMachineChildObjectProof,
     accounting: &ArtifactAccountingScope,
 ) -> Result<Arc<TextArtifact>, StoreArtifactLoadError> {
-    if artifact.manifest.key().dimensions().product != crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
+    if artifact.manifest().key().dimensions().product
+        != crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
         || !proof.matches(&artifact)
     {
-        return Err(StoreArtifactLoadError { error: SafeArtifactLoadError::IntegerProductCommitment });
+        return Err(StoreArtifactLoadError {
+            error: SafeArtifactLoadError::IntegerProductCommitment,
+        });
     }
     let commitment = proof.commitment();
     let mut loaded = load_static_module_artifact_for_store(artifact, accounting)?;
-    let sealed = Arc::get_mut(&mut loaded).ok_or(StoreArtifactLoadError { error: SafeArtifactLoadError::IntegerProductCommitment })?;
+    let sealed = Arc::get_mut(&mut loaded).ok_or(StoreArtifactLoadError {
+        error: SafeArtifactLoadError::IntegerProductCommitment,
+    })?;
     sealed.machine_child_commitment = Some(commitment);
     Ok(loaded)
 }

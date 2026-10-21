@@ -217,68 +217,70 @@ impl ArtifactManifest {
         code_layout: AbiLayout,
         frame_layout: AbiLayout,
     ) -> Result<(), ArtifactManifestError> {
-
-                if self.definitions.iter().any(|definition| matches!(definition.identity.role(),
-                    NativeFunctionRole::PreparedBifEffectLoopEntry
+        if self.definitions.iter().any(|definition| {
+            matches!(
+                definition.identity.role(),
+                NativeFunctionRole::PreparedBifEffectLoopEntry
                     | NativeFunctionRole::PreparedBifEffectLoopBody
-                    | NativeFunctionRole::PreparedBifEffectCallout))
-                {
-                    return Err(ArtifactManifestError::IntegerProductGraph);
-                }
-                if self.definitions.len() != 2 || self.relocations.len() != 1 {
-                    return Err(ArtifactManifestError::IntegerProductGraph);
-                }
-                let entry = self
-                    .definitions
-                    .iter()
-                    .find(|definition| {
-                        definition.identity.role() == NativeFunctionRole::ExecutionWordIntegerEntry
-                    })
-                    .ok_or(ArtifactManifestError::IntegerProductGraph)?;
-                let body = self
-                    .definitions
-                    .iter()
-                    .find(|definition| {
-                        definition.identity.role() == NativeFunctionRole::ExecutionWordIntegerBody
-                    })
-                    .ok_or(ArtifactManifestError::IntegerProductGraph)?;
-                if entry.identity.entry_label() != body.identity.entry_label()
-                    || entry.linkage != ArtifactDefinitionLinkage::CatalogEntry
-                    || body.linkage != ArtifactDefinitionLinkage::InternalBody
-                    || entry.calling_convention != ArtifactCallConvention::SystemV
-                    || body.calling_convention != ArtifactCallConvention::SystemV
-                    || entry.local_contexts != [body.identity]
-                    || !body.local_contexts.is_empty()
-                    || !entry.materials.is_empty()
-                    || !body.materials.is_empty()
-                {
-                    return Err(ArtifactManifestError::IntegerProductGraph);
-                }
-                let relocation = self.relocations[0];
-                if relocation.source != entry.identity
-                    || relocation.target != body.identity
-                    || relocation.size_bits != 32
-                    || !matches!(
-                        relocation.kind,
-                        ArtifactRelocationKind::Relative | ArtifactRelocationKind::PltRelative
-                    )
-                    || !matches!(
-                        relocation.encoding,
-                        ArtifactRelocationEncoding::Generic | ArtifactRelocationEncoding::X86Branch
-                    )
-                {
-                    return Err(ArtifactManifestError::IntegerProductGraph);
-                }
-                for (actual, expected) in [
-                    (self.abi.runtime_ctx.minimum_layout, AbiLayout::new(32, 8)),
-                    (self.abi.code_ctx.minimum_layout, code_layout),
-                    (self.abi.native_frame.minimum_layout, frame_layout),
-                ] {
-                    if actual != expected {
-                        return Err(ArtifactManifestError::IntegerProductGraph);
-                    }
-                }
-                    Ok(())
+                    | NativeFunctionRole::PreparedBifEffectCallout
+            )
+        }) {
+            return Err(ArtifactManifestError::IntegerProductGraph);
+        }
+        if self.definitions.len() != 2 || self.relocations.len() != 1 {
+            return Err(ArtifactManifestError::IntegerProductGraph);
+        }
+        let entry = self
+            .definitions
+            .iter()
+            .find(|definition| {
+                definition.identity.role() == NativeFunctionRole::ExecutionWordIntegerEntry
+            })
+            .ok_or(ArtifactManifestError::IntegerProductGraph)?;
+        let body = self
+            .definitions
+            .iter()
+            .find(|definition| {
+                definition.identity.role() == NativeFunctionRole::ExecutionWordIntegerBody
+            })
+            .ok_or(ArtifactManifestError::IntegerProductGraph)?;
+        if entry.identity.entry_label() != body.identity.entry_label()
+            || entry.linkage != ArtifactDefinitionLinkage::CatalogEntry
+            || body.linkage != ArtifactDefinitionLinkage::InternalBody
+            || entry.calling_convention != ArtifactCallConvention::SystemV
+            || body.calling_convention != ArtifactCallConvention::SystemV
+            || entry.local_contexts != [body.identity]
+            || !body.local_contexts.is_empty()
+            || !entry.materials.is_empty()
+            || !body.materials.is_empty()
+        {
+            return Err(ArtifactManifestError::IntegerProductGraph);
+        }
+        let relocation = self.relocations[0];
+        if relocation.source != entry.identity
+            || relocation.target != body.identity
+            || relocation.size_bits != 32
+            || !matches!(
+                relocation.kind,
+                ArtifactRelocationKind::Relative | ArtifactRelocationKind::PltRelative
+            )
+            || !matches!(
+                relocation.encoding,
+                ArtifactRelocationEncoding::Generic | ArtifactRelocationEncoding::X86Branch
+            )
+        {
+            return Err(ArtifactManifestError::IntegerProductGraph);
+        }
+        for (actual, expected) in [
+            (self.abi.runtime_ctx.minimum_layout, AbiLayout::new(32, 8)),
+            (self.abi.code_ctx.minimum_layout, code_layout),
+            (self.abi.native_frame.minimum_layout, frame_layout),
+        ] {
+            if actual != expected {
+                return Err(ArtifactManifestError::IntegerProductGraph);
+            }
+        }
+        Ok(())
     }
 
     fn validate_scoped_product_graph(&self) -> Result<(), ArtifactManifestError> {

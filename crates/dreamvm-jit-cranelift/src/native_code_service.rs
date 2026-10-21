@@ -2774,9 +2774,11 @@ impl NativeCodeService {
                     feature = "prepared-effect-loop-jit"
                 ))]
                 let source_slot = match product {
-                    crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => state
-                        .find_integer_head(source, entry_ip, arity)
-                        .or_else(|| state.find_entry(source)),
+                    crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => {
+                        state
+                            .find_integer_head(source, entry_ip, arity)
+                            .or_else(|| state.find_entry(source))
+                    }
                     dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
                         #[cfg(feature = "scoped-term-control-jit")]
                         {
@@ -3706,15 +3708,25 @@ fn finish_selected_product(
     artifact: crate::StaticModuleArtifact,
     packet: SelectedPacket,
     transient_input_bytes: u64,
-    #[cfg(feature = "integer-machine-child-jit")]
-    machine_child_proof: Option<crate::compiler::integer_machine_child_proof::IntegerMachineChildObjectProof>,
+    #[cfg(feature = "integer-machine-child-jit")] machine_child_proof: Option<
+        crate::compiler::integer_machine_child_proof::IntegerMachineChildObjectProof,
+    >,
 ) -> Result<(BuildProduct, bool), NativeTextTerminal> {
     #[cfg(feature = "integer-machine-child-jit")]
     let artifact = match machine_child_proof {
-        Some(proof) => crate::safe_artifact_loader::load_machine_child_artifact_for_store(artifact, proof, &inner.accounting),
-        None if key.dimensions().product != crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => load_static_module_artifact_for_store(artifact, &inner.accounting),
+        Some(proof) => crate::safe_artifact_loader::load_machine_child_artifact_for_store(
+            artifact,
+            proof,
+            &inner.accounting,
+        ),
+        None if key.dimensions().product
+            != crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT =>
+        {
+            load_static_module_artifact_for_store(artifact, &inner.accounting)
+        }
         None => return Err(NativeTextTerminal::BackendRejected),
-    }.map_err(|_| NativeTextTerminal::BackendRejected)?;
+    }
+    .map_err(|_| NativeTextTerminal::BackendRejected)?;
     #[cfg(not(feature = "integer-machine-child-jit"))]
     let artifact = load_static_module_artifact_for_store(artifact, &inner.accounting)
         .map_err(|_| NativeTextTerminal::BackendRejected)?;

@@ -100,12 +100,24 @@ impl<'borrow> MachineChildTarget<'borrow> {
         successor: u64,
         debit: u32,
     ) -> Option<Self> {
-        if entry.is_empty() || view == 0 || source == 0 || successor == 0 || debit == 0 || !code.target.is_null() {
+        if entry.is_empty()
+            || view == 0
+            || source == 0
+            || successor == 0
+            || debit == 0
+            || !code.target.is_null()
+        {
             return None;
         }
         Some(Self {
-            entry: entry.as_ptr(), code, view, epoch, source, successor,
-            debit: u64::from(debit), kind: 1,
+            entry: entry.as_ptr(),
+            code,
+            view,
+            epoch,
+            source,
+            successor,
+            debit: u64::from(debit),
+            kind: 1,
             borrowed: core::marker::PhantomData,
         })
     }
@@ -316,9 +328,7 @@ fn check_header<T>(builder: &mut FunctionBuilder<'_>, address: Value, kind: AbiK
 
 /// Actual selected prefixes required by the generated integer entry.
 pub(crate) fn integer_provider_requirements() -> dreamvm_native_code::ArtifactAbiRequirements {
-    use dreamvm_native_code::{
-        AbiLayout, AbiRequirement, AbiVersion, HELPER_CATALOG_VERSION, NativeHelper,
-    };
+    use dreamvm_native_code::{AbiLayout, AbiRequirement, HELPER_CATALOG_VERSION, NativeHelper};
     let requirement = |kind, layout| AbiRequirement {
         kind,
         minimum_version: INTEGER_EXECUTION_PRODUCT.abi_version(),
@@ -371,7 +381,18 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
         digest.update((value as u64).to_le_bytes());
     }
     // Explicit SystemV convention, entry/body I64 args, I32 return and exact exits.
-    for value in [1u64, 3, INTEGER_BODY_ARGUMENTS as u64, 64, 32, 0, 1, 2, 3, 4] {
+    for value in [
+        1u64,
+        3,
+        INTEGER_BODY_ARGUMENTS as u64,
+        64,
+        32,
+        0,
+        1,
+        2,
+        3,
+        4,
+    ] {
         digest.update(value.to_le_bytes());
     }
     #[cfg(feature = "integer-machine-child-jit")]
@@ -392,7 +413,9 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
         offset_of!(MachineChildReceipt, view),
         offset_of!(MachineChildReceipt, status),
         size_of::<MachineChildReceipt>(),
-    ] { digest.update((value as u64).to_le_bytes()); }
+    ] {
+        digest.update((value as u64).to_le_bytes());
+    }
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
 
@@ -497,7 +520,11 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         frame: &'borrow mut FramePrefix,
         receipt: &'borrow mut MachineChildReceipt,
     ) -> Self {
-        self.machine_child = Some(MachineChildInputs { target, frame, receipt });
+        self.machine_child = Some(MachineChildInputs {
+            target,
+            frame,
+            receipt,
+        });
         self
     }
     #[cfg(feature = "integer-machine-child-jit")]

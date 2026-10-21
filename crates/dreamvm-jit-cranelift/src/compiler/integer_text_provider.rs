@@ -42,7 +42,8 @@ pub(crate) struct EmittedIntegerTextArtifact {
     pub(crate) artifact: StaticModuleArtifact,
     pub(crate) statepoints: OwnedIntegerRecursionStatepoints,
     #[cfg(feature = "integer-machine-child-jit")]
-    pub(crate) machine_child_proof: super::integer_machine_child_proof::IntegerMachineChildObjectProof,
+    pub(crate) machine_child_proof:
+        super::integer_machine_child_proof::IntegerMachineChildObjectProof,
 }
 impl PreparedIntegerTextArtifactBuild {
     pub(crate) fn key(&self) -> &PersistentArtifactKey {
@@ -80,7 +81,8 @@ impl PreparedIntegerTextArtifactBuild {
         let body_proof = super::integer_machine_child_proof::verify_body(
             &draft,
             NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::ExecutionWordIntegerBody),
-        ).ok_or(Error::Statepoints)?;
+        )
+        .ok_or(Error::Statepoints)?;
         let (body, statepoints) = draft
             .into_context_and_statepoints()
             .map_err(|error| match error {
@@ -91,14 +93,26 @@ impl PreparedIntegerTextArtifactBuild {
         runtime.bif_abi =
             crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;
         let mut dimensions = current_static_artifact_dimensions(runtime);
-        dimensions.product = crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT;
+        dimensions.product =
+            crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT;
         // Admission version 4 includes recursive-member external handoffs and
         // zero-argument external calls. Their existing ABI and cost law stay
         // unchanged; older admission commitments must not alias this product.
         dimensions.schemas =
             ArtifactSchemaVersions::new(ARTIFACT_MANIFEST_ENCODING_VERSION, 4, 1, 1, 4, 2, 2, 2);
         #[cfg(feature = "integer-machine-child-jit")]
-        { dimensions.schemas = ArtifactSchemaVersions::new(ARTIFACT_MANIFEST_ENCODING_VERSION, 5, 1, 1, 4, 2, 2, 2); }
+        {
+            dimensions.schemas = ArtifactSchemaVersions::new(
+                ARTIFACT_MANIFEST_ENCODING_VERSION,
+                5,
+                1,
+                1,
+                4,
+                2,
+                2,
+                2,
+            );
+        }
         let key = PersistentArtifactKey::try_new_execution_word_integer(
             module.metadata.source_identity,
             dimensions,
@@ -211,7 +225,8 @@ impl PreparedIntegerTextArtifactBuild {
             .validate_completed_clif(body_identity, &body.func)
             .map_err(|_| Error::Prepared)?;
         #[cfg(feature = "integer-machine-child-jit")]
-        arena.validate_completed_machine_child_clif(body_identity, &body.func, &body_proof)
+        arena
+            .validate_completed_machine_child_clif(body_identity, &body.func, &body_proof)
             .map_err(|_| Error::Prepared)?;
         let mut adapter = emit_integer_entry_adapter(
             &mut object,
@@ -230,10 +245,16 @@ impl PreparedIntegerTextArtifactBuild {
             .validate_completed_clif(entry_identity, &adapter.context.func)
             .map_err(|_| Error::Prepared)?;
         #[cfg(feature = "integer-machine-child-jit")]
-        let entry_proof = super::integer_machine_child_proof::verify_entry(&adapter.context.func, entry_identity)
-            .ok_or(Error::Prepared)?;
+        let entry_proof =
+            super::integer_machine_child_proof::verify_entry(&adapter.context.func, entry_identity)
+                .ok_or(Error::Prepared)?;
         #[cfg(feature = "integer-machine-child-jit")]
-        arena.validate_completed_machine_child_clif(entry_identity, &adapter.context.func, &entry_proof)
+        arena
+            .validate_completed_machine_child_clif(
+                entry_identity,
+                &adapter.context.func,
+                &entry_proof,
+            )
             .map_err(|_| Error::Prepared)?;
         object
             .define_function(body_id, &mut body)
@@ -250,7 +271,8 @@ impl PreparedIntegerTextArtifactBuild {
         let manifest = artifact_manifest_from_inspection(&key, &bytes, &plan, &inspected)
             .map_err(|_| Error::Artifact)?;
         #[cfg(feature = "integer-machine-child-jit")]
-        let machine_child_proof = body_proof.seal_object(entry_proof, key.digest(), &bytes)
+        let machine_child_proof = body_proof
+            .seal_object(entry_proof, key.digest(), &bytes)
             .ok_or(Error::Prepared)?;
         Ok(EmittedIntegerTextArtifact {
             #[cfg(feature = "integer-machine-child-jit")]

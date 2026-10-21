@@ -2770,9 +2770,16 @@ mod tests {
         assert_eq!(adapter.context.func.signature.params.len(), 3);
         assert_eq!(
             adapter.context.func.dfg.inst_args(adapter.body_call).len(),
-            10
+            super::super::entry_adapter::INTEGER_BODY_ARGUMENTS
         );
-        for argument in adapter.context.func.dfg.inst_args(adapter.body_call) {
+        for argument in adapter
+            .context
+            .func
+            .dfg
+            .inst_args(adapter.body_call)
+            .iter()
+            .take(10)
+        {
             let ValueDef::Result(instruction, _) = adapter.context.func.dfg.value_def(*argument)
             else {
                 panic!("each body argument is loaded from its actual context field");

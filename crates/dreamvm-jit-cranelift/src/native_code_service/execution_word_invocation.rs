@@ -611,27 +611,43 @@ impl PreparedMachineChild {
     fn stopped(&self) -> Result<dreamvm_interp::NativeIntegerBankResume, ()> {
         let continuation = &self.continuation;
         let scratch = continuation.scratch.as_ref().ok_or(())?;
-        let packet = continuation.binding.binding.artifact.as_ref()
-            .and_then(|artifact| artifact.integer_packet()).ok_or(())?;
+        let packet = continuation
+            .binding
+            .binding
+            .artifact
+            .as_ref()
+            .and_then(|artifact| artifact.integer_packet())
+            .ok_or(())?;
         if self.receipt.entered != 1
             || self.receipt.view != Arc::as_ptr(&continuation.binding.binding) as usize
             || !matches!(self.receipt.status, 1..=4)
             || scratch.metadata[1] != self.site.observed_epoch()
-        { return Err(()); }
+        {
+            return Err(());
+        }
         let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
         let parent_count = usize::try_from(scratch.metadata[3]).map_err(|_| ())?;
-        if parent_count > scratch.capacity { return Err(()); }
+        if parent_count > scratch.capacity {
+            return Err(());
+        }
         let (source, frame_words) = if self.receipt.status == 4 {
-            if scratch.metadata[2] != 0 || parent_count != 0 { return Err(()); }
+            if scratch.metadata[2] != 0 || parent_count != 0 {
+                return Err(());
+            }
             (self.site.child_entry_source(), 0)
         } else {
-            let site = packet.sites().iter().find(|site| {
-                site.source().offset.index() as u64 + 1 == scratch.metadata[2]
-            }).ok_or(())?;
+            let site = packet
+                .sites()
+                .iter()
+                .find(|site| site.source().offset.index() as u64 + 1 == scratch.metadata[2])
+                .ok_or(())?;
             (site.source(), site.frame_words())
         };
         Ok(dreamvm_interp::NativeIntegerBankResume {
-            source, frame_words, parent_count, reductions,
+            source,
+            frame_words,
+            parent_count,
+            reductions,
             observed_epoch: scratch.metadata[1],
         })
     }
@@ -643,35 +659,66 @@ impl PreparedMachineChild {
         loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
     ) -> Result<(), ()> {
         let stopped = self.stopped()?;
-        let caller_packet = caller_binding.binding.artifact.as_ref()
-            .and_then(|artifact| artifact.integer_packet()).ok_or(())?;
-        let child_packet = self.continuation.binding.binding.artifact.as_ref()
-            .and_then(|artifact| artifact.integer_packet()).ok_or(())?;
+        let caller_packet = caller_binding
+            .binding
+            .artifact
+            .as_ref()
+            .and_then(|artifact| artifact.integer_packet())
+            .ok_or(())?;
+        let child_packet = self
+            .continuation
+            .binding
+            .binding
+            .artifact
+            .as_ref()
+            .and_then(|artifact| artifact.integer_packet())
+            .ok_or(())?;
         if caller_scratch.metadata[2] != self.site.source().offset.index() as u64 + 1
             || caller_scratch.metadata[0] != i64::from(stopped.reductions) as u64
-        { return Err(()); }
-        let caller_site = caller_packet.verify_current_frame(
-            self.site.source(), INTEGER_RUNNING_X_WORDS, INTEGER_CURRENT_Y_WORDS,
-        ).map_err(|_| ())?;
-        let (x, y) = loan.with_integer_bank(|bank| {
-            let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
-            let mut y = [NativeIntegerSlot::NonValue; INTEGER_CURRENT_Y_WORDS];
-            for (slot, word) in x.iter_mut().zip(bank.x) { *slot = decode(word)?; }
-            for (slot, word) in y.iter_mut().zip(bank.y) { *slot = decode(word)?; }
-            Ok::<_, ()>((x, y))
-        }).map_err(|_| ())??;
+        {
+            return Err(());
+        }
+        let caller_site = caller_packet
+            .verify_current_frame(
+                self.site.source(),
+                INTEGER_RUNNING_X_WORDS,
+                INTEGER_CURRENT_Y_WORDS,
+            )
+            .map_err(|_| ())?;
+        let (x, y) = loan
+            .with_integer_bank(|bank| {
+                let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
+                let mut y = [NativeIntegerSlot::NonValue; INTEGER_CURRENT_Y_WORDS];
+                for (slot, word) in x.iter_mut().zip(bank.x) {
+                    *slot = decode(word)?;
+                }
+                for (slot, word) in y.iter_mut().zip(bank.y) {
+                    *slot = decode(word)?;
+                }
+                Ok::<_, ()>((x, y))
+            })
+            .map_err(|_| ())??;
         let frame = NativeIntegerFrame {
-            x, y, source: self.site.source(), frame_words: caller_site.frame_words(),
+            x,
+            y,
+            source: self.site.source(),
+            frame_words: caller_site.frame_words(),
             parent_count: usize::try_from(caller_scratch.metadata[3]).map_err(|_| ())?,
-            resume: caller_scratch.metadata[2], reductions: stopped.reductions,
+            resume: caller_scratch.metadata[2],
+            reductions: stopped.reductions,
             observed_epoch: caller_scratch.metadata[1],
         };
         loan.freeze_entered_native_machine_caller(
-            &self.site, caller_packet, frame, &self.continuation.request,
-            child_packet, stopped, self.receipt.status as u32,
-        ).map_err(|_| ())
+            &self.site,
+            caller_packet,
+            frame,
+            &self.continuation.request,
+            child_packet,
+            stopped,
+            self.receipt.status as u32,
+        )
+        .map_err(|_| ())
     }
-
 }
 
 // Data projections of current exported arithmetic leaves, never callable owners.
@@ -1040,7 +1087,11 @@ impl SelectedNativeContinuation for Continuation {
             #[cfg(feature = "integer-machine-child-jit")]
             let mut machine_child = self.scratch.as_ref().and_then(|scratch| {
                 PreparedMachineChild::prepare(
-                    &mut scope, &self.service, &self.request, &self.binding, scratch.capacity,
+                    &mut scope,
+                    &self.service,
+                    &self.request,
+                    &self.binding,
+                    scratch.capacity,
                 )
             });
             let mut result = {
@@ -1151,30 +1202,51 @@ impl SelectedNativeContinuation for Continuation {
                 })
             };
             #[cfg(feature = "integer-machine-child-jit")]
-            if machine_child.as_ref().is_some_and(|child| child.receipt.entered != 0) {
+            if machine_child
+                .as_ref()
+                .is_some_and(|child| child.receipt.entered != 0)
+            {
                 let child = machine_child.take().expect("entered child owner");
                 let stopped = child.stopped();
                 let status = child.receipt.status as u32;
-                let PreparedMachineChild { site, continuation, .. } = child;
-                let packet = continuation.binding.binding.artifact.as_ref()
+                let PreparedMachineChild {
+                    site, continuation, ..
+                } = child;
+                let packet = continuation
+                    .binding
+                    .binding
+                    .artifact
+                    .as_ref()
                     .and_then(|artifact| artifact.integer_packet());
                 let committed = matches!(result, Ok(Ok(NativeExit::External)))
                     && match (stopped, packet) {
-                        (Ok(stopped), Some(packet)) => scope.commit_entered_native_machine_child(
-                            &self.request, &continuation.request, site, packet, stopped, status,
-                        ).is_ok(),
+                        (Ok(stopped), Some(packet)) => scope
+                            .commit_entered_native_machine_child(
+                                &self.request,
+                                &continuation.request,
+                                site,
+                                packet,
+                                stopped,
+                                status,
+                            )
+                            .is_ok(),
                         _ => false,
                     };
                 if !committed {
                     return SelectedNativeScopedRunResult::new(
-                        SelectedNativeOutcome::ProtocolFailure { displaced: None }, Some(continuation),
+                        SelectedNativeOutcome::ProtocolFailure { displaced: None },
+                        Some(continuation),
                     );
                 }
-                let prepared = self.external.take().expect("preadmitted entered caller attachment");
+                let prepared = self
+                    .external
+                    .take()
+                    .expect("preadmitted entered caller attachment");
                 scope.park_ready_native_caller(prepared.park(self));
                 if status == 4 {
                     return SelectedNativeScopedRunResult::new(
-                        SelectedNativeOutcome::ContinueBytecode, Some(continuation),
+                        SelectedNativeOutcome::ContinueBytecode,
+                        Some(continuation),
                     );
                 }
                 self = continuation;
@@ -1186,14 +1258,25 @@ impl SelectedNativeContinuation for Continuation {
             drop(machine_child.take());
             #[cfg(feature = "integer-machine-child-jit")]
             if let Ok(Ok(NativeExit::Quiet(quiet))) = result {
-                let refill = scope.with_native_local_call_entry(&self.request, |mut loan, poll, _| {
-                    poll(&mut loan, quiet.frame.observed_epoch, quiet.stack_words, quiet.frame.reductions)
-                });
+                let refill =
+                    scope.with_native_local_call_entry(&self.request, |mut loan, poll, _| {
+                        poll(
+                            &mut loan,
+                            quiet.frame.observed_epoch,
+                            quiet.stack_words,
+                            quiet.frame.reductions,
+                        )
+                    });
                 match refill {
                     Ok(Some(budget)) if budget > 0 => {
                         #[cfg(test)]
                         observation::record_quiet_refill(
-                            self.request.callable().module().module().metadata.source_identity,
+                            self.request
+                                .callable()
+                                .module()
+                                .module()
+                                .metadata
+                                .source_identity,
                             quiet.frame.parent_count,
                         );
                         // The same scope and RunLease remain active. Reopening
@@ -1573,12 +1656,21 @@ fn execute(
     };
     #[cfg(feature = "integer-machine-child-jit")]
     let (machine_site, mut machine_run) = match machine_child {
-        Some(child) => (Some(&child.site), Some((&mut child.continuation, &mut child.receipt))),
+        Some(child) => (
+            Some(&child.site),
+            Some((&mut child.continuation, &mut child.receipt)),
+        ),
         None => (None, None),
     };
-    let mut run_bank = |bank: &mut dreamvm_interp::NativeIntegerBank,
-                        reader: dreamvm_interp::NativeLocalCallReader<'_, '_, '_, dreamvm_sched::LatencyPolicy>,
-                        _child_bank: Option<&mut dreamvm_interp::NativeIntegerBank>| {
+    let mut run_bank =
+        |bank: &mut dreamvm_interp::NativeIntegerBank,
+         reader: dreamvm_interp::NativeLocalCallReader<
+            '_,
+            '_,
+            '_,
+            dreamvm_sched::LatencyPolicy,
+        >,
+         _child_bank: Option<&mut dreamvm_interp::NativeIntegerBank>| {
             let active = u32::try_from(parent_count).map_err(|_| ())?;
             let capacity = u32::try_from(capacity).map_err(|_| ())?;
             if active > capacity || bank.parents.len() != capacity as usize {
@@ -1596,21 +1688,45 @@ fn execute(
             #[cfg(feature = "integer-machine-child-jit")]
             let mut child_configuration = match (machine_run.as_mut(), _child_bank) {
                 (Some((child, receipt)), Some(bank)) => {
-                    let Continuation { request, binding, scratch, .. } = child.as_mut();
+                    let Continuation {
+                        request,
+                        binding,
+                        scratch,
+                        ..
+                    } = child.as_mut();
                     let scratch = scratch.as_mut().ok_or(())?;
                     let module = request.callable().module().module();
                     let head = module.function_at_ip(request.entry_ip()).ok_or(())?;
                     let identity = dreamvm_native_code::NativeFunctionIdentity::new(
-                        head.entry.0, dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry,
+                        head.entry.0,
+                        dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry,
                     );
-                    let entry = binding.binding.artifact.as_ref().and_then(|artifact| artifact.text.as_ref())
-                        .and_then(|text| text.integer_entry_bytes(identity)).ok_or(())?;
+                    let entry = binding
+                        .binding
+                        .artifact
+                        .as_ref()
+                        .and_then(|artifact| artifact.text.as_ref())
+                        .and_then(|text| text.integer_entry_bytes(identity))
+                        .ok_or(())?;
                     scratch.metadata = [0, observed_epoch, 0, 0];
                     let inputs = IntegerEntryInputs::new(
-                        reader.code_epoch(), &mut bank.x, &mut bank.y, &mut bank.parents,
-                        &mut scratch.metadata, 0, observed_epoch, 0, 0,
-                    ).ok_or(())?;
-                    Some((entry, Arc::as_ptr(&binding.binding) as usize, &mut **receipt, inputs))
+                        reader.code_epoch(),
+                        &mut bank.x,
+                        &mut bank.y,
+                        &mut bank.parents,
+                        &mut scratch.metadata,
+                        0,
+                        observed_epoch,
+                        0,
+                        0,
+                    )
+                    .ok_or(())?;
+                    Some((
+                        entry,
+                        Arc::as_ptr(&binding.binding) as usize,
+                        &mut **receipt,
+                        inputs,
+                    ))
                 }
                 (None, None) => None,
                 _ => return Err(()),
@@ -1618,13 +1734,17 @@ fn execute(
             #[cfg(feature = "integer-machine-child-jit")]
             let (child_entry, child_view, child_receipt, mut child_inputs) =
                 match child_configuration.take() {
-                    Some((entry, view, receipt, inputs)) => (Some(entry), view, Some(receipt), Some(inputs)),
+                    Some((entry, view, receipt, inputs)) => {
+                        (Some(entry), view, Some(receipt), Some(inputs))
+                    }
                     None => (None, 0, None, None),
                 };
             #[cfg(feature = "integer-machine-child-jit")]
             let child_contexts = match child_inputs.as_mut() {
                 Some(inputs) => {
-                    if !inputs.refresh() { return Err(()); }
+                    if !inputs.refresh() {
+                        return Err(());
+                    }
                     Some(inputs.child_contexts())
                 }
                 None => None,
@@ -1633,10 +1753,15 @@ fn execute(
             let target = match (machine_site, child_entry, child_contexts.as_ref()) {
                 (Some(site), Some(entry), Some((code, _))) => Some(
                     crate::execution_word_lowering::entry_adapter::MachineChildTarget::new(
-                        entry, *code, child_view, site.observed_epoch(),
+                        entry,
+                        *code,
+                        child_view,
+                        site.observed_epoch(),
                         site.source().offset.index() as u64 + 1,
-                        site.successor().offset.index() as u64 + 1, site.debit(),
-                    ).ok_or(())?
+                        site.successor().offset.index() as u64 + 1,
+                        site.debit(),
+                    )
+                    .ok_or(())?,
                 ),
                 (None, None, None) => None,
                 _ => return Err(()),
@@ -1684,9 +1809,12 @@ fn execute(
                 if let Some(receipt) = inputs.machine_child_receipt()
                     && receipt.entered != 0
                 {
-                    if receipt.entered != 1 || receipt.status != u64::from(status)
+                    if receipt.entered != 1
+                        || receipt.status != u64::from(status)
                         || !matches!(status, 1..=4)
-                    { return Err(()); }
+                    {
+                        return Err(());
+                    }
                     break Ok((status, original_x, original_y, original_metadata));
                 }
                 #[cfg(test)]
@@ -1805,7 +1933,9 @@ fn execute(
                 break Ok((status, original_x, original_y, original_metadata));
             };
             #[cfg(feature = "integer-machine-child-jit")]
-            let entered = inputs.machine_child_receipt().is_some_and(|receipt| receipt.entered != 0);
+            let entered = inputs
+                .machine_child_receipt()
+                .is_some_and(|receipt| receipt.entered != 0);
             drop(inputs);
             #[cfg(feature = "integer-machine-child-jit")]
             if !entered && let Some(inputs) = child_inputs.as_mut() {
@@ -1832,7 +1962,10 @@ fn execute(
     let result = loan.with_integer_bank_read_scope(|bank, reader| run_bank(bank, reader, None));
     let (status, original_x, original_y, original_metadata) = result.map_err(|_| ())??;
     #[cfg(feature = "integer-machine-child-jit")]
-    if machine_run.as_ref().is_some_and(|(_, receipt)| receipt.entered == 1) {
+    if machine_run
+        .as_ref()
+        .is_some_and(|(_, receipt)| receipt.entered == 1)
+    {
         return Ok(NativeExit::External);
     }
     let private_deopt = status == 4 && private_resume;
