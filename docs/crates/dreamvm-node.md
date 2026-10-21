@@ -945,8 +945,13 @@ Selected distributed spawn requests bind once to the exact VM connection epoch
 before encoding. Preparation and final frame admission recheck that original
 controller; a replacement cannot adopt its pending work. Every physical peer
 replacement publishes the displaced epoch for pending-request cleanup, even
-without established links or monitors. Same-incarnation replacement does not
-notify node observers.
+without established links or monitors. A winning opposite-direction connection
+with the same peer creation is silent to node observers only while the
+original nodeup remains pending in the coordinator. That original notification
+resolves the surviving controller when polled. Same-direction reconnects,
+changed creations and already-announced handovers retain their down/up fanout.
+This follows `net_kernel.erl`'s pending versus up_pending distinction; old
+controller cleanup remains qualified independently of observer notification.
 
 Inbound monitor teardown emits one cleanup for each original connection record.
 A registered-name record keeps its original name before and after binding,

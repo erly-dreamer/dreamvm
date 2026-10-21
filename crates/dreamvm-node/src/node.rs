@@ -226,9 +226,9 @@ thread_local! {
 /// Collected by [`DreamNode::fold_peer`] when replacing a physical connection.
 /// The old connection's link and monitor data is extracted before the pool
 /// entry is replaced, then enqueued here so [`DreamNode::poll_all`] can push the
-/// `DistEvent::NodeDown` and replacement `DistEvent::NodeUp` with the inbox
-/// available. Every displaced connection makes the lifecycle transition visible
-/// to node observers.
+/// `DistEvent::NodeDown` and optional replacement `DistEvent::NodeUp` with
+/// the inbox available. Initial simultaneous arbitration keeps its original
+/// pending nodeup and silences observer notifications for the losing controller.
 ///
 /// # OTP citation
 ///
@@ -2831,7 +2831,15 @@ impl DreamNode {
         } else {
             VmNodeVisibility::Hidden
         };
-        let restart = self.prepare_peer_restart(&node)?;
+        // OTP net_kernel distinguishes pending arbitration from up_pending:
+        // only the original, not-yet-announced same-incarnation connection can
+        // change direction without publishing a relationship down/up pair.
+        let pending_arbitration = self.pool.get(&node).is_some_and(|existing| {
+            existing.direction != incoming
+                && existing.conn.peer_creation == conn.peer_creation
+                && self.pending_nodeups.contains(&node)
+        });
+        let restart = self.prepare_peer_restart(&node, !pending_arbitration)?;
         let node_entry = self
             .identity_domain
             .prepare_node_entry(node.as_atom().clone())?
@@ -2869,11 +2877,9 @@ impl DreamNode {
                 pending_teardown: None,
             },
         );
-        // First-time pool entry: queue a `{nodeup, NodeAtom}` delivery
-        // for monitor_nodes subscribers. A stale-socket reconnect
-        // (existing pool entry replaced by an incoming of the same
-        // direction) is NOT a fresh nodeup -- OTP only fires it when
-        // the connection state transitions to up.
+        // First-time pool entry retains one nodeup. Pending arbitration keeps
+        // that original notification, which resolves the surviving controller
+        // when polled. Announced handovers queue their own down/up fanout.
         if !was_present {
             self.pending_nodeups.push_back(node);
         }
@@ -2902,22 +2908,28 @@ impl DreamNode {
     fn prepare_peer_restart(
         &self,
         node: &NodeName,
+        notify_node_observers: bool,
     ) -> Result<Option<PendingRestartFanout>, NodeCoordError> {
         if !self.pool.contains_key(node) {
             return Ok(None);
         }
-        let mut events =
-            self.prepare_nodedown_events(node, DistInboxNodeDownCause::ConnectionClosed, true)?;
         // Every displaced controller must retire its own pending spawn requests,
         // even when it carried no established link or monitor relationship.
-        events
-            .try_reserve(1)
-            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
-        events.push(DistEvent::NodeUp {
-            node: node.clone(),
-            connection_id: None,
-            is_hidden: false,
-        });
+        let mut events = self.prepare_nodedown_events(
+            node,
+            DistInboxNodeDownCause::ConnectionClosed,
+            notify_node_observers,
+        )?;
+        if notify_node_observers {
+            events
+                .try_reserve(1)
+                .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+            events.push(DistEvent::NodeUp {
+                node: node.clone(),
+                connection_id: None,
+                is_hidden: false,
+            });
+        }
         Ok(Some(PendingRestartFanout {
             node: node.clone(),
             events,
@@ -2931,21 +2943,20 @@ impl DreamNode {
     ) -> Result<(), NodeCoordError> {
         while let Some(fanout) = self.pending_restart_fanouts.front_mut() {
             let replacement = self.pool.get(&fanout.node);
-            let Some(DistEvent::NodeUp {
+            if let Some(DistEvent::NodeUp {
                 connection_id,
                 is_hidden,
                 ..
             }) = fanout.events.last_mut()
-            else {
-                unreachable!("peer restart cleanup ends with node-up")
-            };
-            *connection_id = replacement.map(|peer| peer.connection_id());
-            *is_hidden = replacement.is_some_and(|peer| {
-                !peer
-                    .conn
-                    .negotiated_flags
-                    .contains(erly_erldist_tokio::DFlag::Published)
-            });
+            {
+                *connection_id = replacement.map(|peer| peer.connection_id());
+                *is_hidden = replacement.is_some_and(|peer| {
+                    !peer
+                        .conn
+                        .negotiated_flags
+                        .contains(erly_erldist_tokio::DFlag::Published)
+                });
+            }
             inbox
                 .try_push_batch(&mut fanout.events)
                 .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
@@ -4315,10 +4326,10 @@ impl DreamNode {
         // Push one `DistEvent::NodeDown` per restarted peer so the scheduler
         // synthesises EXIT (links) and DOWN (local-origin monitors) signals with
         // reason `noconnection` for every local process that held a reference to
-        // the old connection. A same-incarnation socket replacement is silent
-        // to node observers. A changed creation is a real old-incarnation
-        // nodedown followed by a nodeup for the new incarnation, even though the
-        // pool entry was replaced without an intermediate absent state.
+        // the old connection. Only initial pending simultaneous arbitration
+        // suppresses observer fanout, retaining its original pending nodeup.
+        // Other replacements publish nodedown followed by nodeup, even though
+        // the pool entry has no intermediate absent state.
         //
         // OTP reference: `erts/emulator/beam/dist.c::erts_do_net_exits` walks the
         // dying connection's link and origin-monitor sets, delivering
@@ -5379,6 +5390,105 @@ mod tests {
             replacement_epoch
         );
         drop((original_remote, replacement_remote));
+    }
+
+    #[tokio::test]
+    async fn opposite_direction_replacement_is_silent_only_before_initial_nodeup() {
+        for (creation, announced) in [(39, false), (40, false), (39, true)] {
+            let mut node = dream_node(&atom_table());
+            // The greater-named peer's inbound connection wins over the
+            // coordinator's original outbound connection.
+            let name = "pending-arbitration@localhost";
+            let (peer, original_remote) = attach_test_peer(&mut node, name, 39).await;
+            let original_epoch = node.pool[&peer].node_entry.epoch();
+            let (sender, receiver) =
+                dreamvm_resources::DistInbox::new_in_domain(node.identity_domain.clone());
+            if announced {
+                node.poll_all_with_read_window(&sender, Duration::ZERO)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    receiver.drain().as_slice(),
+                    [DistEvent::NodeUp { .. }]
+                ));
+                assert!(node.pending_nodeups.is_empty());
+            }
+
+            let mut server = DistServer::new(node.local_name().as_str(), "testcookie").unwrap();
+            let mut listener = server
+                .bind_without_epmd("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            listener.set_creation(node.node_creation());
+            let address = SocketAddr::from(([127, 0, 0, 1], listener.epmd_registered_port()));
+            let mut dialer = DistClient::new(name, "testcookie").unwrap();
+            dialer.set_creation(creation);
+            let (accepted, replacement_remote) = tokio::join!(
+                server.accept_peer(&mut listener),
+                dialer.connect_peer_at(node.local_name(), address),
+            );
+            let (accepted_peer, replacement) = accepted.unwrap();
+            let replacement_remote = replacement_remote.unwrap();
+            assert_eq!(accepted_peer, peer);
+            assert!(
+                node.fold_peer(peer.clone(), replacement, PeerDirection::Inbound)
+                    .unwrap()
+            );
+            let replacement_epoch = node.pool[&peer].node_entry.epoch();
+            let replacement_id = node.pool[&peer].connection_id();
+            assert_ne!(replacement_epoch, original_epoch);
+            // Directory publication chooses the live controller independently
+            // of whether observer fanout has entered the inbox yet.
+            let directory = node
+                .identity_domain
+                .connected_node_entry(peer.as_atom())
+                .unwrap();
+            assert_eq!(u64::from(directory.connection_id), replacement_id);
+            assert_eq!(directory.creation, creation);
+
+            node.drain_pending_restart_fanouts(&sender).unwrap();
+            let events = receiver.drain();
+            let Some(DistEvent::NodeDown {
+                node: departed,
+                connection_epoch: Some(epoch),
+                notify_node_observers,
+                link_pairs,
+                local_monitors,
+                ..
+            }) = events.first()
+            else {
+                panic!("the old controller must retain its exact cleanup: {events:?}");
+            };
+            assert_eq!(departed, &peer);
+            assert_eq!(epoch, &original_epoch);
+            assert!(link_pairs.is_empty());
+            assert!(local_monitors.is_empty());
+            let pending_arbitration = creation == 39 && !announced;
+            assert_eq!(*notify_node_observers, !pending_arbitration);
+            if pending_arbitration {
+                assert_eq!(events.len(), 1);
+                assert_eq!(node.pending_nodeups.len(), 1);
+                assert_eq!(node.pending_nodeups.front(), Some(&peer));
+                node.poll_all_with_read_window(&sender, Duration::ZERO)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    receiver.drain().as_slice(),
+                    [DistEvent::NodeUp { node, connection_id: Some(id), .. }]
+                        if node == &peer && *id == replacement_id
+                ));
+                assert!(node.pending_nodeups.is_empty());
+            } else {
+                assert!(matches!(
+                    events.as_slice(),
+                    [DistEvent::NodeDown { .. }, DistEvent::NodeUp { node, connection_id: Some(id), .. }]
+                        if node == &peer && *id == replacement_id
+                ));
+            }
+            assert!(node.pending_restart_fanouts.is_empty());
+            assert_eq!(node.pool[&peer].node_entry.epoch(), replacement_epoch);
+            drop((original_remote, replacement_remote));
+        }
     }
 
     #[tokio::test]
