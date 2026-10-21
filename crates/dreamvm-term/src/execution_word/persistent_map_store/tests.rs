@@ -4120,15 +4120,56 @@ fn internal_hash_borrows_collision_tuple_with_byte_list_value() {
         let mut workspace = PersistentSemanticWorkspace::default();
         workspace.prepare_nested_maps(&[&root], None).unwrap();
         let source = workspace.prepared_source(&root).unwrap();
-        super::super::otp_internal_hash::otp_internal_hash_source(
+        let entry = root
+            .nested_store_edge()
+            .unwrap()
+            .store()
+            .map
+            .iter()
+            .find(|entry| {
+                entry
+                    .key()
+                    .as_inline()
+                    .and_then(PortableImmediate::as_small)
+                    == Some(1)
+            })
+            .unwrap();
+        let cons_hash =
+            super::super::otp_internal_hash::otp_internal_hash_collision_cons_only_source(
+                &source, entry,
+            )
+            .unwrap();
+        let map_hash = super::super::otp_internal_hash::otp_internal_hash_source(
             &source,
             source.root_value().unwrap(),
         )
-        .unwrap()
+        .unwrap();
+        (map_hash, cons_hash)
     };
+    let (ordinary, _) = domains.proper_list(&[1, 2, 3]);
+    let ordinary_source = PersistentRootSemanticSource::new(&ordinary).unwrap();
+    let ordinary_hash = super::super::otp_internal_hash::otp_internal_hash_source(
+        &ordinary_source,
+        ordinary_source.root_value().unwrap(),
+    )
+    .unwrap();
     let (first, _) = domains.proper_list(&[2, 3]);
     let (second, _) = domains.proper_list(&[2, 3]);
-    assert_eq!(hash_map(first), hash_map(second));
+    let (first_map, first_cons) = hash_map(first);
+    let (second_map, second_cons) = hash_map(second);
+    assert_eq!(first_cons, ordinary_hash);
+    assert_eq!(second_cons, ordinary_hash);
+    assert_eq!(first_map, second_map);
+
+    let (ordinary_improper, _) = domains.improper_list(1, 19);
+    let improper_source = PersistentRootSemanticSource::new(&ordinary_improper).unwrap();
+    let improper_hash = super::super::otp_internal_hash::otp_internal_hash_source(
+        &improper_source,
+        improper_source.root_value().unwrap(),
+    )
+    .unwrap();
+    let (_, collision_improper_hash) = hash_map(small(19));
+    assert_eq!(collision_improper_hash, improper_hash);
 }
 
 #[test]

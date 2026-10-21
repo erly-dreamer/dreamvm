@@ -526,6 +526,102 @@ fn scan_hamt_node<'source, Source: ExactMapKeySemanticSource>(
     Ok(())
 }
 
+/// Process a collision tuple's `[Key | Value]` term as one ordinary cons.
+/// The returned term is the next outer-loop term, including a non-list tail.
+fn scan_collision_cons<'source, Source: ExactMapKeySemanticSource>(
+    source: &'source Source,
+    hasher: &mut OtpInternalHasher,
+    stack: &mut Vec<OtpStackItem<'source, Source::Object>>,
+    active: &mut HashSet<Source::Object>,
+    entry: &'source OtpHamtEntry<PersistentRoot, PersistentRoot>,
+) -> Result<SemanticValue<'source, Source::Object>, PersistentMapRejection> {
+    let head = source.map_hash_entry_value(entry.key())?;
+    let tail = source.map_hash_entry_value(entry.value())?;
+    if let SemanticValue::Scalar(SemanticScalar::Small(value)) = &head
+        && (0..=255).contains(&value.value())
+    {
+        let mut bytes = 1_usize;
+        let mut word = value.value() as u32;
+        let mut rest = tail;
+        let mut scanned = Vec::new();
+        while let SemanticValue::Object(cons) = rest {
+            if !matches!(source.object_header(cons)?, SemanticObjectHeader::Cons) {
+                break;
+            }
+            let car = source.object_field_value(cons, 0)?;
+            let SemanticValue::Scalar(SemanticScalar::Small(next)) = car else {
+                break;
+            };
+            if !(0..=255).contains(&next.value()) {
+                break;
+            }
+            if !active.insert(cons) {
+                return Err(PersistentMapRejection::CyclicFragmentGraph);
+            }
+            scanned
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "OTP collision string scan",
+                })?;
+            scanned.push(cons);
+            word = (word << 8) | next.value() as u32;
+            bytes += 1;
+            if bytes == 4 {
+                hasher.mix_alpha_2f32((IHASH_TYPE_STRING | ((bytes as u64) << 8)) as u32, word);
+                word = 0;
+                bytes = 0;
+            }
+            rest = source.object_field_value(cons, 1)?;
+        }
+        if bytes > 0 {
+            hasher.mix_alpha_2f32((IHASH_TYPE_STRING | ((bytes as u64) << 8)) as u32, word);
+        }
+        for cons in scanned {
+            active.remove(&cons);
+        }
+        return Ok(rest);
+    }
+    if is_immediate_value(&head) {
+        hasher.mix_alpha_2f32(IHASH_TYPE_IMMEDIATE as u32, IHASH_TYPE_CAR as u32);
+        hasher.mix_beta(otp_immediate_value_word(&head)?);
+        if !is_cons_value(source, &tail) {
+            hasher.mix_alpha(IHASH_TYPE_CDR);
+        }
+        return Ok(tail);
+    }
+    let tail_is_cons = is_cons_value(source, &tail);
+    push_hash_task(stack, OtpStackItem::Value(tail))?;
+    if !tail_is_cons {
+        push_hash_task(stack, OtpStackItem::CdrMarker)?;
+    }
+    hasher.mix_alpha(IHASH_TYPE_CAR);
+    Ok(head)
+}
+
+#[cfg(test)]
+pub(super) fn otp_internal_hash_collision_cons_only_source<
+    'source,
+    Source: ExactMapKeySemanticSource,
+>(
+    source: &'source Source,
+    entry: &'source OtpHamtEntry<PersistentRoot, PersistentRoot>,
+) -> Result<u64, PersistentMapRejection> {
+    let mut hasher = OtpInternalHasher::new(0);
+    let mut stack = Vec::new();
+    let mut active = HashSet::new();
+    let tail = scan_collision_cons(source, &mut hasher, &mut stack, &mut active, entry)?;
+    if !stack.is_empty() || !active.is_empty() {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    match tail {
+        SemanticValue::Scalar(scalar) if is_immediate_scalar(&scalar) => {
+            hasher.mix_immediate(otp_immediate_word(&scalar)?);
+            Ok(hasher.finish())
+        }
+        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
+}
+
 /// Compute the OTP-shaped 64-bit stream for a qualified semantic value graph.
 pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSource>(
     source: &'source Source,
@@ -671,6 +767,8 @@ pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSourc
                                 for c in &inner_cons {
                                     active.remove(c);
                                 }
+                                curr = cell_term;
+                                continue;
                             }
                             SemanticObjectHeader::Map { pair_count, .. } => {
                                 if let Some(node) = source.map_hash_node(object)? {
@@ -787,85 +885,13 @@ pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSourc
                             scan_hamt_node(source, &mut hasher, &mut stack, node)?;
                         }
                         Some(OtpStackItem::MapCollisionEntry(entry)) => {
-                            let head = source.map_hash_entry_value(entry.key())?;
-                            let tail = source.map_hash_entry_value(entry.value())?;
-                            if let SemanticValue::Scalar(SemanticScalar::Small(value)) = &head
-                                && (0..=255).contains(&value.value())
-                            {
-                                let mut bytes = 1_usize;
-                                let mut word = value.value() as u32;
-                                let mut rest = tail;
-                                let mut scanned = Vec::new();
-                                while let SemanticValue::Object(cons) = rest {
-                                    if !matches!(
-                                        source.object_header(cons)?,
-                                        SemanticObjectHeader::Cons
-                                    ) {
-                                        break;
-                                    }
-                                    let car = source.object_field_value(cons, 0)?;
-                                    let SemanticValue::Scalar(SemanticScalar::Small(next)) = car
-                                    else {
-                                        break;
-                                    };
-                                    if !(0..=255).contains(&next.value()) {
-                                        break;
-                                    }
-                                    if !active.insert(cons) {
-                                        return Err(PersistentMapRejection::CyclicFragmentGraph);
-                                    }
-                                    scanned.try_reserve(1).map_err(|_| {
-                                        PersistentMapRejection::Storage {
-                                            stage: "OTP collision string scan",
-                                        }
-                                    })?;
-                                    scanned.push(cons);
-                                    word = (word << 8) | next.value() as u32;
-                                    bytes += 1;
-                                    if bytes == 4 {
-                                        hasher.mix_alpha_2f32(
-                                            (IHASH_TYPE_STRING | ((bytes as u64) << 8)) as u32,
-                                            word,
-                                        );
-                                        word = 0;
-                                        bytes = 0;
-                                    }
-                                    rest = source.object_field_value(cons, 1)?;
-                                }
-                                if bytes > 0 {
-                                    hasher.mix_alpha_2f32(
-                                        (IHASH_TYPE_STRING | ((bytes as u64) << 8)) as u32,
-                                        word,
-                                    );
-                                }
-                                for cons in scanned {
-                                    active.remove(&cons);
-                                }
-                                if is_cons_value(source, &rest) {
-                                    curr = rest;
-                                    break;
-                                }
-                                continue;
-                            }
-                            if is_immediate_value(&head) {
-                                hasher.mix_alpha_2f32(
-                                    IHASH_TYPE_IMMEDIATE as u32,
-                                    IHASH_TYPE_CAR as u32,
-                                );
-                                hasher.mix_beta(otp_immediate_value_word(&head)?);
-                                if !is_cons_value(source, &tail) {
-                                    hasher.mix_alpha(IHASH_TYPE_CDR);
-                                }
-                                curr = tail;
-                                break;
-                            }
-                            let tail_is_cons = is_cons_value(source, &tail);
-                            push_hash_task(&mut stack, OtpStackItem::Value(tail))?;
-                            if !tail_is_cons {
-                                push_hash_task(&mut stack, OtpStackItem::CdrMarker)?;
-                            }
-                            hasher.mix_alpha(IHASH_TYPE_CAR);
-                            curr = head;
+                            curr = scan_collision_cons(
+                                source,
+                                &mut hasher,
+                                &mut stack,
+                                &mut active,
+                                entry,
+                            )?;
                             break;
                         }
                         Some(OtpStackItem::CdrMarker) => {
