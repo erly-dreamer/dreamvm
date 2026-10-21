@@ -153,7 +153,9 @@ fn check_inline_partition_and_appends(
     );
     assert_eq!(
         successful > 0,
-        operation != "keys_values" && expected.is_some_and(|(base, _)| base > 0)
+        operation != "keys_values"
+            && operation != "receive"
+            && expected.is_some_and(|(base, _)| base > 0)
     );
     eprintln!(
         "snapshot_source stage={stage} operation={operation} size={size} partition={expected:?} successful_store_inline_association_appends={successful}/{population}"
@@ -208,10 +210,58 @@ fn proof_with_partition(
                 erly_etf::Term::Integer(size as i32),
             ];
             let fixture = fixture.unwrap();
+            let host_value = if builder == "host_persistent" {
+                let entry = scheduler
+                    .prepare_selected_direct_entry(
+                        scheduler.atom_table().intern("host_publish").unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+                let publisher = scheduler.spawn_activated_module(
+                    Arc::clone(&fixture),
+                    entry,
+                    SpawnOpts::default(),
+                );
+                loop {
+                    assert!(Instant::now() < deadline, "runtime persistent publication");
+                    match scheduler.run_one() {
+                        crate::RunResult::Exited(done, crate::SchedulerExitReason::Normal, _)
+                            if done == publisher =>
+                        {
+                            break;
+                        }
+                        crate::RunResult::Exception(..)
+                        | crate::RunResult::Exited(..)
+                        | crate::RunResult::NodeTerminated(_)
+                        | crate::RunResult::HaltRequested(_) => {
+                            panic!("persistent publisher terminal")
+                        }
+                        _ => {}
+                    }
+                }
+                Some(
+                    scheduler
+                        .persistent_term_table()
+                        .lookup(dreamvm_term::OwnedTerm::portable_atom(
+                            erly_symbols::Atom::known("snapshot_host_source"),
+                        ))
+                        .unwrap()
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
             let entry = scheduler
                 .prepare_selected_direct_entry(
-                    scheduler.atom_table().intern("proof").unwrap(),
-                    &args,
+                    scheduler
+                        .atom_table()
+                        .intern(if host_value.is_some() {
+                            "host_receive"
+                        } else {
+                            "proof"
+                        })
+                        .unwrap(),
+                    if host_value.is_some() { &[] } else { &args },
                 )
                 .unwrap();
             let pid = scheduler.spawn_activated_module(fixture, entry, SpawnOpts::default());
@@ -222,6 +272,15 @@ fn proof_with_partition(
                 .term_domain_lease()
                 .fragment_lifecycle_snapshot()
                 .snapshot_inline_association_appends;
+            if let Some(value) = host_value {
+                scheduler
+                    .eval_handle()
+                    .try_send(
+                        dreamvm_node_substrate::SendDest::LocalPid(pid.clone()),
+                        dreamvm_node_substrate::SelectedHostSendSource::from_typed(value),
+                    )
+                    .unwrap();
+            }
             wait_stage(&mut scheduler, &pid, 0, kind, deadline);
             #[cfg(feature = "test-observability")]
             if keys == "inline" {
@@ -230,10 +289,17 @@ fn proof_with_partition(
                     &pid,
                     size,
                     0,
-                    "to_list",
+                    if builder == "host_persistent" {
+                        "receive"
+                    } else {
+                        "to_list"
+                    },
                     _expected_partition,
                     &mut previous_appends,
                 );
+            }
+            if builder == "host_persistent" {
+                send(&mut scheduler, &pid, "inspect_done");
             }
             let collections = scheduler.vm_registries().gc_accounting.totals().0;
             send(&mut scheduler, &pid, "collect");
@@ -379,4 +445,11 @@ fn snapshot_association_exact_live_source_partition_and_major_gc() {
             Some((size - 1, 1)),
         );
     }
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+#[ignore = "requires direct dreamvm-term/snapshot-association-tail candidate"]
+fn snapshot_association_runtime_persistent_value_native_send_preserves_store_base() {
+    proof_with_partition("host_persistent", "inline", 33, Kind::Hamt, Some((33, 0)));
 }

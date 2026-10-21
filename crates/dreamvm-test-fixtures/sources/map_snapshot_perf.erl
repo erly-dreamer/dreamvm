@@ -1,7 +1,7 @@
 %% Fixed-work consumer for the existing resident snapshot/iteration producer.
 %% Representation is separately qualified against source/3's original live root.
 -module(map_snapshot_perf).
--export([run/5, source/3, proof/3]).
+-export([run/5, source/3, proof/3, host_publish/0, host_receive/0]).
 
 source(bulk, Kind, Size) ->
     maps:from_list(pairs(1, Size, Kind));
@@ -86,6 +86,20 @@ consume(Iterator, Acc) ->
 %% Companion scheduler law inspects this exact map in its original dictionary
 %% through the existing root/lease query, before and after real major GC.
 %% No map is exported to Rust and imported back into the measured traversal.
+%% The host law retrieves this runtime table's original value owner, then
+%% sends it through the public native ingress to a separate BEAM receiver.
+host_publish() ->
+    persistent_term:put(snapshot_host_source, source(mutated, inline, 33)),
+    ok.
+
+host_receive() ->
+    receive Map when is_map(Map) ->
+        put(snapshot_source, Map),
+        put(snapshot_stage, 0),
+        receive inspect_done -> ok end,
+        proof_wait(Map, pairs(1, 33, inline), inline, 33, unchecked)
+    end.
+
 proof(Builder, Kind, Size) ->
     Map = source(Builder, Kind, Size),
     Expected = lists:sort(expected_pairs(Builder, Kind, Size)),
