@@ -30,7 +30,7 @@ Exact counter laws (all on real `.beam` fixtures, test-observability builds):
 | L3 native exits per linked `call_ext` (native or BIF callee) | 1 | 0 |
 | L4 scheduler slot transitions per native call to an interpreted callee | Re-measure after in-slot Direct cut; 2.15 was pre-cut | 0 |
 | L5 parent records re-collected or re-verified per resume | 0 re-collected; active parents still packet-verified | 0 |
-| L6 per-site fact derivations per call (`function_at_ip`, `saved_call_dispatch`) | 2 | 0 |
+| L6 per-site fact derivations per call (`function_at_ip`, `saved_call_dispatch`) | Cold only; warm activated-site fact reuse | 0 |
 | L7 materializations per real switch of a native process | 0 | 0 |
 | L8 reductions, yields and `context_switches` against pinned OTP | equal | equal |
 | L9 reductions and `context_switches`, in-slot against forced slot end | equal | equal |
@@ -49,10 +49,13 @@ only the unused parent vector allocation and initialization disappear.
 
 L5 therefore remains open for the other O(depth) `verify_parent_records` calls,
 including checks after projected host operations. `ScalarCalls` still searches
-its site list and derives external entry cost for projected calls. The mixed
-external-caller cut removes publication and re-collection at the real
-non-tail `CallExt` handoff; it does not claim L3, all of L5, or L6. Those laws
-tighten only when their actual producer and consumer are deleted.
+its site list and selects external entry cost for projected calls. The
+current reader caches immutable function and target dispatch facts in the
+original activated module's `site_fact`; warm calls reuse those facts while
+retaining source qualification and current save-calls debit selection. The
+mixed external-caller cut removes publication and re-collection at the real
+non-tail `CallExt` handoff; it does not claim L3 or all of L5. L6's remaining
+cold derivation is distinct from repeated warm debit selection.
 
 Targets (instructions:u per op, work only, after the tunables and S1 to S3):
 external calls about 700 to under 173 (historical 173), identity append about
