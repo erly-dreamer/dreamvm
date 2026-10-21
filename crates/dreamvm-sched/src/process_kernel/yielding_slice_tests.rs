@@ -686,6 +686,11 @@ fn real_map_construction_root_order_survives_collection_and_refusal() {
                         }
                     }
                     crate::RunResult::Exception(pid, failure) => {
+                        if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = failure {
+                            let (class, _, reason, stacktrace) = exception.into_parts();
+                            panic!("constructor fixture {pid:?}: {class:?}, reason={:?}, stacktrace={:?}",
+                                dreamvm_etf::owned_to_etf(reason), dreamvm_etf::owned_to_etf(stacktrace));
+                        }
                         panic!("constructor fixture {pid:?}: {failure:?}")
                     }
                     crate::RunResult::Exited(_, reason, _) => {
