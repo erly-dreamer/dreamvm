@@ -203,6 +203,45 @@ fn sequential_rows(rows: &[(u64, u64)]) -> OtpHamtMap<u64, u64> {
     map
 }
 
+#[test]
+fn full_hash_collisions_keep_the_final_route_in_bulk_and_point_maps() {
+    for rows in [
+        vec![(7, 1), (7, 2)],
+        vec![(7, 1), (7, 2), (8, 3)],
+        vec![(7, 1), (8, 3), (7, 2)],
+    ] {
+        let bulk = bulk_ok(OtpHamtMap::build_preplanned(
+            bulk_rows(&rows),
+            &BulkU64Semantics {
+                comparator_equal: false,
+            },
+            &mut BulkU64Workspace::default(),
+        ));
+        let point = sequential_rows(&rows);
+        assert_eq!(physical_trace(&bulk), physical_trace(&point));
+        assert_eq!(
+            physical_trace(&bulk)
+                .iter()
+                .filter(|event| matches!(event, PhysicalTrace::BitmapStart(_)))
+                .count(),
+            LEVELS - 1,
+        );
+        let removed = point
+            .remove(hash(7), &2, &U64Semantics, &mut ())
+            .unwrap()
+            .map;
+        let remaining = rows
+            .iter()
+            .copied()
+            .filter(|(_, key)| *key != 2)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            physical_trace(&removed),
+            physical_trace(&sequential_rows(&remaining))
+        );
+    }
+}
+
 fn bulk_ok<K, V, E>(
     result: Result<OtpHamtMap<K, V>, OtpHamtBulkError<K, V, E>>,
 ) -> OtpHamtMap<K, V> {

@@ -3046,6 +3046,48 @@ struct PreparedSplit<K, V> {
     len: usize,
 }
 
+struct PreparedCollisionPath<K, V> {
+    layers: [Option<(u16, Vec<Child<K, V>>)>; LEVELS],
+    len: usize,
+}
+
+impl<K, V> PreparedCollisionPath<K, V> {
+    fn commit(mut self, collision: Arc<CollisionNode<K, V>>) -> Child<K, V> {
+        let mut child = Child::Collision(collision);
+        while self.len > 0 {
+            self.len -= 1;
+            let (bitmap, mut children) = self.layers[self.len]
+                .take()
+                .expect("prepared collision route has no hole");
+            children.push(child);
+            child = Child::Node(Arc::new(BitmapNode {
+                bitmap,
+                children: finish_prepared_box(children),
+            }));
+        }
+        child
+    }
+}
+
+fn prepare_collision_path<K, V, E>(
+    hash: MapKeyHash64,
+    start_depth: usize,
+    control: &mut InsertPrepareControl,
+) -> Result<PreparedCollisionPath<K, V>, OtpHamtError<E>> {
+    if start_depth == 0 || start_depth > LEVELS {
+        return Err(OtpHamtError::Invariant("collision route depth is invalid"));
+    }
+    let mut layers = std::array::from_fn(|_| None);
+    let len = LEVELS - start_depth;
+    for (position, depth) in (start_depth..LEVELS).enumerate() {
+        layers[position] = Some((
+            route_bit(hash, depth),
+            control.reserve(1, "point-insert collision route")?,
+        ));
+    }
+    Ok(PreparedCollisionPath { layers, len })
+}
+
 impl<K, V> PreparedSplit<K, V> {
     fn pop(&mut self) -> Option<PreparedSplitLayer<K, V>> {
         self.len = self.len.checked_sub(1)?;
@@ -3113,6 +3155,7 @@ enum PreparedLeaf<K, V> {
     ReplaceEntry,
     Collision {
         collision: Arc<CollisionNode<K, V>>,
+        path: Option<PreparedCollisionPath<K, V>>,
     },
     JoinDistinct {
         current: Child<K, V>,
@@ -3165,9 +3208,12 @@ impl<K, V> PreparedLeaf<K, V> {
                 })))
             }
             Self::ReplaceEntry => PreparedAssembly::Child(Child::Entry(incoming)),
-            Self::Collision { collision } => {
+            Self::Collision { collision, path } => {
                 let _ = incoming;
-                PreparedAssembly::Child(Child::Collision(collision))
+                PreparedAssembly::Child(match path {
+                    Some(path) => path.commit(collision),
+                    None => Child::Collision(collision),
+                })
             }
             Self::JoinDistinct { current, split } => {
                 PreparedAssembly::Child(split.commit(current, Child::Entry(incoming)))
@@ -3423,6 +3469,7 @@ fn prepare_point_insert_change<K, V, E>(
                     hash,
                     entries: CollisionSequence::from_ordered_entries(&ordered, control)?,
                 }),
+                path: Some(prepare_collision_path(hash, probe.path.len, control)?),
             }
         }
         ProbeAction::CollisionReplace {
@@ -3436,6 +3483,7 @@ fn prepare_point_insert_change<K, V, E>(
                     hash: collision.hash,
                     entries: collision.entries.replace(index, incoming, control)?,
                 }),
+                path: None,
             }
         }
         ProbeAction::CollisionInsert { collision, index } => PreparedLeaf::Collision {
@@ -3443,6 +3491,7 @@ fn prepare_point_insert_change<K, V, E>(
                 hash: collision.hash,
                 entries: collision.entries.insert(index, incoming, control)?,
             }),
+            path: None,
         },
         ProbeAction::JoinDistinct {
             current,
@@ -3974,6 +4023,11 @@ impl<K, V> OtpHamtQueryRoute<K, V> {
                                     &mut control,
                                 )?,
                             }),
+                            path: Some(prepare_collision_path(
+                                self.hash,
+                                path_depth,
+                                &mut control,
+                            )?),
                         },
                         previous: None,
                         inserted: true,
@@ -3989,6 +4043,7 @@ impl<K, V> OtpHamtQueryRoute<K, V> {
                             hash: collision.hash,
                             entries: collision.entries.insert(index, &incoming, &mut control)?,
                         }),
+                        path: None,
                     },
                     previous: None,
                     inserted: true,
@@ -4155,6 +4210,7 @@ impl<K, V> OtpHamtSelectedQuery<K, V> {
                             hash: collision.hash,
                             entries: collision.entries.replace(index, &incoming, &mut control)?,
                         }),
+                        path: None,
                     },
                     previous: Some(Arc::clone(removed)),
                     inserted: false,
@@ -5206,7 +5262,7 @@ pub(crate) fn flat_copy_container_words(
     ordered.sort_unstable();
     fn count(routes: &[u64], depth: usize) -> Result<u64, OtpHamtError<core::convert::Infallible>> {
         let overflow = || OtpHamtError::Storage("copied HAMT word count");
-        if depth == LEVELS || (depth > 0 && routes.first() == routes.last()) {
+        if depth == LEVELS {
             // One collision tuple containing a cons for each entry.
             return u64::try_from(routes.len())
                 .ok()
@@ -5568,7 +5624,7 @@ fn count_bulk_child_nodes<K, V, E>(
     }
     let first_hash = rows[route_indices[start]].hash();
     let last_hash = rows[route_indices[end - 1]].hash();
-    if first_hash == last_hash {
+    if depth == LEVELS && first_hash == last_hash {
         return Ok(1);
     }
     if depth >= LEVELS {
@@ -5655,7 +5711,7 @@ fn emit_bulk_child<K, V, E>(
     }
     let first_hash = rows[route_indices[start]].hash();
     let last_hash = rows[route_indices[end - 1]].hash();
-    if first_hash == last_hash {
+    if depth == LEVELS && first_hash == last_hash {
         let route_len = end - start;
         let entries = control.reserve(route_len, "bulk collision entries")?;
         let sequence = PreparedBulkCollisionSequence::prepare(route_len, control)?;
