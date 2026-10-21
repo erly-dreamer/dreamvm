@@ -18,6 +18,10 @@ fn store(builder: &mut FunctionBuilder<'_>, base: Value, offset: usize, value: V
 fn guard(builder: &mut FunctionBuilder<'_>, condition: Value, refused: Block) {
     let accepted = builder.create_block();
     builder.ins().brif(condition, accepted, &[], refused, &[]);
+    // This private arm has its only predecessor. Seal it before reading
+    // caller variables so each guard forwards the original SSA values to
+    // the shared unpaid fallback instead of introducing forwarding phis.
+    builder.seal_block(accepted);
     builder.switch_to_block(accepted);
 }
 fn present(builder: &mut FunctionBuilder<'_>, value: Value, refused: Block) {
