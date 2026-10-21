@@ -16,8 +16,8 @@ qualified coordinate index, checks exact word equality, retains the first
 origin ordinal, then emits metadata in discovery order. Foreign-VM rejection,
 copy-literal skips, unsupported-family refusal and owner immutability remain.
 Temporary allocation refusal precedes output metadata only when selection
-needs storage. Actual simultaneous typed capacities contribute to the existing
-planner peak; the table retires before word backing allocation.
+needs storage. Actual simultaneous Vec payload capacities contribute to the
+existing planner peak; the table retires before word backing allocation.
 
 The single-node exception follows structural work, with no tuned threshold.
 A runtime tuple pointing to a selected literal traces two nodes. A runtime
@@ -33,7 +33,8 @@ with 1,024 origins. Its large-input gains do not excuse that cost. The revised
 confirmation still establishes small costs: tiny-hit CPU +3.740% with every
 paired command slower, small-copy +1.479% with 58 of 63 slower, and small-early
 +1.756% with 57 of 63 slower. Tiny-many has -0.711% CPU by ratio of medians,
-but only 32 of 63 paired commands improve and instructions rise +1.850%.
+but only 31 of 63 paired commands improve (32 are slower) and instructions
+rise +1.850%.
 There is no zero-cost claim and no further tuned branch is selected.
 
 ## Products and method
@@ -51,9 +52,11 @@ These different source baselines are never pooled. Source tags are
 Ordinary products use Rust 1.95.0, release optimization, default System
 allocation and no observation features or profile overrides. Baseline Term
 features are empty; the candidate adds only `literal-origin-seal-index`.
-Builds use `cargo test --release --locked -p dreamvm-term --lib --no-run
---message-format=json`, adding that private feature for the candidate. The
-actual Cargo artifact and complete feature closures qualify each freeze.
+Revised builds use `cargo test --release --locked -p dreamvm-term --lib
+--no-run --message-format=json`, adding that private feature for the candidate.
+Original precursor builds omit `--locked`; exact commands remain in their
+separate freeze manifests. The actual Cargo artifact and complete feature
+closures qualify each freeze.
 Revised ordinary executable SHA-256 identities are:
 
 - Baseline: `ac6eb2cdfe91e8f1acd69c8e3c6c67bc80d811c94c9150ed3925199514263068`
@@ -136,8 +139,10 @@ Before production selection, the focused first-match VM rejection,
 selection-refusal/skip and fixed-work controls pass, including both one-node
 and indexed traces. Strict candidate Term lib/tests clippy passes after removal
 of an unnecessary explicit drop in the private test. All eighteen ordinary
-release correctness smokes pass. Formatting and diff checks pass. Production
-selection validation is recorded with the integration change; the frozen
-campaign remains immutable. Documentation effect is maintainer-only: the
-private sealing algorithm and evidence change, with no public API or BEAM
-behavior change.
+release correctness smokes pass. At production selection source
+`fd55cc37ce`, 993 default Term libtests pass with six skipped; strict default
+Term lib/tests clippy, formatting and diff checks pass. The packet retains
+that source identity, exact argument vectors, raw logs and exit receipts.
+The frozen campaign remains immutable. Documentation effect is
+maintainer-only: the private sealing algorithm and evidence change, with no
+public API or BEAM behavior change.
