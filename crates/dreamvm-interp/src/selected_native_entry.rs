@@ -2834,7 +2834,9 @@ impl Dispatcher<'_, '_> {
         // A future site may never have reached ordinary dispatch. Repeat its
         // canonical table lookups instead of requiring the cached no-BIF hint.
         // This is value-independent and conservatively excludes every BIF.
-        if Self::module_may_intercept(target_module.atom().as_str())
+        // ETS owns a separate post-BIF point-dispatch boundary.
+        if target_module.atom().as_str() == "ets"
+            || Self::module_may_intercept(target_module.atom().as_str())
             || self
                 .bif_table
                 .lookup(
