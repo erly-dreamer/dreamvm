@@ -33,10 +33,19 @@ fn completion(scheduler: &mut crate::Scheduler, pid: &DreamPid, deadline: Instan
     }
 }
 
-pub(crate) fn run_from_env() {
-    let size: usize = std::env::var("DREAM_SNAPSHOT_SIZE").unwrap().parse().unwrap();
-    let rounds: usize = std::env::var("DREAM_SNAPSHOT_ROUNDS").unwrap().parse().unwrap();
-    let retained: usize = std::env::var("DREAM_SNAPSHOT_RETAINED").unwrap().parse().unwrap();
+pub(crate) fn run_from_env(observation: dreamvm_alloc::GlobalObservation) {
+    let size: usize = std::env::var("DREAM_SNAPSHOT_SIZE")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let rounds: usize = std::env::var("DREAM_SNAPSHOT_ROUNDS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let retained: usize = std::env::var("DREAM_SNAPSHOT_RETAINED")
+        .unwrap()
+        .parse()
+        .unwrap();
     let operation = std::env::var("DREAM_SNAPSHOT_OPERATION").unwrap();
     let kind = std::env::var("DREAM_SNAPSHOT_KIND").unwrap();
     let source = std::env::var("DREAM_SNAPSHOT_SOURCE").unwrap();
@@ -58,6 +67,9 @@ pub(crate) fn run_from_env() {
             let mut bifs = dreamvm_bif_erlang::BifTable::new();
             bifs.extend_process_bif_resolver();
             let mut scheduler = crate::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs).unwrap();
+            let accounting = &scheduler.env.vm_registries.memory_accounting;
+            accounting.certify_complete_contexts(observation);
+            let _accounting = accounting.context(dreamvm_alloc::AllocationCategory::Other).enter();
             let mut fixture = None;
             for (name, bytes) in [
                 ("erlang", include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erlang.beam").as_slice()),
