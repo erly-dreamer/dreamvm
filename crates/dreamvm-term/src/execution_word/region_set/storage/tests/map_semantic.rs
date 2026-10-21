@@ -7262,10 +7262,15 @@ fn measure_fragment_head_memo_resources() {
     assert!(bytes.post_insert_high_water_bytes > 0);
     assert_eq!(bytes.post_drop_live_bytes, 0);
     #[cfg(feature = "fragment-head-memo-index")]
-    if heads >= 65 {
-        assert!(bytes.promotion_overlap_requested_bytes > 0);
-    } else {
-        assert_eq!(bytes.promotion_overlap_requested_bytes, 0);
+    {
+        // Independent nested fixtures retain outer and child heads. Binding
+        // fixtures retain each bound head plus their one unbound head.
+        let memo_keys = if bindings { heads + 1 } else { heads * 2 };
+        if memo_keys > 64 {
+            assert!(bytes.promotion_overlap_requested_bytes > 0);
+        } else {
+            assert_eq!(bytes.promotion_overlap_requested_bytes, 0);
+        }
     }
     #[cfg(not(feature = "fragment-head-memo-index"))]
     assert_eq!(bytes.promotion_overlap_requested_bytes, 0);
