@@ -20346,6 +20346,30 @@ fn seal_region_set_detach_source(
                             }
                         }
                     }
+                    (FragmentObjectShape::Fun, DescriptorRecordKind::ResidentLiteralArea) => {
+                        let DecodedExecutionWord::External(reference) = node.word.decode()
+                            .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))? else {
+                            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                        };
+                        let (edge, object) = source.literal_fragment_source(reference)
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let backing = edge.semantic_backing()
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let fun = backing.fun_projection(object)
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let payload = fun.env.len().checked_add(FRAGMENT_FUN_METADATA_WORDS)
+                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                        words.push(FragmentStorageWord::from_region_set_header(ObjectKind::Fun,
+                            u64::try_from(payload).map_err(|_| RegionSetFragmentDetachRejection::Capacity)?)
+                            .map_err(RegionSetFragmentDetachRejection::Word)?);
+                        words.extend_from_slice(fun.metadata);
+                        for field in 0..node.field_count {
+                            let (child, location) = node.field_word(&source, field)?;
+                            words.push(encode_detached_execution_word_with_occurrence(&source, &nodes, &index,
+                                segment, child, location,
+                                literal_bindings.as_ref().and_then(|bindings| bindings.child(node_ordinal, field)))?);
+                        }
+                    }
                     (FragmentObjectShape::Fun, DescriptorRecordKind::ResidentFun) => {
                         // SAFETY: the exact checked descriptor kind selects
                         // one initialized dormant Fun descriptor.

@@ -385,6 +385,8 @@ pub(super) struct FragmentFunProjection<'backing> {
     pub(super) new_uniq: Option<[u8; 16]>,
     pub(super) creator: Option<ValidatedLocalIdentityPayload>,
     pub(super) env: &'backing [FragmentStorageWord],
+    /// Original validated dormant metadata, without environment children.
+    pub(super) metadata: &'backing [FragmentStorageWord],
 }
 
 #[derive(Clone, Copy)]
@@ -1522,6 +1524,7 @@ fn fragment_fun_payload(payload: &[FragmentStorageWord]) -> Option<FragmentFunPr
         new_uniq: shape.new_uniq,
         creator: shape.creator,
         env: shape.env,
+        metadata: &payload[..FRAGMENT_FUN_METADATA_WORDS],
     })
 }
 

@@ -37,11 +37,19 @@ impl RegionSetDetachNode {
         else {
             return Ok(false);
         };
-        let (slot, plan, _) = source
+        let (slot, plan, record) = source
             .record_pointer(slot_index)
             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
         if slot.generation != slot_generation {
             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+        }
+        if plan.kind == DescriptorRecordKind::ResidentFun {
+            let fun = record.fun();
+            fun.validate_marker(source.marker())
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            // OTP exports are global literals. Persistent insertion copies
+            // each encountered shell even though ordinary creation costs zero.
+            return Ok(fun.kind == FunKind::External);
         }
         Ok(plan.kind == DescriptorRecordKind::ResidentLiteralArea)
     }
@@ -586,6 +594,14 @@ pub(super) fn detach_literal_descriptor_plan(
                 JoinedFragmentBinaryProjection::Leased { .. } => 5,
             };
             (span, 0)
+        }
+        FragmentObjectShape::Fun => {
+            let fun = backing.fun_projection(object).map_err(|_| invalid())?;
+            (
+                fun.env.len().checked_add(FRAGMENT_FUN_METADATA_WORDS + 1)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                fun.env.len(),
+            )
         }
         FragmentObjectShape::Resource => {
             edge.joined_resource_identity(object)
