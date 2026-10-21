@@ -737,12 +737,25 @@ pub(crate) fn verify_body(
     else {
         return None;
     };
-    let InstructionData::Binary { opcode: Opcode::Band, args: structural } = function.dfg.insts[definition(function, bounded)?] else { return None; };
+    let InstructionData::Binary {
+        opcode: Opcode::Band,
+        args: structural,
+    } = function.dfg.insts[definition(function, bounded)?]
+    else {
+        return None;
+    };
     let capacity = definition(function, structural[0])?;
     if !matches!(function.dfg.insts[capacity], InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::UnsignedLessThanOrEqual, args }
         if same(function, args[0], params[3]) && constant(function, args[1]) == Some(1 << 20))
-        || !comparison(function, structural[1], IntCC::UnsignedLessThanOrEqual, params[9], params[3])
-        || blocks[1].block(&function.dfg.value_lists) != draft.refusal.block {
+        || !comparison(
+            function,
+            structural[1],
+            IntCC::UnsignedLessThanOrEqual,
+            params[9],
+            params[3],
+        )
+        || blocks[1].block(&function.dfg.value_lists) != draft.refusal.block
+    {
         return None;
     }
     let mut external = draft
@@ -2053,7 +2066,8 @@ mod tests {
                 draft.scalar_entries.get_mut(&exit.block).unwrap()[0] = initial;
                 draft.context.func.dfg.inst_args_mut(store)[0] = initial;
             } else {
-                let (block, index) = draft
+                let cfg = ControlFlowGraph::with_function(function);
+                let (block, index, predecessor) = draft
                     .scalar_entries
                     .iter()
                     .find_map(|(block, values)| {
@@ -2064,25 +2078,35 @@ mod tests {
                             ValueDef::Param(owner, index)
                                 if owner == *block && !same(function, values[0], initial) =>
                             {
-                                Some((*block, index))
+                                cfg.pred_iter(*block)
+                                    .find(|pred| {
+                                        function.dfg.insts[pred.inst]
+                                            .branch_destination(
+                                                &function.dfg.jump_tables,
+                                                &function.dfg.exception_tables,
+                                            )
+                                            .iter()
+                                            .any(|edge| {
+                                                edge.block(&function.dfg.value_lists) == *block
+                                                    && edge
+                                                        .args(&function.dfg.value_lists)
+                                                        .nth(index)
+                                                        .and_then(|arg| arg.as_value())
+                                                        .is_some_and(|value| {
+                                                            !same(function, value, initial)
+                                                        })
+                                            })
+                                    })
+                                    .map(|pred| (*block, index, pred.inst))
                             }
                             _ => None,
                         }
                     })
-                    .expect("real recursion has a remaining-budget phi");
-                let cfg = ControlFlowGraph::with_function(function);
-                let predecessor = cfg.pred_iter(block).find(|pred| {
-                    function.dfg.insts[pred.inst].branch_destination(&function.dfg.jump_tables, &function.dfg.exception_tables).iter().any(|edge| {
-                        edge.block(&function.dfg.value_lists) == block
-                            && edge.args(&function.dfg.value_lists).nth(index).and_then(|arg| arg.as_value()).is_some_and(|value| !same(function, value, initial))
-                    })
-                }).expect("a paid predecessor enters the budget phi").inst;
+                    .expect("real recursion has a budget phi with a paid predecessor");
                 let function = &mut draft.context.func;
                 let dfg = &mut function.dfg;
-                let edges = dfg.insts[predecessor].branch_destination_mut(
-                    &mut dfg.jump_tables,
-                    &mut dfg.exception_tables,
-                );
+                let edges = dfg.insts[predecessor]
+                    .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables);
                 let edge = edges
                     .iter_mut()
                     .find(|edge| edge.block(&dfg.value_lists) == block)
@@ -2156,18 +2180,31 @@ mod tests {
     fn scalar_leaf_cannot_add_a_small_only_entry_refusal() {
         let (mut draft, identity) = draft("jit_callext_b", "add");
         let function = &draft.context.func;
-        let params = function.dfg.block_params(function.layout.blocks().next().unwrap()).to_vec();
+        let params = function
+            .dfg
+            .block_params(function.layout.blocks().next().unwrap())
+            .to_vec();
         let cfg = ControlFlowGraph::with_function(function);
-        let branch = cfg.pred_iter(draft.refusal.block).find_map(|pred| {
-            let InstructionData::Brif { arg, .. } = function.dfg.insts[pred.inst] else { return None; };
-            compared_constant(function, arg, IntCC::Equal, params[9], 0).then_some(pred.inst)
-        }).unwrap();
+        let branch = cfg
+            .pred_iter(draft.refusal.block)
+            .find_map(|pred| {
+                let InstructionData::Brif { arg, .. } = function.dfg.insts[pred.inst] else {
+                    return None;
+                };
+                compared_constant(function, arg, IntCC::Equal, params[9], 0).then_some(pred.inst)
+            })
+            .unwrap();
         let condition = function.dfg.inst_args(branch)[0];
         let function = &mut draft.context.func;
         let mut cursor = FuncCursor::new(function).at_inst(branch);
         let word = cursor.ins().load(I64, MemFlagsData::new(), params[0], 0);
-        let tag = cursor.ins().band_imm(word, dreamvm_term::fixnum::TAG_MASK as i64);
-        let small = cursor.ins().icmp_imm(IntCC::Equal, tag, dreamvm_term::fixnum::SMALL_TAG as i64);
+        let tag = cursor
+            .ins()
+            .band_imm(word, dreamvm_term::fixnum::TAG_MASK as i64);
+        let small =
+            cursor
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, dreamvm_term::fixnum::SMALL_TAG as i64);
         let restricted = cursor.ins().band(condition, small);
         function.dfg.inst_args_mut(branch)[0] = restricted;
         assert!(verify_body(&draft, identity).is_none());
@@ -2177,8 +2214,21 @@ mod tests {
     fn a_later_debit_cannot_restart_from_the_invocation_budget() {
         let (mut draft, identity) = draft("fib", "fib");
         let function = &draft.context.func;
-        let initial = function.dfg.block_params(function.layout.blocks().next().unwrap())[5];
-        let debit = draft.debits.iter().find(|debit| !same(function, function.dfg.inst_args(debit.instruction)[0], initial)).unwrap().instruction;
+        let initial = function
+            .dfg
+            .block_params(function.layout.blocks().next().unwrap())[5];
+        let debit = draft
+            .debits
+            .iter()
+            .find(|debit| {
+                !same(
+                    function,
+                    function.dfg.inst_args(debit.instruction)[0],
+                    initial,
+                )
+            })
+            .unwrap()
+            .instruction;
         draft.context.func.dfg.inst_args_mut(debit)[0] = initial;
         assert!(verify_body(&draft, identity).is_none());
     }

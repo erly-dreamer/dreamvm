@@ -57,13 +57,22 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
         insert(debit.instruction, Event::Debit(debit.amount))?;
     }
     for parent in &draft.parents {
-        let InstructionData::Store { args, .. } = function.dfg.insts[parent.term_store] else { return None; };
+        let InstructionData::Store { args, .. } = function.dfg.insts[parent.term_store] else {
+            return None;
+        };
         let index = record_index(function, args[1])?;
         let cfg = ControlFlowGraph::with_function(function);
         let dom = DominatorTree::with_function(function, &cfg);
         if function.layout.inst_block(parent.count_update) != Some(parent.push_block)
-            || !dom.dominates(parent.coordinate_store, parent.count_update, &function.layout)
-            || !dom.dominates(parent.term_store, parent.count_update, &function.layout) { return None; }
+            || !dom.dominates(
+                parent.coordinate_store,
+                parent.count_update,
+                &function.layout,
+            )
+            || !dom.dominates(parent.term_store, parent.count_update, &function.layout)
+        {
+            return None;
+        }
         insert(parent.count_update, Event::Push(index))?;
     }
     for parent in &draft.parent_restores {
@@ -71,7 +80,10 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
         else {
             return None;
         };
-        insert(parent.term_load, Event::Pop(record_index(function, address)?))?;
+        insert(
+            parent.term_load,
+            Event::Pop(record_index(function, address)?),
+        )?;
     }
     for site in &draft.publications {
         insert(site.reload_reductions, Event::Reload(0))?;
@@ -85,8 +97,20 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
 }
 
 fn record_index(function: &Function, address: Value) -> Option<Value> {
-    let InstructionData::Binary { opcode: Opcode::Iadd, args } = function.dfg.insts[definition(function, address)?] else { return None; };
-    let InstructionData::Binary { opcode: Opcode::Imul, args } = function.dfg.insts[definition(function, args[1])?] else { return None; };
+    let InstructionData::Binary {
+        opcode: Opcode::Iadd,
+        args,
+    } = function.dfg.insts[definition(function, address)?]
+    else {
+        return None;
+    };
+    let InstructionData::Binary {
+        opcode: Opcode::Imul,
+        args,
+    } = function.dfg.insts[definition(function, args[1])?]
+    else {
+        return None;
+    };
     Some(args[0])
 }
 
@@ -126,7 +150,9 @@ fn transfer(
                     let (slot, increment) = match *event {
                         Event::Debit(amount) => (0, -i64::from(amount)),
                         Event::Push(index) => {
-                            if !same(function, index, current[1]) { return None; }
+                            if !same(function, index, current[1]) {
+                                return None;
+                            }
                             (1, 1)
                         }
                         _ => return None,
