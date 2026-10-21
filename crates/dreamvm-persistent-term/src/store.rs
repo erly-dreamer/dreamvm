@@ -883,6 +883,76 @@ mod tests {
     }
 
     #[test]
+    fn copy_only_bindings_retire_without_dispatcher_work() {
+        use dreamvm_term::{
+            PreparedModuleLiteralValueBatch, PreparedTermBuildPlan,
+            RegionSetFragmentInstallVHeapBase, RegionSetOwner, TermBuildRootMap,
+        };
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let copy_only = || {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let module = builder.atom(
+                    dreamvm_term::atom_registry::intern("copy_only_module")
+                        .atom()
+                        .clone(),
+                )?;
+                let name = builder.atom(
+                    dreamvm_term::atom_registry::intern("copy_only_record")
+                        .atom()
+                        .clone(),
+                )?;
+                let record = builder.native_record(module, name, false, &[])?;
+                builder.select_result(record)
+            })
+            .unwrap();
+            let prepared = plan
+                .prepare_same_vm_native_record_term_build(
+                    PreparedModuleLiteralValueBatch::empty(),
+                    |atom| {
+                        Ok::<_, core::convert::Infallible>(
+                            dreamvm_term::atom_registry::intern_atom(&atom),
+                        )
+                    },
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                )
+                .unwrap();
+            let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
+            let committed = owner
+                .install_prepared_same_vm_module_literal_term_build(
+                    &lease,
+                    Box::new([]),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            let detached = owner
+                .detach_fragment_root_batch(&lease, &[committed.exported_root])
+                .unwrap();
+            drop(owner);
+            detached
+                .fragment
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap()
+        };
+        let table = PersistentTermTable::new_runtime_in_domain(lease.fragment_publication_domain());
+        table.put(small(1), copy_only()).unwrap();
+        let retained = table.lookup(small(1)).unwrap().unwrap();
+        table.put(small(1), copy_only()).unwrap();
+        assert_eq!(retained.persistent_value_is_published(), Some(true));
+        table.put(small(2), copy_only()).unwrap();
+        assert!(table.erase(small(1)).unwrap());
+        assert_eq!(retained.persistent_value_is_published(), Some(false));
+        assert!(table.take_retired_value().is_none());
+        table.erase_all().unwrap();
+        assert!(table.take_retired_value().is_none());
+        table.finish_runtime_releases().unwrap();
+    }
+
+    #[test]
     fn empty_tuple_bindings_retire_without_dispatcher_work() {
         use dreamvm_term::external_manifest::ExternalManifestVmOwner;
         use dreamvm_term::{
@@ -923,7 +993,25 @@ mod tests {
         table.put(small(1), legacy_empty()).unwrap();
         let retained = table.lookup(small(1)).unwrap().unwrap();
         table.put(small(1), legacy_empty()).unwrap();
-        assert!(retained.has_same_retained_root(&OwnedTerm::portable_empty_tuple()));
+        let mut shape = dreamvm_term::OwnedTermExactCompareWorkspace::for_container_shape(
+            retained.clone(),
+            VecDeque::new(),
+        );
+        loop {
+            match shape
+                .resume_container_shape(1)
+                .unwrap_or_else(|_| panic!("the retained empty tuple has a valid shape"))
+            {
+                dreamvm_term::OwnedTermContainerShapeProgress::Pending { .. } => {}
+                dreamvm_term::OwnedTermContainerShapeProgress::Ready { shape, .. } => {
+                    assert_eq!(
+                        shape,
+                        dreamvm_term::OwnedTermContainerShape::Tuple { arity: 0 }
+                    );
+                    break;
+                }
+            }
+        }
         assert_eq!(retained.persistent_value_is_published(), None);
         table.put(small(2), legacy_empty()).unwrap();
         assert!(table.erase(small(1)).unwrap());
