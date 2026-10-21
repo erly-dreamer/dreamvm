@@ -2384,64 +2384,102 @@ fn literal_seal_fixture(
 }
 
 #[test]
-#[cfg(feature = "literal-origin-seal-index")]
-fn literal_seal_index_preserves_first_match_and_scratch_refusal() {
+fn literal_seal_preserves_first_match_vm_rejection() {
     let domain = Domain::new();
     let (owner, root) = literal_seal_fixture(&domain, 3, 2, Some(1));
     let before = owner_projection_state(&owner);
-    let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-    let traversal = trace_region_set_detach_cohort(
-        &source,
-        &[root],
-        RegionSetFragmentDetachFaultSelector::default(),
-    )
-    .unwrap();
     let foreign = Domain::new();
     let (foreign_owner, _) = literal_seal_fixture(&foreign, 1, 0, Some(0));
-    let mut origins = source.literal_origins.to_vec();
+    let mut origins = owner.live_header().unwrap().literal_origins.clone();
     let mut first = origins[1].clone();
     first.origin = foreign_owner.live_header().unwrap().literal_origins[0]
         .origin
         .clone();
     origins.insert(1, first);
-    source.literal_origins = &origins;
-    let selected = select_detach_literal_origins(
-        &source,
-        &traversal.nodes,
-        &traversal.index,
-        false,
-        RegionSetFragmentDetachFaultSelector::default(),
-    )
-    .unwrap();
-    for (node, selected) in traversal.nodes.iter().zip(selected.iter()) {
-        assert_eq!(
-            *selected,
-            origins.iter().position(|entry| entry.word == node.word)
-        );
-        if let Some(ordinal) = selected {
-            assert_eq!(*ordinal, 1);
-            assert!(
-                !origins[*ordinal]
-                    .origin
-                    .belongs_to_vm(&domain.lease.vm_identity_domain())
-            );
+    for foreign_first in [true, false] {
+        if !foreign_first {
+            origins.swap(1, 2);
         }
-    }
-    assert_eq!(selected.iter().flatten().count(), 1);
-    drop(source);
-    assert!(matches!(
-        seal_region_set_detach_traversal(
-            &owner,
+        let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        source.literal_origins = &origins;
+        let traversal = trace_region_set_detach_cohort(
+            &source,
+            &[root],
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+        .unwrap();
+        let sealed = seal_region_set_detach_source(
+            &source,
             &domain.lease,
             &[root],
             traversal,
-            RegionSetFragmentDetachFaultSelector::selected(
-                RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation
-            ),
-        ),
-        Err(RegionSetFragmentDetachRejection::AllocationFailure)
-    ));
-    assert_eq!(owner_projection_state(&owner), before);
+            RegionSetFragmentDetachFaultSelector::default(),
+        );
+        if foreign_first {
+            assert!(matches!(
+                sealed,
+                Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
+            ));
+        } else {
+            let sealed = sealed.unwrap();
+            assert_eq!(
+                sealed.report.literal_origin_metadata_requested_allocations,
+                1
+            );
+            assert_eq!(
+                sealed.report.literal_origin_metadata_requested_bytes,
+                size_of::<DetachedModuleLiteralOrigin>()
+            );
+        }
+        assert_eq!(owner_projection_state(&owner), before);
+    }
+}
+
+#[test]
+#[cfg(feature = "literal-origin-seal-index")]
+fn literal_seal_index_scratch_refusal_and_skips() {
+    let domain = Domain::new();
+    for (origins, nodes, selected, copy_literals) in [
+        (3, 2, Some(1), false),
+        (0, 2, None, false),
+        (3, 0, None, false),
+        (3, 2, Some(1), true),
+    ] {
+        let (owner, root) = literal_seal_fixture(&domain, origins, nodes, selected);
+        let before = owner_projection_state(&owner);
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let mut traversal = trace_region_set_detach_cohort(
+            &source,
+            &[root],
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+        .unwrap();
+        traversal.copy_literals = copy_literals;
+        let fault = RegionSetFragmentDetachFaultSelector::selected(
+            RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation,
+        );
+        let needs_scratch = !copy_literals && origins != 0 && nodes != 0;
+        let selection = select_detach_literal_origins(
+            &source,
+            &traversal.nodes,
+            &traversal.index,
+            copy_literals,
+            fault,
+        );
+        if needs_scratch {
+            assert!(matches!(
+                selection,
+                Err(RegionSetFragmentDetachRejection::AllocationFailure)
+            ));
+            assert!(matches!(
+                seal_region_set_detach_source(&source, &domain.lease, &[root], traversal, fault,),
+                Err(RegionSetFragmentDetachRejection::AllocationFailure)
+            ));
+        } else {
+            assert_eq!(selection.unwrap().capacity(), 0);
+        }
+        assert_eq!(owner_projection_state(&owner), before);
+    }
 }
 
 #[test]
@@ -2501,8 +2539,18 @@ fn literal_seal_fixed_work_consumer() {
                         &[root],
                         traversal,
                         RegionSetFragmentDetachFaultSelector::default(),
-                    )
-                    .unwrap();
+                    );
+                    if nodes == 0 && selected.is_none() {
+                        assert!(matches!(
+                            detached,
+                            Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
+                                TermFamily::Immediate
+                            ))
+                        ));
+                        assert_eq!(owner_projection_state(&owner), before);
+                        continue;
+                    }
+                    let detached = detached.unwrap();
                     assert_eq!(
                         detached
                             .report

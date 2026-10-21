@@ -18982,11 +18982,21 @@ fn seal_region_set_detach_traversal(
     owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
     roots: &[ExecutionWord],
-    mut traversal: RegionSetDetachTraversal,
+    traversal: RegionSetDetachTraversal,
     faults: RegionSetFragmentDetachFaultSelector,
 ) -> Result<RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection> {
     let source = LiveB5Source::open_region_set_detach(owner)
         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+    seal_region_set_detach_source(&source, lease, roots, traversal, faults)
+}
+
+fn seal_region_set_detach_source(
+    source: &LiveB5Source<'_>,
+    lease: &SchedulerTermLease,
+    roots: &[ExecutionWord],
+    mut traversal: RegionSetDetachTraversal,
+    faults: RegionSetFragmentDetachFaultSelector,
+) -> Result<RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection> {
     let literal_bindings =
         persistent_literal_copy::prepare(&source, roots, &mut traversal, faults)?;
     let RegionSetDetachTraversal {
