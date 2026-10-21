@@ -257,10 +257,14 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
             };
             assert_eq!(receipts.len(), 3);
             assert_eq!(
-                receipts[0], receipts[1],
-                "key depth changed public member cost"
+                receipts.as_slice(),
+                &[
+                    Term::SmallInteger(2),
+                    Term::SmallInteger(2),
+                    Term::SmallInteger(1),
+                ],
+                "pinned OTP 29.0.5 reports {{2, 2, 1}}; DREAM returned {result:?}"
             );
-            assert_eq!(receipts[2], Term::SmallInteger(1));
         })
         .unwrap()
         .join()

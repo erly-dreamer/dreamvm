@@ -124,8 +124,9 @@ pub const DEMONITOR1_COST: u32 = 2;
 pub const DEMONITOR2_COST: u32 = 2;
 /// Reduction cost for `erlang:process_flag/2`.
 pub const PROCESS_FLAG_COST: u32 = 1;
-/// Reduction cost for `erlang:process_info/2`.
-pub const PROCESS_INFO_COST: u32 = 2;
+/// Fixed reduction cost for `erlang:process_info/2`; item work is charged by
+/// the selected body after validating its request.
+pub const PROCESS_INFO_COST: u32 = 0;
 /// Reduction cost for `erlang:process_info/1` (all-keys form -- more expensive).
 pub const PROCESS_INFO_1_COST: u32 = 4;
 /// Reduction cost for `erlang:function_exported/3`.
@@ -3256,10 +3257,12 @@ fn selected_process_info_key_is_valid(key: TermRef<'_>) -> Result<bool, ()> {
     .ok_or(())?
 }
 
-fn selected_process_info_request(args: BifArgs<'_>) -> Result<SelectedIntrospectRequest, ()> {
+fn selected_process_info_request(args: BifArgs<'_>) -> Result<(SelectedIntrospectRequest, u32), ()> {
     args.with_term_ref(1, |key| {
         if let Some(atom) = key.as_atom().map_err(|_| ())? {
-            return selected_process_info_atom_request(&atom).ok_or(());
+            return selected_process_info_atom_request(&atom)
+                .map(|request| (request, 1))
+                .ok_or(());
         }
         if key.tuple_arity().map_err(|_| ())? == Some(2) {
             let dictionary = key
@@ -3273,6 +3276,7 @@ fn selected_process_info_request(args: BifArgs<'_>) -> Result<SelectedIntrospect
                     request_argument: 1,
                     tuple_element: 1,
                 })
+                .map(|request| (request, 1))
                 .ok_or(());
         }
 
@@ -3297,12 +3301,18 @@ fn selected_process_info_request(args: BifArgs<'_>) -> Result<SelectedIntrospect
                 }
             })
             .map_err(|_| ())?;
-        if projection_failed || !valid || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+        if projection_failed || !valid {
             return Err(());
         }
-        Ok(SelectedIntrospectRequest::KeyList {
-            request_argument: 1,
-        })
+        let RegionSetListVisit::Proper { elements } = visit else {
+            return Err(());
+        };
+        Ok((
+            SelectedIntrospectRequest::KeyList {
+                request_argument: 1,
+            },
+            u32::try_from(elements).unwrap_or(u32::MAX),
+        ))
     })
     .map_err(|_| ())?
 }
@@ -3345,7 +3355,7 @@ fn selected_process_info_trap<'call>(
     module = "erlang",
     name = "process_info",
     arity = 2,
-    cost = 2,
+    cost = 0,
     wants_process = true
 )]
 fn bif_process_info_selected<'call>(
@@ -3367,7 +3377,7 @@ fn bif_process_info_selected<'call>(
                 .expect("a rejected PID projection leaves the terminal available");
         }
     };
-    let request = match selected_process_info_request(args) {
+    let (request, items) = match selected_process_info_request(args) {
         Ok(request) => request,
         Err(()) => {
             return call
@@ -3396,6 +3406,10 @@ fn bif_process_info_selected<'call>(
                 .expect("a rejected introspection effect leaves the terminal available");
         }
     };
+    // OTP 29.0.5 erl_bif_info.c::process_info_aux increments reds once
+    // per requested item, including duplicates. An empty list costs zero;
+    // invalid or absent targets return before the item loop.
+    call.charge_extra_reductions(items);
     selected_process_info_trap(wait)
 }
 
