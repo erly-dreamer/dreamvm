@@ -63,6 +63,8 @@ mod owner_map_semantic;
 mod owner_read;
 mod owner_term_build;
 mod portable_hash;
+mod physical;
+use physical::RegionSetCore;
 mod segment;
 mod semantic_pair;
 use segment::SegmentGeometry;
@@ -2009,7 +2011,7 @@ struct B5Handle(NonNull<B5Header>);
 /// that the eventual atomic `ProcessHeap` holder will consume.
 #[doc(hidden)]
 pub struct RegionSetOwner {
-    handle: Option<B5Handle>,
+    core: Option<ControlBox<RegionSetCore, OriginAllocator>>,
 }
 
 #[derive(Clone)]
@@ -2097,18 +2099,6 @@ pub(in crate::execution_word) fn seal_nested_store_owned_fragment(
         .map_err(RegionSetFragmentDetachRejection::Fragment)?;
     Ok((detached, report))
 }
-
-// SAFETY: `RegionSetOwner` is the sole published owner of the allocation named
-// by its optional handle. Moving the owner transfers that unique destruction
-// authority without moving the allocation or changing the provenance retained
-// by `NonNull<B5Header>`. Every initialized value that can live in the
-// allocation is required to be `Send` by `assert_published_storage_is_send`
-// below. Partial drafts and raw handles do not implement `Send`, and every
-// projection or mutation operation borrows the owner, so no access authority
-// can coexist with its move. The owner remains `!Sync`; destination-thread
-// access still requires exclusive owner authority, and final retirement drops
-// every initialized record before deallocating the allocation exactly once.
-unsafe impl Send for RegionSetOwner {}
 
 const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
     const fn assert_send<T: Send>() {}
@@ -10241,7 +10231,7 @@ impl Drop for B5Draft {
 impl RegionSetOwner {
     /// Terminal placeholder while a transaction owns the complete owner.
     fn withdrawn() -> Self {
-        Self { handle: None }
+        Self { core: None }
     }
 
     /// Move the complete owner through one allocation-free transaction.

@@ -1,0 +1,294 @@
+//! Safe physical custody for one RegionSet publication.
+//!
+//! Word buffers are initialized through their reserved capacity before their
+//! addresses can enter execution words. A fitting append mutates their vacant
+//! suffix without resizing them. Stopped replacement owns new buffers and
+//! rewrites coordinates before publishing its core.
+
+#![forbid(unsafe_code)]
+
+use super::*;
+
+/// The existing resident payload variants and HAMT's existing special input
+/// share one physical record authority. A record's kind is derived here,
+/// rather than stored in a second tag next to its payload.
+pub(super) enum ColdRecord {
+    Resident(ResidentDescriptorInput),
+    Hamt(HamtDescriptor),
+}
+
+impl ColdRecord {
+    pub(super) fn kind(&self) -> DescriptorRecordKind {
+        match self {
+            Self::Resident(record) => record.kind(),
+            Self::Hamt(_) => DescriptorRecordKind::HamtMap,
+        }
+    }
+    pub(super) fn big_int(&self) -> &ResidentBigIntDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::BigInt(record)) => record,
+            _ => panic!("a qualified record retains its BigInt kind"),
+        }
+    }
+
+    pub(super) fn float(&self) -> &ResidentFloatDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::Float(record)) => record,
+            _ => panic!("a qualified record retains its Float kind"),
+        }
+    }
+
+    pub(super) fn reference(&self) -> &ResidentRefDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::Ref(record)) => record,
+            _ => panic!("a qualified record retains its Ref kind"),
+        }
+    }
+
+    pub(super) fn magic_ref(&self) -> &ResidentMagicRefDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::MagicRef(record)) => record.get(),
+            _ => panic!("a qualified record retains its MagicRef kind"),
+        }
+    }
+
+    pub(super) fn fun(&self) -> &ResidentFunDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::Fun(record)) => record,
+            _ => panic!("a qualified record retains its Fun kind"),
+        }
+    }
+
+    pub(super) fn port(&self) -> &ResidentPortDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::Port(record)) => record,
+            _ => panic!("a qualified record retains its Port kind"),
+        }
+    }
+
+    pub(super) fn resource(&self) -> &ResidentResourceDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::Resource(record)) => record.get(),
+            _ => panic!("a qualified record retains its Resource kind"),
+        }
+    }
+
+    pub(super) fn pid(&self) -> &ResidentPidDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::Pid(record)) => record,
+            _ => panic!("a qualified record retains its Pid kind"),
+        }
+    }
+
+    pub(super) fn flat_map(&self) -> &ResidentFlatMapDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::FlatMap(record)) => record,
+            _ => panic!("a qualified record retains its FlatMap kind"),
+        }
+    }
+
+    pub(super) fn map_origin(&self) -> &ResidentMapOriginDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::MapOrigin(record)) => record,
+            _ => panic!("a qualified record retains its MapOrigin kind"),
+        }
+    }
+
+    pub(super) fn binary_lease(&self) -> &ResidentBinaryLeaseDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::BinaryLease(record)) => record,
+            _ => panic!("a qualified record retains its BinaryLease kind"),
+        }
+    }
+
+    pub(super) fn match_context(&self) -> &ResidentMatchContextDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::MatchContext(record)) => record,
+            _ => panic!("a qualified record retains its MatchContext kind"),
+        }
+    }
+
+    pub(super) fn native_record(&self) -> &ResidentNativeRecordDescriptor {
+        match self {
+            Self::Resident(ResidentDescriptorInput::NativeRecord(record)) => record,
+            _ => panic!("a qualified record retains its NativeRecord kind"),
+        }
+    }
+
+    pub(super) fn hamt(&self) -> &HamtDescriptor {
+        match self {
+            Self::Hamt(record) => record,
+            _ => panic!("a qualified record retains its HAMT kind"),
+        }
+    }
+
+}
+
+pub(super) struct ColdSlot {
+    pub(super) generation: DescriptorSlotGeneration,
+    pub(super) age: HeapObjectAge,
+    pub(super) placement: HeapObjectPlacement,
+    pub(super) record: ColdRecord,
+}
+
+/// All entries, including the vacant suffix, are initialized safe values.
+/// The committed live extent stays in the core's canonical geometry.
+pub(super) struct DirectBuffer {
+    pub(super) words: ControlVec<ObjectStorageWord, OriginAllocator>,
+    pub(super) starts: ControlVec<u8, OriginAllocator>,
+}
+
+impl DirectBuffer {
+    fn prepare(capacity: usize, allocator: &OriginAllocator) -> Result<Self, B5BuildRejection> {
+        let start_bytes = packed_start_bytes(capacity)?;
+        let mut words = ControlVec::new_in(allocator.clone());
+        words
+            .try_reserve_exact(capacity)
+            .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        words.resize_with(capacity, ObjectStorageWord::uninitialized);
+        let mut starts = ControlVec::new_in(allocator.clone());
+        starts
+            .try_reserve_exact(start_bytes)
+            .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        starts.resize(start_bytes, 0);
+        Ok(Self { words, starts })
+    }
+
+    pub(super) fn word(&self, index: usize) -> Result<ObjectStorageWord, B5ProjectionRejection> {
+        self.words
+            .get(index)
+            .copied()
+            .ok_or(B5ProjectionRejection::IndexOutOfBounds)
+    }
+
+    pub(super) fn pointer(
+        &self,
+        index: usize,
+    ) -> Result<NonNull<ObjectStorageWord>, B5ProjectionRejection> {
+        self.words
+            .get(index)
+            .map(NonNull::from)
+            .ok_or(B5ProjectionRejection::IndexOutOfBounds)
+    }
+
+    pub(super) fn start(
+        &self,
+        index: usize,
+    ) -> Result<DirectStartMetadata, B5ProjectionRejection> {
+        if index >= self.words.len() {
+            return Err(B5ProjectionRejection::IndexOutOfBounds);
+        }
+        let packed = self.starts[index / STARTS_PER_BYTE];
+        let shift = (index % STARTS_PER_BYTE) * START_BITS;
+        DirectStartMetadata::from_bits((packed >> shift) & 0b1111)
+    }
+
+    pub(super) fn set_start(
+        &mut self,
+        index: usize,
+        metadata: DirectStartMetadata,
+    ) -> Result<(), B5ProjectionRejection> {
+        if index >= self.words.len() {
+            return Err(B5ProjectionRejection::IndexOutOfBounds);
+        }
+        let packed = &mut self.starts[index / STARTS_PER_BYTE];
+        let shift = (index % STARTS_PER_BYTE) * START_BITS;
+        *packed = (*packed & !(0b1111 << shift)) | (metadata.bits() << shift);
+        Ok(())
+    }
+
+    pub(super) fn byte_offset(&self, address: usize) -> Option<usize> {
+        let delta = address.checked_sub(self.words.as_ptr().addr())?;
+        (delta / size_of::<ObjectStorageWord>() < self.words.len()).then_some(delta)
+    }
+
+    fn requested_bytes(&self) -> usize {
+        self.words.capacity() * size_of::<ObjectStorageWord>() + self.starts.capacity()
+    }
+}
+
+/// Moving this box transfers the complete authority. No record retains an
+/// edge back to this core. Current literal origins remain weak provenance,
+/// with their existing construction, lookup and release consumers.
+pub(super) struct RegionSetCore {
+    pub(super) marker: PublicationTargetMarker,
+    pub(super) descriptor: CanonicalDescriptor,
+    pub(super) young: DirectBuffer,
+    pub(super) old: DirectBuffer,
+    pub(super) cold: ControlVec<ColdSlot, OriginAllocator>,
+    pub(super) literal_origins: Vec<ResidentLiteralOrigin>,
+}
+
+impl RegionSetCore {
+    pub(super) fn prepare(
+        marker: PublicationTargetMarker,
+        descriptor: CanonicalDescriptor,
+        allocator: OriginAllocator,
+    ) -> Result<ControlBox<Self, OriginAllocator>, B5BuildRejection> {
+        validate_canonical_descriptor_for_build(descriptor)?;
+        let young = DirectBuffer::prepare(descriptor.young_capacity, &allocator)?;
+        let old = DirectBuffer::prepare(descriptor.old_capacity, &allocator)?;
+        let mut cold = ControlVec::new_in(allocator.clone());
+        cold.try_reserve_exact(descriptor.cold_capacity)
+            .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        ControlBox::try_new_in(
+            Self {
+                marker,
+                descriptor,
+                young,
+                old,
+                cold,
+                literal_origins: Vec::new(),
+            },
+            allocator,
+        )
+        .map_err(|_| B5BuildRejection::AllocationFailure)
+    }
+
+    pub(super) fn direct(&self, space: DirectSpace) -> &DirectBuffer {
+        match space {
+            DirectSpace::Young => &self.young,
+            DirectSpace::Old => &self.old,
+        }
+    }
+
+    pub(super) fn direct_mut(&mut self, space: DirectSpace) -> &mut DirectBuffer {
+        match space {
+            DirectSpace::Young => &mut self.young,
+            DirectSpace::Old => &mut self.old,
+        }
+    }
+
+    /// Requested extents of the actual owning containers, excluding external
+    /// payload backing. Vector capacity denotes real allocated elements here.
+    pub(super) fn requested_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.young.requested_bytes()
+            + self.old.requested_bytes()
+            + self.cold.capacity() * size_of::<ColdSlot>()
+            + self.literal_origins.capacity() * size_of::<ResidentLiteralOrigin>()
+    }
+}
+
+impl RegionSetCore {
+    pub(super) fn retire_records(&mut self) -> Option<B5RetirementIncident> {
+        let mut first_incident = None;
+        // Remove custody before invoking a potentially hostile payload drop.
+        // An incident cannot cause a retry or prevent later slots retiring.
+        while let Some(slot) = self.cold.pop() {
+            let index = self.cold.len();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(slot)));
+            if let Err(payload) = result {
+                first_incident.get_or_insert(B5RetirementIncident::Descriptor(index));
+                core::mem::forget(payload);
+            }
+        }
+        first_incident
+    }
+}
+
+impl Drop for RegionSetCore {
+    fn drop(&mut self) {
+        let _incident = self.retire_records();
+    }
+}
