@@ -1,7 +1,7 @@
 %% Fixed-work consumer for the existing resident snapshot/iteration producer.
 %% Representation is separately qualified against source/3's original live root.
 -module(map_snapshot_perf).
--export([run/5, source/3, proof/3, host_publish/0, host_receive/0]).
+-export([run/5, source/3, proof/3, host_publish/0, host_publish/2, host_receive/0, host_run/4]).
 
 source(bulk, Kind, Size) ->
     maps:from_list(pairs(1, Size, Kind));
@@ -35,6 +35,9 @@ value(I, _) -> {value, I, [I, I + 1]}.
 
 run(Builder, Kind, Size, Operation0, Rounds) when Rounds > 0 ->
     Map = source(Builder, Kind, Size),
+    run_map(Map, Builder, Kind, Size, Operation0, Rounds).
+
+run_map(Map, Builder, Kind, Size, Operation0, Rounds) ->
     Size = map_size(Map),
     {Name, RetainedCells} = case Operation0 of
         {Op, Cells} when Cells >= 0 -> {Op, Cells};
@@ -88,9 +91,17 @@ consume(Iterator, Acc) ->
 %% No map is exported to Rust and imported back into the measured traversal.
 %% The host law retrieves this runtime table's original value owner, then
 %% sends it through the public native ingress to a separate BEAM receiver.
-host_publish() ->
-    persistent_term:put(snapshot_host_source, source(mutated, inline, 33)),
+host_publish() -> host_publish(inline, 33).
+
+host_publish(Kind, Size) ->
+    Builder = case Size =< 32 of true -> bulk; false -> mutated end,
+    persistent_term:put(snapshot_host_source, source(Builder, Kind, Size)),
     ok.
+
+host_run(Kind, Size, Operation, Rounds) ->
+    receive Map when is_map(Map) ->
+        run_map(Map, native_persistent, Kind, Size, Operation, Rounds)
+    end.
 
 host_receive() ->
     receive Map when is_map(Map) ->

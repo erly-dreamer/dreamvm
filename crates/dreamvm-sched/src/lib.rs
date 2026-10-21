@@ -638,3 +638,16 @@ pub fn signal_readiness_benchmark() {
     #[cfg(not(any(test, feature = "test-observability")))]
     process_kernel::signal_readiness_perf::run_from_env();
 }
+
+/// Run the private real native-owner map snapshot consumer.
+///
+/// # Panics
+/// Panics for invalid fixed inputs or violated payload and retirement laws.
+#[cfg(all(feature = "snapshot-association-consumer", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn snapshot_association_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("snapshot timing requires a normal library without observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::snapshot_association_perf::run_from_env();
+}

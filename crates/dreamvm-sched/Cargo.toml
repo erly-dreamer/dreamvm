@@ -75,6 +75,8 @@ callback-ancestry-bench = ["beam"]
 canonical-map-sort-consumer = ["beam", "dreamvm-test-harness/runtime"]
 # Private real-BEAM GetMapElements wide-HAMT consumer; no facade forwarding.
 get-map-elements-wide-consumer = ["beam"]
+# Private real native-owner snapshot consumer; Term decision stays direct.
+snapshot-association-consumer = ["beam"]
 # Private ordinary-library real-BEAM process-info consumer.
 process-info-snapshot-bench = ["beam"]
 # Private real-BEAM lists:seq admission consumer; no decision forwarding.
@@ -554,4 +556,9 @@ harness = false
 [[bench]]
 name = "get_map_elements_wide_consumer"
 required-features = ["get-map-elements-wide-consumer"]
+harness = false
+
+[[bench]]
+name = "snapshot_association"
+required-features = ["snapshot-association-consumer"]
 harness = false
