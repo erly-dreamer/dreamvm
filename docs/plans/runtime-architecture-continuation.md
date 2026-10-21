@@ -41,9 +41,11 @@ below remain conditional.
 
 Measure construction, cold record capacity, collection, integration, and
 immutable mailbox backing through the [operation-cost design](../design/runtime-operation-costs.md).
-Start with current B5 and heap-copy ingress. Investigate fitting and preserving
-paths before replacing storage. Compare independently growable backing only
-when it addresses a material coupled cost.
+Start with the safe RegionSet core, independent initialized word/start buffers,
+typed cold seats and heap-copy ingress. Keep one logical owner and exact roots
+while investigating fitting and preserving paths. These physical controls do
+not establish preserving Minor, S5 completion or performance recovery; compare
+backing policies only when they address an attributed cost.
 
 Optional Fragment attachment must close its canonical roots, trace,
 quiescence, receiver exit, reuse, manifest, alias, and memory laws. An opaque

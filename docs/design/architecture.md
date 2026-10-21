@@ -138,10 +138,11 @@ ProcessState or the resident Store. They submit typed effects or queries, wake
 the owner, and let the scheduler apply the result. This keeps ordering visible
 and prevents two threads from independently mutating one process.
 
-The selected C1 term authority is the ordinary product default: one B5
-`RegionSetOwner` per `ProcessHeap`, non-owning `ExecutionWord` storage, and one
-typed `RootInventory` for collection and moving installation. Detached graphs
-use canonical Fragments with exact manifests; resident mailbox values are
+The selected C1 term authority is the ordinary product default: one safe
+`RegionSetOwner` per `ProcessHeap`, with a safe core, independent initialized
+word/start buffers and typed cold seats. Non-owning `ExecutionWord` storage
+and one typed `RootInventory` serve collection and moving installation.
+Detached graphs use canonical Fragments with exact manifests; resident mailbox values are
 heap-only. Public Rust uses scoped borrows or explicit `OwnedTerm` values.
 The incompatible owning-term backend and migration selector are deleted.
 
@@ -153,11 +154,13 @@ puts interop and performance together: establish a small interpreted
 mode-switch consumer early and qualify native execution through the same
 handoff. Movement is not a prerequisite for that first consumer.
 
-Current heap-only messages and B5 coallocation are physical controls.
+Current physical controls are heap-copy ingress and the safe RegionSet core
+with initialized buffers and typed cold seats.
 [Operation-cost work](runtime-operation-costs.md) may reopen their organization
 when complete measurements justify it. One logical owner and exact roots do
-not by themselves establish fast consumers. The
-[authority protocols](runtime-authority-protocols.md) keep those roles distinct.
+not by themselves establish preserving Minor, S5 completion or performance
+recovery. The [authority protocols](runtime-authority-protocols.md) keep those
+roles distinct.
 
 All schedulers in a VM share an `Environment` containing VM-owned registries
 and configuration. Each scheduler owns its `ProcessState`, resident Store and
