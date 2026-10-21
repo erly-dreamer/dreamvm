@@ -141,24 +141,31 @@ fn check_inline_partition_and_appends(
         })
         .unwrap();
     lease.restore_origin().unwrap();
+    let successful = partition.1.checked_sub(*previous_appends).unwrap();
+    // Large Key/Value enumeration first collects a complete Association
+    // schedule for ordering. keys_values performs both traversals.
+    let population = if operation == "merge" || (operation == "keys_values" && size > 32) {
+        2 * size
+    } else {
+        size
+    };
+    eprintln!(
+        "snapshot_source stage={stage} operation={operation} size={size} partition={:?} successful_store_inline_association_appends={successful}/{population}",
+        partition.0
+    );
     assert_eq!(
         partition.0, expected,
         "the original root retains its exact Store/overlay partition"
     );
-    let successful = partition.1.checked_sub(*previous_appends).unwrap();
-    let population = if operation == "merge" { 2 * size } else { size };
     assert!(
         successful <= population as u64,
         "one traversal cannot append more than its input populations"
     );
     assert_eq!(
         successful > 0,
-        operation != "keys_values"
-            && operation != "receive"
+        operation != "receive"
+            && (operation != "keys_values" || size > 32)
             && expected.is_some_and(|(base, _)| base > 0)
-    );
-    eprintln!(
-        "snapshot_source stage={stage} operation={operation} size={size} partition={expected:?} successful_store_inline_association_appends={successful}/{population}"
     );
     *previous_appends = partition.1;
 }
