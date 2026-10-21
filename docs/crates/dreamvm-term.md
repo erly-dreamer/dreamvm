@@ -2110,8 +2110,9 @@ nil, local pids and ports) take the `ihash_mix64(tagged)` fast path. Other
 terms use the streaming `alpha`, `beta`, `ticks` state. For copied Store keys,
 the source borrows original large-map HAMT nodes and prepares nested Store
 roots together. Store flat-map keys retain their selected Store order. Other
-semantic sources still project large maps as flat maps, and external funs use
-Rust's `DefaultHasher`; those cases are not exact OTP internal hashes. Resident
+semantic sources still project large maps as flat maps; Fragment loader flat
+order is not selected by this Store-only source path. External funs use Rust's
+`DefaultHasher`; those cases are not exact OTP internal hashes. Resident
 and Store point routes still use the DREAM-local semantic mixer. Flat-copy
 HAMT geometry therefore describes the current canonical DREAM routes, without
 establishing OTP route or literal-area identity parity. These logical copied
