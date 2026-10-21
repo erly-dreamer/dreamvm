@@ -28,10 +28,6 @@ enum PreparedResidentGraphCopy {
     },
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "fitting tuple preparation keeps its bounded stage inline instead of allocating another owner"
-)]
 enum ScalarTupleCopyPreparation {
     OtherGraph,
     Miss,
@@ -643,7 +639,6 @@ impl RegionSetOwner {
                 stage.placement = incoming_message_allocation.map_or(without_fit, |allocation| {
                     allocation.placement(Some(if words.len() == 1 { 0 } else { words.len() }))
                 });
-                drop(source);
                 return Ok(callback(Some(RegionSetGraphCopyCommitLoan {
                     destination: self,
                     _source: source_owner,
@@ -935,8 +930,6 @@ impl RegionSetOwner {
         if let Some(stage) = &mut stage {
             stage.placement = placement;
         }
-        drop(target);
-        drop(reader);
         Ok(callback(stage.map(|stage| RegionSetGraphCopyCommitLoan {
             destination: self,
             _source: source_owner,
@@ -1020,13 +1013,9 @@ impl RegionSetOwner {
             MessageExpansion::Ready(plan) => plan,
             MessageExpansion::Overflow => {
                 flat_words()?;
-                drop(target);
-                drop(reader);
                 return Ok(callback(None));
             }
             MessageExpansion::Unsupported => {
-                drop(target);
-                drop(reader);
                 return Ok(callback(None));
             }
         };
@@ -1049,8 +1038,6 @@ impl RegionSetOwner {
         if let Some(stage) = &mut stage {
             stage.placement = placement;
         }
-        drop(target);
-        drop(reader);
         Ok(callback(stage.map(|stage| RegionSetGraphCopyCommitLoan {
             destination: self,
             _source: source_owner,

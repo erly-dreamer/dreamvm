@@ -484,7 +484,6 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
         source.core.cold[1].record,
         physical::ColdRecord::NativeRecord(_)
     ));
-    drop(source);
     owner.close();
 }
 
@@ -573,7 +572,6 @@ fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
         assert_eq!(record.kind(), plan_record.kind);
         assert!(core::ptr::eq(record, &source.core.cold[index].record));
     }
-    drop(source);
     owner.close();
 }
 

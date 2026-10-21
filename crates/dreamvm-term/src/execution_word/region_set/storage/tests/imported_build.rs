@@ -4935,7 +4935,6 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
             "unrelated published and module origins remain qualified"
         );
     }
-    drop(source);
     for root in &roots {
         receiver
             .with_owner_term_ref(*root, |shell| {
@@ -6185,7 +6184,6 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
         assert_eq!(commit.report.imported_allocation_words, expected_words);
         let source = LiveB5Source::open(&receiver).unwrap();
         assert_eq!(source.descriptor.young_fragment_words, expected_fragment);
-        drop(source);
         for root in commit.exported_roots.iter().copied() {
             receiver
                 .with_term_ref(&domain.lease, root, |term| {
@@ -6546,7 +6544,6 @@ fn copy_only_binding_masks_its_inherited_literal_origins() {
                 .iter()
                 .all(|origin| origin.word != imported.exported_roots[0])
         );
-        drop(source);
         original
             .with_owner_term_ref(imported.exported_roots[0], |value| {
                 assert_eq!(

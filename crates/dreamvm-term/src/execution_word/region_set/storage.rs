@@ -10578,7 +10578,6 @@ impl RegionSetOwner {
                 }
             };
             if let Some(stage) = stage {
-                drop(source);
                 let commit =
                     self.finish_prepared_term_tail_stage(&mut plan, binary_vheap_base, stage);
                 return Ok(Ok(RegionSetWritableAppendCommit {
@@ -10788,7 +10787,6 @@ impl RegionSetOwner {
                 starts: PreparedTermTailStarts::Borrowed(&starts),
                 records: BuildVec::new_in(capture_allocator()),
             };
-            drop(source);
             self.commit_prepared_term_tail(prepared_tail);
             let copied_bits = self.commit_active_writable_alias(
                 descriptor.young_len,
@@ -11055,7 +11053,6 @@ impl RegionSetOwner {
         }
         let slot_index = lease.slot_index;
         let bit_len = window.bit_len;
-        drop(source);
         let slot = self
             .core
             .as_mut()

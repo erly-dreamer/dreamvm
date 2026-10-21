@@ -2547,7 +2547,6 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
             Some(point_roots[2])
         );
     }
-    drop(live);
 
     let append = owner
         .install_active_writable_append(

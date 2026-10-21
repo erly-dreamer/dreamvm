@@ -22,7 +22,6 @@ pub(super) fn fragment_heap_copy_installs_inline_binary_families_without_a_cold_
         let source = LiveB5Source::open(&owner).unwrap();
         assert_eq!(source.core.cold.capacity(), 0);
         assert_eq!(source.core.cold.len(), 0);
-        drop(source);
         let fragment = fragments.sealed_inline_binary(kind, bit_len, &data);
         let transit = owner
             .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
@@ -4670,7 +4669,6 @@ pub(super) fn fragment_heap_copy_external_identities_alias_relocate_collect_and_
         old_capacity: source.descriptor.old_capacity + 2,
         cold_capacity: source.descriptor.cold_capacity + 2,
     };
-    drop(source);
     let grown = success
         .owner
         .grow_stopped(success.exported_roots, growth)

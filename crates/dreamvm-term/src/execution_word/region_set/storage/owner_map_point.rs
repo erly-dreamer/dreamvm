@@ -1697,7 +1697,6 @@ impl RegionSetOwner {
                         .admit(&identity, word)
                         .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
                 }
-                drop(child_admission);
                 let result = ResidentFlatMapDescriptor::new(
                     replacement_pair_count,
                     FlatMapPhysicalOrder::CanonicalAtBuild,
@@ -1754,7 +1753,6 @@ impl RegionSetOwner {
                 });
             }
         }
-        drop(source);
         if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
             return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
         }
@@ -2232,7 +2230,6 @@ impl RegionSetOwner {
                     }
                     origin_children.push(children);
                 }
-                drop(admission);
                 for (ordinal, plan) in plans.into_iter().enumerate() {
                     let record = if ordinal == 0 {
                         None
@@ -2290,7 +2287,6 @@ impl RegionSetOwner {
         if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
             return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
         }
-        drop(source);
         let source = LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
 
         let descriptor_layout = CanonicalDescriptor {

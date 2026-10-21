@@ -1409,7 +1409,6 @@ impl RegionSetOwner {
                     )
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
-            drop(source);
             self.reserve_selected_literal_origin_append(literal_origins.len(), &mut charge)?;
             Ok(Some((Some((tail, starts, literal_origins)), outputs)))
         })();
@@ -1843,7 +1842,6 @@ impl RegionSetOwner {
                     )
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
-            drop(source);
             Ok(Some((
                 tail,
                 starts,
@@ -2945,7 +2943,6 @@ impl RegionSetOwner {
                     tail.words.len(),
                 ))?;
             }
-            drop(admission);
             let pointer = destination_direct_pointer(source.core, DirectSpace::Young, tuple_start)
                 .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
             let exported_root = ExecutionWord::direct(pointer, DirectKind::Boxed)
@@ -2983,7 +2980,6 @@ impl RegionSetOwner {
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
             tail.young_end = young_end;
-            drop(source);
             self.reserve_selected_literal_origin_append(literal_origins.len(), &mut charge)?;
             Ok(Some((
                 tail,
@@ -3402,7 +3398,6 @@ impl RegionSetOwner {
         // This nonmoving append introduces only a tuple header and admitted
         // child edges. Their exact owner loci suffice; no descendant moves,
         // lease is added or retired, or collection proof is claimed.
-        drop(admission);
         let exported_root = resolve_term_build_value(
             plan,
             roots,
@@ -3440,7 +3435,6 @@ impl RegionSetOwner {
             starts: PreparedTermTailStarts::Borrowed(&plan.direct_starts),
             records: BuildVec::new_in(capture_allocator()),
         };
-        drop(source);
         self.commit_prepared_term_tail(tail);
         Ok(Some(RegionSetTermBuildCommit {
             cohort_outputs: None,

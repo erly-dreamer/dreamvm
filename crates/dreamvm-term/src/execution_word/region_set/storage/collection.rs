@@ -34,6 +34,10 @@ impl RegionSetOwner {
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original owner and roots without another fallible allocation"
+    )]
     pub(super) fn grow_stopped(
         self,
         roots: Box<[ExecutionWord]>,
@@ -43,6 +47,10 @@ impl RegionSetOwner {
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original owner and roots without another fallible allocation"
+    )]
     pub(super) fn collect_stopped(
         self,
         roots: Box<[ExecutionWord]>,
@@ -57,6 +65,10 @@ impl RegionSetOwner {
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original owner and roots without another fallible allocation"
+    )]
     pub(super) fn collect_stopped_for(
         self,
         lease: &SchedulerTermLease,
@@ -74,6 +86,10 @@ impl RegionSetOwner {
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original owner and roots without another fallible allocation"
+    )]
     pub(super) fn collect_stopped_with_fault(
         self,
         roots: Box<[ExecutionWord]>,
@@ -89,6 +105,10 @@ impl RegionSetOwner {
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original owner and roots without another fallible allocation"
+    )]
     pub(super) fn collect_stopped_inner(
         self,
         lease: Option<&SchedulerTermLease>,
@@ -116,6 +136,10 @@ impl RegionSetOwner {
     #[allow(
         clippy::too_many_arguments,
         reason = "original admission and post-allow geometry have distinct failure boundaries"
+    )]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original owner and roots without another fallible allocation"
     )]
     pub(super) fn collect_stopped_inner_with_admission(
         self,
@@ -240,6 +264,10 @@ impl RegionSetOwner {
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original owner and roots without another fallible allocation"
+    )]
     pub(super) fn grow_stopped_with_fault(
         self,
         roots: Box<[ExecutionWord]>,
@@ -254,6 +282,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original owner and roots without another fallible allocation"
+    )]
     pub(super) fn grow_stopped_inner(
         mut self,
         lease: Option<&SchedulerTermLease>,

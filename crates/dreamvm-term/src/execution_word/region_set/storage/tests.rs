@@ -4893,7 +4893,6 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
         b5_families::remaining_cold_slots(&owner),
         live.descriptor.cold_capacity - live.descriptor.cold_len,
     );
-    drop(live);
     let identity = owner.owner_identity().unwrap();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let pid = builder.pid(domain.vm.mint_pid(0, 0).unwrap())?;
@@ -7196,7 +7195,6 @@ fn persistent_internal_pid_port_do_not_gain_literal_origin() {
             .iter()
             .any(|origin| origin.word == *root)
     }));
-    drop(source);
     let (_, release) = version
         .erase(OwnedTerm::portable_small(1).unwrap())
         .unwrap()
@@ -7407,7 +7405,6 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
             })
             .unwrap();
     }
-    drop(source);
     owner
         .copy_retired_message_literals(
             &domain.lease,
@@ -7600,7 +7597,6 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
             assert!(windows[0].1.lease.is_none() && windows[1].1.lease.is_none());
         }
         drop(windows);
-        drop(source);
         owner
             .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
             .unwrap();
@@ -7800,7 +7796,6 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                     value_record = Some(selected.source_index);
                 }
             }
-            drop(source);
             owner.graft_unread_descriptor_field(
                 value_record.expect("the original key token remains present"),
                 1,
@@ -7867,7 +7862,6 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             },
         )
         .unwrap();
-        drop(source);
         assert!(children.iter().all(|child| *child != roots[1]));
         let mut copied = Vec::new();
         for word in children {

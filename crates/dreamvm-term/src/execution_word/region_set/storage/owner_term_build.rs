@@ -899,7 +899,6 @@ impl RegionSetOwner {
             ExecutionWord::direct(pointer, DirectKind::Cons)
                 .expect("reserved snapshot cons pointer remains encodable");
         }
-        drop(source);
         let mut last = None;
         for head in heads {
             let commit = self
@@ -951,7 +950,6 @@ impl RegionSetOwner {
             None,
             None,
         )?;
-        drop(source);
         Ok(stage.map(|stage| self.finish_prepared_term_tail_stage(plan, binary_base, stage)))
     }
 
@@ -2256,7 +2254,6 @@ impl RegionSetOwner {
             && let Some((tail, commit)) =
                 self.prepare_single_match_context_tail(lease, &portable, qualified, base)?
         {
-            drop(source);
             self.commit_prepared_term_tail(tail);
             return Ok(Ok(Some(Ok(commit))));
         }
@@ -2291,7 +2288,6 @@ impl RegionSetOwner {
         } else {
             None
         };
-        drop(source);
         match stage {
             Some(stage) => Ok(Ok(Some(Ok(
                 self.finish_prepared_term_tail_stage(&mut plan, base, stage)

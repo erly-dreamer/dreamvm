@@ -1487,7 +1487,6 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
             Ok(ObjectStorageControl::Uninitialized)
         ));
     }
-    drop(relocated);
 
     let snapshot = test_lifecycle();
     assert_eq!(snapshot.allocation_attempts, 1);
@@ -1828,7 +1827,6 @@ fn b5_collection_walks_every_direct_and_rooted_descriptor_family() {
     let source = LiveB5Source::open(&owner).unwrap();
     let expected_kinds = source.record_kinds().collect::<Vec<_>>();
     assert_eq!(expected_kinds.as_slice(), DescriptorRecordKind::ALL);
-    drop(source);
     let mut roots = roots.into_vec();
     roots.push(external_word(10));
 
@@ -1857,7 +1855,6 @@ fn b5_collection_walks_every_direct_and_rooted_descriptor_family() {
     let reachability = trace_b5_reachability(&candidate, &success.roots).unwrap();
     assert!(reachability.is_complete(&candidate).unwrap());
     assert_eq!(reachability.binary_vheap, B5BinaryVHeapScan::default());
-    drop(candidate);
     success.owner.close();
 }
 
@@ -1894,7 +1891,6 @@ fn b5_collection_retains_support_lease_reached_only_by_binary_windows() {
             old_leases: 1,
         }
     );
-    drop(candidate);
     success.owner.close();
     assert_eq!(Arc::strong_count(&payload), 1);
 }
@@ -4543,7 +4539,6 @@ fn b5_empty_first_growth_preserves_zero_live_lengths_and_canonical_spare_capacit
             Ok(ObjectStorageControl::Uninitialized)
         ));
     }
-    drop(source);
     second.owner.close();
 }
 
@@ -5504,7 +5499,6 @@ proptest! {
         let reachability = trace_b5_reachability(&candidate, &success.roots).unwrap();
         prop_assert!(reachability.is_complete(&candidate).unwrap());
         prop_assert_eq!(reachability.binary_vheap, B5BinaryVHeapScan::default());
-        drop(candidate);
         success.owner.close();
     }
 
@@ -5740,7 +5734,6 @@ proptest! {
                 Ok(ObjectStorageControl::Uninitialized)
             ));
         }
-        drop(source);
         for (index, pairs) in flat_pairs.iter().copied().enumerate() {
             let reference = success
                 .owner

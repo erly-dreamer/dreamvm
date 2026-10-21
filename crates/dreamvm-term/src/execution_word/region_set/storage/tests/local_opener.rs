@@ -303,7 +303,6 @@ fn active_writer_pin_prevalidates_unrelated_cold_slots_before_mutation() {
     };
     assert!(descriptor.writable_active);
     assert_eq!(descriptor.writable_epoch, 1);
-    drop(source);
     owner.close();
 }
 

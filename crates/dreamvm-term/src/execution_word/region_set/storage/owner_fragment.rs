@@ -373,7 +373,6 @@ impl RegionSetOwner {
         let Some(lease) = window.lease else {
             return Ok(true);
         };
-        drop(source);
         self.pin_active_writable_slots(&[lease.slot_index]);
         Ok(true)
     }
@@ -2300,7 +2299,6 @@ impl RegionSetOwner {
             ));
         }
 
-        drop(source);
         let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
         if !source
             .young_range_is_vacant(

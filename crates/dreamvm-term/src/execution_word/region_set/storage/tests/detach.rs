@@ -84,7 +84,6 @@ fn persistent_detach_flattens_literal_edges_and_preserves_runtime_aliases() {
             )
             .unwrap();
             traversal.copy_literals = copy_literals;
-            drop(source);
             let detached = seal_region_set_detach_traversal(
                 &owner,
                 &domain.lease,
@@ -237,7 +236,6 @@ fn persistent_literal_detach_rejects_flat_dag_overflow_before_expansion() {
     .unwrap();
     assert_eq!(traversal.nodes.len(), 65);
     traversal.copy_literals = true;
-    drop(source);
     assert!(matches!(
         seal_region_set_detach_traversal(
             &owner,
@@ -1586,7 +1584,6 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
     let window = source.validate_binary_window(space, index, header).unwrap();
     assert_eq!(window.bit_start, Some(3));
     assert_eq!(window.bit_len, 701);
-    drop(source);
     assert_eq!(Arc::strong_count(&alias.payload), 2);
     receiver.close();
     assert_eq!(Arc::strong_count(&alias.payload), 1);

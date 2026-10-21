@@ -544,7 +544,6 @@ fn lexical_peer_message_copy_retains_literal_scalar_fallback_without_fit() {
             .iter()
             .any(|origin| origin.word == root)
     );
-    drop(source);
     let source_before = owner_projection_state(&sender);
     let before = owner_projection_state(&receiver);
     receiver
@@ -884,7 +883,6 @@ fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() 
     let capacity = source.descriptor.young_len + count * 2;
     let old_capacity = source.descriptor.old_capacity;
     let cold_capacity = source.descriptor.cold_capacity;
-    drop(source);
     let grown = owner
         .grow_stopped(
             Box::new([first, preserved_old, tuple.exported_root]),
@@ -2571,7 +2569,6 @@ fn direct_ordered_atom_map_links_rewritten_aliases_and_rejects_faults_atomically
     assert_eq!(commit.constructed_words, 3);
     let source = LiveB5Source::open(&owner).unwrap();
     assert_eq!(source.descriptor.cold_len, 3);
-    drop(source);
     owner
         .with_owner_term_ref(commit.exported_root, |aliases| {
             let equal = aliases
@@ -3289,7 +3286,6 @@ fn copied_large_flat_map_uses_canonical_key_routes_and_repeated_edges() {
         actual,
         store.flat_copy_hamt_words(std::iter::empty()).unwrap() + 4 * 64
     );
-    drop(source);
     owner.close();
 }
 
