@@ -241,21 +241,6 @@ same ceremony across further type pairs. Proposed shape: one small
 is a cross-crate seam change, so land it with the `dreamvm-term` copies as one
 coherent chunk and check cohort allocation behavior is unchanged.
 
-### Declare the terminal-cleanup field list once in `dreamvm-sched`
-
-`PreparedResidentTerminalCleanup` (19 fields) and `PendingSelectedResidentTerminal`
-(5 variants) each exist twice in `process_kernel/owner_exit.rs`: a resident shape and an
-owner-transfer flight twin (`PreparedTerminalCleanupFlight`,
-`PendingTerminalFlight`), with 1:1 maps in both directions and an 11-method
-`assert_detached_terminal_field_contract` family pinning the field lists.
-Only 4 of the 19 fields change type between twins (`nif_init_retirement`,
-`ets_clear_retirement`, `trace_callback_retirement`, `active_completion`). Shape:
-one `macro_rules!` declaring the field list that generates both structs,
-`empty()`, both conversions, and the assert destructures, keeping explicit code
-only for the 4 transferred fields. The macro lands in
-`process_kernel/owner_exit.rs`; the detached-root
-authority (`retain_beam_terminal_detached_roots`) must stay unchanged.
-
 ### dreamvm-resources structural follow-ups
 
 Verified leftovers from the `dreamvm-resources` structure audit; each is a
@@ -1333,24 +1318,6 @@ must identify the actual build profile and workload.
 - Audit hard-coded subprocess timeouts and sleep-based races across CLI
   differentials. Extract a shared contention-aware helper if that removes the
   duplicated wall-cap logic.
-- Give `dreamvm-host-runtime`'s `gen_server_hibernate` tests an isolated drop
-  counter. `CACHE_DROPS` is a process-global `AtomicUsize`, and five tests in
-  the binary each `store(0)` it and then assert an exact value while the test
-  harness runs them concurrently on several threads. One test's reset lands
-  inside another's measurement window, so a hibernation gets attributed to a
-  service that must not have hibernated. It fails roughly four runs in six and
-  the failing test rotates between `an_idle_service_sheds_its_working_set...`,
-  `hibernate_after_never_means_never`, and
-  `raw_hibernating_services_start_through_node`, which is what makes it read as
-  a load flake rather than a test-isolation bug. Each test needs its own
-  counter handed to its cache callback, not a shared static. The rotating
-  failure also makes this expensive to leave: it trains readers to re-run
-  rather than read. Note that `just preflight` cannot see it: nextest runs each
-  test in its own process, so the static is not shared there and all six pass.
-  It reproduces only under `cargo test`, which runs a binary's tests as threads
-  in one process. That difference is worth remembering generally -- a
-  shared-mutable-state bug in a test binary is invisible to the nextest path
-  that preflight uses.
 - Assert each oracle runner dispatches every committed row, so a misspelled
   or renamed `oracle_tag` cannot hide. The fail-fast half is already in place:
   every tag-dispatch runner (`dreamvm-bif-maps`, `dreamvm-code-server`,
@@ -1753,13 +1720,3 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   - bounded Phoenix soak and structured reporting;
   - a pre-1.0 migration-documentation smoke test.
 
-- **`dreamvm-bif-asn1` BER document boundary.** `ber_document` is a
-  `#[doc(hidden)] pub mod` documented as shared with same-layer consumers, but
-  no crate outside bif-asn1 uses it, and about a dozen accessors (`source`,
-  `node`, `rest_range`, `class`, `number`, `tag_encoding`, `length_encoding`,
-  `tag_range`, `length_range`, `source_range`, `end_of_contents_range`) have
-  only the integration test `tests/ber_document_contract.rs` as a caller.
-  Demote the module to private, move that contract test in-crate, and delete
-  the accessors whose facts the test can read through `decode()`; reword the
-  scope doc to drop the consumer claim. Needs the test rewritten rather than
-  weakened, so it is not a drive-by.
