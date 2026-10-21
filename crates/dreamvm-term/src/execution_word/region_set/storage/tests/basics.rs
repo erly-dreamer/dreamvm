@@ -1327,6 +1327,20 @@ fn retained_binary_range_preserves_captured_backing_and_checked_copy_policy() {
     assert!(captured.checked_byte_subrange(usize::MAX, 1).is_none());
     let checked = captured.checked_byte_subrange(1, 2).unwrap();
     assert_eq!(checked.bytes(), &[3, 4]);
+    let driver = checked.checked_driver_byte_subrange(1, 1).unwrap();
+    assert!(Arc::ptr_eq(&captured.source, &driver.source));
+    assert_eq!(driver.bytes(), &[4]);
+    assert!(matches!(
+        driver.checked_driver_byte_subrange(1, 1),
+        Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+    ));
+    assert!(matches!(
+        driver.checked_driver_byte_subrange(usize::MAX, 1),
+        Err(RegionSetTermBuildRejection::Capacity)
+    ));
+    let empty = driver.checked_driver_byte_subrange(1, 0).unwrap();
+    assert!(empty.bytes().is_empty());
+    assert!(Arc::ptr_eq(&driver.source, &empty.source));
     let constructed = RetainedBinaryRange::try_from_shared_bytes(Arc::from([7_u8; 80])).unwrap();
     let small_parent = RetainedBinaryRange::try_from_shared_bytes(Arc::from(&b"etf"[..])).unwrap();
     let small_child = small_parent.checked_byte_subrange(1, 1).unwrap();
@@ -1339,15 +1353,24 @@ fn retained_binary_range_preserves_captured_backing_and_checked_copy_policy() {
             .bytes()
             .is_empty()
     );
+    assert!(matches!(
+        small_parent.checked_driver_byte_subrange(0, 1),
+        Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+    ));
+    let source_owners = Arc::strong_count(&driver.source);
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let whole = builder.retained_binary_range(&captured)?;
         let small = builder.retained_binary_range(&checked)?;
         let large = builder.retained_binary_range(&constructed)?;
         let constructed_small = builder.retained_binary_range(&small_child)?;
-        let tuple = builder.tuple(&[whole, small, large, constructed_small])?;
+        let driver_window = builder.retained_binary_range(&driver)?;
+        assert_eq!(Arc::strong_count(&driver.source), source_owners);
+        let tuple = builder.tuple(&[whole, small, large, constructed_small, driver_window])?;
         builder.select_result(tuple)
     })
     .unwrap();
+    drop(driver);
+    drop(empty);
     drop(captured);
     drop(checked);
     drop(constructed);
@@ -1384,6 +1407,18 @@ fn retained_binary_range_preserves_captured_backing_and_checked_copy_policy() {
         panic!("constructed small subbinary must stay inline");
     };
     assert_eq!(bytes.bytes, b"t");
+    let TermBuildNode::Binary {
+        bit_start,
+        bit_len,
+        payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+        ..
+    } = &plan.nodes[4]
+    else {
+        panic!("small driver window must retain its original lease");
+    };
+    assert_eq!((*bit_start, *bit_len), (32, 8));
+    assert_eq!(descriptor.owner.retained_byte_charge(), 160);
+    assert_eq!(descriptor.owner.accessible_bytes()[4], 4);
 }
 
 #[test]
@@ -1397,6 +1432,30 @@ fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
     assert!(range.native_resource_lease().is_some());
     let checked = range.checked_byte_subrange(0, 8).unwrap();
     assert!(checked.native_resource_lease().is_none());
+    let driver = checked
+        .checked_driver_byte_subrange(2, 3)
+        .unwrap()
+        .checked_driver_byte_subrange(1, 1)
+        .unwrap();
+    assert!(Arc::ptr_eq(&range.source, &driver.source));
+    assert!(driver.native_resource_lease().is_some());
+    let independent = PreparedTermBuildPlan::build(0, |builder, _| {
+        let binary = builder.retained_binary_range(&driver)?;
+        builder.select_result(binary)
+    })
+    .unwrap();
+    let TermBuildNode::Binary {
+        bit_start,
+        bit_len,
+        payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+        ..
+    } = &independent.nodes[0]
+    else {
+        panic!("driver destination keeps an independent native lease");
+    };
+    assert_eq!((*bit_start, *bit_len), (24, 8));
+    assert_eq!(descriptor.owner.retained_byte_charge(), 8);
+    assert!(descriptor.owner.native_resource_lease().is_some());
     let original = PreparedTermBuildPlan::build(0, |builder, _| {
         let binary = builder.retained_binary_range(&range)?;
         let marker = builder.atom(Atom::known("ok"))?;
@@ -1409,6 +1468,7 @@ fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
         builder.select_result(binary)
     })
     .unwrap();
+    drop(driver);
     drop(range);
     drop(checked);
     assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -1459,6 +1519,8 @@ fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
     assert_eq!(descriptor.owner.accessible_bytes().as_ptr(), source_pointer);
     assert_eq!(descriptor.owner.accessible_bytes(), &[41; 8]);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(original))).is_ok());
+    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drop(independent);
     assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(matches!(
         &copied.nodes[0],

@@ -3055,39 +3055,35 @@ impl RetainedBinaryRange {
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let PreparedResidentBinaryMatchBacking::Leased {
-            descriptor,
-            bit_start,
-        } = &self.source.backing
+        let PreparedResidentBinaryMatchBacking::Leased { bit_start, .. } = &self.source.backing
         else {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         };
-        let bit_start = bit_start
+        let absolute_start = bit_start
             .checked_add(self.bit_start)
             .and_then(|n| n.checked_add(start))
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if !bit_start.is_multiple_of(8) {
+        if !absolute_start.is_multiple_of(8) {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        Self::from_source(
-            RetainedBinaryRangeOrigin::Source,
-            PreparedResidentBinaryMatchSource {
-                root_alias_eligible: false,
-                original_context_cursor: None,
-                backing: PreparedResidentBinaryMatchBacking::Leased {
-                    descriptor: BinaryMatchLease::Owned(
-                        ResidentBinaryLeaseDescriptor::from_validated_owner(
-                            BinaryLeaseGeneration::Young,
-                            descriptor.owner.clone_exact(),
-                        ),
-                    ),
-                    bit_start,
-                },
-                bit_len,
-                bit_position: 0,
-                bit_end: bit_len,
-            },
-        )
+        let byte_start = self
+            .byte_start
+            .checked_add(offset)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let byte_end = byte_start
+            .checked_add(len)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        Ok(Self {
+            source: self.source.clone(),
+            origin: RetainedBinaryRangeOrigin::Source,
+            bit_start: self
+                .bit_start
+                .checked_add(start)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?,
+            bit_len,
+            byte_start,
+            byte_end,
+        })
     }
 
     /// Capture a complete shared-byte binary, copying small inline values.

@@ -857,6 +857,9 @@ impl<'build> TermBuilder<'build> {
             self.nodes
                 .try_reserve(1)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            let bit_start = bit_start
+                .checked_add(range.bit_start)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
             let node = self.nodes.len();
             self.nodes.push(TermBuildNode::Binary {
                 kind: if range.bit_len.is_multiple_of(8) {
@@ -864,7 +867,7 @@ impl<'build> TermBuilder<'build> {
                 } else {
                     ObjectKind::BitBinary
                 },
-                bit_start: *bit_start,
+                bit_start,
                 bit_len: range.bit_len,
                 payload: Some(TermBuildBinaryPayload::Leased(
                     ResidentBinaryLeaseDescriptor::from_validated_owner(
