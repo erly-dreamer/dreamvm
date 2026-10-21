@@ -6,8 +6,7 @@ use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotOrder,
     YieldingMapSnapshotRole, YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure,
-    YieldingRootId, YieldingRootSeed, YieldingSemanticPurpose, YieldingSemanticResult,
-    YieldingSemanticStep,
+    YieldingRootId, YieldingRootSeed,
 };
 
 /// Build a map from a proper pair list, retaining the last exact duplicate value.
@@ -208,29 +207,6 @@ struct Construction {
     read_count: usize,
     total_billed: u32,
     pair_count: usize,
-}
-impl Construction {
-    fn compare(
-        context: &mut YieldingResumeContext<'_>,
-        left: YieldingRootId,
-        right: YieldingRootId,
-        reductions: &mut u32,
-    ) -> Result<Option<Ordering>, YieldingResumeFailure> {
-        match context.advance_semantic_pair(left, right, YieldingSemanticPurpose::TotalOrder, 64)? {
-            YieldingSemanticStep::Pending { reductions: work } => {
-                *reductions = reductions.saturating_add(work);
-                Ok(None)
-            }
-            YieldingSemanticStep::Ready {
-                result: YieldingSemanticResult::Ordering(order),
-                reductions: work,
-            } => {
-                *reductions = reductions.saturating_add(work);
-                Ok(Some(order))
-            }
-            _ => Err(YieldingResumeFailure::BackendInvariant),
-        }
-    }
 }
 /// Steps one slice may take. A slice that bills nothing still costs the
 /// scheduler a reduction, so a slice is long enough that those stay a small
@@ -437,15 +413,10 @@ impl YieldingBifContinuation for Construction {
                     } else if self.left == self.left_end {
                         false
                     } else {
-                        let Some(order) = Self::compare(
-                            context,
+                        let order = context.roots_total_cmp(
                             self.rows[self.left].key,
                             self.rows[self.right].key,
-                            &mut work,
-                        )?
-                        else {
-                            continue;
-                        };
+                        )?;
                         // Stable equality preserves source ordinal order, so
                         // adjacent deduplication still selects the last value.
                         order != Ordering::Greater
@@ -472,9 +443,7 @@ impl YieldingBifContinuation for Construction {
                     }
                     let row = self.rows[self.read];
                     if let Some(&(key, value)) = self.unique.last() {
-                        let Some(order) = Self::compare(context, key, row.key, &mut work)? else {
-                            continue;
-                        };
+                        let order = context.roots_total_cmp(key, row.key)?;
                         match order {
                             Ordering::Equal => {
                                 debug_assert!(self.rows[self.read - 1].ordinal < row.ordinal);

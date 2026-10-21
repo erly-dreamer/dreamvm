@@ -50,6 +50,29 @@ run() ->
                  maps:get({key, 20}, Merged) =:= {right, [20]} andalso
                  maps:get({key, 60}, Merged) =:= {right, [60]}
          end},
+        %% Nested Hybrid map keys exercise the shared constructor comparator.
+        {constructor_nested_hybrid,
+         begin
+             Base = lists:foldl(fun(I, M) -> maps:put(I, I, M) end,
+                                #{}, lists:seq(1, 40)),
+             Keys = [#{base => Base, changed => maps:put(17, {I, I}, Base)}
+                     || I <- lists:reverse(lists:seq(1, 256))],
+             Pairs = [{K, first} || K <- Keys] ++
+                     [{1, integer}, {1.0, float}] ++
+                     [{K, last} || K <- Keys],
+             Built = maps:from_list(Pairs),
+             Common = maps:from_keys(Keys ++ [1, 1.0] ++ Keys, common),
+             Right = maps:from_list([{K, right} || K <- lists:reverse(Keys)] ++
+                                    [{1.0, right_float}]),
+             Merged = maps:merge(Built, Right),
+             maps:size(Built) =:= 258 andalso maps:size(Common) =:= 258 andalso
+                 maps:size(Merged) =:= 258 andalso
+                 maps:get(1, Merged) =:= integer andalso
+                 maps:get(1.0, Merged) =:= right_float andalso
+                 lists:all(fun(K) -> maps:get(K, Built) =:= last andalso
+                                    maps:get(K, Common) =:= common andalso
+                                    maps:get(K, Merged) =:= right end, Keys)
+         end},
         %% --- groups_from_list/2: group by key fun ----------------------------
         {g2_even_odd,
          norm(maps:groups_from_list(fun(X) -> X rem 2 end, [1, 2, 3, 4, 5, 6, 7]))},

@@ -30,14 +30,18 @@ non-map input raises `{badmap, Map}` through the lexical admission body.
 root slab. It validates proper-list structure and exact pair arity before
 publishing a map through the current canonical map service. Fresh key and
 value seats retain source ordinals. A resumable bottom-up stable merge orders
-those slab coordinates with bounded semantic comparisons and row moves.
+those slab coordinates using the existing synchronous exact root comparator
+and bounded row moves. Each comparison completes within the current immutable
+owner borrow without retained semantic traversal state or traversal billing.
 Its fallibly admitted scratch contains only root IDs. This avoids quadratic
 insertion shifts for reverse or mixed input while keeping roots in their
 original slab. Adjacent exact-key deduplication keeps the last value for
 duplicate keys. `from_keys`
 retains a fresh seat for its common value at each key, without synthesizing
 input tuples. Preparation refusal retains the complete
-cohort; successful publication consumes it once. Pair admission, semantic comparison, and each coordinate move are bounded.
+cohort; successful publication consumes it once. Pair admission and coordinate
+moves retain their outer slice bound. Comparison does not add public reductions;
+existing read and construction billing remains unchanged.
 The typed exact unique ascending qualification lets the same canonical
 destination build skip synchronous graph comparisons. Existing unqualified
 callers retain their current source-order destination preparation.
