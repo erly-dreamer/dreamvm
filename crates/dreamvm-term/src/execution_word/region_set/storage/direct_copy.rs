@@ -1023,9 +1023,9 @@ impl RegionSetOwner {
         // the copied size except for a large flat descriptor: OTP copies that
         // map under canonical HAMT routes, which only the borrowed observer
         // can count from the original key graph.
-        let words = if plan.nodes.iter().any(|node| {
-            matches!(node, TermBuildNode::FlatMap { pair_count, .. } if *pair_count > 32)
-        }) {
+        let words = if plan.nodes.iter().any(
+            |node| matches!(node, TermBuildNode::FlatMap { pair_count, .. } if *pair_count > 32),
+        ) {
             flat_words()?
         } else {
             plan.allocation_words
