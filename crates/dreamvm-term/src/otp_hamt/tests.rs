@@ -570,7 +570,7 @@ fn selected_query_retries_path_allocation_without_semantic_replay() {
     let source = sequential_rows(&[(7, 1), (7, 2), (7, 3)]);
     let route = source.prepare_query_route(hash(7)).unwrap();
     assert_eq!(route.candidate_count(), 3);
-    assert_eq!(route.report().route_depth, 1);
+    assert_eq!(route.report().route_depth, LEVELS);
     assert_eq!(*route.candidate(1).unwrap().unwrap().key(), 2);
 
     let selected = route.select(1).unwrap();
@@ -831,6 +831,32 @@ fn proven_collision_order_inserts_by_fixed_depth_path_copy() {
             .unwrap()
             .candidate_count(),
         ENTRIES
+    );
+}
+
+#[test]
+fn selected_first_collision_route_reserve_retries_from_original_map() {
+    let source = sequential_rows(&[(7, 1)]);
+    let original = physical_trace(&source);
+    let route = source.prepare_query_route(hash(7)).unwrap();
+    let error = match route.try_prepare_missing_insert_with_reserve_fault(2, 102, 1, 2) {
+        Err(error) => error,
+        Ok(_) => panic!("first collision route reservation must reject"),
+    };
+    let (cause, route, key, value, insertion) = error.into_parts();
+    assert!(matches!(
+        cause,
+        OtpHamtError::Storage("point-insert collision route")
+    ));
+    assert_eq!(physical_trace(&source), original);
+    let prepared = match route.try_prepare_missing_insert(key, value, insertion) {
+        Ok(prepared) => prepared,
+        Err(_) => panic!("selected first collision retry must succeed"),
+    };
+    let result = prepared.commit();
+    assert_eq!(
+        physical_trace(&result.map),
+        physical_trace(&sequential_rows(&[(7, 1), (7, 2)]))
     );
 }
 
@@ -2225,14 +2251,20 @@ fn resumed_cursor_separates_checkpoint_errors_from_private_invariants() {
         key: 2,
         value: 102,
     });
+    let mut corrupt_child = Child::Collision(Arc::new(CollisionNode {
+        hash: hash(7),
+        entries: test_collision_sequence(vec![valid_first, invalid_second]),
+    }));
+    for depth in (1..LEVELS).rev() {
+        corrupt_child = Child::Node(Arc::new(BitmapNode {
+            bitmap: route_bit(hash(7), depth),
+            children: vec![corrupt_child].into_boxed_slice(),
+        }));
+    }
     let late_corruption = OtpHamtMap {
         root: Some(Arc::new(HeadNode::Bitmap(BitmapNode {
             bitmap: 1 << 7,
-            children: vec![Child::Collision(Arc::new(CollisionNode {
-                hash: hash(7),
-                entries: test_collision_sequence(vec![valid_first, invalid_second]),
-            }))]
-            .into_boxed_slice(),
+            children: vec![corrupt_child].into_boxed_slice(),
         }))),
         len: 2,
     };
@@ -3042,7 +3074,14 @@ fn point_remove_normalizes_every_leaf_and_internal_shape() {
     let Some(HeadNode::Bitmap(head)) = shortened.map.root.as_deref() else {
         panic!("shortened collision retains its bitmap head");
     };
-    assert!(matches!(head.children.as_ref(), [Child::Collision(_)]));
+    let mut child = &head.children[0];
+    for _ in 1..LEVELS {
+        let Child::Node(node) = child else {
+            panic!("collision route must retain its bitmap node");
+        };
+        child = &node.children[0];
+    }
+    assert!(matches!(child, Child::Collision(_)));
 
     let pair = collision
         .remove(hash(7), &3, &U64Semantics, &mut ())
@@ -3321,30 +3360,20 @@ fn every_point_remove_reserve_fault_preserves_source_arcs_and_owners() {
     );
 
     let (collision, drops) = build(&[(hash(7), 1), (hash(7), 2), (hash(7), 3)]);
-    assert_faults(
-        collision,
-        drops,
-        hash(7),
-        2,
-        &["collision sequence removal leaf", "point-remove head path"],
-    );
+    let mut collision_stages = vec!["collision sequence removal leaf"];
+    collision_stages.extend(core::iter::repeat_n("point-remove bitmap path", LEVELS - 1));
+    collision_stages.push("point-remove head path");
+    assert_faults(collision, drops, hash(7), 2, &collision_stages);
 
     let (internal, drops) = build(&[(hash(0x10), 1), (hash(0x20), 2)]);
     assert_faults(internal, drops, hash(0x10), 1, &["point-remove head path"]);
 
     let (wrapped_collision, drops) =
         build(&[(hash(0), 1), (hash(0), 2), (hash(0), 3), (hash(0x10), 4)]);
-    assert_faults(
-        wrapped_collision,
-        drops,
-        hash(0),
-        2,
-        &[
-            "collision sequence removal leaf",
-            "point-remove bitmap path",
-            "point-remove head path",
-        ],
-    );
+    let mut wrapped_stages = vec!["collision sequence removal leaf"];
+    wrapped_stages.extend(core::iter::repeat_n("point-remove bitmap path", LEVELS - 1));
+    wrapped_stages.push("point-remove head path");
+    assert_faults(wrapped_collision, drops, hash(0), 2, &wrapped_stages);
 
     let (lone_collision, drops) = build(&[(hash(0), 1), (hash(0), 2), (hash(0x10), 3)]);
     assert_faults(
@@ -3364,12 +3393,15 @@ fn every_point_remove_reserve_fault_preserves_source_arcs_and_owners() {
     let mut array_collision_rows = vec![(hash(0), 100), (hash(0), 101), (hash(0), 102)];
     array_collision_rows.extend((1..FANOUT as u64).map(|route| (hash(route), route)));
     let (array_collision, drops) = build(&array_collision_rows);
+    let mut array_collision_stages = vec!["collision sequence removal leaf"];
+    array_collision_stages.extend(core::iter::repeat_n("point-remove bitmap path", LEVELS - 1));
+    array_collision_stages.push("point-remove array path");
     assert_faults(
         array_collision,
         drops,
         hash(0),
         101,
-        &["collision sequence removal leaf", "point-remove array path"],
+        &array_collision_stages,
     );
 }
 
@@ -3900,23 +3932,23 @@ fn every_bulk_reserve_fault_returns_exact_tracked_rows() {
         }
     }
     assert_eq!(fault_count, fault_stages.len());
-    assert_eq!(
-        fault_stages,
-        vec![
-            "bulk strict index workspace",
-            "bulk merge scratch",
-            "bulk plan nodes",
-            "bulk collision entries",
-            "bulk collision leaf groups",
-            "bulk collision leaf entries",
-            "bulk collision leaf nodes",
-            "bulk collision branch levels",
-            "bulk bitmap children",
-            "bulk head children",
-            "bulk entry slots",
-            "bulk assembly slots",
-        ]
-    );
+    let mut expected_stages = vec![
+        "bulk strict index workspace",
+        "bulk merge scratch",
+        "bulk plan nodes",
+        "bulk collision entries",
+        "bulk collision leaf groups",
+        "bulk collision leaf entries",
+        "bulk collision leaf nodes",
+        "bulk collision branch levels",
+    ];
+    expected_stages.extend(core::iter::repeat_n("bulk bitmap children", LEVELS - 1));
+    expected_stages.extend([
+        "bulk head children",
+        "bulk entry slots",
+        "bulk assembly slots",
+    ]);
+    assert_eq!(fault_stages, expected_stages);
 }
 
 #[test]
@@ -4055,8 +4087,8 @@ fn bulk_same_hash_work_is_bounded_and_physically_stable() {
     assert!(control.route_sort_comparisons <= COUNT * log_bound);
     assert_eq!(control.strict_validation_visits, COUNT - 1);
     assert_eq!(control.hamt_validation_visits, COUNT - 1);
-    assert_eq!(control.topology_visits, COUNT * 2);
-    assert_eq!(control.topology_emission_visits, COUNT * 2);
+    assert_eq!(control.topology_visits, COUNT * (LEVELS + 1));
+    assert_eq!(control.topology_emission_visits, COUNT * (LEVELS + 1));
     assert_eq!(
         prepared
             .plans
@@ -4066,7 +4098,7 @@ fn bulk_same_hash_work_is_bounded_and_physically_stable() {
         1
     );
     let map = prepared.commit(rows, &mut control);
-    assert_eq!(control.commit_visits, COUNT + 2);
+    assert_eq!(control.commit_visits, COUNT + LEVELS + 1);
     assert_eq!(map.len(), COUNT);
     assert_eq!(*map.iter().next().unwrap().key(), (COUNT - 1) as u64);
     assert_eq!(
@@ -4198,16 +4230,21 @@ fn every_point_insert_reserve_fault_preserves_source_root_and_inputs() {
         InsertPolicy::Put,
         &["point-insert head path"],
     );
+    let mut first_collision_stages = vec![
+        "collision sequence leaf level",
+        "collision sequence leaf entries",
+    ];
+    first_collision_stages.extend(core::iter::repeat_n(
+        "point-insert collision route",
+        LEVELS - 1,
+    ));
+    first_collision_stages.push("point-insert head path");
     assert_faults(
         &head_bitmap,
         hash(1),
         2,
         InsertPolicy::Put,
-        &[
-            "collision sequence leaf level",
-            "collision sequence leaf entries",
-            "point-insert head path",
-        ],
+        &first_collision_stages,
     );
 
     let collision = head_bitmap
@@ -4573,8 +4610,15 @@ fn deleting_a_sibling_keeps_a_lone_collision_below_its_route_node() {
     let [Child::Node(route)] = head.children.as_ref() else {
         panic!("lone collision must retain its route node");
     };
-    let [Child::Collision(collision)] = route.children.as_ref() else {
-        panic!("route node must retain the collision child");
+    let mut child = &route.children[0];
+    for _ in 2..LEVELS {
+        let Child::Node(node) = child else {
+            panic!("route node must retain the collision path");
+        };
+        child = &node.children[0];
+    }
+    let Child::Collision(collision) = child else {
+        panic!("final route node must retain the collision child");
     };
     assert_eq!(collision.entries.len(), 2);
     assert_eq!(
