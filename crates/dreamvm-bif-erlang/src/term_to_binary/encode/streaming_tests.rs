@@ -1,8 +1,8 @@
 //! Resource and progress laws over the real resident reader and writer.
 
 use super::*;
-#[path = "../../../tests/support/selected_bif.rs"]
-mod selected_bif;
+#[path = "../../../tests/support/resident.rs"]
+mod resident;
 
 fn retained_coordinates(frames: &[Frame]) -> usize {
     frames
@@ -51,7 +51,7 @@ fn map(width: usize) -> erly_etf::Term {
 fn coordinate_high_water(width: usize, size_only: bool, deterministic: bool, iovec: bool) -> usize {
     let value = map(width);
     let expected = erly_etf::encode_with_prefix(&value).len();
-    let resident = selected_bif::Resident::new(&[value]);
+    let resident = resident::Resident::new(&[value]);
     resident
         .owner
         .with_term_ref(&resident.lease, resident.words[0], |term| {
@@ -128,7 +128,7 @@ fn ordinary_and_size_map_coordinates_do_not_scale_with_cardinality() {
 
 #[test]
 fn streamed_map_rejects_missing_and_extra_provider_pairs() {
-    let resident = selected_bif::Resident::new(&[map(2)]);
+    let resident = resident::Resident::new(&[map(2)]);
     resident
         .owner
         .with_term_ref(&resident.lease, resident.words[0], |term| {

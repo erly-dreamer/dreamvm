@@ -95,10 +95,6 @@
 // audited FFI modules can open only their own blocks. No other module should
 // contain unsafe code.
 
-// Reuse the integration tests' exact resident owner in private unit laws.
-#[cfg(test)]
-extern crate self as dreamvm_bif_erlang;
-
 mod arith;
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
