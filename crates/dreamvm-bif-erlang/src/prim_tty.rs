@@ -505,9 +505,9 @@ fn selected_tty_state<R>(
 /// The resource retains the original termios from `tty_create/1`, so a later
 /// cooked reinit restores that mode instead of saving its previous raw mode.
 /// The NIF disables `OPOST` for raw input and applies changes with `TCSANOW`.
-/// Validate the complete options map in bounded slices before applying any
-/// host mode change. The effect runs once on a blocking worker; its reply is
-/// retained by the resume recipe until the caller accepts the terminal.
+/// Validate the map and resource before scanning options in bounded slices.
+/// The effect runs once on a blocking worker; its reply is retained by the
+/// resume recipe until the caller accepts the terminal.
 
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_init", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tty_init_selected<'call>(
@@ -569,25 +569,21 @@ struct TtyInitContinuation {
 }
 
 impl TtyInitContinuation {
-    fn retry(
-        error: YieldingResumeFailure,
-        reductions: u32,
-    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    fn retry(error: YieldingResumeFailure) -> Result<YieldingBifStep, YieldingResumeFailure> {
         match error {
             YieldingResumeFailure::Allocation
             | YieldingResumeFailure::Build
-            | YieldingResumeFailure::RootInventory => Ok(YieldingBifStep::Yielded { reductions }),
+            | YieldingResumeFailure::RootInventory => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
             other => Err(other),
         }
     }
 
-    fn badarg(
-        context: &mut YieldingResumeContext<'_>,
-        reductions: u32,
-    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    fn badarg(context: &mut YieldingResumeContext<'_>) -> Result<YieldingBifStep, YieldingResumeFailure> {
         match context.raise_badarg() {
-            Ok(()) => Ok(YieldingBifStep::Complete { reductions }),
-            Err(error) => Self::retry(error, reductions),
+            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
+            Err(error) => Self::retry(error),
         }
     }
 }
@@ -605,32 +601,45 @@ impl YieldingBifContinuation for TtyInitContinuation {
                 dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
             ) {
                 Ok(Some(snapshot)) => self.snapshot = Some(snapshot),
-                Ok(None) => return Self::badarg(context, 0),
-                Err(error) => return Self::retry(error, 0),
+                Ok(None) => return Self::badarg(context),
+                Err(error) => return Self::retry(error),
             }
+        }
+        // OTP validates the TTY resource before looking up the `input` key.
+        // Keep this projection short-lived so the option scan owns no host
+        // resource borrow across a yielding snapshot step.
+        let resource = match context.resource_ref(self.resource) {
+            Ok(Some(resource)) if resource.type_name() == std::any::type_name::<ShellState>() => {
+                resource
+            }
+            Ok(_) => return Self::badarg(context),
+            Err(error) => return Self::retry(error),
+        };
+        let valid_resource = Arc::downcast::<ShellState>(resource.clone_any_arc()).is_ok();
+        drop(resource);
+        if !valid_resource {
+            return Self::badarg(context);
         }
         let mut work = 0_u32;
         while self.input_raw.is_none() && work < 128 {
             if self.pending_head.is_none() {
                 if !self.unread_association {
                     if !self.has_more {
-                        return Self::badarg(context, work);
+                        return Self::badarg(context);
                     }
                     let snapshot = self
                         .snapshot
                         .ok_or(YieldingResumeFailure::BackendInvariant)?;
                     match context.advance_map_snapshot(snapshot, self.accumulator) {
-                        Ok(YieldingMapSnapshotStep::Pending { reductions }) => {
-                            return Ok(YieldingBifStep::Yielded {
-                                reductions: u32::try_from(reductions).unwrap_or(u32::MAX).max(1),
-                            });
+                        Ok(YieldingMapSnapshotStep::Pending { .. }) => {
+                            return Ok(YieldingBifStep::Yielded { reductions: 0 });
                         }
-                        Ok(YieldingMapSnapshotStep::End) => return Self::badarg(context, work),
+                        Ok(YieldingMapSnapshotStep::End) => return Self::badarg(context),
                         Ok(YieldingMapSnapshotStep::Advanced { has_more }) => {
                             self.has_more = has_more;
                             self.unread_association = true;
                         }
-                        Err(error) => return Self::retry(error, work),
+                        Err(error) => return Self::retry(error),
                     }
                 }
                 match context.pop_list_root(self.accumulator) {
@@ -639,7 +648,7 @@ impl YieldingBifContinuation for TtyInitContinuation {
                         self.unread_association = false;
                     }
                     Ok(_) => return Err(YieldingResumeFailure::BackendInvariant),
-                    Err(error) => return Self::retry(error, work),
+                    Err(error) => return Self::retry(error),
                 }
             }
             let head = self
@@ -647,20 +656,20 @@ impl YieldingBifContinuation for TtyInitContinuation {
                 .ok_or(YieldingResumeFailure::BackendInvariant)?;
             let arity = match context.tuple_arity(head) {
                 Ok(arity) => arity,
-                Err(error) => return Self::retry(error, work),
+                Err(error) => return Self::retry(error),
             };
             if arity != Some(2) {
                 return Err(YieldingResumeFailure::BackendInvariant);
             }
             let key = match context.retain_tuple_element(head, 0) {
                 Ok(root) => root,
-                Err(error) => return Self::retry(error, work),
+                Err(error) => return Self::retry(error),
             };
             let key_atom = context.atom_identity(key);
             context.release_root(key)?;
             let key_atom = match key_atom {
                 Ok(atom) => atom,
-                Err(error) => return Self::retry(error, work),
+                Err(error) => return Self::retry(error),
             };
             if key_atom
                 .as_ref()
@@ -668,13 +677,13 @@ impl YieldingBifContinuation for TtyInitContinuation {
             {
                 let value = match context.retain_tuple_element(head, 1) {
                     Ok(root) => root,
-                    Err(error) => return Self::retry(error, work),
+                    Err(error) => return Self::retry(error),
                 };
                 let value_atom = context.atom_identity(value);
                 context.release_root(value)?;
                 let value_atom = match value_atom {
                     Ok(atom) => atom,
-                    Err(error) => return Self::retry(error, work),
+                    Err(error) => return Self::retry(error),
                 };
                 self.input_raw = Some(
                     value_atom
@@ -687,19 +696,17 @@ impl YieldingBifContinuation for TtyInitContinuation {
             work += 1;
         }
         let Some(input_raw) = self.input_raw else {
-            return Ok(YieldingBifStep::Yielded {
-                reductions: work.max(1),
-            });
+            return Ok(YieldingBifStep::Yielded { reductions: 0 });
         };
         let resource = match context.resource_ref(self.resource) {
             Ok(Some(resource)) if resource.type_name() == std::any::type_name::<ShellState>() => {
                 resource
             }
-            Ok(_) => return Self::badarg(context, work),
-            Err(error) => return Self::retry(error, work),
+            Ok(_) => return Self::badarg(context),
+            Err(error) => return Self::retry(error),
         };
         let Ok(state) = Arc::downcast::<ShellState>(resource.clone_any_arc()) else {
-            return Self::badarg(context, work);
+            return Self::badarg(context);
         };
         let future = match dreamvm_resources::native_trap::trap_blocking_resume_future_with_source(
             state,
@@ -712,14 +719,12 @@ impl YieldingBifContinuation for TtyInitContinuation {
         ) {
             Ok(future) => future,
             Err((_error, _state)) => {
-                return Ok(YieldingBifStep::Yielded {
-                    reductions: work.max(1),
-                });
+                return Ok(YieldingBifStep::Yielded { reductions: 0 });
             }
         };
         Ok(YieldingBifStep::Trap {
             future,
-            reductions: work.max(1),
+            reductions: 0,
         })
     }
 }

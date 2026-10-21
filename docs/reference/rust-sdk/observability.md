@@ -46,6 +46,10 @@ ordinary call entry. Their bounded diagnostic rendering, map-key ordering,
 and output construction do not add reductions. They can still yield while
 working on a large term.
 
+The bounded option scan in `prim_tty:tty_init/2` spends scheduling work
+without adding reductions. A large options map can therefore require more
+slices without changing the call's public receipt.
+
 The equality operators `==`, `/=`, `=:=`, and `=/=` add no reductions for
 traversing compound values. Their guards also add no traversal charge.
 Ordinary call and return charges still apply, so comparing wider equal

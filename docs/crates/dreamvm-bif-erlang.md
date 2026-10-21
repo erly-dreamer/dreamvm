@@ -2326,7 +2326,10 @@ standard descriptor for hangup, independent of the handle's output choice.
 Selected `tty_window_size/1` queries input then output and discards zero
 dimensions as the NIF does. On Unix, `tty_encoding/1` returns `utf8` without
 inspecting its argument. Selected `tty_init/2` retains the termios captured at
-resource creation and reads the complete options map in bounded slices. It
+resource creation. It checks that options are a map, validates the TTY
+resource, then reads the `input` option in bounded slices. Other keys are
+ignored, and any present value other than `raw` selects cooked mode. The scan
+spends scheduling work without adding a body reduction. It
 applies the pinned raw-mode mask or restores that original mode on a blocking
 worker, then retries only destination installation of the saved reply. A
 nonterminal raw init returns `{error,enotsup}`; a cooked init succeeds. The
