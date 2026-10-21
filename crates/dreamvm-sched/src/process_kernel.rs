@@ -3280,8 +3280,8 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn vm_registries(&self) -> Option<&dreamvm_bif_erlang::VmRegistries> {
-        self.vm_registries.as_deref()
+    pub(crate) fn arc_vm_registries(&self) -> Option<Arc<dreamvm_bif_erlang::VmRegistries>> {
+        self.vm_registries.clone()
     }
 
     #[cfg(all(feature = "beam", feature = "fault-inject"))]

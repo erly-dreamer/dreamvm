@@ -318,6 +318,13 @@ run_with_nif() ->\n\
         receive\n\
             migrate ->\n\
                 erlang:process_flag(scheduler, 2),\n\
+                WaitSched2 = fun W() ->\n\
+                    case erlang:system_info(scheduler_id) of\n\
+                        2 -> Parent ! migrated;\n\
+                        _ -> erlang:yield(), W()\n\
+                    end\n\
+                end,\n\
+                WaitSched2(),\n\
                 Loop();\n\
             {send, Dest, Msg} ->\n\
                 Dest ! Msg,\n\
@@ -330,6 +337,7 @@ run_with_nif() ->\n\
     {flags, FlagsBefore} = erlang:trace_info(Worker, flags),\n\
     true = lists:member(send, FlagsBefore),\n\
     Worker ! migrate,\n\
+    receive migrated -> ok after 1000 -> error(migrate_timeout) end,\n\
     Worker ! {send, Parent, ping},\n\
     receive ping -> ok after 1000 -> error(ping_timeout) end,\n\
     {tracer, []} = erlang:trace_info(Worker, tracer),\n\
@@ -395,31 +403,46 @@ run_with_nif() ->\n\
             for _ in 0..100_000 {
                 let out0 = sched0.run_one();
                 let out1 = sched1.run_one();
-                if let RunResult::Exited(pid, SchedulerExitReason::Normal, ref val) = out0 {
-                    if pid == entry {
+                for out in [out0, out1] {
+                    if let RunResult::Exception(
+                        pid,
+                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    ) = out
+                    {
+                        let (class, flags, reason, stack) = exception.into_parts();
+                        panic!(
+                            "process {pid:?} raised {class:?} {flags:?}: {:?}, stack {:?}",
+                            dreamvm_etf::owned_to_etf(reason),
+                            dreamvm_etf::owned_to_etf(stack)
+                        );
+                    }
+                    if let RunResult::Exception(pid, err) = out {
+                        panic!("process {pid:?} raised exception: {err:?}");
+                    }
+                    if let RunResult::Exited(ref pid, SchedulerExitReason::Normal, ref val) = out
+                        && *pid == entry
+                    {
                         let term = dreamvm_etf::owned_to_etf(val.clone()).unwrap();
-                        if let Term::Tuple(elems) = term {
-                            if elems.len() == 2 && matches!(elems[0], Term::Atom(ref a) if a.as_str() == "ok") {
-                                if let Term::Pid(ref p) = elems[1] {
-                                    worker_pid = Some(dreamvm_term::Pid::external(p.clone()));
-                                    break;
-                                }
-                            }
+                        if let Term::Tuple(ref elems) = term
+                            && elems.len() == 2
+                            && matches!(elems[0], Term::Atom(ref a) if a.as_str() == "ok")
+                            && let Term::Pid(ref p) = elems[1]
+                        {
+                            worker_pid = sched0
+                                .test_with_resident_ops(|residents| residents.vm_live_pids())
+                                .into_iter()
+                                .find(|live| live.to_erly() == *p);
+                            break;
                         }
+                    }
+                    if let RunResult::Exited(ref pid, ref reason, _) = out
+                        && *pid == entry
+                    {
+                        panic!("entry exited abnormally: {reason:?}");
                     }
                 }
-                if let RunResult::Exited(pid, SchedulerExitReason::Normal, ref val) = out1 {
-                    if pid == entry {
-                        let term = dreamvm_etf::owned_to_etf(val.clone()).unwrap();
-                        if let Term::Tuple(elems) = term {
-                            if elems.len() == 2 && matches!(elems[0], Term::Atom(ref a) if a.as_str() == "ok") {
-                                if let Term::Pid(ref p) = elems[1] {
-                                    worker_pid = Some(dreamvm_term::Pid::external(p.clone()));
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                if worker_pid.is_some() {
+                    break;
                 }
             }
             let worker = worker_pid.expect("entry must exit normally returning {ok, Worker}");

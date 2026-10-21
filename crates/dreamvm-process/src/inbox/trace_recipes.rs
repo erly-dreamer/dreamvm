@@ -137,23 +137,33 @@ impl ResidentTracePortParts {
         }
     }
 
-    /// Exact tracee PID for process-bound events, or `None` for port events.
+    /// Tracee PID for process events that execute on the tracee (`c_p == t_p` in OTP `erl_trace.c`).
     #[must_use]
     pub fn process_tracee_pid(&self) -> Option<dreamvm_term::Pid> {
         match self {
-            Self::Spawn { tracee, .. }
-            | Self::GarbageCollection { tracee, .. }
+            Self::GarbageCollection { tracee, .. }
             | Self::Schedule { tracee, .. }
-            | Self::Relationship { tracee, .. }
-            | Self::Name { tracee, .. }
-            | Self::Exit { tracee, .. }
             | Self::Call { tracee, .. }
             | Self::ReturnFrom { tracee, .. }
             | Self::ReturnTo { tracee, .. }
             | Self::ExceptionFrom { tracee, .. }
-            | Self::Send { tracee, .. }
-            | Self::Receive { tracee, .. } => Some(tracee.clone()),
-            Self::PortSchedule { .. }
+            | Self::Send {
+                tracee,
+                operation:
+                    ResidentSendTraceOperation::Send
+                    | ResidentSendTraceOperation::SendToNonExistingProcess,
+                ..
+            } => Some(tracee.clone()),
+            Self::Spawn { .. }
+            | Self::Relationship { .. }
+            | Self::Name { .. }
+            | Self::Exit { .. }
+            | Self::Send {
+                operation: ResidentSendTraceOperation::Receive,
+                ..
+            }
+            | Self::Receive { .. }
+            | Self::PortSchedule { .. }
             | Self::PortSendMessage { .. }
             | Self::PortSendConnected { .. }
             | Self::PortSendClosed { .. }

@@ -364,16 +364,12 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
         }
     }
 
-    fn current_pid(&self) -> Option<dreamvm_term::Pid> {
-        dreamvm_resources::async_bif::current_pid()
-    }
-
     fn remove_selected_process_tracer_on_status(
         &mut self,
         session_id: u64,
         tracee: &dreamvm_term::Pid,
     ) {
-        let Some(registries) = self.kernel.vm_registries() else {
+        let Some(registries) = self.kernel.arc_vm_registries() else {
             return;
         };
         let mut displaced = None;
@@ -382,7 +378,7 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
             let Ok(reservation) = sessions.reserve_selected_tracee(session_id, 0) else {
                 return;
             };
-            let aggregate = sessions.iter().fold(0, |flags, (sid, row)| {
+            let aggregate = sessions.sessions.iter().fold(0, |flags, (sid, row)| {
                 if *sid == session_id {
                     flags
                 } else {

@@ -193,9 +193,7 @@ impl SelectedTracerEvent {
         if matches!(self.phase, Phase::Complete | Phase::MetaProbeAccepted) {
             return Ok(Ok(Progress::Complete { work }));
         }
-        let c_p = environment.current_pid();
         let tracee_pid = self.documents.parts().process_tracee_pid();
-        let is_executing_on_tracee = tracee_pid.is_some() && tracee_pid.as_ref() == c_p.as_ref();
         if self.meta_probe
             && matches!(self.phase, Phase::Prepared)
             && self
@@ -248,15 +246,12 @@ impl SelectedTracerEvent {
                     self.phase = Phase::Complete;
                     if self.meta_probe {
                         self.meta_decision = Some(SelectedMetaTraceProbeDecision::Remove);
-                    }
-                    if is_executing_on_tracee {
-                        if let Some(tracee_pid) = tracee_pid.as_ref() {
-                            let session_id = self
-                                .session_id
-                                .unwrap_or(dreamvm_trace::registry::SESSION_DEFAULT);
-                            environment
-                                .remove_selected_process_tracer_on_status(session_id, tracee_pid);
-                        }
+                    } else if let Some(tracee_pid) = tracee_pid.as_ref() {
+                        let session_id = self
+                            .session_id
+                            .unwrap_or(dreamvm_trace::registry::SESSION_DEFAULT);
+                        environment
+                            .remove_selected_process_tracer_on_status(session_id, tracee_pid);
                     }
                     return Ok(Ok(Progress::Complete { work }));
                 }
@@ -308,26 +303,25 @@ impl SelectedTracerEvent {
             )?;
             let is_remove = match &outcome {
                 NifCallOutcome::Return(value) => {
-                    value.atom().map_or(true, |a| a.as_str() == "remove")
+                    value.atom().is_none_or(|a| a.as_str() == "remove")
                 }
                 _ => true,
             };
             let deliver = matches!(&outcome, NifCallOutcome::Return(value)
                 if value.atom().is_some_and(|atom| atom.as_str() == "trace"));
             self.enabled_result = Some(outcome);
-            if is_executing_on_tracee && is_remove {
-                if let Some(tracee_pid) = tracee_pid.as_ref() {
+            if is_remove {
+                if self.meta_probe {
+                    self.meta_decision = Some(SelectedMetaTraceProbeDecision::Remove);
+                } else if let Some(tracee_pid) = tracee_pid.as_ref() {
                     let session_id = self
                         .session_id
                         .unwrap_or(dreamvm_trace::registry::SESSION_DEFAULT);
                     environment.remove_selected_process_tracer_on_status(session_id, tracee_pid);
-                    if self.meta_probe {
-                        self.meta_decision = Some(SelectedMetaTraceProbeDecision::Remove);
-                    }
-                    return Ok(Ok(Progress::Complete {
-                        work: work.saturating_add(1),
-                    }));
                 }
+                return Ok(Ok(Progress::Complete {
+                    work: work.saturating_add(1),
+                }));
             }
             if !deliver {
                 if self.meta_probe {

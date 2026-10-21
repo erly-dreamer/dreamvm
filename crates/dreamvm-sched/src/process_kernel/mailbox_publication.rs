@@ -370,7 +370,7 @@ pub(crate) fn prepare_selected_receive_trace_batch(
                     route.flags,
                     scheduler_id,
                 )
-                .with_session_id(route.session_id()),
+                .with_session_id(route.session_id),
             )));
             continue;
         }

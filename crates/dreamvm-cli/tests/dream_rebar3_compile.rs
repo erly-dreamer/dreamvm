@@ -13,8 +13,6 @@ use std::time::Duration;
 use support::cli::{
     command_output_with_timeout_drained, compat_path_symlink_dir, path_with_prepended,
 };
-#[cfg(unix)]
-use support::{python3, tempdir, tempfile};
 
 /// Locate the pinned OTP-29 `rebar3` escript that ships with the mise Elixir
 /// install. rebar3 is the Erlang-side equivalent of mix: an escript that boots

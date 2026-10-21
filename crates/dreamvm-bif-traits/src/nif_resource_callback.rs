@@ -59,11 +59,6 @@ pub trait NifResourceCallbackEnv {
     /// Deliver a detached callback document with no sender or sequence token.
     fn nif_send_selected(&mut self, target: &Pid, msg: Arc<NifCallTermDocument>) -> bool;
 
-    /// The current process executing on this scheduler, if any.
-    fn current_pid(&self) -> Option<Pid> {
-        None
-    }
-
     /// Remove a selected tracer session association for a process upon status callback returning `remove`.
     fn remove_selected_process_tracer_on_status(&mut self, _session_id: u64, _tracee: &Pid) {}
 }

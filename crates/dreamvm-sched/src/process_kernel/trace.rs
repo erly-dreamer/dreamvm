@@ -1334,6 +1334,7 @@ pub(crate) fn prepare_selected_spawn_seq_trace(
 #[cfg(feature = "beam")]
 pub(crate) trait SelectedRootlessTraceRoute {
     const PORT_SUBJECT: bool;
+    fn session_id(&self) -> u64;
     fn destination(&self) -> &dreamvm_trace::registry::SelectedTraceDestination;
     fn flags(&self) -> u32;
 }
@@ -1341,6 +1342,10 @@ pub(crate) trait SelectedRootlessTraceRoute {
 #[cfg(feature = "beam")]
 impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedProcTraceRoute {
     const PORT_SUBJECT: bool = false;
+
+    fn session_id(&self) -> u64 {
+        self.session_id
+    }
 
     fn destination(&self) -> &dreamvm_trace::registry::SelectedTraceDestination {
         &self.destination
@@ -1354,6 +1359,10 @@ impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedProcTraceRo
 #[cfg(feature = "beam")]
 impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedPortTraceRoute {
     const PORT_SUBJECT: bool = true;
+
+    fn session_id(&self) -> u64 {
+        self.session_id
+    }
 
     fn destination(&self) -> &dreamvm_trace::registry::SelectedTraceDestination {
         &self.destination

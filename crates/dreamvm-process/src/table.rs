@@ -14335,28 +14335,19 @@ impl CrossSchedOutbox {
     }
 
     fn staged_wake_home(&self, route: &ResolvedPidRoute) -> Option<usize> {
-        self.placement_home
-            .as_ref()
-            .and_then(|resolve| resolve(route.key().pid()))
-            .or_else(|| match route.state() {
-                ResolvedPidRouteState::PendingSpawn { home }
-                | ResolvedPidRouteState::Active { home } => Some(home),
-                ResolvedPidRouteState::Moving { .. } => None,
-            })
+        match route.state() {
+            ResolvedPidRouteState::PendingSpawn { home }
+            | ResolvedPidRouteState::Active { home } => Some(home),
+            ResolvedPidRouteState::Moving { .. } => None,
+        }
     }
 
     fn prepared_signal_home(&self, route: &ResolvedPidRoute) -> Option<usize> {
-        if matches!(route.state(), ResolvedPidRouteState::Moving { .. }) {
-            return None;
+        match route.state() {
+            ResolvedPidRouteState::PendingSpawn { home }
+            | ResolvedPidRouteState::Active { home } => Some(home),
+            ResolvedPidRouteState::Moving { .. } => None,
         }
-        self.placement_home
-            .as_ref()
-            .and_then(|resolve| resolve(route.key().pid()))
-            .or_else(|| match route.state() {
-                ResolvedPidRouteState::PendingSpawn { home }
-                | ResolvedPidRouteState::Active { home } => Some(home),
-                ResolvedPidRouteState::Moving { .. } => None,
-            })
     }
 }
 

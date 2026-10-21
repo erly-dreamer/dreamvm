@@ -132,6 +132,7 @@ pub use trace_recipes::{
     ResidentSystemTaskReplyRecipe, ResidentSystemTaskReplyRecipeFailure, ResidentTracePortParts,
     ResidentTracePortTarget,
 };
+/// Selected custom-tracer event recipe alias for [`ResidentTracePortParts`].
 pub type SelectedTracerEventRecipe = ResidentTracePortParts;
 mod signal_recipes;
 pub use signal_recipes::{
