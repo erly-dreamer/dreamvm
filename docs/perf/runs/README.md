@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Receiver forest retained schedule totals, 2026-10-21](fragment-forest-totals-2026-10-21.md)
+
 - [Safe RegionSet physical owner, 2026-10-21](safe-region-owner-2026-10-21.md)
 
 - [Bounded Fragment head memo, 2026-10-21](fragment-head-memo-2026-10-21.md)

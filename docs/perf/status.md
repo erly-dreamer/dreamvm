@@ -8,6 +8,12 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [receiver forest totals](runs/fragment-forest-totals-2026-10-21.md)
+use 14.797% less child CPU and 14.467% fewer instructions on the measured
+1,024-role independent-backing command. The workspace adds 16 inline bytes;
+short shared-backing CPU controls remain noisy. This qualifies local Term
+accounting, without blanket noninferiority, S5 or whole-runtime recovery claims.
+
 The selected [safe RegionSet physical owner](runs/safe-region-owner-2026-10-21.md)
 removes the raw kernel and uses 2.837% to 5.053% less child CPU on the measured
 ordinary CLI fixed work. Float-heavy receivers cost +9.727% median paired PSS
