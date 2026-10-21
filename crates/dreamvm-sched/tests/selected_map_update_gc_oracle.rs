@@ -436,38 +436,36 @@ fn run_with_forced_major_collections(function: &str, args: Vec<EtfTerm>) -> Vec<
             collected_while_parked = true;
         }
         match outcome {
-            RunResult::Waiting(ref pid) if pid == &entry => {
-                if requested == 0 {
-                    assert_eq!(
-                        scheduler.test_with_resident(&entry, |process| {
-                            process.status == dreamvm_process::ProcessStatus::Waiting
-                                && process.synchronous_port_call
-                        }),
-                        Some(true),
-                        "inject collection only at the map operation's service park",
+            RunResult::Waiting(ref pid) if pid == &entry && requested == 0 => {
+                assert_eq!(
+                    scheduler.test_with_resident(&entry, |process| {
+                        process.status == dreamvm_process::ProcessStatus::Waiting
+                            && process.synchronous_port_call
+                    }),
+                    Some(true),
+                    "inject collection only at the map operation's service park",
+                );
+                let requester_function = scheduler
+                    .atom_table()
+                    .intern("gc_requester")
+                    .expect("intern GC requester fixture function");
+                for _ in 0..REQUESTED_COLLECTIONS {
+                    let requester_entry = scheduler
+                        .prepare_selected_direct_entry(
+                            requester_function.clone(),
+                            &[EtfTerm::Pid(entry.to_erly())],
+                        )
+                        .expect("prepare selected GC requester arguments");
+                    let requester = scheduler.spawn_activated_module(
+                        owner.clone(),
+                        requester_entry,
+                        SpawnOpts {
+                            priority: Some(ProcessPriority::High),
+                            ..SpawnOpts::default()
+                        },
                     );
-                    let requester_function = scheduler
-                        .atom_table()
-                        .intern("gc_requester")
-                        .expect("intern GC requester fixture function");
-                    for _ in 0..REQUESTED_COLLECTIONS {
-                        let requester_entry = scheduler
-                            .prepare_selected_direct_entry(
-                                requester_function.clone(),
-                                &[EtfTerm::Pid(entry.to_erly())],
-                            )
-                            .expect("prepare selected GC requester arguments");
-                        let requester = scheduler.spawn_activated_module(
-                            owner.clone(),
-                            requester_entry,
-                            SpawnOpts {
-                                priority: Some(ProcessPriority::High),
-                                ..SpawnOpts::default()
-                            },
-                        );
-                        requesters.push(requester);
-                        requested += 1;
-                    }
+                    requesters.push(requester);
+                    requested += 1;
                 }
             }
             RunResult::Exited(pid, SchedulerExitReason::Normal, value)
