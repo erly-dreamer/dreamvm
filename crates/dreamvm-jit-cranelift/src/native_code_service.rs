@@ -4827,7 +4827,10 @@ mod tests {
         for (acc, expected) in [
             (Term::SmallInteger(7), Some(Term::SmallInteger(8))),
             (big(1u64 << 60), Some(big((1u64 << 60) + 1))),
-            (Term::Float(1.5), None),
+            (
+                Term::Float(erly_etf::EtfFloat::try_from(1.5).unwrap()),
+                None,
+            ),
             (Term::Atom(erly_symbols::Atom::known("not_integer")), None),
         ] {
             let native = run(true, acc.clone());
@@ -4840,9 +4843,28 @@ mod tests {
             if let Some(expected) = expected {
                 assert_eq!(native.0, Ok(expected));
             } else {
+                let (reason, trace) = native.0.as_ref().unwrap_err();
                 assert_eq!(
-                    native.0.as_ref().unwrap_err().0,
+                    *reason,
                     Term::Atom(erly_symbols::Atom::known("function_clause"))
+                );
+                let Term::List { elements, .. } = trace else {
+                    panic!("typed function_clause trace");
+                };
+                let Term::Tuple(top) = &elements[0] else {
+                    panic!("typed top frame");
+                };
+                assert_eq!(
+                    top[0],
+                    Term::Atom(erly_symbols::Atom::known("jit_callext_b"))
+                );
+                assert_eq!(top[1], Term::Atom(erly_symbols::Atom::known("add")));
+                assert_eq!(
+                    top[2],
+                    Term::List {
+                        elements: vec![acc.clone(), Term::SmallInteger(1)],
+                        tail: None
+                    }
                 );
             }
             if !matches!(acc, Term::SmallInteger(_)) {
