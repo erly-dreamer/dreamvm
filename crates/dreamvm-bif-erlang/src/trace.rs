@@ -34,7 +34,7 @@ use dreamvm_error::{
 use dreamvm_process::ProcessBifContext;
 
 use dreamvm_process::{
-    ResidentExceptionFromTraceRecipe, ResidentSendTraceOperation, ResidentSendTraceRecipe,
+    ResidentCallTraceRecipe, ResidentSendTraceOperation, ResidentSendTraceRecipe,
     ResidentSendTraceTarget, SelectedTraceDeliveredTarget,
 };
 
@@ -2504,7 +2504,7 @@ pub struct SelectedExceptionFromEvent {
     expected_generation: Option<u64>,
     flags: u32,
     destination: SelectedTraceDestination,
-    recipe: ResidentExceptionFromTraceRecipe,
+    recipe: ResidentCallTraceRecipe,
 }
 
 impl SelectedExceptionFromEvent {
@@ -2515,7 +2515,7 @@ impl SelectedExceptionFromEvent {
     ) -> (
         Option<u64>,
         SelectedTraceDestination,
-        ResidentExceptionFromTraceRecipe,
+        ResidentCallTraceRecipe,
         u32,
     ) {
         (
@@ -2560,7 +2560,7 @@ pub fn prepare_selected_exception_from_event(
         arity,
     } = mark;
     let timestamp = dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(flags));
-    let recipe = ResidentExceptionFromTraceRecipe::new(
+    let recipe = ResidentCallTraceRecipe::exception_from(
         tracee, module, function, arity, class, value, timestamp,
     );
     Ok(SelectedExceptionFromEvent {

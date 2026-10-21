@@ -1423,7 +1423,7 @@ pub(crate) enum PendingResidentExceptionFromEvent {
     Prepared {
         expected_generation: Option<u64>,
         tracer: dreamvm_trace::registry::SelectedTraceDestination,
-        recipe: dreamvm_process::ResidentExceptionFromTraceRecipe,
+        recipe: dreamvm_process::ResidentCallTraceRecipe,
         flags: u32,
     },
     RoutedPort(PendingRoutedPortTrace),

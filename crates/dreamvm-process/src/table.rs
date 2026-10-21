@@ -3766,6 +3766,57 @@ impl PreparedResidentDeliveryRoute {
             .map_err(|(route, _recipe)| route)
     }
 
+    /// Prepare one allocation-complete identity signal along this route.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original route"
+    )]
+    pub fn prepare_identity(
+        self,
+        signal: crate::Signal,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity(signal) {
+            Ok(batch) => batch,
+            Err(_) => return Err(self),
+        };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Prepare one identity signal along this route, mapping refusal to unit.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_identity_unit(
+        self,
+        signal: crate::Signal,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        self.prepare_identity(signal).map_err(|_| ())
+    }
+
+    /// Prepare one identity signal along this route, recovering the payload on refusal.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original payload and route"
+    )]
+    pub fn prepare_identity_recover<T>(
+        self,
+        signal: crate::Signal,
+        recover: impl FnOnce(crate::Signal) -> T,
+    ) -> Result<PreparedResidentSignalDelivery, (PreparedResidentDeliveryRoute, T)> {
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity_recover(signal) {
+            Ok(batch) => batch,
+            Err((_, signal)) => return Err((self, recover(signal))),
+        };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind the original source-free primitive connect effect without losing it
     /// when signal carrier admission refuses.
     #[doc(hidden)]
@@ -3783,19 +3834,13 @@ impl PreparedResidentDeliveryRoute {
             dreamvm_resources::inet_control::SelectedPrimitivePortConnectGrant,
         ),
     > {
-        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity_recover(
+        self.prepare_identity_recover(
             crate::Signal::PrimitivePortConnectGrant { grant },
-        ) {
-            Ok(batch) => batch,
-            Err((_, crate::Signal::PrimitivePortConnectGrant { grant })) => {
-                return Err((self, grant));
-            }
-            Err((_, _)) => unreachable!("inet grant recovery preserves its exact signal"),
-        };
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+            |signal| match signal {
+                crate::Signal::PrimitivePortConnectGrant { grant } => grant,
+                _ => unreachable!("inet grant recovery preserves its exact signal"),
+            },
+        )
     }
 
     /// Bind one selected classic-inet owner grant without losing its passive
@@ -3815,18 +3860,11 @@ impl PreparedResidentDeliveryRoute {
             dreamvm_resources::inet_control::SelectedInetControlGrant,
         ),
     > {
-        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity_recover(
-            crate::Signal::InetControlOwnerGrant { grant },
-        ) {
-            Ok(batch) => batch,
-            Err((_, crate::Signal::InetControlOwnerGrant { grant })) => {
-                return Err((self, grant));
+        self.prepare_identity_recover(crate::Signal::InetControlOwnerGrant { grant }, |signal| {
+            match signal {
+                crate::Signal::InetControlOwnerGrant { grant } => grant,
+                _ => unreachable!("inet grant recovery preserves its exact signal"),
             }
-            Err((_, _)) => unreachable!("inet grant recovery preserves its exact signal"),
-        };
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
         })
     }
 
@@ -3840,16 +3878,7 @@ impl PreparedResidentDeliveryRoute {
         self,
         from: Pid,
     ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
-        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::link(from),
-        ) {
-            Ok(batch) => batch,
-            Err(_) => return Err(self),
-        };
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity(crate::Signal::link(from))
     }
 
     /// Bind one allocation-complete link with its canonical session snapshot.
@@ -3863,16 +3892,7 @@ impl PreparedResidentDeliveryRoute {
         from: Pid,
         inheritance: dreamvm_trace::registry::SelectedLinkTraceInheritance,
     ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
-        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::link_with_trace(from, inheritance),
-        ) {
-            Ok(batch) => batch,
-            Err(_) => return Err(self),
-        };
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity(crate::Signal::link_with_trace(from, inheritance))
     }
 
     /// Bind one allocation-complete inbound distribution unlink signal.
@@ -3886,18 +3906,7 @@ impl PreparedResidentDeliveryRoute {
         from: Pid,
         id: u64,
     ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
-        let batch =
-            match crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::Unlink {
-                from,
-                id,
-            }) {
-                Ok(batch) => batch,
-                Err(_) => return Err(self),
-            };
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity(crate::Signal::Unlink { from, id })
     }
 
     /// Bind one allocation-complete inbound distribution unlink acknowledgement.
@@ -3911,16 +3920,7 @@ impl PreparedResidentDeliveryRoute {
         from: Pid,
         id: u64,
     ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
-        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::UnlinkAck { from, id },
-        ) {
-            Ok(batch) => batch,
-            Err(_) => return Err(self),
-        };
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity(crate::Signal::UnlinkAck { from, id })
     }
 
     /// Bind one allocation-complete inbound distribution group-leader signal.
@@ -3937,16 +3937,7 @@ impl PreparedResidentDeliveryRoute {
         self,
         new_leader: Pid,
     ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
-        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::SetGroupLeader { new_leader },
-        ) {
-            Ok(batch) => batch,
-            Err(_) => return Err(self),
-        };
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity(crate::Signal::SetGroupLeader { new_leader })
     }
 
     /// Bind one source-conserving resident user message to this stable route.
@@ -4071,16 +4062,10 @@ impl PreparedResidentDeliveryRoute {
         by: dreamvm_term::Pid,
         registered_name: Option<dreamvm_term::AtomIndex>,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch =
-            crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::Monitor {
-                ref_id,
-                by,
-                registered_name,
-            })
-            .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        self.prepare_identity_unit(crate::Signal::Monitor {
+            ref_id,
+            by,
+            registered_name,
         })
     }
 
@@ -4097,15 +4082,7 @@ impl PreparedResidentDeliveryRoute {
         self,
         ref_id: dreamvm_term::Ref,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch =
-            crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::Demonitor {
-                ref_id,
-            })
-            .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity_unit(crate::Signal::Demonitor { ref_id })
     }
 
     /// Bind one default-undefined native snapshot to the stable caller route.
@@ -4118,14 +4095,7 @@ impl PreparedResidentDeliveryRoute {
         self,
         fence: crate::process_bif::SelectedNativeInfoReplyFence,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::NativeInfoReply { fence },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity_unit(crate::Signal::NativeInfoReply { fence })
     }
 
     /// Admit one source-free native diagnostic request at the target owner.
@@ -4138,14 +4108,7 @@ impl PreparedResidentDeliveryRoute {
         self,
         reply: PreparedResidentSignalDelivery,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::NativeInfoRequest { reply },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity_unit(crate::Signal::NativeInfoRequest { reply })
     }
 
     /// Bind one default-false liveness reply to this stable caller route.
@@ -4158,15 +4121,8 @@ impl PreparedResidentDeliveryRoute {
         self,
         ack: dreamvm_resources::ProcessLivenessAck,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::ProcessLivenessReply {
-                fence: ack.into_reply_fence(),
-            },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        self.prepare_identity_unit(crate::Signal::ProcessLivenessReply {
+            fence: ack.into_reply_fence(),
         })
     }
 
@@ -4196,17 +4152,10 @@ impl PreparedResidentDeliveryRoute {
                 dreamvm_resources::ProcessSuspensionResult::Badarg
             },
         );
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::ProcessSuspensionReply {
-                target,
-                control,
-                fence,
-            },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        self.prepare_identity_unit(crate::Signal::ProcessSuspensionReply {
+            target,
+            control,
+            fence,
         })
     }
 
@@ -4220,18 +4169,11 @@ impl PreparedResidentDeliveryRoute {
         kind: dreamvm_timer::DeliveryKind,
         ack: dreamvm_resources::SelectedTimerArmAck,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::RecipientTimerArm {
-                deadline,
-                payload,
-                kind,
-                ack,
-            },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        self.prepare_identity_unit(crate::Signal::RecipientTimerArm {
+            deadline,
+            payload,
+            kind,
+            ack,
         })
     }
 
@@ -4248,18 +4190,11 @@ impl PreparedResidentDeliveryRoute {
         reply: PreparedResidentSignalDelivery,
         tag_reply: Option<PreparedResidentSignalDelivery>,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::ProcessSuspensionRequest {
-                requester,
-                control,
-                reply,
-                tag_reply,
-            },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        self.prepare_identity_unit(crate::Signal::ProcessSuspensionRequest {
+            requester,
+            control,
+            reply,
+            tag_reply,
         })
     }
 
@@ -4273,15 +4208,7 @@ impl PreparedResidentDeliveryRoute {
         self,
         reply: PreparedResidentSignalDelivery,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch =
-            crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::ResetSeqTrace {
-                reply,
-            })
-            .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity_unit(crate::Signal::ResetSeqTrace { reply })
     }
 
     /// Bind one ordered liveness request to this stable target route.
@@ -4294,16 +4221,9 @@ impl PreparedResidentDeliveryRoute {
         self,
         reply: PreparedResidentSignalDelivery,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::ProcessBooleanQuery {
-                query: crate::signal_queue::ProcessBooleanQuery::Alive,
-                reply,
-            },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        self.prepare_identity_unit(crate::Signal::ProcessBooleanQuery {
+            query: crate::signal_queue::ProcessBooleanQuery::Alive,
+            reply,
         })
     }
 
@@ -4318,14 +4238,7 @@ impl PreparedResidentDeliveryRoute {
         new_leader: Pid,
         reply: PreparedResidentSignalDelivery,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::GroupLeaderRequest { new_leader, reply },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity_unit(crate::Signal::GroupLeaderRequest { new_leader, reply })
     }
 
     /// Bind a scalar owner query to its stable ordered reply route.
@@ -4339,14 +4252,7 @@ impl PreparedResidentDeliveryRoute {
         query: crate::ProcessBooleanQuery,
         reply: PreparedResidentSignalDelivery,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::ProcessBooleanQuery { query, reply },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity_unit(crate::Signal::ProcessBooleanQuery { query, reply })
     }
 
     /// Bind one save-calls mutation to its preadmitted ordered reply.
@@ -4357,14 +4263,7 @@ impl PreparedResidentDeliveryRoute {
         save_calls: Option<usize>,
         reply: PreparedResidentSignalDelivery,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::ProcessFlagRequest { save_calls, reply },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity_unit(crate::Signal::ProcessFlagRequest { save_calls, reply })
     }
 
     /// Bind one VM-private canonical system task to this stable target route.
@@ -4378,14 +4277,7 @@ impl PreparedResidentDeliveryRoute {
         kind: crate::SystemTaskKind,
         reply: PreparedResidentSignalDelivery,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::InternalSystemTask { kind, reply },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+        self.prepare_identity_unit(crate::Signal::InternalSystemTask { kind, reply })
     }
 
     /// Prepare the original retired literal source for one exact target.
@@ -4398,17 +4290,16 @@ impl PreparedResidentDeliveryRoute {
         self,
         source: dreamvm_term::ResidentPersistentTermRelease,
     ) -> Result<PreparedResidentSignalDelivery, dreamvm_term::ResidentPersistentTermRelease> {
-        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity_recover(
+        match self.prepare_identity_recover(
             crate::Signal::PersistentTermRelease { source },
+            |signal| match signal {
+                crate::Signal::PersistentTermRelease { source } => source,
+                _ => unreachable!("literal release preparation retains its original source"),
+            },
         ) {
-            Ok(batch) => batch,
-            Err((_, crate::Signal::PersistentTermRelease { source })) => return Err(source),
-            Err(_) => unreachable!("literal release preparation retains its original source"),
-        };
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+            Ok(delivery) => Ok(delivery),
+            Err((_, source)) => Err(source),
+        }
     }
 
     /// Bind one default-`undefined` introspection reply to this caller route.
@@ -4421,15 +4312,8 @@ impl PreparedResidentDeliveryRoute {
         self,
         ack: dreamvm_resources::ResidentIntrospectReplyAck,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::IntrospectReply {
-                fence: ack.into_reply_fence(),
-            },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        self.prepare_identity_unit(crate::Signal::IntrospectReply {
+            fence: ack.into_reply_fence(),
         })
     }
 
@@ -4451,17 +4335,16 @@ impl PreparedResidentDeliveryRoute {
         self,
         request: crate::SelectedTraceChangeRequest,
     ) -> Result<PreparedResidentSignalDelivery, crate::SelectedTraceChangeRequest> {
-        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity_recover(
+        match self.prepare_identity_recover(
             crate::Signal::SelectedTraceChange { request },
+            |signal| match signal {
+                crate::Signal::SelectedTraceChange { request } => request,
+                _ => unreachable!("trace preparation preserves its exact signal purpose"),
+            },
         ) {
-            Ok(batch) => batch,
-            Err((_, crate::Signal::SelectedTraceChange { request })) => return Err(request),
-            Err(_) => unreachable!("trace preparation preserves its exact signal purpose"),
-        };
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
-        })
+            Ok(delivery) => Ok(delivery),
+            Err((_, request)) => Err(request),
+        }
     }
 
     /// Bind one ordered introspection request to this stable target route.
@@ -4476,17 +4359,10 @@ impl PreparedResidentDeliveryRoute {
         reply: PreparedResidentSignalDelivery,
         observe_self_as_running: bool,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::IntrospectRequest {
-                items,
-                reply,
-                observe_self_as_running,
-            },
-        )
-        .map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        self.prepare_identity_unit(crate::Signal::IntrospectRequest {
+            items,
+            reply,
+            observe_self_as_running,
         })
     }
 
@@ -4574,31 +4450,6 @@ impl PreparedResidentDeliveryRoute {
     ) -> Result<PreparedResidentSignalDelivery, PreparedResidentCallTraceFailure> {
         let batch = crate::inbox::PreparedResidentCallTraceBatch::try_new(recipe)
             .map_err(PreparedResidentCallTraceFailure)?;
-        Ok(PreparedResidentSignalDelivery {
-            route: self.0,
-            batch: PreparedResidentDeliveryBatch::CallTrace(batch),
-        })
-    }
-
-    /// Bind one destination-built selected exception event to this route.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
-    )]
-    pub fn prepare_exception_from_trace(
-        self,
-        recipe: crate::ResidentExceptionFromTraceRecipe,
-    ) -> Result<PreparedResidentSignalDelivery, crate::ResidentExceptionFromTraceRecipe> {
-        let batch =
-            match crate::inbox::PreparedResidentCallTraceBatch::try_new(recipe.into_call_trace()) {
-                Ok(batch) => batch,
-                Err(failure) => {
-                    return Err(crate::ResidentExceptionFromTraceRecipe::from_call_trace(
-                        failure.into_recipe(),
-                    ));
-                }
-            };
         Ok(PreparedResidentSignalDelivery {
             route: self.0,
             batch: PreparedResidentDeliveryBatch::CallTrace(batch),
@@ -18979,6 +18830,155 @@ mod selected_tests {
                 .filter(|entry| entry.ref_ == retained_alias)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn deferred_replacement_excludes_fixed_and_consumed_roles() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let spawn = |table: &mut ProcessTable| {
+            let reserved = table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("the process reserves one resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(table), pid);
+            pid
+        };
+        let observer = spawn(&mut table);
+        let target = spawn(&mut table);
+        let queued_peer = spawn(&mut table);
+
+        table.link(&observer, &target);
+        {
+            let target_proc = table.get_mut(&target).expect("target resident");
+            target_proc.inbox.push_signal(Signal::Link {
+                from: queued_peer.clone(),
+                trace_inheritance: None,
+            });
+        }
+
+        let generation = table
+            .pid_directory
+            .directory_generation(&target)
+            .expect("target retains directory generation");
+        let reason = ExitReason::Abnormal(crate::signal_queue::ResidentSignalRoot::unpublished(
+            dreamvm_term::execution_word_proof()
+                .small(11)
+                .expect("portable abnormal reason"),
+        ));
+        let supplemental = SelectedOwnerExitSupplementalRoles {
+            startup_close: true,
+            rust_host_callback: true,
+            rust_host_attachment: true,
+        };
+        let mut exit_traces = Vec::new();
+        let mut replacement = None;
+        let mut prepared = None;
+
+        assert!(
+            prepare_selected_owner_exit(
+                &mut table,
+                &target,
+                &reason,
+                generation,
+                supplemental,
+                &mut None,
+                &mut exit_traces,
+                &mut replacement,
+                None,
+                |_, request| {
+                    let (_, destination_arities, system_task_roots) = request.into_parts();
+                    assert!(system_task_roots.is_empty());
+                    let fanout = Some(
+                        dreamvm_gc::fanout_replacement_owner_exit_reason(
+                            OwnedTerm::portable_atom(Atom::known("initial_reason")),
+                            &destination_arities,
+                        )
+                        .expect("one portable owner-exit reason fans out"),
+                    );
+                    Ok::<_, std::convert::Infallible>(SelectedOwnerExitDetachedTerms::new(
+                        fanout, None,
+                    ))
+                },
+                |exit| prepared = Some(exit),
+            )
+            .expect("prepare_selected_owner_exit succeeds")
+        );
+
+        let mut prepared = prepared.expect("preparation hands off terminal");
+
+        let startup = prepared.take_startup_close_reason().expect("startup role");
+        let callback = prepared
+            .take_rust_host_callback_reason()
+            .expect("callback role");
+        let attachment = prepared
+            .take_rust_host_attachment_reason()
+            .expect("attachment role");
+        assert_eq!(
+            startup.0.as_portable_atom(),
+            Some(&Atom::known("initial_reason"))
+        );
+        drop(startup);
+        drop(callback);
+        drop(attachment);
+
+        assert!(
+            prepared
+                .replace_deferred_reason(OwnedTerm::portable_atom(Atom::known("replaced_reason")))
+                .is_ok(),
+            "replacement succeeds after supplemental roles are consumed"
+        );
+        assert_eq!(
+            prepared.external_reason().as_portable_atom(),
+            Some(&Atom::known("replaced_reason"))
+        );
+
+        commit_prepared_selected_owner_exit_lifecycle(&mut table, &mut prepared)
+            .expect("lifecycle completes");
+        let (retirement, publication) = commit_selected_owner_exit(&mut table, prepared);
+        publication.expect("publication succeeds");
+        table.complete_resident_retirement(retirement);
+
+        let observer_proc = table.get_mut(&observer).expect("observer resident");
+        let claim = observer_proc
+            .take_arrival_owner_claim()
+            .expect("observer arrival claim");
+        let staged = ArrivalIngress::begin_guarded_resident_drain(claim).seal_and_take_staged();
+        assert_eq!(staged.len(), 1);
+        let Some(crate::StagedEntry::Signal(signal)) = staged.into_iter().next() else {
+            panic!("expected signal entry for observer")
+        };
+        let crate::inbox::ResidentStagedSignal::Recipe(recipe) = signal.into_resident_signal()
+        else {
+            panic!("expected recipe for observer")
+        };
+        let observer_reason = recipe
+            .into_abnormal_exit_reason()
+            .expect("abnormal exit reason");
+        assert_eq!(
+            observer_reason.as_portable_atom(),
+            Some(&Atom::known("replaced_reason"))
+        );
+
+        let queued_proc = table.get_mut(&queued_peer).expect("queued peer resident");
+        let claim = queued_proc
+            .take_arrival_owner_claim()
+            .expect("queued peer arrival claim");
+        let staged = ArrivalIngress::begin_guarded_resident_drain(claim).seal_and_take_staged();
+        assert_eq!(staged.len(), 1);
+        let Some(crate::StagedEntry::Signal(signal)) = staged.into_iter().next() else {
+            panic!("expected signal entry for queued peer")
+        };
+        let crate::inbox::ResidentStagedSignal::Recipe(recipe) = signal.into_resident_signal()
+        else {
+            panic!("expected recipe for queued peer")
+        };
+        let noproc_reason = recipe
+            .into_abnormal_exit_reason()
+            .expect("noproc exit reason");
+        assert_eq!(
+            noproc_reason.as_portable_atom(),
+            Some(&Atom::known("noproc"))
         );
     }
 }

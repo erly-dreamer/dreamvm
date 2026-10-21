@@ -866,15 +866,18 @@ fn selected_receive_trace_structure_change_rejects_stale_credit_and_retries_exac
         )
         .unwrap_or_else(|_| panic!("the first destination snapshot prevalidates"));
     let PrevalidatedResidentSeqTraceReceivePublication {
-        generation,
+        parts:
+            ResidentSeqTraceReceiveParts {
+                generation,
+                last_count,
+                serial,
+                sender: observed_sender,
+                receiver: observed_receiver,
+                timestamp,
+            },
         reservation,
         roots,
         plan,
-        last_count,
-        serial,
-        sender: observed_sender,
-        receiver: observed_receiver,
-        timestamp,
         output: _,
         _thread_bound: _,
     } = publication;

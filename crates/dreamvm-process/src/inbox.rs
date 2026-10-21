@@ -88,15 +88,18 @@ pub use publication::{
     DeferredMessagePublicationReservation, InboxMessageInsertionReservation,
     PreparedOwnerLocalAliasSignal, PreparedOwnerLocalDirectMessage,
     PreparedResidentInboxPublication, PreparedResidentSignalPublication,
-    PreparedSchedulerResidentInboxPostcommitPublication, PrevalidatedResidentCallTracePublication,
-    PrevalidatedResidentExitTracePublication, PrevalidatedResidentInboxPublication,
-    PrevalidatedResidentSendTracePublication, PrevalidatedResidentSeqTraceReceivePublication,
-    PrevalidatedResidentSeqTraceSendPublication, PrevalidatedResidentSignalPublication,
-    PrevalidatedResidentStagedPublication, PrevalidatedResidentSystemTaskReplyPublication,
+    PreparedSchedulerResidentInboxPostcommitPublication, PrevalidatedResidentBuiltTermPublication,
+    PrevalidatedResidentCallTracePublication, PrevalidatedResidentExitTracePublication,
+    PrevalidatedResidentInboxPublication, PrevalidatedResidentSendTracePublication,
+    PrevalidatedResidentSeqTraceReceivePublication, PrevalidatedResidentSeqTraceSendPublication,
+    PrevalidatedResidentSignalPublication, PrevalidatedResidentStagedPublication,
+    PrevalidatedResidentSystemTaskReplyPublication, ResidentCallTraceParts, ResidentExitTraceParts,
     ResidentInboxPublicationCreditRejection, ResidentInboxPublicationInstallFailure,
     ResidentInboxPublicationPreparationError, ResidentInboxPublicationRetry,
-    ResidentRootlessStagedPublicationPreparationFailure, ResidentSignalFoldPublicationReservation,
-    ResidentSignalPublicationPreparationError, ResidentStagedPublicationPreparationFailure,
+    ResidentRootlessStagedPublicationPreparationFailure, ResidentSendTraceParts,
+    ResidentSeqTraceReceiveParts, ResidentSeqTraceSendParts,
+    ResidentSignalFoldPublicationReservation, ResidentSignalPublicationPreparationError,
+    ResidentStagedPublicationPreparationFailure, ResidentSystemTaskReplyParts,
     SchedulerResidentInboxPostcommitPublication,
 };
 pub(crate) use publication::{DeferredMonitorReceive, PreparedDeferredMonitorFlush};
@@ -116,26 +119,18 @@ mod trace_recipes;
 #[cfg(test)]
 use signal_recipes::PreparedTwoRootSignal;
 use trace_recipes::{
-    ResidentCallTracePlanPreparationFailure, ResidentCallTracePublicationPreparationFailure,
-    ResidentCallTraceShape, ResidentExitTracePlanPreparationFailure,
-    ResidentExitTracePublicationPreparationFailure, ResidentSendTracePlanPreparationFailure,
-    ResidentSendTracePublicationPreparationFailure, ResidentSeqTraceEventTarget,
-    ResidentSeqTraceReceivePlanPreparationFailure,
-    ResidentSeqTraceReceivePublicationPreparationFailure,
-    ResidentSeqTraceSendPlanPreparationFailure, ResidentSeqTraceSendPublicationPreparationFailure,
-    ResidentSystemTaskReplyPlanPreparationFailure,
-    ResidentSystemTaskReplyPublicationPreparationFailure, ResidentSystemTaskReplyResult,
-    ResidentTraceIdentity,
+    PreparationFailure, ResidentCallTraceShape, ResidentSeqTraceEventTarget,
+    ResidentSystemTaskReplyResult, ResidentTraceIdentity,
 };
 pub use trace_recipes::{
-    ResidentCallTraceRecipe, ResidentCallTraceRecipeFailure, ResidentExceptionFromTraceRecipe,
-    ResidentExitTraceRecipe, ResidentExitTraceRecipeFailure, ResidentGcTraceInfo,
-    ResidentGcTraceOperation, ResidentPortScheduleWhere, ResidentRelationshipTraceOperation,
-    ResidentRelationshipTraceTarget, ResidentSendTraceOperation, ResidentSendTraceRecipe,
-    ResidentSendTraceRecipeFailure, ResidentSendTraceTarget, ResidentSeqTraceReceiveRecipe,
-    ResidentSeqTraceReceiveRecipeFailure, ResidentSeqTraceSendReceiver, ResidentSeqTraceSendRecipe,
-    ResidentSeqTraceSendRecipeFailure, ResidentSystemTaskReplyRecipe,
-    ResidentSystemTaskReplyRecipeFailure, ResidentTracePortParts, ResidentTracePortTarget,
+    ResidentCallTraceRecipe, ResidentCallTraceRecipeFailure, ResidentExitTraceRecipe,
+    ResidentExitTraceRecipeFailure, ResidentGcTraceInfo, ResidentGcTraceOperation,
+    ResidentPortScheduleWhere, ResidentRelationshipTraceOperation, ResidentRelationshipTraceTarget,
+    ResidentSendTraceOperation, ResidentSendTraceRecipe, ResidentSendTraceRecipeFailure,
+    ResidentSendTraceTarget, ResidentSeqTraceReceiveRecipe, ResidentSeqTraceReceiveRecipeFailure,
+    ResidentSeqTraceSendReceiver, ResidentSeqTraceSendRecipe, ResidentSeqTraceSendRecipeFailure,
+    ResidentSystemTaskReplyRecipe, ResidentSystemTaskReplyRecipeFailure, ResidentTracePortParts,
+    ResidentTracePortTarget,
 };
 mod signal_recipes;
 pub use signal_recipes::{
@@ -2486,7 +2481,8 @@ impl Inbox {
 
     /// Whether a delivered selected monitor `DOWN` remains in either mailbox
     /// lane for this exact reference.
-    pub(crate) fn has_delivered_monitor_down(&self, monitor_ref: &Ref) -> bool {
+    #[doc(hidden)]
+    pub fn has_delivered_monitor_down(&self, monitor_ref: &Ref) -> bool {
         self.priority_messages
             .iter()
             .chain(self.entries.iter())
@@ -2506,7 +2502,8 @@ impl Inbox {
     /// receive cursors and updates the packed message/root counts, priority
     /// population, signal floor, and removal generation without allocating.
     /// A wrong ref returns `false` without changing any inbox byte.
-    pub(crate) fn remove_delivered_monitor_down(&mut self, monitor_ref: &Ref) -> bool {
+    #[doc(hidden)]
+    pub fn remove_delivered_monitor_down(&mut self, monitor_ref: &Ref) -> bool {
         if let Some(index) = self.priority_messages.iter().position(|entry| {
             matches!(
                 entry,

@@ -1812,44 +1812,25 @@ impl PreparedResidentSignalCommit<'_> {
             drop(batch);
             return None;
         };
-        let was_quiet = staged.accepted == staged.observed
-            && staged.batch.is_none()
-            && matches!(staged.wake, ArrivalWakeState::Quiet(_));
-        let accepted = staged
-            .accepted
-            .checked_add(1)
-            .expect("arrival accepted frontier exhausted");
-        let signals = staged
-            .signals
-            .checked_add(1)
-            .expect("signal count overflowed");
-        let high_priority_signals = staged
-            .high_priority_signals
-            .checked_add(usize::from(self.high_priority))
-            .expect("high-priority signal count overflowed");
-        let system_task_requests = if self.system_task_request {
-            staged
-                .system_task_requests
-                .checked_add(1)
-                .expect("system-task request count overflowed")
-        } else {
-            staged.system_task_requests
-        };
-        let wake_generation = was_quiet.then(|| {
-            staged
-                .wake
-                .generation()
-                .checked_add(1)
-                .expect("arrival wake generation exhausted")
-        });
-        staged.commit_prepared(batch);
-        staged.accepted = accepted;
-        staged.signals = signals;
-        staged.high_priority_signals = high_priority_signals;
-        staged.system_task_requests = system_task_requests;
-        let claim = self.producer.publish_wake_claim(staged, wake_generation);
-        staged.assert_invariants();
-        claim
+        let high_priority = self.high_priority;
+        let system_task_request = self.system_task_request;
+        self.producer
+            .commit_staged_prepared(staged, batch, |staged| {
+                staged.signals = staged
+                    .signals
+                    .checked_add(1)
+                    .expect("signal count overflowed");
+                staged.high_priority_signals = staged
+                    .high_priority_signals
+                    .checked_add(usize::from(high_priority))
+                    .expect("high-priority signal count overflowed");
+                if system_task_request {
+                    staged.system_task_requests = staged
+                        .system_task_requests
+                        .checked_add(1)
+                        .expect("system-task request count overflowed");
+                }
+            })
     }
 }
 
@@ -1895,30 +1876,13 @@ impl PreparedResidentEntryCommit<'_> {
             drop(batch);
             return None;
         };
-        let was_quiet = staged.accepted == staged.observed
-            && staged.batch.is_none()
-            && matches!(staged.wake, ArrivalWakeState::Quiet(_));
-        let accepted = staged
-            .accepted
-            .checked_add(1)
-            .expect("arrival accepted frontier exhausted");
-        let messages = staged
-            .messages
-            .checked_add(1)
-            .expect("message count overflowed");
-        let wake_generation = was_quiet.then(|| {
-            staged
-                .wake
-                .generation()
-                .checked_add(1)
-                .expect("arrival wake generation exhausted")
-        });
-        staged.commit_prepared(batch);
-        staged.accepted = accepted;
-        staged.messages = messages;
-        let claim = self.producer.publish_wake_claim(staged, wake_generation);
-        staged.assert_invariants();
-        claim
+        self.producer
+            .commit_staged_prepared(staged, batch, |staged| {
+                staged.messages = staged
+                    .messages
+                    .checked_add(1)
+                    .expect("message count overflowed");
+            })
     }
 }
 
@@ -2992,6 +2956,34 @@ impl ArrivalIngress {
             ingress: Arc::clone(self),
             armed: true,
         })
+    }
+
+    pub(super) fn commit_staged_prepared(
+        self: &Arc<Self>,
+        staged: &mut ArrivalIngressState,
+        batch: PreparedOwnedBatch<StagedEntry>,
+        bump: impl FnOnce(&mut ArrivalIngressState),
+    ) -> Option<ArrivalWakeClaim> {
+        let was_quiet = staged.accepted == staged.observed
+            && staged.batch.is_none()
+            && matches!(staged.wake, ArrivalWakeState::Quiet(_));
+        let accepted = staged
+            .accepted
+            .checked_add(1)
+            .expect("arrival accepted frontier exhausted");
+        bump(staged);
+        let wake_generation = was_quiet.then(|| {
+            staged
+                .wake
+                .generation()
+                .checked_add(1)
+                .expect("arrival wake generation exhausted")
+        });
+        staged.commit_prepared(batch);
+        staged.accepted = accepted;
+        let claim = self.publish_wake_claim(staged, wake_generation);
+        staged.assert_invariants();
+        claim
     }
 
     fn publish_wake_claim(

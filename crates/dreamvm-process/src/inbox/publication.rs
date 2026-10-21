@@ -332,169 +332,320 @@ pub struct PrevalidatedResidentSignalPublication {
     pub(super) _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-/// Credit-validated destination build for one system-task reply message.
+/// Destination-built parts for one system-task reply message.
+#[derive(Debug)]
 #[doc(hidden)]
-#[must_use = "a prevalidated system-task reply must install or retire"]
-pub struct PrevalidatedResidentSystemTaskReplyPublication {
-    reservation: InboxMessageInsertionReservation,
-    request_id: Option<Vec<OwnedTerm>>,
-    plan: Option<PreparedTermBuildPlan>,
-    tag: erly_symbols::Atom,
-    result: ResidentSystemTaskReplyResult,
-    output: ExecutionWord,
-    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+pub struct ResidentSystemTaskReplyParts {
+    pub(super) tag: erly_symbols::Atom,
+    pub(super) result: ResidentSystemTaskReplyResult,
 }
 
-/// Credit-validated destination build for one selected call trace.
+/// Destination-built parts for one selected call trace.
+#[derive(Debug)]
 #[doc(hidden)]
-#[must_use = "a prevalidated call trace must install or retire"]
-pub struct PrevalidatedResidentCallTracePublication {
-    reservation: InboxMessageInsertionReservation,
-    roots: Option<Vec<OwnedTerm>>,
-    plan: Option<PreparedTermBuildPlan>,
-    tracee: ResidentTraceIdentity,
-    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
-    shape: ResidentCallTraceShape,
-    output: ExecutionWord,
-    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+pub struct ResidentCallTraceParts {
+    pub(super) tracee: ResidentTraceIdentity,
+    pub(super) timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    pub(super) shape: ResidentCallTraceShape,
 }
 
-/// Credit-validated destination build for one selected ordinary send trace.
+/// Destination-built parts for one selected ordinary send trace.
+#[derive(Debug)]
 #[doc(hidden)]
-#[must_use = "a prevalidated send trace must install or retire"]
-pub struct PrevalidatedResidentSendTracePublication {
-    pub(super) reservation: InboxMessageInsertionReservation,
-    pub(super) roots: Option<Vec<OwnedTerm>>,
-    plan: Option<PreparedTermBuildPlan>,
-    tracee: dreamvm_term::Pid,
-    target: Option<ResidentSendTraceTarget>,
-    operation: ResidentSendTraceOperation,
-    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
-    output: ExecutionWord,
-    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+pub struct ResidentSendTraceParts {
+    pub(super) tracee: dreamvm_term::Pid,
+    pub(super) target: Option<ResidentSendTraceTarget>,
+    pub(super) operation: ResidentSendTraceOperation,
+    pub(super) timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
 
-/// Credit-validated destination build for one selected sequential SEND event.
+/// Destination-built parts for one selected sequential SEND event.
+#[derive(Debug)]
 #[doc(hidden)]
-#[must_use = "a prevalidated sequential SEND event must install or retire"]
-pub struct PrevalidatedResidentSeqTraceSendPublication {
-    generation: Option<crate::SeqTraceGenerationStamp>,
-    reservation: InboxMessageInsertionReservation,
-    roots: Option<Vec<OwnedTerm>>,
-    plan: Option<PreparedTermBuildPlan>,
-    last_count: i64,
-    serial: i64,
-    sender: dreamvm_resources::SeqTraceSender,
-    receiver: ResidentSeqTraceSendReceiver,
-    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
-    output: ExecutionWord,
-    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-impl std::fmt::Debug for PrevalidatedResidentSendTracePublication {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PrevalidatedResidentSendTracePublication")
-            .field("tracee", &self.tracee)
-            .field("target", &self.target)
-            .field("operation", &self.operation)
-            .field("timestamp", &self.timestamp)
-            .finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for PrevalidatedResidentSeqTraceSendPublication {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PrevalidatedResidentSeqTraceSendPublication")
-            .field("last_count", &self.last_count)
-            .field("serial", &self.serial)
-            .field("sender", &self.sender)
-            .field("receiver", &self.receiver)
-            .field("timestamp", &self.timestamp)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Credit-validated destination build for one selected process-exit trace.
-#[doc(hidden)]
-#[must_use = "a prevalidated exit trace must install or retire"]
-pub struct PrevalidatedResidentExitTracePublication {
-    reservation: InboxMessageInsertionReservation,
-    reason: Option<Vec<OwnedTerm>>,
-    plan: Option<PreparedTermBuildPlan>,
-    tracee: dreamvm_term::Pid,
-    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
-    output: ExecutionWord,
-    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-/// Credit-validated destination build for one sequential-trace receive event.
-#[doc(hidden)]
-#[must_use = "a prevalidated receive trace must install or retire"]
-pub struct PrevalidatedResidentSeqTraceReceivePublication {
+pub struct ResidentSeqTraceSendParts {
     pub(super) generation: Option<crate::SeqTraceGenerationStamp>,
-    pub(super) reservation: InboxMessageInsertionReservation,
-    pub(super) roots: Option<Vec<OwnedTerm>>,
-    pub(super) plan: Option<PreparedTermBuildPlan>,
+    pub(super) last_count: i64,
+    pub(super) serial: i64,
+    pub(super) sender: dreamvm_resources::SeqTraceSender,
+    pub(super) receiver: ResidentSeqTraceSendReceiver,
+    pub(super) timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+}
+
+/// Destination-built parts for one selected process-exit trace.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct ResidentExitTraceParts {
+    pub(super) tracee: dreamvm_term::Pid,
+    pub(super) timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+}
+
+/// Destination-built parts for one sequential-trace receive event.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct ResidentSeqTraceReceiveParts {
+    pub(super) generation: Option<crate::SeqTraceGenerationStamp>,
     pub(super) last_count: i64,
     pub(super) serial: i64,
     pub(super) sender: Option<dreamvm_resources::SeqTraceSender>,
     pub(super) receiver: ResidentSeqTraceEventTarget,
     pub(super) timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+}
+
+pub(crate) trait ResidentBuiltTermParts: Sized {
+    type Recipe;
+    fn restore(roots: Vec<OwnedTerm>, parts: Self) -> Self::Recipe;
+    fn retry_failure<InventoryError>(
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        roots: Vec<OwnedTerm>,
+        parts: Self,
+    ) -> ResidentInboxPublicationInstallFailure<InventoryError>;
+    fn fatal_failure<InventoryError>() -> ResidentInboxPublicationInstallFailure<InventoryError>;
+    fn event_generation(&self) -> Option<crate::SeqTraceGenerationStamp> {
+        None
+    }
+}
+
+impl ResidentBuiltTermParts for ResidentSystemTaskReplyParts {
+    type Recipe = ResidentSystemTaskReplyRecipe;
+
+    fn restore(roots: Vec<OwnedTerm>, parts: Self) -> Self::Recipe {
+        ResidentSystemTaskReplyRecipe::from_prepared_parts(roots, parts.tag, parts.result)
+    }
+
+    fn retry_failure<InventoryError>(
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        roots: Vec<OwnedTerm>,
+        parts: Self,
+    ) -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::RetrySystemTaskReply {
+            failure,
+            recipe: Self::restore(roots, parts),
+        }
+    }
+
+    fn fatal_failure<InventoryError>() -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::SystemTaskReplyPreparation
+    }
+}
+
+impl ResidentBuiltTermParts for ResidentCallTraceParts {
+    type Recipe = ResidentCallTraceRecipe;
+
+    fn restore(roots: Vec<OwnedTerm>, parts: Self) -> Self::Recipe {
+        ResidentCallTraceRecipe::from_prepared_parts(
+            roots,
+            parts.tracee,
+            parts.timestamp,
+            parts.shape,
+        )
+    }
+
+    fn retry_failure<InventoryError>(
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        roots: Vec<OwnedTerm>,
+        parts: Self,
+    ) -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::RetryCallTrace {
+            failure,
+            recipe: Self::restore(roots, parts),
+        }
+    }
+
+    fn fatal_failure<InventoryError>() -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::CallTracePreparation
+    }
+}
+
+impl ResidentBuiltTermParts for ResidentSendTraceParts {
+    type Recipe = ResidentSendTraceRecipe;
+
+    fn restore(roots: Vec<OwnedTerm>, parts: Self) -> Self::Recipe {
+        ResidentSendTraceRecipe::from_prepared_parts(
+            roots,
+            parts.tracee,
+            parts.target,
+            parts.operation,
+            parts.timestamp,
+        )
+    }
+
+    fn retry_failure<InventoryError>(
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        roots: Vec<OwnedTerm>,
+        parts: Self,
+    ) -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::RetrySendTrace {
+            failure,
+            recipe: Self::restore(roots, parts),
+        }
+    }
+
+    fn fatal_failure<InventoryError>() -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::SendTracePreparation
+    }
+}
+
+impl ResidentBuiltTermParts for ResidentSeqTraceSendParts {
+    type Recipe = ResidentSeqTraceSendRecipe;
+
+    fn restore(roots: Vec<OwnedTerm>, parts: Self) -> Self::Recipe {
+        ResidentSeqTraceSendRecipe::from_prepared_parts(
+            roots,
+            parts.last_count,
+            parts.serial,
+            parts.sender,
+            parts.receiver,
+            parts.timestamp,
+        )
+        .with_generation(parts.generation)
+    }
+
+    fn retry_failure<InventoryError>(
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        roots: Vec<OwnedTerm>,
+        parts: Self,
+    ) -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::RetrySeqTraceSend {
+            failure,
+            recipe: Self::restore(roots, parts),
+        }
+    }
+
+    fn fatal_failure<InventoryError>() -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::SeqTraceSendPreparation
+    }
+
+    fn event_generation(&self) -> Option<crate::SeqTraceGenerationStamp> {
+        self.generation.clone()
+    }
+}
+
+impl ResidentBuiltTermParts for ResidentExitTraceParts {
+    type Recipe = ResidentExitTraceRecipe;
+
+    fn restore(roots: Vec<OwnedTerm>, parts: Self) -> Self::Recipe {
+        ResidentExitTraceRecipe::from_prepared_parts(roots, parts.tracee, parts.timestamp)
+    }
+
+    fn retry_failure<InventoryError>(
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        roots: Vec<OwnedTerm>,
+        parts: Self,
+    ) -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::RetryExitTrace {
+            failure,
+            recipe: Self::restore(roots, parts),
+        }
+    }
+
+    fn fatal_failure<InventoryError>() -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::ExitTracePreparation
+    }
+}
+
+impl ResidentBuiltTermParts for ResidentSeqTraceReceiveParts {
+    type Recipe = ResidentSeqTraceReceiveRecipe;
+
+    fn restore(roots: Vec<OwnedTerm>, parts: Self) -> Self::Recipe {
+        ResidentSeqTraceReceiveRecipe::from_prepared_parts(
+            roots,
+            parts.last_count,
+            parts.serial,
+            parts.sender,
+            parts.receiver,
+            parts.timestamp,
+        )
+        .with_generation(parts.generation)
+    }
+
+    fn retry_failure<InventoryError>(
+        failure: ResidentInboxPublicationRetry<InventoryError>,
+        roots: Vec<OwnedTerm>,
+        parts: Self,
+    ) -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::RetrySeqTraceReceive {
+            failure,
+            recipe: Self::restore(roots, parts),
+        }
+    }
+
+    fn fatal_failure<InventoryError>() -> ResidentInboxPublicationInstallFailure<InventoryError> {
+        ResidentInboxPublicationInstallFailure::SeqTraceReceivePreparation
+    }
+
+    fn event_generation(&self) -> Option<crate::SeqTraceGenerationStamp> {
+        self.generation.clone()
+    }
+}
+
+/// Credit-validated destination build for one built-term message.
+#[doc(hidden)]
+#[must_use = "a prevalidated built-term publication must install or retire"]
+pub struct PrevalidatedResidentBuiltTermPublication<Parts> {
+    pub(super) reservation: InboxMessageInsertionReservation,
+    pub(super) roots: Option<Vec<OwnedTerm>>,
+    pub(super) plan: Option<PreparedTermBuildPlan>,
+    pub(super) parts: Parts,
     pub(super) output: ExecutionWord,
     pub(super) _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-impl std::fmt::Debug for PrevalidatedResidentSeqTraceReceivePublication {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PrevalidatedResidentSeqTraceReceivePublication")
-            .field("last_count", &self.last_count)
-            .field("serial", &self.serial)
-            .field("sender", &self.sender)
-            .field("receiver", &self.receiver)
-            .field("timestamp", &self.timestamp)
-            .finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for PrevalidatedResidentCallTracePublication {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PrevalidatedResidentCallTracePublication")
-            .field("tracee", &self.tracee)
-            .field("shape", &self.shape)
-            .field("timestamp", &self.timestamp)
+impl<Parts: std::fmt::Debug> std::fmt::Debug for PrevalidatedResidentBuiltTermPublication<Parts> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrevalidatedResidentBuiltTermPublication")
+            .field("reservation", &self.reservation)
+            .field("roots", &self.roots)
+            .field("plan", &self.plan.is_some())
+            .field("parts", &self.parts)
+            .field("output", &self.output)
             .finish()
     }
 }
 
-impl std::fmt::Debug for PrevalidatedResidentExitTracePublication {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PrevalidatedResidentExitTracePublication")
-            .field("tracee", &self.tracee)
-            .field("timestamp", &self.timestamp)
-            .finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for PrevalidatedResidentSystemTaskReplyPublication {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PrevalidatedResidentSystemTaskReplyPublication")
-            .field("tag", &self.tag)
-            .field("result", &self.result)
-            .finish_non_exhaustive()
-    }
-}
+/// Credit-validated destination build for one system-task reply message.
+#[doc(hidden)]
+pub type PrevalidatedResidentSystemTaskReplyPublication =
+    PrevalidatedResidentBuiltTermPublication<ResidentSystemTaskReplyParts>;
+/// Credit-validated destination build for one selected call-trace message.
+#[doc(hidden)]
+pub type PrevalidatedResidentCallTracePublication =
+    PrevalidatedResidentBuiltTermPublication<ResidentCallTraceParts>;
+/// Credit-validated destination build for one selected ordinary send-trace message.
+#[doc(hidden)]
+pub type PrevalidatedResidentSendTracePublication =
+    PrevalidatedResidentBuiltTermPublication<ResidentSendTraceParts>;
+/// Credit-validated destination build for one selected sequential SEND event.
+#[doc(hidden)]
+pub type PrevalidatedResidentSeqTraceSendPublication =
+    PrevalidatedResidentBuiltTermPublication<ResidentSeqTraceSendParts>;
+/// Credit-validated destination build for one selected process-exit trace message.
+#[doc(hidden)]
+pub type PrevalidatedResidentExitTracePublication =
+    PrevalidatedResidentBuiltTermPublication<ResidentExitTraceParts>;
+/// Credit-validated destination build for one sequential-trace receive event.
+#[doc(hidden)]
+pub type PrevalidatedResidentSeqTraceReceivePublication =
+    PrevalidatedResidentBuiltTermPublication<ResidentSeqTraceReceiveParts>;
 
 #[derive(Debug)]
 pub(super) struct ResidentSignalPublicationCredit {
     pub(super) reservation: InboxPublicationReservation,
     after_signal_count: usize,
     pub(super) final_state: InboxPublicationSnapshot,
+}
+
+#[derive(Debug)]
+pub(super) enum SignalCreditReservationRejection {
+    Reservation(ResidentInboxPublicationReservationRejection),
+    Allocation(std::collections::TryReserveError),
+    CounterOverflow,
+}
+
+#[derive(Debug)]
+pub(super) enum MessageCreditReservationRejection {
+    Reservation(ResidentInboxPublicationReservationRejection),
+    Allocation(std::collections::TryReserveError),
+    CounterOverflow,
 }
 
 /// Failure before one signal owns destination capacity or resident slots.
@@ -1042,152 +1193,59 @@ pub(super) fn restore_identity_signal(
     signal
 }
 
-pub(super) fn restore_prevalidated_system_task_reply(
-    publication: PrevalidatedResidentSystemTaskReplyPublication,
-) -> ResidentSystemTaskReplyRecipe {
-    let PrevalidatedResidentSystemTaskReplyPublication {
+pub(super) fn restore_prevalidated_built_term<Parts: ResidentBuiltTermParts>(
+    publication: PrevalidatedResidentBuiltTermPublication<Parts>,
+) -> Parts::Recipe {
+    let PrevalidatedResidentBuiltTermPublication {
         reservation,
-        request_id,
+        roots,
         plan,
-        tag,
-        result,
+        parts,
         output: _,
         _thread_bound: _,
     } = publication;
     drop(reservation);
-    drop(plan.expect("an uninstalled reply retains its semantic plan"));
-    ResidentSystemTaskReplyRecipe::from_prepared_parts(
-        request_id.expect("an uninstalled reply retains its request identifier"),
-        tag,
-        result,
+    drop(plan.expect("an uninstalled built term retains its semantic plan"));
+    Parts::restore(
+        roots.expect("an uninstalled built term retains its roots"),
+        parts,
     )
+}
+
+pub(super) fn restore_prevalidated_system_task_reply(
+    publication: PrevalidatedResidentSystemTaskReplyPublication,
+) -> ResidentSystemTaskReplyRecipe {
+    restore_prevalidated_built_term(publication)
 }
 
 pub(super) fn restore_prevalidated_call_trace(
     publication: PrevalidatedResidentCallTracePublication,
 ) -> ResidentCallTraceRecipe {
-    let PrevalidatedResidentCallTracePublication {
-        reservation,
-        roots,
-        plan,
-        tracee,
-        timestamp,
-        shape,
-        output: _,
-        _thread_bound: _,
-    } = publication;
-    drop(reservation);
-    drop(plan.expect("an uninstalled call trace retains its semantic plan"));
-    ResidentCallTraceRecipe::from_prepared_parts(
-        roots.expect("an uninstalled call-trace event retains its roots"),
-        tracee,
-        timestamp,
-        shape,
-    )
+    restore_prevalidated_built_term(publication)
 }
 
 pub(super) fn restore_prevalidated_send_trace(
     publication: PrevalidatedResidentSendTracePublication,
 ) -> ResidentSendTraceRecipe {
-    let PrevalidatedResidentSendTracePublication {
-        reservation,
-        roots,
-        plan,
-        tracee,
-        target,
-        operation,
-        timestamp,
-        output: _,
-        _thread_bound: _,
-    } = publication;
-    drop(reservation);
-    drop(plan.expect("an uninstalled send trace retains its semantic plan"));
-    ResidentSendTraceRecipe::from_prepared_parts(
-        roots.expect("an uninstalled send trace retains its message root"),
-        tracee,
-        target,
-        operation,
-        timestamp,
-    )
+    restore_prevalidated_built_term(publication)
 }
 
 pub(super) fn restore_prevalidated_seq_trace_send(
     publication: PrevalidatedResidentSeqTraceSendPublication,
 ) -> ResidentSeqTraceSendRecipe {
-    let PrevalidatedResidentSeqTraceSendPublication {
-        generation,
-        reservation,
-        roots,
-        plan,
-        last_count,
-        serial,
-        sender,
-        receiver,
-        timestamp,
-        output: _,
-        _thread_bound: _,
-    } = publication;
-    drop(reservation);
-    drop(plan.expect("an uninstalled seq SEND retains its semantic plan"));
-    ResidentSeqTraceSendRecipe::from_prepared_parts(
-        roots.expect("an uninstalled seq SEND retains both selected roots"),
-        last_count,
-        serial,
-        sender,
-        receiver,
-        timestamp,
-    )
-    .with_generation(generation)
+    restore_prevalidated_built_term(publication)
 }
 
 pub(super) fn restore_prevalidated_exit_trace(
     publication: PrevalidatedResidentExitTracePublication,
 ) -> ResidentExitTraceRecipe {
-    let PrevalidatedResidentExitTracePublication {
-        reservation,
-        reason,
-        plan,
-        tracee,
-        timestamp,
-        output: _,
-        _thread_bound: _,
-    } = publication;
-    drop(reservation);
-    drop(plan.expect("an uninstalled exit trace retains its semantic plan"));
-    ResidentExitTraceRecipe::from_prepared_parts(
-        reason.expect("an uninstalled exit trace retains its selected reason"),
-        tracee,
-        timestamp,
-    )
+    restore_prevalidated_built_term(publication)
 }
 
 pub(super) fn restore_prevalidated_seq_trace_receive(
     publication: PrevalidatedResidentSeqTraceReceivePublication,
 ) -> ResidentSeqTraceReceiveRecipe {
-    let PrevalidatedResidentSeqTraceReceivePublication {
-        generation,
-        reservation,
-        roots,
-        plan,
-        last_count,
-        serial,
-        sender,
-        receiver,
-        timestamp,
-        output: _,
-        _thread_bound: _,
-    } = publication;
-    drop(reservation);
-    drop(plan.expect("an uninstalled receive trace retains its semantic plan"));
-    ResidentSeqTraceReceiveRecipe::from_prepared_parts(
-        roots.expect("an uninstalled receive trace retains both selected roots"),
-        last_count,
-        serial,
-        sender,
-        receiver,
-        timestamp,
-    )
-    .with_generation(generation)
+    restore_prevalidated_built_term(publication)
 }
 
 impl PrevalidatedResidentStagedPublication {
@@ -1452,132 +1510,9 @@ impl PrevalidatedResidentInboxPublication {
     }
 }
 
-impl PrevalidatedResidentSystemTaskReplyPublication {
-    /// Build and install one reply under the requester's complete inventory.
-    ///
-    /// # Errors
-    ///
-    /// Returns the exact source recipe for retry if inventory admission or
-    /// root scratch allocation fails before transit. Invalid source or term
-    /// preparation and failures after source transit return terminal rejections.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a rejected preparation fails to retain its promised source
-    /// owner, or a prevalidated publication loses its exact destination layout.
-    #[allow(
-        clippy::result_large_err,
-        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
-    )]
-    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
-        self,
-        heap: &mut ProcessTermScope<'_>,
-        lease: &SchedulerTermLease,
-        atoms: &dreamvm_atom_table::AtomTable,
-        admit: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<Rootset<'roots>, InventoryError>,
-    ) -> Result<
-        SchedulerResidentInboxPostcommitPublication,
-        ResidentInboxPublicationInstallFailure<InventoryError>,
-    > {
-        let Self {
-            reservation,
-            mut request_id,
-            mut plan,
-            tag,
-            result,
-            mut output,
-            _thread_bound: _,
-        } = self;
-        let installer = match heap.prepare_guarded_owned_term_term_build(
-            lease,
-            &mut request_id,
-            &mut plan,
-            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-            admit,
-        ) {
-            Ok(installer) => installer,
-            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
-                drop(reservation);
-                return Err(
-                    ResidentInboxPublicationInstallFailure::RetrySystemTaskReply {
-                        failure: ResidentInboxPublicationRetry::Inventory(failure),
-                        recipe: ResidentSystemTaskReplyRecipe::from_prepared_parts(
-                            request_id.expect("inventory rejection retains the request identifier"),
-                            tag,
-                            result,
-                        ),
-                    },
-                );
-            }
-            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
-                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
-                drop(reservation);
-                return Err(
-                    ResidentInboxPublicationInstallFailure::RetrySystemTaskReply {
-                        failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
-                            ResidentInboxPublicationRetry::EncodeFenced
-                        } else {
-                            ResidentInboxPublicationRetry::RootScratchAllocation
-                        },
-                        recipe: ResidentSystemTaskReplyRecipe::from_prepared_parts(
-                            request_id.expect("scratch rejection retains the request identifier"),
-                            tag,
-                            result,
-                        ),
-                    },
-                );
-            }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
-                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
-            ) => {
-                return Err(ResidentInboxPublicationInstallFailure::SystemTaskReplyPreparation);
-            }
-        };
-        let commit = installer
-            .install()
-            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
-        let (built, _objects, _words, retirement_incident) = commit.into_parts();
-        built.publish_into(&mut output);
-        let InboxMessageInsertionReservation {
-            mut credit,
-            token,
-            monitor_down,
-            priority,
-            root_count,
-        } = reservation;
-        debug_assert_eq!(root_count, 1);
-        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
-        assert!(
-            monitor_down.is_none(),
-            "a system-task reply cannot consume monitor-DOWN reservation authority"
-        );
-        let publication_epoch = credit.reservation.epoch;
-        credit.reservation.arm_postcommit();
-        Ok(SchedulerResidentInboxPostcommitPublication {
-            kind: SchedulerResidentInboxPostcommitKind::Message {
-                credit,
-                entry: InboxEntry::Message {
-                    term: output,
-                    token: ResidentInboxMsgToken::Undefined,
-                    publication_epoch: Some(publication_epoch),
-                    fragment_words: 0,
-                },
-                priority,
-                from: None,
-                event_generation: None,
-                same_owner_arrival: None,
-            },
-            retirement_incident,
-            _thread_bound: std::marker::PhantomData,
-        })
-    }
-}
-
-impl PrevalidatedResidentCallTracePublication {
-    /// Build and install one call event under the tracer's complete inventory.
+#[allow(private_bounds)]
+impl<Parts: ResidentBuiltTermParts> PrevalidatedResidentBuiltTermPublication<Parts> {
+    /// Build and install one destination-built event under the tracer's complete inventory.
     ///
     /// # Errors
     ///
@@ -1609,9 +1544,7 @@ impl PrevalidatedResidentCallTracePublication {
             reservation,
             mut roots,
             mut plan,
-            tracee,
-            timestamp,
-            shape,
+            parts,
             mut output,
             _thread_bound: _,
         } = self;
@@ -1625,543 +1558,33 @@ impl PrevalidatedResidentCallTracePublication {
             Ok(installer) => installer,
             Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
                 drop(reservation);
-                return Err(ResidentInboxPublicationInstallFailure::RetryCallTrace {
-                    failure: ResidentInboxPublicationRetry::Inventory(failure),
-                    recipe: ResidentCallTraceRecipe::from_prepared_parts(
-                        roots
-                            .take()
-                            .expect("an uninstalled call-trace event retains its roots"),
-                        tracee,
-                        timestamp,
-                        shape,
-                    ),
-                });
+                return Err(Parts::retry_failure(
+                    ResidentInboxPublicationRetry::Inventory(failure),
+                    roots.expect("an uninstalled built-term event retains its roots"),
+                    parts,
+                ));
             }
             Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
                 | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
                 drop(reservation);
-                return Err(ResidentInboxPublicationInstallFailure::RetryCallTrace {
-                    failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
-                            ResidentInboxPublicationRetry::EncodeFenced
-                        } else {
-                            ResidentInboxPublicationRetry::RootScratchAllocation
-                        },
-                    recipe: ResidentCallTraceRecipe::from_prepared_parts(
-                        roots
-                            .take()
-                            .expect("an uninstalled call-trace event retains its roots"),
-                        tracee,
-                        timestamp,
-                        shape,
-                    ),
-                });
-            }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
-                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
-            ) => {
-                return Err(ResidentInboxPublicationInstallFailure::CallTracePreparation);
-            }
-        };
-        let commit = installer
-            .install()
-            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
-        let (built, _objects, _words, retirement_incident) = commit.into_parts();
-        built.publish_into(&mut output);
-        let InboxMessageInsertionReservation {
-            mut credit,
-            token,
-            monitor_down,
-            priority,
-            root_count,
-        } = reservation;
-        debug_assert_eq!(root_count, 1);
-        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
-        assert!(
-            monitor_down.is_none(),
-            "a call trace cannot consume monitor-DOWN reservation authority"
-        );
-        let publication_epoch = credit.reservation.epoch;
-        credit.reservation.arm_postcommit();
-        Ok(SchedulerResidentInboxPostcommitPublication {
-            kind: SchedulerResidentInboxPostcommitKind::Message {
-                credit,
-                entry: InboxEntry::Message {
-                    term: output,
-                    token: ResidentInboxMsgToken::Undefined,
-                    publication_epoch: Some(publication_epoch),
-                    fragment_words: 0,
-                },
-                priority,
-                from: None,
-                event_generation: None,
-                same_owner_arrival: None,
-            },
-            retirement_incident,
-            _thread_bound: std::marker::PhantomData,
-        })
-    }
-}
-
-impl PrevalidatedResidentExitTracePublication {
-    /// Build and install one exit event under the tracer's complete inventory.
-    ///
-    /// # Errors
-    ///
-    /// Returns the exact source recipe for retry if inventory admission or
-    /// root scratch allocation fails before transit. Invalid source or term
-    /// preparation and failures after source transit return terminal rejections.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a rejected preparation fails to retain its promised source
-    /// owner, or a prevalidated publication loses its exact destination layout.
-    #[allow(
-        clippy::result_large_err,
-        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
-    )]
-    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
-        self,
-        heap: &mut ProcessTermScope<'_>,
-        lease: &SchedulerTermLease,
-        atoms: &dreamvm_atom_table::AtomTable,
-        admit: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<Rootset<'roots>, InventoryError>,
-    ) -> Result<
-        SchedulerResidentInboxPostcommitPublication,
-        ResidentInboxPublicationInstallFailure<InventoryError>,
-    > {
-        let Self {
-            reservation,
-            mut reason,
-            mut plan,
-            tracee,
-            timestamp,
-            mut output,
-            _thread_bound: _,
-        } = self;
-        let installer = match heap.prepare_guarded_owned_term_term_build(
-            lease,
-            &mut reason,
-            &mut plan,
-            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-            admit,
-        ) {
-            Ok(installer) => installer,
-            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
-                drop(reservation);
-                return Err(ResidentInboxPublicationInstallFailure::RetryExitTrace {
-                    failure: ResidentInboxPublicationRetry::Inventory(failure),
-                    recipe: ResidentExitTraceRecipe::from_prepared_parts(
-                        reason.expect("inventory rejection retains the trace reason"),
-                        tracee,
-                        timestamp,
-                    ),
-                });
-            }
-            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
-                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
-                drop(reservation);
-                return Err(ResidentInboxPublicationInstallFailure::RetryExitTrace {
-                    failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
-                            ResidentInboxPublicationRetry::EncodeFenced
-                        } else {
-                            ResidentInboxPublicationRetry::RootScratchAllocation
-                        },
-                    recipe: ResidentExitTraceRecipe::from_prepared_parts(
-                        reason.expect("scratch rejection retains the trace reason"),
-                        tracee,
-                        timestamp,
-                    ),
-                });
-            }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
-                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
-            ) => {
-                return Err(ResidentInboxPublicationInstallFailure::ExitTracePreparation);
-            }
-        };
-        let commit = installer
-            .install()
-            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
-        let (built, _objects, _words, retirement_incident) = commit.into_parts();
-        built.publish_into(&mut output);
-        let InboxMessageInsertionReservation {
-            mut credit,
-            token,
-            monitor_down,
-            priority,
-            root_count,
-        } = reservation;
-        debug_assert_eq!(root_count, 1);
-        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
-        assert!(
-            monitor_down.is_none(),
-            "an exit trace cannot consume monitor-DOWN reservation authority"
-        );
-        let publication_epoch = credit.reservation.epoch;
-        credit.reservation.arm_postcommit();
-        Ok(SchedulerResidentInboxPostcommitPublication {
-            kind: SchedulerResidentInboxPostcommitKind::Message {
-                credit,
-                entry: InboxEntry::Message {
-                    term: output,
-                    token: ResidentInboxMsgToken::Undefined,
-                    publication_epoch: Some(publication_epoch),
-                    fragment_words: 0,
-                },
-                priority,
-                from: None,
-                event_generation: None,
-                same_owner_arrival: None,
-            },
-            retirement_incident,
-            _thread_bound: std::marker::PhantomData,
-        })
-    }
-}
-
-impl PrevalidatedResidentSendTracePublication {
-    /// Build and install one ordinary send event under the tracer inventory.
-    ///
-    /// # Errors
-    ///
-    /// Returns the exact source recipe for retry if inventory admission or
-    /// root scratch allocation fails before transit. Invalid source or term
-    /// preparation and failures after source transit return terminal rejections.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a rejected preparation fails to retain its promised source
-    /// owner, or a prevalidated publication loses its exact destination layout.
-    #[allow(
-        clippy::result_large_err,
-        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
-    )]
-    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
-        self,
-        heap: &mut ProcessTermScope<'_>,
-        lease: &SchedulerTermLease,
-        atoms: &dreamvm_atom_table::AtomTable,
-        admit: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<Rootset<'roots>, InventoryError>,
-    ) -> Result<
-        SchedulerResidentInboxPostcommitPublication,
-        ResidentInboxPublicationInstallFailure<InventoryError>,
-    > {
-        let Self {
-            reservation,
-            mut roots,
-            mut plan,
-            tracee,
-            target,
-            operation,
-            timestamp,
-            mut output,
-            _thread_bound: _,
-        } = self;
-        let restore = |roots: Vec<OwnedTerm>| {
-            ResidentSendTraceRecipe::from_prepared_parts(
-                roots,
-                tracee.clone(),
-                target.clone(),
-                operation,
-                timestamp,
-            )
-        };
-        let installer = match heap.prepare_guarded_owned_term_term_build(
-            lease,
-            &mut roots,
-            &mut plan,
-            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-            admit,
-        ) {
-            Ok(installer) => installer,
-            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
-                drop(reservation);
-                return Err(ResidentInboxPublicationInstallFailure::RetrySendTrace {
-                    failure: ResidentInboxPublicationRetry::Inventory(failure),
-                    recipe: restore(roots.expect("inventory rejection retains the send root")),
-                });
-            }
-            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
-                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
-                drop(reservation);
-                return Err(ResidentInboxPublicationInstallFailure::RetrySendTrace {
-                    failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
-                            ResidentInboxPublicationRetry::EncodeFenced
-                        } else {
-                            ResidentInboxPublicationRetry::RootScratchAllocation
-                        },
-                    recipe: restore(roots.expect("scratch rejection retains the send root")),
-                });
-            }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
-                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
-            ) => return Err(ResidentInboxPublicationInstallFailure::SendTracePreparation),
-        };
-        let commit = installer
-            .install()
-            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
-        let (built, _objects, _words, retirement_incident) = commit.into_parts();
-        built.publish_into(&mut output);
-        let InboxMessageInsertionReservation {
-            mut credit,
-            token,
-            monitor_down,
-            priority,
-            root_count,
-        } = reservation;
-        debug_assert_eq!(root_count, 1);
-        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
-        assert!(
-            monitor_down.is_none(),
-            "a send trace cannot use DOWN metadata"
-        );
-        let publication_epoch = credit.reservation.epoch;
-        credit.reservation.arm_postcommit();
-        Ok(SchedulerResidentInboxPostcommitPublication {
-            kind: SchedulerResidentInboxPostcommitKind::Message {
-                credit,
-                entry: InboxEntry::Message {
-                    term: output,
-                    token: ResidentInboxMsgToken::Undefined,
-                    publication_epoch: Some(publication_epoch),
-                    fragment_words: 0,
-                },
-                priority,
-                from: None,
-                event_generation: None,
-                same_owner_arrival: None,
-            },
-            retirement_incident,
-            _thread_bound: std::marker::PhantomData,
-        })
-    }
-}
-
-impl PrevalidatedResidentSeqTraceSendPublication {
-    /// Build and install one sequential SEND under the tracer inventory.
-    ///
-    /// # Errors
-    ///
-    /// Returns the exact source recipe for retry if inventory admission or
-    /// root scratch allocation fails before transit. Invalid source or term
-    /// preparation and failures after source transit return terminal rejections.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a rejected preparation fails to retain its promised source
-    /// owner, or a prevalidated publication loses its exact destination layout.
-    #[allow(
-        clippy::result_large_err,
-        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
-    )]
-    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
-        self,
-        heap: &mut ProcessTermScope<'_>,
-        lease: &SchedulerTermLease,
-        atoms: &dreamvm_atom_table::AtomTable,
-        admit: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<Rootset<'roots>, InventoryError>,
-    ) -> Result<
-        SchedulerResidentInboxPostcommitPublication,
-        ResidentInboxPublicationInstallFailure<InventoryError>,
-    > {
-        let Self {
-            generation,
-            reservation,
-            mut roots,
-            mut plan,
-            last_count,
-            serial,
-            sender,
-            receiver,
-            timestamp,
-            mut output,
-            _thread_bound: _,
-        } = self;
-        let restore = |roots: Vec<OwnedTerm>| {
-            ResidentSeqTraceSendRecipe::from_prepared_parts(
-                roots,
-                last_count,
-                serial,
-                sender.clone(),
-                receiver.clone(),
-                timestamp,
-            )
-            .with_generation(generation.clone())
-        };
-        let installer = match heap.prepare_guarded_owned_term_term_build(
-            lease,
-            &mut roots,
-            &mut plan,
-            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-            admit,
-        ) {
-            Ok(installer) => installer,
-            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
-                drop(reservation);
-                return Err(ResidentInboxPublicationInstallFailure::RetrySeqTraceSend {
-                    failure: ResidentInboxPublicationRetry::Inventory(failure),
-                    recipe: restore(roots.expect("inventory rejection retains seq SEND roots")),
-                });
-            }
-            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
-                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
-                drop(reservation);
-                return Err(ResidentInboxPublicationInstallFailure::RetrySeqTraceSend {
-                    failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
-                            ResidentInboxPublicationRetry::EncodeFenced
-                        } else {
-                            ResidentInboxPublicationRetry::RootScratchAllocation
-                        },
-                    recipe: restore(roots.expect("scratch rejection retains seq SEND roots")),
-                });
-            }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
-                | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
-            ) => return Err(ResidentInboxPublicationInstallFailure::SeqTraceSendPreparation),
-        };
-        let commit = installer
-            .install()
-            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
-        let (built, _objects, _words, retirement_incident) = commit.into_parts();
-        built.publish_into(&mut output);
-        let InboxMessageInsertionReservation {
-            mut credit,
-            token,
-            monitor_down,
-            priority,
-            root_count,
-        } = reservation;
-        debug_assert_eq!(root_count, 1);
-        debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
-        assert!(
-            monitor_down.is_none(),
-            "a seq SEND cannot use DOWN metadata"
-        );
-        let publication_epoch = credit.reservation.epoch;
-        credit.reservation.arm_postcommit();
-        Ok(SchedulerResidentInboxPostcommitPublication {
-            kind: SchedulerResidentInboxPostcommitKind::Message {
-                credit,
-                entry: InboxEntry::Message {
-                    term: output,
-                    token: ResidentInboxMsgToken::Undefined,
-                    publication_epoch: Some(publication_epoch),
-                    fragment_words: 0,
-                },
-                priority,
-                from: None,
-                event_generation: generation,
-                same_owner_arrival: None,
-            },
-            retirement_incident,
-            _thread_bound: std::marker::PhantomData,
-        })
-    }
-}
-
-impl PrevalidatedResidentSeqTraceReceivePublication {
-    /// Build and install one receive event under the tracer's complete inventory.
-    ///
-    /// # Errors
-    ///
-    /// Returns the exact source recipe for retry if inventory admission or
-    /// root scratch allocation fails before transit. Invalid source or term
-    /// preparation and failures after source transit return terminal rejections.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a rejected preparation fails to retain its promised source
-    /// owner, or a prevalidated publication loses its exact destination layout.
-    #[allow(
-        clippy::result_large_err,
-        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
-    )]
-    pub fn install_for_scheduler_terminal<'roots, InventoryError>(
-        self,
-        heap: &mut ProcessTermScope<'_>,
-        lease: &SchedulerTermLease,
-        atoms: &dreamvm_atom_table::AtomTable,
-        admit: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<Rootset<'roots>, InventoryError>,
-    ) -> Result<
-        SchedulerResidentInboxPostcommitPublication,
-        ResidentInboxPublicationInstallFailure<InventoryError>,
-    > {
-        let Self {
-            generation,
-            reservation,
-            mut roots,
-            mut plan,
-            last_count,
-            serial,
-            sender,
-            receiver,
-            timestamp,
-            mut output,
-            _thread_bound: _,
-        } = self;
-        let restore = |roots: Vec<OwnedTerm>| {
-            ResidentSeqTraceReceiveRecipe::from_prepared_parts(
-                roots,
-                last_count,
-                serial,
-                sender.clone(),
-                receiver.clone(),
-                timestamp,
-            )
-            .with_generation(generation.clone())
-        };
-        let installer = match heap.prepare_guarded_owned_term_term_build(
-            lease,
-            &mut roots,
-            &mut plan,
-            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-            admit,
-        ) {
-            Ok(installer) => installer,
-            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
-                drop(reservation);
-                return Err(
-                    ResidentInboxPublicationInstallFailure::RetrySeqTraceReceive {
-                        failure: ResidentInboxPublicationRetry::Inventory(failure),
-                        recipe: restore(
-                            roots.expect("inventory rejection retains both receive-trace roots"),
-                        ),
+                return Err(Parts::retry_failure(
+                    if matches!(
+                        refusal,
+                        ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced
+                    ) {
+                        ResidentInboxPublicationRetry::EncodeFenced
+                    } else {
+                        ResidentInboxPublicationRetry::RootScratchAllocation
                     },
-                );
-            }
-            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
-                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
-                drop(reservation);
-                return Err(
-                    ResidentInboxPublicationInstallFailure::RetrySeqTraceReceive {
-                        failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
-                            ResidentInboxPublicationRetry::EncodeFenced
-                        } else {
-                            ResidentInboxPublicationRetry::RootScratchAllocation
-                        },
-                        recipe: restore(
-                            roots.expect("scratch rejection retains both receive-trace roots"),
-                        ),
-                    },
-                );
+                    roots.expect("an uninstalled built-term event retains its roots"),
+                    parts,
+                ));
             }
             Err(
                 ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(_)
                 | ProcessRegionOwnedTermTermBuildPreparationFailure::Build(_),
             ) => {
-                return Err(ResidentInboxPublicationInstallFailure::SeqTraceReceivePreparation);
+                return Err(Parts::fatal_failure());
             }
         };
         let commit = installer
@@ -2180,7 +1603,7 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
         debug_assert!(matches!(token, InboxMessageTokenPurpose::Preserve));
         assert!(
             monitor_down.is_none(),
-            "a receive trace cannot consume monitor-DOWN reservation authority"
+            "a built-term publication cannot consume monitor-DOWN reservation authority"
         );
         let publication_epoch = credit.reservation.epoch;
         credit.reservation.arm_postcommit();
@@ -2195,7 +1618,7 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
                 },
                 priority,
                 from: None,
-                event_generation: generation,
+                event_generation: parts.event_generation(),
                 same_owner_arrival: None,
             },
             retirement_incident,
@@ -3438,22 +2861,77 @@ impl Inbox {
     /// Returns before copy on counter, storage or publication refusal.
     #[doc(hidden)]
     #[allow(clippy::result_unit_err)]
+    pub(super) fn reserve_signal_credit(
+        &mut self,
+    ) -> Result<ResidentSignalPublicationCredit, SignalCreditReservationRejection> {
+        let after_signal_count = self
+            .signal_count
+            .checked_add(1)
+            .ok_or(SignalCreditReservationRejection::CounterOverflow)?;
+        let reservation = self
+            .publication_identity
+            .reserve()
+            .map_err(SignalCreditReservationRejection::Reservation)?;
+        if let Err(error) = self.entries.try_reserve(1) {
+            return Err(SignalCreditReservationRejection::Allocation(error));
+        }
+        let snapshot = self.publication_snapshot();
+        let final_state = snapshot
+            .after_signal(after_signal_count)
+            .ok_or(SignalCreditReservationRejection::CounterOverflow)?;
+        Ok(ResidentSignalPublicationCredit {
+            reservation: reservation.seal(snapshot),
+            after_signal_count,
+            final_state,
+        })
+    }
+
+    pub(super) fn reserve_message_credit(
+        &mut self,
+        priority: bool,
+        root_count: usize,
+    ) -> Result<ResidentInboxPublicationCredit, MessageCreditReservationRejection> {
+        let after = self
+            .message_counts
+            .checked_add(1, root_count)
+            .ok_or(MessageCreditReservationRejection::CounterOverflow)?;
+        let reservation = self
+            .publication_identity
+            .reserve()
+            .map_err(MessageCreditReservationRejection::Reservation)?;
+        let destination = if priority {
+            &mut self.priority_messages
+        } else {
+            &mut self.entries
+        };
+        destination
+            .try_reserve(1)
+            .map_err(MessageCreditReservationRejection::Allocation)?;
+        let snapshot = self.publication_snapshot();
+        let final_state = snapshot
+            .after_message(priority, after.0)
+            .ok_or(MessageCreditReservationRejection::CounterOverflow)?;
+        Ok(ResidentInboxPublicationCredit {
+            reservation: reservation.seal(snapshot),
+            after_counts: after.0,
+            final_state,
+        })
+    }
+
+    /// Reserve the existing alias signal before a stopped-peer graph copy.
+    /// The borrowed Inbox keeps its exact publication credit unchanged.
+    ///
+    /// # Errors
+    /// Returns before copy on counter, storage or publication refusal.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
     pub fn prepare_owner_local_alias_signal(
         &mut self,
         alias: Ref,
         from: dreamvm_resources::SelectedMessageFrom,
         priority: bool,
     ) -> Result<PreparedOwnerLocalAliasSignal<'_>, ()> {
-        let after_signal_count = self.signal_count.checked_add(1).ok_or(())?;
-        let reservation = self.publication_identity.reserve().map_err(|_| ())?;
-        self.entries.try_reserve(1).map_err(|_| ())?;
-        let snapshot = self.publication_snapshot();
-        let final_state = snapshot.after_signal(after_signal_count).ok_or(())?;
-        let credit = ResidentSignalPublicationCredit {
-            reservation: reservation.seal(snapshot),
-            after_signal_count,
-            final_state,
-        };
+        let credit = self.reserve_signal_credit().map_err(|_| ())?;
         self.validate_resident_signal_credit(&credit)
             .map_err(|_| ())?;
         let target = PreparedSignalTarget::One {
@@ -3507,31 +2985,21 @@ impl Inbox {
         if root_count != expected_roots {
             return Err(InboxMessageInsertionReservationRejection::RootArity);
         }
-        let Some(after) = self.message_counts.checked_add(1, root_count) else {
-            return Err(InboxMessageInsertionReservationRejection::CounterOverflow);
-        };
-        let reservation = self
-            .publication_identity
-            .reserve()
-            .map_err(InboxMessageInsertionReservationRejection::Reservation)?;
-        let destination = if priority {
-            &mut self.priority_messages
-        } else {
-            &mut self.entries
-        };
-        destination
-            .try_reserve(1)
-            .map_err(InboxMessageInsertionReservationRejection::Allocation)?;
-        let snapshot = self.publication_snapshot();
-        let final_state = snapshot
-            .after_message(priority, after.0)
-            .ok_or(InboxMessageInsertionReservationRejection::CounterOverflow)?;
+        let credit = self
+            .reserve_message_credit(priority, root_count)
+            .map_err(|rejection| match rejection {
+                MessageCreditReservationRejection::Reservation(rejection) => {
+                    InboxMessageInsertionReservationRejection::Reservation(rejection)
+                }
+                MessageCreditReservationRejection::Allocation(error) => {
+                    InboxMessageInsertionReservationRejection::Allocation(error)
+                }
+                MessageCreditReservationRejection::CounterOverflow => {
+                    InboxMessageInsertionReservationRejection::CounterOverflow
+                }
+            })?;
         Ok(InboxMessageInsertionReservation {
-            credit: ResidentInboxPublicationCredit {
-                reservation: reservation.seal(snapshot),
-                after_counts: after.0,
-                final_state,
-            },
+            credit,
             token,
             monitor_down,
             priority,
@@ -3706,31 +3174,24 @@ impl Inbox {
             placeholder
         };
         let roots = message.root_count();
-        let Some(after) = self.message_counts.checked_add(1, roots) else {
-            return Err(ResidentInboxPublicationPreparationError::CounterOverflow { message });
-        };
-        let reservation = match self.publication_identity.reserve() {
-            Ok(reservation) => reservation,
-            Err(rejection) => {
+        let credit = match self.reserve_message_credit(message.priority, roots) {
+            Ok(credit) => credit,
+            Err(MessageCreditReservationRejection::Reservation(rejection)) => {
                 return Err(ResidentInboxPublicationPreparationError::Reservation {
                     rejection,
                     message,
                 });
             }
+            Err(MessageCreditReservationRejection::Allocation(error)) => {
+                return Err(ResidentInboxPublicationPreparationError::Allocation {
+                    error,
+                    message,
+                });
+            }
+            Err(MessageCreditReservationRejection::CounterOverflow) => {
+                return Err(ResidentInboxPublicationPreparationError::CounterOverflow { message });
+            }
         };
-        let destination = if message.priority {
-            &mut self.priority_messages
-        } else {
-            &mut self.entries
-        };
-        if let Err(error) = destination.try_reserve(1) {
-            return Err(ResidentInboxPublicationPreparationError::Allocation { error, message });
-        }
-        let snapshot = self.publication_snapshot();
-        let Some(final_state) = snapshot.after_message(message.priority, after.0) else {
-            return Err(ResidentInboxPublicationPreparationError::CounterOverflow { message });
-        };
-        let reservation = reservation.seal(snapshot);
         let ResidentStagedMessage {
             source,
             token,
@@ -3748,16 +3209,62 @@ impl Inbox {
             }
         };
         Ok(PreparedResidentInboxPublication {
-            credit: ResidentInboxPublicationCredit {
-                reservation,
-                after_counts: after.0,
-                final_state,
-            },
+            credit,
             source,
             payload: placeholder,
             token,
             priority,
             from,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    fn prepare_resident_built_term_publication<Recipe, Parts>(
+        &mut self,
+        placeholder: ExecutionWord,
+        recipe: Recipe,
+        into_prepared: impl FnOnce(
+            Recipe,
+        ) -> Result<
+            (Vec<OwnedTerm>, PreparedTermBuildPlan, Parts),
+            PreparationFailure<Recipe>,
+        >,
+    ) -> Result<PrevalidatedResidentBuiltTermPublication<Parts>, PreparationFailure<Recipe>> {
+        let output = placeholder;
+        let reservation =
+            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
+                Ok(reservation) => reservation,
+                Err(
+                    InboxMessageInsertionReservationRejection::Allocation(_)
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::Busy,
+                    ),
+                ) => {
+                    return Err(PreparationFailure::Retry(recipe));
+                }
+                Err(
+                    InboxMessageInsertionReservationRejection::RootArity
+                    | InboxMessageInsertionReservationRejection::CounterOverflow
+                    | InboxMessageInsertionReservationRejection::Reservation(
+                        ResidentInboxPublicationReservationRejection::EpochExhausted,
+                    ),
+                ) => {
+                    return Err(PreparationFailure::Fatal(recipe));
+                }
+            };
+        let (roots, plan, parts) = match into_prepared(recipe) {
+            Ok(parts) => parts,
+            Err(failure) => {
+                drop(reservation);
+                return Err(failure);
+            }
+        };
+        Ok(PrevalidatedResidentBuiltTermPublication {
+            reservation,
+            roots: Some(roots),
+            plan: Some(plan),
+            parts,
+            output,
             _thread_bound: std::marker::PhantomData,
         })
     }
@@ -3768,57 +3275,15 @@ impl Inbox {
         recipe: ResidentSystemTaskReplyRecipe,
     ) -> Result<
         PrevalidatedResidentSystemTaskReplyPublication,
-        ResidentSystemTaskReplyPublicationPreparationFailure,
+        PreparationFailure<ResidentSystemTaskReplyRecipe>,
     > {
-        let output = placeholder;
-        let reservation =
-            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
-                Ok(reservation) => reservation,
-                Err(
-                    InboxMessageInsertionReservationRejection::Allocation(_)
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::Busy,
-                    ),
-                ) => {
-                    return Err(ResidentSystemTaskReplyPublicationPreparationFailure::Retry(
-                        recipe,
-                    ));
-                }
-                Err(
-                    InboxMessageInsertionReservationRejection::RootArity
-                    | InboxMessageInsertionReservationRejection::CounterOverflow
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::EpochExhausted,
-                    ),
-                ) => {
-                    return Err(ResidentSystemTaskReplyPublicationPreparationFailure::Fatal(
-                        recipe,
-                    ));
-                }
-            };
-        let (request_id, plan, tag, result) = match recipe.into_prepared_parts() {
-            Ok(parts) => parts,
-            Err(ResidentSystemTaskReplyPlanPreparationFailure::Retry(recipe)) => {
-                drop(reservation);
-                return Err(ResidentSystemTaskReplyPublicationPreparationFailure::Retry(
-                    recipe,
-                ));
-            }
-            Err(ResidentSystemTaskReplyPlanPreparationFailure::Fatal(recipe)) => {
-                drop(reservation);
-                return Err(ResidentSystemTaskReplyPublicationPreparationFailure::Fatal(
-                    recipe,
-                ));
-            }
-        };
-        Ok(PrevalidatedResidentSystemTaskReplyPublication {
-            reservation,
-            request_id: Some(request_id),
-            plan: Some(plan),
-            tag,
-            result,
-            output,
-            _thread_bound: std::marker::PhantomData,
+        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+            let (request_id, plan, tag, result) = recipe.into_prepared_parts()?;
+            Ok((
+                request_id,
+                plan,
+                ResidentSystemTaskReplyParts { tag, result },
+            ))
         })
     }
 
@@ -3826,59 +3291,11 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         recipe: ResidentExitTraceRecipe,
-    ) -> Result<
-        PrevalidatedResidentExitTracePublication,
-        ResidentExitTracePublicationPreparationFailure,
-    > {
-        let output = placeholder;
-        let reservation =
-            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
-                Ok(reservation) => reservation,
-                Err(
-                    InboxMessageInsertionReservationRejection::Allocation(_)
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::Busy,
-                    ),
-                ) => {
-                    return Err(ResidentExitTracePublicationPreparationFailure::Retry(
-                        recipe,
-                    ));
-                }
-                Err(
-                    InboxMessageInsertionReservationRejection::RootArity
-                    | InboxMessageInsertionReservationRejection::CounterOverflow
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::EpochExhausted,
-                    ),
-                ) => {
-                    return Err(ResidentExitTracePublicationPreparationFailure::Fatal(
-                        recipe,
-                    ));
-                }
-            };
-        let (reason, plan, tracee, timestamp) = match recipe.into_prepared_parts() {
-            Ok(parts) => parts,
-            Err(ResidentExitTracePlanPreparationFailure::Retry(recipe)) => {
-                drop(reservation);
-                return Err(ResidentExitTracePublicationPreparationFailure::Retry(
-                    recipe,
-                ));
-            }
-            Err(ResidentExitTracePlanPreparationFailure::Fatal(recipe)) => {
-                drop(reservation);
-                return Err(ResidentExitTracePublicationPreparationFailure::Fatal(
-                    recipe,
-                ));
-            }
-        };
-        Ok(PrevalidatedResidentExitTracePublication {
-            reservation,
-            reason: Some(reason),
-            plan: Some(plan),
-            tracee,
-            timestamp,
-            output,
-            _thread_bound: std::marker::PhantomData,
+    ) -> Result<PrevalidatedResidentExitTracePublication, PreparationFailure<ResidentExitTraceRecipe>>
+    {
+        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+            let (reason, plan, tracee, timestamp) = recipe.into_prepared_parts()?;
+            Ok((reason, plan, ResidentExitTraceParts { tracee, timestamp }))
         })
     }
 
@@ -3890,60 +3307,19 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         recipe: ResidentCallTraceRecipe,
-    ) -> Result<
-        PrevalidatedResidentCallTracePublication,
-        ResidentCallTracePublicationPreparationFailure,
-    > {
-        let output = placeholder;
-        let reservation =
-            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
-                Ok(reservation) => reservation,
-                Err(
-                    InboxMessageInsertionReservationRejection::Allocation(_)
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::Busy,
-                    ),
-                ) => {
-                    return Err(ResidentCallTracePublicationPreparationFailure::Retry(
-                        recipe,
-                    ));
-                }
-                Err(
-                    InboxMessageInsertionReservationRejection::RootArity
-                    | InboxMessageInsertionReservationRejection::CounterOverflow
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::EpochExhausted,
-                    ),
-                ) => {
-                    return Err(ResidentCallTracePublicationPreparationFailure::Fatal(
-                        recipe,
-                    ));
-                }
-            };
-        let (roots, plan, tracee, timestamp, shape) = match recipe.into_prepared_parts() {
-            Ok(parts) => parts,
-            Err(ResidentCallTracePlanPreparationFailure::Retry(recipe)) => {
-                drop(reservation);
-                return Err(ResidentCallTracePublicationPreparationFailure::Retry(
-                    recipe,
-                ));
-            }
-            Err(ResidentCallTracePlanPreparationFailure::Fatal(recipe)) => {
-                drop(reservation);
-                return Err(ResidentCallTracePublicationPreparationFailure::Fatal(
-                    recipe,
-                ));
-            }
-        };
-        Ok(PrevalidatedResidentCallTracePublication {
-            reservation,
-            roots: Some(roots),
-            plan: Some(plan),
-            tracee,
-            timestamp,
-            shape,
-            output,
-            _thread_bound: std::marker::PhantomData,
+    ) -> Result<PrevalidatedResidentCallTracePublication, PreparationFailure<ResidentCallTraceRecipe>>
+    {
+        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+            let (roots, plan, tracee, timestamp, shape) = recipe.into_prepared_parts()?;
+            Ok((
+                roots,
+                plan,
+                ResidentCallTraceParts {
+                    tracee,
+                    timestamp,
+                    shape,
+                },
+            ))
         })
     }
 
@@ -3957,63 +3333,24 @@ impl Inbox {
         recipe: ResidentSeqTraceReceiveRecipe,
     ) -> Result<
         PrevalidatedResidentSeqTraceReceivePublication,
-        ResidentSeqTraceReceivePublicationPreparationFailure,
+        PreparationFailure<ResidentSeqTraceReceiveRecipe>,
     > {
-        let output = placeholder;
-        let reservation =
-            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
-                Ok(reservation) => reservation,
-                Err(
-                    InboxMessageInsertionReservationRejection::Allocation(_)
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::Busy,
-                    ),
-                ) => {
-                    return Err(ResidentSeqTraceReceivePublicationPreparationFailure::Retry(
-                        recipe,
-                    ));
-                }
-                Err(
-                    InboxMessageInsertionReservationRejection::RootArity
-                    | InboxMessageInsertionReservationRejection::CounterOverflow
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::EpochExhausted,
-                    ),
-                ) => {
-                    return Err(ResidentSeqTraceReceivePublicationPreparationFailure::Fatal(
-                        recipe,
-                    ));
-                }
-            };
-        let generation = recipe.generation.clone();
-        let (roots, plan, last_count, serial, sender, receiver, timestamp) =
-            match recipe.into_prepared_parts() {
-                Ok(parts) => parts,
-                Err(ResidentSeqTraceReceivePlanPreparationFailure::Retry(recipe)) => {
-                    drop(reservation);
-                    return Err(ResidentSeqTraceReceivePublicationPreparationFailure::Retry(
-                        recipe,
-                    ));
-                }
-                Err(ResidentSeqTraceReceivePlanPreparationFailure::Fatal(recipe)) => {
-                    drop(reservation);
-                    return Err(ResidentSeqTraceReceivePublicationPreparationFailure::Fatal(
-                        recipe,
-                    ));
-                }
-            };
-        Ok(PrevalidatedResidentSeqTraceReceivePublication {
-            reservation,
-            generation,
-            roots: Some(roots),
-            plan: Some(plan),
-            last_count,
-            serial,
-            sender,
-            receiver,
-            timestamp,
-            output,
-            _thread_bound: std::marker::PhantomData,
+        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+            let generation = recipe.generation.clone();
+            let (roots, plan, last_count, serial, sender, receiver, timestamp) =
+                recipe.into_prepared_parts()?;
+            Ok((
+                roots,
+                plan,
+                ResidentSeqTraceReceiveParts {
+                    generation,
+                    last_count,
+                    serial,
+                    sender,
+                    receiver,
+                    timestamp,
+                },
+            ))
         })
     }
 
@@ -4025,61 +3362,21 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         recipe: ResidentSendTraceRecipe,
-    ) -> Result<
-        PrevalidatedResidentSendTracePublication,
-        ResidentSendTracePublicationPreparationFailure,
-    > {
-        let reservation =
-            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
-                Ok(reservation) => reservation,
-                Err(
-                    InboxMessageInsertionReservationRejection::Allocation(_)
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::Busy,
-                    ),
-                ) => {
-                    return Err(ResidentSendTracePublicationPreparationFailure::Retry(
-                        recipe,
-                    ));
-                }
-                Err(
-                    InboxMessageInsertionReservationRejection::RootArity
-                    | InboxMessageInsertionReservationRejection::CounterOverflow
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::EpochExhausted,
-                    ),
-                ) => {
-                    return Err(ResidentSendTracePublicationPreparationFailure::Fatal(
-                        recipe,
-                    ));
-                }
-            };
-        let (roots, plan, tracee, target, operation, timestamp) = match recipe.into_prepared_parts()
-        {
-            Ok(parts) => parts,
-            Err(ResidentSendTracePlanPreparationFailure::Retry(recipe)) => {
-                drop(reservation);
-                return Err(ResidentSendTracePublicationPreparationFailure::Retry(
-                    recipe,
-                ));
-            }
-            Err(ResidentSendTracePlanPreparationFailure::Fatal(recipe)) => {
-                drop(reservation);
-                return Err(ResidentSendTracePublicationPreparationFailure::Fatal(
-                    recipe,
-                ));
-            }
-        };
-        Ok(PrevalidatedResidentSendTracePublication {
-            reservation,
-            roots: Some(roots),
-            plan: Some(plan),
-            tracee,
-            target,
-            operation,
-            timestamp,
-            output: placeholder,
-            _thread_bound: std::marker::PhantomData,
+    ) -> Result<PrevalidatedResidentSendTracePublication, PreparationFailure<ResidentSendTraceRecipe>>
+    {
+        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+            let (roots, plan, tracee, target, operation, timestamp) =
+                recipe.into_prepared_parts()?;
+            Ok((
+                roots,
+                plan,
+                ResidentSendTraceParts {
+                    tracee,
+                    target,
+                    operation,
+                    timestamp,
+                },
+            ))
         })
     }
 
@@ -4093,62 +3390,24 @@ impl Inbox {
         recipe: ResidentSeqTraceSendRecipe,
     ) -> Result<
         PrevalidatedResidentSeqTraceSendPublication,
-        ResidentSeqTraceSendPublicationPreparationFailure,
+        PreparationFailure<ResidentSeqTraceSendRecipe>,
     > {
-        let reservation =
-            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
-                Ok(reservation) => reservation,
-                Err(
-                    InboxMessageInsertionReservationRejection::Allocation(_)
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::Busy,
-                    ),
-                ) => {
-                    return Err(ResidentSeqTraceSendPublicationPreparationFailure::Retry(
-                        recipe,
-                    ));
-                }
-                Err(
-                    InboxMessageInsertionReservationRejection::RootArity
-                    | InboxMessageInsertionReservationRejection::CounterOverflow
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::EpochExhausted,
-                    ),
-                ) => {
-                    return Err(ResidentSeqTraceSendPublicationPreparationFailure::Fatal(
-                        recipe,
-                    ));
-                }
-            };
-        let generation = recipe.generation.clone();
-        let (roots, plan, last_count, serial, sender, receiver, timestamp) =
-            match recipe.into_prepared_parts() {
-                Ok(parts) => parts,
-                Err(ResidentSeqTraceSendPlanPreparationFailure::Retry(recipe)) => {
-                    drop(reservation);
-                    return Err(ResidentSeqTraceSendPublicationPreparationFailure::Retry(
-                        recipe,
-                    ));
-                }
-                Err(ResidentSeqTraceSendPlanPreparationFailure::Fatal(recipe)) => {
-                    drop(reservation);
-                    return Err(ResidentSeqTraceSendPublicationPreparationFailure::Fatal(
-                        recipe,
-                    ));
-                }
-            };
-        Ok(PrevalidatedResidentSeqTraceSendPublication {
-            reservation,
-            generation,
-            roots: Some(roots),
-            plan: Some(plan),
-            last_count,
-            serial,
-            sender,
-            receiver,
-            timestamp,
-            output: placeholder,
-            _thread_bound: std::marker::PhantomData,
+        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+            let generation = recipe.generation.clone();
+            let (roots, plan, last_count, serial, sender, receiver, timestamp) =
+                recipe.into_prepared_parts()?;
+            Ok((
+                roots,
+                plan,
+                ResidentSeqTraceSendParts {
+                    generation,
+                    last_count,
+                    serial,
+                    sender,
+                    receiver,
+                    timestamp,
+                },
+            ))
         })
     }
 
@@ -4169,34 +3428,28 @@ impl Inbox {
         _placeholder: ExecutionWord,
         recipe: ResidentSignalPublicationRecipe,
     ) -> Result<PreparedResidentSignalPublication, ResidentSignalPublicationPreparationError> {
-        let Some(after_signal_count) = self.signal_count.checked_add(1) else {
-            return Err(ResidentSignalPublicationPreparationError::CounterOverflow { recipe });
-        };
-        let reservation = match self.publication_identity.reserve() {
-            Ok(reservation) => reservation,
-            Err(rejection) => {
+        let credit = match self.reserve_signal_credit() {
+            Ok(credit) => credit,
+            Err(SignalCreditReservationRejection::Reservation(rejection)) => {
                 return Err(ResidentSignalPublicationPreparationError::Reservation {
                     rejection,
                     recipe,
                 });
             }
+            Err(SignalCreditReservationRejection::Allocation(error)) => {
+                return Err(ResidentSignalPublicationPreparationError::Allocation {
+                    error,
+                    recipe,
+                });
+            }
+            Err(SignalCreditReservationRejection::CounterOverflow) => {
+                return Err(ResidentSignalPublicationPreparationError::CounterOverflow { recipe });
+            }
         };
-        if let Err(error) = self.entries.try_reserve(1) {
-            return Err(ResidentSignalPublicationPreparationError::Allocation { error, recipe });
-        }
-        let snapshot = self.publication_snapshot();
-        let Some(final_state) = snapshot.after_signal(after_signal_count) else {
-            return Err(ResidentSignalPublicationPreparationError::CounterOverflow { recipe });
-        };
-        let reservation = reservation.seal(snapshot);
         recipe.retain_scalar_contract();
         let (roots, target) = recipe.into_prepared_signal();
         Ok(PreparedResidentSignalPublication {
-            credit: ResidentSignalPublicationCredit {
-                reservation,
-                after_signal_count,
-                final_state,
-            },
+            credit,
             roots,
             target,
             _thread_bound: std::marker::PhantomData,
@@ -4212,14 +3465,9 @@ impl Inbox {
         signal: Signal,
     ) -> Result<PreparedResidentSignalPublication, ResidentIdentitySignalPublicationPreparationError>
     {
-        let Some(after_signal_count) = self.signal_count.checked_add(1) else {
-            return Err(
-                ResidentIdentitySignalPublicationPreparationError::CounterOverflow { signal },
-            );
-        };
-        let reservation = match self.publication_identity.reserve() {
-            Ok(reservation) => reservation,
-            Err(rejection) => {
+        let credit = match self.reserve_signal_credit() {
+            Ok(credit) => credit,
+            Err(SignalCreditReservationRejection::Reservation(rejection)) => {
                 return Err(
                     ResidentIdentitySignalPublicationPreparationError::Reservation {
                         rejection,
@@ -4227,22 +3475,19 @@ impl Inbox {
                     },
                 );
             }
-        };
-        if self.entries.try_reserve(1).is_err() {
-            return Err(ResidentIdentitySignalPublicationPreparationError::Allocation { signal });
-        }
-        let snapshot = self.publication_snapshot();
-        let Some(final_state) = snapshot.after_signal(after_signal_count) else {
-            return Err(
-                ResidentIdentitySignalPublicationPreparationError::CounterOverflow { signal },
-            );
+            Err(SignalCreditReservationRejection::Allocation(_)) => {
+                return Err(
+                    ResidentIdentitySignalPublicationPreparationError::Allocation { signal },
+                );
+            }
+            Err(SignalCreditReservationRejection::CounterOverflow) => {
+                return Err(
+                    ResidentIdentitySignalPublicationPreparationError::CounterOverflow { signal },
+                );
+            }
         };
         Ok(PreparedResidentSignalPublication {
-            credit: ResidentSignalPublicationCredit {
-                reservation: reservation.seal(snapshot),
-                after_signal_count,
-                final_state,
-            },
+            credit,
             roots: None,
             target: PreparedSignalTarget::Zero {
                 storage: PreparedSignalTarget::storage(),
@@ -4289,93 +3534,27 @@ impl Inbox {
             StagedEntry::ResidentSystemTaskReply(recipe) => self
                 .prepare_resident_system_task_reply_publication(placeholder, recipe)
                 .map(PrevalidatedResidentStagedPublication::SystemTaskReply)
-                .map_err(|failure| match failure {
-                    ResidentSystemTaskReplyPublicationPreparationFailure::Retry(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Retry(
-                            StagedEntry::ResidentSystemTaskReply(recipe),
-                        )
-                    }
-                    ResidentSystemTaskReplyPublicationPreparationFailure::Fatal(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Fatal(
-                            StagedEntry::ResidentSystemTaskReply(recipe),
-                        )
-                    }
-                }),
+                .map_err(|failure| failure.map_entry(StagedEntry::ResidentSystemTaskReply)),
             StagedEntry::ResidentCallTrace(recipe) => self
                 .prepare_resident_call_trace_publication(placeholder, recipe)
                 .map(PrevalidatedResidentStagedPublication::CallTrace)
-                .map_err(|failure| match failure {
-                    ResidentCallTracePublicationPreparationFailure::Retry(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Retry(
-                            StagedEntry::ResidentCallTrace(recipe),
-                        )
-                    }
-                    ResidentCallTracePublicationPreparationFailure::Fatal(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Fatal(
-                            StagedEntry::ResidentCallTrace(recipe),
-                        )
-                    }
-                }),
+                .map_err(|failure| failure.map_entry(StagedEntry::ResidentCallTrace)),
             StagedEntry::ResidentSendTrace(recipe) => self
                 .prepare_resident_send_trace_publication(placeholder, recipe)
                 .map(PrevalidatedResidentStagedPublication::SendTrace)
-                .map_err(|failure| match failure {
-                    ResidentSendTracePublicationPreparationFailure::Retry(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Retry(
-                            StagedEntry::ResidentSendTrace(recipe),
-                        )
-                    }
-                    ResidentSendTracePublicationPreparationFailure::Fatal(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Fatal(
-                            StagedEntry::ResidentSendTrace(recipe),
-                        )
-                    }
-                }),
+                .map_err(|failure| failure.map_entry(StagedEntry::ResidentSendTrace)),
             StagedEntry::ResidentSeqTraceSend(recipe) => self
                 .prepare_resident_seq_trace_send_publication(placeholder, recipe)
                 .map(PrevalidatedResidentStagedPublication::SeqTraceSend)
-                .map_err(|failure| match failure {
-                    ResidentSeqTraceSendPublicationPreparationFailure::Retry(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Retry(
-                            StagedEntry::ResidentSeqTraceSend(recipe),
-                        )
-                    }
-                    ResidentSeqTraceSendPublicationPreparationFailure::Fatal(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Fatal(
-                            StagedEntry::ResidentSeqTraceSend(recipe),
-                        )
-                    }
-                }),
+                .map_err(|failure| failure.map_entry(StagedEntry::ResidentSeqTraceSend)),
             StagedEntry::ResidentExitTrace(recipe) => self
                 .prepare_resident_exit_trace_publication(placeholder, recipe)
                 .map(PrevalidatedResidentStagedPublication::ExitTrace)
-                .map_err(|failure| match failure {
-                    ResidentExitTracePublicationPreparationFailure::Retry(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Retry(
-                            StagedEntry::ResidentExitTrace(recipe),
-                        )
-                    }
-                    ResidentExitTracePublicationPreparationFailure::Fatal(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Fatal(
-                            StagedEntry::ResidentExitTrace(recipe),
-                        )
-                    }
-                }),
+                .map_err(|failure| failure.map_entry(StagedEntry::ResidentExitTrace)),
             StagedEntry::ResidentSeqTraceReceive(recipe) => self
                 .prepare_resident_seq_trace_receive_publication(placeholder, recipe)
                 .map(PrevalidatedResidentStagedPublication::SeqTraceReceive)
-                .map_err(|failure| match failure {
-                    ResidentSeqTraceReceivePublicationPreparationFailure::Retry(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Retry(
-                            StagedEntry::ResidentSeqTraceReceive(recipe),
-                        )
-                    }
-                    ResidentSeqTraceReceivePublicationPreparationFailure::Fatal(recipe) => {
-                        ResidentStagedPublicationPreparationFailure::Fatal(
-                            StagedEntry::ResidentSeqTraceReceive(recipe),
-                        )
-                    }
-                }),
+                .map_err(|failure| failure.map_entry(StagedEntry::ResidentSeqTraceReceive)),
             StagedEntry::ResidentSystemTaskRequest { signal, failure } => {
                 let ResidentStagedSignal::Recipe(recipe) = signal.into_resident_signal() else {
                     unreachable!("a selected system-task request retains one rooted recipe")
@@ -4759,26 +3938,11 @@ impl Inbox {
             return ResidentRootlessStagedFrontPreparation::Rooted(front);
         }
 
-        let Some(after_signal_count) = self.signal_count.checked_add(1) else {
-            return ResidentRootlessStagedFrontPreparation::Fatal(front);
-        };
-        let reservation = match self.publication_identity.reserve() {
-            Ok(reservation) => reservation,
+        let credit = match self.reserve_signal_credit() {
+            Ok(credit) => credit,
             Err(_) => return ResidentRootlessStagedFrontPreparation::Fatal(front),
         };
-        if self.entries.try_reserve(1).is_err() {
-            return ResidentRootlessStagedFrontPreparation::Fatal(front);
-        }
         let storage = PreparedSignalTarget::storage();
-        let snapshot = self.publication_snapshot();
-        let Some(final_state) = snapshot.after_signal(after_signal_count) else {
-            return ResidentRootlessStagedFrontPreparation::Fatal(front);
-        };
-        let credit = ResidentSignalPublicationCredit {
-            reservation: reservation.seal(snapshot),
-            after_signal_count,
-            final_state,
-        };
         before_validate(self);
         let credit_valid = credit.reservation.validate(
             self,

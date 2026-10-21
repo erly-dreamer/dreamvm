@@ -66,25 +66,55 @@ fn demonitor_flush_is_allocation_free_and_exact_current_only() {
             "selected DOWN removal regained forbidden work: {forbidden}"
         );
     }
-    for required in [
-        "priority_messages.iter().position",
-        "entries.iter().position",
-        "remove_message_counts(1, message_gc_root_count(&token))",
-        "self.remove_entry(index)",
-        "self.priority_save_ptr = 0",
-        "self.save_ptr = 0",
-    ] {
-        assert!(remove.contains(required), "missing removal law: {required}");
-    }
-
     let ops = process_source("resident_ops.rs");
     let has = rust_source::item(&ops, "pub fn has_exact_current_delivered_monitor_down(");
-    let remove = rust_source::item(&ops, "pub fn remove_exact_current_delivered_monitor_down(");
+    let remove_ops = rust_source::item(&ops, "pub fn remove_exact_current_delivered_monitor_down(");
     assert!(has.contains("process.inbox.has_delivered_monitor_down(monitor_ref)"));
-    assert!(remove.contains("process.inbox.remove_delivered_monitor_down(monitor_ref)"));
-    for terminal in [&has, &remove] {
+    assert!(remove_ops.contains("process.inbox.remove_delivered_monitor_down(monitor_ref)"));
+    for terminal in [&has, &remove_ops] {
         assert!(!terminal.contains("ProcessTermContext"));
         assert!(!terminal.contains("ExecutionWord"));
         assert!(!terminal.contains("Term"));
     }
+
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let target = domain.mint_ref([41, 0, 0]).expect("target ref");
+    let wrong = domain.mint_ref([42, 0, 0]).expect("wrong ref");
+    let mut inbox = dreamvm_process::Inbox::new();
+
+    let reservation = inbox
+        .reserve_monitor_down_message_insertion(
+            target.clone(),
+            dreamvm_process::InboxMessageTokenPurpose::Preserve,
+            false,
+            1,
+        )
+        .expect("ordinary DOWN reservation");
+    let proof = dreamvm_term::execution_word_proof();
+    inbox.publish_reserved_messages(reservation, vec![proof.nil()].into_boxed_slice());
+
+    assert!(inbox.has_delivered_monitor_down(&target));
+    assert!(!inbox.has_delivered_monitor_down(&wrong));
+    assert!(!inbox.remove_delivered_monitor_down(&wrong));
+    assert!(inbox.has_delivered_monitor_down(&target));
+
+    assert!(inbox.remove_delivered_monitor_down(&target));
+    assert!(!inbox.has_delivered_monitor_down(&target));
+    assert_eq!(inbox.message_len(), 0);
+
+    let priority_target = domain.mint_ref([43, 0, 0]).expect("priority ref");
+    let reservation = inbox
+        .reserve_monitor_down_message_insertion(
+            priority_target.clone(),
+            dreamvm_process::InboxMessageTokenPurpose::Preserve,
+            true,
+            1,
+        )
+        .expect("priority DOWN reservation");
+    inbox.publish_reserved_messages(reservation, vec![proof.nil()].into_boxed_slice());
+
+    assert!(inbox.has_delivered_monitor_down(&priority_target));
+    assert!(inbox.remove_delivered_monitor_down(&priority_target));
+    assert!(!inbox.has_delivered_monitor_down(&priority_target));
+    assert_eq!(inbox.message_len(), 0);
 }

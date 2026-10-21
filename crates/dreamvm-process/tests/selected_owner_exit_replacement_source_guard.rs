@@ -30,37 +30,6 @@ fn mixed_trace_roles_use_only_the_guarded_batch_import() {
 }
 
 #[test]
-fn deferred_replacement_excludes_fixed_and_consumed_roles() {
-    let table = source("table.rs");
-    for required in [
-        "FixedRecipe(",
-        "OwnerReasonRecipe(",
-        "PreparedResidentSignalBatch",
-        "pub fn replace_deferred_reason(",
-        "self.startup_close_reason.is_none()",
-        "self.rust_host_callback_reason.is_none()",
-        "self.rust_host_attachment_reason.is_none()",
-        "fanout_replacement_owner_exit_reason(replacement, &arities)",
-        "SelectedOwnerExitPublication::OwnerReasonRecipe(_, recipe)",
-    ] {
-        assert!(
-            table.contains(required),
-            "missing replacement law: {required}"
-        );
-    }
-    let start = table
-        .find("pub fn replace_deferred_reason(")
-        .expect("replacement terminal");
-    let end = table[start..]
-        .find("/// Take the exact startup close reason")
-        .map(|offset| start + offset)
-        .expect("replacement terminal end");
-    let body = &table[start..end];
-    assert!(!body.contains("FixedRecipe(_, recipe)"));
-    assert!(!body.contains("advance_seq_trace"));
-}
-
-#[test]
 fn containment_releases_metadata_and_publishes_peer_retirement() {
     let table = source("table.rs");
     let cleanup = rust_source::item(&table, "fn cleanup_prepared_selected_owner_exit_metadata(");

@@ -175,14 +175,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         recipe.select_timestamp(dreamvm_trace::message::snapshot_timestamp(
             dreamvm_trace::flags::ts_type(flags),
         ));
-        let delivery = match route.prepare_exception_from_trace(recipe) {
+        let delivery = match route.prepare_call_trace(recipe) {
             Ok(delivery) => delivery,
-            Err(recipe) => {
+            Err(failure) => {
                 return RunningResidentExceptionFromSettlement::Retry(
                     PendingResidentExceptionFromEvent::Prepared {
                         expected_generation,
                         tracer: SelectedTraceDestination::Process(tracer),
-                        recipe,
+                        recipe: failure.into_recipe(),
                         flags,
                     },
                 );
