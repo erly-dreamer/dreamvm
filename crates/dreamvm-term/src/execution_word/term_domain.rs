@@ -3,8 +3,9 @@
 //! This module owns no process lookup, process storage, RegionSet, attachment
 //! slot, root, or projection authority. Its shared state retains the one VM's
 //! term-publication coordination plus the joined Fragment and external-manifest
-//! admission domains. The latter remain private and are reachable only by a
-//! purpose-specific RegionSet detach operation. Cold shutdown first linearizes
+//! admission domains. Persistent table versions may retain the actual Fragment
+//! publication capability without retaining a scheduler lease. Shutdown stays
+//! with the original Term owner. Cold shutdown first linearizes
 //! the term phase as Closing, then closes Fragment admission before manifest
 //! admission.
 //! The private target marker is owned by the term-only `RegionSetOwner` core;
@@ -525,6 +526,16 @@ pub struct TermDomainOwner {
 }
 
 impl TermDomainOwner {
+    /// Retain this VM's existing Fragment publication capability.
+    ///
+    /// The capability is shareable across immutable storage owners. It does
+    /// not acquire a scheduler lease or extend scheduler shutdown; this owner
+    /// still closes Fragment publication when its Term domain closes.
+    #[must_use]
+    pub fn fragment_publication_domain(&self) -> FragmentVmDomain {
+        self.state.fragment_domain.clone()
+    }
+
     pub(crate) fn from_runtime_claim(vm: VmIdentityDomain) -> (Self, SchedulerTermLease) {
         debug_assert!(
             vm.accepts_fragment_publication(),
@@ -1016,6 +1027,14 @@ impl SchedulerTermLease {
             .map_err(RustPanicReasonBuildRejection::Publication)
     }
 
+    /// Retain this real loan's Fragment publication capability without
+    /// acquiring or retaining a scheduler lease. The original owner still
+    /// closes publication for every retained capability.
+    #[must_use]
+    pub fn fragment_publication_domain(&self) -> FragmentVmDomain {
+        self.state.fragment_domain.clone()
+    }
+
     pub(super) fn seal_region_set_detach(
         &self,
         proof: ValidatedFragmentStorageProof,
@@ -1027,14 +1046,9 @@ impl SchedulerTermLease {
                 return Err(FragmentBuildRejection::DomainClosed);
             }
         }
-        let manifest = self
-            .state
-            .fragment_domain
-            .region_set_detach_manifest(entries)?;
         self.state
             .fragment_domain
-            .begin_local(proof, manifest)?
-            .seal()
+            .seal_region_set_detach(proof, entries)
     }
 
     fn build_module_literal_fragment(
@@ -1067,9 +1081,9 @@ impl SchedulerTermLease {
                 return Err(FragmentBuildRejection::DomainClosed);
             }
         }
-        drop(proof);
-        drop(entries);
-        Err(FragmentBuildRejection::ManifestStorage)
+        self.state
+            .fragment_domain
+            .seal_region_set_detach_manifest_fault(proof, entries)
     }
 
     #[cfg(test)]
@@ -1084,13 +1098,9 @@ impl SchedulerTermLease {
                 return Err(FragmentBuildRejection::DomainClosed);
             }
         }
-        let manifest = self
-            .state
+        self.state
             .fragment_domain
-            .region_set_detach_manifest(entries)?;
-        let building = self.state.fragment_domain.begin_local(proof, manifest)?;
-        building.retire();
-        Err(FragmentBuildRejection::DomainClosed)
+            .seal_region_set_detach_after_join_fault(proof, entries)
     }
 
     #[cfg(test)]
@@ -1105,14 +1115,9 @@ impl SchedulerTermLease {
                 return Err(FragmentBuildRejection::DomainClosed);
             }
         }
-        let manifest = self
-            .state
-            .fragment_domain
-            .region_set_detach_manifest(entries)?;
         self.state
             .fragment_domain
-            .begin_local(proof, manifest)?
-            .seal_region_set_detach_with_fault()
+            .seal_region_set_detach_publication_fault(proof, entries)
     }
 
     #[cfg(test)]

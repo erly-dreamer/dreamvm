@@ -38,7 +38,9 @@ fn selected_concurrent_canonical_seed_writers_publish_once() {
     let first = build_seed();
     let second = build_seed();
     let expected = build_seed();
-    let table = Arc::new(PersistentTermTable::new_in_domain(vm));
+    let table = Arc::new(PersistentTermTable::new_in_domain(
+        _term_owner.fragment_publication_domain(),
+    ));
     let start = Arc::new(Barrier::new(3));
     let (sender, receiver) = mpsc::channel();
     let mut writers = Vec::new();

@@ -157,6 +157,8 @@ pub use owned_term_visit::{
     OwnedTermVisitFailure, OwnedTermVisitor,
 };
 pub use persistent_map::{PersistentRoot, PortableImmediate, PortableImmediateRejection};
+#[doc(hidden)]
+pub use persistent_map_store::{PersistentMapMutation, PersistentMapStore};
 pub use persistent_term_store::{
     ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermEraseFailure,
     ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,

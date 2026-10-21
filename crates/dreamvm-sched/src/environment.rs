@@ -1322,7 +1322,7 @@ impl Environment {
             #[cfg(feature = "test-observability")]
             code_service_observation,
             persistent_term_table: Arc::new(PtTable::new_runtime_in_domain(
-                identity_domain.clone(),
+                term_domain_owner.fragment_publication_domain(),
             )),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,

@@ -15,7 +15,9 @@ use super::{ExecutionWordError, ExecutionWordProof, RegionOwnerGeneration, TermS
 mod storage;
 
 pub(in crate::execution_word) use storage::prepare_activated_module_literal_hamt_cohort;
-pub(in crate::execution_word) use storage::seal_nested_store_owned_fragment;
+pub(in crate::execution_word) use storage::{
+    copy_persistent_binding_original_roots, seal_nested_store_owned_fragment,
+};
 
 pub use storage::{
     BuiltTerm, CanonicalMapBuildBudget, ModuleLiteralTermBuildPreparationRejection,

@@ -6656,11 +6656,7 @@ fn point_validation_workload(operation: &str, family: &str, len: usize, repetiti
                 .unwrap();
             assert_eq!(descriptor.logical_len().unwrap(), 34);
             let score = if descriptor.origins.is_empty() {
-                let value = descriptor
-                    .store
-                    .persistent_term_lookup(&key)
-                    .unwrap()
-                    .unwrap();
+                let value = descriptor.store.lookup_root_checked(&key).unwrap().unwrap();
                 point_validation_value_score(&value, family, &bytes, len)
             } else {
                 let mut selected = None;
@@ -6695,10 +6691,10 @@ fn point_validation_workload(operation: &str, family: &str, len: usize, repetiti
                 PersistentRoot::from_fragment_group(group, 0).unwrap()
             };
             let original_identity = value.fragment_storage_identity();
-            let (updated, changed) = base.persistent_term_put(key.clone(), value).unwrap();
+            let (updated, changed) = base.put_independent(key.clone(), value).unwrap();
             assert!(changed);
             assert_eq!(updated.len(), 34);
-            let value = updated.persistent_term_lookup(&key).unwrap().unwrap();
+            let value = updated.lookup_root_checked(&key).unwrap().unwrap();
             assert_eq!(value.fragment_storage_identity(), original_identity);
             let score = point_validation_value_score(&value, family, &bytes, len);
             std::hint::black_box(&updated);
@@ -6782,7 +6778,7 @@ fn hybrid_detach_selects_each_inventoried_head_when_base_versions_share_overlay(
         )),
     };
     let complete_old = base
-        .persistent_term_put(persistent_small(3), persistent_small(30))
+        .put_independent(persistent_small(3), persistent_small(30))
         .unwrap()
         .0;
     let old_key = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(

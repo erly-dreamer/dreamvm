@@ -1,3 +1,20 @@
+Persistent-binding normalization uses the existing detach traversal with a
+closed borrowed resident/original source view. Original Fragment selections
+retain actual backing identity and object locus; original Store selections
+project the existing Entry roles before semantic scalarization. Only actual
+inherited literal provenance and global exports select flat occurrence
+copying. The destination uses the table's retained Fragment publication
+capability, while its original Term owner keeps shutdown authority. Input
+roles remain owned through fallible insertion and retire through the existing
+post-lock mutation packet. Fun area admission remains closed pending complete
+producer validation and the remaining carrier/release cut.
+
+The unmanaged cookie consumer uses the same generic dynamic Store, borrowed
+exact-key lookup and prepared independent insertion. Its opaque cross-crate
+surface exposes neither entries, scopes, forests nor pterm publication.
+Prepared successors and unused roots remain under the cookie's existing
+prepare-result-publish-unlock-retire sequence.
+
 # `dreamvm-term`
 
 Temporary RegionSet transactions move the complete existing owner through a

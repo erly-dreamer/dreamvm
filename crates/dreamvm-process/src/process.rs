@@ -14623,12 +14623,11 @@ mod migration_tests {
             .heap
             .with_term_scope(|mut scope| scope.detach_owned_term(lease, resident_value).unwrap());
         let key = || OwnedTerm::portable_small(1).unwrap();
-        let version =
-            ResidentPersistentTermStoreVersion::new(admission.process.identity_domain.clone())
-                .put(key(), value)
-                .unwrap()
-                .into_version()
-                .unwrap();
+        let version = ResidentPersistentTermStoreVersion::new(lease.fragment_publication_domain())
+            .put(key(), value)
+            .unwrap()
+            .into_version()
+            .unwrap();
         let old = version.lookup(key()).unwrap().unwrap();
         let (_, source) = version.erase(key()).unwrap().into_parts();
         let source = source.unwrap();

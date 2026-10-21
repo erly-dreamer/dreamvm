@@ -468,7 +468,7 @@ pub struct CookieStore {
     /// An absent launch seed differs from the explicitly empty cookie atom.
     pub default_cookie: Option<dreamvm_term::OwnedTerm>,
     /// Original unmanaged per-node cookie overrides.
-    pub per_node: dreamvm_term::ResidentPersistentTermStoreVersion,
+    pub per_node: dreamvm_term::PersistentMapStore,
 }
 
 /// A cookie cannot be supplied to the text-based distribution protocol.
@@ -497,7 +497,7 @@ impl CookieStore {
             owner: CookieOwner::Native,
             auth_launch: OnceLock::new(),
             default_cookie: None,
-            per_node: dreamvm_term::ResidentPersistentTermStoreVersion::new(identity),
+            per_node: dreamvm_term::PersistentMapStore::new_dynamic(identity),
         }
     }
 
@@ -528,10 +528,21 @@ impl CookieStore {
         &self,
         key: erly_symbols::Atom,
     ) -> Result<Option<dreamvm_term::OwnedTerm>, CookieProjectionError> {
-        self.per_node
-            .lookup(dreamvm_term::OwnedTerm::portable_atom(key))
-            .map(|value| value.or_else(|| self.default_cookie.clone()))
-            .map_err(|_| CookieProjectionError::Unavailable)
+        let key = dreamvm_term::PersistentRoot::inline(dreamvm_term::PortableImmediate::atom(key));
+        match self
+            .per_node
+            .lookup_root(&key)
+            .ok_or(CookieProjectionError::Unavailable)?
+        {
+            Some(value) => {
+                let atom = value
+                    .as_inline()
+                    .and_then(dreamvm_term::PortableImmediate::as_atom)
+                    .ok_or(CookieProjectionError::InvalidCookie)?;
+                Ok(Some(dreamvm_term::OwnedTerm::portable_atom(atom.clone())))
+            }
+            None => Ok(self.default_cookie.clone()),
+        }
     }
 }
 

@@ -4924,7 +4924,7 @@ fn persistent_literal_area_counts_original_binary_carriers_across_roles() {
             .into_owned_roots()
             .unwrap();
         let cohort = OwnedTermCohort::new(group.into_terms().collect()).unwrap();
-        let version = crate::ResidentPersistentTermStoreVersion::new(vm)
+        let version = crate::ResidentPersistentTermStoreVersion::new(domain.clone())
             .put_cohort(cohort)
             .unwrap_or_else(|_| panic!("the exact pair retains one original Fragment"))
             .into_version()
@@ -4956,7 +4956,7 @@ fn persistent_empty_tuple_binding_admits_zero_word_literal_copy() {
         .into_terms()
         .next()
         .unwrap();
-    let version = crate::ResidentPersistentTermStoreVersion::new(vm)
+    let version = crate::ResidentPersistentTermStoreVersion::new(domain.clone())
         .put(OwnedTerm::portable_small(1).unwrap(), value)
         .unwrap()
         .into_version()

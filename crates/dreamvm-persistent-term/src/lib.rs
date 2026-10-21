@@ -9,15 +9,23 @@
 //!
 //! ```
 //! use dreamvm_persistent_term::PersistentTermTable;
-//! use dreamvm_term::{OwnedTerm, VmIdentityDomain};
+//! use dreamvm_term::{OwnedTerm, VmIdentityDomain, VmIdentityRuntimeOwner};
 //!
-//! let table = PersistentTermTable::new_in_domain(VmIdentityDomain::new());
+//! let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+//! let (owner, _lease) = runtime.claim_term_domain_owner().unwrap();
+//! let table = PersistentTermTable::new_in_domain(owner.fragment_publication_domain());
 //! table.put(OwnedTerm::portable_small(1).unwrap(),
 //!           OwnedTerm::portable_small(7).unwrap()).unwrap();
 //! let value = table.lookup(OwnedTerm::portable_small(1).unwrap())
 //!     .unwrap().unwrap();
 //! assert_eq!(value.as_portable_small(), Some(7));
 //! ```
+//!
+//! Keep the Term owner alive while publishing new bindings. Closing it refuses
+//! later writes; retained table values remain readable. A value returned by
+//! lookup may be used in another write: source-qualified literals copy into
+//! the destination binding, while ordinary runtime aliases keep their copy
+//! semantics.
 //!
 //! A table publishes immutable Store versions under one exclusive lock.
 //! Readers retain a version before traversal, so later writes cannot reclaim

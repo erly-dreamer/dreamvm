@@ -7147,11 +7147,12 @@ fn persistent_internal_pid_port_do_not_gain_literal_origin() {
         .next()
         .unwrap();
     drop(seed);
-    let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
-        .put(OwnedTerm::portable_small(1).unwrap(), value)
-        .unwrap()
-        .into_version()
-        .unwrap();
+    let version =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(OwnedTerm::portable_small(1).unwrap(), value)
+            .unwrap()
+            .into_version()
+            .unwrap();
     let value = version
         .lookup(OwnedTerm::portable_small(1).unwrap())
         .unwrap()
@@ -7239,14 +7240,15 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let (value, _weak) = fragments.tuple_root(&[7]);
-    let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
-        .put(
-            OwnedTerm::portable_small(1).unwrap(),
-            value.into_persistent_term_owned().unwrap(),
-        )
-        .unwrap()
-        .into_version()
-        .unwrap();
+    let version =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(
+                OwnedTerm::portable_small(1).unwrap(),
+                value.into_persistent_term_owned().unwrap(),
+            )
+            .unwrap()
+            .into_version()
+            .unwrap();
     let value = version
         .lookup(OwnedTerm::portable_small(1).unwrap())
         .unwrap()
@@ -7462,11 +7464,13 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
             .unwrap();
         drop(fragment);
         drop(seed);
-        let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
-            .put(OwnedTerm::portable_small(1).unwrap(), value)
-            .unwrap()
-            .into_version()
-            .unwrap();
+        let version = crate::ResidentPersistentTermStoreVersion::new(
+            domain.owner.fragment_publication_domain(),
+        )
+        .put(OwnedTerm::portable_small(1).unwrap(), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
         let value = version
             .lookup(OwnedTerm::portable_small(1).unwrap())
             .unwrap()
@@ -7631,14 +7635,16 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
         let (value, probe) = fragments.tuple_root(&[7]);
-        let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
-            .put(
-                OwnedTerm::portable_small(1).unwrap(),
-                value.into_persistent_term_owned().unwrap(),
-            )
-            .unwrap()
-            .into_version()
-            .unwrap();
+        let version = crate::ResidentPersistentTermStoreVersion::new(
+            domain.owner.fragment_publication_domain(),
+        )
+        .put(
+            OwnedTerm::portable_small(1).unwrap(),
+            value.into_persistent_term_owned().unwrap(),
+        )
+        .unwrap()
+        .into_version()
+        .unwrap();
         let value = version
             .lookup(OwnedTerm::portable_small(1).unwrap())
             .unwrap()

@@ -2046,11 +2046,13 @@ pub fn bif_set_cookie_2_selected<'call>(
     let next = if local {
         None
     } else {
-        match store.per_node.put(
-            dreamvm_term::OwnedTerm::portable_atom(node),
-            dreamvm_term::OwnedTerm::portable_atom(cookie.clone()),
+        match store.per_node.prepare_independent_put(
+            dreamvm_term::PersistentRoot::inline(dreamvm_term::PortableImmediate::atom(node)),
+            dreamvm_term::PersistentRoot::inline(dreamvm_term::PortableImmediate::atom(
+                cookie.clone(),
+            )),
         ) {
-            Ok(update) => update.into_version(),
+            Ok(update) => Some(update),
             Err(failure) => {
                 drop(store);
                 drop(failure);
@@ -2070,10 +2072,15 @@ pub fn bif_set_cookie_2_selected<'call>(
                 .expect("cookie return terminal");
         }
     };
-    let old = if let Some(next) = next {
-        Some(std::mem::replace(&mut store.per_node, next))
+    let (old, unused_pair, unused_key) = if let Some(next) = next {
+        let (next, unused_pair, unused_key) = next.into_point_parts();
+        (
+            Some(std::mem::replace(&mut store.per_node, next)),
+            unused_pair,
+            unused_key,
+        )
     } else {
-        None
+        (None, None, None)
     };
     let old_default = if local {
         store
@@ -2083,7 +2090,7 @@ pub fn bif_set_cookie_2_selected<'call>(
         None
     };
     drop(store);
-    drop((old, old_default));
+    drop((old, old_default, unused_pair, unused_key));
     outcome
 }
 

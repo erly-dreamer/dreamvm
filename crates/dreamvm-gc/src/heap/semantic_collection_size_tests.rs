@@ -67,11 +67,13 @@ fn literal_copy_keeps_zero_binary_credit_until_full_collection() {
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, original))
         .unwrap();
     drop(seed);
-    let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(vm)
-        .put(dreamvm_term::OwnedTerm::portable_small(1).unwrap(), value)
-        .unwrap()
-        .into_version()
-        .unwrap();
+    let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(
+        _domain.fragment_publication_domain(),
+    )
+    .put(dreamvm_term::OwnedTerm::portable_small(1).unwrap(), value)
+    .unwrap()
+    .into_version()
+    .unwrap();
     let lookup = || {
         version
             .lookup(dreamvm_term::OwnedTerm::portable_small(1).unwrap())

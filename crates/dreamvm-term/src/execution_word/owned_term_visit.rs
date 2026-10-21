@@ -2819,8 +2819,9 @@ mod tests {
         );
         assert_eq!(closes.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
-        let empty =
-            super::super::persistent_term_store::ResidentPersistentTermStoreVersion::new(vm);
+        let empty = super::super::persistent_term_store::ResidentPersistentTermStoreVersion::new(
+            domain.clone(),
+        );
         let version = empty
             .put(OwnedTerm::portable_small(1).unwrap(), source)
             .unwrap()
@@ -3114,8 +3115,9 @@ mod tests {
         );
         assert_eq!(work[1] - work[0], 2);
 
-        let store =
-            super::super::persistent_term_store::ResidentPersistentTermStoreVersion::new(vm);
+        let store = super::super::persistent_term_store::ResidentPersistentTermStoreVersion::new(
+            domain.clone(),
+        );
         let version = store
             .put(OwnedTerm::portable_small(1).unwrap(), source)
             .unwrap()

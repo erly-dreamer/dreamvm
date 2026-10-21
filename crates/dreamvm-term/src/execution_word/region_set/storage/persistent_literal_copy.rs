@@ -290,7 +290,7 @@ pub(super) fn prepare_source(
     let mut pending = BuildVec::new_in(allocator.clone());
     reserve_detach_vec(
         &mut pending,
-        original_root_count,
+        original_roots.len(),
         faults,
         RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
     )?;

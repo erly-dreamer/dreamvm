@@ -26,6 +26,8 @@ pub enum ResidentPersistentTermRejection {
     SystemLimit,
     /// A source belongs to a different VM identity domain.
     ForeignVm,
+    /// The table's actual destination publication owner has closed.
+    PublicationClosed,
     /// A valid selected source violated the closed Store representation.
     Invariant,
 }
@@ -44,6 +46,7 @@ impl From<PersistentMapRejection> for ResidentPersistentTermRejection {
             PersistentMapRejection::Storage { stage } => Self::Allocation { stage },
             PersistentMapRejection::CounterOverflow
             | PersistentMapRejection::SemanticWorkspaceLimit { .. } => Self::SystemLimit,
+            PersistentMapRejection::PublicationClosed => Self::PublicationClosed,
             PersistentMapRejection::ForeignStoreScope | PersistentMapRejection::ForeignRoot => {
                 Self::ForeignVm
             }
@@ -290,6 +293,8 @@ pub struct ResidentPersistentTermMutation {
     outcome: ResidentPersistentTermPutNewOutcome,
     release: Option<ResidentPersistentTermRelease>,
     unused_inputs: Option<[OwnedTerm; 2]>,
+    unused_key: Option<OwnedTerm>,
+    superseded_inputs: Option<[OwnedTerm; 2]>,
 }
 
 impl ResidentPersistentTermMutation {
@@ -299,15 +304,20 @@ impl ResidentPersistentTermMutation {
         self.outcome
     }
 
-    /// Withdraw candidate roles that comparison leaves unused.
+    /// Withdraw candidate roles left unused by comparison or normalization.
     ///
     /// The table takes these before consuming the result and retires each
     /// outside its publication loan. Ordinary standalone consumers may drop
     /// the complete mutation result normally.
     #[doc(hidden)]
     #[must_use]
-    pub fn take_unused_inputs(&mut self) -> Option<[OwnedTerm; 2]> {
-        self.unused_inputs.take()
+    pub fn take_unused_inputs(&mut self) -> impl Iterator<Item = OwnedTerm> + use<> {
+        self.superseded_inputs
+            .take()
+            .into_iter()
+            .flatten()
+            .chain(self.unused_inputs.take().into_iter().flatten())
+            .chain(self.unused_key.take())
     }
 
     /// Consume a changing mutation into its unpublished Store version.
@@ -372,6 +382,7 @@ impl ResidentPersistentTermErase {
 #[must_use = "a persistent-term Store version owns every retained table root"]
 pub struct ResidentPersistentTermStoreVersion {
     store: PersistentMapStore,
+    publication: super::fragment_lifecycle::FragmentVmDomain,
 }
 
 /// Version-bound, one-pair-at-a-time selected persistent-term snapshot.
@@ -708,16 +719,28 @@ impl Clone for ResidentPersistentTermStoreVersion {
     fn clone(&self) -> Self {
         Self {
             store: self.store.persistent_term_clone_version(),
+            publication: self.publication.clone(),
         }
     }
 }
 
 impl ResidentPersistentTermStoreVersion {
-    /// Create one empty Store in the exact VM identity domain.
-    pub fn new(vm: VmIdentityDomain) -> Self {
+    /// Create empty storage using an existing VM publication capability.
+    ///
+    /// Closing the capability's owner prevents later publication without
+    /// invalidating retained reads or extending scheduler lifetime.
+    pub fn new(publication: super::fragment_lifecycle::FragmentVmDomain) -> Self {
         Self {
-            store: PersistentMapStore::persistent_term_new(vm),
+            store: PersistentMapStore::new_dynamic(publication.vm_identity_domain()),
+            publication,
         }
+    }
+
+    /// Prepare an empty version retaining this exact publication capability.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn empty_version(&self) -> Self {
+        Self::new(self.publication.clone())
     }
 
     /// Number of entries in this immutable version.
@@ -762,7 +785,7 @@ impl ResidentPersistentTermStoreVersion {
         key: OwnedTerm,
     ) -> Result<Option<OwnedTerm>, ResidentPersistentTermLookupFailure> {
         let key = owned_into_root(key);
-        let selected = self.store.persistent_term_lookup(&key);
+        let selected = self.store.lookup_root_checked(&key);
         match selected {
             Ok(selected) => Ok(selected.map(root_into_owned)),
             Err(rejection) => Err(ResidentPersistentTermLookupFailure {
@@ -810,12 +833,15 @@ impl ResidentPersistentTermStoreVersion {
         let comparison = {
             let key = key.clone_persistent_root_for_semantics();
             let value = value.clone_persistent_root_for_semantics();
-            self.store.persistent_term_cohort_value_equals(&key, &value)
+            self.store
+                .persistent_term_cohort_value_equals(&key, &value, &self.publication)
         };
         match comparison {
             Ok(Some(true)) => Ok(ResidentPersistentTermMutation {
                 version: None,
                 unused_inputs: Some([key, value]),
+                unused_key: None,
+                superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
                 release: None,
             }),
@@ -827,13 +853,29 @@ impl ResidentPersistentTermStoreVersion {
                         return Err(cohort_owners_failure(key, value, storage, rejection));
                     }
                 };
-                match self.store.persistent_term_put_cohort(key, value) {
-                    Ok((store, release)) => Ok(ResidentPersistentTermMutation {
-                        version: Some(Self { store }),
-                        unused_inputs: None,
-                        outcome: ResidentPersistentTermPutNewOutcome::Inserted,
-                        release,
-                    }),
+                match self
+                    .store
+                    .persistent_term_put_cohort(key, value, &self.publication)
+                {
+                    Ok((store, release, unused, unused_key, superseded)) => {
+                        Ok(ResidentPersistentTermMutation {
+                            version: Some(Self {
+                                store,
+                                publication: self.publication.clone(),
+                            }),
+                            unused_inputs: unused.map(|(key, value)| {
+                                [
+                                    unpublished_input_into_owned(key),
+                                    unpublished_input_into_owned(value),
+                                ]
+                            }),
+                            unused_key: unused_key.map(unpublished_input_into_owned),
+                            superseded_inputs: superseded
+                                .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
+                            outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                            release,
+                        })
+                    }
                     Err(failure) => Err(cohort_mutation_failure(failure, storage)),
                 }
             }
@@ -867,18 +909,36 @@ impl ResidentPersistentTermStoreVersion {
             Ok(Some(true)) => Ok(ResidentPersistentTermMutation {
                 version: None,
                 unused_inputs: Some([key, value]),
+                unused_key: None,
+                superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
                 release: None,
             }),
             Ok(Some(false) | None) => {
                 let (key, value) = detached_mutation_inputs(key, value)?;
-                match self.store.persistent_term_put_with_release(key, value) {
-                    Ok((store, release)) => Ok(ResidentPersistentTermMutation {
-                        version: Some(Self { store }),
-                        unused_inputs: None,
-                        outcome: ResidentPersistentTermPutNewOutcome::Inserted,
-                        release,
-                    }),
+                match self
+                    .store
+                    .persistent_term_put_with_release(key, value, &self.publication)
+                {
+                    Ok((store, release, unused, unused_key, superseded)) => {
+                        Ok(ResidentPersistentTermMutation {
+                            version: Some(Self {
+                                store,
+                                publication: self.publication.clone(),
+                            }),
+                            unused_inputs: unused.map(|(key, value)| {
+                                [
+                                    unpublished_input_into_owned(key),
+                                    unpublished_input_into_owned(value),
+                                ]
+                            }),
+                            unused_key: unused_key.map(unpublished_input_into_owned),
+                            superseded_inputs: superseded
+                                .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
+                            outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                            release,
+                        })
+                    }
                     Err(failure) => Err(mutation_failure(failure)),
                 }
             }
@@ -910,24 +970,44 @@ impl ResidentPersistentTermStoreVersion {
             Ok(Some(true)) => Ok(ResidentPersistentTermMutation {
                 version: None,
                 unused_inputs: Some([key, value]),
+                unused_key: None,
+                superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
                 release: None,
             }),
             Ok(Some(false)) => Ok(ResidentPersistentTermMutation {
                 version: None,
                 unused_inputs: Some([key, value]),
+                unused_key: None,
+                superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
                 release: None,
             }),
             Ok(None) => {
                 let (key, value) = detached_mutation_inputs(key, value)?;
-                match self.store.persistent_term_put_with_release(key, value) {
-                    Ok((store, release)) => Ok(ResidentPersistentTermMutation {
-                        version: Some(Self { store }),
-                        unused_inputs: None,
-                        outcome: ResidentPersistentTermPutNewOutcome::Inserted,
-                        release,
-                    }),
+                match self
+                    .store
+                    .persistent_term_put_with_release(key, value, &self.publication)
+                {
+                    Ok((store, release, unused, unused_key, superseded)) => {
+                        Ok(ResidentPersistentTermMutation {
+                            version: Some(Self {
+                                store,
+                                publication: self.publication.clone(),
+                            }),
+                            unused_inputs: unused.map(|(key, value)| {
+                                [
+                                    unpublished_input_into_owned(key),
+                                    unpublished_input_into_owned(value),
+                                ]
+                            }),
+                            unused_key: unused_key.map(unpublished_input_into_owned),
+                            superseded_inputs: superseded
+                                .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
+                            outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                            release,
+                        })
+                    }
                     Err(failure) => Err(mutation_failure(failure)),
                 }
             }
@@ -959,18 +1039,23 @@ impl ResidentPersistentTermStoreVersion {
         let comparison = {
             let key = key.clone_persistent_root_for_semantics();
             let value = value.clone_persistent_root_for_semantics();
-            self.store.persistent_term_cohort_value_equals(&key, &value)
+            self.store
+                .persistent_term_cohort_value_equals(&key, &value, &self.publication)
         };
         match comparison {
             Ok(Some(true)) => Ok(ResidentPersistentTermMutation {
                 version: None,
                 unused_inputs: Some([key, value]),
+                unused_key: None,
+                superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
                 release: None,
             }),
             Ok(Some(false)) => Ok(ResidentPersistentTermMutation {
                 version: None,
                 unused_inputs: Some([key, value]),
+                unused_key: None,
+                superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
                 release: None,
             }),
@@ -982,13 +1067,29 @@ impl ResidentPersistentTermStoreVersion {
                         return Err(cohort_owners_failure(key, value, storage, rejection));
                     }
                 };
-                match self.store.persistent_term_put_cohort(key, value) {
-                    Ok((store, release)) => Ok(ResidentPersistentTermMutation {
-                        version: Some(Self { store }),
-                        unused_inputs: None,
-                        outcome: ResidentPersistentTermPutNewOutcome::Inserted,
-                        release,
-                    }),
+                match self
+                    .store
+                    .persistent_term_put_cohort(key, value, &self.publication)
+                {
+                    Ok((store, release, unused, unused_key, superseded)) => {
+                        Ok(ResidentPersistentTermMutation {
+                            version: Some(Self {
+                                store,
+                                publication: self.publication.clone(),
+                            }),
+                            unused_inputs: unused.map(|(key, value)| {
+                                [
+                                    unpublished_input_into_owned(key),
+                                    unpublished_input_into_owned(value),
+                                ]
+                            }),
+                            unused_key: unused_key.map(unpublished_input_into_owned),
+                            superseded_inputs: superseded
+                                .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
+                            outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                            release,
+                        })
+                    }
                     Err(failure) => Err(cohort_mutation_failure(failure, storage)),
                 }
             }
@@ -1008,7 +1109,10 @@ impl ResidentPersistentTermStoreVersion {
         let key = owned_into_root(key);
         match self.store.persistent_term_remove(&key) {
             Ok((store, removed, release)) => Ok(ResidentPersistentTermErase {
-                version: Self { store },
+                version: Self {
+                    store,
+                    publication: self.publication.clone(),
+                },
                 removed,
                 release,
                 unused_key: Some(root_into_owned(key)),
@@ -1085,16 +1189,13 @@ fn detached_mutation_inputs(
     key: OwnedTerm,
     value: OwnedTerm,
 ) -> Result<(PersistentRoot, PersistentRoot), ResidentPersistentTermMutationFailure> {
-    if matches!(&key.storage, OwnedTermStorage::PersistentTermValue(_))
-        || matches!(&value.storage, OwnedTermStorage::PersistentTermValue(_))
-    {
-        return Err(ResidentPersistentTermMutationFailure {
-            key,
-            value,
-            rejection: ResidentPersistentTermRejection::Invariant,
-        });
-    }
     Ok((owned_into_root(key), owned_into_root(value)))
+}
+
+pub(super) struct PreparedPersistentBindingInputs {
+    pub(super) key: PersistentRoot,
+    pub(super) value: PersistentRoot,
+    pub(super) superseded_inputs: Option<(PersistentRoot, PersistentRoot)>,
 }
 
 /// The Store's original independent/cohort admission runs before this
@@ -1105,55 +1206,83 @@ fn detached_mutation_inputs(
     reason = "refusal returns both original input owners"
 )]
 pub(super) fn prepare_persistent_binding_inputs(
+    publication: &crate::FragmentVmDomain,
     key: PersistentRoot,
     value: PersistentRoot,
-) -> Result<(PersistentRoot, PersistentRoot), PersistentMapMutationError> {
-    if key.persistent_term_source().is_some()
-        || value.persistent_term_source().is_some()
-        || value.is_nested_map()
-    {
-        return Err(PersistentMapMutationError::from_inputs(
-            PersistentMapRejection::InvalidFragmentProjection,
-            key,
-            value,
-        ));
-    }
-    // OTP copies snapshot keys and frees immediate-value bindings without a
-    // target literal release. The ordinary table key already owns its graph.
-    if value.as_inline().is_some() {
-        return Ok((key, value));
-    }
-    let forest =
-        match super::persistent_map_store::PersistentSemanticForest::from_persistent_binding_roots(
-            key.clone(),
-            value.clone(),
-        ) {
-            Ok(forest) => forest,
-            Err(cause) => return Err(PersistentMapMutationError::from_inputs(cause, key, value)),
+) -> Result<PreparedPersistentBindingInputs, PersistentMapMutationError> {
+    if let Err(rejection) = publication.validate_detach_publication() {
+        let cause = match rejection {
+            super::fragment_lifecycle::FragmentBuildRejection::DomainClosed
+            | super::fragment_lifecycle::FragmentBuildRejection::VmTerminal => {
+                PersistentMapRejection::PublicationClosed
+            }
+            _ => PersistentMapRejection::InvalidFragmentProjection,
         };
-    let area =
-        super::persistent_map_store::persistent_literal_area_words(&forest).and_then(|area| {
-            area.map(|words| {
-                usize::try_from(words)
-                    .ok()
-                    .and_then(core::num::NonZeroUsize::new)
-                    .ok_or(PersistentMapRejection::CounterOverflow)
-            })
-            .transpose()
-        });
-    let literal_area_words = match area {
-        Ok(area) => area,
+        return Err(PersistentMapMutationError::from_inputs(cause, key, value));
+    }
+    let copied = match super::region_set::copy_persistent_binding_original_roots(
+        publication,
+        &key,
+        &value,
+    ) {
+        Ok(copied) => copied,
         Err(cause) => return Err(PersistentMapMutationError::from_inputs(cause, key, value)),
     };
-    let literal_forest = literal_area_words.map(|_| Arc::new(forest));
-    let super::persistent_map::PersistentMapPairRoot::Fragment(root) = value.into_map_pair_root()
-    else {
-        unreachable!("the detached binding value is a compound Fragment after admission")
+    let (key, value, mut superseded_inputs) = match copied {
+        Some((next_key, next_value)) => (next_key, next_value, Some((key, value))),
+        None => (key, value, None),
     };
-    let value =
-        PersistentRoot::from_persistent_term_value(root, literal_area_words, literal_forest);
-    debug_assert!(value.has_exclusive_table_value_source());
-    Ok((key, value))
+    // Even an immediate value requires inherited literals in its key to be
+    // copied first. It then needs no value source or process release epoch.
+    if value.as_inline().is_some() {
+        return Ok(PreparedPersistentBindingInputs {
+            key,
+            value,
+            superseded_inputs,
+        });
+    }
+    let (prepared_key, prepared_value) = (key.clone(), value.clone());
+    if superseded_inputs.is_none() {
+        superseded_inputs = Some((key, value));
+    }
+    let result = (|| {
+        let forest =
+            super::persistent_map_store::PersistentSemanticForest::from_persistent_binding_roots(
+                prepared_key.clone(),
+                prepared_value.clone(),
+            )?;
+        let literal_area_words =
+            super::persistent_map_store::persistent_literal_area_words(&forest)?
+                .map(|words| {
+                    usize::try_from(words)
+                        .ok()
+                        .and_then(core::num::NonZeroUsize::new)
+                        .ok_or(PersistentMapRejection::CounterOverflow)
+                })
+                .transpose()?;
+        let literal_forest = literal_area_words.map(|_| Arc::new(forest));
+        let super::persistent_map::PersistentMapPairRoot::Fragment(root) =
+            prepared_value.into_map_pair_root()
+        else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let value =
+            PersistentRoot::from_persistent_term_value(root, literal_area_words, literal_forest);
+        debug_assert!(value.has_exclusive_table_value_source());
+        Ok((prepared_key, value))
+    })();
+    match result {
+        Ok((key, value)) => Ok(PreparedPersistentBindingInputs {
+            key,
+            value,
+            superseded_inputs,
+        }),
+        Err(cause) => {
+            let (key, value) =
+                superseded_inputs.expect("prepared binding keeps its original roles");
+            Err(PersistentMapMutationError::from_inputs(cause, key, value))
+        }
+    }
 }
 
 // A fresh candidate source has never been returned by a lookup or published
@@ -1205,8 +1334,8 @@ fn root_into_owned(root: PersistentRoot) -> OwnedTerm {
 fn mutation_failure(failure: PersistentMapMutationError) -> ResidentPersistentTermMutationFailure {
     let (rejection, key, value) = failure.into_parts();
     ResidentPersistentTermMutationFailure {
-        key: unpublished_input_into_owned(key),
-        value: unpublished_input_into_owned(value),
+        key: root_into_owned(key),
+        value: root_into_owned(value),
         rejection: rejection.into(),
     }
 }
@@ -1217,8 +1346,8 @@ fn cohort_mutation_failure(
 ) -> ResidentPersistentTermCohortMutationFailure {
     let (rejection, key, value) = failure.into_parts();
     cohort_owners_failure(
-        unpublished_input_into_owned(key),
-        unpublished_input_into_owned(value),
+        root_into_owned(key),
+        root_into_owned(value),
         storage,
         rejection.into(),
     )
@@ -1370,7 +1499,10 @@ mod tests {
     #[test]
     fn point_versions_preserve_exact_put_new_and_erase_laws() {
         let vm = VmIdentityDomain::new();
-        let empty = ResidentPersistentTermStoreVersion::new(vm);
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
+        let empty =
+            ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain());
         let inserted = empty
             .put(
                 OwnedTerm::portable_small(7).unwrap(),
@@ -1420,12 +1552,15 @@ mod tests {
     #[test]
     fn put_if_changed_skips_equal_versions_and_replaces_different_values() {
         let vm = VmIdentityDomain::new();
-        let inserted = ResidentPersistentTermStoreVersion::new(vm)
-            .put_if_changed(
-                OwnedTerm::portable_small(7).unwrap(),
-                OwnedTerm::portable_small(9).unwrap(),
-            )
-            .unwrap();
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
+        let inserted =
+            ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
+                .put_if_changed(
+                    OwnedTerm::portable_small(7).unwrap(),
+                    OwnedTerm::portable_small(9).unwrap(),
+                )
+                .unwrap();
         assert_eq!(
             inserted.outcome(),
             ResidentPersistentTermPutNewOutcome::Inserted
@@ -1464,15 +1599,18 @@ mod tests {
 
     fn assert_equal_compound_put_keeps_original(cohort: bool) {
         let vm = VmIdentityDomain::new();
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
         let original = tuple_fixture(vm.clone(), 19);
         let candidate = tuple_fixture(vm.clone(), 19);
         let original_probe = original.backing.clone();
         let candidate_probe = candidate.backing.clone();
-        let one = ResidentPersistentTermStoreVersion::new(vm)
-            .put(OwnedTerm::portable_small(7).unwrap(), original.owned)
-            .unwrap()
-            .into_version()
-            .unwrap();
+        let one =
+            ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
+                .put(OwnedTerm::portable_small(7).unwrap(), original.owned)
+                .unwrap()
+                .into_version()
+                .unwrap();
         let before = one
             .lookup(OwnedTerm::portable_small(7).unwrap())
             .unwrap()
@@ -1532,11 +1670,14 @@ mod tests {
     #[test]
     fn put_if_changed_fault_recovers_exact_candidate_owners_without_publication() {
         let vm = VmIdentityDomain::new();
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
         let key = tuple_fixture(vm.clone(), 17);
         let value = tuple_fixture(vm.clone(), 19);
         let key_probe = key.backing.clone();
         let value_probe = value.backing.clone();
-        let empty = ResidentPersistentTermStoreVersion::new(vm);
+        let empty =
+            ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain());
 
         arm_fault(PersistentMapFault::BeforeKernelMutation);
         let failure = match empty.put_if_changed(key.owned, value.owned) {
@@ -1585,9 +1726,12 @@ mod tests {
     fn literal_area_preserves_original_key_value_sharing() {
         for shared in [true, false] {
             let vm = VmIdentityDomain::new();
+            let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+            let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
             let key = tuple_fixture(vm.clone(), 17);
             let value = tuple_fixture(vm.clone(), 17);
-            let empty = ResidentPersistentTermStoreVersion::new(vm);
+            let empty =
+                ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain());
             let mutation = if shared {
                 let cohort = OwnedTermCohort::new(vec![key.owned.clone(), key.owned]).unwrap();
                 empty
@@ -1616,13 +1760,16 @@ mod tests {
     #[test]
     fn lookup_and_snapshot_keep_value_origin_separate_from_shared_key_backing() {
         let vm = VmIdentityDomain::new();
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
         let fixture = tuple_fixture(vm.clone(), 17);
         let cohort = OwnedTermCohort::new(vec![fixture.owned.clone(), fixture.owned]).unwrap();
-        let version = ResidentPersistentTermStoreVersion::new(vm)
-            .put_cohort(cohort)
-            .unwrap_or_else(|_| panic!("the exact original key/value cohort is admissible"))
-            .into_version()
-            .unwrap();
+        let version =
+            ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
+                .put_cohort(cohort)
+                .unwrap_or_else(|_| panic!("the exact original key/value cohort is admissible"))
+                .into_version()
+                .unwrap();
         let mut snapshot = version.clone().begin_snapshot();
         let ResidentPersistentTermSnapshotStep::Pair {
             key,
@@ -1632,7 +1779,7 @@ mod tests {
         else {
             panic!("the one-entry snapshot must select its original pair")
         };
-        assert!(matches!(key.storage, OwnedTermStorage::FragmentRoot(_)));
+        assert!(matches!(&key.storage, OwnedTermStorage::FragmentRoot(_)));
         let OwnedTermStorage::PersistentTermValue(original) = &value.storage else {
             panic!("the snapshot value must retain the original table source")
         };
@@ -1685,13 +1832,16 @@ mod tests {
     #[test]
     fn retired_publication_identity_does_not_retain_the_original_value() {
         let vm = VmIdentityDomain::new();
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
         let fixture = tuple_fixture(vm.clone(), 17);
         let key = || OwnedTerm::portable_small(1).unwrap();
-        let version = ResidentPersistentTermStoreVersion::new(vm)
-            .put(key(), fixture.owned)
-            .unwrap()
-            .into_version()
-            .unwrap();
+        let version =
+            ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
+                .put(key(), fixture.owned)
+                .unwrap()
+                .into_version()
+                .unwrap();
         let selected = version.lookup(key()).unwrap().unwrap();
         let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
             vec![selected],
@@ -1723,14 +1873,17 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_value_refusal_keeps_its_original_binding_after_table_retirement() {
+    fn closed_destination_refusal_keeps_original_source_roles_after_table_retirement() {
         let vm = VmIdentityDomain::new();
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
         let fixture = tuple_fixture(vm.clone(), 19);
-        let original = ResidentPersistentTermStoreVersion::new(vm.clone())
-            .put(OwnedTerm::portable_small(1).unwrap(), fixture.owned)
-            .unwrap()
-            .into_version()
-            .unwrap();
+        let original =
+            ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
+                .put(OwnedTerm::portable_small(1).unwrap(), fixture.owned)
+                .unwrap()
+                .into_version()
+                .unwrap();
         let borrowed = original
             .lookup(OwnedTerm::portable_small(1).unwrap())
             .unwrap()
@@ -1756,34 +1909,50 @@ mod tests {
         };
         assert_eq!(Arc::strong_count(source), 1);
         assert_eq!(binding.as_ptr(), Arc::as_ptr(source));
-        let empty = ResidentPersistentTermStoreVersion::new(vm);
+        _publication_owner.begin_close();
+        let empty =
+            ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain());
         let failure = match empty.put(OwnedTerm::portable_small(2).unwrap(), borrowed) {
-            Ok(_) => panic!("a borrowed result cannot supply a fresh value binding"),
+            Ok(_) => panic!("a closed destination cannot publish a copied value"),
             Err(failure) => failure,
         };
         let (_, borrowed, rejection) = failure.into_parts();
-        assert_eq!(rejection, ResidentPersistentTermRejection::Invariant);
+        assert_eq!(
+            rejection,
+            ResidentPersistentTermRejection::PublicationClosed
+        );
         assert!(empty.is_empty());
         let OwnedTermStorage::PersistentTermValue(source) = &borrowed.storage else {
             panic!("refusal must retain the exact original source role")
         };
         assert_eq!(binding.as_ptr(), Arc::as_ptr(source));
         let failure = match empty.put(borrowed, OwnedTerm::portable_small(3).unwrap()) {
-            Ok(_) => panic!("a borrowed value cannot become a globally borrowed key"),
+            Ok(_) => panic!("a closed destination cannot publish a copied key"),
             Err(failure) => failure,
         };
         let (borrowed, _, rejection) = failure.into_parts();
-        assert_eq!(rejection, ResidentPersistentTermRejection::Invariant);
+        assert_eq!(
+            rejection,
+            ResidentPersistentTermRejection::PublicationClosed
+        );
         assert!(empty.is_empty());
-        let cohort =
-            OwnedTermCohort::new(vec![OwnedTerm::portable_small(4).unwrap(), borrowed]).unwrap();
+        let storage = vec![OwnedTerm::portable_small(4).unwrap(), borrowed];
+        let original_pointer = storage.as_ptr();
+        let original_capacity = storage.capacity();
+        let cohort = OwnedTermCohort::from_preallocated(storage).unwrap();
         let failure = match empty.put_cohort(cohort) {
-            Ok(_) => panic!("a borrowed result cannot become a fresh binding by changing its role"),
+            Ok(_) => panic!("a closed destination cannot publish a copied cohort"),
             Err(failure) => failure,
         };
         let (cohort, rejection) = failure.into_parts();
-        assert_eq!(rejection, ResidentPersistentTermRejection::Invariant);
-        let borrowed = cohort.into_terms().nth(1).unwrap();
+        assert_eq!(
+            rejection,
+            ResidentPersistentTermRejection::PublicationClosed
+        );
+        let storage = cohort.into_exact_terms();
+        assert_eq!(storage.as_ptr(), original_pointer);
+        assert_eq!(storage.capacity(), original_capacity);
+        let borrowed = storage.into_iter().nth(1).unwrap();
         let OwnedTermStorage::PersistentTermValue(source) = &borrowed.storage else {
             panic!("cohort refusal must preserve its original value source")
         };
@@ -1794,19 +1963,155 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_raw_same_backing_inputs_still_refuse_before_normalization() {
+        let vm = VmIdentityDomain::new();
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (owner, _lease) = runtime.claim_term_domain_owner().unwrap();
+        let fixture = tuple_fixture(vm, 17);
+        let peer = fixture.owned.clone();
+        let empty = ResidentPersistentTermStoreVersion::new(owner.fragment_publication_domain());
+        let failure = empty
+            .put(fixture.owned, peer)
+            .err()
+            .expect("raw independent roles share a backing");
+        let (key, value, rejection) = failure.into_parts();
+        assert_eq!(rejection, ResidentPersistentTermRejection::Invariant);
+        assert!(key.has_same_retained_root(&value));
+        assert!(matches!(&key.storage, OwnedTermStorage::FragmentRoot(_)));
+        assert!(matches!(&value.storage, OwnedTermStorage::FragmentRoot(_)));
+        assert!(empty.is_empty());
+        assert!(fixture.backing.upgrade().is_some());
+        drop((key, value));
+        assert!(fixture.backing.upgrade().is_none());
+    }
+
+    #[test]
+    fn shared_source_inputs_copy_into_an_open_destination_after_source_close() {
+        let vm = VmIdentityDomain::new();
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (destination_owner, _lease) = runtime.claim_term_domain_owner().unwrap();
+        let fixture = tuple_fixture(vm, 19);
+        let original = ResidentPersistentTermStoreVersion::new(fixture.fragment_domain.clone())
+            .put(OwnedTerm::portable_small(1).unwrap(), fixture.owned)
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let borrowed = original
+            .lookup(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .unwrap();
+        let peer = original
+            .lookup(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .unwrap();
+        let OwnedTermStorage::PersistentTermValue(source) = &borrowed.storage else {
+            panic!("actual lookup source");
+        };
+        let binding = Arc::downgrade(source);
+        assert!(Arc::strong_count(source) > 1);
+        let mut same = original
+            .put(OwnedTerm::portable_small(1).unwrap(), peer)
+            .unwrap();
+        let unused = same.take_unused_inputs().collect::<Vec<_>>();
+        assert_eq!(unused.len(), 2);
+        let OwnedTermStorage::PersistentTermValue(source) = &unused[1].storage else {
+            panic!("no-op returns its source role");
+        };
+        assert_eq!(binding.as_ptr(), Arc::as_ptr(source));
+        assert!(same.into_version().is_none());
+        drop(unused);
+        fixture._fragment_owner.close();
+        let empty = ResidentPersistentTermStoreVersion::new(
+            destination_owner.fragment_publication_domain(),
+        );
+        let copied = empty
+            .put(OwnedTerm::portable_small(2).unwrap(), borrowed.clone())
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let selected = copied
+            .lookup(OwnedTerm::portable_small(2).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!borrowed.has_same_retained_root(&selected));
+        assert_eq!(
+            copied
+                .store
+                .persistent_term_value_equals(
+                    &PersistentRoot::inline(
+                        super::super::persistent_map::PortableImmediate::small(2).unwrap()
+                    ),
+                    &borrowed.clone_persistent_root_for_semantics(),
+                )
+                .unwrap(),
+            Some(true)
+        );
+        // The key must copy even though its value bypasses value-source creation.
+        let keyed = empty
+            .put(borrowed.clone(), OwnedTerm::portable_small(3).unwrap())
+            .unwrap()
+            .into_version()
+            .unwrap();
+        assert_eq!(
+            keyed
+                .lookup(borrowed.clone())
+                .unwrap()
+                .unwrap()
+                .as_portable_small(),
+            Some(3)
+        );
+        let keys = keyed.snapshot().unwrap();
+        assert!(!keys[0].0.has_same_retained_root(&borrowed));
+        let (_, release) = keyed.erase(borrowed.clone()).unwrap().into_parts();
+        assert!(release.is_none());
+        let cohort = OwnedTermCohort::new(vec![
+            OwnedTerm::portable_small(4).unwrap(),
+            borrowed.clone(),
+        ])
+        .unwrap();
+        let copied_cohort = empty
+            .put_cohort(cohort)
+            .unwrap_or_else(|_| panic!("qualified source cohort copies"))
+            .into_version()
+            .unwrap();
+        let cohort_value = copied_cohort
+            .lookup(OwnedTerm::portable_small(4).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!cohort_value.has_same_retained_root(&borrowed));
+        drop((original, borrowed));
+        assert!(binding.upgrade().is_none());
+        assert!(
+            fixture.backing.upgrade().is_none(),
+            "copied bindings retain no previous source forest"
+        );
+        assert!(
+            selected
+                .clone_persistent_root_for_semantics()
+                .fragment_root()
+                .unwrap()
+                .resolve()
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn compound_owners_retire_only_after_every_store_version_retires() {
         let vm = VmIdentityDomain::new();
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
         let key = tuple_fixture(vm.clone(), 17);
         let value = tuple_fixture(vm.clone(), 19);
         let key_probe = key.backing.clone();
         let value_probe = value.backing.clone();
         let key_domain = key.fragment_domain.clone();
         let value_domain = value.fragment_domain.clone();
-        let inserted = ResidentPersistentTermStoreVersion::new(vm)
-            .put(key.owned, value.owned)
-            .unwrap()
-            .into_version()
-            .unwrap();
+        let inserted =
+            ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
+                .put(key.owned, value.owned)
+                .unwrap()
+                .into_version()
+                .unwrap();
         drop((
             key._manifest_owner,
             key._manifest_domain,

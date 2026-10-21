@@ -2950,7 +2950,7 @@ fn measure_collection_lease_census() {
     let version = if versions == 2 {
         Some(Arc::new(
             store
-                .persistent_term_put(
+                .put_independent(
                     persistent_small(i64::try_from(entries).unwrap()),
                     make_value(),
                 )
@@ -4201,7 +4201,7 @@ fn b5_borrowed_original_detach_keeps_provenance_and_occurrence_aliases() {
         assert_eq!(source.is_literal(&traversal.nodes[0]).unwrap(), literal);
         let detached = seal_region_set_detach_borrowed_source(
             source,
-            &domain.lease,
+            RegionSetDetachPublication::Resident(&domain.lease),
             roots.iter().copied(),
             traversal,
             RegionSetFragmentDetachFaultSelector::default(),

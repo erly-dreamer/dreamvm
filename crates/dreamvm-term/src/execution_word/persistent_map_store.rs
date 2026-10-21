@@ -125,6 +125,7 @@ impl FixedMapKeyState {
 pub(super) enum PersistentMapRejection {
     ForeignStoreScope,
     ForeignRoot,
+    PublicationClosed,
     ExternalIdentityProvenance,
     InvalidFragmentRoot,
     InvalidFragmentProjection,
@@ -180,6 +181,9 @@ impl fmt::Display for PersistentMapRejection {
                 formatter.write_str("persistent map scope belongs to another VM")
             }
             Self::ForeignRoot => formatter.write_str("persistent root belongs to another VM"),
+            Self::PublicationClosed => {
+                formatter.write_str("persistent binding publication is closed")
+            }
             Self::ExternalIdentityProvenance => {
                 formatter.write_str("persistent MagicRef carries external identity provenance")
             }
@@ -11918,22 +11922,41 @@ enum PutPolicy {
 }
 
 #[derive(Clone, Copy)]
-enum PersistentMapPointOwnership {
+enum PersistentMapPointOwnership<'publication> {
     Independent,
-    PersistentTermIndependent,
+    PersistentTermIndependent {
+        publication: &'publication crate::FragmentVmDomain,
+    },
     PersistentTermCohort {
+        publication: &'publication crate::FragmentVmDomain,
         identity: Option<UniqueFragmentIdentity>,
         fragment_root_count: usize,
     },
 }
 
-fn persistent_term_cohort_policy(
+impl PersistentMapPointOwnership<'_> {
+    fn ensure_independent_input(self, root: &PersistentRoot) -> Result<(), PersistentMapRejection> {
+        if matches!(self, Self::PersistentTermIndependent { .. })
+            && root.persistent_term_source().is_some()
+        {
+            // A validated immutable binding is copied before any new Entry.
+            return Ok(());
+        }
+        ensure_exclusive(root)
+    }
+}
+
+fn persistent_term_cohort_policy<'publication>(
     key: &PersistentRoot,
     value: &PersistentRoot,
-) -> Result<PersistentMapPointOwnership, PersistentMapRejection> {
+    publication: &'publication crate::FragmentVmDomain,
+) -> Result<PersistentMapPointOwnership<'publication>, PersistentMapRejection> {
     let mut identity = None;
     let mut fragment_root_count = 0usize;
     for root in [key, value] {
+        if root.persistent_term_source().is_some() {
+            continue;
+        }
         let Some(root_identity) = root.fragment_storage_identity() else {
             continue;
         };
@@ -11946,6 +11969,7 @@ fn persistent_term_cohort_policy(
             .ok_or(PersistentMapRejection::CounterOverflow)?;
     }
     Ok(PersistentMapPointOwnership::PersistentTermCohort {
+        publication,
         identity,
         fragment_root_count,
     })
@@ -11958,6 +11982,9 @@ fn ensure_persistent_term_cohort_retention(
     fragment_root_count: usize,
 ) -> Result<(), PersistentMapRejection> {
     for root in [key, value] {
+        if root.persistent_term_source().is_some() {
+            continue;
+        }
         if !root.has_exclusive_table_value_source() {
             return Err(PersistentMapRejection::AliasedIndependentCohorts);
         }
@@ -12093,13 +12120,35 @@ impl PersistentMapMaterializationReport {
         reason = "evidence fields are read by tests; production consumers read only the outcome"
     )
 )]
-struct PersistentMapMutation {
+#[doc(hidden)]
+pub struct PersistentMapMutation {
     store: PersistentMapStore,
     report: PersistentMapOperationReport,
     previous: Option<Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>>,
     removed: Option<Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>>,
     unused: Option<(PersistentRoot, PersistentRoot)>,
     unused_key: Option<PersistentRoot>,
+    superseded_inputs: Option<(PersistentRoot, PersistentRoot)>,
+}
+
+impl PersistentMapMutation {
+    /// Withdraw the prepared successor and unused candidate roles.
+    /// The publication owner retires previous storage and unused roles only
+    /// after releasing its mutation lock.
+    #[must_use]
+    pub fn into_point_parts(
+        self,
+    ) -> (
+        PersistentMapStore,
+        Option<(PersistentRoot, PersistentRoot)>,
+        Option<PersistentRoot>,
+    ) {
+        assert!(
+            self.superseded_inputs.is_none(),
+            "generic preparation carries no pterm source handoff"
+        );
+        (self.store, self.unused, self.unused_key)
+    }
 }
 
 #[derive(Debug)]
@@ -17994,7 +18043,8 @@ fn persistent_map_snapshot_import(
 
 /// One private immutable HAMT over closed same-VM persistent roots.
 #[cfg_attr(test, derive(Clone))]
-pub(super) struct PersistentMapStore {
+#[doc(hidden)]
+pub struct PersistentMapStore {
     vm: VmIdentityDomain,
     map: OtpHamtMap<PersistentRoot, PersistentRoot>,
     order_lineage: PersistentMapOrderLineage,
@@ -18149,7 +18199,10 @@ impl PersistentMapStore {
         self.map.physical_events()
     }
 
-    pub(super) fn persistent_term_new(vm: VmIdentityDomain) -> Self {
+    /// Create the existing dynamic HAMT authority in one VM identity domain.
+    /// This grants no persistent-term publication capability.
+    #[must_use]
+    pub fn new_dynamic(vm: VmIdentityDomain) -> Self {
         Self::new_hamt_dynamic(vm)
     }
 
@@ -18187,7 +18240,33 @@ impl PersistentMapStore {
         }
     }
 
-    pub(super) fn persistent_term_lookup(
+    /// Borrow an exact key. Outer `None` means preparation was refused;
+    /// `Some(None)` means the key is absent.
+    pub fn lookup_root(&self, key: &PersistentRoot) -> Option<Option<PersistentRoot>> {
+        self.lookup_root_checked(key).ok()
+    }
+
+    /// Prepare an independently owned point insertion before publication.
+    /// Refusal returns both candidate roles unchanged.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains both original candidate owners"
+    )]
+    pub fn prepare_independent_put(
+        &self,
+        key: PersistentRoot,
+        value: PersistentRoot,
+    ) -> Result<PersistentMapMutation, (PersistentRoot, PersistentRoot)> {
+        self.scope(&self.vm)
+            .expect("a Store accepts its own identity domain")
+            .put(key, value)
+            .map_err(|failure| {
+                let (_, key, value) = failure.into_parts();
+                (key, value)
+            })
+    }
+
+    pub(super) fn lookup_root_checked(
         &self,
         key: &PersistentRoot,
     ) -> Result<Option<PersistentRoot>, PersistentMapRejection> {
@@ -18243,8 +18322,9 @@ impl PersistentMapStore {
         &self,
         key: &PersistentRoot,
         value: &PersistentRoot,
+        publication: &crate::FragmentVmDomain,
     ) -> Result<Option<bool>, PersistentMapRejection> {
-        persistent_term_cohort_policy(key, value)?;
+        persistent_term_cohort_policy(key, value, publication)?;
         self.persistent_term_value_equals(key, value)
     }
 
@@ -18252,7 +18332,7 @@ impl PersistentMapStore {
         clippy::result_large_err,
         reason = "rejection retains both unchanged candidate owners without allocation"
     )]
-    pub(super) fn persistent_term_put(
+    pub(super) fn put_independent(
         &self,
         key: PersistentRoot,
         value: PersistentRoot,
@@ -18274,10 +18354,14 @@ impl PersistentMapStore {
         &self,
         key: PersistentRoot,
         value: PersistentRoot,
+        publication: &crate::FragmentVmDomain,
     ) -> Result<
         (
             Self,
             Option<super::persistent_term_store::ResidentPersistentTermRelease>,
+            Option<(PersistentRoot, PersistentRoot)>,
+            Option<PersistentRoot>,
+            Option<(PersistentRoot, PersistentRoot)>,
         ),
         PersistentMapMutationError,
     > {
@@ -18287,13 +18371,19 @@ impl PersistentMapStore {
                 key,
                 value,
                 PutPolicy::LastWins,
-                PersistentMapPointOwnership::PersistentTermIndependent,
+                PersistentMapPointOwnership::PersistentTermIndependent { publication },
             )
             .map(|mutation| {
                 let release = mutation.previous.and_then(
                     super::persistent_term_store::ResidentPersistentTermRelease::from_entry,
                 );
-                (mutation.store, release)
+                (
+                    mutation.store,
+                    release,
+                    mutation.unused,
+                    mutation.unused_key,
+                    mutation.superseded_inputs,
+                )
             })
     }
 
@@ -18305,14 +18395,18 @@ impl PersistentMapStore {
         &self,
         key: PersistentRoot,
         value: PersistentRoot,
+        publication: &crate::FragmentVmDomain,
     ) -> Result<
         (
             Self,
             Option<super::persistent_term_store::ResidentPersistentTermRelease>,
+            Option<(PersistentRoot, PersistentRoot)>,
+            Option<PersistentRoot>,
+            Option<(PersistentRoot, PersistentRoot)>,
         ),
         PersistentMapMutationError,
     > {
-        let ownership = match persistent_term_cohort_policy(&key, &value) {
+        let ownership = match persistent_term_cohort_policy(&key, &value, publication) {
             Ok(ownership) => ownership,
             Err(cause) => return Err(PersistentMapMutationError { cause, key, value }),
         };
@@ -18323,7 +18417,13 @@ impl PersistentMapStore {
                 let release = mutation.previous.and_then(
                     super::persistent_term_store::ResidentPersistentTermRelease::from_entry,
                 );
-                (mutation.store, release)
+                (
+                    mutation.store,
+                    release,
+                    mutation.unused,
+                    mutation.unused_key,
+                    mutation.superseded_inputs,
+                )
             })
     }
 
@@ -19889,7 +19989,7 @@ impl PersistentMapScope<'_, '_> {
         key: PersistentRoot,
         value: PersistentRoot,
         policy: PutPolicy,
-        ownership: PersistentMapPointOwnership,
+        ownership: PersistentMapPointOwnership<'_>,
     ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
         let mut workspace = PersistentSemanticWorkspace::default();
         let preflight = (|| {
@@ -19936,8 +20036,13 @@ impl PersistentMapScope<'_, '_> {
             if matches!(
                 ownership,
                 PersistentMapPointOwnership::Independent
-                    | PersistentMapPointOwnership::PersistentTermIndependent
+                    | PersistentMapPointOwnership::PersistentTermIndependent { .. }
             ) && key.shares_fragment_backing_with(&value)
+                && !(matches!(
+                    ownership,
+                    PersistentMapPointOwnership::PersistentTermIndependent { .. }
+                ) && (key.persistent_term_source().is_some()
+                    || value.persistent_term_source().is_some()))
             {
                 return Err(PersistentMapRejection::AliasedIndependentCohorts);
             }
@@ -19947,26 +20052,26 @@ impl PersistentMapScope<'_, '_> {
                         if matches!(
                             ownership,
                             PersistentMapPointOwnership::Independent
-                                | PersistentMapPointOwnership::PersistentTermIndependent
+                                | PersistentMapPointOwnership::PersistentTermIndependent { .. }
                         ) {
-                            ensure_exclusive(&value)?;
+                            ownership.ensure_independent_input(&value)?;
                         }
                         Some(stored.key().clone())
                     } else {
                         if matches!(
                             ownership,
                             PersistentMapPointOwnership::Independent
-                                | PersistentMapPointOwnership::PersistentTermIndependent
+                                | PersistentMapPointOwnership::PersistentTermIndependent { .. }
                         ) && !stored.key().same_storage(&key)
                         {
-                            ensure_exclusive(&key)?;
+                            ownership.ensure_independent_input(&key)?;
                         }
                         if matches!(
                             ownership,
                             PersistentMapPointOwnership::Independent
-                                | PersistentMapPointOwnership::PersistentTermIndependent
+                                | PersistentMapPointOwnership::PersistentTermIndependent { .. }
                         ) {
-                            ensure_exclusive(&value)?;
+                            ownership.ensure_independent_input(&value)?;
                         }
                         None
                     }
@@ -19975,10 +20080,10 @@ impl PersistentMapScope<'_, '_> {
                     if matches!(
                         ownership,
                         PersistentMapPointOwnership::Independent
-                            | PersistentMapPointOwnership::PersistentTermIndependent
+                            | PersistentMapPointOwnership::PersistentTermIndependent { .. }
                     ) {
-                        ensure_exclusive(&key)?;
-                        ensure_exclusive(&value)?;
+                        ownership.ensure_independent_input(&key)?;
+                        ownership.ensure_independent_input(&value)?;
                     }
                     None
                 }
@@ -19988,6 +20093,7 @@ impl PersistentMapScope<'_, '_> {
             if let PersistentMapPointOwnership::PersistentTermCohort {
                 identity,
                 fragment_root_count,
+                ..
             } = ownership
             {
                 ensure_persistent_term_cohort_retention(
@@ -20027,19 +20133,35 @@ impl PersistentMapScope<'_, '_> {
                 removed: None,
                 unused: Some((key, value)),
                 unused_key: None,
+                superseded_inputs: None,
             });
         }
         #[cfg(test)]
         if let Err(cause) = inject_fault(PersistentMapFault::BeforeKernelMutation) {
             return Err(PersistentMapMutationError { cause, key, value });
         }
-        let (key, value) = match ownership {
-            PersistentMapPointOwnership::Independent => (key, value),
-            PersistentMapPointOwnership::PersistentTermIndependent
-            | PersistentMapPointOwnership::PersistentTermCohort { .. } => {
-                super::persistent_term_store::prepare_persistent_binding_inputs(key, value)?
+        let prepared = match ownership {
+            PersistentMapPointOwnership::Independent => {
+                super::persistent_term_store::PreparedPersistentBindingInputs {
+                    key,
+                    value,
+                    superseded_inputs: None,
+                }
+            }
+            PersistentMapPointOwnership::PersistentTermIndependent { publication }
+            | PersistentMapPointOwnership::PersistentTermCohort { publication, .. } => {
+                super::persistent_term_store::prepare_persistent_binding_inputs(
+                    publication,
+                    key,
+                    value,
+                )?
             }
         };
+        let super::persistent_term_store::PreparedPersistentBindingInputs {
+            key,
+            value,
+            mut superseded_inputs,
+        } = prepared;
         let insert_policy = match policy {
             PutPolicy::LastWins => InsertPolicy::Put,
             PutPolicy::RejectDuplicate => InsertPolicy::RejectExisting,
@@ -20063,9 +20185,11 @@ impl PersistentMapScope<'_, '_> {
             )
             .map_err(|error| {
                 let (cause, key, value) = error.into_parts();
+                let failed_key = unused_key.take().unwrap_or(key);
+                let (key, value) = superseded_inputs.take().unwrap_or((failed_key, value));
                 PersistentMapMutationError {
                     cause: map_hamt_error(cause),
-                    key: unused_key.take().unwrap_or(key),
+                    key,
                     value,
                 }
             })?;
@@ -20092,6 +20216,7 @@ impl PersistentMapScope<'_, '_> {
             removed: None,
             unused: parts.unused,
             unused_key,
+            superseded_inputs,
         })
     }
 
@@ -20145,6 +20270,7 @@ impl PersistentMapScope<'_, '_> {
             removed: removal.removed,
             unused: None,
             unused_key: None,
+            superseded_inputs: None,
         })
     }
 

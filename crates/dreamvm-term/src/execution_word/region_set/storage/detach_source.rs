@@ -797,3 +797,69 @@ impl RegionSetDetachSource<'_, '_> {
         Ok(Some((id, entry)))
     }
 }
+
+/// Borrow the existing destination publication authority. This retains no
+/// scheduler lease or independent shutdown owner.
+#[derive(Clone, Copy)]
+pub(super) enum RegionSetDetachPublication<'publication> {
+    Resident(&'publication SchedulerTermLease),
+    Original(&'publication crate::FragmentVmDomain),
+}
+
+impl RegionSetDetachPublication<'_> {
+    pub(super) fn vm(self) -> VmIdentityDomain {
+        match self {
+            Self::Resident(lease) => lease.vm_identity_domain(),
+            Self::Original(domain) => domain.vm_identity_domain(),
+        }
+    }
+
+    pub(super) fn seal(
+        self,
+        proof: crate::ValidatedFragmentStorageProof,
+        entries: crate::execution_word::structural_fragment::FragmentBox<
+            RegionSetDetachBinaryManifestEntry,
+        >,
+        faults: RegionSetFragmentDetachFaultSelector,
+    ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        #[cfg(not(test))]
+        let _ = faults;
+        #[cfg(test)]
+        if faults.matches(RegionSetFragmentDetachFaultPoint::LifecycleManifestAllocation) {
+            return match self {
+                Self::Resident(lease) => {
+                    lease.seal_region_set_detach_manifest_fault(proof, entries)
+                }
+                Self::Original(domain) => {
+                    domain.seal_region_set_detach_manifest_fault(proof, entries)
+                }
+            };
+        }
+        #[cfg(test)]
+        if faults.matches(RegionSetFragmentDetachFaultPoint::LifecycleAfterJoin) {
+            return match self {
+                Self::Resident(lease) => {
+                    lease.seal_region_set_detach_after_join_fault(proof, entries)
+                }
+                Self::Original(domain) => {
+                    domain.seal_region_set_detach_after_join_fault(proof, entries)
+                }
+            };
+        }
+        #[cfg(test)]
+        if faults.matches(RegionSetFragmentDetachFaultPoint::LifecycleSealPublication) {
+            return match self {
+                Self::Resident(lease) => {
+                    lease.seal_region_set_detach_publication_fault(proof, entries)
+                }
+                Self::Original(domain) => {
+                    domain.seal_region_set_detach_publication_fault(proof, entries)
+                }
+            };
+        }
+        match self {
+            Self::Resident(lease) => lease.seal_region_set_detach(proof, entries),
+            Self::Original(domain) => domain.seal_region_set_detach(proof, entries),
+        }
+    }
+}

@@ -32,8 +32,20 @@ traversal preserves runtime aliases but copies each module or global literal
 occurrence flat, including its binary headers.
 New binding provenance supersedes inherited origins. Equal puts retain the
 original binding and source. Rust mutation entry points retain their
-independent-input contract; a borrowed read capability is not a new key or
-value owner merely because other snapshots have dropped.
+independent-input contract for ordinary raw Fragment roots. Actual immutable
+persistent-value sources are copy-qualified inputs, even while their original
+binding remains shared. They pass through the same pair copier before a new
+Entry can retain them; neither source reference counts nor snapshot retirement
+confer independent ownership.
+
+The table and each immutable version retain the caller's actual
+`FragmentVmDomain` publication capability. Runtime construction obtains it
+from the existing Term owner. Standalone construction accepts that capability
+explicitly; VM identity alone cannot authorize new Fragment publication.
+Neither table versions nor copies retain a scheduler lease. Closing the
+original owner closes writes, including versions prepared by `erase_all`,
+without invalidating retained source reads. A closed source domain can be
+copied into an open destination in the same VM.
 
 Each compound table value retains its actual Fragment in one binding owner.
 Versions share this owner, rather than infer semantic identity from a shared

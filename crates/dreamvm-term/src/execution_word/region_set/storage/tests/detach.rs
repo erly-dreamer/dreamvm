@@ -210,11 +210,12 @@ fn persistent_literal_detach_rejects_flat_dag_overflow_before_expansion() {
         crate::execution_word::persistent_map_store::persistent_literal_area_words(&forest)
             .expect("the compact DAG has a bounded sharing-preserving original area");
     }
-    let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
-        .put(OwnedTerm::portable_small(1).unwrap(), value)
-        .unwrap()
-        .into_version()
-        .unwrap();
+    let version =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(OwnedTerm::portable_small(1).unwrap(), value)
+            .unwrap()
+            .into_version()
+            .unwrap();
     let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
         vec![
             version

@@ -1813,6 +1813,74 @@ const _: () = assert!(
 pub struct FragmentVmDomain(Arc<FragmentDomainState>);
 
 impl FragmentVmDomain {
+    /// Identity of the VM whose actual publication authority this retains.
+    #[must_use]
+    pub fn vm_identity_domain(&self) -> VmIdentityDomain {
+        self.0.vm.clone()
+    }
+
+    pub(super) fn validate_detach_publication(&self) -> Result<(), FragmentBuildRejection> {
+        let admission_open = self
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*admission_open {
+            return Err(FragmentBuildRejection::DomainClosed);
+        }
+        if !self.0.vm.accepts_fragment_publication() {
+            return Err(FragmentBuildRejection::VmTerminal);
+        }
+        Ok(())
+    }
+
+    pub(super) fn seal_region_set_detach(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        entries: impl Into<super::structural_fragment::FragmentBox<RegionSetDetachBinaryManifestEntry>>,
+    ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        self.validate_detach_publication()?;
+        let manifest = self.region_set_detach_manifest(entries)?;
+        self.begin_local(proof, manifest)?.seal()
+    }
+
+    #[cfg(test)]
+    pub(super) fn seal_region_set_detach_manifest_fault(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        entries: impl Into<super::structural_fragment::FragmentBox<RegionSetDetachBinaryManifestEntry>>,
+    ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        self.validate_detach_publication()?;
+        drop(proof);
+        drop(entries);
+        Err(FragmentBuildRejection::ManifestStorage)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seal_region_set_detach_after_join_fault(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        entries: impl Into<super::structural_fragment::FragmentBox<RegionSetDetachBinaryManifestEntry>>,
+    ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        self.validate_detach_publication()?;
+        let manifest = self.region_set_detach_manifest(entries)?;
+        let building = self.begin_local(proof, manifest)?;
+        building.retire();
+        Err(FragmentBuildRejection::DomainClosed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seal_region_set_detach_publication_fault(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        entries: impl Into<super::structural_fragment::FragmentBox<RegionSetDetachBinaryManifestEntry>>,
+    ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        self.validate_detach_publication()?;
+        let manifest = self.region_set_detach_manifest(entries)?;
+        self.begin_local(proof, manifest)?
+            .seal_region_set_detach_with_fault()
+    }
+
     /// Mint the exact empty manifest required by admitted local storage.
     ///
     /// # Errors

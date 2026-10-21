@@ -1356,7 +1356,7 @@ fn shared_persistent_value_source_refuses_independent_admission() {
     assert!(value.same_storage(&retained));
     assert_eq!(value.fragment_backing_strong_count(), Some(1));
 
-    let original = PersistentMapStore::persistent_term_new(domains.vm.clone());
+    let original = PersistentMapStore::new_dynamic(domains.vm.clone());
     let failure = match original.scope(&domains.vm).unwrap().put(small(1), value) {
         Err(failure) => failure,
         Ok(_) => panic!("an outer source alias cannot authorize independent admission"),

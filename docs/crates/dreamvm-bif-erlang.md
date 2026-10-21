@@ -14,6 +14,10 @@ The original VM cookie store distinguishes an unseeded default from an
 explicitly empty cookie atom. Live `get_cookie/0,1` and `set_cookie/1,2`
 preserve empty values; pre-distribution reads retain `nocookie`. Default and
 per-node values flow to outgoing handshakes without empty-string sentinels.
+Per-node overrides use the existing generic dynamic Store with original atom
+roots. Cookie writes prepare the successor, prepare the BIF result, publish,
+then unlock before retiring the previous Store and unused input roles. They
+require no persistent-term literal publication capability.
 
 Selected `erts_internal:process_flag/3` admits only the shared OTP
 `save_calls` operation. The self path uses the existing current-process

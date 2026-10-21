@@ -7658,7 +7658,7 @@ fn native_literal_release_without_references_finishes_without_collection() {
     });
     let key = || OwnedTerm::portable_small(1).unwrap();
     let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(
-        kernel.state.identity_domain().clone(),
+        term_lease.fragment_publication_domain(),
     )
     .put(key(), value)
     .unwrap()
@@ -7766,7 +7766,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         });
         let key = || OwnedTerm::portable_small(1).unwrap();
         let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(
-            kernel.state.identity_domain().clone(),
+            term_lease.fragment_publication_domain(),
         )
         .put(key(), value)
         .unwrap()
@@ -11719,7 +11719,7 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
         });
         let key = || OwnedTerm::portable_small(1).unwrap();
         let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(
-            kernel.state.identity_domain().clone(),
+            term_lease.fragment_publication_domain(),
         )
         .put(key(), value)
         .unwrap()

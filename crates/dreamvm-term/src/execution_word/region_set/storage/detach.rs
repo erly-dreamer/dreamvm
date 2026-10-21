@@ -1198,7 +1198,7 @@ pub(super) fn advance_detach_hybrid_materializer(
             .value
             .take()
             .expect("the ready association value was prevalidated above");
-        match current.store.persistent_term_put(key, value) {
+        match current.store.put_independent(key, value) {
             Ok((store, true)) => current.store = store,
             Ok((_, false)) => {
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);

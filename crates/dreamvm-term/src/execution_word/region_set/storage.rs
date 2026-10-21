@@ -48,7 +48,7 @@ pub use term_build::{
 mod collection;
 mod detach;
 mod detach_source;
-use detach_source::{RegionSetDetachSelection, RegionSetDetachSource};
+use detach_source::{RegionSetDetachPublication, RegionSetDetachSelection, RegionSetDetachSource};
 mod etf_read;
 mod exact_equality;
 pub use etf_read::{
@@ -19472,7 +19472,8 @@ fn trace_region_set_detach_source(
     let mut work_peak_len = work.len();
     let mut nodes = BuildVec::<RegionSetDetachNode>::new_in(allocator.clone());
     let mut edges = BuildVec::<BuildVec<usize>>::new_in(allocator.clone());
-    let mut index = DetachMap::with_hasher_in(Default::default(), allocator.clone());
+    let mut index: DetachMap<RegionSetDetachCoordinate, usize> =
+        DetachMap::with_hasher_in(Default::default(), allocator.clone());
     let mut binary_carriers = DetachMap::with_hasher_in(Default::default(), allocator.clone());
     let mut manifest_lease_count = 0_usize;
     let mut next_word_offset = 0_usize;
@@ -20087,7 +20088,7 @@ fn seal_region_set_detach_source(
 ) -> Result<RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection> {
     seal_region_set_detach_borrowed_source(
         RegionSetDetachSource::Resident(source),
-        lease,
+        RegionSetDetachPublication::Resident(lease),
         roots
             .iter()
             .copied()
@@ -20099,7 +20100,7 @@ fn seal_region_set_detach_source(
 
 fn seal_region_set_detach_borrowed_source(
     source_view: RegionSetDetachSource<'_, '_>,
-    lease: &SchedulerTermLease,
+    publication: RegionSetDetachPublication<'_>,
     roots: impl ExactSizeIterator<Item = RegionSetDetachSelection> + Clone,
     mut traversal: RegionSetDetachTraversal,
     faults: RegionSetFragmentDetachFaultSelector,
@@ -20166,7 +20167,7 @@ fn seal_region_set_detach_borrowed_source(
         .checked_mul(size_of::<DetachedModuleLiteralOrigin>())
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
     let literal_origin_metadata_requested_allocations = usize::from(origin_count != 0);
-    let vm = lease.vm_identity_domain();
+    let vm = publication.vm();
     for (node_ordinal, node) in nodes.iter().enumerate().filter(|_| !copy_literals) {
         let source = resident.ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
         let entry = if nodes.len() == 1 {
@@ -20275,7 +20276,6 @@ fn seal_region_set_detach_borrowed_source(
                     .decode()
                     .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
                 {
-                    use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
                     let (projection, actual_key) = source
                         .literal_binary_projection(reference)
                         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
@@ -21487,19 +21487,7 @@ fn seal_region_set_detach_borrowed_source(
     let retained_structural_requested_allocations = proof
         .retained_requested_allocations()
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-    #[cfg(test)]
-    let fragment = if faults.matches(RegionSetFragmentDetachFaultPoint::LifecycleManifestAllocation)
-    {
-        lease.seal_region_set_detach_manifest_fault(proof, manifest_entries)
-    } else if faults.matches(RegionSetFragmentDetachFaultPoint::LifecycleAfterJoin) {
-        lease.seal_region_set_detach_after_join_fault(proof, manifest_entries)
-    } else if faults.matches(RegionSetFragmentDetachFaultPoint::LifecycleSealPublication) {
-        lease.seal_region_set_detach_publication_fault(proof, manifest_entries)
-    } else {
-        lease.seal_region_set_detach(proof, manifest_entries)
-    };
-    #[cfg(not(test))]
-    let fragment = lease.seal_region_set_detach(proof, manifest_entries);
+    let fragment = publication.seal(proof, manifest_entries, faults);
     let mut fragment = fragment.map_err(RegionSetFragmentDetachRejection::Fragment)?;
     fragment
         .install_detached_module_literal_origins(literal_origins)
@@ -21536,6 +21524,114 @@ fn seal_region_set_detach_borrowed_source(
             retained_manifest_binary_bytes,
         },
     })
+}
+
+/// Normalize actual inherited literals through the same pair detach transaction.
+/// The caller keeps both original roles until its final kernel handoff settles.
+pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
+    publication: &crate::FragmentVmDomain,
+    key: &PersistentRoot,
+    value: &PersistentRoot,
+) -> Result<Option<(PersistentRoot, PersistentRoot)>, PersistentMapRejection> {
+    if key.as_inline().is_some() && value.as_inline().is_some() {
+        return Ok(None);
+    }
+    let forest =
+        PersistentSemanticForest::from_persistent_binding_roots(key.clone(), value.clone())?;
+    let source = RegionSetDetachSource::Original(&forest);
+    let faults = RegionSetFragmentDetachFaultSelector::default();
+    let mut roots = BuildVec::new_in(capture_allocator());
+    roots
+        .try_reserve_exact(2)
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "persistent binding copy roots",
+        })?;
+    let mut roles = [None; 2];
+    for (role, root) in [key, value].into_iter().enumerate() {
+        if root.as_inline().is_some() {
+            continue;
+        }
+        let selection = source
+            .original_projection(forest.literal_root_projection(role)?)
+            .map_err(map_persistent_binding_copy_rejection)?;
+        roles[role] = Some(roots.len());
+        roots.push(selection);
+    }
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let traversal = trace_region_set_detach_source(
+        capture_allocator(),
+        source,
+        roots.iter().copied(),
+        faults,
+        true,
+        None,
+    )
+    .map_err(map_persistent_binding_copy_rejection)?;
+    let mut has_literal = false;
+    for node in &traversal.nodes {
+        has_literal |= source
+            .is_literal(node)
+            .map_err(map_persistent_binding_copy_rejection)?;
+    }
+    if !has_literal {
+        return Ok(None);
+    }
+    let detached = seal_region_set_detach_borrowed_source(
+        source,
+        RegionSetDetachPublication::Original(publication),
+        roots.iter().copied(),
+        traversal,
+        faults,
+    )
+    .map_err(map_persistent_binding_copy_rejection)?;
+    let shared = detached
+        .fragment
+        .into_shared()
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "persistent binding shared copy",
+        })?;
+    let outputs = shared
+        .publish_roots()
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "persistent binding copy publication",
+        })?
+        .into_roots();
+    drop(shared);
+    let mut outputs = outputs.into_iter();
+    let key = if roles[0].is_some() {
+        PersistentRoot::from_owned_semantic_fragment(outputs.next().expect("one copied key role"))
+    } else {
+        key.clone()
+    };
+    let value = if roles[1].is_some() {
+        PersistentRoot::from_owned_semantic_fragment(outputs.next().expect("one copied value role"))
+    } else {
+        value.clone()
+    };
+    assert!(outputs.next().is_none());
+    Ok(Some((key, value)))
+}
+
+fn map_persistent_binding_copy_rejection(
+    rejection: RegionSetFragmentDetachRejection,
+) -> PersistentMapRejection {
+    match rejection {
+        RegionSetFragmentDetachRejection::AllocationFailure => PersistentMapRejection::Storage {
+            stage: "persistent binding literal copy",
+        },
+        RegionSetFragmentDetachRejection::Capacity => PersistentMapRejection::CounterOverflow,
+        RegionSetFragmentDetachRejection::Fragment(
+            FragmentBuildRejection::DomainClosed | FragmentBuildRejection::VmTerminal,
+        ) => PersistentMapRejection::PublicationClosed,
+        RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::ManifestStorage) => {
+            PersistentMapRejection::Storage {
+                stage: "persistent binding copy manifest",
+            }
+        }
+        _ => PersistentMapRejection::InvalidFragmentProjection,
+    }
 }
 
 type PreparedB5ReachabilityTrace = (

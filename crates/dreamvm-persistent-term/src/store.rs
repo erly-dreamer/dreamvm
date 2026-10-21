@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dreamvm_term::{
-    OwnedTerm, OwnedTermCohort, Pid, ResidentPersistentTermCohortMutationFailure,
+    FragmentVmDomain, OwnedTerm, OwnedTermCohort, Pid, ResidentPersistentTermCohortMutationFailure,
     ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
     ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
     ResidentPersistentTermRejection, ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
@@ -156,27 +156,28 @@ fn retire_owned_roots(roots: impl IntoIterator<Item = OwnedTerm>) -> std::thread
 }
 
 impl PersistentTermTable {
-    /// Create an empty standalone table in one exact VM identity domain.
+    /// Create an empty standalone table with its VM's publication capability.
     ///
     /// Removed bindings retire immediately outside the table lock. A table
     /// without an attached VM has no process fanout owner to retain them.
     #[must_use]
-    pub fn new_in_domain(vm: VmIdentityDomain) -> Self {
-        Self::new(vm, false)
+    pub fn new_in_domain(publication: FragmentVmDomain) -> Self {
+        Self::new(publication, false)
     }
 
     /// Create the table attached to one actual scheduler environment.
     /// Its last scheduler owner must finish the retained release queue.
     #[must_use]
     #[doc(hidden)]
-    pub fn new_runtime_in_domain(vm: VmIdentityDomain) -> Self {
-        Self::new(vm, true)
+    pub fn new_runtime_in_domain(publication: FragmentVmDomain) -> Self {
+        Self::new(publication, true)
     }
 
-    fn new(vm: VmIdentityDomain, runtime_attached: bool) -> Self {
+    fn new(publication: FragmentVmDomain, runtime_attached: bool) -> Self {
+        let vm = publication.vm_identity_domain();
         Self {
             current: RwLock::new(PersistentTermState {
-                version: ResidentPersistentTermStoreVersion::new(vm.clone()),
+                version: ResidentPersistentTermStoreVersion::new(publication),
                 releases: VecDeque::new(),
                 runtime_attached,
             }),
@@ -277,7 +278,7 @@ impl PersistentTermTable {
         let (replacement, release) = mutation.into_parts();
         let retired = replacement.map(|replacement| current.publish(replacement, release));
         drop(current);
-        retire_publication(retired, unused.into_iter().flatten())
+        retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(())
     }
@@ -308,7 +309,7 @@ impl PersistentTermTable {
         let (replacement, release) = mutation.into_parts();
         let retired = replacement.map(|replacement| current.publish(replacement, release));
         drop(current);
-        retire_publication(retired, unused.into_iter().flatten())
+        retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(())
     }
@@ -356,7 +357,7 @@ impl PersistentTermTable {
         let (replacement, release) = mutation.into_parts();
         let retired = replacement.map(|replacement| current.publish(replacement, release));
         drop(current);
-        retire_publication(retired, unused.into_iter().flatten())
+        retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(changed)
     }
@@ -384,7 +385,7 @@ impl PersistentTermTable {
         let (replacement, release) = mutation.into_parts();
         let retired = replacement.map(|replacement| current.publish(replacement, release));
         drop(current);
-        retire_publication(retired, unused.into_iter().flatten())
+        retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(outcome)
     }
@@ -419,7 +420,7 @@ impl PersistentTermTable {
         let (replacement, release) = mutation.into_parts();
         let retired = replacement.map(|replacement| current.publish(replacement, release));
         drop(current);
-        retire_publication(retired, unused.into_iter().flatten())
+        retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(outcome)
     }
@@ -544,10 +545,8 @@ impl PersistentTermTable {
         for release in &releases {
             release.retire();
         }
-        let previous = std::mem::replace(
-            &mut current.version,
-            ResidentPersistentTermStoreVersion::new(self.vm.clone()),
-        );
+        let empty = current.version.empty_version();
+        let previous = std::mem::replace(&mut current.version, empty);
         if current.runtime_attached {
             current.releases.extend(
                 releases
@@ -584,6 +583,7 @@ impl PersistentTermTable {
 
 #[cfg(test)]
 mod tests {
+    use dreamvm_term::VmIdentityRuntimeOwner;
     use std::sync::{Arc, Barrier, mpsc};
 
     use super::*;
@@ -633,7 +633,9 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let runtime = VmIdentityRuntimeOwner::new(vm.clone());
         let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
-        let table = Arc::new(PersistentTermTable::new_runtime_in_domain(vm));
+        let table = Arc::new(PersistentTermTable::new_runtime_in_domain(
+            lease.fragment_publication_domain(),
+        ));
         let drops = Arc::new(AtomicUsize::new(0));
         let unlocked = Arc::new(AtomicBool::new(true));
         let resource = |panic| {
@@ -751,7 +753,7 @@ mod tests {
         };
 
         let pids = [vm.mint_pid(17, 0).unwrap(), vm.mint_pid(18, 0).unwrap()];
-        let table = PersistentTermTable::new_runtime_in_domain(vm);
+        let table = PersistentTermTable::new_runtime_in_domain(fragments.clone());
         table.put(small(1), tuple(7)).unwrap();
         let old = table.lookup(small(1)).unwrap().unwrap();
         let snapshot = table.snapshot_version();
@@ -853,7 +855,7 @@ mod tests {
 
         // Standalone Rust storage has no dispatcher that can drain LC work.
         // Old snapshots still own their original source across replacements.
-        let standalone = PersistentTermTable::new_in_domain(table.vm_domain().clone());
+        let standalone = PersistentTermTable::new_in_domain(fragments.clone());
         standalone.put(small(1), tuple(17)).unwrap();
         let retained = standalone.lookup(small(1)).unwrap().unwrap();
         let snapshot = standalone.snapshot_version();
@@ -917,7 +919,7 @@ mod tests {
                 .next()
                 .unwrap()
         };
-        let table = PersistentTermTable::new_runtime_in_domain(vm);
+        let table = PersistentTermTable::new_runtime_in_domain(fragments.clone());
         table.put(small(1), copy_only()).unwrap();
         let retained = table.lookup(small(1)).unwrap().unwrap();
         table.put(small(1), copy_only()).unwrap();
@@ -933,8 +935,12 @@ mod tests {
 
     #[test]
     fn tables_in_distinct_vm_domains_never_share_publication() {
-        let first = PersistentTermTable::new_in_domain(VmIdentityDomain::new());
-        let second = PersistentTermTable::new_in_domain(VmIdentityDomain::new());
+        let first_runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (first_owner, _first_lease) = first_runtime.claim_term_domain_owner().unwrap();
+        let second_runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (second_owner, _second_lease) = second_runtime.claim_term_domain_owner().unwrap();
+        let first = PersistentTermTable::new_in_domain(first_owner.fragment_publication_domain());
+        let second = PersistentTermTable::new_in_domain(second_owner.fragment_publication_domain());
         assert!(!first.vm_domain().same_vm(second.vm_domain()));
         first.put(small(1), small(10)).unwrap();
         assert!(second.lookup(small(1)).unwrap().is_none());
@@ -944,7 +950,11 @@ mod tests {
 
     #[test]
     fn concurrent_put_new_publishes_one_exact_winner() {
-        let table = Arc::new(PersistentTermTable::new_in_domain(VmIdentityDomain::new()));
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (owner, _lease) = runtime.claim_term_domain_owner().unwrap();
+        let table = Arc::new(PersistentTermTable::new_in_domain(
+            owner.fragment_publication_domain(),
+        ));
         let start = Arc::new(Barrier::new(3));
         let (sender, receiver) = mpsc::channel();
         let mut writers = Vec::new();
@@ -978,7 +988,11 @@ mod tests {
 
     #[test]
     fn concurrent_put_if_changed_publishes_one_identical_candidate() {
-        let table = Arc::new(PersistentTermTable::new_in_domain(VmIdentityDomain::new()));
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (owner, _lease) = runtime.claim_term_domain_owner().unwrap();
+        let table = Arc::new(PersistentTermTable::new_in_domain(
+            owner.fragment_publication_domain(),
+        ));
         let start = Arc::new(Barrier::new(3));
         let (sender, receiver) = mpsc::channel();
         let mut writers = Vec::new();
@@ -1010,7 +1024,11 @@ mod tests {
 
     #[test]
     fn a_panic_under_the_publication_lock_does_not_poison_later_operations() {
-        let table = Arc::new(PersistentTermTable::new_in_domain(VmIdentityDomain::new()));
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (owner, _lease) = runtime.claim_term_domain_owner().unwrap();
+        let table = Arc::new(PersistentTermTable::new_in_domain(
+            owner.fragment_publication_domain(),
+        ));
         table.put(small(1), small(10)).unwrap();
         let panicking = Arc::clone(&table);
         let outcome = std::thread::spawn(move || {
