@@ -671,8 +671,6 @@ pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSourc
                                 for c in &inner_cons {
                                     active.remove(c);
                                 }
-                                curr = cell_term;
-                                continue;
                             }
                             SemanticObjectHeader::Map { pair_count, .. } => {
                                 if let Some(node) = source.map_hash_node(object)? {
@@ -794,12 +792,60 @@ pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSourc
                             if let SemanticValue::Scalar(SemanticScalar::Small(value)) = &head
                                 && (0..=255).contains(&value.value())
                             {
-                                hasher.mix_alpha_2f32(
-                                    (IHASH_TYPE_STRING | (1 << 8)) as u32,
-                                    value.value() as u32,
-                                );
-                                curr = tail;
-                                break;
+                                let mut bytes = 1_usize;
+                                let mut word = value.value() as u32;
+                                let mut rest = tail;
+                                let mut scanned = Vec::new();
+                                while let SemanticValue::Object(cons) = rest {
+                                    if !matches!(
+                                        source.object_header(cons)?,
+                                        SemanticObjectHeader::Cons
+                                    ) {
+                                        break;
+                                    }
+                                    let car = source.object_field_value(cons, 0)?;
+                                    let SemanticValue::Scalar(SemanticScalar::Small(next)) = car
+                                    else {
+                                        break;
+                                    };
+                                    if !(0..=255).contains(&next.value()) {
+                                        break;
+                                    }
+                                    if !active.insert(cons) {
+                                        return Err(PersistentMapRejection::CyclicFragmentGraph);
+                                    }
+                                    scanned.try_reserve(1).map_err(|_| {
+                                        PersistentMapRejection::Storage {
+                                            stage: "OTP collision string scan",
+                                        }
+                                    })?;
+                                    scanned.push(cons);
+                                    word = (word << 8) | next.value() as u32;
+                                    bytes += 1;
+                                    if bytes == 4 {
+                                        hasher.mix_alpha_2f32(
+                                            (IHASH_TYPE_STRING | (bytes << 8)) as u32,
+                                            word,
+                                        );
+                                        word = 0;
+                                        bytes = 0;
+                                    }
+                                    rest = source.object_field_value(cons, 1)?;
+                                }
+                                if bytes > 0 {
+                                    hasher.mix_alpha_2f32(
+                                        (IHASH_TYPE_STRING | (bytes << 8)) as u32,
+                                        word,
+                                    );
+                                }
+                                for cons in scanned {
+                                    active.remove(&cons);
+                                }
+                                if is_cons_value(source, &rest) {
+                                    curr = rest;
+                                    break;
+                                }
+                                continue;
                             }
                             if is_immediate_value(&head) {
                                 hasher.mix_alpha_2f32(

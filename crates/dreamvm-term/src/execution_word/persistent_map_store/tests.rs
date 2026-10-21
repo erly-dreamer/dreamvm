@@ -4095,6 +4095,43 @@ fn copied_hamt_words_accepts_original_nested_map_key() {
 }
 
 #[test]
+fn internal_hash_borrows_collision_tuple_with_byte_list_value() {
+    let domains = TestDomains::new();
+    let hash_map = |list: PersistentRoot| {
+        let mut rows = vec![
+            PreplannedRow::new(MapKeyHash64::from_raw(0), small(1), list),
+            PreplannedRow::new(MapKeyHash64::from_raw(0), small(2), small(20)),
+        ];
+        rows.extend((3_i64..34).map(|i| {
+            PreplannedRow::new(MapKeyHash64::from_raw(i as u64), small(i), small(i * 10))
+        }));
+        let mut builder = PersistentSemanticWorkspace::default();
+        let map = match OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut builder) {
+            Ok(map) => map,
+            Err(_) => panic!("preplanned full-hash collision must build"),
+        };
+        let root = PersistentMapStore {
+            vm: domains.vm.clone(),
+            map,
+            order_lineage: PersistentMapOrderLineage::HamtDynamic,
+        }
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let mut workspace = PersistentSemanticWorkspace::default();
+        workspace.prepare_nested_maps(&[&root], None).unwrap();
+        let source = workspace.prepared_source(&root).unwrap();
+        super::super::otp_internal_hash::otp_internal_hash_source(
+            &source,
+            source.root_value().unwrap(),
+        )
+        .unwrap()
+    };
+    let (first, _) = domains.proper_list(&[2, 3]);
+    let (second, _) = domains.proper_list(&[2, 3]);
+    assert_eq!(hash_map(first), hash_map(second));
+}
+
+#[test]
 fn semantic_workspace_limit_precedes_reserve_and_returns_exact_bulk_source() {
     let domains = TestDomains::new();
 
