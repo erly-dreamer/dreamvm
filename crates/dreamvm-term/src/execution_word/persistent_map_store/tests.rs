@@ -4095,7 +4095,10 @@ fn copied_hamt_words_accepts_original_nested_map_key() {
 }
 
 #[test]
-fn internal_hash_borrows_collision_tuple_with_byte_list_value() {
+fn internal_hash_collision_cons_matches_ordinary_list_tails() {
+    // The Entry cons stream is controlled against independently projected
+    // ordinary lists. The complete map digest below checks source identity;
+    // it is not a separate oracle for collision tuple child scheduling.
     let domains = TestDomains::new();
     let hash_map = |list: PersistentRoot| {
         let mut rows = vec![
