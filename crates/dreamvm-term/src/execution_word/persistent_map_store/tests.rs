@@ -6445,6 +6445,33 @@ fn semantic_binary_copy_preserves_normalized_windows_and_partial_padding() {
 }
 
 #[test]
+fn lexical_iodata_root_binary_reuses_normalized_part_and_keeps_list_append() {
+    let source = IndependentSemanticSource {
+        nodes: vec![
+            IndependentNode::Binary {
+                data: vec![0xd6, 0xa9, 0],
+                bit_start: 1,
+                bit_len: 16,
+            },
+            IndependentNode::Small(0x5a),
+            IndependentNode::Nil,
+            IndependentNode::Cons([1, 2]),
+            IndependentNode::Cons([0, 3]),
+        ],
+        root: 0,
+    };
+    let expected = Some(vec![0xad, 0x52]);
+    assert_eq!(
+        lexical_project_iodata(&source, source.root_value().unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        lexical_project_iodata(&source, source.value(4).unwrap()).unwrap(),
+        Some(vec![0xad, 0x52, 0x5a])
+    );
+}
+
+#[test]
 fn semantic_scratch_reports_deep_and_dag_capacity_without_rss_claims() {
     let domains = TestDomains::new();
     let values: Vec<i64> = (0..2_048).collect();

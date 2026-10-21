@@ -51,7 +51,6 @@ rustdoc, guides or references if an accepted change alters a user contract.
 
 | Priority | Current evidence and consumer | Candidate and deciding workload |
 | --- | --- | --- |
-| Medium | Root scalar-binary iodata makes an exact `copy_semantic_binary` Vec, then reserves another Vec and copies it again. Cons traversal retains Leave frames, so an empty remaining stack identifies the terminal root-binary case. | Return the existing part only for empty result and empty stack; keep unfinished iolist concatenation unchanged. Compare whole binary versus nested/empty/improper/cyclic iodata, aligned/unaligned values, exact bytes and allocation/refusal behavior. |
 | Medium | `RetainedBinaryRange::checked_driver_byte_subrange` allocates another Arc source wrapper for every classic TCP outputv window. Its Source build consumer ignores the range's relative offset. | Share the immutable original source and narrow range coordinates; update `TermBuilder::retained_binary_range` to checked-add the source and relative bit offsets. Preserve independent destination leases, small leased windows, charge/native association and physical diagnostics. Compare mixed 1/8/32/256 outputv leaves, nested offsets, arena runs, trace-on/off, packing and builder refusal. |
 
 ## Map, literal and snapshot preparation

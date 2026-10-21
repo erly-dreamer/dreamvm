@@ -621,6 +621,9 @@ pub(in crate::execution_word) fn lexical_project_iodata<
                     return Ok(None);
                 }
                 let (part, _) = copy_semantic_binary(binary)?;
+                if stack.is_empty() && bytes.is_empty() {
+                    return Ok(Some(part));
+                }
                 bytes.try_reserve(part.len()).map_err(|_| allocation())?;
                 bytes.extend_from_slice(&part);
             }
