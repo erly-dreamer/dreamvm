@@ -1761,13 +1761,8 @@ fn collection_duplicate_root_inventory_preserves_modes_and_fault_rollback() {
                     RelocationFaultSelector::default,
                     RelocationFaultSelector::selected,
                 );
-                let result = owner.collect_stopped_inner(
-                    Some(&domain.lease),
-                    roots,
-                    mode,
-                    None,
-                    selector,
-                );
+                let result =
+                    owner.collect_stopped_inner(Some(&domain.lease), roots, mode, None, selector);
                 if let Some(fault) = fault {
                     let failure = result.err().expect("selected collection boundary rejects");
                     assert!(matches!(
@@ -1785,7 +1780,12 @@ fn collection_duplicate_root_inventory_preserves_modes_and_fault_rollback() {
                 for chunk in success.roots.chunks_exact(4) {
                     assert_eq!(
                         chunk,
-                        &[success.roots[0], scalar, success.roots[0], ExecutionWord::nil()]
+                        &[
+                            success.roots[0],
+                            scalar,
+                            success.roots[0],
+                            ExecutionWord::nil()
+                        ]
                     );
                 }
                 let source = LiveB5Source::open(&success.owner).unwrap();
