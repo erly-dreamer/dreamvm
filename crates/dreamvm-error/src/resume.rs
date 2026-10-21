@@ -23,11 +23,15 @@ impl ResumeRecipe for ChargedRecipe {
 ///
 /// The charge belongs to the existing resume context, including failed or
 /// unwinding publication. Polling the future never charges a scheduler thread.
+#[inline]
 #[must_use]
 pub fn with_reductions(
     recipe: Box<dyn ResumeRecipe + Send>,
     reductions: u32,
 ) -> Box<dyn ResumeRecipe + Send> {
+    if reductions == 0 {
+        return recipe;
+    }
     Box::new(ChargedRecipe { recipe, reductions })
 }
 
@@ -450,5 +454,34 @@ mod tests {
         assert_eq!(destination.builds, 1);
         assert_eq!(executions.load(Ordering::SeqCst), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn with_reductions_zero_returns_original_recipe_box_without_wrapping() {
+        let original: Box<dyn ResumeRecipe + Send> = return_owned(OwnedTerm::portable_nil());
+        let before = (&*original as *const dyn ResumeRecipe) as *const ();
+        let after_box = with_reductions(original, 0);
+        let after = (&*after_box as *const dyn ResumeRecipe) as *const ();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn with_reductions_mixed_zero_and_nonzero_saturates_and_preserves_charge_before_refusal() {
+        let mut destination = Destination {
+            reject: true,
+            ..Destination::default()
+        };
+        let mut context = ResumeContext::new(&mut destination);
+        let recipe = with_reductions(
+            with_reductions(
+                with_reductions(return_owned(OwnedTerm::portable_nil()), 0),
+                u32::MAX,
+            ),
+            17,
+        );
+        assert!(recipe.resume(&mut context).is_err());
+        assert_eq!(context.take_reductions(), u32::MAX);
+        assert_eq!(context.take_reductions(), 0);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
     }
 }

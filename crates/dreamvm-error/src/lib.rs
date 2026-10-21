@@ -1081,10 +1081,10 @@ impl<'resume> ResumeContext<'resume> {
         warnings: Vec<FilenameWarning>,
         return_source: Box<dyn RootlessReturnPlan + Send>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        self.return_prim_file_list_dir_request(PrimFileListDirResumeRequest::new(
-            warnings,
-            return_source,
-        ))
+        self.settle_prim_file_list_dir_request(
+            PrimFileListDirResumeRequest::new(warnings, return_source),
+            None,
+        )
     }
 
     /// Settle the loader error event and its bare `error` return together.
@@ -1098,12 +1098,16 @@ impl<'resume> ResumeContext<'resume> {
         error: LoaderFileError,
         return_source: Box<dyn RootlessReturnPlan + Send>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        self.return_loader_file_error_request(LoaderFileResumeRequest::new(error, return_source))
+        self.settle_loader_file_error_request(
+            LoaderFileResumeRequest::new(error, return_source),
+            None,
+        )
     }
 
-    fn return_loader_file_error_request(
+    fn settle_loader_file_error_request(
         &mut self,
         request: LoaderFileResumeRequest,
+        existing: Option<Box<LoaderFileRetryRecipe>>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
         self.begin_attempt()?;
         match self.destination.install_loader_file_return(request) {
@@ -1113,17 +1117,25 @@ impl<'resume> ResumeContext<'resume> {
             }
             Err(LoaderFileResumeRejection::Retry(request)) => {
                 self.terminal = ResumeContextTerminal::Unattempted;
-                Ok(ResumeDisposition::retry(Box::new(LoaderFileRetryRecipe {
-                    request,
-                })))
+                let recipe: Box<LoaderFileRetryRecipe> = match existing {
+                    Some(mut boxed) => {
+                        boxed.request = Some(request);
+                        boxed
+                    }
+                    None => Box::new(LoaderFileRetryRecipe {
+                        request: Some(request),
+                    }),
+                };
+                Ok(ResumeDisposition::retry(recipe))
             }
             Err(LoaderFileResumeRejection::Failed(failure)) => Err(failure),
         }
     }
 
-    fn return_prim_file_list_dir_request(
+    fn settle_prim_file_list_dir_request(
         &mut self,
         request: PrimFileListDirResumeRequest,
+        existing: Option<Box<PrimFileListDirRetryRecipe>>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
         self.begin_attempt()?;
         match self.destination.install_prim_file_list_dir_return(request) {
@@ -1133,9 +1145,16 @@ impl<'resume> ResumeContext<'resume> {
             }
             Err(PrimFileListDirResumeRejection::Retry(request)) => {
                 self.terminal = ResumeContextTerminal::Unattempted;
-                Ok(ResumeDisposition::retry(Box::new(
-                    PrimFileListDirRetryRecipe { request },
-                )))
+                let recipe: Box<PrimFileListDirRetryRecipe> = match existing {
+                    Some(mut boxed) => {
+                        boxed.request = Some(request);
+                        boxed
+                    }
+                    None => Box::new(PrimFileListDirRetryRecipe {
+                        request: Some(request),
+                    }),
+                };
+                Ok(ResumeDisposition::retry(recipe))
             }
             Err(PrimFileListDirResumeRejection::Failed(failure)) => Err(failure),
         }
@@ -1385,28 +1404,36 @@ impl ResumeDisposition {
 }
 
 struct PrimFileListDirRetryRecipe {
-    request: PrimFileListDirResumeRequest,
+    request: Option<PrimFileListDirResumeRequest>,
 }
 
 struct LoaderFileRetryRecipe {
-    request: LoaderFileResumeRequest,
+    request: Option<LoaderFileResumeRequest>,
 }
 
 impl ResumeRecipe for LoaderFileRetryRecipe {
     fn resume(
-        self: Box<Self>,
+        mut self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        context.return_loader_file_error_request(self.request)
+        let request = self
+            .request
+            .take()
+            .expect("a retry recipe retains its request before resume");
+        context.settle_loader_file_error_request(request, Some(self))
     }
 }
 
 impl ResumeRecipe for PrimFileListDirRetryRecipe {
     fn resume(
-        self: Box<Self>,
+        mut self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        context.return_prim_file_list_dir_request(self.request)
+        let request = self
+            .request
+            .take()
+            .expect("a retry recipe retains its request before resume");
+        context.settle_prim_file_list_dir_request(request, Some(self))
     }
 }
 
@@ -1499,6 +1526,10 @@ mod resume_context_tests {
     struct Destination {
         terms: usize,
         list_dir_attempts: usize,
+        list_dir_retries_remaining: usize,
+        loader_file_attempts: usize,
+        loader_file_retries_remaining: usize,
+        loader_file_fail_after_retries: bool,
         owned_terms: usize,
         owned_builds: usize,
         owned_raises: usize,
@@ -1559,11 +1590,39 @@ mod resume_context_tests {
             request: PrimFileListDirResumeRequest,
         ) -> Result<(), PrimFileListDirResumeRejection> {
             self.list_dir_attempts += 1;
+            if self.list_dir_retries_remaining > 0 {
+                self.list_dir_retries_remaining -= 1;
+                return Err(PrimFileListDirResumeRejection::retry(request));
+            }
             if core::mem::take(&mut self.retry_list_dir_once) {
                 return Err(PrimFileListDirResumeRejection::retry(request));
             }
             let _plan = request.prepare_return_plan().map_err(|_| {
                 PrimFileListDirResumeRejection::failed(ResumeFailure::new(
+                    ResumeFailureKind::Build,
+                    false,
+                ))
+            })?;
+            Ok(())
+        }
+
+        fn install_loader_file_return(
+            &mut self,
+            request: LoaderFileResumeRequest,
+        ) -> Result<(), LoaderFileResumeRejection> {
+            self.loader_file_attempts += 1;
+            if self.loader_file_retries_remaining > 0 {
+                self.loader_file_retries_remaining -= 1;
+                return Err(LoaderFileResumeRejection::retry(request));
+            }
+            if self.loader_file_fail_after_retries {
+                return Err(LoaderFileResumeRejection::failed(ResumeFailure::new(
+                    ResumeFailureKind::Install,
+                    false,
+                )));
+            }
+            let _plan = request.prepare_return_plan().map_err(|_| {
+                LoaderFileResumeRejection::failed(ResumeFailure::new(
                     ResumeFailureKind::Build,
                     false,
                 ))
@@ -1814,6 +1873,113 @@ mod resume_context_tests {
         assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
         assert_eq!(destination.list_dir_attempts, 2);
         assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn prim_file_list_dir_retry_reuses_allocation_across_repeated_refusals_and_retires_once() {
+        let preparations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut destination = Destination {
+            list_dir_retries_remaining: 3,
+            ..Destination::default()
+        };
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = context
+            .return_prim_file_list_dir(
+                Vec::new(),
+                Box::new(TestListDirReturnSource(std::sync::Arc::clone(
+                    &preparations,
+                ))),
+            )
+            .expect("the first attempt retains an exact retry");
+        assert!(disposition.retrying());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Unattempted);
+        let mut recipe = disposition.into_retry().expect("retry owns one recipe");
+        let initial_ptr = (&*recipe as *const dyn ResumeRecipe) as *const ();
+
+        for expected_attempt in 2..=3 {
+            let mut context = ResumeContext::new(&mut destination);
+            let disposition = recipe
+                .resume(&mut context)
+                .expect("refusal produces another retry disposition");
+            assert!(disposition.retrying());
+            assert_eq!(context.into_terminal(), ResumeContextTerminal::Unattempted);
+            assert_eq!(destination.list_dir_attempts, expected_attempt);
+            recipe = disposition.into_retry().expect("retry owns one recipe");
+            assert_eq!(
+                (&*recipe as *const dyn ResumeRecipe) as *const (),
+                initial_ptr,
+                "the retry recipe box must be reused across refusals"
+            );
+        }
+
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = recipe
+            .resume(&mut context)
+            .expect("the final attempt settles successfully");
+        assert!(disposition.returned());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(destination.list_dir_attempts, 4);
+        assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn loader_file_error_retry_reuses_allocation_across_repeated_refusals_and_final_failure() {
+        let preparations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(
+            Atom::known("nonode@nohost"),
+            1,
+            0,
+            0,
+        ));
+        let error = LoaderFileError::new(
+            pid,
+            "test_target.beam".into(),
+            "enoent".into(),
+            LoaderFileOperation::GetFile,
+        );
+        let mut destination = Destination {
+            loader_file_retries_remaining: 2,
+            loader_file_fail_after_retries: true,
+            ..Destination::default()
+        };
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = context
+            .return_loader_file_error(
+                error,
+                Box::new(TestListDirReturnSource(std::sync::Arc::clone(
+                    &preparations,
+                ))),
+            )
+            .expect("the first attempt retains an exact retry");
+        assert!(disposition.retrying());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Unattempted);
+        let mut recipe = disposition.into_retry().expect("retry owns one recipe");
+        let initial_ptr = (&*recipe as *const dyn ResumeRecipe) as *const ();
+
+        // Attempt 2: retry refusal reusing the recipe allocation.
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = recipe
+            .resume(&mut context)
+            .expect("refusal produces another retry disposition");
+        assert!(disposition.retrying());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Unattempted);
+        assert_eq!(destination.loader_file_attempts, 2);
+        recipe = disposition.into_retry().expect("retry owns one recipe");
+        assert_eq!(
+            (&*recipe as *const dyn ResumeRecipe) as *const (),
+            initial_ptr,
+            "the retry recipe box must be reused across refusals"
+        );
+
+        // Attempt 3: destination fails after retries are exhausted.
+        let mut context = ResumeContext::new(&mut destination);
+        let Err(failure) = recipe.resume(&mut context) else {
+            panic!("final refusal produces failure");
+        };
+        assert_eq!(failure.kind(), ResumeFailureKind::Install);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
+        assert_eq!(destination.loader_file_attempts, 3);
+        assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     struct TestMailboxRecipe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
