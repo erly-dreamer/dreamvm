@@ -524,9 +524,10 @@ impl PreparedMachineChild {
             return None;
         }
         let packet = caller_binding.binding.artifact.as_ref()?.integer_packet()?;
-        let mut sources = packet.sites().iter().filter_map(|site| {
-            packet.external_call(site.source()).map(|_| site.source())
-        });
+        let mut sources = packet
+            .sites()
+            .iter()
+            .filter_map(|site| packet.external_call(site.source()).map(|_| site.source()));
         let source = sources.next()?;
         if sources.next().is_some() {
             return None;
@@ -536,7 +537,11 @@ impl PreparedMachineChild {
         let binding = scope.with_native_binding(|server, bifs| {
             // Readiness alone is not permission: this same original service
             // must still be Open when it issues the exact generation binding.
-            if !owner.machine_child_integer_entry_ready(request.callable(), request.entry_ip(), request.arity()) {
+            if !owner.machine_child_integer_entry_ready(
+                request.callable(),
+                request.entry_ip(),
+                request.arity(),
+            ) {
                 // Only pure source preparation is submitted. The existing
                 // worker retains no callable request or invocation owner, and
                 // the caller keeps its ordinary projection or CallOut path.
@@ -552,12 +557,14 @@ impl PreparedMachineChild {
                 drop(pending);
                 return None;
             }
-            owner.bind_callable_product_head(
-                server,
-                request.callable(),
-                Some((request.entry_ip(), request.arity())),
-                Some(dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20),
-            ).ok()
+            owner
+                .bind_callable_product_head(
+                    server,
+                    request.callable(),
+                    Some((request.entry_ip(), request.arity())),
+                    Some(dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20),
+                )
+                .ok()
         })??;
         drop(owner);
         if !binding.matches_activation(request.callable()) {
@@ -567,14 +574,23 @@ impl PreparedMachineChild {
         if child_packet.has_external_calls() {
             return None;
         }
-        let head = request.callable().module().module().function_at_ip(request.entry_ip())?;
+        let head = request
+            .callable()
+            .module()
+            .module()
+            .function_at_ip(request.entry_ip())?;
         if head.arity != request.arity()
-            || !child_packet.execution().iter().any(|member| member.source.entry == head.entry)
+            || !child_packet
+                .execution()
+                .iter()
+                .any(|member| member.source.entry == head.entry)
         {
             return None;
         }
         let scratch = Scratch::new(&binding)?;
-        scope.admit_native_machine_child(&mut site, parent_capacity, scratch.capacity).ok()?;
+        scope
+            .admit_native_machine_child(&mut site, parent_capacity, scratch.capacity)
+            .ok()?;
         Some(Self {
             site,
             continuation: Box::new(Continuation {

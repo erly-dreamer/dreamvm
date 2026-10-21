@@ -2295,7 +2295,14 @@ impl NativeCodeService {
         bifs: &BifTable,
         declaration: VmNativeTextPrebuildDeclaration,
     ) -> NativeTextRequest {
-        self.request_integer_head_for(module, entry_ip, arity, bifs, declaration, IntegerEntryPurpose::Nomination)
+        self.request_integer_head_for(
+            module,
+            entry_ip,
+            arity,
+            bifs,
+            declaration,
+            IntegerEntryPurpose::Nomination,
+        )
     }
 
     #[cfg(feature = "execution-word-jit")]
@@ -2346,12 +2353,13 @@ impl NativeCodeService {
             }
             Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
         };
-        if purpose == IntegerEntryPurpose::Nomination && prepared
-            .statepoints()
-            .execution()
-            .iter()
-            .find(|member| member.source.entry == head.entry)
-            .is_some_and(|member| integer_member_is_short_scalar_leaf(module, member))
+        if purpose == IntegerEntryPurpose::Nomination
+            && prepared
+                .statepoints()
+                .execution()
+                .iter()
+                .find(|member| member.source.entry == head.entry)
+                .is_some_and(|member| integer_member_is_short_scalar_leaf(module, member))
         {
             return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
         }
@@ -2955,7 +2963,14 @@ impl NativeCodeService {
             return false;
         };
         let state = lock(&self.inner.state);
-        self.integer_entry_ready_locked(&state, module, source, entry_ip, arity, IntegerEntryPurpose::Nomination)
+        self.integer_entry_ready_locked(
+            &state,
+            module,
+            source,
+            entry_ip,
+            arity,
+            IntegerEntryPurpose::Nomination,
+        )
     }
 
     #[cfg(feature = "execution-word-jit")]
@@ -2994,7 +3009,14 @@ impl NativeCodeService {
         ) {
             return false;
         }
-        self.integer_entry_ready_locked(&state, module, source, entry_ip, arity, IntegerEntryPurpose::Nomination)
+        self.integer_entry_ready_locked(
+            &state,
+            module,
+            source,
+            entry_ip,
+            arity,
+            IntegerEntryPurpose::Nomination,
+        )
     }
 
     #[cfg(feature = "integer-machine-child-jit")]
@@ -3005,9 +3027,18 @@ impl NativeCodeService {
         arity: u32,
     ) -> bool {
         let module = callable.module().module();
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else { return false; };
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
         let state = lock(&self.inner.state);
-        self.integer_entry_ready_locked(&state, module, source, entry_ip, arity, IntegerEntryPurpose::MachineChild)
+        self.integer_entry_ready_locked(
+            &state,
+            module,
+            source,
+            entry_ip,
+            arity,
+            IntegerEntryPurpose::MachineChild,
+        )
     }
 
     #[cfg(feature = "execution-word-jit")]
@@ -3056,7 +3087,9 @@ impl NativeCodeService {
             // Short scalar leaves cost less in ordinary dispatch than their
             // current native admission and binding boundary. Recursive bodies
             // and loops keep their existing nomination.
-            if purpose == IntegerEntryPurpose::Nomination && integer_member_is_short_scalar_leaf(module, member) {
+            if purpose == IntegerEntryPurpose::Nomination
+                && integer_member_is_short_scalar_leaf(module, member)
+            {
                 return false;
             }
         }
@@ -3090,7 +3123,14 @@ impl NativeCodeService {
         }) {
             return IntegerEntryProbe::DeclinedForGeneration;
         }
-        if self.integer_entry_ready_locked(&state, module, source, entry_ip, arity, IntegerEntryPurpose::Nomination) {
+        if self.integer_entry_ready_locked(
+            &state,
+            module,
+            source,
+            entry_ip,
+            arity,
+            IntegerEntryPurpose::Nomination,
+        ) {
             return IntegerEntryProbe::Ready;
         }
         if self.observe_cold_product_entry_locked(
