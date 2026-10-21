@@ -3862,6 +3862,7 @@ pub struct TermBuilder<'build> {
     local_root_count: usize,
     values: BuildVec<TermBuildValue>,
     nodes: BuildVec<TermBuildNode>,
+    #[cfg(feature = "map-census-scratch")]
     map_census: term_build::TermBuildMapCensusScratch,
     root: Option<usize>,
     _brand: PhantomData<fn(&'build mut ()) -> &'build mut ()>,

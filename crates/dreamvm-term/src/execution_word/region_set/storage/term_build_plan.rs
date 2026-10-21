@@ -749,6 +749,7 @@ pub(super) fn map_term_build_semantic_rejection(
     }
 }
 
+#[cfg(feature = "map-census-scratch")]
 pub(super) fn canonical_map_semantic_source_work(
     values: &[TermBuildValue],
     nodes: &[TermBuildNode],
@@ -813,6 +814,216 @@ pub(super) fn canonical_map_semantic_source_work(
                         *node,
                         stamp,
                     )? {
+                        continue;
+                    }
+                    charge(&mut work, 1, maximum)?;
+                    let node = nodes
+                        .get(*node)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let mut push = |child: usize, extra_work: usize| {
+                        charge(&mut work, extra_work, maximum)?;
+                        charge(&mut work, 1, maximum)?;
+                        stack.push(child);
+                        Ok::<(), RegionSetTermBuildRejection>(())
+                    };
+                    match node {
+                        TermBuildNode::Ref { identity } => {
+                            charge(&mut work, identity.node_atom().as_str().len(), maximum)?;
+                        }
+                        TermBuildNode::MagicRef { descriptor } => {
+                            let descriptor = descriptor
+                                .as_ref()
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                            charge(
+                                &mut work,
+                                descriptor.get().identity.node_atom().as_str().len(),
+                                maximum,
+                            )?;
+                        }
+                        TermBuildNode::Port { identity } => {
+                            charge(&mut work, identity.node_atom().as_str().len(), maximum)?;
+                        }
+                        TermBuildNode::Pid { identity } => {
+                            charge(&mut work, identity.node_atom().as_str().len(), maximum)?;
+                        }
+                        TermBuildNode::Fun {
+                            module,
+                            function,
+                            creator,
+                            env,
+                            ..
+                        } => {
+                            push(
+                                *module,
+                                creator
+                                    .as_ref()
+                                    .map_or(0, |creator| creator.node_atom().as_str().len()),
+                            )?;
+                            push(*function, 0)?;
+                            for child in env.iter().copied() {
+                                push(child, 0)?;
+                            }
+                        }
+                        TermBuildNode::Resource { descriptor } => {
+                            if descriptor.is_none() {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                            }
+                        }
+                        TermBuildNode::Cons { head, tail } => {
+                            push(*head, 0)?;
+                            push(*tail, 0)?;
+                        }
+                        TermBuildNode::Tuple { fields } => {
+                            for field in fields.iter().copied() {
+                                push(field, 0)?;
+                            }
+                        }
+                        TermBuildNode::TupleUpdate { source, fields } => {
+                            push(*source, 0)?;
+                            for field in fields.iter().copied().flatten() {
+                                push(field, 0)?;
+                            }
+                        }
+                        TermBuildNode::NativeRecord {
+                            definition,
+                            module,
+                            name,
+                            field_names,
+                            fields,
+                            ..
+                        } => {
+                            push(*definition, 0)?;
+                            push(*module, 0)?;
+                            push(*name, 0)?;
+                            for field_name in field_names.iter().copied() {
+                                push(field_name, 0)?;
+                            }
+                            for field in fields.iter().copied() {
+                                push(field, 0)?;
+                            }
+                        }
+                        TermBuildNode::NativeRecordUpdate {
+                            source,
+                            module,
+                            name,
+                            updates,
+                            ..
+                        } => {
+                            push(*source, 0)?;
+                            push(*module, 0)?;
+                            push(*name, 0)?;
+                            for (_, value) in updates.iter().copied() {
+                                push(value, 0)?;
+                            }
+                        }
+                        TermBuildNode::FlatMap { children, .. } => {
+                            for child in children.iter().copied() {
+                                push(child, 0)?;
+                            }
+                        }
+                        TermBuildNode::BigInt { limbs, .. } => {
+                            charge(&mut work, limbs.len(), maximum)?;
+                        }
+                        TermBuildNode::Float { .. } => charge(&mut work, 1, maximum)?,
+                        TermBuildNode::Binary {
+                            bit_len, payload, ..
+                        } => {
+                            if payload.is_none() {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                            }
+                            let bytes = usize::try_from(bit_len.div_ceil(8))
+                                .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                            charge(&mut work, bytes, maximum)?;
+                        }
+                        TermBuildNode::MatchContext { source, .. }
+                        | TermBuildNode::BinaryView { source, .. } => push(*source, 0)?,
+                    }
+                }
+            }
+        }
+        census.total = census
+            .total
+            .checked_add(work)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if census.total > maximum {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        census.largest_key = census.largest_key.max(work);
+    }
+    Ok(census)
+}
+
+#[cfg(not(feature = "map-census-scratch"))]
+pub(super) fn canonical_map_semantic_source_work(
+    values: &[TermBuildValue],
+    nodes: &[TermBuildNode],
+    roots: impl IntoIterator<Item = usize>,
+    maximum: usize,
+) -> Result<CanonicalMapSourceWork, RegionSetTermBuildRejection> {
+    fn charge(
+        total: &mut usize,
+        additional: usize,
+        maximum: usize,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        *total = total
+            .checked_add(additional)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if *total > maximum {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        Ok(())
+    }
+
+    if values.len().saturating_add(nodes.len()) > maximum {
+        return Err(RegionSetTermBuildRejection::Capacity);
+    }
+    // A visit mark holds the one-based ordinal of the key that last reached the
+    // entry, so each key is censused on its own without clearing the marks.
+    let mut seen_values = Vec::new();
+    seen_values
+        .try_reserve_exact(values.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    seen_values.resize(values.len(), 0usize);
+    let mut seen_nodes = Vec::new();
+    seen_nodes
+        .try_reserve_exact(nodes.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    seen_nodes.resize(nodes.len(), 0usize);
+    let mut stack = Vec::new();
+    stack
+        .try_reserve_exact(values.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let mut census = CanonicalMapSourceWork {
+        total: 0,
+        largest_key: 0,
+    };
+
+    for (ordinal, root) in roots.into_iter().enumerate() {
+        let stamp = ordinal + 1;
+        let mut work = 0usize;
+        stack.push(root);
+        while let Some(value) = stack.pop() {
+            let visited = seen_values
+                .get_mut(value)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if core::mem::replace(visited, stamp) == stamp {
+                continue;
+            }
+            charge(&mut work, 1, maximum)?;
+            match values
+                .get(value)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            {
+                TermBuildValue::ExistingRoot(_) => {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                TermBuildValue::Small(_) | TermBuildValue::EmptyTuple | TermBuildValue::Nil => {}
+                TermBuildValue::Atom(atom) => charge(&mut work, atom.as_str().len(), maximum)?,
+                TermBuildValue::Node(node) => {
+                    let visited = seen_nodes
+                        .get_mut(*node)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    if core::mem::replace(visited, stamp) == stamp {
                         continue;
                     }
                     charge(&mut work, 1, maximum)?;
