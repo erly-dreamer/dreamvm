@@ -80,8 +80,11 @@ ADR 0046 classified eventual RegionSet physical backing as a canonical
 foundation representation separate from the tagged word and authorized the
 smallest reversible evidence step needed to choose it. That evidence-only
 packet had no facade forwarding, production constructor, runtime consumer, or
-public SDK promise. ADR 0049 supersedes it, selects B5, and deletes its raw
-module, feature, and tournament surface. The existing `unsafe-arena`, legacy
+public SDK promise. ADR 0049 supersedes it with the original B5 physical
+selection and deletes its evidence-only raw module, feature, and tournament
+surface. ADR 0049's current safe-owner amendment retires the selected raw
+kernel as well, preserving the holder and semantic contract. The original
+`unsafe-arena`, legacy
 owning ABI, production holder conversion, attachment, retirement, reuse, and
 default flip remain blocked.
 
