@@ -130,17 +130,20 @@ rules stay pure: the launcher supplies the hostname and domain it read from the
 system, mirroring OTP's own split between `net_kernel` and `inet_db`.
 
 `parse_vm_flags` recognizes DREAM's supported `+` flags, including split and
-glued numeric forms. It retains signed `+S` values so the daemon can resolve
-zero and negative counts against host parallelism. `+P`, `+Q`, `+zdbbl`, and `+zdntgc`
-are range-checked against the pinned OTP implementation rather than clamped to
-another value. Startup uses `parse_vm_flags_checked`, so malformed or
-out-of-range values for those recognized capacity flags are usage errors,
-matching OTP; they do not fall through to a default limit. `+zdntgc` selects
-zero through 100 000 000 seconds or `infinity` for node-entry retirement. Its
-finite/infinity enum remains a scalar configuration value; runtime composition
-applies it to the VM's owning directory without adding a term dependency.
-The exact `+D` flag carries an enabled debugger mode to VM startup; absent
-`+D` leaves the debugger disabled, as in OTP.
+glued numeric forms. It retains signed `+S` and `+SDcpu` values so the daemon
+can resolve zero and negative counts against host parallelism and normal
+schedulers. `+SP` and `+SDPcpu` parse total and online scheduler percentages
+(`P`, `P:`, `:P`, `P1:P2`). `+SDio` sets dirty I/O scheduler counts (1..=1024,
+default 10). `+P`, `+Q`, `+zdbbl`, `+zdntgc`, and `+SDio` are range-checked
+against the pinned OTP implementation rather than clamped to another value.
+Startup uses `parse_vm_flags_checked`, so malformed or out-of-range values for
+those recognized capacity flags are usage errors, matching OTP; they do not fall
+through to a default limit. `+zdntgc` selects zero through 100 000 000 seconds
+or `infinity` for node-entry retirement. Its finite/infinity enum remains a
+scalar configuration value; runtime composition applies it to the VM's owning
+directory without adding a term dependency. The exact `+D` flag carries an
+enabled debugger mode to VM startup; absent `+D` leaves the debugger disabled,
+as in OTP.
 
 Unrecognized `+` entries are returned to the caller. Normal startup logs
 a warning; `DREAM_STRICT_VM_FLAGS=1` turns the first one into a startup error.

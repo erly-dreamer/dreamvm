@@ -14,6 +14,7 @@ use super::erlexec::{
 use super::init_args::hostname_or_fallback;
 use super::resources::{
     extract_async_threads, inline_runtime_vm_flags, otp_async_threads_from_env,
+    resolve_dirty_cpu_scheduler_counts, resolve_scheduler_counts_with_percentages,
 };
 use super::shim::{run_flag_to_mfa, s_flag_to_mfa, shim_entries_to_mfas, terminal_s_flag_to_mfa};
 use super::signals::{
@@ -2997,6 +2998,63 @@ fn scheduler_counts_reject_invalid_topologies() {
     assert!(resolve_scheduler_counts(Some(1), Some(2)).is_err());
 }
 
+#[test]
+fn scheduler_counts_resolve_with_percentages() {
+    let resolved =
+        resolve_scheduler_counts_with_percentages(Some(8), Some(4), Some((50, 25))).unwrap();
+    assert_eq!(
+        resolved,
+        SchedulerCounts {
+            total: 4,
+            online: 1
+        }
+    );
+
+    // percentage cannot scale total beyond 1024
+    let err = resolve_scheduler_counts_with_percentages(Some(1000), Some(1000), Some((200, 100)));
+    assert!(err.is_err());
+
+    // online cannot exceed total after percentage scaling
+    let err = resolve_scheduler_counts_with_percentages(Some(4), Some(4), Some((25, 100)));
+    assert!(err.is_err());
+}
+
+#[test]
+fn dirty_cpu_scheduler_counts_resolve_and_validate() {
+    // defaults match normal schedulers
+    let (total, online) = resolve_dirty_cpu_scheduler_counts(4, 2, None, None, None).unwrap();
+    assert_eq!((total, online), (4, 2));
+
+    // explicit counts
+    let (total, online) = resolve_dirty_cpu_scheduler_counts(8, 4, Some(4), Some(2), None).unwrap();
+    assert_eq!((total, online), (4, 2));
+
+    // bare dirty_cpu caps online at normal_online
+    let (total, online) = resolve_dirty_cpu_scheduler_counts(8, 4, Some(2), None, None).unwrap();
+    assert_eq!((total, online), (2, 2));
+
+    // percentages applied to dirty cpu
+    let (total, online) =
+        resolve_dirty_cpu_scheduler_counts(8, 4, Some(4), Some(2), Some((50, 50))).unwrap();
+    assert_eq!((total, online), (2, 1));
+
+    // dirty cpu total exceeding normal total is clamped to normal total
+    let (total, online) = resolve_dirty_cpu_scheduler_counts(4, 4, Some(8), None, None).unwrap();
+    assert_eq!((total, online), (4, 4));
+
+    // negative offsets resulting in <= 0 are rejected
+    assert!(resolve_dirty_cpu_scheduler_counts(4, 4, Some(-4), None, None).is_err());
+    assert!(resolve_dirty_cpu_scheduler_counts(4, 4, None, Some(-4), None).is_err());
+
+    // valid negative offsets
+    let (total, online) =
+        resolve_dirty_cpu_scheduler_counts(4, 4, Some(-1), Some(-1), None).unwrap();
+    assert_eq!((total, online), (3, 3));
+
+    // dirty cpu online cannot exceed dirty cpu total
+    assert!(resolve_dirty_cpu_scheduler_counts(8, 8, Some(2), Some(4), None).is_err());
+}
+
 // CB-4f: compat flag support classes.
 
 #[test]
@@ -3663,6 +3721,55 @@ fn compat_support_raises_known_glued_plus_forms_we_do_not_parse() {
     let err = check_compat_flag_support("erl", &flags(&["+Ax"]))
         .expect_err("invalid glued +A values remain a recognised gap");
     assert_eq!(err.message, "dream: erl: flag '+Ax' not yet supported");
+}
+
+#[test]
+fn compat_support_accepts_dirty_and_percentage_scheduler_flags() {
+    check_compat_flag_support(
+        "erl",
+        &flags(&[
+            "+SDio",
+            "1",
+            "+SDio1",
+            "+SDio10",
+            "+SP",
+            "50:25",
+            "+SP50:25",
+            "+SP50",
+            "+SDcpu",
+            "2:2",
+            "+SDcpu2:2",
+            "+SDcpu2",
+            "+SDPcpu",
+            "50:25",
+            "+SDPcpu50:25",
+            "+SDPcpu50",
+        ]),
+    )
+    .expect("valid dirty and percentage scheduler flags must not raise");
+}
+
+#[test]
+fn compat_support_rejects_unsupported_glued_dirty_scheduler_flags() {
+    let err = check_compat_flag_support("erl", &flags(&["+SDio0"]))
+        .expect_err("out of range +SDio0 must be rejected");
+    assert_eq!(err.message, "dream: erl: flag '+SDio0' not yet supported");
+
+    let err = check_compat_flag_support("erl", &flags(&["+SDiox"]))
+        .expect_err("non-numeric +SDiox must be rejected");
+    assert_eq!(err.message, "dream: erl: flag '+SDiox' not yet supported");
+
+    let err = check_compat_flag_support("erl", &flags(&["+SPx"]))
+        .expect_err("non-numeric +SPx must be rejected");
+    assert_eq!(err.message, "dream: erl: flag '+SPx' not yet supported");
+
+    let err = check_compat_flag_support("erl", &flags(&["+SDcpux"]))
+        .expect_err("non-numeric +SDcpux must be rejected");
+    assert_eq!(err.message, "dream: erl: flag '+SDcpux' not yet supported");
+
+    let err = check_compat_flag_support("erl", &flags(&["+SDPcpux"]))
+        .expect_err("non-numeric +SDPcpux must be rejected");
+    assert_eq!(err.message, "dream: erl: flag '+SDPcpux' not yet supported");
 }
 
 /// `-smp auto`/`-smp enable`/`-smpenable`/`-smpauto` are recognised erlexec

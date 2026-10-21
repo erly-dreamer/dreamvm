@@ -39,9 +39,18 @@ pub(super) struct SchedulerCounts {
 /// it sets `DREAM_SCHEDULERS_NO_TEST_PIN=1` to opt OUT of the debug pin (the
 /// pin is the ONLY thing that env disables; the explicit-`+S` and
 /// `DREAM_SCHEDULERS` precedence is unaffected).
+#[cfg(test)]
 pub(super) fn resolve_scheduler_counts(
     scheduler_count: Option<i32>,
     scheduler_online_count: Option<i32>,
+) -> Result<SchedulerCounts, DaemonError> {
+    resolve_scheduler_counts_with_percentages(scheduler_count, scheduler_online_count, None)
+}
+
+pub(super) fn resolve_scheduler_counts_with_percentages(
+    scheduler_count: Option<i32>,
+    scheduler_online_count: Option<i32>,
+    percentages: Option<(u32, u32)>,
 ) -> Result<SchedulerCounts, DaemonError> {
     /// Modest N>1 default for unconfigured DEBUG (test) builds: enough to
     /// exercise the cross-scheduler paths, small enough to not fork-bomb a
@@ -84,14 +93,25 @@ pub(super) fn resolve_scheduler_counts(
         Ok(resolved as usize)
     };
 
-    let total = resolve_half("scheduler", total_spec)?;
+    let mut total = resolve_half("scheduler", total_spec)?;
     // OTP's bare `+S N` keeps the current/default online count, capped by the
     // new total. An explicit M (including zero or a negative offset) resolves
     // independently against the host's default online count.
-    let online = match scheduler_online_count {
+    let mut online = match scheduler_online_count {
         Some(spec) => resolve_half("online scheduler", Some(spec))?,
         None => host_default.min(total),
     };
+
+    if let Some((p_tot, p_onln)) = percentages {
+        total = (total * p_tot as usize / 100).max(1);
+        online = (online * p_onln as usize / 100).max(1);
+        if total > 1024 {
+            return Err(DaemonError::usage(format!(
+                "+SP: resolved scheduler count ({total}) cannot exceed 1024"
+            )));
+        }
+    }
+
     if online > total {
         return Err(DaemonError::usage(format!(
             "+S: online scheduler count ({online}) cannot exceed total schedulers ({total})"
@@ -99,6 +119,74 @@ pub(super) fn resolve_scheduler_counts(
     }
 
     Ok(SchedulerCounts { total, online })
+}
+
+pub(super) fn resolve_dirty_cpu_scheduler_counts(
+    normal_total: usize,
+    normal_online: usize,
+    dirty_cpu: Option<i32>,
+    dirty_cpu_online: Option<i32>,
+    percentages: Option<(u32, u32)>,
+) -> Result<(usize, usize), DaemonError> {
+    let mut total = match dirty_cpu {
+        None | Some(0) => normal_total,
+        Some(n) if n > 0 => n as usize,
+        Some(n) => {
+            let offset = normal_total as i64 + n as i64;
+            if offset < 1 {
+                return Err(DaemonError::usage(format!(
+                    "+SDcpu: dirty CPU scheduler count ({offset}) must be at least 1"
+                )));
+            }
+            offset as usize
+        }
+    };
+    if !(1..=1024).contains(&total) {
+        return Err(DaemonError::usage(format!(
+            "+SDcpu: dirty CPU scheduler count ({total}) must be between 1 and 1024"
+        )));
+    }
+    let mut online = match dirty_cpu_online {
+        Some(0) => normal_online,
+        Some(n) if n > 0 => n as usize,
+        Some(n) => {
+            let offset = normal_online as i64 + n as i64;
+            if offset < 1 {
+                return Err(DaemonError::usage(format!(
+                    "+SDcpu: dirty CPU scheduler online count ({offset}) must be at least 1"
+                )));
+            }
+            offset as usize
+        }
+        None if dirty_cpu.is_some() => total.min(normal_online),
+        None => normal_online,
+    };
+    if !(1..=1024).contains(&online) {
+        return Err(DaemonError::usage(format!(
+            "+SDcpu: dirty CPU scheduler online count ({online}) must be between 1 and 1024"
+        )));
+    }
+    if online > total {
+        return Err(DaemonError::usage(format!(
+            "+SDcpu: dirty CPU scheduler online count ({online}) cannot exceed total dirty CPU schedulers ({total})"
+        )));
+    }
+
+    if let Some((p_tot, p_onln)) = percentages {
+        total = (total * p_tot as usize / 100).max(1);
+        online = (online * p_onln as usize / 100).max(1);
+        if online > total {
+            return Err(DaemonError::usage(format!(
+                "+SDPcpu: dirty CPU scheduler online count ({online}) cannot exceed total dirty CPU schedulers ({total})"
+            )));
+        }
+    }
+
+    // OTP erl_init.c:1188-1201 clamps dirty CPU schedulers to normal schedulers.
+    total = total.min(normal_total).max(1);
+    online = online.min(normal_online).min(total).max(1);
+
+    Ok((total, online))
 }
 
 /// Apply cgroup v2 memory-limit-aware default caps for max_processes.

@@ -104,8 +104,8 @@ pub use seed::{
     EnvTuple, collect_env_tuples_from_app, collect_env_tuples_from_sys_config, kernel_env_value,
 };
 pub use vm_args::{
-    parse_scheduler_arg, parse_vm_flags, parse_vm_flags_checked, report_unrecognized_vm_flags,
-    resolve_epmd_module, validate_mode_flag, vm_arg_value,
+    parse_scheduler_arg, parse_scheduler_percentage_arg, parse_vm_flags, parse_vm_flags_checked,
+    report_unrecognized_vm_flags, resolve_epmd_module, validate_mode_flag, vm_arg_value,
 };
 pub use vm_config::{
     BareNameHostError, BootConfig, BootMode, BootTable, BreakMode, CliOverrides, CodeTable,

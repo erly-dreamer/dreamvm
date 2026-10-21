@@ -504,10 +504,58 @@ pub fn parse_scheduler_arg(value: &str) -> Option<(Option<i32>, Option<i32>)> {
     }
 }
 
+/// Parse OTP's documented `+SP` and `+SDPcpu` percentage grammar.
+///
+/// Returns `(total_percentage, online_percentage)`. Values must be non-negative.
+/// Parse `+SP` and `+SDPcpu` scheduler percentages into `(total_pct, online_pct)`.
+///
+/// Follows OTP `erl_init.c:955-977`:
+/// - `:P` sets `total = 100, online = P`
+/// - `P` or `P:` sets `total = P, online = min(P, 100)`
+/// - `P1:P2` sets `total = P1, online = P2`
+/// - Rejects `0` values or values that fail parsing as `u32`.
+pub fn parse_scheduler_percentage_arg(value: &str) -> Option<(u32, u32)> {
+    if let Some((total_str, online_str)) = value.split_once(':') {
+        if online_str.contains(':') {
+            return None;
+        }
+        if total_str.is_empty() {
+            let ponln = online_str.parse::<u32>().ok()?;
+            if ponln == 0 {
+                return None;
+            }
+            Some((100, ponln))
+        } else if online_str.is_empty() {
+            let ptot = total_str.parse::<u32>().ok()?;
+            if ptot == 0 {
+                return None;
+            }
+            let ponln = ptot.min(100);
+            Some((ptot, ponln))
+        } else {
+            let ptot = total_str.parse::<u32>().ok()?;
+            let ponln = online_str.parse::<u32>().ok()?;
+            if ptot == 0 || ponln == 0 {
+                return None;
+            }
+            Some((ptot, ponln))
+        }
+    } else {
+        let ptot = value.parse::<u32>().ok()?;
+        if ptot == 0 {
+            return None;
+        }
+        let ponln = ptot.min(100);
+        Some((ptot, ponln))
+    }
+}
+
 /// Normalizes the capacity flags that OTP accepts glued (`+P4096`) or with a
 /// separate argument (`+P 4096`) into the canonical flag and its value, if any.
 fn numeric_flag_arg(flag: &VmFlag) -> Option<(&'static str, Option<&str>)> {
-    for prefix in ["+zdbbl", "+P", "+Q", "+S", "+t", "+A", "+e"] {
+    for prefix in [
+        "+SDPcpu", "+SDcpu", "+SDio", "+SP", "+zdbbl", "+P", "+Q", "+S", "+t", "+A", "+e",
+    ] {
         let Some(suffix) = flag.name.strip_prefix(prefix) else {
             continue;
         };
@@ -518,7 +566,7 @@ fn numeric_flag_arg(flag: &VmFlag) -> Option<(&'static str, Option<&str>)> {
             matches!(prefix, "+P" | "+Q" | "+zdbbl")
                 || byte.is_ascii_digit()
                 || matches!(byte, b'-' | b'+')
-                || (prefix == "+S" && *byte == b':')
+                || (matches!(prefix, "+S" | "+SP" | "+SDcpu" | "+SDPcpu") && *byte == b':')
         });
         if glued {
             return Some((prefix, Some(suffix)));
@@ -565,6 +613,25 @@ fn parse_numeric_flag(
                 flags.schedulers = total;
                 flags.schedulers_online = online;
             }
+            None => unknown.push(name.to_owned()),
+        },
+        ("+SDio", value) => match value.and_then(|v| v.parse::<usize>().ok()) {
+            Some(n) if (1..=1024).contains(&n) => flags.dirty_io_schedulers = Some(n),
+            _ => unknown.push(name.to_owned()),
+        },
+        ("+SP", value) => match value.and_then(parse_scheduler_percentage_arg) {
+            Some(percentages) => flags.scheduler_percentages = Some(percentages),
+            None => unknown.push(name.to_owned()),
+        },
+        ("+SDcpu", value) => match value.and_then(parse_scheduler_arg) {
+            Some((total, online)) => {
+                flags.dirty_cpu_schedulers = total;
+                flags.dirty_cpu_schedulers_online = online;
+            }
+            None => unknown.push(name.to_owned()),
+        },
+        ("+SDPcpu", value) => match value.and_then(parse_scheduler_percentage_arg) {
+            Some(percentages) => flags.dirty_cpu_percentages = Some(percentages),
             None => unknown.push(name.to_owned()),
         },
         ("+t", value) => match value.and_then(|v| v.parse().ok()) {
@@ -1079,6 +1146,69 @@ mod tests {
             assert_eq!(flags.schedulers_online, None, "source: {source:?}");
             assert_eq!(unknown, vec!["+S"], "source: {source:?}");
         }
+    }
+
+    #[test]
+    fn plus_sdio_sets_dirty_io_schedulers() {
+        for (source, expected) in [
+            ("+SDio 1\n", Some(1)),
+            ("+SDio 10\n", Some(10)),
+            ("+SDio 1024\n", Some(1024)),
+            ("+SDio4\n", Some(4)),
+        ] {
+            let (flags, unknown) = parse_vm_flags(&parse(source));
+            assert_eq!(flags.dirty_io_schedulers, expected, "source: {source:?}");
+            assert!(unknown.is_empty(), "source: {source:?}");
+        }
+    }
+
+    #[test]
+    fn plus_sdio_rejects_out_of_range_or_malformed() {
+        for source in ["+SDio 0\n", "+SDio 1025\n", "+SDio nope\n", "+SDio\n"] {
+            let (flags, unknown) = parse_vm_flags(&parse(source));
+            assert_eq!(flags.dirty_io_schedulers, None, "source: {source:?}");
+            assert_eq!(unknown, vec!["+SDio"], "source: {source:?}");
+        }
+    }
+
+    #[test]
+    fn plus_sp_sets_scheduler_percentages() {
+        for (source, expected) in [
+            ("+SP 50:25\n", Some((50, 25))),
+            ("+SP :25\n", Some((100, 25))),
+            ("+SP 50:\n", Some((50, 50))),
+            ("+SP 150:\n", Some((150, 100))),
+            ("+SP 50\n", Some((50, 50))),
+            ("+SP50:25\n", Some((50, 25))),
+        ] {
+            let (flags, unknown) = parse_vm_flags(&parse(source));
+            assert_eq!(flags.scheduler_percentages, expected, "source: {source:?}");
+            assert!(unknown.is_empty(), "source: {source:?}");
+        }
+
+        for source in [
+            "+SP 0\n",
+            "+SP 0:25\n",
+            "+SP 25:0\n",
+            "+SP :0\n",
+            "+SP 0:\n",
+        ] {
+            let (flags, unknown) = parse_vm_flags(&parse(source));
+            assert_eq!(flags.scheduler_percentages, None, "source: {source:?}");
+            assert_eq!(unknown, vec!["+SP"], "source: {source:?}");
+        }
+    }
+
+    #[test]
+    fn plus_sdcpu_and_sdpcpu_parse() {
+        let (flags, unknown) = parse_vm_flags(&parse("+SDcpu 4:2\n"));
+        assert_eq!(flags.dirty_cpu_schedulers, Some(4));
+        assert_eq!(flags.dirty_cpu_schedulers_online, Some(2));
+        assert!(unknown.is_empty());
+
+        let (flags, unknown) = parse_vm_flags(&parse("+SDPcpu 50:25\n"));
+        assert_eq!(flags.dirty_cpu_percentages, Some((50, 25)));
+        assert!(unknown.is_empty());
     }
 
     #[test]

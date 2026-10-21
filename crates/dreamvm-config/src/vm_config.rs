@@ -394,7 +394,7 @@ pub fn bare_name_host_part(
 /// [`resolve`] to build it from the layered sources; [`VmConfig::default`]
 /// gives the built-in defaults alone (each field's own `Default`, which for
 /// the logging/crashdump knobs carries OTP's own defaults, not blank ones).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmConfig {
     /// The Erlang node name (`-name` / `-sname` in `vm.args`; `node` in
     /// `dream.toml`). `None` means a non-distributed node (`nonode@nohost`).
@@ -446,6 +446,47 @@ pub struct VmConfig {
     pub release: ReleaseConfig,
     /// Native-wrapper version metadata from `[native]`.
     pub native: NativeConfig,
+    /// Number of dirty I/O schedulers (`+SDio`, `system_info(dirty_io_schedulers)`).
+    ///
+    /// OTP defaults to 10 (`ERTS_DIRTY_IO_SCHEDULERS`). Range: 1..=1024.
+    pub dirty_io_schedulers: usize,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            node: None,
+            node_name_mode: NodeNameMode::default(),
+            cookie: None,
+            code_paths: Vec::new(),
+            logging: LoggingConfig::default(),
+            crashdump: CrashdumpConfig::default(),
+            scheduler: SchedulerConfig::default(),
+            dist: DistConfig::default(),
+            cluster: ClusterConfig::default(),
+            boot: BootConfig::default(),
+            heart_command: None,
+            health: HealthConfig::default(),
+            security: SecurityConfig::default(),
+            release: ReleaseConfig::default(),
+            native: NativeConfig::default(),
+            dirty_io_schedulers: 10,
+        }
+    }
+}
+
+impl VmConfig {
+    /// Set the number of dirty I/O schedulers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `count == 0`.
+    #[must_use]
+    pub fn with_dirty_io_schedulers(mut self, count: usize) -> Self {
+        assert!(count > 0, "dirty_io_schedulers must be greater than zero");
+        self.dirty_io_schedulers = count;
+        self
+    }
 }
 
 /// Largest accepted `[logging] ring_capacity`. The ring holds every retained
@@ -687,6 +728,18 @@ pub struct SchedulerConfig {
     /// requested total and the host's default online count. Like the total,
     /// zero selects the host default and negative values are default-relative.
     pub scheduler_online_count: Option<i32>,
+
+    /// `+SP <P>` / `+SP <P1:P2>`, scheduler thread count percentages.
+    pub scheduler_percentages: Option<(u32, u32)>,
+
+    /// `+SDcpu <D>` / `+SDcpu <D1:D2>`, dirty CPU scheduler thread count.
+    pub dirty_cpu_schedulers: Option<i32>,
+
+    /// Initially-online half of `+SDcpu`.
+    pub dirty_cpu_schedulers_online: Option<i32>,
+
+    /// `+SDPcpu <P>` / `+SDPcpu <P1:P2>`, dirty CPU scheduler thread percentages.
+    pub dirty_cpu_percentages: Option<(u32, u32)>,
 
     /// `+K true|false`, kernel-poll mode.
     ///
@@ -1035,6 +1088,23 @@ pub struct VmFlags {
     /// (multiplied by 1 024 at parse time). Not yet wired into the dist
     /// layer; surfaced via `erlang:system_info(dist_buf_busy_limit)`.
     pub dist_buf_busy_limit: Option<u64>,
+
+    /// `+SDio <N>`, dirty I/O scheduler count.
+    ///
+    /// OTP default: 10 (`ERTS_DIRTY_IO_SCHEDULERS`). Range: 1..=1024.
+    pub dirty_io_schedulers: Option<usize>,
+
+    /// `+SP <P>` / `+SP <P1:P2>`, scheduler percentage of configured/available logical CPUs.
+    pub scheduler_percentages: Option<(u32, u32)>,
+
+    /// `+SDcpu <D>` / `+SDcpu <D1:D2>`, dirty CPU scheduler count.
+    pub dirty_cpu_schedulers: Option<i32>,
+
+    /// Initially-online half of `+SDcpu`.
+    pub dirty_cpu_schedulers_online: Option<i32>,
+
+    /// `+SDPcpu <P>` / `+SDPcpu <P1:P2>`, dirty CPU scheduler percentage.
+    pub dirty_cpu_percentages: Option<(u32, u32)>,
 
     /// `+zdntgc <SECONDS|infinity>`, unused node-entry retirement delay.
     ///
@@ -2454,6 +2524,18 @@ pub fn resolve(
             .max_signal_queue_len
             .filter(|&n| n > 0)
             .or(defaults.scheduler.max_signal_queue_len),
+        scheduler_percentages: vm_flags
+            .scheduler_percentages
+            .or(defaults.scheduler.scheduler_percentages),
+        dirty_cpu_schedulers: vm_flags
+            .dirty_cpu_schedulers
+            .or(defaults.scheduler.dirty_cpu_schedulers),
+        dirty_cpu_schedulers_online: vm_flags
+            .dirty_cpu_schedulers_online
+            .or(defaults.scheduler.dirty_cpu_schedulers_online),
+        dirty_cpu_percentages: vm_flags
+            .dirty_cpu_percentages
+            .or(defaults.scheduler.dirty_cpu_percentages),
     };
 
     // TLS material comes only from dream.toml (no CLI/env rung -- PEM paths are
@@ -2620,6 +2702,9 @@ pub fn resolve(
         native: NativeConfig {
             verified_against: file.native.verified_against.clone(),
         },
+        dirty_io_schedulers: vm_flags
+            .dirty_io_schedulers
+            .unwrap_or(defaults.dirty_io_schedulers),
     }
 }
 
@@ -2753,6 +2838,19 @@ mod tests {
         assert_eq!(cfg.health.bind, None);
         assert_eq!(cfg.release, ReleaseConfig::default());
         assert_eq!(cfg.native, NativeConfig::default());
+        assert_eq!(cfg.dirty_io_schedulers, 10);
+    }
+
+    #[test]
+    fn with_dirty_io_schedulers_updates_config() {
+        let cfg = VmConfig::default().with_dirty_io_schedulers(4);
+        assert_eq!(cfg.dirty_io_schedulers, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "dirty_io_schedulers must be greater than zero")]
+    fn with_dirty_io_schedulers_panics_on_zero() {
+        let _ = VmConfig::default().with_dirty_io_schedulers(0);
     }
 
     // -- [boot] start_apps (ADR 0012: controller knob removed) ---------------

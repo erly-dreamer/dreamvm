@@ -123,10 +123,12 @@ use on_demand::{
     fail_closed_dynamic_distribution, finish_on_demand_dist, on_demand_tick_wait,
     pump_on_demand_dist_boot, serve_master_distribution_boot_step,
 };
+#[cfg(test)]
+use resources::resolve_scheduler_counts;
 use resources::{
     SchedulerCounts, VmResourceSnapshot, apply_cgroup_advisory_defaults, configure_vm_flags,
-    configured_atom_table, extract_atom_table_size, resolve_scheduler_counts,
-    resolved_async_threads,
+    configured_atom_table, extract_atom_table_size, resolve_dirty_cpu_scheduler_counts,
+    resolve_scheduler_counts_with_percentages, resolved_async_threads,
 };
 pub(crate) use serve::halt_code_for_exit;
 use serve::{
@@ -1380,6 +1382,9 @@ async fn run_node(
         memory_accounting,
     );
     scheduler.configure_blocking_pool_size(Some(BLOCKING_POOL_SIZE));
+    scheduler
+        .vm_registries()
+        .set_dirty_io_schedulers(config.dirty_io_schedulers.max(1));
     if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&config.logging.level) {
         scheduler
             .logging_backend()
@@ -1549,6 +1554,20 @@ async fn run_node(
     // Apply them after the cgroup advisory so an explicit dream.toml value is
     // never replaced by a host-derived default.
     apply_resolved_capacity_limits(&mut scheduler, &config)?;
+
+    // Validate scheduler topologies early so invalid CLI configurations fail fast.
+    let early_scheduler_counts = resolve_scheduler_counts_with_percentages(
+        config.scheduler.scheduler_count,
+        config.scheduler.scheduler_online_count,
+        config.scheduler.scheduler_percentages,
+    )?;
+    let _ = resolve_dirty_cpu_scheduler_counts(
+        early_scheduler_counts.total,
+        early_scheduler_counts.online,
+        config.scheduler.dirty_cpu_schedulers,
+        config.scheduler.dirty_cpu_schedulers_online,
+        config.scheduler.dirty_cpu_percentages,
+    )?;
 
     // Health probe (#77): spawn the probe listener task before the boot script
     // so /healthz returns 200 as soon as the listener is bound (independent of
@@ -1926,11 +1945,20 @@ async fn run_node(
     // `None` for the overwhelmingly common case (no boot-eval `net_kernel:start`),
     // keeping the loop below byte-identical.
     let mut on_demand_dist: Option<OnDemandDist> = None;
-    let scheduler_counts = resolve_scheduler_counts(
+    let scheduler_counts = resolve_scheduler_counts_with_percentages(
         config.scheduler.scheduler_count,
         config.scheduler.scheduler_online_count,
+        config.scheduler.scheduler_percentages,
+    )?;
+    let (dirty_cpu_total, dirty_cpu_online) = resolve_dirty_cpu_scheduler_counts(
+        scheduler_counts.total,
+        scheduler_counts.online,
+        config.scheduler.dirty_cpu_schedulers,
+        config.scheduler.dirty_cpu_schedulers_online,
+        config.scheduler.dirty_cpu_percentages,
     )?;
     let (scheduler, shim_exit, shim_siblings) = if !native_dist_owns {
+        scheduler.set_dirty_cpu_scheduler_counts(dirty_cpu_total, dirty_cpu_online);
         run_erl_shim_flags_scaled(
             scheduler,
             &args,

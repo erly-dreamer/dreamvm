@@ -2323,7 +2323,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
                     let dirty_io_tag = builder.atom(erly_symbols::Atom::known("dirty_io"))?;
                     let dirty_io_total = builder.unsigned_integer(
-                        dreamvm_resources::runtime_metrics::DIRTY_IO_SCHEDULERS as u64,
+                        vm.dirty_io_schedulers.load(Ordering::Relaxed) as u64,
                     )?;
                     let dirty_io_tuple = builder.tuple(&[
                         dirty_io_tag,
@@ -2382,10 +2382,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Query::DirtyCpuSchedulersOnline => {
                             vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed) as u64
                         }
-                        Query::DirtyIoSchedulers => u64::try_from(
-                            dreamvm_resources::runtime_metrics::DIRTY_IO_SCHEDULERS,
-                        )
-                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        Query::DirtyIoSchedulers => {
+                            vm.dirty_io_schedulers.load(Ordering::Relaxed) as u64
+                        }
                         Query::ThreadPoolSize => u64::try_from(
                             thread_pool_size.expect("thread-pool query observed its runtime"),
                         )

@@ -173,9 +173,9 @@ pub enum DirtyWorkKind {
     Io,
 }
 
-/// Configured logical dirty-IO seats, matching the pinned OTP default.
+/// Default logical dirty-IO seats, matching the pinned OTP default (`ERTS_DIRTY_IO_SCHEDULERS`).
 ///
-/// DREAM does not currently expose a dirty-IO composition override.
+/// Can be overridden at VM boot via the `+SDio` flag.
 pub const DIRTY_IO_SCHEDULERS: usize = 10;
 
 /// Queued and executing native work for one declared dirty kind.

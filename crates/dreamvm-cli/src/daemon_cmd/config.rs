@@ -712,7 +712,9 @@ pub(super) fn collect_vm_args_flags(
     args: &DaemonArgs,
     vm_args_path: Option<&Path>,
 ) -> Result<VmFlags, DaemonError> {
-    use dreamvm_config::{parse_scheduler_arg, parse_vm_flags_checked};
+    use dreamvm_config::{
+        parse_scheduler_arg, parse_scheduler_percentage_arg, parse_vm_flags_checked,
+    };
 
     let mut collected: Vec<erly_config::VmFlag> = Vec::new();
 
@@ -729,9 +731,10 @@ pub(super) fn collect_vm_args_flags(
         collected.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
 
-    // `+S` is a startup topology contract, not an advisory tuning flag. OTP
-    // aborts startup for a missing or malformed value; do the same before the
-    // general unknown-flag warning path can silently fall back to defaults.
+    // `+S`, `+SDio`, `+SP`, `+SDcpu`, and `+SDPcpu` are startup topology
+    // contracts, not advisory tuning flags. OTP aborts startup for a missing or
+    // malformed value; do the same before the general unknown-flag warning path
+    // can silently fall back to defaults.
     for flag in &collected {
         let value = if flag.name == "+S" {
             flag.args.first().map(String::as_str)
@@ -753,6 +756,117 @@ pub(super) fn collect_vm_args_flags(
             return Err(DaemonError::usage(format!(
                 "invalid +S scheduler specification {value:?}; expected N, N:M, N:, or :M"
             )));
+        }
+
+        let (is_sdio, sdio_value) = if flag.name == "+SDio" {
+            (true, flag.args.first().map(String::as_str))
+        } else if let Some(suffix) = flag.name.strip_prefix("+SDio") {
+            (
+                true,
+                if suffix.is_empty() {
+                    flag.args.first().map(String::as_str)
+                } else {
+                    Some(suffix)
+                },
+            )
+        } else {
+            (false, None)
+        };
+        if is_sdio {
+            let Some(val) = sdio_value else {
+                return Err(DaemonError::usage(
+                    "+SDio requires a dirty I/O scheduler count",
+                ));
+            };
+            match val.parse::<usize>() {
+                Ok(n) if (1..=1024).contains(&n) => {}
+                _ => {
+                    return Err(DaemonError::usage(format!(
+                        "invalid +SDio dirty I/O scheduler count {val:?}; expected an integer from 1 to 1024"
+                    )));
+                }
+            }
+        }
+
+        let (is_sp, sp_value) = if flag.name == "+SP" {
+            (true, flag.args.first().map(String::as_str))
+        } else if let Some(suffix) = flag.name.strip_prefix("+SP") {
+            (
+                true,
+                if suffix.is_empty() {
+                    flag.args.first().map(String::as_str)
+                } else {
+                    Some(suffix)
+                },
+            )
+        } else {
+            (false, None)
+        };
+        if is_sp {
+            let Some(val) = sp_value else {
+                return Err(DaemonError::usage(
+                    "+SP requires a scheduler percentage specification",
+                ));
+            };
+            if parse_scheduler_percentage_arg(val).is_none() {
+                return Err(DaemonError::usage(format!(
+                    "invalid +SP scheduler percentage specification {val:?}; expected P, P1:P2, P:, or :P"
+                )));
+            }
+        }
+
+        let (is_sdcpu, sdcpu_value) = if flag.name == "+SDcpu" {
+            (true, flag.args.first().map(String::as_str))
+        } else if let Some(suffix) = flag.name.strip_prefix("+SDcpu") {
+            (
+                true,
+                if suffix.is_empty() {
+                    flag.args.first().map(String::as_str)
+                } else {
+                    Some(suffix)
+                },
+            )
+        } else {
+            (false, None)
+        };
+        if is_sdcpu {
+            let Some(val) = sdcpu_value else {
+                return Err(DaemonError::usage(
+                    "+SDcpu requires a dirty CPU scheduler count",
+                ));
+            };
+            if parse_scheduler_arg(val).is_none() {
+                return Err(DaemonError::usage(format!(
+                    "invalid +SDcpu dirty CPU scheduler specification {val:?}; expected D, D1:D2, D:, or :D"
+                )));
+            }
+        }
+
+        let (is_sdpcpu, sdpcpu_value) = if flag.name == "+SDPcpu" {
+            (true, flag.args.first().map(String::as_str))
+        } else if let Some(suffix) = flag.name.strip_prefix("+SDPcpu") {
+            (
+                true,
+                if suffix.is_empty() {
+                    flag.args.first().map(String::as_str)
+                } else {
+                    Some(suffix)
+                },
+            )
+        } else {
+            (false, None)
+        };
+        if is_sdpcpu {
+            let Some(val) = sdpcpu_value else {
+                return Err(DaemonError::usage(
+                    "+SDPcpu requires a dirty CPU scheduler percentage specification",
+                ));
+            };
+            if parse_scheduler_percentage_arg(val).is_none() {
+                return Err(DaemonError::usage(format!(
+                    "invalid +SDPcpu dirty CPU scheduler percentage specification {val:?}; expected P, P1:P2, P:, or :P"
+                )));
+            }
         }
     }
 

@@ -3395,17 +3395,37 @@ impl Scheduler {
             .vm_registries
             .total_schedulers
             .store(total as usize, std::sync::atomic::Ordering::Relaxed);
-        // Seed logical dirty-CPU seats from the finalized normal composition.
+        // Seed logical dirty-CPU seats from the finalized normal composition,
+        // unless explicitly configured via +SDcpu / +SDPcpu.
         // Their online count governs callback entry on the existing backend;
         // changing it leaves already-running callbacks uninterrupted.
+        if !self
+            .env
+            .vm_registries
+            .dirty_cpu_configured
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.env
+                .vm_registries
+                .dirty_cpu_schedulers
+                .store(total as usize, std::sync::atomic::Ordering::Relaxed);
+            self.env
+                .vm_registries
+                .dirty_cpu_schedulers_online
+                .store(online as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Set the number of dirty I/O schedulers on this VM.
+    pub fn set_dirty_io_schedulers(&self, count: usize) {
+        self.env.vm_registries.set_dirty_io_schedulers(count);
+    }
+
+    /// Set the total and initially-online dirty CPU scheduler counts.
+    pub fn set_dirty_cpu_scheduler_counts(&self, total: usize, online: usize) {
         self.env
             .vm_registries
-            .dirty_cpu_schedulers
-            .store(total as usize, std::sync::atomic::Ordering::Relaxed);
-        self.env
-            .vm_registries
-            .dirty_cpu_schedulers_online
-            .store(online as usize, std::sync::atomic::Ordering::Relaxed);
+            .set_dirty_cpu_scheduler_counts(total, online);
     }
 
     /// Install the parsed command-line flags for `init:get_argument/1`.

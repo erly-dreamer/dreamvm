@@ -490,7 +490,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 vm.runtime_metrics.prepare_dirty_seats(
                     vm.dirty_cpu_schedulers.load(Ordering::Relaxed),
                     vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed),
-                    dreamvm_resources::runtime_metrics::DIRTY_IO_SCHEDULERS,
+                    vm.dirty_io_schedulers.load(Ordering::Relaxed),
                 )
             };
             let accounting = dreamvm_resources::blocking_pool::current()

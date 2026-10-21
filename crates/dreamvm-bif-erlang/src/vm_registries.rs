@@ -827,6 +827,14 @@ pub struct VmRegistries {
     /// OTP's BIF contract only and does not gate DREAM execution topology.
     pub dirty_cpu_schedulers_online: AtomicUsize,
 
+    /// Whether dirty CPU schedulers were explicitly configured via `+SDcpu`/`+SDPcpu`.
+    pub dirty_cpu_configured: AtomicBool,
+
+    /// Number of dirty I/O schedulers (`+SDio`, `system_info(dirty_io_schedulers)`).
+    ///
+    /// OTP defaults to 10 (`ERTS_DIRTY_IO_SCHEDULERS`). Range: 1..=1024.
+    pub dirty_io_schedulers: AtomicUsize,
+
     // -----------------------------------------------------------------------
     // Trace fast-path counters
     // -----------------------------------------------------------------------
@@ -1526,6 +1534,25 @@ impl VmRegistries {
         self.debugger_enabled() && self.debugger_line_breakpoints()
     }
 
+    /// Report the configured number of dirty I/O schedulers.
+    #[must_use]
+    pub fn dirty_io_schedulers(&self) -> usize {
+        self.dirty_io_schedulers.load(Ordering::Relaxed)
+    }
+
+    /// Set the number of dirty I/O schedulers.
+    pub fn set_dirty_io_schedulers(&self, count: usize) {
+        self.dirty_io_schedulers.store(count, Ordering::Relaxed);
+    }
+
+    /// Set the total and initially-online dirty CPU scheduler counts.
+    pub fn set_dirty_cpu_scheduler_counts(&self, total: usize, online: usize) {
+        self.dirty_cpu_schedulers.store(total, Ordering::Relaxed);
+        self.dirty_cpu_schedulers_online
+            .store(online, Ordering::Relaxed);
+        self.dirty_cpu_configured.store(true, Ordering::Relaxed);
+    }
+
     /// Report current VM-wide code coverage mode.
     #[must_use]
     pub fn coverage_mode(&self) -> dreamvm_term::CoverageMode {
@@ -1721,6 +1748,10 @@ impl VmRegistries {
                     total_schedulers: AtomicUsize::new(1),
                     dirty_cpu_schedulers: AtomicUsize::new(1),
                     dirty_cpu_schedulers_online: AtomicUsize::new(1),
+                    dirty_cpu_configured: AtomicBool::new(false),
+                    dirty_io_schedulers: AtomicUsize::new(
+                        dreamvm_resources::runtime_metrics::DIRTY_IO_SCHEDULERS,
+                    ),
                     sessions_with_patterns: AtomicU64::new(0),
                     sessions_with_meta_patterns: AtomicU64::new(0),
                     sessions_with_call_count: AtomicU64::new(0),

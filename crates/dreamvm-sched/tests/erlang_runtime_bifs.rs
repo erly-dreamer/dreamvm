@@ -1160,6 +1160,33 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn erlang_system_info_dirty_io_schedulers_reflects_configuration() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: erlc not available");
+        return;
+    };
+
+    let dir = unique_tmpdir("dirty-io-scheds");
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_dirty_io",
+        "-module(erlang_runtime_dirty_io).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erlang:system_info(dirty_io_schedulers).\n",
+    );
+
+    let mut sched = runtime_scheduler();
+    sched.set_dirty_io_schedulers(4);
+    let module = install_module(&mut sched, &dir, "erlang_runtime_dirty_io");
+    let value = drive_function(&mut sched, module, "run");
+    assert_eq!(term_to_i64(&value), Some(4));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Build-variant capability queries match OTP's compile-time relationships.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::system_info_1`. The

@@ -1050,7 +1050,8 @@ pub(super) fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
     let support = match tok {
         // VM/runtime flags DREAM applies or deliberately accepts today.
         "+P" | "+Q" | "+S" | "+t" | "+A" | "+e" | "+zdbbl" | "+Bd" | "+Bi" | "+Bc" | "+B" | "+D"
-        | "+W" | "+K" | "+stbt" | "+sbt" | "+pc" | "+C" | "+JPcover" => Supported,
+        | "+W" | "+K" | "+stbt" | "+sbt" | "+pc" | "+C" | "+JPcover" | "+SP" | "+SDcpu"
+        | "+SDPcpu" | "+SDio" => Supported,
         t if t.starts_with("+zdntgc") => Supported,
         t if t.starts_with("+JPcover") => Supported,
         t if is_supported_glued_scheduler_bind_type(t) => Supported,
@@ -1062,7 +1063,7 @@ pub(super) fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // by DREAM's VM flag parser. Leave unknown `+ZZ...` pass-through so
         // typo handling stays on the existing warn/strict path.
         "+a" | "+i" | "+n" | "+T" | "+R" | "+Di" | "+IOt" | "+IOp" | "+IOPt" | "+IOPp" | "+IOs"
-        | "+J" | "+SP" | "+SDcpu" | "+SDPcpu" | "+SDio" => RaiseNotYet,
+        | "+J" => RaiseNotYet,
         t if is_unsupported_glued_plus_flag(t) => RaiseNotYet,
 
         // Init / boot flags that are either applied by the daemon or made
@@ -1153,14 +1154,20 @@ pub(super) fn is_scheduler_bind_type_value(value: &str) -> bool {
 pub(super) fn is_supported_glued_numeric_vm_flag(tok: &str) -> bool {
     glued_numeric_vm_flag_value(tok).is_some_and(|(prefix, value)| match prefix {
         "+P" | "+Q" | "+t" | "+zdbbl" => value.parse::<u64>().is_ok(),
-        "+S" => dreamvm_config::parse_scheduler_arg(value).is_some(),
+        "+S" | "+SDcpu" => dreamvm_config::parse_scheduler_arg(value).is_some(),
+        "+SP" | "+SDPcpu" => dreamvm_config::parse_scheduler_percentage_arg(value).is_some(),
+        "+SDio" => value
+            .parse::<usize>()
+            .is_ok_and(|n| (1..=1024).contains(&n)),
         "+A" | "+e" => value.parse::<u32>().is_ok(),
         _ => false,
     })
 }
 
 pub(super) fn glued_numeric_vm_flag_value(tok: &str) -> Option<(&'static str, &str)> {
-    for prefix in ["+zdbbl", "+P", "+Q", "+S", "+t", "+A", "+e"] {
+    for prefix in [
+        "+SDPcpu", "+SDcpu", "+SDio", "+SP", "+zdbbl", "+P", "+Q", "+S", "+t", "+A", "+e",
+    ] {
         if let Some(value) = tok.strip_prefix(prefix)
             && !value.is_empty()
         {

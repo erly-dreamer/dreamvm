@@ -501,7 +501,8 @@ pub fn wall_time_snapshot(
             .load(std::sync::atomic::Ordering::Relaxed),
         vm.dirty_cpu_schedulers_online
             .load(std::sync::atomic::Ordering::Relaxed),
-        dreamvm_resources::runtime_metrics::DIRTY_IO_SCHEDULERS,
+        vm.dirty_io_schedulers
+            .load(std::sync::atomic::Ordering::Relaxed),
     )?;
     wall_time_snapshot_inner(vm, Some(include_io))
 }
