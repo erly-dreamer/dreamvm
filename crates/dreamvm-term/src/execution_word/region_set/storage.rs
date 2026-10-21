@@ -9522,7 +9522,8 @@ impl RegionSetOwner {
             .len()
             .checked_mul(size_of::<ColdRecord>())
             .expect("occupied cold payload bytes fit the original vector allocation");
-        let bytes = bytes.checked_add(source.core.boxed_record_bytes())
+        let bytes = bytes
+            .checked_add(source.core.boxed_record_bytes())
             .expect("prepared cold capacity bounds occupied payload bytes");
         bytes.div_ceil(size_of::<ExecutionWord>())
     }

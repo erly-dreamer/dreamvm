@@ -338,7 +338,8 @@ impl RegionSetCore {
         // Every admitted record consumes a seat. Bound all possible owned box
         // extents and seats before allocation so fitting publication adds only
         // proven in-range values and cannot introduce a refusal after writes.
-        descriptor.cold_capacity
+        descriptor
+            .cold_capacity
             .checked_mul(size_of::<ColdRecord>() + ColdRecord::maximum_boxed_bytes())
             .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
         let young = DirectBuffer::prepare(descriptor.young_capacity, &allocator)?;
@@ -403,7 +404,8 @@ impl RegionSetCore {
 
     pub(super) fn append_record(&mut self, slot: ColdSlot) {
         assert!(self.cold.len() < self.descriptor.cold_capacity);
-        let boxed_record_bytes = self.boxed_record_bytes
+        let boxed_record_bytes = self
+            .boxed_record_bytes
             .checked_add(slot.record.boxed_requested_bytes())
             .expect("prepared cold capacity bounds every owned box extent");
         self.cold.push(slot);
@@ -431,7 +433,8 @@ impl RegionSetCore {
         // Published resource drops report through this outer containment,
         // rather than the preparation-only resource wrapper.
         for (index, slot) in self.cold.drain(..).enumerate() {
-            self.boxed_record_bytes = self.boxed_record_bytes
+            self.boxed_record_bytes = self
+                .boxed_record_bytes
                 .checked_sub(slot.record.boxed_requested_bytes())
                 .expect("each withdrawn box contributes its exact owned extent");
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -111,7 +111,8 @@ pub(super) fn physical_requested_bytes(owner: &RegionSetOwner) -> usize {
 
 fn physical_boxed_requested_bytes(owner: &RegionSetOwner) -> usize {
     let core = owner.core.as_ref().unwrap();
-    let bytes = core.cold
+    let bytes = core
+        .cold
         .iter()
         .map(|slot| match &slot.record {
             physical::ColdRecord::Fun(record) => size_of_val(&**record),
@@ -170,26 +171,44 @@ fn fresh_requested_bytes(plan: &B5LayoutPlan) -> usize {
 fn b5_boxed_extent_accounting_withdraws_before_contained_retirement() {
     let domain = Domain::new();
     for hostile in [false, true] {
-        let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(fun(&domain, Box::new([]))), Some(native_record(2))].into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
-            descriptor_capacity: 7,
-        }).unwrap();
-        let expected = size_of::<ResidentFunDescriptor>() + size_of::<ResidentNativeRecordDescriptor>();
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(fun(&domain, Box::new([]))),
+                    Some(native_record(2)),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 7,
+            },
+        )
+        .unwrap();
+        let expected =
+            size_of::<ResidentFunDescriptor>() + size_of::<ResidentNativeRecordDescriptor>();
         assert_eq!(physical_boxed_requested_bytes(&owner), expected);
         let panic_payload_drops = Arc::new(AtomicUsize::new(0));
         if hostile {
-            arm_draft_record_drop_panic(DescriptorRecordKind::ResidentFun, Arc::clone(&panic_payload_drops));
+            arm_draft_record_drop_panic(
+                DescriptorRecordKind::ResidentFun,
+                Arc::clone(&panic_payload_drops),
+            );
         }
         let before = test_lifecycle();
         let core = owner.core.as_mut().unwrap();
-        assert_eq!(core.retire_records(), hostile.then_some(B5RetirementIncident::Descriptor(0)));
+        assert_eq!(
+            core.retire_records(),
+            hostile.then_some(B5RetirementIncident::Descriptor(0))
+        );
         assert_eq!(core.boxed_record_bytes(), 0);
         assert!(core.cold.is_empty());
         assert_eq!(core.retire_records(), None);
-        assert_eq!(test_lifecycle().initialized_records_dropped - before.initialized_records_dropped, 2);
+        assert_eq!(
+            test_lifecycle().initialized_records_dropped - before.initialized_records_dropped,
+            2
+        );
         assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
         owner.close();
     }
