@@ -1019,9 +1019,10 @@ impl RegionSetOwner {
                 return Ok(callback(None));
             }
         };
-        // The expansion proved every child nonliteral, so the borrowed copied
-        // word observer has the purpose of the original incoming copy.
-        let words = flat_words()?;
+        // Expansion visits every copied occurrence and retains its exact BEAM
+        // word total. Reuse that receipt for placement instead of walking the
+        // same source graph again.
+        let words = plan.allocation_words;
         // An off-heap queue never receives its message on the heap.
         let placement = allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
             allocation.placement(Some(words))

@@ -3480,6 +3480,10 @@ fn lexical_peer_message_copy_carries_inline_binaries() {
             .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
             .unwrap()
             .exported_root;
+        let copied_words = sender
+            .with_term_ref(&domain.lease, root, |term| term.flat_copy_words())
+            .unwrap()
+            .unwrap();
         let mut commit = receiver
             .with_prepared_resident_message_copy(
                 &sender,
@@ -3502,6 +3506,10 @@ fn lexical_peer_message_copy_carries_inline_binaries() {
             3 + 2 * binary_words,
             "shape {shape}"
         );
+        assert_eq!(
+            commit.allocation_words as u64, copied_words,
+            "shape {shape}"
+        );
         let output = commit.take_cohort_outputs().unwrap()[0];
         for element in 0..2 {
             let mut field = ExecutionWord::nil();
@@ -3520,6 +3528,59 @@ fn lexical_peer_message_copy_carries_inline_binaries() {
         sender.close();
         receiver.close();
     }
+}
+
+#[test]
+fn lexical_peer_message_copy_reuses_flat_map_word_receipt() {
+    let domain = Domain::new();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let key = builder.atom(Atom::from_utf8(b"key").unwrap())?;
+        let field = builder.small(7)?;
+        let value = builder.tuple(&[field])?;
+        let map = builder.singleton_map(key, value)?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+        .unwrap()
+        .exported_root;
+    let copied_words = sender
+        .with_term_ref(&domain.lease, root, |term| term.flat_copy_words())
+        .unwrap()
+        .unwrap();
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 64;
+    let mut receiver = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 8,
+        },
+    )
+    .unwrap();
+    let commit = receiver
+        .with_prepared_resident_message_copy(&sender, &domain.lease, &[root], base, None, |loan| {
+            loan.expect("canonical nonempty flat map copies directly")
+                .commit()
+                .unwrap()
+        })
+        .unwrap();
+    assert_eq!(commit.allocation_words as u64, copied_words);
+    assert_eq!(commit.allocation_words, 8);
+    sender.close();
+    receiver.close();
 }
 
 #[test]
@@ -3718,6 +3779,10 @@ fn lexical_peer_message_copy_carries_distinct_leased_binaries() {
             .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
             .unwrap()
             .exported_root;
+        let copied_words = sender
+            .with_term_ref(&domain.lease, root, |term| term.flat_copy_words())
+            .unwrap()
+            .unwrap();
         let mut receiver = build_receiver();
         let outcome = receiver
             .with_prepared_resident_message_copy(
@@ -3738,6 +3803,7 @@ fn lexical_peer_message_copy_carries_distinct_leased_binaries() {
         } else {
             let mut commit = outcome.expect("distinct carriers copy directly");
             assert_eq!(commit.allocation_words, 3 + 8 + 8);
+            assert_eq!(commit.allocation_words as u64, copied_words);
             let output = commit.take_cohort_outputs().unwrap()[0];
             for (element, expected) in [&first, &second].into_iter().enumerate() {
                 let mut field = ExecutionWord::nil();
