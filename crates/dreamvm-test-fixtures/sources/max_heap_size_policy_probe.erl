@@ -1411,6 +1411,8 @@ persistent_unread_nested_remaining(Deadline) ->
 
 %% Equal independently decoded heads stay distinct; repeated paths retain the
 %% same head through persistent lookup, spawn arguments and local messages.
+%% Rebinding a resident version must copy its inherited literal interiors,
+%% while keeping aliases authored in the resident graph.
 persistent_map_head_origins() ->
     Key = {?MODULE, map_heads},
     Encoded = term_to_binary(maps:from_list([{I, {I}} || I <- lists:seq(1,40)])),
@@ -1419,8 +1421,25 @@ persistent_map_head_origins() ->
     Joined = maps:put(extra, {erlang:unique_integer([positive]), Raw}, Raw),
     ok = persistent_term:put(Key, {Raw, Raw, Twin, Joined, {nested, Raw}}),
     Value = persistent_term:get(Key),
+    {Old, _, _, _, _} = Value,
+    ReboundKey = {?MODULE, map_heads_rebound},
+    RuntimeLeaf = {erlang:unique_integer([positive])},
+    Version = maps:put(extra, {RuntimeLeaf, RuntimeLeaf}, Old),
+    ok = persistent_term:put(ReboundKey, {Old, Old, Version, Version}),
     Parent = self(),
     {Pid, Monitor} = spawn_monitor(fun() ->
+        {CopiedA, CopiedB, VersionA, VersionB} = persistent_term:get(ReboundKey),
+        {RuntimeA, RuntimeB} = maps:get(extra, VersionA),
+        Rebound = {erts_debug:same(Old, CopiedA),
+                   erts_debug:same(Old, VersionA),
+                   erts_debug:same(maps:get(17, Old), maps:get(17, CopiedA)),
+                   erts_debug:same(maps:get(17, Old), maps:get(17, VersionA)),
+                   erts_debug:same(CopiedA, CopiedB),
+                   erts_debug:same(VersionA, VersionB),
+                   erts_debug:same(RuntimeA, RuntimeB),
+                   CopiedA =:= Old andalso CopiedB =:= Old andalso
+                       maps:get(17, VersionA) =:= maps:get(17, Old) andalso
+                       map_size(VersionA) =:= 41},
         receive {map_heads, Received} ->
             Lookup = persistent_term:get(Key),
             {A, Alias, B, Updated, {nested, Nested}} = Lookup,
@@ -1434,14 +1453,16 @@ persistent_map_head_origins() ->
                  erts_debug:same(A, Updated), erts_debug:same(A, Nested),
                  erts_debug:same(A, element(2, maps:get(extra, Updated))),
                  A =:= B andalso map_size(A) =:= 40 andalso
-                     map_size(Updated) =:= 41 andalso maps:get(17, Updated) =:= {17}}}
+                     map_size(Updated) =:= 41 andalso maps:get(17, Updated) =:= {17}},
+                Rebound}
         after 5000 -> error(map_heads_receive_timeout) end
     end),
     Pid ! {map_heads, Value},
-    Result = receive {map_heads_report, Pid, Report} -> Report
+    Result = receive {map_heads_report, Pid, Heads, Rebound} -> {Heads, Rebound}
     after 5000 -> error(map_heads_report_timeout) end,
     receive {'DOWN', Monitor, process, Pid, normal} -> ok
     after 5000 -> error(map_heads_down_timeout) end,
+    true = persistent_term:erase(ReboundKey),
     true = persistent_term:erase(Key),
     Result.
 
