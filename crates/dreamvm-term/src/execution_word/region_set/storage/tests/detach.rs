@@ -2556,7 +2556,6 @@ fn literal_seal_fixed_work_consumer() {
                             );
                         }
                     }
-                    drop(source);
                     let detached = seal_region_set_detach_traversal(
                         &owner,
                         &domain.lease,
