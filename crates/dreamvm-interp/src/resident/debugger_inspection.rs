@@ -240,7 +240,7 @@ fn pin_slot(
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(crate) fn debugger_x_count(
         &self,
         process_bifs: &ProcessBifTable,
@@ -583,7 +583,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 if let Some(bank) = frame.debugger_saved_x {
                     frames.push(FrameSource {
                         function: Function::Internal("<breakpoint>"),
-                        code: Dispatcher::<P>::op_return as *const () as usize,
+                        code: Dispatcher::op_return as *const () as usize,
                         slots: Slots::SavedX {
                             start: bank.start,
                             live: bank.live,
@@ -611,7 +611,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         frames.push(FrameSource {
             function: Function::Internal("<terminate process normally>"),
-            code: Dispatcher::<P>::return_terminal as *const () as usize,
+            code: Dispatcher::return_terminal as *const () as usize,
             slots: Slots::Empty,
         });
         Ok(frames)

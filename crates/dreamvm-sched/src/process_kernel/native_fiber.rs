@@ -1270,7 +1270,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// is admitted later, after this running scope and its RunLease have ended.
     pub(crate) fn prepare_running_selected_fiber_eval(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: crate::task::PendingResidentFiberEval,
     ) -> RunningResidentFiberEvalSettlement {
@@ -1367,7 +1367,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// canonical owners may cross the later postlease child-admission gate.
     pub(crate) fn prepare_running_selected_fiber_resolver(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: crate::task::PendingResidentFiberResolver,
     ) -> RunningResidentFiberResolverSettlement {
@@ -2161,7 +2161,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// advances the token or publishes the exit twice.
     pub(crate) fn settle_running_selected_fiber_exit(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: crate::task::PendingResidentFiberExit,
     ) -> RunningResidentFiberExitSettlement {
@@ -2554,7 +2554,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// one process-heap build and leaves the wheel unchanged.
     pub(crate) fn prepare_running_selected_fiber_timer(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: crate::task::PendingResidentFiberTimerArm,
     ) -> RunningResidentFiberTimerSettlement {
@@ -2740,7 +2740,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// trace, and payload retries, and installs it only after payload commit.
     pub(crate) fn prepare_running_selected_fiber_gen_call(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: crate::task::PendingResidentFiberGenCall,
     ) -> RunningResidentFiberGenCallSettlement {
@@ -3209,7 +3209,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Advance one allocation-complete selected multi-call scatter target.
     pub(crate) fn prepare_running_selected_fiber_multi_call(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: crate::task::PendingResidentFiberMultiCall,
         now_ms: u64,
@@ -3514,7 +3514,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn commit_selected_native_fiber_send_prepublication(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         completion: &mut crate::task::PendingResidentSendCompletion,
     ) -> SelectedNativeFiberPrepublication {
         use crate::task::{
@@ -3675,7 +3675,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// when the inbox terminal starts withdrawing builders and tokens.
     pub(crate) fn prepare_running_deferred_monitor_flush(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         references: &[DreamRef],
     ) -> Result<dreamvm_process::PreparedDeferredMonitorFlush, ()> {
         self.prepare_running_deferred_monitor_flush_on_interp(&mut task.interp, references)
@@ -3683,7 +3683,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn prepare_running_deferred_monitor_flush_on_interp(
         &mut self,
-        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        interp: &mut dreamvm_interp::ProcessImpl,
         references: &[DreamRef],
     ) -> Result<dreamvm_process::PreparedDeferredMonitorFlush, ()> {
         let (prepared, retirement) = self
@@ -3695,7 +3695,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn commit_running_deferred_monitor_flush(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         prepared: dreamvm_process::PreparedDeferredMonitorFlush,
     ) {
         self.commit_running_deferred_monitor_flush_on_interp(&mut task.interp, prepared);
@@ -3703,7 +3703,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn commit_running_deferred_monitor_flush_on_interp(
         &mut self,
-        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        interp: &mut dreamvm_interp::ProcessImpl,
         prepared: dreamvm_process::PreparedDeferredMonitorFlush,
     ) {
         interp.with_deferred_monitor_flush_retirement(|retirement| {
@@ -3793,7 +3793,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// body while this lease remains active.
     pub(crate) fn drive_selected_fiber_receive(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         now_ms: u64,
     ) -> SelectedFiberReceiveDrive {
@@ -4571,7 +4571,7 @@ impl ProcessKernel {
     pub(crate) fn enter_fiber_apply(
         &mut self,
         pid: &DreamPid,
-        task: crate::Task<crate::LatencyPolicy>,
+        task: crate::Task,
         caught: bool,
     ) -> Result<(), dreamvm_messaging::ProcessApplyError> {
         let mut task_storage = Vec::new();

@@ -369,7 +369,7 @@ impl StatelessRetirement {
         first.map_or(Ok(()), Err)
     }
 }
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(super) fn retire_stateless_owner(&mut self, owner: ResidentStatelessBifOwner) {
         self.retain_resident_code_mutation_retirement(ResidentCodeMutationRetirement::Stateless(
             owner.into_retirement(),

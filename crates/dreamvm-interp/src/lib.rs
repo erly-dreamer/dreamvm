@@ -1274,98 +1274,6 @@ impl Default for SchedulerInfo {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SchedulingPolicy trait family
-//
-// Zero-cost abstraction over per-pool scheduler knobs. The dispatcher and
-// process are generic over `P: SchedulingPolicy`; each pool instantiates its
-// own monomorphized copy. All constants are compile-time; no vtable, no runtime
-// branching on policy. Codegen on the default `LatencyPolicy` path is identical
-// to the v0.1 hand-written single-policy version.
-//
-// `LatencyPolicy` is the only policy; the trait keeps its knobs compile-time.
-// ---------------------------------------------------------------------------
-
-/// Per-instruction cost model.
-///
-/// Const-foldable by design. Every impl should return compile-time constants
-/// (or simple arithmetic on them) so the compiler can fold the reduction
-/// decrement to a single immediate.
-pub trait CostModel: Send + Sync + 'static {
-    /// The reduction cost of executing one IR instruction.
-    ///
-    /// Returns a `u32`; 0 means free (cooperative/no-preempt pools can return
-    /// 0 here and the compiler eliminates the decrement entirely).
-    fn cost(op: &Instruction) -> u32;
-}
-
-/// When to check the reduction budget.
-///
-/// Compile-time specialised per pool; the check site is a simple `bool`
-/// predicate on `fcalls` that the compiler inlines at every call boundary.
-pub trait YieldStrategy: Send + Sync + 'static {
-    /// Return `true` if the process should yield to the scheduler.
-    ///
-    /// Called after every cost decrement. The pool's `ALLOW_PREEMPTION` const
-    /// guards whether this is ever called at all; when `false` the call site
-    /// is dead code and the compiler removes it.
-    fn should_yield(fcalls: i32) -> bool;
-}
-
-/// Placeholder GC strategy associated type.
-///
-/// This marker keeps the `SchedulingPolicy` shape stable so downstream crates
-/// can bind `type GcStrategy = DefaultGc` without an API change.
-pub trait GcStrategy: Send + Sync + 'static {}
-
-/// The complete per-process scheduling policy.
-///
-/// Every associated constant is compile-time; every associated type is a
-/// zero-sized marker or a const-only trait. The dispatcher is generic over
-/// `P: SchedulingPolicy`; each interpreter process has a monomorphized copy.
-///
-/// Zero-cost discipline: NEVER add runtime state to this trait. Policy is
-/// compile-time identity, not runtime data.
-pub trait SchedulingPolicy: Send + Sync + 'static {
-    /// Per-instruction cost model. Const-foldable per process.
-    type CostModel: CostModel;
-
-    /// Yield-check strategy. Inlined at every call boundary; dead code when
-    /// `ALLOW_PREEMPTION = false`.
-    type YieldStrategy: YieldStrategy;
-
-    /// GC strategy for interpreter processes. Bind to [`DefaultGc`] for the
-    /// standard generational collector.
-    type GcStrategy: GcStrategy;
-
-    /// Initial reduction budget per scheduler slot.
-    ///
-    /// `LatencyPolicy` uses 4000, matching BEAM's `CONTEXT_REDS`. Throughput
-    /// pools use larger values (e.g., 40000). Cooperative pools use `i32::MAX`.
-    const SLOT_BUDGET: i32;
-
-    /// Whether the dispatcher inserts preemption checks.
-    ///
-    /// When `false`, all yield checks are elided by the compiler. Set to
-    /// `false` for cooperative/OS-thread pools.
-    const ALLOW_PREEMPTION: bool;
-
-    /// BIF cost scaling: numerator of the `raw_cost * NUMER / DENOM` factor
-    /// applied in the macro-generated BIF wrapper.
-    ///
-    /// - `LatencyPolicy`: 1 (identity, DENOM = 1).
-    /// - A free-cost pool: set NUMERATOR = 0 (saturating_mul yields 0;
-    ///   DENOM stays 1 or any nonzero value -- division never fires).
-    const COST_MULTIPLIER_NUMERATOR: u32;
-
-    /// BIF cost scaling: denominator. Must always be > 0.
-    ///
-    /// To express a zero-cost pool, set NUMERATOR = 0 (saturating_mul yields 0
-    /// regardless of denominator). Do NOT use DENOMINATOR = 0 -- that relies on
-    /// checked_div protection and conflates "free pool" with "divide-by-zero."
-    const COST_MULTIPLIER_DENOMINATOR: u32;
-}
-
 /// Instructions one slot may dispatch before yielding regardless of reductions.
 ///
 /// [`StandardCost`] charges a reduction per call, matching OTP. That leaves one
@@ -1444,10 +1352,10 @@ const SLOT_STEP_CAP: u32 = 500_000;
 /// here.
 pub struct StandardCost;
 
-impl CostModel for StandardCost {
+impl StandardCost {
     /// Per-instruction reduction cost: 1 for a call or a return, 0 otherwise.
     #[inline(always)]
-    fn cost(op: &Instruction) -> u32 {
+    pub const fn cost(op: &Instruction) -> u32 {
         match op {
             // Local and external calls, tail and non-tail. DREAM lowers
             // `call_last` / `call_ext_last` into a `Deallocate` plus a
@@ -1509,33 +1417,6 @@ fn original_mfa_entry_dispatch(
 }
 
 // ---------------------------------------------------------------------------
-// Yield strategies
-// ---------------------------------------------------------------------------
-
-/// Yield at every call boundary when `fcalls` reaches zero.
-///
-/// Matches BEAM's cooperative preemption model: the reduction counter is
-/// checked at every function call; when it hits zero the process yields.
-pub struct AtCallBoundary;
-
-impl YieldStrategy for AtCallBoundary {
-    #[inline(always)]
-    fn should_yield(fcalls: i32) -> bool {
-        fcalls <= 0
-    }
-}
-
-// ---------------------------------------------------------------------------
-// GC strategy placeholders
-// ---------------------------------------------------------------------------
-
-/// Default generational copying collector.
-///
-/// `LatencyPolicy` binds this.
-pub struct DefaultGc;
-impl GcStrategy for DefaultGc {}
-
-// ---------------------------------------------------------------------------
 // LatencyPolicy: BEAM-compatible default
 // ---------------------------------------------------------------------------
 
@@ -1545,18 +1426,31 @@ impl GcStrategy for DefaultGc {}
 /// - Yield at every call boundary.
 /// - BIF cost scaling: 1/1 (identity).
 ///
-/// This is the default pool policy.
+/// This is the concrete pool policy for interpreter processes.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct LatencyPolicy;
 
-impl SchedulingPolicy for LatencyPolicy {
-    type CostModel = StandardCost;
-    type YieldStrategy = AtCallBoundary;
-    type GcStrategy = DefaultGc;
+impl LatencyPolicy {
+    /// Number of reductions per scheduling slot (matches BEAM CONTEXT_REDS).
+    pub const SLOT_BUDGET: i32 = 4000;
+    /// Whether preemption is permitted under this policy.
+    pub const ALLOW_PREEMPTION: bool = true;
+    /// Multiplier numerator for instruction cost scaling.
+    pub const COST_MULTIPLIER_NUMERATOR: u32 = 1;
+    /// Multiplier denominator for instruction cost scaling.
+    pub const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
 
-    const SLOT_BUDGET: i32 = 4000;
-    const ALLOW_PREEMPTION: bool = true;
-    const COST_MULTIPLIER_NUMERATOR: u32 = 1;
-    const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
+    /// Calculate reduction cost for a bytecode instruction.
+    #[inline(always)]
+    pub const fn cost(op: &Instruction) -> u32 {
+        StandardCost::cost(op)
+    }
+
+    /// Determine whether the process should yield given its remaining reductions.
+    #[inline(always)]
+    pub const fn should_yield(fcalls: i32) -> bool {
+        fcalls <= 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3292,7 +3186,7 @@ impl ResidentProcessBifCompletion {
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Park the completed process BIF for the scheduler and return the stop
     /// that names it.
     ///
@@ -4156,7 +4050,7 @@ impl InterpreterExecutionRootCounts {
 }
 
 // ---------------------------------------------------------------------------
-// ProcessImpl<P> and Process alias
+// ProcessImpl and Process alias
 // ---------------------------------------------------------------------------
 
 /// Owner-minted proof that a scheduler boundary retains no separate public
@@ -4511,14 +4405,8 @@ impl SavedDebuggerXContext {
     }
 }
 
-/// Per-process interpreter state, generic over the pool's scheduling policy.
-///
-/// `ProcessImpl<P>` carries a `PhantomData<P>` so the monomorphized dispatcher
-/// can specialize per policy without runtime cost. The policy type is a
-/// zero-sized marker; no policy data is stored in the process.
-///
-/// For most uses, prefer the [`Process`] type alias instead.
-pub struct ProcessImpl<P: SchedulingPolicy> {
+/// Per-process interpreter state.
+pub struct ProcessImpl {
     x_regs: Vec<ProcessWord>,
 
     y_stack: Vec<ProcessWord>,
@@ -4554,12 +4442,12 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pub call_stack: Vec<ReturnFrame>,
     /// Reduction counter.
     ///
-    /// Decremented by `P::CostModel::cost(op)` per instruction. When
-    /// `P::ALLOW_PREEMPTION` is true and `P::YieldStrategy::should_yield`
+    /// Decremented by `LatencyPolicy::cost(op)` per instruction. When
+    /// `LatencyPolicy::ALLOW_PREEMPTION` is true and `LatencyPolicy::should_yield`
     /// returns true, the dispatcher will yield (v0.2+ with scheduler). At
     /// v0.1 there is no scheduler; the counter is present so v0.2 can wire
     /// the yield path without changing the `ProcessImpl` layout. Initial value
-    /// is `P::SLOT_BUDGET`.
+    /// is `LatencyPolicy::SLOT_BUDGET`.
     pub fcalls: i32,
     /// Budget changes made by virtual work, excluded from public reductions.
     /// A negative correction preserves already completed ordinary overshoot
@@ -5035,9 +4923,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// op since the last GC); in that case the root set falls back to all
     /// `X_REG_COUNT` slots -- conservative but safe.
     pub gc_live_hint: Option<u16>,
-
-    /// Zero-sized policy marker. No runtime cost.
-    _policy: std::marker::PhantomData<P>,
 }
 
 /// Map a BIF's module name to the `format_module` OTP `save_stacktrace` stamps
@@ -5987,7 +5872,7 @@ fn with_selected_resident_term<R>(
 /// The default process type, using the BEAM-compatible [`LatencyPolicy`].
 ///
 /// The conventional process type for application and test code.
-pub type Process = ProcessImpl<LatencyPolicy>;
+pub type Process = ProcessImpl;
 
 /// X-register file logical size. 1024 slots matches BEAM's register count --
 /// the maximum index any loader-validated opcode may name. This is the *bound*
@@ -6068,7 +5953,7 @@ pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Refresh this process's trace fast path after a same-slot PCB update.
     ///
     /// The scheduler calls this only when the trace target is the running
@@ -6256,10 +6141,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             trace_flags: _trace_flags,
             save_calls_depth: _save_calls_depth,
             gc_live_hint: _gc_live_hint,
-
-            _policy,
         } = self;
-        let _ = _policy;
         _gates.assert_detached_root_contracts();
         let _: &Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> =
             _pending_on_load_trace_retirement;
@@ -6301,7 +6183,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     #[inline]
     fn grow_stack_words(&mut self, words: usize) {
         self.stack_words = self.stack_words.saturating_add(words);
@@ -6632,7 +6514,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             call_stack: Vec::new(),
             catch_stack: Vec::new(),
             module_catch_stack: Vec::new(),
-            fcalls: P::SLOT_BUDGET,
+            fcalls: LatencyPolicy::SLOT_BUDGET,
             virtual_reduction_adjustment: 0,
             ip: 0,
             pid,
@@ -6770,8 +6652,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             trace_flags: 0,
             save_calls_depth: None,
             gc_live_hint: None,
-
-            _policy: std::marker::PhantomData,
         }
     }
 
@@ -8203,10 +8083,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Decrement the reduction counter by `cost`.
     ///
     /// Called by `#[bif]`-generated wrappers after scaling the raw BIF
-    /// cost by `P::COST_MULTIPLIER_NUMERATOR / P::COST_MULTIPLIER_DENOMINATOR`.
+    /// cost by `LatencyPolicy::COST_MULTIPLIER_NUMERATOR / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR`.
     /// Uses saturating subtraction so that `fcalls` stays within `i32` range
     /// even under extreme BIF costs; the scheduler integration detects
-    /// `fcalls <= 0` via `P::YieldStrategy::should_yield`.
+    /// `fcalls <= 0` via `LatencyPolicy::should_yield`.
     pub fn charge_reductions(&mut self, cost: u32) {
         let cost = cost.min(i32::MAX as u32) as i32;
         self.fcalls = self.fcalls.saturating_sub(cost);
@@ -8214,8 +8094,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     fn charge_raw_reductions(&mut self, raw: u32) {
         let scaled = raw
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0);
         self.charge_reductions(scaled);
     }
@@ -8223,14 +8103,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Begin the original scheduler's next reduction slot.
     #[doc(hidden)]
     pub fn reset_slot_reductions(&mut self) {
-        self.fcalls = P::SLOT_BUDGET;
+        self.fcalls = LatencyPolicy::SLOT_BUDGET;
         self.virtual_reduction_adjustment = 0;
     }
 
     /// Completed ordinary work in the running slot, excluding virtual work.
     #[doc(hidden)]
     pub fn current_slot_reductions(&self) -> u64 {
-        i64::from(P::SLOT_BUDGET)
+        i64::from(LatencyPolicy::SLOT_BUDGET)
             .saturating_sub(i64::from(self.fcalls))
             .saturating_sub(self.virtual_reduction_adjustment)
             .max(0) as u64
@@ -8238,8 +8118,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     fn charge_virtual_reductions(&mut self, raw: u32) {
         let scaled = raw
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
             .min(i32::MAX as u32) as i32;
         if scaled == 0 {
@@ -9043,10 +8923,10 @@ fn current_loaded_resource_call_route(
 }
 
 // ---------------------------------------------------------------------------
-// Dispatcher<P>
+// Dispatcher
 // ---------------------------------------------------------------------------
 
-/// Per-slot bytecode dispatcher, generic over [`SchedulingPolicy`].
+/// Per-slot bytecode dispatcher.
 ///
 /// Holds the mutable execution context for one scheduler slot so the giant
 /// opcode match can live in [`dispatch_instr`] without threading every field
@@ -9233,8 +9113,8 @@ impl UndefinedFunctionEntryMode {
 /// (when on-slot) the `ProcessBifCtx`, and drives the opcode trampoline. MFA
 /// resolution for every external-call / apply / call_fun site funnels through
 /// the shared `dispatch_resolved_mfa` choke-point.
-pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
-    process: &'a mut ProcessImpl<P>,
+pub struct Dispatcher<'a, 'ctx> {
+    process: &'a mut ProcessImpl,
     cur_module: ActiveExecutionModule,
     bif_table: &'a dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
@@ -9255,7 +9135,7 @@ pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
     _trace_pid_guard: TracePidGuard,
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Preserve the current recording route until its original scheduling boundary.
     #[doc(hidden)]
     pub fn defer_saved_call_refresh(&mut self) {
@@ -9277,7 +9157,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Capture the original sending process stack before its event program runs.
     ///
     /// # Errors
@@ -9441,7 +9321,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 }
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// Create a new dispatcher for one scheduler slot.
     ///
     /// Performs the dispatch_loop prologue: restores `cur_module` from
@@ -9454,7 +9334,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Panics if a callable resume needs to seed `process.module` but its
     /// direct home module was not already installed.
     pub fn new(
-        process: &'a mut ProcessImpl<P>,
+        process: &'a mut ProcessImpl,
         _module: &ActivatedExecutionModule,
         bif_table: &'a dreamvm_bif_erlang::BifTable,
         proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
@@ -10335,11 +10215,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Instruction::Call { .. } | Instruction::CallOnly { .. } | Instruction::Return
                 );
             if self.preemptible
-                && P::ALLOW_PREEMPTION
+                && LatencyPolicy::ALLOW_PREEMPTION
                 && !resumed_local_entry
-                && ((cost != 0
-                    && P::YieldStrategy::should_yield(fcalls)
-                    && !call_or_return_admission)
+                && ((cost != 0 && LatencyPolicy::should_yield(fcalls) && !call_or_return_admission)
                     || steps >= SLOT_STEP_CAP
                     || dreamvm_gc::young_alloc_pressure())
             {
@@ -10377,8 +10255,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 && (paid_call_source
                     || (external_call_admission
                         && self.preemptible
-                        && P::ALLOW_PREEMPTION
-                        && (P::YieldStrategy::should_yield(fcalls)
+                        && LatencyPolicy::ALLOW_PREEMPTION
+                        && (LatencyPolicy::should_yield(fcalls)
                             || self.original_call_has_pending_controls())))
             {
                 if self.process.gates.paid_call_source().is_none() {
@@ -13319,8 +13197,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             None => return self.return_terminal(),
         };
         if self.preemptible
-            && P::ALLOW_PREEMPTION
-            && P::YieldStrategy::should_yield(self.process.fcalls)
+            && LatencyPolicy::ALLOW_PREEMPTION
+            && LatencyPolicy::should_yield(self.process.fcalls)
         {
             // OTP DISPATCH_RETURN saves X0 after restoring the caller's CP.
             *self.process.gates.debugger_x_context_mut() = Some(SavedDebuggerXContext {
@@ -15123,8 +15001,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         kind: NativeLocalCallKind,
     ) -> Result<bool, InterpError> {
         if !self.preemptible
-            || !P::ALLOW_PREEMPTION
-            || !P::YieldStrategy::should_yield(self.process.fcalls)
+            || !LatencyPolicy::ALLOW_PREEMPTION
+            || !LatencyPolicy::should_yield(self.process.fcalls)
         {
             return Ok(false);
         }
@@ -16277,7 +16155,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         owner: &ExecutionModuleDispatchBorrow,
         ip: usize,
     ) -> u32 {
-        let ordinary = P::CostModel::cost(instruction);
+        let ordinary = LatencyPolicy::cost(instruction);
         if ordinary == 0 {
             return ordinary;
         }
@@ -18396,7 +18274,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     fn original_call_has_pending_controls(&self) -> bool {
         self.preemptible
-            && P::ALLOW_PREEMPTION
+            && LatencyPolicy::ALLOW_PREEMPTION
             && (self.process.gates.paid_call_source().is_some()
                 || self
                     .process
@@ -18409,8 +18287,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     fn call_prebody_stop_due(&self) -> bool {
         (self.preemptible
-            && P::ALLOW_PREEMPTION
-            && P::YieldStrategy::should_yield(self.process.fcalls))
+            && LatencyPolicy::ALLOW_PREEMPTION
+            && LatencyPolicy::should_yield(self.process.fcalls))
             || self.original_call_has_pending_controls()
     }
 
@@ -19433,7 +19311,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 arguments,
                 context: loan,
             };
-            ProcessImpl::<P>::invoke_resident_stateless_body(
+            ProcessImpl::invoke_resident_stateless_body(
                 ResidentBifTarget::Stateless(bif),
                 ResidentStatelessBifSite::CallExt,
                 &mut retirement_incident,
@@ -19560,8 +19438,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Some((argument, cost)) = forwarded {
                 let result = arguments[argument];
                 let charge = cost
-                    .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                    .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                    .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                    .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
                     .unwrap_or(0)
                     .min(i32::MAX as u32) as i32;
                 self.process.fcalls = self.process.fcalls.saturating_sub(charge);
@@ -23024,8 +22902,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
 /// Run a process against a module until it returns normally or raises.
 ///
-/// Uses [`LatencyPolicy`] (the BEAM-compatible default). For other policies,
-/// construct a [`Dispatcher<P>`] directly.
+/// Uses [`LatencyPolicy`].
 ///
 /// Returns the value in `X[0]` at top-level `Return`, or an [`InterpError`]
 /// if an uncaught exception propagates or an interpreter fault occurs.
@@ -23042,7 +22919,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 /// empty mailbox (`WaitingForMessage` and siblings) or otherwise needs the
 /// scheduler still returns that signal variant: this convenience entry has
 /// no scheduler to hand it to, so callers that may execute `receive`
-/// should drive a [`Dispatcher<P>`] directly instead. The remaining
+/// should drive a [`Dispatcher`] directly instead. The remaining
 /// [`InterpError`] variants signal an interpreter or bytecode consistency
 /// fault; see the enum's own docs, and [`Dispatcher::run`] for the full
 /// variant breakdown this shares.
@@ -23057,7 +22934,7 @@ pub fn run(
     // `preemptible = false`: the free `run` surface runs to completion with no
     // scheduler to yield into (v0.1 single-call semantics). The scheduler path
     // drives processes via `Dispatcher::run`, which is preemptible.
-    dispatch_loop::<LatencyPolicy>(process, module, bif_table, proc_ctx, false)
+    dispatch_loop(process, module, bif_table, proc_ctx, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -23082,13 +22959,11 @@ fn drain_signals(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
 // dispatch_loop -- the generic hot path
 // ---------------------------------------------------------------------------
 
-/// The inner dispatch loop, monomorphized per `P: SchedulingPolicy`.
+/// The inner dispatch loop.
 ///
-/// All policy-specific constants (`P::SLOT_BUDGET`, `P::ALLOW_PREEMPTION`,
-/// `P::CostModel::cost`, `P::YieldStrategy::should_yield`) are compile-time
-/// or inlined pure functions. The compiler sees one concrete type per
-/// instantiation and generates code equivalent to a hand-written single-policy
-/// loop.
+/// Policy-specific constants (`LatencyPolicy::SLOT_BUDGET`, `LatencyPolicy::ALLOW_PREEMPTION`,
+/// `LatencyPolicy::cost`, `LatencyPolicy::should_yield`) are compile-time
+/// or inlined pure functions.
 ///
 /// `proc_ctx` carries call-scoped resident operations, scheduler-owned
 /// services, and the process-aware BIF table.
@@ -23109,8 +22984,8 @@ fn drain_signals(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
 /// BEAM behaviour (a BIF may overrun the reduction boundary).
 // Keep the canonical move-only interpreter handoff inline on the Err path.
 #[allow(clippy::result_large_err)]
-fn dispatch_loop<P: SchedulingPolicy>(
-    process: &mut ProcessImpl<P>,
+fn dispatch_loop(
+    process: &mut ProcessImpl,
     module: &ActivatedExecutionModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&mut ProcessBifCtx<'_>>,
@@ -23221,9 +23096,9 @@ impl LexicalOperandRef<'_> {
     clippy::result_large_err,
     reason = "lexical projection keeps the interpreter's canonical move-only error inline"
 )]
-fn selected_operand_small<P: SchedulingPolicy>(
+fn selected_operand_small(
     op: &Operand,
-    process: &ProcessImpl<P>,
+    process: &ProcessImpl,
     module: &ActivatedExecutionModule,
     terms: &dreamvm_process::ProcessTermContext<'_>,
 ) -> Result<Option<i64>, InterpError> {
@@ -23246,9 +23121,9 @@ fn selected_operand_small<P: SchedulingPolicy>(
     clippy::result_large_err,
     reason = "lexical projection keeps the interpreter's canonical move-only error inline"
 )]
-fn selected_exact_probe<P: SchedulingPolicy>(
+fn selected_exact_probe(
     op: &Operand,
-    process: &ProcessImpl<P>,
+    process: &ProcessImpl,
     module: &ActivatedExecutionModule,
     terms: &dreamvm_process::ProcessTermContext<'_>,
 ) -> Result<LexicalExactProbe, InterpError> {
@@ -23289,7 +23164,7 @@ fn selected_exact_probe<P: SchedulingPolicy>(
 /// Loader-validated bytecode always writes a float register (via `fconv` /
 /// `fmove` / a prior arith op) before reading it, so the `0.0` default is a
 /// defensive fallback that never fires for valid input.
-fn read_freg<P: SchedulingPolicy>(process: &ProcessImpl<P>, fr: FReg) -> f64 {
+fn read_freg(process: &ProcessImpl, fr: FReg) -> f64 {
     process.fr_regs.get(fr.0 as usize).copied().unwrap_or(0.0)
 }
 
@@ -23298,7 +23173,7 @@ fn read_freg<P: SchedulingPolicy>(process: &ProcessImpl<P>, fr: FReg) -> f64 {
 /// The bank grows to `fr + 1` slots, zero-filling any gap. The modern OTP
 /// compiler addresses float registers densely from `FR0`, so growth is
 /// monotone and small.
-fn write_freg<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, fr: FReg, value: f64) {
+fn write_freg(process: &mut ProcessImpl, fr: FReg, value: f64) {
     let idx = fr.0 as usize;
     if idx >= process.fr_regs.len() {
         process.fr_regs.resize(idx + 1, 0.0);

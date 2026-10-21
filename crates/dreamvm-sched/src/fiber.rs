@@ -24,7 +24,7 @@ use std::sync::Arc;
 use dreamvm_bif_erlang::{BifFn, BifTable};
 use dreamvm_code_server::ActivatedExecutionModule;
 
-use dreamvm_interp::{LatencyPolicy, ProcessImpl};
+use dreamvm_interp::ProcessImpl;
 use dreamvm_ir::{
     DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
 };
@@ -302,7 +302,7 @@ impl Scheduler {
             generation,
             expected_gate,
             |scope| {
-                ProcessImpl::<LatencyPolicy>::new_selected_fiber_bootstrap_in_term_scope(
+                ProcessImpl::new_selected_fiber_bootstrap_in_term_scope(
                     pid.clone(),
                     scope,
                     token,

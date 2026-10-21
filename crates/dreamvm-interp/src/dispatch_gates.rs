@@ -257,7 +257,7 @@ impl DispatchGates {
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Every condition the dispatch loop's slow prologue acts on, read from
     /// the live state.
     pub(crate) fn dispatch_obligations(&self) -> u32 {

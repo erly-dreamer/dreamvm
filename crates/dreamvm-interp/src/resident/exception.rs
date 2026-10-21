@@ -1010,7 +1010,7 @@ pub(crate) struct PendingResidentExceptionUnwind {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(crate) fn request_resident_exception_materialization(
         &mut self,
         roots: ResidentExceptionRootSelection,

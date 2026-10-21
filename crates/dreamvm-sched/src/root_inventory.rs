@@ -15,7 +15,7 @@ use dreamvm_gc::Rootset;
 use dreamvm_gc::{ProcessRegionPostCollection, ProcessRegionRootAdmission};
 use dreamvm_interp::{
     HibernateContinuation, InterpreterExecutionRootCounts, InterpreterExecutionRootLifecycle,
-    InterpreterExecutionRootRole, InterpreterRootAuthorities, LatencyPolicy,
+    InterpreterExecutionRootRole, InterpreterRootAuthorities,
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
 
@@ -648,20 +648,20 @@ impl RetainedZeroRoots<'_> {
 enum ExecutionRoots<'roots> {
     Running {
         interp: &'roots mut InterpreterProcess,
-        parked: Option<&'roots mut crate::Task<LatencyPolicy>>,
+        parked: Option<&'roots mut crate::Task>,
         x_extent: usize,
         y_extent: usize,
         zero: InterpreterZeroRoots<'roots>,
     },
     Hibernate0 {
         interp: &'roots mut InterpreterProcess,
-        parked: Option<&'roots mut crate::Task<LatencyPolicy>>,
+        parked: Option<&'roots mut crate::Task>,
         continuation: HibernateContinuation,
         zero: InterpreterZeroRoots<'roots>,
     },
     Hibernate3 {
         interp: &'roots mut InterpreterProcess,
-        parked: Option<&'roots mut crate::Task<LatencyPolicy>>,
+        parked: Option<&'roots mut crate::Task>,
         continuation: HibernateContinuation,
         arity: usize,
         zero: InterpreterZeroRoots<'roots>,
@@ -685,7 +685,7 @@ pub(crate) struct RootScope<'roots> {
 impl<'roots> RootScope<'roots> {
     pub(crate) fn split_running(
         process: &'roots mut Process,
-        task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
+        task: &'roots mut TaskGcRootParts<'_>,
         native_owner: TaskNativeOwnerAuthority<'roots>,
         x_extent: usize,
         y_extent: usize,
@@ -713,7 +713,7 @@ impl<'roots> RootScope<'roots> {
 
     pub(crate) fn split_hibernate(
         process: &'roots mut Process,
-        task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
+        task: &'roots mut TaskGcRootParts<'_>,
         native_owner: TaskNativeOwnerAuthority<'roots>,
         continuation: HibernateContinuation,
         table: BeamResidentRootAuthorities<'roots>,
@@ -990,7 +990,7 @@ impl RootCountPlan {
         interp: &InterpreterProcess,
         x_extent: usize,
         y_extent: usize,
-        parked: Option<&crate::Task<LatencyPolicy>>,
+        parked: Option<&crate::Task>,
     ) -> Self {
         Self::running_with_admission::<false>(process, interp, x_extent, y_extent, parked)
     }
@@ -1000,7 +1000,7 @@ impl RootCountPlan {
         interp: &InterpreterProcess,
         x_extent: usize,
         y_extent: usize,
-        parked: Option<&crate::Task<LatencyPolicy>>,
+        parked: Option<&crate::Task>,
     ) -> Self {
         let mut plan = Self::new(RootLifecycle::Running, x_extent, y_extent);
         plan.count_execution::<HEAP_BEARING_ONLY>(
@@ -1024,7 +1024,7 @@ impl RootCountPlan {
         process: &Process,
         interp: &InterpreterProcess,
         continuation: HibernateContinuation,
-        parked: Option<&crate::Task<LatencyPolicy>>,
+        parked: Option<&crate::Task>,
     ) -> Self {
         Self::hibernate_with_admission::<false>(process, interp, continuation, parked)
     }
@@ -1033,7 +1033,7 @@ impl RootCountPlan {
         process: &Process,
         interp: &InterpreterProcess,
         continuation: HibernateContinuation,
-        parked: Option<&crate::Task<LatencyPolicy>>,
+        parked: Option<&crate::Task>,
     ) -> Self {
         let (lifecycle, execution, x_extent, y_extent) = match continuation {
             HibernateContinuation::ResumeCaller { .. } => (
@@ -6305,7 +6305,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
 }
 
 fn visit_parked_apply_tasks<'roots, const HEAP_BEARING_ONLY: bool>(
-    mut parked: Option<&'roots mut crate::Task<LatencyPolicy>>,
+    mut parked: Option<&'roots mut crate::Task>,
     sink: &mut impl RootSink<'roots, RootWord>,
 ) {
     while let Some(task) = parked {

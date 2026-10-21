@@ -675,7 +675,7 @@ pub(crate) fn prepare_module_info_term_build_plan(
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Validate one request and retain its allocation-free destination.
     #[doc(hidden)]
     pub fn prepare_resident_module_info_target(

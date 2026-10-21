@@ -174,7 +174,7 @@ impl ProcessKernel {
     pub(crate) fn with_beam_task<R>(
         &self,
         pid: &DreamPid,
-        read: impl FnOnce(&Task<LatencyPolicy>) -> R,
+        read: impl FnOnce(&Task) -> R,
     ) -> Option<R> {
         self.residents.with_beam_task(pid, read).ok().flatten()
     }
@@ -183,7 +183,7 @@ impl ProcessKernel {
     pub(crate) fn with_beam_task_mut<R>(
         &mut self,
         pid: &DreamPid,
-        write: impl FnOnce(&mut Task<LatencyPolicy>) -> R,
+        write: impl FnOnce(&mut Task) -> R,
     ) -> Option<R> {
         self.residents.with_beam_task_mut(pid, write).ok().flatten()
     }

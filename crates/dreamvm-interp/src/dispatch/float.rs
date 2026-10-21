@@ -3,7 +3,7 @@
 use crate::*;
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// Commit a float-arithmetic result to `dst`, raising `badarith` if not finite.
     fn float_op_result(&mut self, dst: FReg, value: f64) -> Result<DispatchStep, InterpError> {
         if value.is_finite() {

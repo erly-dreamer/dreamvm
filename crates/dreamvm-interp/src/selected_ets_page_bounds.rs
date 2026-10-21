@@ -73,7 +73,7 @@ fn compile_failure(error: dreamvm_ets::SelectedTraceMatchCompileRejection) -> Re
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(super) fn advance_ets_ordered_bounds(&mut self) -> Result<(), ResidentEtsFailure> {
         if self.fcalls <= 0 {
             return Ok(());

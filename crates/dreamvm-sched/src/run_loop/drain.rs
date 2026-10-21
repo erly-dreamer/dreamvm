@@ -12,7 +12,7 @@ use dreamvm_error::{
 
 use dreamvm_etf::{SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession};
 use dreamvm_fiber::{Desire, Resume, TimerDeadline};
-use dreamvm_interp::{LatencyPolicy, SchedulingPolicy};
+use dreamvm_interp::LatencyPolicy;
 use dreamvm_node_substrate::{
     BreakInfoKind, HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError,
     ProcessEffectOutcome, SpawnReplyResponse, SubstrateQuery,
@@ -9329,7 +9329,7 @@ impl Scheduler {
         target: dreamvm_messaging::ProcessApplyTarget,
         arguments: dreamvm_node_substrate::ProcessApplyArguments,
     ) -> Result<
-        crate::Task<crate::LatencyPolicy>,
+        crate::Task,
         crate::process_kernel::ProcessApplyAdmissionFailure,
     > {
         use crate::process_kernel::ProcessApplyAdmissionFailure as Failure;

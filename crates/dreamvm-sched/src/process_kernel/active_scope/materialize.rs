@@ -27,7 +27,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Detach an already completed BEAM return without rerunning its opcode.
     pub(crate) fn advance_running_completed_return(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         value: dreamvm_term::ExecutionWord,
     ) -> Result<Option<dreamvm_term::OwnedTerm>, dreamvm_interp::ResidentStatelessBifFailure> {
@@ -93,7 +93,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// removal proof; it never reopens the source heap.
     pub(crate) fn settle_running_resident_receive_removal(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: crate::task::PendingResidentReceiveRemoval,
     ) -> RunningResidentMaterialization<
@@ -256,7 +256,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// this method.
     pub(crate) fn build_running_owned_terminal(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<dreamvm_term::OwnedTerm, RunningOwnedTermBuildFailure> {
@@ -322,7 +322,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// write, advances once, and retires the holder without scheduler fairness.
     pub(crate) fn install_running_operand_materialization(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::OperandMaterializationRequest,
     ) -> RunningResidentMaterialization<
@@ -461,7 +461,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// refusal retains the exact request for a later service slot.
     pub(crate) fn install_running_list_deconstruction(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::ListDeconstructionRequest,
     ) -> RunningResidentMaterialization<
@@ -581,7 +581,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// register/IP publication have no failure edge.
     pub(crate) fn install_running_tuple_element_projection(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::TupleElementProjectionRequest,
     ) -> RunningResidentMaterialization<
@@ -702,7 +702,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     pub(crate) fn settle_running_map_update(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::MapUpdateSettlementRequest,
     ) -> RunningMapUpdateSettlement {
@@ -1602,7 +1602,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Install and publish the current GetMapElements pair.
     pub(crate) fn install_running_get_map_elements_settlement(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut request: dreamvm_interp::GetMapElementsSettlementRequest,
     ) -> RunningGetMapElementsSettlement {
@@ -2122,7 +2122,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// latches copied-bit reductions in the interpreter.
     pub(crate) fn install_running_writable_construction_phase_one(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::WritableConstructionSettlementRequest,
     ) -> RunningWritableConstructionPhaseOne {
@@ -2671,7 +2671,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// occur only after every fallible step.
     pub(crate) fn install_running_writable_initialization(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::WritableInitializationRequest,
     ) -> RunningWritableInitialization {
@@ -2880,7 +2880,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Stream and settle one committed writable construction without replay.
     pub(crate) fn finish_running_writable_construction_postappend(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::WritableConstructionSettlementRequest,
     ) -> RunningWritableConstructionPostAppend {
@@ -2909,7 +2909,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Install ordinary small output from the same finalized construction root.
     fn install_running_fresh_inline_writable_construction(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::WritableConstructionSettlementRequest,
     ) -> RunningWritableConstructionPostAppend {
@@ -3055,7 +3055,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// heap settlement has already done so through the exception terminal.
     pub(crate) fn install_running_writable_construction_exception(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::WritableConstructionSettlementRequest,
     ) -> RunningWritableConstructionException {
@@ -3103,7 +3103,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Settle the reversible phase, non-yielding puts, and final terminal.
     pub(crate) fn settle_running_writable_construction(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::WritableConstructionSettlementRequest,
     ) -> RunningWritableConstructionSettlement {
@@ -3180,7 +3180,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// the fused build commits, register and IP publication are infallible.
     pub(crate) fn install_running_update_record_materialization(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::UpdateRecordMaterializationRequest,
     ) -> RunningResidentMaterialization<
@@ -3343,7 +3343,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// allocation-free dictionary mutation arms the generic holder terminal.
     pub(crate) fn settle_running_resident_process_dictionary(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         table: &dreamvm_bif_erlang::BifTable,
         target: dreamvm_interp::PreparedResidentStatelessBifTarget,
@@ -3517,7 +3517,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// branch target ready for same-IP replay.
     pub(crate) fn install_running_select_val_materialization(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::SelectValMaterializationRequest,
     ) -> RunningResidentMaterialization<
@@ -3640,7 +3640,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Build one fresh native record or its OTP semantic exception atomically.
     pub(crate) fn install_running_put_record_materialization(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::PutRecordMaterializationRequest,
     ) -> RunningResidentMaterialization<
@@ -3761,7 +3761,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// running inventory is withdrawn.
     pub(crate) fn install_running_module_info_materialization(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::ModuleInfoMaterializationRequest,
     ) -> RunningResidentMaterialization<
@@ -3896,7 +3896,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// the direct call's private destination build.
     pub(crate) fn build_running_owned_value(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         source: dreamvm_term::OwnedTerm,
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
@@ -3982,7 +3982,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Install one retained source-role recipe under the caller's full root inventory.
     pub(crate) fn build_running_retained_owned_plan(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         owned: &mut Option<Vec<OwnedTerm>>,
         plan: &mut Option<PreparedTermBuildPlan>,
@@ -4036,7 +4036,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     #[allow(clippy::result_large_err)]
     pub(crate) fn settle_running_put_list(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::ResidentPutListRequest,
     ) -> Result<Option<dreamvm_interp::ResidentStatelessBifRequest>, dreamvm_interp::InterpError>
@@ -4050,7 +4050,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     #[allow(clippy::result_large_err)]
     pub(crate) fn settle_running_put_tuple(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::ResidentPutTupleRequest,
     ) -> Result<Option<dreamvm_interp::ResidentStatelessBifRequest>, dreamvm_interp::InterpError>
@@ -4065,7 +4065,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     pub(crate) fn settle_running_bs_match(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::ResidentBinaryMatchRequest,
     ) -> Result<Option<dreamvm_interp::ResidentStatelessBifRequest>, dreamvm_interp::InterpError>

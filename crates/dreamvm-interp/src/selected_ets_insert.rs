@@ -177,7 +177,7 @@ pub(super) fn advance_noop(holder: &mut ResidentEtsHolder) -> Result<(), Residen
     route(holder)
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Reserve the next admitted list member before projecting any words.
     ///
     /// # Errors

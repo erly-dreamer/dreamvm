@@ -13,7 +13,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// the original request available for retry.
     fn import_running_selected_introspect_source(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> Result<(), dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
@@ -117,7 +117,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn complete_running_selected_introspect(
         &mut self,
         process_bifs: &dreamvm_bif_erlang::ProcessBifTable,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: Option<&dreamvm_port::PortTable>,
         current_slot_spent: u64,
@@ -295,7 +295,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// so cancellation can follow a prepared return without racing expiry.
     pub(crate) fn settle_running_selected_local_timer_access(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         reference: DreamRef,
@@ -348,7 +348,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     pub(crate) fn settle_running_selected_async_timer_access(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         reference: Option<DreamRef>,
@@ -486,7 +486,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// detachment; the no-fallible publication tail follows the return build.
     pub(crate) fn settle_running_selected_start_timer(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         request: dreamvm_process::process_bif::SelectedStartTimerRequest,
@@ -579,7 +579,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Admit the exact debugger terminal before mutating its sole VM registry.
     pub(crate) fn settle_running_selected_debugger(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -710,7 +710,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// rootless port holders exist before the canonical mutation commits.
     pub(crate) fn settle_running_selected_name_registry(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -1077,7 +1077,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Finish the original online setter only after physical-home completion.
     pub(crate) fn publish_running_selected_scheduler_online(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut pending: crate::offline_evacuation::PendingSchedulerOnline,
     ) -> RunningResidentMaterialization<
@@ -1110,7 +1110,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// resume frozen registration traces without replaying a durable event.
     pub(crate) fn publish_running_selected_name_registry(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -1314,7 +1314,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Admit every canonical reply before any normal scheduler observes it.
     pub(crate) fn settle_running_selected_allocator(
         &mut self,
-        _task: &mut crate::Task<crate::LatencyPolicy>,
+        _task: &mut crate::Task,
         _heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         request: dreamvm_process::process_bif::SelectedAllocatorRequest,
@@ -1589,7 +1589,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     pub(crate) fn settle_running_selected_native_info(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -1805,7 +1805,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Install a static capability from the interpreter's compiled authority.
     pub(crate) fn settle_running_selected_system_info_build(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
@@ -1955,7 +1955,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Read the calling VM's admitted identities, configuration, and defaults.
     fn settle_running_selected_system_info_vm(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
@@ -2089,9 +2089,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let result = match query {
                 Query::AllocatedAreas => unreachable!("allocated areas retains its owner fanout"),
                 Query::OsMonotonicTimeSource | Query::OsSystemTimeSource => {
-                    let source = host_source.expect("source metadata was qualified before building");
+                    let source =
+                        host_source.expect("source metadata was qualified before building");
                     let mut pairs = Vec::new();
-                    pairs.try_reserve_exact(7)
+                    pairs
+                        .try_reserve_exact(7)
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                     let key = builder.atom(erly_symbols::Atom::known("function"))?;
                     let value = builder.atom(erly_symbols::Atom::known(source.function))?;
@@ -2120,22 +2122,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     pairs.push(builder.tuple(&[key, value])?);
                     selected_introspect_list(builder, &pairs)?
                 }
-                Query::TimeWarpMode => builder.atom(erly_symbols::Atom::known(
-                    match vm.clock.mode() {
+                Query::TimeWarpMode => {
+                    builder.atom(erly_symbols::Atom::known(match vm.clock.mode() {
                         dreamvm_timer::TimeWarpMode::No => "no_time_warp",
                         dreamvm_timer::TimeWarpMode::Single => "single_time_warp",
                         dreamvm_timer::TimeWarpMode::Multi => "multi_time_warp",
-                    },
-                ))?,
-                Query::TimeOffsetState => builder.atom(erly_symbols::Atom::known(
-                    match vm.clock.offset_state() {
+                    }))?
+                }
+                Query::TimeOffsetState => {
+                    builder.atom(erly_symbols::Atom::known(match vm.clock.offset_state() {
                         dreamvm_timer::TimeOffsetState::Preliminary => "preliminary",
                         dreamvm_timer::TimeOffsetState::Final => "final",
                         dreamvm_timer::TimeOffsetState::Volatile => "volatile",
-                    },
-                ))?,
+                    }))?
+                }
                 Query::TimeCorrection => builder.atom(erly_symbols::Atom::known(
-                    if vm.clock.has_time_correction() { "true" } else { "false" },
+                    if vm.clock.has_time_correction() {
+                        "true"
+                    } else {
+                        "false"
+                    },
                 ))?,
                 Query::DiagnosticInfo => {
                     // OTP break.c::info prints memory and allocator sections;
@@ -2145,7 +2151,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     // total, and use the canonical Rust allocator capability.
                     let text = dreamvm_logging::crashdump::system_info_memory_text(
                         &dreamvm_logging::crashdump::MemoryStats::default(),
-                        diagnostic_counts.as_ref().expect("the diagnostic captured its canonical counters"),
+                        diagnostic_counts
+                            .as_ref()
+                            .expect("the diagnostic captured its canonical counters"),
                     );
                     builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(text.into_bytes()))?
                 }
@@ -2167,11 +2175,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 | Query::Taints => builder.nil()?,
                 // OTP erl_bif_info.c builds erts_this_node->creation as unsigned.
                 Query::DistBufBusyLimit => builder.unsigned_integer(
-                    dist_buf_busy_limit.expect("the query borrowed its canonical environment owner"),
+                    dist_buf_busy_limit
+                        .expect("the query borrowed its canonical environment owner"),
                 )?,
-                Query::Creation => builder.unsigned_integer(u64::from(
-                    vm.node_creation.load(Ordering::Relaxed),
-                ))?,
+                Query::Creation => {
+                    builder.unsigned_integer(u64::from(vm.node_creation.load(Ordering::Relaxed)))?
+                }
                 // The scheduler currently has no suspension transition. A
                 // system_flag block request does not change its execution mode.
                 Query::MultiScheduling => builder.atom(erly_symbols::Atom::known("enabled"))?,
@@ -2180,29 +2189,43 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Query::PortParallelism => builder.atom(erly_symbols::Atom::known("false"))?,
                 // This composition uses OS scheduler threads and Tokio's
                 // enabled network reactor, including kernel event polling.
-                Query::Threads | Query::KernelPoll => builder.atom(erly_symbols::Atom::known("true"))?,
-                Query::SchedulerBindType => builder.atom(erly_symbols::Atom::known(vm.scheduler_bindings.policy()))?,
+                Query::Threads | Query::KernelPoll => {
+                    builder.atom(erly_symbols::Atom::known("true"))?
+                }
+                Query::SchedulerBindType => {
+                    builder.atom(erly_symbols::Atom::known(vm.scheduler_bindings.policy()))?
+                }
                 Query::SchedulerBindings => {
                     let count = vm.total_schedulers.load(Ordering::Relaxed);
                     let mut values = Vec::new();
-                    values.try_reserve_exact(count).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    vm.scheduler_bindings.with_realized(|slots| -> Result<(), RegionSetTermBuildRejection> {
-                        for home in 0..count {
-                            values.push(match slots.get(home).copied().flatten() {
-                                Some(core) => builder.unsigned_integer(u64::from(core))?,
-                                None => builder.atom(erly_symbols::Atom::known("unbound"))?,
-                            });
-                        }
-                        Ok(())
-                    })?;
+                    values
+                        .try_reserve_exact(count)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    vm.scheduler_bindings.with_realized(
+                        |slots| -> Result<(), RegionSetTermBuildRejection> {
+                            for home in 0..count {
+                                values.push(match slots.get(home).copied().flatten() {
+                                    Some(core) => builder.unsigned_integer(u64::from(core))?,
+                                    None => builder.atom(erly_symbols::Atom::known("unbound"))?,
+                                });
+                            }
+                            Ok(())
+                        },
+                    )?;
                     builder.tuple(&values)?
                 }
-                Query::TraceControlWord => builder.unsigned_integer(u64::from(vm.system_flags.trace_control_word()))?,
+                Query::TraceControlWord => {
+                    builder.unsigned_integer(u64::from(vm.system_flags.trace_control_word()))?
+                }
                 Query::SystemLogger => {
                     use dreamvm_bif_erlang::vm_registries::SystemLoggerDestination;
                     match vm.system_flags.system_logger_destination() {
-                        SystemLoggerDestination::Registered => builder.atom(erly_symbols::Atom::known("logger"))?,
-                        SystemLoggerDestination::Disabled => builder.atom(erly_symbols::Atom::known("undefined"))?,
+                        SystemLoggerDestination::Registered => {
+                            builder.atom(erly_symbols::Atom::known("logger"))?
+                        }
+                        SystemLoggerDestination::Disabled => {
+                            builder.atom(erly_symbols::Atom::known("undefined"))?
+                        }
                         SystemLoggerDestination::Pid(pid) => builder.pid(pid)?,
                     }
                 }
@@ -2289,28 +2312,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     list
                 }
                 Query::SchedulersState => {
-                    let total = builder.unsigned_integer(
-                        vm.total_schedulers.load(Ordering::Relaxed) as u64,
-                    )?;
-                    let online = builder.unsigned_integer(
-                        vm.online_schedulers.load(Ordering::Relaxed) as u64,
-                    )?;
+                    let total = builder
+                        .unsigned_integer(vm.total_schedulers.load(Ordering::Relaxed) as u64)?;
+                    let online = builder
+                        .unsigned_integer(vm.online_schedulers.load(Ordering::Relaxed) as u64)?;
                     builder.tuple(&[total, online, online])?
                 }
                 Query::AllSchedulersState => {
                     let normal_tag = builder.atom(erly_symbols::Atom::known("normal"))?;
-                    let total = builder.unsigned_integer(
-                        vm.total_schedulers.load(Ordering::Relaxed) as u64,
-                    )?;
-                    let online = builder.unsigned_integer(
-                        vm.online_schedulers.load(Ordering::Relaxed) as u64,
-                    )?;
+                    let total = builder
+                        .unsigned_integer(vm.total_schedulers.load(Ordering::Relaxed) as u64)?;
+                    let online = builder
+                        .unsigned_integer(vm.online_schedulers.load(Ordering::Relaxed) as u64)?;
                     let normal_tuple = builder.tuple(&[normal_tag, total, online, online])?;
 
                     let dirty_cpu_tag = builder.atom(erly_symbols::Atom::known("dirty_cpu"))?;
-                    let dirty_cpu_total = builder.unsigned_integer(
-                        vm.dirty_cpu_schedulers.load(Ordering::Relaxed) as u64,
-                    )?;
+                    let dirty_cpu_total = builder
+                        .unsigned_integer(vm.dirty_cpu_schedulers.load(Ordering::Relaxed) as u64)?;
                     let dirty_cpu_online = builder.unsigned_integer(
                         vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed) as u64,
                     )?;
@@ -2322,9 +2340,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ])?;
 
                     let dirty_io_tag = builder.atom(erly_symbols::Atom::known("dirty_io"))?;
-                    let dirty_io_total = builder.unsigned_integer(
-                        vm.dirty_io_schedulers.load(Ordering::Relaxed) as u64,
-                    )?;
+                    let dirty_io_total = builder
+                        .unsigned_integer(vm.dirty_io_schedulers.load(Ordering::Relaxed) as u64)?;
                     let dirty_io_tuple = builder.tuple(&[
                         dirty_io_tag,
                         dirty_io_total,
@@ -2362,9 +2379,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ))?,
                 _ => {
                     let value = match query {
-                        Query::OutstandingSystemRequestsLimit => vm.system_flags.outstanding_system_requests_limit() as u64,
-                        Query::ContextReductions => u64::try_from(<dreamvm_interp::LatencyPolicy as dreamvm_interp::SchedulingPolicy>::SLOT_BUDGET).map_err(|_| dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        Query::SchedulerId => scheduler_id.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)? as u64,
+                        Query::OutstandingSystemRequestsLimit => {
+                            vm.system_flags.outstanding_system_requests_limit() as u64
+                        }
+                        Query::ContextReductions => u64::try_from(
+                            dreamvm_interp::LatencyPolicy::SLOT_BUDGET,
+                        )
+                        .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        Query::SchedulerId => scheduler_id
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                            as u64,
                         Query::EtsCount(value) | Query::EtsLimit(value) => value,
                         Query::PortCount => port_table.vm_port_count() as u64,
                         Query::PortLimit => u64::from(port_table.max_ports()),
@@ -2416,7 +2440,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Render existing VM accounting into the exact caller's selected heap.
     pub(crate) fn settle_running_selected_statistics(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         query: dreamvm_process::process_bif::SelectedStatisticsQuery,
@@ -2739,7 +2763,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Read one topology snapshot and install it before advancing the caller.
     fn settle_running_selected_cpu_topology(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         query: dreamvm_process::process_bif::SelectedCpuTopologyQuery,
@@ -2806,7 +2830,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Read one internal topology snapshot and install it before advancing the caller.
     fn settle_running_selected_internal_cpu_topology(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         query: dreamvm_process::process_bif::SelectedCpuTopologyQuery,
@@ -2837,7 +2861,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Admit every home control and the prior return before changing binding policy.
     fn settle_running_selected_scheduler_binding(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -3036,7 +3060,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Admit the exact previous flag value before publishing its replacement.
     pub(crate) fn settle_running_selected_system_flag(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -3730,7 +3754,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// source-root inventory.
     pub(crate) fn complete_running_selected_system_gc(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> Result<(), ()> {
         if heap_scope.is_encode_fenced() {
@@ -3756,7 +3780,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// interpreter state before any BEAM instruction executes.
     pub(crate) fn complete_running_selected_system_code_checks(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     ) -> Result<SelectedSystemCodeCheckCompletion, ()> {
@@ -3877,7 +3901,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn prepare_running_selected_system_task_replies(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: &[dreamvm_process::SelectedPendingSystemTask],
         results: impl ExactSizeIterator<Item = bool>,

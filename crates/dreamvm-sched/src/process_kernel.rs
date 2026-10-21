@@ -552,6 +552,8 @@ use crate::resident_store::{
 #[cfg(feature = "beam")]
 use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
 
+#[cfg(feature = "beam")]
+use crate::Task;
 #[cfg(any(feature = "beam", test))]
 use crate::resident_store::PendingResidentServiceObservation;
 use crate::resident_store::PreparedClosingResident;
@@ -563,8 +565,6 @@ use crate::root_inventory::{
 use crate::root_inventory::{HibernateRootInventory, RunningRootInventory};
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
-#[cfg(feature = "beam")]
-use crate::{LatencyPolicy, Task};
 
 /// Capacity and per-pass drain limit for untrusted host ingress.
 ///
@@ -1517,7 +1517,7 @@ where
 /// resident half while neither can escape the fresh production lease scope.
 #[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamKernelScope<'scope> {
-    task: &'scope mut crate::Task<crate::LatencyPolicy>,
+    task: &'scope mut crate::Task,
 
     heap_scope: dreamvm_gc::ProcessTermScope<'scope>,
     resident: ActiveBeamKernelResidentScope<'scope>,
@@ -1554,7 +1554,7 @@ impl<'scope> ActiveBeamKernelScope<'scope> {
     pub(crate) fn into_parts(
         self,
     ) -> (
-        &'scope mut crate::Task<crate::LatencyPolicy>,
+        &'scope mut crate::Task,
         dreamvm_gc::ProcessTermScope<'scope>,
         ActiveBeamKernelResidentScope<'scope>,
     ) {
@@ -1853,7 +1853,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Fill the exact lexical holder tail through the same nonmoving projection.
     pub(crate) fn fulfill_running_lexical_semantic_root(
         &self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &dreamvm_gc::ProcessTermScope<'_>,
         admission: &mut dreamvm_interp::LexicalSemanticRootAdmission,
     ) -> Result<
@@ -1888,7 +1888,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// operation may retain the unadmitted scope through its callback instead.
     pub(crate) fn with_running_root_inventory<R>(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         x_extent: usize,
         y_extent: usize,
         plan: RootCountPlan,
@@ -1909,7 +1909,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// the complete inventory wrapper and its ordinary admission protocol.
     fn with_running_root_scope<R>(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         x_extent: usize,
         y_extent: usize,
         run: impl for<'roots> FnOnce(&dreamvm_term::SchedulerTermLease, RootScope<'roots>) -> R,
@@ -1978,7 +1978,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn drain_current_selected_staging(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> ActiveSelectedStagingDrain {
         match self.service_current_selected_receive_trace(heap_scope) {
@@ -2198,7 +2198,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     fn retain_failed_native_build(
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         source: Option<crate::task::PendingNativeResidentSendSource>,
         purpose: crate::task::PendingNativeBuildPurpose,
     ) {
@@ -2245,7 +2245,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn advance_running_send_filter(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         trace: &mut crate::task::PendingResidentOrdinarySendTrace,
     ) -> Result<(bool, usize, bool), (dreamvm_interp::selected_trace_expression::Failure, usize)>
@@ -2371,7 +2371,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Lend one complete selected hibernate holder to its exact collection.
     pub(crate) fn with_hibernate_root_inventory<R>(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         continuation: dreamvm_interp::HibernateContinuation,
         plan: RootCountPlan,
         run: impl for<'roots> FnOnce(
@@ -2447,7 +2447,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// keeps it alive through every close retry.
     pub(crate) fn retain_active_terminal_contained_incident(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         incident: crate::host_attachment::HostPanic,
     ) {
         if let Some(crate::task::ProcessApplySettlement::Terminal {
@@ -2476,7 +2476,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// withdrawn, then retain the move-only terminal for the outer lease.
     pub(crate) fn exit(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         reason: ActiveSelectedExitReason,
         completion: crate::run_loop::PendingActiveBeamCompletion,

@@ -483,25 +483,23 @@ pub(crate) enum ActiveExecution {
 
 /// Original one-element Task allocation, reusable without allocation on rollback.
 #[cfg(feature = "beam")]
-pub(crate) struct BeamTaskOwner(Box<[Task<crate::LatencyPolicy>; 1]>);
+pub(crate) struct BeamTaskOwner(Box<[Task; 1]>);
 
 #[cfg(feature = "beam")]
 impl BeamTaskOwner {
-    pub(crate) fn new(task: Task<crate::LatencyPolicy>) -> Self {
+    pub(crate) fn new(task: Task) -> Self {
         Self(Box::new([task]))
     }
 
-    fn as_ref(&self) -> &Task<crate::LatencyPolicy> {
+    fn as_ref(&self) -> &Task {
         &self.0[0]
     }
-    fn as_mut(&mut self) -> &mut Task<crate::LatencyPolicy> {
+    fn as_mut(&mut self) -> &mut Task {
         &mut self.0[0]
     }
 
-    fn into_original_storage(
-        self,
-    ) -> (Task<crate::LatencyPolicy>, Vec<Task<crate::LatencyPolicy>>) {
-        let slice: Box<[Task<crate::LatencyPolicy>]> = self.0;
+    fn into_original_storage(self) -> (Task, Vec<Task>) {
+        let slice: Box<[Task]> = self.0;
         let mut storage = slice.into_vec();
         let task = storage
             .pop()
@@ -510,10 +508,7 @@ impl BeamTaskOwner {
         (task, storage)
     }
 
-    pub(crate) fn refill(
-        mut storage: Vec<Task<crate::LatencyPolicy>>,
-        task: Task<crate::LatencyPolicy>,
-    ) -> Self {
+    pub(crate) fn refill(mut storage: Vec<Task>, task: Task) -> Self {
         assert!(storage.is_empty() && storage.capacity() == 1);
         storage.push(task);
         let boxed = storage.into_boxed_slice().try_into().unwrap_or_else(|_| {
@@ -525,7 +520,7 @@ impl BeamTaskOwner {
 
 #[cfg(feature = "beam")]
 impl core::ops::Deref for BeamTaskOwner {
-    type Target = Task<crate::LatencyPolicy>;
+    type Target = Task;
     fn deref(&self) -> &Self::Target {
         self.as_ref()
     }
@@ -767,7 +762,7 @@ impl ActiveExecution {
             Self::Taskless => {}
             #[cfg(feature = "beam")]
             Self::Beam(execution) => {
-                let _: &Task<crate::LatencyPolicy> = execution;
+                let _: &Task = execution;
             }
             Self::RustHost(key) => {
                 let _: &HostAttachmentKey = key;
@@ -1537,7 +1532,7 @@ pub(crate) enum PeerDisposition {
 
 #[cfg(feature = "beam")]
 pub(crate) struct ResidentBodyTransferRootParts<'roots> {
-    pub(crate) task: Option<&'roots mut Task<crate::LatencyPolicy>>,
+    pub(crate) task: Option<&'roots mut Task>,
     pub(crate) process: &'roots mut Process,
     pub(crate) pending_owner_exit:
         &'roots mut Option<crate::process_kernel::PendingSelectedResidentTerminal>,
@@ -1560,7 +1555,7 @@ pub(crate) enum ResidentBodyTransferStoreRootAuthority<'roots> {
     reason = "cold forward preparation retains original Task storage inline before withdrawal"
 )]
 pub(crate) enum ResidentBodyExecutionForward {
-    ActiveTask(crate::task::TaskOwnerTransferStorage<crate::LatencyPolicy>),
+    ActiveTask(crate::task::TaskOwnerTransferStorage),
     PendingBeam,
 }
 
@@ -1571,15 +1566,15 @@ pub(crate) enum ResidentBodyExecutionForward {
 )]
 pub(crate) enum ResidentBodyExecutionInverse {
     ActiveTask {
-        outer: Vec<Task<crate::LatencyPolicy>>,
-        task: crate::task::TaskOwnerRollbackStorage<crate::LatencyPolicy>,
+        outer: Vec<Task>,
+        task: crate::task::TaskOwnerRollbackStorage,
     },
     PendingBeam(PreparedPendingPlanStorage),
 }
 
 #[cfg(feature = "beam")]
 enum ResidentBodyExecutionSeatStorage {
-    ActiveTask(Vec<Task<crate::LatencyPolicy>>),
+    ActiveTask(Vec<Task>),
     PendingBeam(PreparedPendingPlanStorage),
 }
 
@@ -1589,7 +1584,7 @@ enum ResidentBodyExecutionSeatStorage {
     reason = "cold flight retains the complete original Task inline without allocating after withdrawal"
 )]
 pub(crate) enum ResidentBodyExecutionTransfer {
-    ActiveTask(crate::task::TaskOwnerTransfer<crate::LatencyPolicy>),
+    ActiveTask(crate::task::TaskOwnerTransfer),
     PendingBeam(SpawnIntent, Option<PendingBeamSeqTrace>),
 }
 
@@ -3290,10 +3285,7 @@ impl CommittedResidentSeat<'_> {
     #[cfg(feature = "beam")]
     pub(crate) fn with_private_beam_arguments<R>(
         &mut self,
-        run: impl for<'scope> FnOnce(
-            ProcessTermScope<'scope>,
-            &'scope mut Task<crate::LatencyPolicy>,
-        ) -> R,
+        run: impl for<'scope> FnOnce(ProcessTermScope<'scope>, &'scope mut Task) -> R,
     ) -> R {
         let body = self
             .store
@@ -5917,7 +5909,7 @@ impl ResidentStore {
     pub(crate) fn with_beam_task<R>(
         &self,
         pid: &Pid,
-        read: impl FnOnce(&Task<crate::LatencyPolicy>) -> R,
+        read: impl FnOnce(&Task) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         let Some(address) = self.observe(pid)? else {
             return Ok(None);
@@ -5943,7 +5935,7 @@ impl ResidentStore {
     pub(crate) fn with_beam_task_mut<R>(
         &mut self,
         pid: &Pid,
-        write: impl FnOnce(&mut Task<crate::LatencyPolicy>) -> R,
+        write: impl FnOnce(&mut Task) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         if self.resident_execution_kind(pid)? != Some(ResidentExecutionKind::Beam) {
             return Ok(None);
@@ -8889,8 +8881,8 @@ impl<'store> RunLease<'store> {
     #[cfg(feature = "beam")]
     pub(crate) fn enter_fiber_apply(
         &mut self,
-        task: Task<crate::LatencyPolicy>,
-        storage: Vec<Task<crate::LatencyPolicy>>,
+        task: Task,
+        storage: Vec<Task>,
         mut parent_storage: Vec<crate::task::ProcessApplyParent>,
         caught: bool,
     ) {
@@ -8936,12 +8928,7 @@ impl<'store> RunLease<'store> {
 
     /// Restore the exact original task and future without allocating a bank.
     #[cfg(feature = "beam")]
-    pub(crate) fn leave_fiber_apply(
-        &mut self,
-    ) -> (
-        Task<crate::LatencyPolicy>,
-        dreamvm_messaging::ProcessApplyResult,
-    ) {
+    pub(crate) fn leave_fiber_apply(&mut self) -> (Task, dreamvm_messaging::ProcessApplyResult) {
         assert!(self.process().pending_trap.is_none());
         let ResidentExecution::Active(ActiveExecution::Beam(child)) =
             &mut self.body_mut().execution
@@ -8981,8 +8968,8 @@ impl<'store> RunLease<'store> {
     #[cfg(feature = "beam")]
     pub(crate) fn enter_callback_apply(
         &mut self,
-        task: Task<crate::LatencyPolicy>,
-        storage: Vec<Task<crate::LatencyPolicy>>,
+        task: Task,
+        storage: Vec<Task>,
         mut parent_storage: Vec<crate::task::ProcessApplyParent>,
         resume: crate::task::ProcessApplyResume,
     ) {
@@ -9029,7 +9016,7 @@ impl<'store> RunLease<'store> {
     pub(crate) fn leave_callback_apply(
         &mut self,
     ) -> (
-        Task<crate::LatencyPolicy>,
+        Task,
         dreamvm_messaging::ProcessApplyResult,
         crate::task::ProcessApplyResume,
     ) {
@@ -9081,8 +9068,8 @@ impl<'store> RunLease<'store> {
     pub(crate) fn enter_rust_apply(
         &mut self,
         key: HostAttachmentKey,
-        task: Task<crate::LatencyPolicy>,
-        storage: Vec<Task<crate::LatencyPolicy>>,
+        task: Task,
+        storage: Vec<Task>,
     ) {
         assert!(
             matches!(self.body().execution, ResidentExecution::Active(ActiveExecution::RustHost(current)) if current == key)
@@ -9110,9 +9097,7 @@ impl<'store> RunLease<'store> {
 
     /// Restore the original native execution association after child loans end.
     #[cfg(feature = "beam")]
-    pub(crate) fn leave_rust_apply(
-        &mut self,
-    ) -> (Task<crate::LatencyPolicy>, crate::task::ProcessApplyParent) {
+    pub(crate) fn leave_rust_apply(&mut self) -> (Task, crate::task::ProcessApplyParent) {
         let key = match &self.body().execution {
             ResidentExecution::Active(ActiveExecution::Beam(task)) => task
                 .original_rust_apply_parent()
@@ -10555,7 +10540,7 @@ impl<'store> RunLease<'store> {
         pid: &Pid,
         generation: DirectoryGeneration,
         gate: &ChildDriveGate,
-        task: Task<crate::LatencyPolicy>,
+        task: Task,
     ) -> bool {
         if !self.addresses_pid(pid)
             || self.address.directory != generation
@@ -11238,7 +11223,7 @@ pub(crate) struct CurrentResidentProjection<'scope> {
 /// placeholder, pointer projection, or borrow from the wrapper itself.
 #[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamLeaseScope<'scope> {
-    task: &'scope mut Task<crate::LatencyPolicy>,
+    task: &'scope mut Task,
 
     heap_scope: ProcessTermScope<'scope>,
     store_roots: BeamResidentStoreRootAuthority<'scope>,
@@ -11250,7 +11235,7 @@ impl<'scope> ActiveBeamLeaseScope<'scope> {
     pub(crate) fn into_parts(
         self,
     ) -> (
-        &'scope mut Task<crate::LatencyPolicy>,
+        &'scope mut Task,
         ProcessTermScope<'scope>,
         BeamResidentStoreRootAuthority<'scope>,
         ActiveBeamResidentScope<'scope>,
@@ -13639,7 +13624,7 @@ mod tests {
         pid: &Pid,
         table: &dreamvm_process::ProcessTable,
         heap: &mut ProcessHeap,
-    ) -> Task<crate::LatencyPolicy> {
+    ) -> Task {
         let module = crate::portable_return_test_module("active_beam_lease");
         let activated = crate::activate_test_module_for_table(table, module);
         let interp =
@@ -13723,15 +13708,12 @@ mod tests {
         let ResidentExecution::Active(ActiveExecution::Beam(task)) = contents.execution else {
             panic!("the actual fixture owns one complete interpreter task")
         };
-        let task_seat = task.as_ref() as *const Task<crate::LatencyPolicy>;
+        let task_seat = task.as_ref() as *const Task;
         let (task, storage) = task.into_original_storage();
         assert!(storage.is_empty());
         assert_eq!(storage.capacity(), 1);
         let task = BeamTaskOwner::refill(storage, task);
-        assert_eq!(
-            task.as_ref() as *const Task<crate::LatencyPolicy>,
-            task_seat
-        );
+        assert_eq!(task.as_ref() as *const Task, task_seat);
         assert_eq!(task.pid, pid);
         contents.execution = ResidentExecution::Active(ActiveExecution::Beam(task));
         body.restore_transfer_contents(contents);
@@ -14862,16 +14844,15 @@ mod tests {
         #[cfg(feature = "beam")]
         eprintln!(
             "semantic layout: InterpreterProcess={} Task={} Process={} ResidentBody={}",
-            size_of::<InterpreterProcess<crate::LatencyPolicy>>(),
-            size_of::<Task<crate::LatencyPolicy>>(),
+            size_of::<InterpreterProcess>(),
+            size_of::<Task>(),
             size_of::<Process>(),
             size_of::<ResidentBody>()
         );
 
         #[cfg(feature = "beam")]
         assert!(
-            size_of::<ResidentBody>()
-                < size_of::<Process>() + size_of::<Task<crate::LatencyPolicy>>(),
+            size_of::<ResidentBody>() < size_of::<Process>() + size_of::<Task>(),
             "the Beam task must remain behind the selected lazy Box"
         );
     }

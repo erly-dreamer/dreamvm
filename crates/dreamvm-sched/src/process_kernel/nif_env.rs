@@ -154,7 +154,7 @@ impl dreamvm_error::ResumeRecipe for RustlerWorkerResume {
 
 #[cfg(feature = "beam")]
 pub(crate) struct ResidentNifInitTimeslice<'borrow> {
-    pub(crate) interp: &'borrow mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+    pub(crate) interp: &'borrow mut dreamvm_interp::ProcessImpl,
 }
 
 #[cfg(feature = "beam")]
@@ -300,7 +300,7 @@ impl dreamvm_bif_traits::NifCallProcessEnv for ResidentNifInitProcessEnv<'_, '_>
 #[cfg(feature = "beam")]
 pub(crate) struct RustlerNormalProcessEnv<'borrow, 'task, 'heap, 'scope> {
     pub(crate) base: ResidentNifInitProcessEnv<'borrow, 'scope>,
-    pub(crate) task: &'borrow std::cell::RefCell<&'task mut crate::Task<crate::LatencyPolicy>>,
+    pub(crate) task: &'borrow std::cell::RefCell<&'task mut crate::Task>,
     pub(crate) heap: &'borrow mut dreamvm_gc::ProcessTermScope<'heap>,
     pub(crate) ports: &'borrow mut dreamvm_port::PortTable,
     pub(crate) failure: Option<dreamvm_interp::SelectedSendFailure>,
@@ -308,7 +308,7 @@ pub(crate) struct RustlerNormalProcessEnv<'borrow, 'task, 'heap, 'scope> {
 
 #[cfg(feature = "beam")]
 pub(crate) struct RustlerNormalTimeslice<'borrow, 'task> {
-    pub(crate) task: &'borrow std::cell::RefCell<&'task mut crate::Task<crate::LatencyPolicy>>,
+    pub(crate) task: &'borrow std::cell::RefCell<&'task mut crate::Task>,
 }
 
 #[cfg(feature = "beam")]

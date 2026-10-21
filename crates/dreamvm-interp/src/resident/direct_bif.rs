@@ -4,7 +4,7 @@ use crate::*;
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Invoke one selected process BIF directly at its lexical instruction.
     ///
     /// Arguments are borrowed from either the existing X-register prefix or
@@ -85,8 +85,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     raw_cost
                 };
                 let scaled = raw_cost
-                    .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                    .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                    .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                    .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
                     .unwrap_or(0)
                     .min(i32::MAX as u32) as i32;
                 let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
@@ -94,8 +94,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     table.dispatch_selected(call.bif, caller, &mut native_call, args, process);
                 let extra = native_call.take_extra_reductions();
                 let scaled_extra = extra
-                    .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                    .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                    .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                    .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
                     .unwrap_or(0)
                     .min(i32::MAX as u32) as i32;
                 *fcalls = fcalls.saturating_sub(scaled_extra);

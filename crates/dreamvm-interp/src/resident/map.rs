@@ -1265,7 +1265,7 @@ pub enum GetMapElementsSettlementFailure {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Preadmit one rooted semantic descendant for GetMapElements.
     #[doc(hidden)]
     pub fn prepare_get_map_elements_semantic_root_admission(
@@ -8177,7 +8177,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(crate) fn selected_map_update_locus_matches(
         holder: &ResidentMapUpdateHolder,
         operand: &Operand,

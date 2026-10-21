@@ -33,8 +33,8 @@ pub enum NativeTermControlResult {
     },
 }
 
-fn charge_and_poll_term_site<P: SchedulingPolicy>(
-    process: &mut ProcessImpl<P>,
+fn charge_and_poll_term_site(
+    process: &mut ProcessImpl,
     epoch: &std::sync::atomic::AtomicU64,
     site: &dreamvm_native_statepoint::TermControlSite,
     steps: u32,
@@ -62,8 +62,8 @@ fn charge_and_poll_term_site<P: SchedulingPolicy>(
     state.source = site.source;
     state.resume = site.source.offset.index() as u64 + 1;
     state.paid = Some(site.opcode_debit);
-    if P::ALLOW_PREEMPTION
-        && (P::YieldStrategy::should_yield(process.fcalls)
+    if LatencyPolicy::ALLOW_PREEMPTION
+        && (LatencyPolicy::should_yield(process.fcalls)
             || steps >= SLOT_STEP_CAP
             || dreamvm_gc::young_alloc_pressure())
     {
@@ -77,7 +77,7 @@ fn charge_and_poll_term_site<P: SchedulingPolicy>(
     Ok(None)
 }
 
-impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
+impl NativeLocalCallLoan<'_, '_> {
     /// Consume one exact term-control site under the original process heap loan.
     ///
     /// The caller qualifies its sealed source, poll and debit obligation before
@@ -93,7 +93,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         reason = "original site and lender inputs preserve move-only escape custody"
     )]
     fn consume_term_control_site(
-        process: &mut ProcessImpl<P>,
+        process: &mut ProcessImpl,
         request: &NativeLocalCallEntryRequest,
         published: &mut bool,
         terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -358,23 +358,21 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
 /// One sealed term plan borrowed beside its original execution owner.
 /// No term values or independent execution state are retained here.
 #[doc(hidden)]
-pub struct NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy> {
-    original: NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch, P>,
+pub struct NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan> {
+    original: NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch>,
     plan: &'plan dreamvm_native_statepoint::TermControlPlan,
     binding: dreamvm_ir::CompilerExecutionBinding<'loan, 'plan>,
 }
 
-enum NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch, P: SchedulingPolicy> {
-    Direct(&'scope mut NativeLocalCallLoan<'loan, 'heap, P>),
-    Context(&'scope mut NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>),
+enum NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch> {
+    Direct(&'scope mut NativeLocalCallLoan<'loan, 'heap>),
+    Context(&'scope mut NativeLocalCallContextLoan<'loan, 'dispatch, 'heap>),
 }
 
-impl<'scope, 'loan, 'heap, 'dispatch, P: SchedulingPolicy>
-    NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch, P>
-{
+impl<'scope, 'loan, 'heap, 'dispatch> NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch> {
     fn with_process<R>(
         &mut self,
-        operation: impl FnOnce(&mut ProcessImpl<P>, &NativeLocalCallEntryRequest, &mut bool) -> R,
+        operation: impl FnOnce(&mut ProcessImpl, &NativeLocalCallEntryRequest, &mut bool) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         match self {
             Self::Direct(original) => Ok(operation(
@@ -390,7 +388,7 @@ impl<'scope, 'loan, 'heap, 'dispatch, P: SchedulingPolicy>
         &mut self,
         lexical: &mut NativeLocalCallLexical<'_>,
         operation: impl FnOnce(
-            &mut ProcessImpl<P>,
+            &mut ProcessImpl,
             &dreamvm_process::ProcessTermContext<'_>,
             &mut PreparedLexicalSemanticWorkspace,
             &mut bool,
@@ -444,7 +442,7 @@ impl<'scope, 'loan, 'heap, 'dispatch, P: SchedulingPolicy>
     }
 }
 
-impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
+impl<'loan, 'heap> NativeLocalCallLoan<'loan, 'heap> {
     /// Bind the exact sealed term plan to this original admitted callable.
     ///
     /// # Errors
@@ -452,7 +450,7 @@ impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
     pub fn with_term_control_plan<'plan, 'dispatch, R>(
         &mut self,
         plan: &'plan dreamvm_native_statepoint::TermControlPlan,
-        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'plan, P>) -> R,
+        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'plan>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal>
     where
         'heap: 'dispatch,
@@ -484,9 +482,7 @@ impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
     }
 }
 
-impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
-    NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>
-{
+impl<'loan, 'dispatch, 'heap> NativeLocalCallContextLoan<'loan, 'dispatch, 'heap> {
     /// Bind the exact plan to the Dispatcher-owned original continuation.
     ///
     /// # Errors
@@ -494,7 +490,7 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
     pub fn with_term_control_plan<'plan, R>(
         &mut self,
         plan: &'plan dreamvm_native_statepoint::TermControlPlan,
-        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'plan, P>) -> R,
+        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'plan>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         let request = self.request;
         let binding = plan
@@ -523,8 +519,8 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
     }
 }
 
-impl<'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
-    NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>
+impl<'scope, 'loan, 'heap, 'dispatch, 'plan>
+    NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan>
 {
     fn request(&self) -> &NativeLocalCallEntryRequest {
         match &self.original {
@@ -549,14 +545,14 @@ impl<'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
 
     fn with_process<R>(
         &mut self,
-        operation: impl FnOnce(&mut ProcessImpl<P>, &NativeLocalCallEntryRequest, &mut bool) -> R,
+        operation: impl FnOnce(&mut ProcessImpl, &NativeLocalCallEntryRequest, &mut bool) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         self.original.with_process(operation)
     }
 
     fn with_term_context<R>(
         &mut self,
-        operation: impl FnOnce(&mut ProcessImpl<P>, &dreamvm_process::ProcessTermContext<'_>) -> R,
+        operation: impl FnOnce(&mut ProcessImpl, &dreamvm_process::ProcessTermContext<'_>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         match &mut self.original {
             NativeTermControlOriginal::Direct(original) => original.with_term_context(operation),
@@ -568,7 +564,7 @@ impl<'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         &mut self,
         lexical: &mut NativeLocalCallLexical<'_>,
         operation: impl FnOnce(
-            &mut ProcessImpl<P>,
+            &mut ProcessImpl,
             &dreamvm_process::ProcessTermContext<'_>,
             &mut PreparedLexicalSemanticWorkspace,
             &mut bool,
@@ -583,7 +579,7 @@ impl<'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
     }
 }
 
-impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
+impl NativeTermControlLoan<'_, '_, '_, '_, '_> {
     /// Qualify a helper's exact sealed site and phase before effects.
     ///
     /// The debit and poll arguments are observations of the emitted packet,
@@ -629,7 +625,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
     fn qualify_site_parts<'plan>(
         plan: &'plan dreamvm_native_statepoint::TermControlPlan,
         binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
-        process: &ProcessImpl<P>,
+        process: &ProcessImpl,
         request: &NativeLocalCallEntryRequest,
         published: bool,
         ordinal: u32,
@@ -657,7 +653,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
             ) {
                 opcode_debit != 0 || !matches!(instruction, Instruction::CallOnly { .. })
             } else {
-                opcode_debit != P::CostModel::cost(instruction)
+                opcode_debit != LatencyPolicy::cost(instruction)
             })
             || site.source.offset.index() != process.ip
             || site.source.function != state.source.function
@@ -671,7 +667,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
     }
 }
 
-impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
+impl NativeTermControlLoan<'_, '_, '_, '_, '_> {
     /// Consume one sealed operation with the original charge and poll phase.
     ///
     /// Interruption leaves the paid source in the original native holder. A
@@ -692,7 +688,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
     fn consume_site_with_context(
         plan: &dreamvm_native_statepoint::TermControlPlan,
         binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
-        process: &mut ProcessImpl<P>,
+        process: &mut ProcessImpl,
         request: &NativeLocalCallEntryRequest,
         published: &mut bool,
         terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -782,9 +778,9 @@ pub struct NativeTermReturnRequest {
     generation: core::num::NonZeroU64,
     source: InstructionSource,
 }
-impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
+impl NativeLocalCallLoan<'_, '_> {
     fn prepare_paid_term_return_parts(
-        process: &mut ProcessImpl<P>,
+        process: &mut ProcessImpl,
         request: &NativeLocalCallEntryRequest,
         published: &mut bool,
     ) -> Result<NativeTermReturnRequest, NativeLocalCallEntryRefusal> {
@@ -805,7 +801,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                     .get(state.source.offset.index()),
                 Some(Instruction::Return)
             )
-            || state.paid != Some(P::CostModel::cost(&Instruction::Return))
+            || state.paid != Some(LatencyPolicy::cost(&Instruction::Return))
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
@@ -818,7 +814,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         Ok(request)
     }
 }
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Seat an exact native Return in the original ordinary return continuation.
     ///
     /// X0, other roots and call frames remain in their original banks. The
@@ -847,7 +843,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 request.owner.module().instructions.get(self.ip),
                 Some(Instruction::Return)
             )
-            || state.paid != Some(P::CostModel::cost(&Instruction::Return))
+            || state.paid != Some(LatencyPolicy::cost(&Instruction::Return))
         {
             return Err(request);
         }
@@ -909,23 +905,15 @@ impl NativeTermControlInvocationEscape {
 /// Actual invocation services borrowed beside the sole original term lender.
 /// The one-shot escape keeps original control and panic until owner restoration.
 #[doc(hidden)]
-pub struct NativeTermControlInvocationScope<
-    'services,
-    'scope,
-    'loan,
-    'heap,
-    'dispatch,
-    'plan,
-    P: SchedulingPolicy,
-> {
-    loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
+pub struct NativeTermControlInvocationScope<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan> {
+    loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan>,
     lexical: NativeLocalCallLexical<'services>,
     escape: NativeTermControlInvocationEscape,
     steps: u32,
     epoch: &'services std::sync::atomic::AtomicU64,
 }
-impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
-    NativeTermControlInvocationScope<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P>
+impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>
+    NativeTermControlInvocationScope<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>
 {
     /// Borrow the original call services for one generated invocation.
     ///
@@ -936,7 +924,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         reason = "the call, workspace, lease and VM authority keep independent borrow contracts"
     )]
     pub fn new(
-        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
+        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan>,
         workspace: &'services mut PreparedLexicalSemanticWorkspace,
         read_used_this_lease: &'services mut bool,
         zero_charge_lexical_root_admissions: &'services mut usize,
@@ -960,14 +948,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
     /// Borrow the same context and sole lexical workspace as slot BIF services.
     #[doc(hidden)]
     pub fn new_with_process_bif_context(
-        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
+        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan>,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         Self::new_with_lexical(loan, NativeLocalCallLexical::Context, epoch)
     }
 
     fn new_with_lexical(
-        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
+        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan>,
         mut lexical: NativeLocalCallLexical<'services>,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
@@ -1099,7 +1087,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 .binding
                 .resolve_instruction(source)
                 .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-            if P::CostModel::cost(instruction) != 0 || site.opcode_debit != 0 {
+            if LatencyPolicy::cost(instruction) != 0 || site.opcode_debit != 0 {
                 return Err(NativeLocalCallEntryRefusal::Publication);
             }
             let next_ip = match instruction {
@@ -1122,8 +1110,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             let fcalls = self
                 .loan
                 .with_process(|process, _request, _published| process.fcalls)?;
-            if P::ALLOW_PREEMPTION
-                && (P::YieldStrategy::should_yield(fcalls)
+            if LatencyPolicy::ALLOW_PREEMPTION
+                && (LatencyPolicy::should_yield(fcalls)
                     || self.steps >= SLOT_STEP_CAP
                     || dreamvm_gc::young_alloc_pressure())
             {
@@ -1181,7 +1169,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
     fn consume_exact_guard_with_context(
         plan: &dreamvm_native_statepoint::TermControlPlan,
         binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
-        process: &mut ProcessImpl<P>,
+        process: &mut ProcessImpl,
         request: &NativeLocalCallEntryRequest,
         terms: &dreamvm_process::ProcessTermContext<'_>,
         _workspace: &mut PreparedLexicalSemanticWorkspace,
@@ -1310,7 +1298,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
              published,
              lease,
              identity_domain| {
-                NativeTermControlLoan::<P>::qualify_site_parts(
+                NativeTermControlLoan::qualify_site_parts(
                     plan,
                     binding,
                     process,
@@ -1453,7 +1441,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
              published,
              lease,
              identity_domain| {
-                NativeTermControlLoan::<P>::qualify_site_parts(
+                NativeTermControlLoan::qualify_site_parts(
                     plan,
                     binding,
                     process,
@@ -1575,8 +1563,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     state.paid = None;
                     let observed = state.observed;
                     let fcalls = process.fcalls;
-                    let stop = if P::ALLOW_PREEMPTION
-                        && (P::YieldStrategy::should_yield(fcalls)
+                    let stop = if LatencyPolicy::ALLOW_PREEMPTION
+                        && (LatencyPolicy::should_yield(fcalls)
                             || steps >= SLOT_STEP_CAP
                             || dreamvm_gc::young_alloc_pressure())
                     {
@@ -1975,7 +1963,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                         .loan
                         .binding
                         .resolve_instruction(site.source)
-                        .is_none_or(|actual| P::CostModel::cost(actual) != site.opcode_debit)
+                        .is_none_or(|actual| LatencyPolicy::cost(actual) != site.opcode_debit)
             })
             || first.opcode_debit != opcode_debit
             || first.poll_before_operation != poll_before_operation
@@ -2114,13 +2102,13 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                         match term.project_tuple_element_into(index as usize, &mut output) {
                         Ok(true) => {}
                         Ok(false) => {
-                            return Err(ProcessImpl::<P>::tuple_element_source_error(false));
+                            return Err(ProcessImpl::tuple_element_source_error(false));
                         }
                         Err(
                             dreamvm_term::RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
                                 ..
                             },
-                        ) => return Err(ProcessImpl::<P>::tuple_element_source_error(true)),
+                        ) => return Err(ProcessImpl::tuple_element_source_error(true)),
                         Err(_) => return Err(InterpError::MalformedLexicalOperand),
                     }
                         process.commit_tuple_element_projection(

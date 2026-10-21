@@ -3,7 +3,7 @@
 use crate::*;
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     fn selected_module_info_badarg(&mut self, arity: u32) -> InterpError {
         self.process
             .request_bif_badarg_materialization("erlang", "get_module_info", arity as usize)

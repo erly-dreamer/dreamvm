@@ -306,7 +306,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn commit_selected_mailbox_await_prepublication(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         completion: &mut crate::task::PendingResidentMailboxAwaitStart,
     ) -> SelectedNativeFiberPrepublication {
         use crate::task::PendingResidentMailboxAwaitMonitor as Monitor;
@@ -483,7 +483,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn abort_selected_mailbox_await_send(
         &mut self,
-        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        interp: &mut dreamvm_interp::ProcessImpl,
         completion: &mut crate::task::PendingResidentMailboxAwaitStart,
     ) {
         use crate::task::PendingResidentMailboxAwaitMonitor as Monitor;
@@ -665,7 +665,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn prepare_selected_mailbox_await_return(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         generation: core::num::NonZeroU64,
         terminal: dreamvm_error::MailboxResumeTerminal,
@@ -755,7 +755,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn install_selected_mailbox_await_return(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         generation: core::num::NonZeroU64,
         request: dreamvm_error::MailboxResumeRequest,
@@ -933,7 +933,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Advance one selected native mailbox await under this exact run lease.
     pub(crate) fn drive_selected_mailbox_await(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
     ) -> SelectedMailboxAwaitDrive {
         use dreamvm_error::{MailboxMessageResumeContext, MailboxResumeContext};
@@ -1105,7 +1105,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn finish_selected_mailbox_await_resume(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         generation: core::num::NonZeroU64,
         outcome: Result<dreamvm_error::MailboxResumeDisposition, dreamvm_error::ResumeFailure>,
         terminal: dreamvm_error::ResumeContextTerminal,

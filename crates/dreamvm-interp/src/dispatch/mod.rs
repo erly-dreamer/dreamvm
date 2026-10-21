@@ -12,7 +12,7 @@
 //! that moved out of `lib.rs` unchanged and still read the dispatcher's loop
 //! state. The other modules follow the contract below.
 //!
-//! Each handler is a free function taking `&mut ProcessImpl<P>` plus whatever
+//! Each handler is a free function taking `&mut ProcessImpl` plus whatever
 //! operands the opcode carries. A handler is responsible for advancing
 //! `process.ip` exactly as the original arm did: the main loop simply calls the
 //! handler with `?` and falls through to the next iteration. Handlers in this

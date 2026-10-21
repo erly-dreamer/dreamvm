@@ -87,7 +87,7 @@ pub(crate) enum SelectedPendingBeamActivation {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SelectedPendingBeamBuild {
     Ready {
-        interp: dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        interp: dreamvm_interp::ProcessImpl,
         retirement_incident: bool,
     },
     Retry,

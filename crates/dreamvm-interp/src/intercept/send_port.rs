@@ -3,7 +3,7 @@
 use crate::*;
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// Decode a selected port-targeted `send/2,3` without allocating under the
     /// resident term lender. The message and options remain lexical argument
     /// ordinals until the scheduler detaches their exact owned sources.

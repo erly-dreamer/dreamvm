@@ -438,7 +438,7 @@ impl PutRecordMaterializationRequest {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(crate) fn reserve_operand_destination(
         &mut self,
         destination: Register,

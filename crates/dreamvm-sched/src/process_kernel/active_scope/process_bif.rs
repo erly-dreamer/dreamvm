@@ -10,7 +10,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         flag: dreamvm_process::SelectedProcessFlag,
-        task: &crate::Task<crate::LatencyPolicy>,
+        task: &crate::Task,
     ) -> Result<
         (
             dreamvm_interp::ResidentStatelessBifStagedTerminal,
@@ -449,7 +449,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn settle_running_selected_direct_exit(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
@@ -720,7 +720,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn settle_running_selected_relationship(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -978,7 +978,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     pub(crate) fn commit_running_selected_link_with_call(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         prepared: &mut PreparedSelectedCallerRelationship,
         observer: &DreamPid,
@@ -1451,7 +1451,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Commit the scalar fast-path result while the target owner lease is held.
     fn settle_running_selected_group_leader(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         leader: DreamPid,
@@ -1603,7 +1603,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Prepare the exact alias return before publishing or withdrawing its seat.
     fn settle_running_selected_alias(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         operation: dreamvm_process::process_bif::SelectedProcessAliasOperation,
@@ -1686,7 +1686,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     pub(crate) fn settle_running_process_bif_with_services(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -1731,7 +1731,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     pub(crate) fn settle_running_direct_process_bif(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -2722,7 +2722,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn prepare_running_selected_process_bif_effect(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: &dreamvm_interp::ResidentProcessBifCall,
         effect: dreamvm_process::SelectedProcessBifEffect,
@@ -3823,7 +3823,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// lease. No fallible preparation or unwind remains after publication.
     pub(crate) fn contain_running_process_bif_postpublication(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut containment: PreparedRunningProcessBifContainment,
         completion: crate::run_loop::PendingActiveBeamCompletion,

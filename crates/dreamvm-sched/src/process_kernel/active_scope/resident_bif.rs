@@ -8,7 +8,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// withdrawn under this exact active resident lease.
     pub(crate) fn resume_running_yielding_bif(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
         environment: &crate::Environment,
     ) -> Result<RunningYieldingSlice, dreamvm_error::YieldingResumeFailure> {
@@ -237,7 +237,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Settle one selected persistent-term call without exposing resident words.
     pub(crate) fn install_running_persistent_term_settlement(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::ResidentPersistentTermRequest,
     ) -> RunningResidentMaterialization<
@@ -257,7 +257,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Ok(action) => action,
             Err(failure) => return RunningResidentMaterialization::Fatal(failure),
         };
-        let abort = |task: &mut crate::Task<crate::LatencyPolicy>, request, failure| match task
+        let abort = |task: &mut crate::Task, request, failure| match task
             .interp
             .abort_persistent_term_settlement(request)
         {
@@ -659,7 +659,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Settle one selected ETS lookup or membership without exposing roots.
     pub(crate) fn install_running_ets_settlement(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::ResidentEtsRequest,
     ) -> RunningResidentMaterialization<
@@ -676,7 +676,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Err(failure) => return RunningResidentMaterialization::Fatal(failure),
         };
-        let abort = |task: &mut crate::Task<crate::LatencyPolicy>, request, failure| match task
+        let abort = |task: &mut crate::Task, request, failure| match task
             .interp
             .abort_ets_settlement(request)
         {
@@ -2088,7 +2088,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     // Same canonical prepared-plan installer as AllBuild; no alternate term authority.
     fn build_running_ets_all_term(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
@@ -2158,7 +2158,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn build_running_resident_stateless_term(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
@@ -2369,7 +2369,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Consume the exact inline tail miss under the original complete-root fallback.
     pub(crate) fn build_running_prepared_stateless_term(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: dreamvm_gc::PreparedProcessRegionTermTailBuild,
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
@@ -2458,7 +2458,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// when the complete execution-root inventory requests a retry.
     pub(crate) fn build_running_resident_once_rootless_term(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         plan: PreparedTermBuildPlan,
     ) -> RunningResidentOnceBuild {
@@ -2541,7 +2541,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// process remains withdrawn from the scheduler store.
     pub(crate) fn install_running_resident_stateless_bif(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         environment: &crate::Environment,
         table: &dreamvm_bif_erlang::BifTable,
@@ -2568,7 +2568,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     pub(crate) fn install_running_resident_stateless_bif_with_invocation(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         environment: &crate::Environment,
         table: &dreamvm_bif_erlang::BifTable,

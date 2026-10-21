@@ -208,7 +208,7 @@ impl CancellationSources {
     }
 }
 
-impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
+impl super::ProcessImpl {
     pub(super) fn cancel_current_ets_holder(&mut self) {
         if let Some(mut owner) = self.resident_ets.take() {
             self.cancel_ets_owner(&mut owner);

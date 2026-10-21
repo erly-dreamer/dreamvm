@@ -79,7 +79,7 @@ pub(crate) enum SelectedSendReturnRole {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(crate) fn validate_selected_send_request(
         &self,
         request: &SelectedSendRequest,

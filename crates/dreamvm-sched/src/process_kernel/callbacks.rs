@@ -1535,7 +1535,7 @@ impl ResidentCallbackContext<'_, '_> {
         kind: ResidentExecutionKind,
         process: &mut dreamvm_process::Process,
         wake_target: bool,
-        task: Option<&crate::Task<crate::LatencyPolicy>>,
+        task: Option<&crate::Task>,
     ) -> (ResidentDeliveryWake, PeerDisposition) {
         if !wake_target {
             return (ResidentDeliveryWake::None, PeerDisposition::Restore);

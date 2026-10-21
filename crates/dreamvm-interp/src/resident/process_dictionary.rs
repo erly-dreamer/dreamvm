@@ -4,7 +4,7 @@ use crate::*;
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     // -----------------------------------------------------------------------
     // Process-dictionary operations
     // -----------------------------------------------------------------------
@@ -346,7 +346,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 }
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// Whether `(erlang, func_name, arity)` is one of the process-dictionary
     /// intercepts dispatched directly against the live `Process`'s pdict.
     pub(crate) fn is_pdict_intercept(func_name: &str, arity: u32) -> bool {

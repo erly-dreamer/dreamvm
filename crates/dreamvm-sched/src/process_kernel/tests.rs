@@ -868,7 +868,7 @@ fn decided_spawn_quota_refusal_survives_storage_retry_and_quota_release() {
 #[test]
 fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() {
     fn assert_multicall(
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         retained_kind: u8,
         original_pointer: Option<(usize, usize)>,
     ) {
@@ -7327,7 +7327,7 @@ fn message_trace_banks_compare_independently_before_and_after_collection() {
     ) {
         let mut invoked = false;
         let mut calls = 100;
-        let invocation = dreamvm_interp::invoke_selected_trace_primitive::<crate::LatencyPolicy>(
+        let invocation = dreamvm_interp::invoke_selected_trace_primitive(
             dreamvm_ets::SelectedTraceCallOpcode::ExactEqual,
             &bank.arguments,
             &mut invoked,
@@ -7351,7 +7351,7 @@ fn message_trace_banks_compare_independently_before_and_after_collection() {
         assert!(bank.yielding.is_none());
         assert!(bank.semantic_pair.semantic_roots.is_empty());
         assert!(
-            dreamvm_interp::invoke_selected_trace_primitive::<crate::LatencyPolicy>(
+            dreamvm_interp::invoke_selected_trace_primitive(
                 dreamvm_ets::SelectedTraceCallOpcode::ExactEqual,
                 &bank.arguments,
                 &mut invoked,

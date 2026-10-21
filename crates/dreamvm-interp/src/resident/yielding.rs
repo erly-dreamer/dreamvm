@@ -822,7 +822,7 @@ impl ResidentYieldingBif {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Admit one selected yielding continuation from the exact live X-argument
     /// prefix.
     ///

@@ -28,7 +28,7 @@ use dreamvm_error::Class as ExceptionClass;
 
 use dreamvm_interp::{
     CurrentProcessSlot, Dispatcher, HibernateContinuation, InterpError, LatencyPolicy,
-    ProcessBifCtx, ProcessImpl, RunningSlotContext, SchedulerInfo, SchedulingPolicy,
+    ProcessBifCtx, ProcessImpl, RunningSlotContext, SchedulerInfo,
 };
 use dreamvm_ir::DreamModule;
 
@@ -216,7 +216,7 @@ impl SlotReductionAccounting {
 
     fn begin_turn(
         &mut self,
-        process: &mut ProcessImpl<LatencyPolicy>,
+        process: &mut ProcessImpl,
         metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
     ) {
         process.reset_slot_reductions();
@@ -261,7 +261,7 @@ impl SlotReductionAccounting {
     /// seated, so no physical dequeue or schedule trace edge occurs here.
     fn quiet_refill(
         &mut self,
-        process: &mut ProcessImpl<LatencyPolicy>,
+        process: &mut ProcessImpl,
         resident_ops: &mut ResidentOps<'_>,
         metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
         logical_slot_clock: &mut u64,
@@ -270,7 +270,7 @@ impl SlotReductionAccounting {
         if !self.open
             || remaining > 0
             || remaining > process.fcalls
-            || remaining < -<LatencyPolicy as SchedulingPolicy>::SLOT_BUDGET
+            || remaining < -LatencyPolicy::SLOT_BUDGET
         {
             return None;
         }
@@ -414,7 +414,7 @@ fn direct_placement_reservation_error(
 struct ReservedBeamProcess<'placement> {
     process: ReservedProcess,
     placement: Option<PreparedMigrationOverride<'placement>>,
-    task: Task<LatencyPolicy>,
+    task: Task,
     argument_count: usize,
 }
 
@@ -1484,7 +1484,7 @@ enum DispatcherSlotOutcome {
     reason = "the existing slot driver lends its dispatcher, executor, original entry and independent quiet-budget owners without replacement parameter custody"
 )]
 fn run_dispatcher_with_native_term_entry(
-    dispatcher: &mut Dispatcher<'_, '_, LatencyPolicy>,
+    dispatcher: &mut Dispatcher<'_, '_>,
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     mut initial_request: Option<dreamvm_interp::NativeLocalCallEntryRequest>,
     parked_native_callers: &mut Vec<crate::NativeExternalCallerControl>,
@@ -1549,7 +1549,7 @@ fn run_dispatcher_with_native_term_entry(
     reason = "the dispatcher, slot workspace, lexical flags and VM owner keep independent lifetimes"
 )]
 fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
-    dispatcher: &mut Dispatcher<'_, 'ctx, LatencyPolicy>,
+    dispatcher: &mut Dispatcher<'_, 'ctx>,
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     initial_request: Option<dreamvm_interp::NativeLocalCallEntryRequest>,
     parked_native_callers: &mut Vec<crate::NativeExternalCallerControl>,
@@ -1654,7 +1654,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
 
     let native_started = std::time::Instant::now();
     let workspace =
-        match Task::<LatencyPolicy>::try_prepare_lexical_semantic_workspace_slot(workspace_slot) {
+        match Task::try_prepare_lexical_semantic_workspace_slot(workspace_slot) {
             Ok(workspace) => workspace,
             Err(_) => {
                 // Admission failed before native entry. Keep the dispatcher at the
@@ -1712,7 +1712,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
 }
 
 fn selected_native_step_from_outcome(
-    task: &mut crate::task::Task<crate::LatencyPolicy>,
+    task: &mut crate::task::Task,
     outcome: crate::SelectedNativeOutcome,
 ) -> crate::process_kernel::NativeStepOutcome {
     match outcome {
@@ -1953,7 +1953,7 @@ impl Drop for SelectedNativeCrashReportEncode {
 impl SelectedNativeCrashReportEncode {
     fn snapshot(
         active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        task: &Task<LatencyPolicy>,
+        task: &Task,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         class: ExceptionClass,
         reason: OwnedTerm,
@@ -2571,7 +2571,7 @@ impl BeamSlotDriver<'_> {
     fn retain_schedule_out(
         &mut self,
         active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        task: &Task<LatencyPolicy>,
+        task: &Task,
         containment_selected: bool,
     ) -> bool {
         use dreamvm_trace::registry::SelectedScheduleTraceOperation as Operation;
@@ -2631,7 +2631,7 @@ impl BeamSlotDriver<'_> {
     fn select_active_uncaught_exception(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        task: &mut Task<LatencyPolicy>,
+        task: &mut Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pid: &DreamPid,
         class: ExceptionClass,
@@ -2801,7 +2801,7 @@ impl BeamSlotDriver<'_> {
 #[inline(never)]
 fn settle_running_pending_send<'scope>(
     active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
-    task: &mut Task<LatencyPolicy>,
+    task: &mut Task,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
     slot: &mut BeamSlotDriver<'_>,
     pending: crate::task::PendingResidentSend,
@@ -2874,7 +2874,7 @@ fn settle_running_pending_send<'scope>(
 #[inline(never)]
 fn settle_running_pending_nif_init<'scope>(
     active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
-    task: &mut Task<LatencyPolicy>,
+    task: &mut Task,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
     slot: &mut BeamSlotDriver<'_>,
     request: dreamvm_interp::ResidentNifInitRequest,
@@ -2913,7 +2913,7 @@ fn settle_running_pending_nif_init<'scope>(
 #[inline(never)]
 fn settle_running_pending_stateless_bif<'scope>(
     active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
-    task: &mut Task<LatencyPolicy>,
+    task: &mut Task,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
     slot: &mut BeamSlotDriver<'_>,
     request: dreamvm_interp::ResidentStatelessBifRequest,
@@ -2985,7 +2985,7 @@ fn selected_simple_materialization_request(error: InterpError) -> PendingResiden
 #[inline(never)]
 fn settle_running_non_send_materialization<'scope>(
     active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
-    task: &mut Task<LatencyPolicy>,
+    task: &mut Task,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
     slot: &mut BeamSlotDriver<'_>,
     pending: PendingResidentMaterialization,
@@ -3742,7 +3742,7 @@ impl BeamSlotDriver<'_> {
     fn apply_autoload_completion(
         &mut self,
         active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        task: &mut Task<LatencyPolicy>,
+        task: &mut Task,
         pid: &DreamPid,
     ) {
         assert_eq!(active.process().pid, *pid);
@@ -3775,7 +3775,7 @@ impl BeamSlotDriver<'_> {
     fn hibernate_park(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        task: &mut Task<LatencyPolicy>,
+        task: &mut Task,
 
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         continuation: HibernateContinuation,
@@ -3958,7 +3958,7 @@ impl BeamSlotDriver<'_> {
     fn build_pending_work_overflow_reason(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        task: &mut Task<LatencyPolicy>,
+        task: &mut Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         reason_atom: erly_symbols::Atom,
         limit: i64,
@@ -3996,7 +3996,7 @@ impl BeamSlotDriver<'_> {
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
         pid: &DreamPid,
-        task: &Task<LatencyPolicy>,
+        task: &Task,
         resume_ip: usize,
     ) -> bool {
         // A receive without clauses resumes at its wait opcode. Its queued
@@ -4073,7 +4073,7 @@ impl BeamSlotDriver<'_> {
 /// mutation.
 fn plan_running_gc_roots(
     process: &Process,
-    task: &Task<LatencyPolicy>,
+    task: &Task,
     x_root_extent: usize,
     y_gc_extent: usize,
 ) -> RootCountPlan {
@@ -5036,7 +5036,7 @@ impl Scheduler {
 
         let interp = process
             .with_selected_fiber_bootstrap_term_scope(|scope| {
-                ProcessImpl::<LatencyPolicy>::new_selected_fiber_bootstrap_in_term_scope(
+                ProcessImpl::new_selected_fiber_bootstrap_in_term_scope(
                     pid.clone(),
                     scope,
                     token,
@@ -5148,7 +5148,7 @@ impl Scheduler {
 
         let mut interp = process
             .with_initial_term_scope(|scope| {
-                ProcessImpl::<LatencyPolicy>::prepare_selected_spawn_in_term_scope(
+                ProcessImpl::prepare_selected_spawn_in_term_scope(
                     pid.clone(),
                     &scope,
                     argument_count,
@@ -5363,7 +5363,7 @@ impl Scheduler {
         };
 
         let mut interp = process.with_initial_term_scope(|scope| {
-            ProcessImpl::<LatencyPolicy>::new_in_term_scope(pid.clone(), scope)
+            ProcessImpl::new_in_term_scope(pid.clone(), scope)
         });
         let mut arguments = Some(arguments);
         if argument_count != 0 {
@@ -5490,7 +5490,7 @@ impl Scheduler {
     ///
     /// After each slot, `run_one` drains spawn intents and wakeups:
     /// - **Spawn intents**: processes freshly registered by `bif_spawn_3` that
-    ///   carry a `SpawnIntent`. A `Task<P>` is created for each and enqueued.
+    ///   carry a `SpawnIntent`. A `Task` is created for each and enqueued.
     /// - **Wakeups**: PIDs of processes that received a message this slot. Each
     ///   `Waiting` process is woken by re-enqueueing it on the run queue.
     pub fn run_one(&mut self) -> RunResult {
@@ -8280,7 +8280,7 @@ impl Scheduler {
                                                     .load(std::sync::atomic::Ordering::Relaxed),
                                             }),
                                         };
-                                        let mut quiet_refill = |process: &mut ProcessImpl<LatencyPolicy>,
+                                        let mut quiet_refill = |process: &mut ProcessImpl,
                                                                 context: &mut ProcessBifCtx<'_>,
                                                                 heap: dreamvm_gc::ProcessHeapObservation,
                                                                 stack_words: usize,
@@ -13602,7 +13602,7 @@ mod absolute_deadline_tests {
 
 #[cfg(test)]
 mod slot_reduction_accounting_tests {
-    use super::{LatencyPolicy, SchedulingPolicy, SlotReductionAccounting};
+    use super::{LatencyPolicy, SlotReductionAccounting};
 
     #[test]
     fn predispatch_finish_does_not_fold_stale_budget_state() {

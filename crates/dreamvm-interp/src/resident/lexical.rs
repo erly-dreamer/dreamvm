@@ -117,7 +117,7 @@ impl<'a> ProcessBifCtx<'a> {
 // InterpError transports completed, move-only scheduler handoffs inline.
 // Boxing its Err path would allocate after effects or during storage refusal.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     fn reserve_fresh_resident_lexical_pair_roots(
         &mut self,
         required: usize,
@@ -416,7 +416,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Mint one move-only lexical authority for the current selected dispatch.
     ///
     /// The scheduler consumes this immediately around one stopped root
@@ -438,7 +438,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Settle one original map operation under its existing lexical term lender.
     ///
     /// The caller must enforce a clear lexical semantic workspace without an
@@ -728,8 +728,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 // those inline after effects and when allocation admission is refused.
 #[allow(clippy::result_large_err)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
-    process: &mut ProcessImpl<P>,
+pub(crate) fn shared_selected_semantic_pair(
+    process: &mut ProcessImpl,
     module: &ActivatedExecutionModule,
     terms: &dreamvm_process::ProcessTermContext<'_>,
     context: &mut ProcessBifLexicalSemantics<'_>,
@@ -1469,8 +1469,8 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
 
 /// Decide either equality relation before acquiring a semantic workspace.
 #[allow(clippy::result_large_err)]
-pub(crate) fn shared_selected_equality<P: SchedulingPolicy>(
-    process: &ProcessImpl<P>,
+pub(crate) fn shared_selected_equality(
+    process: &ProcessImpl,
     module: &ActivatedExecutionModule,
     terms: &dreamvm_process::ProcessTermContext<'_>,
     identity_domain: &dreamvm_term::VmIdentityDomain,
@@ -1567,7 +1567,7 @@ pub(crate) fn shared_selected_equality<P: SchedulingPolicy>(
 }
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     pub(crate) fn selected_semantic_hash_with_resident(
         &mut self,
         operand: &Operand,
@@ -2183,9 +2183,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
 // Keep the canonical move-only interpreter handoff inline on the Err path.
 #[allow(clippy::result_large_err)]
-pub(crate) fn resolve_lexical_semantic_operand<'module, P: SchedulingPolicy>(
+pub(crate) fn resolve_lexical_semantic_operand<'module>(
     operand: &Operand,
-    process: &ProcessImpl<P>,
+    process: &ProcessImpl,
     module: &'module ActivatedExecutionModule,
 ) -> Result<LexicalSemanticOperand<'module>, InterpError> {
     match operand {
@@ -2561,9 +2561,9 @@ pub(crate) fn classify_resident_lexical_capacity_reservation(
 /// without creating an owning value or exposing a raw word.
 // Keep the canonical move-only interpreter handoff inline on the Err path.
 #[allow(clippy::result_large_err)]
-pub(crate) fn with_lexical_operand<P: SchedulingPolicy, R>(
+pub(crate) fn with_lexical_operand<R>(
     op: &Operand,
-    process: &ProcessImpl<P>,
+    process: &ProcessImpl,
     module: &ActivatedExecutionModule,
     terms: &dreamvm_process::ProcessTermContext<'_>,
     read: impl for<'term> FnOnce(LexicalOperandRef<'term>) -> Result<R, InterpError>,
@@ -2596,9 +2596,9 @@ pub(crate) fn with_lexical_operand<P: SchedulingPolicy, R>(
     clippy::result_large_err,
     reason = "register bounds retain the interpreter's canonical move-only error inline"
 )]
-pub(crate) fn resident_lexical_word<P: SchedulingPolicy>(
+pub(crate) fn resident_lexical_word(
     op: &Operand,
-    process: &ProcessImpl<P>,
+    process: &ProcessImpl,
 ) -> Result<Option<ExecutionWord>, InterpError> {
     match op {
         Operand::Literal(_) => Ok(None),

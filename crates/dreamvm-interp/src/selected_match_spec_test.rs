@@ -173,7 +173,7 @@ impl SelectedMatchSpecOwner {
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     fn validate_match_spec_source_request(
         &self,
         request: &SelectedMatchSpecSourceRequest,
@@ -1625,7 +1625,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     // Semantic service carries the exact move-only scheduler handoff inline.
     #[allow(clippy::result_large_err)]
     fn advance_selected_match_spec_semantic(&mut self) -> Result<(), InterpError> {

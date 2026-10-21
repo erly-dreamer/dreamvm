@@ -943,7 +943,7 @@ impl core::fmt::Debug for ResidentStatelessBifInvocation {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(crate) fn park_stateless_bif_prebody(
         &mut self,
         mut request: ResidentStatelessBifRequest,
@@ -1357,8 +1357,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
         let scaled = cost
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
             .min(i32::MAX as u32) as i32;
         *fcalls = fcalls.saturating_sub(scaled);
@@ -1769,8 +1769,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             raw_cost
         };
         let scaled = raw_cost
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
             .min(i32::MAX as u32) as i32;
         *fcalls = fcalls.saturating_sub(scaled);
@@ -1805,8 +1805,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         let extra = call.take_extra_reductions();
         let scaled_extra = extra
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
             .min(i32::MAX as u32) as i32;
         *fcalls = fcalls.saturating_sub(scaled_extra);

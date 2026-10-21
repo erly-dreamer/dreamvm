@@ -10,7 +10,7 @@
 use dreamvm_ir::{BsConstructSegment, BsFieldFlags, Label, Operand};
 use dreamvm_term::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 
-use crate::{ProcessImpl, SchedulingPolicy, resolve_label};
+use crate::{ProcessImpl, resolve_label};
 use dreamvm_term::{
     OtpUtfSizingRole, OwnedBitstringBytes, RegionSetBinarySizeInteger, RegionSetNumber,
     RegionSetTermRef, RegionSetWritableAppendMode, SelectedBinaryBuilderReservationFailure,
@@ -283,8 +283,8 @@ pub(crate) fn writable_initial_capacity_within_system_limit(capacity: usize) -> 
 /// integer, float, string, and utf segments have no `BUMP_REDS` in
 /// `erl_bits.c`, and neither does a `private_append` that merely re-seeds the
 /// accumulator without moving its bytes.
-pub(crate) fn charge_selected_writable_copy_reductions<P: SchedulingPolicy>(
-    process: &mut ProcessImpl<P>,
+pub(crate) fn charge_selected_writable_copy_reductions(
+    process: &mut ProcessImpl,
     copied_bits: u64,
 ) {
     let reds = copied_bits / BITS_PER_REDUCTION;
@@ -691,8 +691,8 @@ fn selected_writable_zero_payload(
     .map_err(|_| crate::WritableConstructionSettlementFailure::HeapInstall)
 }
 
-pub(crate) fn prepare_selected_writable_construction<P: crate::SchedulingPolicy>(
-    process: &mut crate::ProcessImpl<P>,
+pub(crate) fn prepare_selected_writable_construction(
+    process: &mut crate::ProcessImpl,
     terms: &dreamvm_process::ProcessTermContext<'_>,
     request: &crate::WritableConstructionSettlementRequest,
 ) -> Result<crate::WritableConstructionPreparation, crate::WritableConstructionSettlementFailure> {
@@ -1203,8 +1203,8 @@ pub(crate) fn prepare_selected_writable_construction<P: crate::SchedulingPolicy>
     Ok(crate::WritableConstructionPreparation::Ready)
 }
 
-fn settle_selected_writable_failure<P: crate::SchedulingPolicy>(
-    process: &mut crate::ProcessImpl<P>,
+fn settle_selected_writable_failure(
+    process: &mut crate::ProcessImpl,
     request: &crate::WritableConstructionSettlementRequest,
 ) -> Result<
     crate::WritableConstructionPostAppendOutcome,
@@ -1275,8 +1275,8 @@ fn selected_postappend_failure(
 /// copy work. This pass performs no allocation or scheduler-visible retry.
 /// Every successful binary put charges before the next put, while failure is
 /// retained as one durable terminal and never replays the walker.
-pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
-    process: &mut crate::ProcessImpl<P>,
+pub(crate) fn finish_selected_writable_construction(
+    process: &mut crate::ProcessImpl,
     terms: &dreamvm_process::ProcessTermContext<'_>,
     request: &crate::WritableConstructionSettlementRequest,
 ) -> Result<

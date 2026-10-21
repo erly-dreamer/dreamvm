@@ -13,7 +13,7 @@ use cranelift_codegen::{
     isa::CallConv,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use dreamvm_interp::{CostModel, StandardCost};
+use dreamvm_interp::StandardCost;
 use dreamvm_ir::{DreamModule, FunctionIr};
 use dreamvm_native_statepoint::{
     TermControlFlow, TermControlOperation, TermControlPlan, TermControlRejection,

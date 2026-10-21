@@ -1095,7 +1095,7 @@ impl PendingMessageTracePrimitive {
         {
             return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::StaleRequest);
         }
-        dreamvm_interp::invoke_selected_trace_primitive::<crate::LatencyPolicy>(
+        dreamvm_interp::invoke_selected_trace_primitive(
             self.opcode,
             &bank.arguments,
             &mut self.invoked,

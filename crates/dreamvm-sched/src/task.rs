@@ -20,7 +20,7 @@ use dreamvm_interp::{
     UpdateRecordMaterializationRequest, WritableConstructionSettlementRequest,
     WritableInitializationRequest,
 };
-use dreamvm_interp::{ProcessImpl, SchedulingPolicy};
+use dreamvm_interp::ProcessImpl;
 use dreamvm_term::Pid;
 
 use dreamvm_term::{PreparedLexicalSemanticWorkspace, PreparedLexicalSemanticWorkspaceRejection};
@@ -4408,14 +4408,14 @@ impl ProcessApplyParent {
 /// The resident store selects a runnable BEAM resident and lends its task and
 /// process together for one scheduler slot. Lifecycle state (status, mailbox,
 /// links, monitors, flags) remains canonical in that resident's `Process`;
-/// `Task<P>` holds only the execution-side state needed for the slot.
-pub struct Task<P: SchedulingPolicy> {
+/// `Task` holds only the execution-side state needed for the slot.
+pub struct Task {
     /// Canonical pid used to correlate the task with its lifecycle record.
     pub(crate) pid: Pid,
 
     /// Interpreter execution state: registers, call stack, IP, reduction
     /// counter. Mutated exclusively by `Dispatcher::run()` during a slot.
-    pub interp: ProcessImpl<P>,
+    pub interp: ProcessImpl,
 
     /// The loaded module this task executes against.
     ///
@@ -4499,11 +4499,11 @@ const _: [(); core::mem::size_of::<usize>()] =
 
 /// Scheduler task fields admitted to one process-GC inventory.
 #[doc(hidden)]
-pub(crate) struct TaskGcRootParts<'roots, P: SchedulingPolicy> {
+pub(crate) struct TaskGcRootParts<'roots> {
     /// Interpreter-owned execution roots.
-    pub(crate) interp: &'roots mut ProcessImpl<P>,
+    pub(crate) interp: &'roots mut ProcessImpl,
     /// Actual original task retained by process-owned application.
-    pub(crate) parked_task: Option<&'roots mut Task<crate::LatencyPolicy>>,
+    pub(crate) parked_task: Option<&'roots mut Task>,
     /// Proof that the remaining task fields are identity or metadata only.
     pub(crate) detached: TaskDetachedRootAuthority,
 }
@@ -4521,7 +4521,7 @@ impl TaskDetachedRootAuthority {
     pub(crate) fn retain(&self) {}
 }
 
-impl<P: SchedulingPolicy> Task<P> {
+impl Task {
     /// Whether this Fiber's existing Task owns work for its next run-lane turn.
     /// Ordinary receive and body-trap resumptions use their owner Service.
     pub(crate) fn has_pending_fiber_slot_work(&self) -> bool {
@@ -4543,7 +4543,7 @@ impl<P: SchedulingPolicy> Task<P> {
     /// `Task` does not own a `Process` copy.
     pub(crate) fn new(
         pid: Pid,
-        interp: ProcessImpl<P>,
+        interp: ProcessImpl,
         module: Arc<ActivatedExecutionModule>,
     ) -> Self {
         Self {
@@ -4575,7 +4575,7 @@ impl<P: SchedulingPolicy> Task<P> {
     }
 
     /// Actual caller task retained by process-owned application.
-    pub(crate) fn parked_apply_task(&self) -> Option<&Task<crate::LatencyPolicy>> {
+    pub(crate) fn parked_apply_task(&self) -> Option<&Task> {
         self.process_apply_parent
             .as_ref()
             .and_then(|parent| match &parent[0].home {
@@ -4683,7 +4683,7 @@ impl<P: SchedulingPolicy> Task<P> {
     ///
     /// The exhaustive pattern prevents a future term-bearing task field from
     /// sitting beside `interp` without an explicit inventory decision.
-    pub(crate) fn split_gc_roots(&mut self) -> TaskGcRootParts<'_, P> {
+    pub(crate) fn split_gc_roots(&mut self) -> TaskGcRootParts<'_> {
         let Self {
             pid,
             interp,
@@ -4843,7 +4843,7 @@ impl<P: SchedulingPolicy> Task<P> {
     pub(crate) fn with_optional_lexical_semantic_workspace<R, F>(&mut self, lend: F) -> R
     where
         F: for<'scope> FnOnce(
-            &'scope mut ProcessImpl<P>,
+            &'scope mut ProcessImpl,
             Option<&'scope mut PreparedLexicalSemanticWorkspace>,
             &'scope Arc<ActivatedExecutionModule>,
         ) -> R,
@@ -4863,7 +4863,7 @@ impl<P: SchedulingPolicy> Task<P> {
     pub(crate) fn with_lexical_semantic_workspace_slot<R, F>(&mut self, lend: F) -> R
     where
         F: for<'scope> FnOnce(
-            &'scope mut ProcessImpl<P>,
+            &'scope mut ProcessImpl,
             &'scope mut Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
             &'scope Arc<ActivatedExecutionModule>,
             &'scope mut Vec<crate::selected_native_execution::NativeExternalCallerControl>,
@@ -6397,25 +6397,25 @@ pub(crate) struct TaskOwnerMetadata {
     parked_native_callers: Vec<crate::selected_native_execution::NativeExternalCallerControl>,
 }
 
-pub(crate) struct TaskOwnerTransfer<P: SchedulingPolicy> {
-    interp: dreamvm_interp::ProcessImplOwnerTransfer<P>,
+pub(crate) struct TaskOwnerTransfer {
+    interp: dreamvm_interp::ProcessImplOwnerTransfer,
     metadata: TaskOwnerMetadata,
     workspace: Option<TaskWorkspaceTransfer>,
 }
 
-pub(crate) struct TaskOwnerTransferStorage<P: SchedulingPolicy> {
+pub(crate) struct TaskOwnerTransferStorage {
     gc: Option<crate::run_loop::GcRetrySeatForward>,
     materialization: ResidentMaterializationSeatForward,
-    interp: dreamvm_interp::ProcessImplOwnerTransferStorage<P>,
+    interp: dreamvm_interp::ProcessImplOwnerTransferStorage,
     workspace: Option<(TaskWorkspaceForward, TaskWorkspaceInverse)>,
 }
 
-pub(crate) struct TaskOwnerRollbackStorage<P: SchedulingPolicy> {
+pub(crate) struct TaskOwnerRollbackStorage {
     receive: ReceiveRemovalCustodyInverse,
     gc: Option<crate::run_loop::GcRetrySeatInverse>,
     terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
     materialization: ResidentMaterializationSeatInverse,
-    interp: dreamvm_interp::ProcessImplOwnerRollbackStorage<P>,
+    interp: dreamvm_interp::ProcessImplOwnerRollbackStorage,
     workspace: Option<(
         Box<[PreparedLexicalSemanticWorkspace; 1]>,
         TaskWorkspaceInverse,
@@ -6456,12 +6456,12 @@ fn restore_task_workspace(
     }
 }
 
-impl<P: SchedulingPolicy> Task<P> {
+impl Task {
     pub(crate) fn prepare_owner_transfer_storage(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
-    ) -> Result<TaskOwnerTransferStorage<P>, TaskHolderRefusal> {
+    ) -> Result<TaskOwnerTransferStorage, TaskHolderRefusal> {
         assert!(
             self.process_apply_parent.is_none(),
             "native apply custody stays in its original resident"
@@ -6500,8 +6500,8 @@ impl<P: SchedulingPolicy> Task<P> {
 
     pub(crate) fn into_prepared_owner_transfer(
         self,
-        storage: TaskOwnerTransferStorage<P>,
-    ) -> (TaskOwnerTransfer<P>, TaskOwnerRollbackStorage<P>) {
+        storage: TaskOwnerTransferStorage,
+    ) -> (TaskOwnerTransfer, TaskOwnerRollbackStorage) {
         assert!(
             self.process_apply_parent.is_none(),
             "only a transferable ordinary Task enters the owner flight"
@@ -6590,15 +6590,15 @@ impl<P: SchedulingPolicy> Task<P> {
 }
 
 impl TaskOwnerMetadata {
-    fn restore<P: SchedulingPolicy>(
+    fn restore(
         self,
-        interp: ProcessImpl<P>,
+        interp: ProcessImpl,
         lexical_semantic_workspace: Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
         materialization: ResidentMaterializationSeatInverse,
         terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
         gc: Option<crate::run_loop::GcRetrySeatInverse>,
         mut receive: ReceiveRemovalCustodyInverse,
-    ) -> Task<P> {
+    ) -> Task {
         let Self {
             pid,
             module,
@@ -6649,7 +6649,7 @@ impl TaskOwnerMetadata {
     }
 }
 
-impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
+impl TaskOwnerTransfer {
     #[allow(
         clippy::result_large_err,
         reason = "refusal retains the complete move-only owner and original allocation-free inverse"
@@ -6660,7 +6660,7 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
         lease: &dreamvm_term::SchedulerTermLease,
         receipt: dreamvm_gc::ProcessHeapOwnerInstallReceipt,
     ) -> Result<
-        Task<P>,
+        Task,
         (
             TaskTransferRefusal,
             Self,
@@ -6761,14 +6761,14 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
         receipt: dreamvm_gc::ProcessHeapOwnerInstallReceipt,
-        storage: TaskOwnerRollbackStorage<P>,
+        storage: TaskOwnerRollbackStorage,
     ) -> Result<
-        Task<P>,
+        Task,
         (
             TaskTransferRefusal,
             Self,
             dreamvm_gc::ProcessHeapOwnerInstallReceipt,
-            TaskOwnerRollbackStorage<P>,
+            TaskOwnerRollbackStorage,
         ),
     > {
         if let Err(refusal) = receipt.validate(scope, lease) {
@@ -6950,7 +6950,7 @@ pub(crate) enum TaskOwnerTransferRootPlan {
     },
 }
 
-impl Task<crate::LatencyPolicy> {
+impl Task {
     /// Reuse the original stopped task's existing collection lifecycle contract.
     /// This selects counts only; the Store still supplies the original resident
     /// inventory and heap admission proof before withdrawing either owner.
@@ -8743,7 +8743,7 @@ impl ResidentMaterializationSeat {
         }
     }
 }
-impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
+impl TaskOwnerTransfer {
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -8755,7 +8755,7 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
             .visit_pending_reservations(visitor)
     }
 }
-impl<P: SchedulingPolicy> Task<P> {
+impl Task {
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
@@ -8801,7 +8801,7 @@ impl PendingResidentMaterializationFlight {
             .map_err(|_| TaskHolderRefusal::Allocation)
     }
 }
-impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
+impl TaskOwnerTransfer {
     pub(crate) fn matches_resident_pid(&self, pid: &Pid) -> bool {
         &self.metadata.pid == pid
     }
@@ -9044,7 +9044,7 @@ impl ResidentMaterializationSeat {
     }
 }
 
-impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
+impl TaskOwnerTransfer {
     pub(crate) fn visit_nested_terminal_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -9057,7 +9057,7 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
             .visit_nested_terminal_reservations(visitor)
     }
 }
-impl<P: SchedulingPolicy> Task<P> {
+impl Task {
     pub(crate) fn apply_nested_terminal_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
@@ -9718,7 +9718,7 @@ impl PendingResidentMailboxAwaitStartFlight {
 }
 
 #[cfg(feature = "beam")]
-impl Task<crate::LatencyPolicy> {
+impl Task {
     pub(crate) fn materialize_native_frames(
         &mut self,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,

@@ -16,7 +16,7 @@ fn rejection(reason: dreamvm_ets::ResidentEtsFixationRejection) -> ResidentEtsFa
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Admit the bounded fixation observation before copying process roles.
     /// Refusal retains the original table and instruction request.
     ///

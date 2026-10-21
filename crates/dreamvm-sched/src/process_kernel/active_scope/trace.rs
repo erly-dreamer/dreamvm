@@ -169,7 +169,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// the compiler; every terminal path clears the interpreter holder.
     pub(crate) fn install_running_selected_trace_pattern_source(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         environment: &crate::Environment,
         request: dreamvm_interp::SelectedTracePatternSourceRequest,
@@ -307,7 +307,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             },
         );
-        let abort = |task: &mut crate::Task<crate::LatencyPolicy>, failure| {
+        let abort = |task: &mut crate::Task, failure| {
             let failure = task
                 .interp
                 .abort_selected_trace_pattern_source(&request)
@@ -352,7 +352,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// committed or dead-tracer outcome acknowledges the same-IP boundary.
     pub(crate) fn publish_running_selected_call_trace(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         port_table: &mut dreamvm_port::PortTable,
         mut pending: crate::task::PendingResidentCallTrace,
     ) -> RunningResidentMaterialization<
@@ -790,7 +790,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Build one synthetic Args list in the existing process owner.
     fn prepare_running_selected_call_trace_source(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedCallTraceSourceRequest,
     ) -> Result<bool, dreamvm_interp::SelectedCallTraceEmissionFailure> {
@@ -912,7 +912,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn settle_running_selected_call_trace_primitive(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedCallTraceSourceRequest,
     ) -> Result<Option<bool>, dreamvm_interp::SelectedCallTraceEmissionFailure> {
@@ -1335,7 +1335,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn settle_running_selected_match_spec_terminal(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedMatchSpecSourceRequest,
     ) -> Result<Option<bool>, dreamvm_interp::SelectedMatchSpecSourceFailure> {
@@ -1438,7 +1438,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn settle_running_selected_match_spec_primitive(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedMatchSpecSourceRequest,
     ) -> Result<Option<bool>, dreamvm_interp::SelectedMatchSpecSourceFailure> {
@@ -1773,7 +1773,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// a partial cohort when a source or allocation retry occurs.
     pub(crate) fn settle_running_selected_match_spec_source(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedMatchSpecSourceRequest,
     ) -> Result<Option<bool>, dreamvm_interp::SelectedMatchSpecSourceFailure> {
@@ -1808,100 +1808,109 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if task.interp.selected_match_spec_terminal_pending(request)? {
             return self.settle_running_selected_match_spec_terminal(task, heap_scope, request);
         }
-        if !dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::selected_match_spec_source_is_primitive_result(request)
-            && task.interp.prepare_selected_match_spec_primitive(request, heap_scope.nil())?
+        if !dreamvm_interp::ProcessImpl::selected_match_spec_source_is_primitive_result(request)
+            && task
+                .interp
+                .prepare_selected_match_spec_primitive(request, heap_scope.nil())?
         {
             return self.settle_running_selected_match_spec_primitive(task, heap_scope, request);
         }
-        if !dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::selected_match_spec_source_is_primitive_result(request)
-            && task.interp.selected_match_spec_semantic_pending(request)? {
-        if let Some(retry) = task
-            .interp
-            .finish_selected_match_spec_expression_projection(
+        if !dreamvm_interp::ProcessImpl::selected_match_spec_source_is_primitive_result(request)
+            && task.interp.selected_match_spec_semantic_pending(request)?
+        {
+            if let Some(retry) = task
+                .interp
+                .finish_selected_match_spec_expression_projection(
+                    request,
+                    self.context.state.term_domain_lease(),
+                )?
+            {
+                task.interp.charge_reductions(1);
+                return Ok(if retry { Some(true) } else { None });
+            }
+            if let Some(build) = task
+                .interp
+                .take_selected_match_spec_expression_build(request)?
+            {
+                let atom_table = self.context.state.arc_atom_table();
+                let result = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.context.state.term_domain_lease(),
+                    build.sources,
+                    build.plan,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                );
+                task.interp.charge_reductions(1);
+                return match result {
+                    Ok((source, false)) => {
+                        task.interp
+                            .finish_selected_match_spec_expression_build(request, source)?;
+                        Ok(None)
+                    }
+                    Ok((_, true)) => {
+                        Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned,
+                        plan,
+                    }) => {
+                        task.interp.restore_selected_match_spec_expression_build(
+                            request,
+                            dreamvm_interp::SelectedMatchSpecExpressionBuild {
+                                sources: owned,
+                                plan,
+                            },
+                        )?;
+                        Ok(Some(true))
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                        Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
+                    }
+                };
+            }
+            if let Some(retry) = task.interp.finish_selected_match_spec_map_lookup(
                 request,
                 self.context.state.term_domain_lease(),
-            )?
-        {
-            task.interp.charge_reductions(1);
-            return Ok(if retry { Some(true) } else { None });
-        }
-        if let Some(build) = task
-            .interp
-            .take_selected_match_spec_expression_build(request)?
-        {
-            let atom_table = self.context.state.arc_atom_table();
-            let result = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-                self.context.state.term_domain_lease(),
-                build.sources,
-                build.plan,
-                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-            );
-            task.interp.charge_reductions(1);
-            return match result {
-                Ok((source, false)) => {
-                    task.interp
-                        .finish_selected_match_spec_expression_build(request, source)?;
-                    Ok(None)
-                }
-                Ok((_, true)) => {
-                    Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
-                }
-                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-                    task.interp.restore_selected_match_spec_expression_build(
-                        request,
-                        dreamvm_interp::SelectedMatchSpecExpressionBuild {
-                            sources: owned,
-                            plan,
-                        },
-                    )?;
-                    Ok(Some(true))
-                }
-                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
-                    Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
-                }
-            };
-        }
-        if let Some(retry) = task.interp.finish_selected_match_spec_map_lookup(
-            request,
-            self.context.state.term_domain_lease(),
-        )? {
-            task.interp.charge_reductions(1);
-            return Ok(if retry { Some(true) } else { None });
-        }
-        if let Some(plan) = task.interp.take_selected_match_spec_literal_plan(request)? {
-            let atom_table = self.context.state.arc_atom_table();
-            let result = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-                self.context.state.term_domain_lease(),
-                Vec::new(),
-                plan,
-                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-            );
-            task.interp.charge_reductions(1);
-            return match result {
-                Ok((source, false)) => {
-                    task.interp
-                        .finish_selected_match_spec_literal_source(request, source)?;
-                    Ok(None)
-                }
-                Ok((_, true)) => {
-                    Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
-                }
-                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-                    if !owned.is_empty() {
-                        return Err(
-                            dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection,
-                        );
+            )? {
+                task.interp.charge_reductions(1);
+                return Ok(if retry { Some(true) } else { None });
+            }
+            if let Some(plan) = task.interp.take_selected_match_spec_literal_plan(request)? {
+                let atom_table = self.context.state.arc_atom_table();
+                let result = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.context.state.term_domain_lease(),
+                    Vec::new(),
+                    plan,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                );
+                task.interp.charge_reductions(1);
+                return match result {
+                    Ok((source, false)) => {
+                        task.interp
+                            .finish_selected_match_spec_literal_source(request, source)?;
+                        Ok(None)
                     }
-                    task.interp
-                        .restore_selected_match_spec_literal_plan(request, plan)?;
-                    Ok(Some(true))
-                }
-                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
-                    Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
-                }
-            };
-        }
-        return Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection);
+                    Ok((_, true)) => {
+                        Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned,
+                        plan,
+                    }) => {
+                        if !owned.is_empty() {
+                            return Err(
+                                dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection,
+                            );
+                        }
+                        task.interp
+                            .restore_selected_match_spec_literal_plan(request, plan)?;
+                        Ok(Some(true))
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                        Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
+                    }
+                };
+            }
+            return Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection);
         }
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let plan = RootCountPlan::running(
@@ -1949,7 +1958,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// `Some` reports whether a retry needs allocation; `None` is ready.
     pub(crate) fn settle_running_selected_call_trace_source(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedCallTraceSourceRequest,
     ) -> Result<Option<bool>, dreamvm_interp::SelectedCallTraceEmissionFailure> {
@@ -1957,8 +1966,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             RunningSelectedCallTraceSourceFailure as Failure,
             RunningSelectedTracePatternDetachOutcome as Outcome,
         };
-        if !dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::selected_call_trace_source_is_primitive_result(request)
-            && task.interp.prepare_selected_call_trace_primitive(request, heap_scope.nil())? {
+        if !dreamvm_interp::ProcessImpl::selected_call_trace_source_is_primitive_result(request)
+            && task
+                .interp
+                .prepare_selected_call_trace_primitive(request, heap_scope.nil())?
+        {
             return self.settle_running_selected_call_trace_primitive(task, heap_scope, request);
         }
         if let Some(retry) = task
@@ -2103,7 +2115,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn settle_running_selected_rootless_trace(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut pending: PendingSelectedRootlessTrace,
     ) -> RunningResidentMaterialization<
@@ -2257,7 +2269,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn settle_running_selected_seq_trace_print(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -2477,7 +2489,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Install the prior token value before replacing the active label.
     pub(crate) fn settle_running_selected_seq_trace(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
@@ -2592,7 +2604,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Share the existing prior-value and token commit across exact destinations.
     fn settle_running_selected_seq_trace_token(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         destination: SelectedSeqTraceDestination<'_>,
         operation: dreamvm_process::process_bif::SelectedSeqTraceOperation,
@@ -2850,7 +2862,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Admit every owner fence before advancing the exact VM reset generation.
     pub(crate) fn settle_running_selected_seq_trace_reset(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,

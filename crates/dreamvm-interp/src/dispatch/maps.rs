@@ -8,7 +8,7 @@ use dreamvm_term::{
 };
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// `true` when a CallExt targets `maps:iterator/2` with a *fun* `Order`
     /// argument -- the higher-order form that must run on the maps HO table.
     ///
@@ -816,7 +816,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         operand: &Operand,
         locus: ResidentMapUpdateOperandLocus,
     ) -> bool {
-        ProcessImpl::<P>::selected_map_update_locus_matches(holder, operand, locus)
+        ProcessImpl::selected_map_update_locus_matches(holder, operand, locus)
     }
 
     fn selected_get_map_elements_locus_matches(
@@ -824,7 +824,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         operand: &Operand,
         locus: ResidentMapUpdateOperandLocus,
     ) -> bool {
-        ProcessImpl::<P>::selected_get_map_elements_locus_matches(holder, operand, locus)
+        ProcessImpl::selected_get_map_elements_locus_matches(holder, operand, locus)
     }
 
     // Preserve the bytecode and BIF call coordinates at their shared admission.

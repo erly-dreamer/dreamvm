@@ -121,7 +121,7 @@ fn storage(rejection: dreamvm_term::ResidentEtsSetStoreRejection) -> ResidentEts
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(super) fn install_ets_delete_object_source(
         &mut self,
         request: &ResidentEtsRequest,
@@ -925,7 +925,7 @@ impl Publication {
     }
 }
 
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     // InterpError transports move-only terminal owners inline; error propagation
     // must not allocate or lose the exact refused/completed transaction.
     #[allow(clippy::result_large_err)]

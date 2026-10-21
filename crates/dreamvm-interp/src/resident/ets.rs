@@ -1761,7 +1761,7 @@ pub(crate) fn parse_resident_ets_create_options(
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(crate) fn validate_ets_request(
         &self,
         request: &ResidentEtsRequest,

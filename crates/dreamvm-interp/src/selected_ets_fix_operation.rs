@@ -2,7 +2,7 @@
 use super::*;
 use dreamvm_ets::ResidentEtsFixationRejection as Rejection;
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Withdraw only immutable stage sources into the operation's admitted seat.
     pub(super) fn withdraw_ets_stage_source(&mut self) {
         let holder = self.resident_ets.as_mut().expect("admitted ETS holder");

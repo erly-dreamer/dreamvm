@@ -571,8 +571,7 @@ fn transaction_failure_retires_original_rustler_call() {
             dreamvm_term::VmIdentityDomain::new(),
         );
         let (call, invocation, reply) = {
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, None);
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             let call = dispatcher
                 .process
@@ -801,7 +800,7 @@ fn dispatch_snapshot_retains_replaced_owner_until_old_reader_releases_it() {
 // These test-only registrations land in this test binary's inventories, so
 // `ProcessBifTable::new()` sees them without adding test MFAs to production.
 
-// NIF-1: prove the `Env` verbs route through `ProcessImpl<P>`'s `BifProcess`
+// NIF-1: prove the `Env` verbs route through `ProcessImpl`'s `BifProcess`
 // impl into the real `ProcessTable` -- not just the borrow-structure the
 // prototype compile-proved, but the end-to-end wiring (self-identity, the
 // `link` verb, and `monitor`'s ref-mint + table insert).
@@ -1086,12 +1085,12 @@ fn run(
     super::run(process, module.as_ref(), bif_table, proc_ctx)
 }
 
-fn test_dispatcher<'a, 'ctx, P: SchedulingPolicy>(
-    process: &'a mut ProcessImpl<P>,
+fn test_dispatcher<'a, 'ctx>(
+    process: &'a mut ProcessImpl,
     module: &Arc<ActivatedExecutionModule>,
     bif_table: &'a BifTable,
     proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
-) -> super::Dispatcher<'a, 'ctx, P> {
+) -> super::Dispatcher<'a, 'ctx> {
     if process.dispatch_module.is_none() {
         process.seed_activated_dispatch_module(module);
     }
@@ -1100,8 +1099,8 @@ fn test_dispatcher<'a, 'ctx, P: SchedulingPolicy>(
 
 // Preserve the production move-only handoff without a new allocation.
 #[allow(clippy::result_large_err)]
-fn dispatch_loop<P: SchedulingPolicy>(
-    process: &mut ProcessImpl<P>,
+fn dispatch_loop(
+    process: &mut ProcessImpl,
     module: &Arc<ActivatedExecutionModule>,
     bif_table: &BifTable,
     proc_ctx: Option<&mut ProcessBifCtx<'_>>,
@@ -3043,8 +3042,7 @@ fn real_apply_last_retires_physical_y_roots_before_park() {
             .module()
             .resolve_function(&erly_symbols::Atom::known("tail_park"), 0)
             .expect("real tail destination");
-        let mut dispatcher =
-            test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut ctx));
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut ctx));
         let mut ip = dispatcher.process.ip;
         let mut fcalls = 10_000;
         let mut entered = false;
@@ -3171,13 +3169,7 @@ fn retained_send_survives_unrelated_module_breakpoint_publication() {
         let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
         ctx.term_context = Some(&terms);
         ctx.vm_registries = Some(&vm);
-        let request = match dispatch_loop::<LatencyPolicy>(
-            &mut process,
-            &module,
-            &bifs,
-            Some(&mut ctx),
-            false,
-        ) {
+        let request = match dispatch_loop(&mut process, &module, &bifs, Some(&mut ctx), false) {
             Err(InterpError::SelectedSendRequested { request }) => request,
             other => panic!("real send must retain its request: {other:?}"),
         };
@@ -3200,13 +3192,7 @@ fn retained_send_survives_unrelated_module_breakpoint_publication() {
         process
             .validate_selected_send_completion(&request)
             .expect("unrelated publication preserves exact completion");
-        let repeated = match dispatch_loop::<LatencyPolicy>(
-            &mut process,
-            &module,
-            &bifs,
-            Some(&mut ctx),
-            false,
-        ) {
+        let repeated = match dispatch_loop(&mut process, &module, &bifs, Some(&mut ctx), false) {
             Err(InterpError::SelectedSendRequested { request }) => request,
             other => panic!("the same unpublished send must retain its request: {other:?}"),
         };
@@ -3548,7 +3534,7 @@ fn selected_pdict_classifier_covers_all_registered_arities() {
     let bifs = BifTable::new();
     let module = minimal_module(vec![Instruction::Return]);
     let mut process = make_process();
-    let dispatcher = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+    let dispatcher = test_dispatcher(&mut process, &module, &bifs, None);
     for (function, arity, operation) in [
         ("get", 0, ProcessDictionaryOperation::GetAll),
         ("get", 1, ProcessDictionaryOperation::Get),
@@ -3592,7 +3578,7 @@ fn selected_pdict_fixed_opcodes_preserve_aliases_and_literal_coordinates() {
 
     let mut zero = make_process();
     let zero_error = {
-        let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut zero, &module, &bifs, None);
+        let mut dispatcher = test_dispatcher(&mut zero, &module, &bifs, None);
         dispatcher
             .op_bif0(
                 &dreamvm_ir::ExtFunc::new(
@@ -3635,7 +3621,7 @@ fn selected_pdict_fixed_opcodes_preserve_aliases_and_literal_coordinates() {
     let key = proof.small(17).unwrap();
     one.x_regs[3] = key;
     let one_error = {
-        let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut one, &module, &bifs, None);
+        let mut dispatcher = test_dispatcher(&mut one, &module, &bifs, None);
         dispatcher
             .op_bif1(
                 &Label::NO_FAIL,
@@ -3664,7 +3650,7 @@ fn selected_pdict_fixed_opcodes_preserve_aliases_and_literal_coordinates() {
     two.y_top = 1;
     two.stack_words = 2;
     let two_error = {
-        let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut two, &module, &bifs, None);
+        let mut dispatcher = test_dispatcher(&mut two, &module, &bifs, None);
         dispatcher
             .op_bif2(
                 &Label::NO_FAIL,
@@ -3725,8 +3711,7 @@ fn selected_bif0_static_hint_preserves_dictionary_route_and_xy_destination() {
                 target.set_bif_ref(bif);
             }
             let request = {
-                let mut dispatcher =
-                    test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+                let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, None);
                 resident_pdict_request(
                     dispatcher
                         .op_bif0(&target, &destination, &test_dispatch_borrow(&module))
@@ -3803,8 +3788,7 @@ fn selected_bif0_process_hint_validates_slot_before_destination_or_effects() {
             target.set_process_bif(1_000_000);
         }
         let failure = {
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context));
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
             dispatcher
                 .op_bif0(&target, &Register::Y(0), &test_dispatch_borrow(&module))
                 .expect_err("Y0 is unavailable and no provider may execute")
@@ -3955,7 +3939,7 @@ fn stateless_prebody_keeps_the_original_packet_and_paid_entry() {
             .finish_resident_stateless_bif_return_argument(target, 0)
             .unwrap();
         process.fcalls = 100;
-        let answer = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
+        let answer = test_dispatcher(&mut process, &module, &bifs, None)
             .with_preemptible(false)
             .run_slot()
             .unwrap();
@@ -3989,8 +3973,7 @@ fn prebody_process_call_keeps_expanded_apply_roots_without_a_future() {
     let outer = [word(11), word(12), word(13)];
     let target = word(41);
     process.x_regs[..3].copy_from_slice(&outer);
-    let mut dispatcher =
-        test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None).with_preemptible(true);
+    let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, None).with_preemptible(true);
     dispatcher
         .push_selected_dynamic_apply_outer(outer, 3)
         .unwrap();
@@ -4072,8 +4055,7 @@ fn dynamic_apply_retains_outer_during_direct_process_settlement() {
         let target = word(41);
         process.x_regs[..3].copy_from_slice(&outer);
         let step = {
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, None);
             dispatcher
                 .push_selected_dynamic_apply_outer(outer, 3)
                 .unwrap();
@@ -4127,7 +4109,7 @@ fn dynamic_apply_retains_outer_during_direct_process_settlement() {
         }
         // A retained preparation yield does not install the staged terminal.
         // The ordinary next slot restores the original outer input cohort.
-        let result = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
+        let result = test_dispatcher(&mut process, &module, &bifs, None)
             .with_preemptible(false)
             .run_slot()
             .unwrap();
@@ -4440,8 +4422,7 @@ fn selected_process_alias_consumes_ready_terminal_once() {
         let mut table = ProcessTable::new(Arc::clone(&atoms));
         let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
         let request = {
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context));
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
             let result = dispatcher
                 .dispatch_resident_stateless_opcode(bif, &[], destination, Label::NO_FAIL, false, 0)
                 .expect_err("the process alias requests original operand admission");
@@ -4462,8 +4443,7 @@ fn selected_process_alias_consumes_ready_terminal_once() {
         let original_generation = process.next_resident_stateless_bif_generation;
         // A ready result does not weaken destination/request qualification.
         for (mismatched_destination, gc_aware) in [(Register::X(6), false), (destination, true)] {
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context));
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
             assert!(matches!(
                 dispatcher.dispatch_resident_stateless_opcode(
                     bif,
@@ -4480,8 +4460,7 @@ fn selected_process_alias_consumes_ready_terminal_once() {
             dispatcher.save_dispatch_module();
         }
         let step = {
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context));
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
             dispatcher
                 .dispatch_resident_stateless_opcode(bif, &[], destination, Label::NO_FAIL, false, 0)
                 .expect("ready process result replays without reinvoking its body")
@@ -4522,7 +4501,7 @@ fn dispatch_pdict_with_retirement(
     bifs: &BifTable,
 ) -> Result<ProcessWord, InterpError> {
     loop {
-        let result = dispatch_loop::<LatencyPolicy>(process, module, bifs, None, false);
+        let result = dispatch_loop(process, module, bifs, None, false);
         let Err(InterpError::ResidentSourceRetirementRequired { resume_ip }) = result else {
             return result;
         };
@@ -4625,7 +4604,7 @@ fn selected_pdict_external_and_dynamic_replay_charge_each_opcode_once() {
                 ProcessBifCtx::for_test(&mut dynamic_table, &dynamic_providers, &dynamic_atoms);
             ctx.term_context = Some(&terms);
             ctx.vm_registries = Some(&dynamic_vm);
-            dispatch_loop::<LatencyPolicy>(process, &dynamic, &bifs, Some(&mut ctx), false)
+            dispatch_loop(process, &dynamic, &bifs, Some(&mut ctx), false)
         });
         let Err(InterpError::ResidentSourceRetirementRequired { resume_ip }) = result else {
             break result;
@@ -5746,7 +5725,7 @@ fn allocate_reserves_y_slots_and_saved_cp_before_opening_frame() {
 // -----------------------------------------------------------------------
 
 // -----------------------------------------------------------------------
-// SchedulingPolicy: LatencyPolicy slot budget matches BEAM CONTEXT_REDS
+// LatencyPolicy: slot budget matches BEAM CONTEXT_REDS
 // -----------------------------------------------------------------------
 
 #[test]
@@ -6317,20 +6296,16 @@ fn fixture_recv_marker_test_lowers_all_four_opcodes() {
 #[test]
 fn module_may_intercept_covers_the_chains_modules() {
     assert!(
-        Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept("dreamvm_on_load_coordinator"),
+        Dispatcher::module_may_intercept("dreamvm_on_load_coordinator"),
         "the hidden on-load completion intercept must pass the pre-filter"
     );
-    assert!(Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(
-        "code_server"
-    ));
+    assert!(Dispatcher::module_may_intercept("code_server"));
     for module in ["gen_tcp", "gen_udp", "gen_sctp"] {
-        assert!(Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(
-            module
-        ));
+        assert!(Dispatcher::module_may_intercept(module));
     }
     for module in dreamvm_bif_os_mon::OS_MON_MODULES.iter() {
         assert!(
-            Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(module),
+            Dispatcher::module_may_intercept(module),
             "{module} has an intercept arm but the pre-filter excludes it"
         );
     }
@@ -6340,7 +6315,7 @@ fn module_may_intercept_covers_the_chains_modules() {
     // here and about a tenth of an `ets:lookup` in production.
     for module in ["lists", "ets", "maps", "io_lib", "binary"] {
         assert!(
-            !Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(module),
+            !Dispatcher::module_may_intercept(module),
             "{module} has no intercept arm but the pre-filter admits it"
         );
     }
@@ -6480,8 +6455,7 @@ fn link_exit_for_unlinking_link_is_dropped() {
         Some(current),
     );
 
-    let result =
-        dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false);
+    let result = dispatch_loop(&mut process, &module, &bif_table, Some(&mut ctx), false);
 
     // Signal policy belongs to the scheduler. The receive opcode hands
     // off before observing the mailbox or advancing its instruction.
@@ -6590,7 +6564,7 @@ fn accepted_wait_releases_x_and_retains_the_original_timeout() {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
             let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
             context.term_context = Some(&terms);
-            dispatch_loop::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context), false)
+            dispatch_loop(&mut process, &module, &bifs, Some(&mut context), false)
         });
         if finite {
             assert!(matches!(
@@ -6621,7 +6595,7 @@ fn accepted_wait_releases_x_and_retains_the_original_timeout() {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
             let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
             context.term_context = Some(&terms);
-            dispatch_loop::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context), false)
+            dispatch_loop(&mut process, &module, &bifs, Some(&mut context), false)
         });
         assert!(matches!(
             repeated,
@@ -6640,8 +6614,7 @@ fn accepted_wait_releases_x_and_retains_the_original_timeout() {
                 assert!(context.resident_ops.fire_receive_timeout(&pid, timer));
                 assert!(context.resident_ops.receive_timeout_started(&pid));
             }
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context));
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
             let image = dispatcher.cur_module.owner().dispatch_borrow();
             dispatcher.op_timeout(&image).unwrap();
             assert!(
@@ -8107,8 +8080,8 @@ fn committed_beam_entry_consumes_same_coordinate_paid_source() {
     let mut process = make_process();
     process.seed_activated_dispatch_module(&module);
     process.fcalls = 17;
-    let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
-        .with_preemptible(false);
+    let mut dispatcher =
+        test_dispatcher(&mut process, &module, &bifs, None).with_preemptible(false);
     let original_ip = dispatcher.process.ip;
     *dispatcher.process.gates.paid_call_source_mut() = Some(PaidCallSource {
         owner: Arc::clone(&dispatcher.cur_module.owner().record),
@@ -8171,9 +8144,7 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
     context.module_table = process.module_table.clone();
     for _ in 0..3 {
         process.fcalls = 1;
-        let result =
-            test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context))
-                .run_slot();
+        let result = test_dispatcher(&mut process, &module, &bifs, Some(&mut context)).run_slot();
         assert!(
             matches!(result, Err(InterpError::Yielded { resume_ip }) if resume_ip == entry),
             "each invocation admits the same actual target: {result:?}"
@@ -8276,9 +8247,8 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool) {
             let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
             context.term_context = Some(&terms);
             context.vm_registries = Some(&vm);
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context))
-                    .with_preemptible(false);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
+                .with_preemptible(false);
             if prepaid {
                 // Execute the committed fixture's zero-cost entry prefix, then
                 // retain its actual CallExt debit as an admission retry would.
@@ -8413,9 +8383,8 @@ fn real_embedded_file_call_retains_its_original_prebody_cohort() {
         context.term_context = Some(&terms);
         context.vm_registries = Some(&vm);
         context.code_path = Some(path);
-        let mut dispatcher =
-            test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context))
-                .with_preemptible(true);
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
+            .with_preemptible(true);
         assert!(matches!(
             dispatcher.run_slot(),
             Err(InterpError::Yielded { .. })
@@ -8589,9 +8558,8 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
             let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
             context.term_context = Some(&terms);
             context.vm_registries = Some(&vm);
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context))
-                    .with_preemptible(false);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
+                .with_preemptible(false);
             let Err(InterpError::StatelessBifSettlementReady {
                 request,
                 invocation,
@@ -8701,9 +8669,8 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
         let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
         context.term_context = Some(&terms);
         context.vm_registries = Some(&vm);
-        let mut dispatcher =
-            test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context))
-                .with_preemptible(false);
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
+            .with_preemptible(false);
         let result = dispatcher
             .run_slot()
             .expect("canonical CallExt replay consumes the already-produced terminal");
@@ -8975,7 +8942,7 @@ fn canonical_trim_rebases_survivors_and_retires_discarded_root_slots() {
         },
         Instruction::Return,
     ]);
-    test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
+    test_dispatcher(&mut process, &module, &bifs, None)
         .op_trim(&2, module.module())
         .unwrap();
     assert_eq!(process.ip, 1);
@@ -9399,7 +9366,7 @@ fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
             .position(|instruction| matches!(instruction, Instruction::PutMapAssoc { .. }))
             .unwrap();
     let request = {
-        let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, None);
         let mut ip = dispatcher.process.ip;
         let mut fcalls = dispatcher.process.fcalls;
         let image = dispatcher.cur_module.owner().dispatch_borrow();
@@ -9630,7 +9597,7 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
         module: &Arc<ActivatedExecutionModule>,
         bifs: &BifTable,
     ) {
-        let mut dispatcher = test_dispatcher::<LatencyPolicy>(process, module, bifs, None);
+        let mut dispatcher = test_dispatcher(process, module, bifs, None);
         let mut ip = dispatcher.process.ip;
         let mut fcalls = dispatcher.process.fcalls;
         let image = dispatcher.cur_module.owner().dispatch_borrow();
@@ -9762,8 +9729,7 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
         let vacant_identity = vacant.allocation_identity();
         let vacant_capacities = vacant.capacities();
         let mut request = {
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, None);
             let mut ip = dispatcher.process.ip;
             let mut fcalls = 1;
             let mut request = None;

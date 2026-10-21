@@ -59,10 +59,7 @@ impl PendingResidentPrimitivePortConnect {
         }
     }
 
-    pub(crate) fn validates(
-        &self,
-        interp: &dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
-    ) -> bool {
+    pub(crate) fn validates(&self, interp: &dreamvm_interp::ProcessImpl) -> bool {
         if matches!(self.phase, PrimitiveConnectPhase::Published(_)) {
             return true;
         }

@@ -172,7 +172,7 @@ pub struct PreparedResidentPersistentTermPointTarget {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Exact original persistent-term holder between source and result publication.
     ///
     /// Literal release captures this generation once before marking. Ready and

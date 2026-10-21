@@ -16,7 +16,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_interp::{CostModel, StandardCost};
+use dreamvm_interp::StandardCost;
 use dreamvm_ir::{
     CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, ExecutionAction, ExecutionInstruction,
     FrameState, FunctionIr, Instruction, InstructionReachability, InstructionSite,

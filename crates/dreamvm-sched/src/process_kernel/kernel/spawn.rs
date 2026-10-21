@@ -1156,99 +1156,109 @@ impl ProcessKernel {
         });
         let mut owned = Some(args);
         let mut plan = Some(plan);
-        let build = claim.with_heap_scope_pinned_activation(&activation, |process, mut heap_scope, store| {
-            let Some(mut interp) =
-                dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
-                    pid.clone(),
-                    &heap_scope,
-                    expected_arity,
-                )
-            else {
-                return SelectedPendingBeamBuild::Retry;
-            };
-            if inherited_metadata.is_some() && process.prepare_selected_seq_trace_default().is_err() {
-                return SelectedPendingBeamBuild::Retry;
-            }
-            let root_plan = RootCountPlan::taskless(process);
-            let authorities = TasklessResidentRootAuthorities {
-                state: state_roots,
-                store,
-            };
-            let scope = RootScope::split_taskless(
-                process,
-                authorities,
-                TasklessNativeOwnerAuthority { absence },
-            );
-            let inventory = RunningRootInventory::new(scope, root_plan);
-            let mut retained_zero_roots = None;
-            let installer = match heap_scope.prepare_guarded_owned_term_term_build(
-                term_lease,
-                &mut owned,
-                &mut plan,
-                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                |admission| {
-                    let inventory = inventory.admit(admission)?;
-                    let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                    retained_zero_roots = Some(zero_roots);
-                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                },
-            ) {
-                Ok(installer) => installer,
-                Err(
-                    PreparationFailure::Inventory(_)
-                    | PreparationFailure::RootScratchAllocationFailure | PreparationFailure::EncodeFenced,
-                ) => return SelectedPendingBeamBuild::Retry,
-                Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
-                    return SelectedPendingBeamBuild::Fatal;
-                }
-            };
-            let commit = match installer.install_recoverable() {
-                Ok(commit) => commit,
-                Err(ProcessRecoverableOwnedTermInstallFailure {
-                    owned: retry_owned,
-                    plan: retry_plan,
-                    failure: _,
-                }) => {
-                    owned = Some(retry_owned);
-                    plan = Some(retry_plan);
+        let build = claim.with_heap_scope_pinned_activation(
+            &activation,
+            |process, mut heap_scope, store| {
+                let Some(mut interp) =
+                    dreamvm_interp::ProcessImpl::prepare_selected_spawn_in_term_scope(
+                        pid.clone(),
+                        &heap_scope,
+                        expected_arity,
+                    )
+                else {
+                    return SelectedPendingBeamBuild::Retry;
+                };
+                if inherited_metadata.is_some()
+                    && process.prepare_selected_seq_trace_default().is_err()
+                {
                     return SelectedPendingBeamBuild::Retry;
                 }
-            };
-            let (built, _objects, _words, retirement_incident) = commit.into_parts();
-            let (built, label) = if inherited_metadata.is_some() {
-                match heap_scope.split_built_pair(built) {
-                    Ok([arguments, label]) => (arguments, Some(label)),
-                    Err(_) => return SelectedPendingBeamBuild::Fatal,
+                let root_plan = RootCountPlan::taskless(process);
+                let authorities = TasklessResidentRootAuthorities {
+                    state: state_roots,
+                    store,
+                };
+                let scope = RootScope::split_taskless(
+                    process,
+                    authorities,
+                    TasklessNativeOwnerAuthority { absence },
+                );
+                let inventory = RunningRootInventory::new(scope, root_plan);
+                let mut retained_zero_roots = None;
+                let installer = match heap_scope.prepare_guarded_owned_term_term_build(
+                    term_lease,
+                    &mut owned,
+                    &mut plan,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                    },
+                ) {
+                    Ok(installer) => installer,
+                    Err(
+                        PreparationFailure::Inventory(_)
+                        | PreparationFailure::RootScratchAllocationFailure
+                        | PreparationFailure::EncodeFenced,
+                    ) => return SelectedPendingBeamBuild::Retry,
+                    Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
+                        return SelectedPendingBeamBuild::Fatal;
+                    }
+                };
+                let commit = match installer.install_recoverable() {
+                    Ok(commit) => commit,
+                    Err(ProcessRecoverableOwnedTermInstallFailure {
+                        owned: retry_owned,
+                        plan: retry_plan,
+                        failure: _,
+                    }) => {
+                        owned = Some(retry_owned);
+                        plan = Some(retry_plan);
+                        return SelectedPendingBeamBuild::Retry;
+                    }
+                };
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                let (built, label) = if inherited_metadata.is_some() {
+                    match heap_scope.split_built_pair(built) {
+                        Ok([arguments, label]) => (arguments, Some(label)),
+                        Err(_) => return SelectedPendingBeamBuild::Fatal,
+                    }
+                } else {
+                    (built, None)
+                };
+                let projection = interp
+                    .with_selected_spawn_argument_slots(expected_arity, |slots| {
+                        heap_scope.unpack_built_tuple_into_slice(built, slots)
+                    })
+                    .expect("selected spawn register capacity was reserved before source transit");
+                drop(retained_zero_roots);
+                if projection.is_err() {
+                    return SelectedPendingBeamBuild::Fatal;
                 }
-            } else { (built, None) };
-            let projection = interp
-                .with_selected_spawn_argument_slots(expected_arity, |slots| {
-                    heap_scope.unpack_built_tuple_into_slice(built, slots)
-                })
-                .expect("selected spawn register capacity was reserved before source transit");
-            drop(retained_zero_roots);
-            if projection.is_err() {
-                return SelectedPendingBeamBuild::Fatal;
-            }
-            if let Some(label) = label {
-                let metadata = inherited_metadata.take()
-                    .expect("one imported child label retains its exact metadata");
-                let received = matches!(inherited_counters,
+                if let Some(label) = label {
+                    let metadata = inherited_metadata
+                        .take()
+                        .expect("one imported child label retains its exact metadata");
+                    let received =
+                        matches!(inherited_counters,
                     Some(crate::resident_store::PendingBeamSeqTraceCounters::DistributedSpawn))
-                    .then(|| metadata.clone());
-                process.commit_selected_spawn_seq_trace(label, metadata, heap_scope.nil());
-                if let Some(received) = received {
-                    // The wire token keeps its original LastCnt, while the
-                    // consumed argument receive advances the child's counters.
-                    process.commit_selected_spawn_reply_counters(&received);
+                        .then(|| metadata.clone());
+                    process.commit_selected_spawn_seq_trace(label, metadata, heap_scope.nil());
+                    if let Some(received) = received {
+                        // The wire token keeps its original LastCnt, while the
+                        // consumed argument receive advances the child's counters.
+                        process.commit_selected_spawn_reply_counters(&received);
+                    }
                 }
-            }
-            interp.ip = entry_ip;
-            SelectedPendingBeamBuild::Ready {
-                interp,
-                retirement_incident,
-            }
-        });
+                interp.ip = entry_ip;
+                SelectedPendingBeamBuild::Ready {
+                    interp,
+                    retirement_incident,
+                }
+            },
+        );
 
         match build {
             SelectedPendingBeamBuild::Retry => {

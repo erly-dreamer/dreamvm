@@ -367,7 +367,7 @@ impl Drop for PendingSelectedPortRequest {
 /// Install one private port BIF atom after all earlier checks have settled.
 #[cfg(feature = "beam")]
 pub(crate) fn finish_running_selected_port_atom(
-    task: &mut crate::Task<crate::LatencyPolicy>,
+    task: &mut crate::Task,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     pending_request: &mut PendingSelectedPortRequest,
     atom: &dreamvm_term::AtomIndex,

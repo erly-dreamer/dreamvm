@@ -5,7 +5,7 @@ use crate::process_kernel::*;
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn finalize_running_resident_nif_init(
-        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        interp: &mut dreamvm_interp::ProcessImpl,
         code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
         attempt: dreamvm_code_server::ModuleNifLoadAttempt,
         resources: Option<dreamvm_resources::NativeResourceSet>,
@@ -27,7 +27,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     fn rollback_running_resident_nif_init(
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
         request: &dreamvm_interp::ResidentNifInitRequest,
         failure: dreamvm_interp::ResidentNifInitFailure,
@@ -42,7 +42,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// either the calling opcode or its linked callback.
     pub(crate) fn settle_running_resident_nif_init(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
         request: dreamvm_interp::ResidentNifInitRequest,
@@ -442,7 +442,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn settle_running_selected_rustler_call(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,

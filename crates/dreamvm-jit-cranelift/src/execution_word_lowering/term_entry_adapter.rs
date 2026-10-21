@@ -12,7 +12,7 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use cranelift_object::ObjectModule;
-use dreamvm_interp::{LatencyPolicy, NativeTermControlInvocationScope};
+use dreamvm_interp::NativeTermControlInvocationScope;
 use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 use dreamvm_native_statepoint::TermControlPlan;
 
@@ -52,7 +52,6 @@ pub(crate) struct TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'disp
         'heap,
         'dispatch,
         'plan,
-        LatencyPolicy,
     >,
     // Entry nomination is checked against the original process IP by the lender.
     pub(crate) source_ordinal: u32,

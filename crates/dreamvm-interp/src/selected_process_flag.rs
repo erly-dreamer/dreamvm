@@ -128,7 +128,7 @@ impl Custody for RemoteFlagInputs {
     }
 }
 
-impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
+impl super::ProcessImpl {
     fn remote_flag_inputs_mut(
         &mut self,
         target: super::PreparedResidentStatelessBifTarget,
@@ -169,7 +169,7 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
     }
 }
 
-impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
+impl super::ProcessImpl {
     /// Whether the exact remote flag request retains its bounded source session.
     #[doc(hidden)]
     pub fn remote_flag_detach_installed(
@@ -258,7 +258,7 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
     }
 }
 
-impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
+impl super::ProcessImpl {
     pub(super) fn retain_remote_flag_inputs(
         &mut self,
         call: &super::ResidentProcessBifCall,

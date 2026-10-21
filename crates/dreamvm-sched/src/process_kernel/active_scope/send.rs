@@ -60,7 +60,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Build one destination-neutral native encoding under the sender owner.
     pub(crate) fn build_running_native_send_source(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         source: crate::task::PendingNativeResidentSendSource,
     ) -> RunningNativeEncodeBuild {
@@ -184,7 +184,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// so the same request can retry without replaying classification.
     fn prepare_running_selected_send_badarg(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedSendRequest,
     ) -> Result<bool, dreamvm_interp::SelectedSendFailure> {
@@ -193,7 +193,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn prepare_running_selected_send_badarg_qualified(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedSendRequest,
         port: Option<&dreamvm_term::Port>,
@@ -347,7 +347,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// before its traces.
     pub(crate) fn settle_running_selected_send(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -372,7 +372,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -390,7 +390,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send_source(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -431,7 +431,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send_traces(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -463,7 +463,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send_beam_unprepared(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -620,7 +620,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn advance_running_selected_send_source_detach(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedSendRequest,
         ordinary_trace_count: usize,
@@ -919,7 +919,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send_beam_preparing(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -1360,7 +1360,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send_runtime_debugger_unprepared(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -1457,7 +1457,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send_native_unprepared(
         &mut self,
-        _task: &mut crate::Task<crate::LatencyPolicy>,
+        _task: &mut crate::Task,
         _heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -1557,7 +1557,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send_sources_prepared(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         _heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -1687,7 +1687,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send_runtime_debugger_preparing(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -1807,7 +1807,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn prepare_running_selected_send_native_preparing(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         _port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -2035,7 +2035,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn settle_running_selected_send_with_progress(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         mut pending: crate::task::PendingResidentSend,
@@ -2088,7 +2088,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn settle_running_prepared_send_phase(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentSend,
@@ -3254,7 +3254,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn finish_selected_beam_send_after_publication(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::SelectedSendRequest,
         result: dreamvm_interp::ProcessWord,
@@ -3268,7 +3268,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn finish_selected_beam_send_postpublication(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         containment: PreparedRunningProcessBifContainment,
     ) -> RunningResidentSendSettlement {
@@ -3359,7 +3359,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     #[allow(clippy::too_many_arguments)]
     fn finish_prepared_selected_port_send(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         request: dreamvm_interp::SelectedSendRequest,
@@ -4186,7 +4186,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn finish_prepared_selected_send(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         mut admission: Option<PreparedSelectedSendAdmission>,
@@ -4708,7 +4708,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     fn rollback_nif_init_send_completion(
-        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        interp: &mut dreamvm_interp::ProcessImpl,
         completion: &mut crate::task::PendingResidentSendCompletion,
     ) {
         let Some((request, code_server)) = completion.take_nif_init() else {
@@ -4722,7 +4722,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn abort_pending_nif_init_send(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         pending: &mut crate::task::PendingResidentSend,
         failure: dreamvm_interp::SelectedSendFailure,
     ) -> dreamvm_interp::SelectedSendFailure {
@@ -4747,7 +4747,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn abort_selected_send_completion(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         completion: &mut crate::task::PendingResidentSendCompletion,
         failure: dreamvm_interp::SelectedSendFailure,
     ) -> dreamvm_interp::SelectedSendFailure {
@@ -4756,7 +4756,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn abort_selected_send_completion_on_interp(
         &mut self,
-        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        interp: &mut dreamvm_interp::ProcessImpl,
         completion: &mut crate::task::PendingResidentSendCompletion,
         failure: dreamvm_interp::SelectedSendFailure,
     ) -> dreamvm_interp::SelectedSendFailure {
@@ -4875,7 +4875,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn settle_running_classic_datagram_send_badarg(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut pending: crate::classic_datagram::PendingResidentClassicDatagramSend,
     ) -> RunningResidentSendSettlement {
@@ -4959,7 +4959,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn settle_running_classic_datagram_send(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut pending: crate::classic_datagram::PendingResidentClassicDatagramSend,
     ) -> RunningResidentSendSettlement {

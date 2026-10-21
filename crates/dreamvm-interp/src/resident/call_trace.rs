@@ -418,7 +418,7 @@ pub(crate) enum SelectedCallTraceInput {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(crate) fn request_selected_trace_pattern_source(
         &mut self,
         plan: SelectedTracePatternPlan,
@@ -1307,7 +1307,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if primitive.next != primitive.arguments.len() {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         }
-        invoke_selected_trace_primitive::<P>(
+        invoke_selected_trace_primitive(
             primitive.opcode,
             &primitive.arguments,
             &mut primitive.invoked,

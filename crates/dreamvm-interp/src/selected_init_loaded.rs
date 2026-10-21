@@ -93,7 +93,7 @@ impl Drop for FetchLoaded {
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Whether this exact request owns the bootstrap cohort result transaction.
     ///
     /// # Errors

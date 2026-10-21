@@ -12,7 +12,7 @@ use portable_terms::*;
 use std::process::Command;
 
 use dreamvm::Vm;
-use dreamvm_interp::{LatencyPolicy, SchedulingPolicy};
+use dreamvm_interp::LatencyPolicy;
 use dreamvm_test_toolchain::OtpInstallation;
 
 const FIXTURE: &str = "context_reductions";

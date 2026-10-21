@@ -6,8 +6,8 @@
 
 use crate::ProcessWord;
 use crate::{
-    BifArgs, NativeCall, NativeCallBrand, ResidentStatelessBifCallBackend,
-    ResidentStatelessBifInvocation, ResidentStatelessBifTermBackend, SchedulingPolicy,
+    BifArgs, LatencyPolicy, NativeCall, NativeCallBrand, ResidentStatelessBifCallBackend,
+    ResidentStatelessBifInvocation, ResidentStatelessBifTermBackend,
     SelectedCallTraceEmissionFailure, SelectedNativeOutcome, TermScope,
 };
 
@@ -24,7 +24,7 @@ use crate::{
 /// native terminal extraction fails. A dispatched callback remains invoked
 /// even when terminal extraction refuses.
 #[doc(hidden)]
-pub fn invoke_selected_trace_primitive<P: SchedulingPolicy>(
+pub fn invoke_selected_trace_primitive(
     opcode: dreamvm_ets::SelectedTraceCallOpcode,
     arguments: &[ProcessWord],
     invoked: &mut bool,
@@ -53,8 +53,8 @@ pub fn invoke_selected_trace_primitive<P: SchedulingPolicy>(
         .reduction_cost(bif, args)
         .map_err(|_| SelectedCallTraceEmissionFailure::Publication)?;
     let scaled = raw_cost
-        .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+        .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+        .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
         .unwrap_or(0)
         .min(i32::MAX as u32) as i32;
     *fcalls = fcalls.saturating_sub(scaled);
@@ -64,8 +64,8 @@ pub fn invoke_selected_trace_primitive<P: SchedulingPolicy>(
     let dispatch = table.dispatch(bif, &mut call, args);
     let extra = call
         .take_extra_reductions()
-        .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+        .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+        .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
         .unwrap_or(0)
         .min(i32::MAX as u32) as i32;
     *fcalls = fcalls.saturating_sub(extra);

@@ -639,7 +639,7 @@ pub(crate) struct ResidentNifInitHolder {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     fn resident_nif_init_request(
         generation: core::num::NonZeroU64,
         resume_ip: usize,

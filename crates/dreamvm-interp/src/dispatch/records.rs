@@ -3,7 +3,7 @@
 use crate::*;
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// is_any_native_record {fail, src} -- OTP-29 native-record type test
     /// (opcode 186). Branches to `fail` unless `src` is a native record.
     ///
@@ -491,7 +491,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         updates: &[(Operand, Operand)],
         execution_owner: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let badrecord = |process: &mut ProcessImpl<P>,
+        let badrecord = |process: &mut ProcessImpl,
                          id_value: ModuleValue,
                          owner: ExecutionModuleDispatchBorrow|
          -> Result<DispatchStep, InterpError> {

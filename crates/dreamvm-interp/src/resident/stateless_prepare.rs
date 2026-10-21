@@ -4,7 +4,7 @@ use crate::*;
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_resident_stateless_bif_replay(
         &self,
@@ -687,7 +687,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if fitting? {
             // The scheduler received an uncharged construction request. Direct
             // dispatch uses the same fitting operation with its original paid debit.
-            let cost = P::CostModel::cost(&owner.module().instructions[request.resume_ip]);
+            let cost = LatencyPolicy::cost(&owner.module().instructions[request.resume_ip]);
             self.fcalls = self.fcalls.saturating_sub(cost as i32);
             return Ok(None);
         }
@@ -783,7 +783,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if fitting? {
             // The scheduler received an uncharged construction request. Direct
             // dispatch uses the same fitting operation with its original paid debit.
-            let cost = P::CostModel::cost(&owner.module().instructions[request.resume_ip]);
+            let cost = LatencyPolicy::cost(&owner.module().instructions[request.resume_ip]);
             self.fcalls = self.fcalls.saturating_sub(cost as i32);
             return Ok(None);
         }

@@ -362,7 +362,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     pub(crate) fn build_running_selected_exception(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         spec: dreamvm_bif_traits::ExceptionSpec,
         value: Option<dreamvm_term::RegionSetPinnedTerm>,
@@ -611,7 +611,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// partially projected role becomes visible to the interpreter.
     pub(crate) fn install_running_resident_exception_materialization(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::ResidentExceptionMaterializationRequest,
     ) -> RunningResidentExceptionMaterialization {
@@ -1021,7 +1021,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// through X3 in one infallible terminal.
     pub(crate) fn install_running_resident_exception_unwind(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::ResidentExceptionUnwindRequest,
     ) -> Result<
@@ -1158,7 +1158,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// stuck same-IP request.
     pub(crate) fn install_running_resident_transaction_failure(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) {
         let owner_nil = heap_scope.nil();

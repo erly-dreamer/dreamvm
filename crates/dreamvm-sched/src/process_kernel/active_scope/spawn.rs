@@ -12,7 +12,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// and monitor-tag roles split from their source-conserving holder.
     pub(crate) fn install_running_selected_dist_spawn(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: crate::task::PendingResidentDistSpawn,
     ) -> RunningResidentMaterialization<
@@ -315,7 +315,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn build_selected_local_spawn_results(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: &dreamvm_interp::ResidentProcessBifCall,
         child: Option<dreamvm_term::Pid>,
@@ -453,7 +453,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn settle_running_selected_spawn_limit(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         call_owner: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
@@ -506,7 +506,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn settle_running_selected_spawn_request_error(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         options_argument: usize,
@@ -531,7 +531,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn settle_running_selected_spawn_request_error_with_reference(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call_owner: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
         options_argument: usize,
@@ -604,7 +604,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// child, caller result, and parent relationship transaction.
     pub(crate) fn settle_running_selected_local_spawn(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
@@ -702,7 +702,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn start_running_selected_native_spawn(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         request: dreamvm_process::SelectedNativeSpawnRequest,
@@ -742,7 +742,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn settle_running_selected_native_spawn(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut pending: crate::selected_native_spawn::PendingResidentNativeSpawn,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
@@ -871,7 +871,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn start_running_selected_remote_spawn_admitted(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call_owner: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
         request: dreamvm_process::SelectedLocalSpawnRequest,
@@ -1023,7 +1023,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn settle_running_selected_remote_spawn(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
@@ -1271,7 +1271,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn settle_running_selected_local_spawn_admission(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,

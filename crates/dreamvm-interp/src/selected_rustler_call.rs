@@ -87,7 +87,7 @@ impl ResidentRustlerCallHolder {
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     pub(super) fn prepare_resident_rustler_call(
         &mut self,
         call: &ResidentProcessBifCall,
@@ -145,7 +145,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     fn resident_rustler_call_mut(
         &mut self,
         call: &ResidentProcessBifCall,
@@ -297,7 +297,7 @@ pub struct ResidentRustlerCallInvocation {
     pub dirty_work: Option<dreamvm_resources::runtime_metrics::DirtyWorkScope>,
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Identify source-document work without withdrawing a callback outcome.
     #[doc(hidden)]
     pub fn resident_rustler_call_needs_documents(
@@ -601,7 +601,7 @@ pub enum ResidentRustlerCallCompletion {
     },
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Retire an exact call whose worker admission fails before the body runs.
     #[doc(hidden)]
     pub fn retire_unadmitted_resident_rustler_call(
@@ -886,7 +886,7 @@ fn rustler_terminal_recipe(
     Ok((recipe, raises, reason_code))
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Seal an actual callback terminal once and retain its source roles across installs.
     #[doc(hidden)]
     pub fn prepare_resident_rustler_terminal(

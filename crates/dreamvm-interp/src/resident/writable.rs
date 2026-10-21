@@ -328,7 +328,7 @@ pub enum WritableConstructionSettlementFailure {
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Retire one exact writable construction that cannot reach a scheduler.
     ///
     /// Inline apply uses this terminal before translating scheduler control to

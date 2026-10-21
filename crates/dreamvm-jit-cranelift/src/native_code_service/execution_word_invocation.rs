@@ -2,8 +2,8 @@
 use super::*;
 use crate::execution_word_lowering::entry_adapter::IntegerEntryInputs;
 use dreamvm_interp::{
-    CostModel, NativeIntegerFrame, NativeIntegerSlot, NativeLocalCallEntryProbe,
-    NativeLocalCallEntryRequest, NativeLocalCallLoan,
+    NativeIntegerFrame, NativeIntegerSlot, NativeLocalCallEntryProbe, NativeLocalCallEntryRequest,
+    NativeLocalCallLoan,
 };
 use dreamvm_ir::{Instruction, Register};
 use dreamvm_native_statepoint::{INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS};
@@ -699,7 +699,7 @@ fn project_scalar_calls(
 }
 fn materialize_frozen_integer_bank(
     binding: &CodeBindingLease,
-    loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
+    loan: &mut NativeLocalCallLoan<'_, '_>,
 ) -> Result<(), ()> {
     let packet = binding
         .binding
@@ -750,7 +750,7 @@ impl SelectedNativeContinuation for Continuation {
     }
     fn frozen_parent_frames(
         &self,
-        process: &dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
+        process: &dreamvm_interp::ProcessImpl,
         limit: usize,
     ) -> Option<(Vec<String>, usize)> {
         let packet = self.binding.binding.artifact.as_ref()?.integer_packet()?;
@@ -789,7 +789,7 @@ impl SelectedNativeContinuation for Continuation {
     }
     fn materialize_retained_for_frame_observer(
         &self,
-        process: &mut dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
+        process: &mut dreamvm_interp::ProcessImpl,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> bool {
         let packet = self
@@ -803,7 +803,7 @@ impl SelectedNativeContinuation for Continuation {
     }
     fn materialize_for_frame_observer(
         &self,
-        process: &mut dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
+        process: &mut dreamvm_interp::ProcessImpl,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) {
         if !process.frozen_native_integer_bank_pending() {
@@ -1179,7 +1179,7 @@ struct QuietIntegerFrame {
 
 fn publish_quiet_frame(
     binding: &CodeBindingLease,
-    loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
+    loan: &mut NativeLocalCallLoan<'_, '_>,
     quiet: QuietIntegerFrame,
 ) -> Result<NativeExit, ()> {
     let packet = binding
@@ -1196,7 +1196,7 @@ fn publish_quiet_frame(
 
 fn freeze_quiet_frame(
     binding: &CodeBindingLease,
-    loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
+    loan: &mut NativeLocalCallLoan<'_, '_>,
     quiet: QuietIntegerFrame,
 ) -> Result<NativeExit, ()> {
     let packet = binding
@@ -1215,7 +1215,7 @@ fn execute(
     binding: &CodeBindingLease,
     request: &NativeLocalCallEntryRequest,
     scratch: &mut Scratch,
-    loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
+    loan: &mut NativeLocalCallLoan<'_, '_>,
     scalar_calls: Option<&ScalarCalls>,
     private_resume: bool,
     quiet_enabled: bool,
@@ -1743,7 +1743,6 @@ fn execute_term<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
         'heap,
         'dispatch,
         'plan,
-        dreamvm_interp::LatencyPolicy,
     >,
     source: BeamSourceIdentity,
 ) -> crate::execution_word_lowering::term_invocation::TermInvocationResult {

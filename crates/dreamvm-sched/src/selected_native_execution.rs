@@ -151,7 +151,6 @@ impl<'store> SelectedNativeRunLease<'store> {
                 'term,
                 'dispatch,
                 'plan,
-                crate::LatencyPolicy,
             >,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
@@ -198,7 +197,7 @@ pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
 }
 
 pub(crate) type NativeQuietRefill<'scope> = dyn for<'ctx> FnMut(
-        &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        &mut dreamvm_interp::ProcessImpl,
         &mut dreamvm_interp::ProcessBifCtx<'ctx>,
         dreamvm_gc::ProcessHeapObservation,
         usize,
@@ -207,7 +206,7 @@ pub(crate) type NativeQuietRefill<'scope> = dyn for<'ctx> FnMut(
     + 'scope;
 enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
     Direct {
-        process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        process: &'scope mut dreamvm_interp::ProcessImpl,
         heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
         workspace: Option<&'scope mut dreamvm_term::PreparedLexicalSemanticWorkspace>,
         read_used_this_lease: &'scope mut bool,
@@ -216,7 +215,7 @@ enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
     },
     Dispatcher {
-        dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap, crate::LatencyPolicy>,
+        dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap>,
         // Borrowed from Environment for this RunLease. Entry joins it to the
         // fully validated current key before it can skip later key rechecks.
         identity_runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
@@ -267,7 +266,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         reason = "borrow the original runtime services and quantum read allowance"
     )]
     pub(crate) fn new(
-        process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        process: &'scope mut dreamvm_interp::ProcessImpl,
         heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
         workspace: Option<&'scope mut dreamvm_term::PreparedLexicalSemanticWorkspace>,
         read_used_this_lease: &'scope mut bool,
@@ -296,7 +295,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     /// Bind the original dispatcher and optional RunLease identity proof.
     /// `None` retains full current-key validation on every context operation.
     pub(crate) fn with_dispatcher(
-        dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap, crate::LatencyPolicy>,
+        dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap>,
         epoch: &'scope std::sync::atomic::AtomicU64,
         identity_runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
         parked_native_callers: &'scope mut Vec<NativeExternalCallerControl>,
@@ -501,7 +500,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 'term,
                 'native_dispatch,
                 'plan,
-                crate::LatencyPolicy,
             >,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
@@ -578,7 +576,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 'dispatch,
                 'heap,
                 'plan,
-                crate::LatencyPolicy,
             >,
             &mut dreamvm_interp::NativePreparedCountersAddScope<'brand>,
             &std::sync::atomic::AtomicU64,
@@ -627,9 +624,9 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         &mut self,
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         callback: impl for<'loan, 'term> FnOnce(
-            dreamvm_interp::NativeLocalCallLoan<'loan, 'term, crate::LatencyPolicy>,
+            dreamvm_interp::NativeLocalCallLoan<'loan, 'term>,
             &mut dyn FnMut(
-                &mut dreamvm_interp::NativeLocalCallLoan<'loan, 'term, crate::LatencyPolicy>,
+                &mut dreamvm_interp::NativeLocalCallLoan<'loan, 'term>,
                 u64,
                 usize,
                 i32,
@@ -658,11 +655,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 identity_runtime_owner,
             } => dispatcher
                 .with_native_local_call_entry(request, *identity_runtime_owner, |loan, context| {
-                    let mut poll = |loan: &mut dreamvm_interp::NativeLocalCallLoan<
-                        '_,
-                        '_,
-                        crate::LatencyPolicy,
-                    >,
+                    let mut poll = |loan: &mut dreamvm_interp::NativeLocalCallLoan<'_, '_>,
                                     observed_epoch,
                                     stack_words,
                                     remaining| {
@@ -872,7 +865,7 @@ impl NativeExternalCallerControl {
     }
     pub(crate) fn frozen_parent_frames_at(
         &self,
-        process: &dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        process: &dreamvm_interp::ProcessImpl,
         index: Option<usize>,
         limit: usize,
     ) -> Option<(Vec<String>, usize)> {
@@ -888,7 +881,7 @@ impl NativeExternalCallerControl {
     }
     pub(crate) fn materialize_retained_for_frame_observer(
         &self,
-        process: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        process: &mut dreamvm_interp::ProcessImpl,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) {
         // Materialization can consume this control's original attachment.
@@ -953,7 +946,7 @@ pub trait SelectedNativeContinuation: Send + Sync {
     /// X/Y and return records. Other selected products have canonical frames.
     fn materialize_for_frame_observer(
         &self,
-        _process: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        _process: &mut dreamvm_interp::ProcessImpl,
         _heap: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) {
     }
@@ -961,7 +954,7 @@ pub trait SelectedNativeContinuation: Send + Sync {
     /// Return true when this executable owner must retire after the lease ends.
     fn materialize_retained_for_frame_observer(
         &self,
-        _process: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        _process: &mut dreamvm_interp::ProcessImpl,
         _heap: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> bool {
         false
@@ -970,7 +963,7 @@ pub trait SelectedNativeContinuation: Send + Sync {
     /// The original binding qualifies the coordinates without publishing roots.
     fn frozen_parent_frames(
         &self,
-        _process: &dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        _process: &dreamvm_interp::ProcessImpl,
         _limit: usize,
     ) -> Option<(Vec<String>, usize)> {
         None

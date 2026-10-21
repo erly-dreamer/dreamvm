@@ -154,7 +154,6 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
         'heap,
         'dispatch,
         'plan,
-        dreamvm_interp::LatencyPolicy,
     >,
 ) -> TermInvocationResult {
     let Some(source_ordinal) = scope.source_ordinal() else {

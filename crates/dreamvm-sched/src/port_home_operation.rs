@@ -62,10 +62,7 @@ impl PendingResidentPortHome {
                 .is_some_and(|bang| bang.request.is_some())
     }
 
-    pub(crate) fn validates(
-        &self,
-        interp: &dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
-    ) -> bool {
+    pub(crate) fn validates(&self, interp: &dreamvm_interp::ProcessImpl) -> bool {
         let resume_ip = if let Some(bang) = &self.bang {
             let Some(request) = &bang.request else {
                 return false;

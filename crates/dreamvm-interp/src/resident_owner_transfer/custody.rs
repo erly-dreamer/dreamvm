@@ -354,7 +354,7 @@ impl crate::resident_owner_transfer::Custody for PreparedYieldingBuildTarget {
     }
 }
 
-pub(crate) struct ProcessImplOwnerFlight<P: SchedulingPolicy> {
+pub(crate) struct ProcessImplOwnerFlight {
     x_regs: Vec<ProcessWord>,
     y_stack: Vec<ProcessWord>,
     nil_word: ExecutionWord,
@@ -471,11 +471,10 @@ pub(crate) struct ProcessImplOwnerFlight<P: SchedulingPolicy> {
     save_calls_depth: Option<usize>,
     saved_call_refresh_pending: bool,
     gc_live_hint: Option<u16>,
-    _policy: std::marker::PhantomData<P>,
 }
 
-impl<P: SchedulingPolicy> crate::resident_owner_transfer::Custody for ProcessImpl<P> {
-    type Flight = ProcessImplOwnerFlight<P>;
+impl crate::resident_owner_transfer::Custody for ProcessImpl {
+    type Flight = ProcessImplOwnerFlight;
 
     type Forward = (
         crate::resident_owner_transfer::Forward<Option<ResidentPersistentTermHolder>>,
@@ -896,7 +895,6 @@ impl<P: SchedulingPolicy> crate::resident_owner_transfer::Custody for ProcessImp
             trace_flags,
             save_calls_depth,
             gc_live_hint,
-            _policy,
         } = self;
         let DispatchGateParts {
             debugger_x_context,
@@ -907,7 +905,7 @@ impl<P: SchedulingPolicy> crate::resident_owner_transfer::Custody for ProcessImp
             resident_stateless_bif,
             saved_call_refresh_pending,
         } = gates.into_parts();
-        ProcessImplOwnerFlight { x_regs, y_stack, nil_word, native_local_call, y_top, stack_words, call_stack, fcalls, virtual_reduction_adjustment, debugger_x_context, paid_call_source, admitted_beam_call_entry, ip, pid, exception, catch_stack, module_catch_stack, module, bif_table, module_table, code_load_epoch, pdict, resident_persistent_term: <Option<ResidentPersistentTermHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_persistent_term, resident_persistent_term_storage), next_resident_persistent_term_generation, resident_lexical_semantic: <ResidentLexicalSemanticHolder as crate::resident_owner_transfer::Custody>::withdraw(resident_lexical_semantic, resident_lexical_semantic_storage), resident_ets: <ResidentEtsOwner as crate::resident_owner_transfer::Custody>::withdraw(resident_ets, resident_ets_storage), resident_port_source: <Option<ResidentPortSourceHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_port_source, resident_port_source_storage), parked_port_request: <Option<ResidentPortSettlementRequest> as crate::resident_owner_transfer::Custody>::withdraw(parked_port_request, parked_port_request_storage), completed_return: <Option<ResidentCompletedReturnHolder> as crate::resident_owner_transfer::Custody>::withdraw(completed_return, completed_return_storage), ets_super_user, parked_resident_ets_folds: <Vec<ResidentEtsOwner> as crate::resident_owner_transfer::Custody>::withdraw(parked_resident_ets_folds, parked_resident_ets_folds_storage), next_resident_ets_generation, dispatch_module, pending_load_binary_purge, callable_purge_token, on_load_coordinator, pending_callable_admission, pending_callable_admission_root, pending_dynamic_apply_outer, pending_dynamic_apply_replay, pending_dynamic_apply_ready_result, pending_module_activation_retry, fr_regs, failed_autoload, pending_release_install_check, terminate_on_resume, yielding_bif: <Option<ResidentYieldingBif> as crate::resident_owner_transfer::Custody>::withdraw(yielding_bif, yielding_bif_storage), next_yielding_bif_generation, resident_operand, resident_receive_candidate, next_resident_operand_generation, resident_select_val, next_resident_select_val_generation, resident_get_map_elements: <Option<ResidentGetMapElementsHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_get_map_elements, resident_get_map_elements_storage), next_get_map_elements_generation, resident_map_update: <Option<ResidentMapUpdateHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_map_update, resident_map_update_storage), next_map_update_generation, resident_nif_init: <Option<ResidentNifInitHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_nif_init, resident_nif_init_storage), resident_code_mutation_retirement: <Option<ResidentCodeMutationRetirement> as crate::resident_owner_transfer::Custody>::withdraw(resident_code_mutation_retirement, resident_code_mutation_retirement_storage), resident_rustler_call: <Option<ResidentRustlerCallHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_rustler_call, resident_rustler_call_storage), next_resident_nif_init_generation, resident_writable_construction, next_writable_construction_generation, resident_put_record, next_resident_put_record_generation, resident_module_info, resident_introspect_source, next_resident_module_info_generation, selected_trace_pattern_compile: <Option<SelectedTracePatternCompileOwner> as crate::resident_owner_transfer::Custody>::withdraw(selected_trace_pattern_compile, selected_trace_pattern_compile_storage), pending_on_load_trace_retirement, pending_ets_clear_retirement: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::withdraw(pending_ets_clear_retirement, pending_ets_clear_retirement_storage), selected_call_trace: <Option<SelectedCallTraceEvaluationOwner> as crate::resident_owner_transfer::Custody>::withdraw(selected_call_trace, selected_call_trace_storage), selected_match_spec_test: <Option<SelectedMatchSpecOwner> as crate::resident_owner_transfer::Custody>::withdraw(selected_match_spec_test, selected_match_spec_test_storage), next_selected_match_spec_generation, selected_completed_call_trace_entry, selected_send: <Option<SelectedSendState> as crate::resident_owner_transfer::Custody>::withdraw(selected_send, selected_send_storage), next_selected_trace_pattern_generation, next_selected_call_trace_generation, next_selected_send_generation, resident_stateless_bif: <Option<ResidentStatelessBifOwner> as crate::resident_owner_transfer::Custody>::withdraw(resident_stateless_bif, resident_stateless_bif_storage), stateless_vacant: <Option<StatelessVacantStorage> as crate::resident_owner_transfer::Custody>::withdraw(stateless_vacant, stateless_vacant_storage), parked_direct_process_bif_trap: <Option<ParkedResidentProcessBifTrap> as crate::resident_owner_transfer::Custody>::withdraw(parked_direct_process_bif_trap, parked_direct_process_bif_trap_storage), pending_process_bif_completion: <Option<ResidentProcessBifCompletion> as crate::resident_owner_transfer::Custody>::withdraw(pending_process_bif_completion, pending_process_bif_completion_storage), next_resident_stateless_bif_generation, pending_resident_exception_materialization, next_resident_exception_generation, pending_resident_exception_unwind, next_resident_exception_unwind_generation, caught_exception_pending, yielding_bif_dst, yielding_bif_fail, direct_tail_return_after_yielding, direct_tail_return_pending, resume_via_sentinel_return, hibernate_park, caught_stacktrace, caught_catch_value, caught_class, trace_flags, save_calls_depth, saved_call_refresh_pending, gc_live_hint, _policy }
+        ProcessImplOwnerFlight { x_regs, y_stack, nil_word, native_local_call, y_top, stack_words, call_stack, fcalls, virtual_reduction_adjustment, debugger_x_context, paid_call_source, admitted_beam_call_entry, ip, pid, exception, catch_stack, module_catch_stack, module, bif_table, module_table, code_load_epoch, pdict, resident_persistent_term: <Option<ResidentPersistentTermHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_persistent_term, resident_persistent_term_storage), next_resident_persistent_term_generation, resident_lexical_semantic: <ResidentLexicalSemanticHolder as crate::resident_owner_transfer::Custody>::withdraw(resident_lexical_semantic, resident_lexical_semantic_storage), resident_ets: <ResidentEtsOwner as crate::resident_owner_transfer::Custody>::withdraw(resident_ets, resident_ets_storage), resident_port_source: <Option<ResidentPortSourceHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_port_source, resident_port_source_storage), parked_port_request: <Option<ResidentPortSettlementRequest> as crate::resident_owner_transfer::Custody>::withdraw(parked_port_request, parked_port_request_storage), completed_return: <Option<ResidentCompletedReturnHolder> as crate::resident_owner_transfer::Custody>::withdraw(completed_return, completed_return_storage), ets_super_user, parked_resident_ets_folds: <Vec<ResidentEtsOwner> as crate::resident_owner_transfer::Custody>::withdraw(parked_resident_ets_folds, parked_resident_ets_folds_storage), next_resident_ets_generation, dispatch_module, pending_load_binary_purge, callable_purge_token, on_load_coordinator, pending_callable_admission, pending_callable_admission_root, pending_dynamic_apply_outer, pending_dynamic_apply_replay, pending_dynamic_apply_ready_result, pending_module_activation_retry, fr_regs, failed_autoload, pending_release_install_check, terminate_on_resume, yielding_bif: <Option<ResidentYieldingBif> as crate::resident_owner_transfer::Custody>::withdraw(yielding_bif, yielding_bif_storage), next_yielding_bif_generation, resident_operand, resident_receive_candidate, next_resident_operand_generation, resident_select_val, next_resident_select_val_generation, resident_get_map_elements: <Option<ResidentGetMapElementsHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_get_map_elements, resident_get_map_elements_storage), next_get_map_elements_generation, resident_map_update: <Option<ResidentMapUpdateHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_map_update, resident_map_update_storage), next_map_update_generation, resident_nif_init: <Option<ResidentNifInitHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_nif_init, resident_nif_init_storage), resident_code_mutation_retirement: <Option<ResidentCodeMutationRetirement> as crate::resident_owner_transfer::Custody>::withdraw(resident_code_mutation_retirement, resident_code_mutation_retirement_storage), resident_rustler_call: <Option<ResidentRustlerCallHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_rustler_call, resident_rustler_call_storage), next_resident_nif_init_generation, resident_writable_construction, next_writable_construction_generation, resident_put_record, next_resident_put_record_generation, resident_module_info, resident_introspect_source, next_resident_module_info_generation, selected_trace_pattern_compile: <Option<SelectedTracePatternCompileOwner> as crate::resident_owner_transfer::Custody>::withdraw(selected_trace_pattern_compile, selected_trace_pattern_compile_storage), pending_on_load_trace_retirement, pending_ets_clear_retirement: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::withdraw(pending_ets_clear_retirement, pending_ets_clear_retirement_storage), selected_call_trace: <Option<SelectedCallTraceEvaluationOwner> as crate::resident_owner_transfer::Custody>::withdraw(selected_call_trace, selected_call_trace_storage), selected_match_spec_test: <Option<SelectedMatchSpecOwner> as crate::resident_owner_transfer::Custody>::withdraw(selected_match_spec_test, selected_match_spec_test_storage), next_selected_match_spec_generation, selected_completed_call_trace_entry, selected_send: <Option<SelectedSendState> as crate::resident_owner_transfer::Custody>::withdraw(selected_send, selected_send_storage), next_selected_trace_pattern_generation, next_selected_call_trace_generation, next_selected_send_generation, resident_stateless_bif: <Option<ResidentStatelessBifOwner> as crate::resident_owner_transfer::Custody>::withdraw(resident_stateless_bif, resident_stateless_bif_storage), stateless_vacant: <Option<StatelessVacantStorage> as crate::resident_owner_transfer::Custody>::withdraw(stateless_vacant, stateless_vacant_storage), parked_direct_process_bif_trap: <Option<ParkedResidentProcessBifTrap> as crate::resident_owner_transfer::Custody>::withdraw(parked_direct_process_bif_trap, parked_direct_process_bif_trap_storage), pending_process_bif_completion: <Option<ResidentProcessBifCompletion> as crate::resident_owner_transfer::Custody>::withdraw(pending_process_bif_completion, pending_process_bif_completion_storage), next_resident_stateless_bif_generation, pending_resident_exception_materialization, next_resident_exception_generation, pending_resident_exception_unwind, next_resident_exception_unwind_generation, caught_exception_pending, yielding_bif_dst, yielding_bif_fail, direct_tail_return_after_yielding, direct_tail_return_pending, resume_via_sentinel_return, hibernate_park, caught_stacktrace, caught_catch_value, caught_class, trace_flags, save_calls_depth, saved_call_refresh_pending, gc_live_hint }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
@@ -1038,9 +1036,8 @@ impl<P: SchedulingPolicy> crate::resident_owner_transfer::Custody for ProcessImp
             save_calls_depth,
             saved_call_refresh_pending,
             gc_live_hint,
-            _policy,
         } = source;
-        ProcessImpl { x_regs, y_stack, nil_word, native_local_call, y_top, stack_words, call_stack, fcalls, virtual_reduction_adjustment, gates: DispatchGates::from_parts(DispatchGateParts { debugger_x_context, paid_call_source, admitted_beam_call_entry, resident_code_mutation_retirement: <Option<ResidentCodeMutationRetirement> as crate::resident_owner_transfer::Custody>::restore(resident_code_mutation_retirement, resident_code_mutation_retirement_storage), selected_completed_call_trace_entry, resident_stateless_bif: <Option<ResidentStatelessBifOwner> as crate::resident_owner_transfer::Custody>::restore(resident_stateless_bif, resident_stateless_bif_storage), saved_call_refresh_pending }), ip, pid, exception, catch_stack, module_catch_stack, module, bif_table, module_table, code_load_epoch, pdict, resident_persistent_term: <Option<ResidentPersistentTermHolder> as crate::resident_owner_transfer::Custody>::restore(resident_persistent_term, resident_persistent_term_storage), next_resident_persistent_term_generation, resident_lexical_semantic: <ResidentLexicalSemanticHolder as crate::resident_owner_transfer::Custody>::restore(resident_lexical_semantic, resident_lexical_semantic_storage), resident_ets: <ResidentEtsOwner as crate::resident_owner_transfer::Custody>::restore(resident_ets, resident_ets_storage), resident_port_source: <Option<ResidentPortSourceHolder> as crate::resident_owner_transfer::Custody>::restore(resident_port_source, resident_port_source_storage), parked_port_request: <Option<ResidentPortSettlementRequest> as crate::resident_owner_transfer::Custody>::restore(parked_port_request, parked_port_request_storage), completed_return: <Option<ResidentCompletedReturnHolder> as crate::resident_owner_transfer::Custody>::restore(completed_return, completed_return_storage), ets_super_user, parked_resident_ets_folds: <Vec<ResidentEtsOwner> as crate::resident_owner_transfer::Custody>::restore(parked_resident_ets_folds, parked_resident_ets_folds_storage), next_resident_ets_generation, dispatch_module, pending_load_binary_purge, callable_purge_token, on_load_coordinator, pending_callable_admission, pending_callable_admission_root, pending_dynamic_apply_outer, pending_dynamic_apply_replay, pending_dynamic_apply_ready_result, pending_module_activation_retry, fr_regs, failed_autoload, pending_release_install_check, terminate_on_resume, yielding_bif: <Option<ResidentYieldingBif> as crate::resident_owner_transfer::Custody>::restore(yielding_bif, yielding_bif_storage), next_yielding_bif_generation, resident_operand, resident_receive_candidate, next_resident_operand_generation, resident_select_val, next_resident_select_val_generation, resident_get_map_elements: <Option<ResidentGetMapElementsHolder> as crate::resident_owner_transfer::Custody>::restore(resident_get_map_elements, resident_get_map_elements_storage), next_get_map_elements_generation, resident_map_update: <Option<ResidentMapUpdateHolder> as crate::resident_owner_transfer::Custody>::restore(resident_map_update, resident_map_update_storage), next_map_update_generation, resident_nif_init: <Option<ResidentNifInitHolder> as crate::resident_owner_transfer::Custody>::restore(resident_nif_init, resident_nif_init_storage), resident_rustler_call: <Option<ResidentRustlerCallHolder> as crate::resident_owner_transfer::Custody>::restore(resident_rustler_call, resident_rustler_call_storage), next_resident_nif_init_generation, resident_writable_construction, next_writable_construction_generation, resident_put_record, next_resident_put_record_generation, resident_module_info, resident_introspect_source, next_resident_module_info_generation, selected_trace_pattern_compile: <Option<SelectedTracePatternCompileOwner> as crate::resident_owner_transfer::Custody>::restore(selected_trace_pattern_compile, selected_trace_pattern_compile_storage), pending_on_load_trace_retirement, pending_ets_clear_retirement: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(pending_ets_clear_retirement, pending_ets_clear_retirement_storage), selected_call_trace: <Option<SelectedCallTraceEvaluationOwner> as crate::resident_owner_transfer::Custody>::restore(selected_call_trace, selected_call_trace_storage), selected_match_spec_test: <Option<SelectedMatchSpecOwner> as crate::resident_owner_transfer::Custody>::restore(selected_match_spec_test, selected_match_spec_test_storage), next_selected_match_spec_generation, selected_send: <Option<SelectedSendState> as crate::resident_owner_transfer::Custody>::restore(selected_send, selected_send_storage), next_selected_trace_pattern_generation, next_selected_call_trace_generation, next_selected_send_generation, stateless_vacant: <Option<StatelessVacantStorage> as crate::resident_owner_transfer::Custody>::restore(stateless_vacant, stateless_vacant_storage), parked_direct_process_bif_trap: <Option<ParkedResidentProcessBifTrap> as crate::resident_owner_transfer::Custody>::restore(parked_direct_process_bif_trap, parked_direct_process_bif_trap_storage), pending_process_bif_completion: <Option<ResidentProcessBifCompletion> as crate::resident_owner_transfer::Custody>::restore(pending_process_bif_completion, pending_process_bif_completion_storage), next_resident_stateless_bif_generation, pending_resident_exception_materialization, next_resident_exception_generation, pending_resident_exception_unwind, next_resident_exception_unwind_generation, caught_exception_pending, yielding_bif_dst, yielding_bif_fail, direct_tail_return_after_yielding, direct_tail_return_pending, resume_via_sentinel_return, hibernate_park, caught_stacktrace, caught_catch_value, caught_class, trace_flags, save_calls_depth, gc_live_hint, _policy }
+        ProcessImpl { x_regs, y_stack, nil_word, native_local_call, y_top, stack_words, call_stack, fcalls, virtual_reduction_adjustment, gates: DispatchGates::from_parts(DispatchGateParts { debugger_x_context, paid_call_source, admitted_beam_call_entry, resident_code_mutation_retirement: <Option<ResidentCodeMutationRetirement> as crate::resident_owner_transfer::Custody>::restore(resident_code_mutation_retirement, resident_code_mutation_retirement_storage), selected_completed_call_trace_entry, resident_stateless_bif: <Option<ResidentStatelessBifOwner> as crate::resident_owner_transfer::Custody>::restore(resident_stateless_bif, resident_stateless_bif_storage), saved_call_refresh_pending }), ip, pid, exception, catch_stack, module_catch_stack, module, bif_table, module_table, code_load_epoch, pdict, resident_persistent_term: <Option<ResidentPersistentTermHolder> as crate::resident_owner_transfer::Custody>::restore(resident_persistent_term, resident_persistent_term_storage), next_resident_persistent_term_generation, resident_lexical_semantic: <ResidentLexicalSemanticHolder as crate::resident_owner_transfer::Custody>::restore(resident_lexical_semantic, resident_lexical_semantic_storage), resident_ets: <ResidentEtsOwner as crate::resident_owner_transfer::Custody>::restore(resident_ets, resident_ets_storage), resident_port_source: <Option<ResidentPortSourceHolder> as crate::resident_owner_transfer::Custody>::restore(resident_port_source, resident_port_source_storage), parked_port_request: <Option<ResidentPortSettlementRequest> as crate::resident_owner_transfer::Custody>::restore(parked_port_request, parked_port_request_storage), completed_return: <Option<ResidentCompletedReturnHolder> as crate::resident_owner_transfer::Custody>::restore(completed_return, completed_return_storage), ets_super_user, parked_resident_ets_folds: <Vec<ResidentEtsOwner> as crate::resident_owner_transfer::Custody>::restore(parked_resident_ets_folds, parked_resident_ets_folds_storage), next_resident_ets_generation, dispatch_module, pending_load_binary_purge, callable_purge_token, on_load_coordinator, pending_callable_admission, pending_callable_admission_root, pending_dynamic_apply_outer, pending_dynamic_apply_replay, pending_dynamic_apply_ready_result, pending_module_activation_retry, fr_regs, failed_autoload, pending_release_install_check, terminate_on_resume, yielding_bif: <Option<ResidentYieldingBif> as crate::resident_owner_transfer::Custody>::restore(yielding_bif, yielding_bif_storage), next_yielding_bif_generation, resident_operand, resident_receive_candidate, next_resident_operand_generation, resident_select_val, next_resident_select_val_generation, resident_get_map_elements: <Option<ResidentGetMapElementsHolder> as crate::resident_owner_transfer::Custody>::restore(resident_get_map_elements, resident_get_map_elements_storage), next_get_map_elements_generation, resident_map_update: <Option<ResidentMapUpdateHolder> as crate::resident_owner_transfer::Custody>::restore(resident_map_update, resident_map_update_storage), next_map_update_generation, resident_nif_init: <Option<ResidentNifInitHolder> as crate::resident_owner_transfer::Custody>::restore(resident_nif_init, resident_nif_init_storage), resident_rustler_call: <Option<ResidentRustlerCallHolder> as crate::resident_owner_transfer::Custody>::restore(resident_rustler_call, resident_rustler_call_storage), next_resident_nif_init_generation, resident_writable_construction, next_writable_construction_generation, resident_put_record, next_resident_put_record_generation, resident_module_info, resident_introspect_source, next_resident_module_info_generation, selected_trace_pattern_compile: <Option<SelectedTracePatternCompileOwner> as crate::resident_owner_transfer::Custody>::restore(selected_trace_pattern_compile, selected_trace_pattern_compile_storage), pending_on_load_trace_retirement, pending_ets_clear_retirement: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(pending_ets_clear_retirement, pending_ets_clear_retirement_storage), selected_call_trace: <Option<SelectedCallTraceEvaluationOwner> as crate::resident_owner_transfer::Custody>::restore(selected_call_trace, selected_call_trace_storage), selected_match_spec_test: <Option<SelectedMatchSpecOwner> as crate::resident_owner_transfer::Custody>::restore(selected_match_spec_test, selected_match_spec_test_storage), next_selected_match_spec_generation, selected_send: <Option<SelectedSendState> as crate::resident_owner_transfer::Custody>::restore(selected_send, selected_send_storage), next_selected_trace_pattern_generation, next_selected_call_trace_generation, next_selected_send_generation, stateless_vacant: <Option<StatelessVacantStorage> as crate::resident_owner_transfer::Custody>::restore(stateless_vacant, stateless_vacant_storage), parked_direct_process_bif_trap: <Option<ParkedResidentProcessBifTrap> as crate::resident_owner_transfer::Custody>::restore(parked_direct_process_bif_trap, parked_direct_process_bif_trap_storage), pending_process_bif_completion: <Option<ResidentProcessBifCompletion> as crate::resident_owner_transfer::Custody>::restore(pending_process_bif_completion, pending_process_bif_completion_storage), next_resident_stateless_bif_generation, pending_resident_exception_materialization, next_resident_exception_generation, pending_resident_exception_unwind, next_resident_exception_unwind_generation, caught_exception_pending, yielding_bif_dst, yielding_bif_fail, direct_tail_return_after_yielding, direct_tail_return_pending, resume_via_sentinel_return, hibernate_park, caught_stacktrace, caught_catch_value, caught_class, trace_flags, save_calls_depth, gc_live_hint }
     }
 }
 
@@ -8258,26 +8255,26 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileStat
 /// must pair it with the original unique heap and complete source inventory.
 #[doc(hidden)]
 #[must_use = "whole interpreter custody must restore or retire"]
-pub struct ProcessImplOwnerTransfer<P: SchedulingPolicy> {
-    state: crate::resident_owner_transfer::Flight<ProcessImpl<P>>,
+pub struct ProcessImplOwnerTransfer {
+    state: crate::resident_owner_transfer::Flight<ProcessImpl>,
 }
 
 /// Empty buffers admitted while the complete original interpreter is intact.
 /// This owns no roots, code generation or heap publication authority.
 #[doc(hidden)]
 #[must_use = "prepared storage must withdraw its unchanged interpreter or retire"]
-pub struct ProcessImplOwnerTransferStorage<P: SchedulingPolicy> {
-    forward: crate::resident_owner_transfer::Forward<ProcessImpl<P>>,
-    inverse: crate::resident_owner_transfer::Inverse<ProcessImpl<P>>,
+pub struct ProcessImplOwnerTransferStorage {
+    forward: crate::resident_owner_transfer::Forward<ProcessImpl>,
+    inverse: crate::resident_owner_transfer::Inverse<ProcessImpl>,
 }
 
 /// Empty inverse buffers kept on the original source worker until target ACK.
 /// This owns no roots, code generation or heap publication authority.
 #[doc(hidden)]
 #[must_use = "source inverse storage must restore its exact flight or retire after ACK"]
-pub struct ProcessImplOwnerRollbackStorage<P: SchedulingPolicy> {
+pub struct ProcessImplOwnerRollbackStorage {
     stateless_vacant: Option<StatelessVacantStorage>,
-    inverse: crate::resident_owner_transfer::Inverse<ProcessImpl<P>>,
+    inverse: crate::resident_owner_transfer::Inverse<ProcessImpl>,
 }
 
 /// Refusal before any complete interpreter reconstruction is consumed.
@@ -8290,7 +8287,7 @@ pub enum ProcessImplOwnerRestoreRejection {
     Holder(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection),
 }
 
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     /// Admit every forward and source-local inverse buffer without consumption.
     ///
     /// The scheduler seals its complete original inventory while this unchanged
@@ -8307,7 +8304,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<
-        ProcessImplOwnerTransferStorage<P>,
+        ProcessImplOwnerTransferStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
         let (forward, inverse) =
@@ -8326,11 +8323,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn into_prepared_owner_transfer(
         mut self,
-        storage: ProcessImplOwnerTransferStorage<P>,
-    ) -> (
-        ProcessImplOwnerTransfer<P>,
-        ProcessImplOwnerRollbackStorage<P>,
-    ) {
+        storage: ProcessImplOwnerTransferStorage,
+    ) -> (ProcessImplOwnerTransfer, ProcessImplOwnerRollbackStorage) {
         let ProcessImplOwnerTransferStorage {
             mut forward,
             inverse,
@@ -8354,7 +8348,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-impl<P: SchedulingPolicy> ProcessImplOwnerTransfer<P> {
+impl ProcessImplOwnerTransfer {
     /// Restore the complete interpreter into its installed original heap.
     ///
     /// The upper scheduler joins this whole carrier, the original complete
@@ -8376,7 +8370,7 @@ impl<P: SchedulingPolicy> ProcessImplOwnerTransfer<P> {
         lease: &dreamvm_term::SchedulerTermLease,
         receipt: dreamvm_gc::ProcessHeapOwnerInstallReceipt,
     ) -> Result<
-        ProcessImpl<P>,
+        ProcessImpl,
         (
             ProcessImplOwnerRestoreRejection,
             Self,
@@ -8391,7 +8385,7 @@ impl<P: SchedulingPolicy> ProcessImplOwnerTransfer<P> {
             ));
         }
         let inverse =
-            match <ProcessImpl<P> as crate::resident_owner_transfer::Custody>::prepare_restore(
+            match <ProcessImpl as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &self.state,
                 scope,
                 lease,
@@ -8405,9 +8399,8 @@ impl<P: SchedulingPolicy> ProcessImplOwnerTransfer<P> {
                     ));
                 }
             };
-        let state = <ProcessImpl<P> as crate::resident_owner_transfer::Custody>::restore(
-            self.state, inverse,
-        );
+        let state =
+            <ProcessImpl as crate::resident_owner_transfer::Custody>::restore(self.state, inverse);
         drop(receipt);
         Ok(state)
     }
@@ -8430,14 +8423,14 @@ impl<P: SchedulingPolicy> ProcessImplOwnerTransfer<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
         receipt: dreamvm_gc::ProcessHeapOwnerInstallReceipt,
-        storage: ProcessImplOwnerRollbackStorage<P>,
+        storage: ProcessImplOwnerRollbackStorage,
     ) -> Result<
-        ProcessImpl<P>,
+        ProcessImpl,
         (
             ProcessImplOwnerRestoreRejection,
             Self,
             dreamvm_gc::ProcessHeapOwnerInstallReceipt,
-            ProcessImplOwnerRollbackStorage<P>,
+            ProcessImplOwnerRollbackStorage,
         ),
     > {
         if let Err(rejection) = receipt.validate(scope, lease) {
@@ -8449,7 +8442,7 @@ impl<P: SchedulingPolicy> ProcessImplOwnerTransfer<P> {
             ));
         }
         if let Err(rejection) =
-            <ProcessImpl<P> as crate::resident_owner_transfer::Custody>::validate_restore(
+            <ProcessImpl as crate::resident_owner_transfer::Custody>::validate_restore(
                 &self.state,
                 scope,
                 lease,
@@ -8462,7 +8455,7 @@ impl<P: SchedulingPolicy> ProcessImplOwnerTransfer<P> {
                 storage,
             ));
         }
-        let mut state = <ProcessImpl<P> as crate::resident_owner_transfer::Custody>::restore(
+        let mut state = <ProcessImpl as crate::resident_owner_transfer::Custody>::restore(
             self.state,
             storage.inverse,
         );

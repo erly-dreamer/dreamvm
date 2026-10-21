@@ -73,8 +73,8 @@ baseline. Fitting canonical Small arithmetic can complete directly without
 constructing a result graph. Unsupported operands and retained operations
 keep their original accounted dispatch path.
 
-This is the default model. A custom scheduling policy can supply a different
-`CostModel`, and BIF costs are scaled by that policy's explicit multiplier.
+`StandardCost` defines instruction costs, and `LatencyPolicy` scales BIF costs
+by its compile-time multiplier.
 The separate instruction-count slot cap bounds call-free execution without
 adding process-visible reductions.
 

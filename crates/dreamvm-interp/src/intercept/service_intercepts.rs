@@ -338,8 +338,8 @@ pub(crate) fn resolve_hibernate3(
 /// The heap full-sweep + shrink is not done here. The heap lives on the
 /// scheduler's `Process`, so this returns the complete typed continuation the
 /// scheduler uses to derive the live X-register prefix.
-pub(crate) fn do_hibernate3<P: SchedulingPolicy>(
-    process: &mut ProcessImpl<P>,
+pub(crate) fn do_hibernate3(
+    process: &mut ProcessImpl,
     cur_module: &mut ActiveExecutionModule,
     entry_ip: usize,
     target_mod: Arc<ActivatedExecutionModule>,
@@ -402,8 +402,8 @@ pub(crate) fn do_hibernate3<P: SchedulingPolicy>(
 }
 
 /// Prepare `erlang:hibernate/0` under the exact current process heap.
-pub(crate) fn do_hibernate0<P: SchedulingPolicy>(
-    process: &mut ProcessImpl<P>,
+pub(crate) fn do_hibernate0(
+    process: &mut ProcessImpl,
     terms: &dreamvm_process::ProcessTermContext<'_>,
     ok: &AtomIndex,
     resume_ip: usize,
@@ -1216,7 +1216,7 @@ pub(crate) fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arit
 }
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// Project canonical launch arguments in the original boot init relay, or
     /// directly for a host without that owner. Public queries otherwise use
     /// the loaded OTP wrapper and its original request/reply mailbox protocol.
@@ -3186,8 +3186,8 @@ pub struct ProcessCodeScan {
 }
 
 /// Scan a process for old-code frames and report the work charged by OTP.
-pub fn scan_process_code<P: SchedulingPolicy>(
-    process: &ProcessImpl<P>,
+pub fn scan_process_code(
+    process: &ProcessImpl,
     current_ip_matches_old: bool,
     old: &dreamvm_code_server::OldCodeScanIdentity,
 ) -> ProcessCodeScan {

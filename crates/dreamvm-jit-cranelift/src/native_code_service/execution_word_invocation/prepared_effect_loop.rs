@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use dreamvm_interp::{
-    LatencyPolicy, NativePreparedCountersAddScope, NativePreparedEffectLoopCalloutKind,
+    NativePreparedCountersAddScope, NativePreparedEffectLoopCalloutKind,
     NativePreparedEffectLoopCalloutOutcome, NativePreparedEffectLoopEntryReceipt,
     NativePreparedEffectLoopLoan, NativePreparedEffectLoopSourceReceipt,
 };
@@ -236,14 +236,7 @@ fn finish_entry(
 }
 
 struct CalloutContext<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand> {
-    loan: &'call mut NativePreparedEffectLoopLoan<
-        'scope,
-        'loan,
-        'dispatch,
-        'heap,
-        'plan,
-        LatencyPolicy,
-    >,
+    loan: &'call mut NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan>,
     effect_scope: &'call mut NativePreparedCountersAddScope<'brand>,
     source: dreamvm_ir::BeamSourceIdentity,
     entry_ip: usize,
@@ -258,14 +251,7 @@ struct CalloutContext<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand> {
 pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
     text: Option<&crate::safe_artifact_loader::TextArtifact>,
     plan: &'plan PreparedEffectLoopPlan,
-    loan: &'borrow mut NativePreparedEffectLoopLoan<
-        'scope,
-        'loan,
-        'dispatch,
-        'heap,
-        'plan,
-        LatencyPolicy,
-    >,
+    loan: &'borrow mut NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan>,
     effect_scope: &'borrow mut NativePreparedCountersAddScope<'brand>,
     code_epoch: &AtomicU64,
     trace_generation: &AtomicU64,

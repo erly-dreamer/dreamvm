@@ -28,7 +28,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// prefix has been forwarded.
     pub(crate) fn drive_running_selected_inet_control(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &dreamvm_port::PortTable,
         mut pending: crate::task::PendingResidentInetControl,
@@ -264,7 +264,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn build_running_selected_port_control<'table>(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::ResidentPortSettlementRequest,
         port_table: &'table mut dreamvm_port::PortTable,
@@ -429,7 +429,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Build a private inet control reply that requires no host effect.
     fn build_running_selected_inet_control_reply(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         reply: SelectedInetControlReply,
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
@@ -454,7 +454,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// read has ended, while retaining the running process's sole inventory.
     fn decode_running_selected_port_command(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::ResidentPortSettlementRequest,
         data_argument: usize,
@@ -527,7 +527,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// refusal, so the caller can return OTP's raw sentinel atom in order.
     fn decode_running_selected_port_argument<T>(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::ResidentPortSettlementRequest,
         argument: usize,
@@ -574,7 +574,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn finish_running_selected_port_error(
         &self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending_request: &mut PendingSelectedPortRequest,
         reason: &'static str,
@@ -642,7 +642,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     #[cfg(feature = "beam")]
     pub(crate) fn settle_running_primitive_port_connect(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         table: &mut dreamvm_port::PortTable,
         mut pending: crate::primitive_port_connect::PendingResidentPrimitivePortConnect,
@@ -812,7 +812,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Error atoms are values; raised failures retain the selected rich frame.
     fn settle_running_bang_port_home(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         table: &mut dreamvm_port::PortTable,
         mut pending: crate::port_home_operation::PendingResidentPortHome,
@@ -997,7 +997,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn settle_running_port_home(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         table: &mut dreamvm_port::PortTable,
         mut pending: crate::port_home_operation::PendingResidentPortHome,
@@ -1099,7 +1099,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let outcome = (|| -> Result<(Terminal, bool), Failure> {
             let request = pending.request.as_ref().ok_or(Failure::StaleRequest)?;
             let atom_table = self.context.state.atom_table();
-            let fixed_atom = |task: &mut crate::Task<crate::LatencyPolicy>,
+            let fixed_atom = |task: &mut crate::Task,
                               scope: &mut dreamvm_gc::ProcessTermScope<'_>,
                               atom: &str| {
                 let atom = atom_table
@@ -1538,7 +1538,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn settle_running_classic_birth_failure(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut pending: crate::task::PendingResidentClassicBirth,
     ) -> RunningResidentMaterialization<
@@ -1650,7 +1650,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Retry retains the same call, pending seat, host result and admission.
     pub(crate) fn settle_running_classic_birth(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         table: &mut dreamvm_port::PortTable,
         mut pending: crate::task::PendingResidentClassicBirth,
@@ -1983,7 +1983,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     pub(crate) fn settle_running_direct_port_call(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         handle: Option<&tokio::runtime::Handle>,
@@ -5183,7 +5183,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The close receipt borrows the sole table until its allocation-free commit.
     pub(crate) fn settle_running_selected_direct_port_exit(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
@@ -5362,7 +5362,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn settle_running_classic_datagram(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut pending: crate::classic_datagram::PendingResidentClassicDatagram,
     ) -> RunningResidentMaterialization<
@@ -5498,7 +5498,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     )]
     fn settle_running_selected_port_exit_effect(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         request: dreamvm_interp::ResidentPortSettlementRequest,

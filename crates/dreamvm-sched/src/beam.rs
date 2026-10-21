@@ -4660,7 +4660,7 @@ impl Scheduler {
     /// Frames carry a return IP and, for a cross-module call, the module that
     /// owns it; an intra-module frame inherits the module of the nearest frame
     /// below it, which is how the dispatch loop itself resolves a `Return`.
-    fn render_caller_frames(task: &crate::task::Task<LatencyPolicy>) -> String {
+    fn render_caller_frames(task: &crate::task::Task) -> String {
         /// Enough frames to identify the request a generic server is serving
         /// without letting a deep recursion bury the rest of the snapshot.
         const MAX_FRAMES: usize = 8;
@@ -7340,7 +7340,7 @@ impl Scheduler {
         // from `Process::initial_call`, `Process::reductions`, and the heap lens).
         //
         // `current_function` is derived from the resident's BEAM Task: each
-        // process that has an active `Task<P>` carries a `ProcessImpl` with the
+        // process that has an active `Task` carries a `ProcessImpl` with the
         // live program counter (`ip`) and the current module (`dispatch_module`).
         // `DreamModule::function_at_ip` maps the ip back to the `FunctionIr`
         // whose body contains it -- the same lookup used by the stacktrace path.
@@ -10517,7 +10517,7 @@ mod tests {
             .stack_size(crate::BEAM_INTERP_STACK_SIZE)
             .spawn(|| {
                 fn first_x(
-                    interp: &mut dreamvm_interp::ProcessImpl<LatencyPolicy>,
+                    interp: &mut dreamvm_interp::ProcessImpl,
                 ) -> dreamvm_term::ExecutionWord {
                     let mut first = None;
                     interp.visit_execution_roots_mut(
@@ -10671,7 +10671,7 @@ mod tests {
             .stack_size(crate::BEAM_INTERP_STACK_SIZE)
             .spawn(|| {
                 fn first_x(
-                    interp: &mut dreamvm_interp::ProcessImpl<LatencyPolicy>,
+                    interp: &mut dreamvm_interp::ProcessImpl,
                 ) -> dreamvm_term::ExecutionWord {
                     let mut first = None;
                     interp.visit_execution_roots_mut(
@@ -12589,7 +12589,6 @@ mod tests {
     // `> SLOT_BUDGET` would have failed under the old clamp.
     #[test]
     fn boundary_op_overshoot_is_counted_in_reductions_r4() {
-        use dreamvm_interp::SchedulingPolicy;
 
         let atom_table = AtomTable::default();
         let (module, loop_fn) = heavy_bif_loop_module(&atom_table, "overshooter");
@@ -12635,7 +12634,6 @@ mod tests {
 
     #[test]
     fn vm_reductions_track_workload_and_are_isolated_across_recreation() {
-        use dreamvm_interp::SchedulingPolicy;
 
         let atom_table_a = AtomTable::default();
         let (light_module, light_fn) = trivial_module(&atom_table_a, "light_vm", 1);

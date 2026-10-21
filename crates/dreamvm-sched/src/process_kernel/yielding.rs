@@ -20,7 +20,7 @@ pub(crate) enum RunningYieldingSlice {
 #[cfg(feature = "beam")]
 pub(crate) struct RunningMailboxResumeDestination<'resume, 'scope> {
     pub(crate) resident: &'resume mut ActiveBeamKernelResidentScope<'scope>,
-    pub(crate) task: &'resume mut crate::Task<crate::LatencyPolicy>,
+    pub(crate) task: &'resume mut crate::Task,
     pub(crate) heap_scope: &'resume mut dreamvm_gc::ProcessTermScope<'scope>,
     pub(crate) generation: core::num::NonZeroU64,
 }
@@ -100,7 +100,7 @@ impl dreamvm_error::ResumeRecipe for TraceAdmissionReadyRecipe {
 #[cfg(feature = "beam")]
 pub(crate) struct RunningYieldingResumeDestination<'resume, 'scope> {
     pub(crate) resident: &'resume mut ActiveBeamKernelResidentScope<'scope>,
-    pub(crate) task: &'resume mut crate::Task<crate::LatencyPolicy>,
+    pub(crate) task: &'resume mut crate::Task,
     pub(crate) heap_scope: &'resume mut dreamvm_gc::ProcessTermScope<'scope>,
     pub(crate) environment: &'resume crate::Environment,
 }
@@ -121,7 +121,7 @@ pub(crate) enum RunningYieldingSemanticPairRootFailure {
 impl RunningYieldingSemanticPairAccess<'_, '_, '_> {
     fn advance(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        task: &mut crate::Task,
         resident: &mut ActiveBeamKernelResidentScope<'_>,
         left: dreamvm_error::YieldingRootId,
         right: dreamvm_error::YieldingRootId,
@@ -919,7 +919,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
 
 #[cfg(feature = "beam")]
 pub(crate) fn drive_running_yielding_semantic_pair(
-    task: &mut crate::Task<crate::LatencyPolicy>,
+    task: &mut crate::Task,
     resident: &mut ActiveBeamKernelResidentScope<'_>,
     access: &mut RunningYieldingSemanticPairAccess<'_, '_, '_>,
     left: dreamvm_error::YieldingRootId,

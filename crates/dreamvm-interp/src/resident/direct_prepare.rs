@@ -4,7 +4,7 @@ use crate::*;
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
-impl<P: SchedulingPolicy> ProcessImpl<P> {
+impl ProcessImpl {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_direct_process_bif_call(
         &mut self,

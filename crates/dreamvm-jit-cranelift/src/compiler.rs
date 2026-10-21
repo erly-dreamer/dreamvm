@@ -76,7 +76,7 @@ use dreamvm_native_code::{
 use dreamvm_bif_erlang::BifTable;
 #[cfg(feature = "test-observability")]
 use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_interp::{CostModel, StandardCost};
+use dreamvm_interp::StandardCost;
 #[cfg(feature = "test-observability")]
 use dreamvm_ir::CompilerExecutionIr;
 use dreamvm_ir::{

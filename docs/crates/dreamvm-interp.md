@@ -799,9 +799,9 @@ Publication checks the session again under the trace registry lock; a destroyed
 session raises the OTP `session` cause instead of writing into the default
 session. This operation-specific backing does not widen the idle process carrier.
 
-`Process` is the ordinary `LatencyPolicy` specialization. The scheduler keeps
-process ownership outside this crate and lends the interpreter the tables and
-services required for the current slot.
+`Process` aliases `ProcessImpl`, which uses `LatencyPolicy` directly. The
+scheduler keeps process ownership outside this crate and lends the interpreter
+the tables and services required for the current slot.
 
 The current module must be saved together with an instruction offset whenever
 a process parks. An offset has meaning only within the module that issued the
@@ -1715,9 +1715,9 @@ object; any other operand or a capacity miss takes the request path.
 
 ## Scheduling and reductions
 
-`SchedulingPolicy` supplies compile-time cost and yield behavior. The normal
-`LatencyPolicy` starts a slot with 4,000 reductions and yields at a call
-boundary once the budget is exhausted. The original instruction-cost receipt
+`LatencyPolicy` supplies compile-time cost and yield behavior: a slot starts
+with 4,000 reductions and yields at a call boundary once the budget is
+exhausted. The original instruction-cost receipt
 selects canonical light-BIF ingress before that boundary: direct calls pay one
 entry, while external-fun, variable-apply and saved-call exports do not. The
 same registered descriptor, or exact native send intercept, selects this policy;
@@ -2867,9 +2867,6 @@ interpreter is adapting the owning subsystem to live process state.
   BIFs use the continuation path and are bounded by memory, as on C BEAM. A
   full continuation trampoline is needed to remove the residual native-stack
   bound.
-- `SchedulingPolicy` has one production specialization, while `GcStrategy` is
-  still a marker. The generic surface should be simplified or justified by a
-  second real scheduler policy rather than expanded speculatively.
 - The main implementation file is large because several control-flow families
   share live process state. Further extraction needs an ownership seam and
   regression coverage; moving match arms into arbitrary files would only hide
