@@ -4681,7 +4681,7 @@ mod tests {
         let run = |native: bool, acc: Term| {
             let mut bifs = BifTable::new();
             bifs.extend_process_bif_resolver();
-            let caller = lowered_fixture_module("jit_callext_a", &bifs);
+            let caller = lowered_fixture_module("jit_machine_child", &bifs);
             let callee = lowered_fixture_module("jit_callext_b", &bifs);
             let BeamSourceIdentity::RawBeam(source) = caller.metadata.source_identity else {
                 panic!("committed source");
@@ -4716,7 +4716,7 @@ mod tests {
                     execution_word_invocation::build_selected((*plan).clone());
                 let owner = service.upgrade().unwrap();
                 for (module, name, purpose) in [
-                    (&caller, "run", IntegerEntryPurpose::Nomination),
+                    (&caller, "scalar_run", IntegerEntryPurpose::Nomination),
                     (&callee, "add", IntegerEntryPurpose::MachineChild),
                 ] {
                     let entry = module
@@ -4751,7 +4751,7 @@ mod tests {
             };
             scheduler.activate_portable_module(callee).unwrap();
             let activated = scheduler.activate_portable_module(caller).unwrap();
-            let function = scheduler.atom_table().intern("entry").unwrap();
+            let function = scheduler.atom_table().intern("scalar_entry").unwrap();
             let entry = scheduler
                 .prepare_selected_direct_entry(function, &[acc])
                 .unwrap();

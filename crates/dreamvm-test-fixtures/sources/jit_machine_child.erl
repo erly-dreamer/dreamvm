@@ -1,7 +1,7 @@
 %% Keep the original opaque term in the caller Y bank across the sole
 %% external call. The child has only local recursion and returns that term.
 -module(jit_machine_child).
--export([hold/2, run/2]).
+-export([hold/2, run/2, scalar_entry/1, scalar_run/2]).
 
 hold(N, T) ->
     _ = rec_hold:hold(N, T),
@@ -17,3 +17,10 @@ run(N, T) ->
 
 burn(0) -> ok;
 burn(N) -> burn(N - 1).
+
+%% A local incoming call admits the integer caller before its external call.
+scalar_entry(Acc) -> scalar_run(1, Acc).
+
+scalar_run(0, Acc) -> Acc;
+scalar_run(N, Acc) when is_integer(N), N > 0 ->
+    scalar_run(N - 1, jit_callext_b:add(Acc, N)).
