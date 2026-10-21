@@ -1970,13 +1970,13 @@ fn execute(
     }
     let private_deopt = status == 4 && private_resume;
     if status == 4 {
-        // A valid Refused exit is reached before the body writes X, Y or a
-        // parent row. The generated return dispatcher also has a defensive
-        // unmatched-coordinate edge after a parent pop. The host verifies
-        // every active coordinate on first entry and each machine exit; a
-        // same-loan quiet refill preserves that proof. That edge changes the
-        // scalar parent count if reached, so this unchanged check rejects it
-        // as a protocol incident. No per-entry parent snapshot is needed.
+        #[cfg(feature = "integer-machine-child-jit")]
+        if scratch.metadata[2] == u64::MAX {
+            return Err(());
+        }
+        // Ordinary input refusal leaves all original words and scalars
+        // unchanged. Candidate late defensive failures carry the impossible
+        // source marker above and cannot become interpreter fallback.
         let unchanged = loan
             .with_integer_bank(|bank| bank.x == original_x && bank.y == original_y)
             .map_err(|_| ())?

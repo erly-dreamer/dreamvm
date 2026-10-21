@@ -449,37 +449,40 @@ fn publication_writes(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTre
             }
         }
     }
-    // Refusal publishes only scalar diagnostics. It cannot authorize term
-    // writes or a resumable state, including after an unmatched parent pop.
-    for ((recorded, inst), offset) in draft.refusal.scalar_stores.into_iter().zip([0, 8, 16, 24]) {
-        let InstructionData::Store {
-            opcode: Opcode::Store,
-            args,
-            offset: actual,
-            ..
-        } = function.dfg.insts[inst]
-        else {
-            return None;
-        };
-        if recorded != offset
-            || i32::from(actual) != offset
-            || function.layout.inst_block(inst) != Some(draft.refusal.block)
-            || !same(function, args[1], params[4])
-            || !writes.insert(inst)
-        {
-            return None;
-        }
-        let original = match offset {
-            0 => params[5],
-            8 => params[6],
-            16 => params[8],
-            _ => params[9],
-        };
-        if !same(function, args[0], original)
-            && !(matches!(offset, 0 | 24)
-                && matches!(function.dfg.value_def(function.dfg.resolve_aliases(args[0])), ValueDef::Param(block, _) if block == draft.refusal.block))
-        {
-            return None;
+    // Both receipts have exact original scalar provenance. The defensive
+    // marker is never a resumable source or an unchanged-input refusal.
+    for (refusal, defensive) in [(&draft.refusal, false), (&draft.defensive_refusal, true)] {
+        for ((recorded, inst), offset) in refusal.scalar_stores.into_iter().zip([0, 8, 16, 24]) {
+            let InstructionData::Store {
+                opcode: Opcode::Store,
+                args,
+                offset: actual,
+                ..
+            } = function.dfg.insts[inst]
+            else {
+                return None;
+            };
+            if recorded != offset
+                || i32::from(actual) != offset
+                || function.layout.inst_block(inst) != Some(refusal.block)
+                || !same(function, args[1], params[4])
+                || !writes.insert(inst)
+            {
+                return None;
+            }
+            let original = match offset {
+                0 => params[5],
+                8 => params[6],
+                16 => params[8],
+                _ => params[9],
+            };
+            if defensive && offset == 16 {
+                if constant(function, args[0]) != Some(u64::MAX) {
+                    return None;
+                }
+            } else if !same(function, args[0], original) {
+                return None;
+            }
         }
     }
     for parent in &draft.parents {
@@ -791,6 +794,40 @@ pub(crate) fn verify_body(
         return None;
     }
     returns.insert(refused);
+    let defensive = function.layout.last_inst(draft.defensive_refusal.block)?;
+    if function.dfg.insts[defensive].opcode() != Opcode::Return
+        || function.dfg.inst_args(defensive).len() != 1
+        || constant(function, function.dfg.inst_args(defensive)[0]) != Some(4)
+    {
+        return None;
+    }
+    returns.insert(defensive);
+    // No executed debit, call or non-refusal publication may flow into the
+    // ordinary input-eligibility refusal. Late failures use the marker block.
+    let cfg = ControlFlowGraph::with_function(function);
+    let mut pending = Vec::new();
+    for index in 0..function.dfg.num_insts() {
+        let inst = Inst::from_u32(u32::try_from(index).ok()?);
+        let op = function.dfg.insts[inst].opcode();
+        if op.can_store()
+            || op.is_call()
+            || draft.debits.iter().any(|debit| debit.instruction == inst)
+        {
+            let block = function.layout.inst_block(inst)?;
+            if block != draft.refusal.block && block != draft.defensive_refusal.block {
+                pending.push(block);
+            }
+        }
+    }
+    let mut visited = BTreeSet::new();
+    while let Some(block) = pending.pop() {
+        if block == draft.refusal.block {
+            return None;
+        }
+        if visited.insert(block) {
+            pending.extend(cfg.succ_iter(block));
+        }
+    }
     let mut child_memory = None;
     match (expected, call) {
         (None, None) => {}
@@ -822,6 +859,9 @@ fn verify_call(
     arity: u32,
     call: Inst,
 ) -> Option<(Inst, ChildMemory)> {
+    // Detached instructions are part of the inventory, but have no CFG
+    // position on which a dominance query can operate.
+    function.layout.inst_block(call)?;
     let cfg = ControlFlowGraph::with_function(function);
     let dom = DominatorTree::with_function(function, &cfg);
     if !dom.dominates(function.layout.blocks().next()?, call, &function.layout) {
@@ -1603,8 +1643,8 @@ fn verify_entry_memory(
             let Some(previous) = definition(function, args[1]) else {
                 return false;
             };
-            matches!(function.dfg.insts[previous], InstructionData::Binary { opcode: Opcode::Iadd, args }
-                if same(function, args[0], align) && constant(function, args[1]) == Some(u64::MAX))
+            matches!(function.dfg.insts[previous], InstructionData::BinaryImm64 { opcode: Opcode::IaddImm, arg, imm }
+                if same(function, arg, align) && i64::from(imm) == -1)
         });
         if !power_of_two {
             return None;
@@ -1911,6 +1951,39 @@ mod tests {
                 "refusal mutation {mutation}"
             );
         }
+    }
+
+    #[test]
+    fn late_refusal_cannot_rejoin_unchanged_input_fallback() {
+        let (mut draft, identity) = draft("fib", "fib");
+        assert!(verify_body(&draft, identity).is_some());
+        let function = &mut draft.context.func;
+        let jump = function
+            .layout
+            .blocks()
+            .flat_map(|block| function.layout.block_insts(block))
+            .find(|inst| {
+                matches!(function.dfg.insts[*inst], InstructionData::Jump { destination, .. }
+                if destination.block(&function.dfg.value_lists) == draft.defensive_refusal.block)
+            })
+            .unwrap();
+        let replacement = FuncCursor::new(function)
+            .at_inst(jump)
+            .ins()
+            .jump(draft.refusal.block, &[]);
+        function.layout.remove_inst(jump);
+        assert!(function.layout.inst_block(replacement).is_some());
+        assert!(verify_body(&draft, identity).is_none());
+    }
+
+    #[test]
+    fn refusal_cannot_substitute_an_unqualified_phi() {
+        let (mut draft, identity) = draft("fib", "fib");
+        assert!(verify_body(&draft, identity).is_some());
+        let function = &mut draft.context.func;
+        let phi = function.dfg.append_block_param(draft.refusal.block, I64);
+        function.dfg.inst_args_mut(draft.refusal.scalar_stores[0].1)[0] = phi;
+        assert!(verify_body(&draft, identity).is_none());
     }
 
     #[test]

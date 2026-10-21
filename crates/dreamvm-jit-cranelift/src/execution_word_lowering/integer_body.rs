@@ -153,6 +153,8 @@ pub(crate) struct IntegerBodyDraft {
     pub(crate) initialization: Vec<IntegerRecursionInitialization>,
     pub(crate) debits: Vec<IntegerBodyDebit>,
     pub(crate) refusal: IntegerBodyRefusal,
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(crate) defensive_refusal: IntegerBodyRefusal,
     pub(crate) parent_record_bytes: i64,
     pub(crate) max_parent_records: i64,
     pub(crate) running_x_words: u32,
@@ -851,6 +853,10 @@ pub(crate) fn lower_integer_body(
     let fresh = builder.create_block();
     let resume_dispatch = builder.create_block();
     let refused = builder.create_block();
+    #[cfg(feature = "integer-machine-child-jit")]
+    let defensive_refused = builder.create_block();
+    #[cfg(not(feature = "integer-machine-child-jit"))]
+    let defensive_refused = refused;
     let return_dispatch = builder.create_block();
     builder.append_block_param(return_dispatch, I64);
     let blocks: BTreeMap<_, _> = sites
@@ -1494,7 +1500,9 @@ pub(crate) fn lower_integer_body(
                             .ins()
                             .icmp(IntCC::UnsignedLessThan, count, inputs.capacity);
                     let accepted = builder.create_block();
-                    builder.ins().brif(bounded, accepted, &[], refused, &[]);
+                    builder
+                        .ins()
+                        .brif(bounded, accepted, &[], defensive_refused, &[]);
                     builder.switch_to_block(accepted);
                 }
                 builder.def_var(variables.parent_count, count);
@@ -1568,12 +1576,41 @@ pub(crate) fn lower_integer_body(
         });
         builder.switch_to_block(next);
     }
-    builder.ins().jump(refused, &[]);
+    builder.ins().jump(defensive_refused, &[]);
+    #[cfg(feature = "integer-machine-child-jit")]
+    let defensive_refusal = {
+        builder.switch_to_block(defensive_refused);
+        let marker = builder.ins().iconst(I64, -1);
+        let scalar_stores = [
+            (reductions, METADATA_REDUCTIONS),
+            (observed, METADATA_INTERRUPT),
+            (marker, METADATA_SOURCE),
+            (parent_count, METADATA_PARENT_COUNT),
+        ]
+        .map(|(value, offset)| {
+            (
+                offset,
+                builder
+                    .ins()
+                    .store(MemFlagsData::new(), value, metadata, offset),
+            )
+        });
+        let status = builder.ins().iconst(I32, IntegerBodyExit::Refused as i64);
+        builder.ins().return_(&[status]);
+        IntegerBodyRefusal {
+            block: defensive_refused,
+            scalar_stores,
+        }
+    };
     builder.switch_to_block(refused);
     // Refusal does not overwrite input words. Its scalar receipt cannot stand
     // in for reconstruction of an activation or a runtime lifetime authority.
+    #[cfg(not(feature = "integer-machine-child-jit"))]
     let remaining = builder.use_var(variables.reductions);
+    #[cfg(not(feature = "integer-machine-child-jit"))]
     let count = builder.use_var(variables.parent_count);
+    #[cfg(feature = "integer-machine-child-jit")]
+    let (remaining, count) = (reductions, parent_count);
     let refusal_fields = [
         (remaining, METADATA_REDUCTIONS),
         (inputs.observed, METADATA_INTERRUPT),
@@ -1624,6 +1661,8 @@ pub(crate) fn lower_integer_body(
         execution: executions,
         initialization: initializations,
         debits,
+        #[cfg(feature = "integer-machine-child-jit")]
+        defensive_refusal,
         refusal: IntegerBodyRefusal {
             block: refused,
             scalar_stores: refusal_stores,
@@ -2541,6 +2580,8 @@ mod tests {
             }
         }
         exit_blocks.insert(draft.refusal.block);
+        #[cfg(feature = "integer-machine-child-jit")]
+        exit_blocks.insert(draft.defensive_refusal.block);
         for block in function.layout.blocks() {
             if function
                 .layout
