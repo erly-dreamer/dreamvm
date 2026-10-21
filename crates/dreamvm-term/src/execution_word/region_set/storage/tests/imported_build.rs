@@ -8001,7 +8001,19 @@ fn assert_raw_large_map_key_routes_include_actual_opaque_store_children(count: u
             let mut nested = 0;
             assert_eq!(
                 term.visit_map_entries(|key, _| {
-                    if key.visit_map_entries(|_, _| true).unwrap() == Some(40) {
+                    let mut copied_keys = 0_u64;
+                    if key
+                        .visit_map_entries(|nested_key, nested_value| {
+                            let item = nested_key.as_small().unwrap();
+                            assert!((0..40).contains(&item));
+                            assert_eq!(nested_value.as_small(), Some(item * 10));
+                            copied_keys |= 1_u64 << item;
+                            true
+                        })
+                        .unwrap()
+                        == Some(40)
+                    {
+                        assert_eq!(copied_keys, (1_u64 << 40) - 1);
                         nested += 1;
                     }
                     true
