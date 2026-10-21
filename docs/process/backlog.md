@@ -533,15 +533,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   behavior. The current real-BEAM time-offset monitor differential already
   covers two tagged monitors on one observer; its existence is not unfinished
   infrastructure. Requalify affected clock behavior when its contract changes.
-
-- **Gleam ecosystem suites still need anchored coverage.** The locked Gleam
-  build-project fixture runs stdlib list transformations and Unicode/string
-  FFI on DREAM and pinned OTP. A real `gleam_otp` counter actor also covers
-  one-for-one restart, subject calls, selective monitor receives and supervisor
-  shutdown. These bounded consumers do not replace anchored package suites or
-  establish complete API coverage. Extend corpus acquisition through the
-  existing package locks and runner. See
-  `docs/plans/conformance-corpus-breadth.md`.
 - **Crypto `notsup` audit.** Check every intentional absence against the
   pinned OTP build. X448 is now in the safe-Rust default build (the `x448`
   crate). The optional OpenSSL backend covers SRP, RSA X9.31, DSS, Ed448, and

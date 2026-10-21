@@ -130,6 +130,7 @@ fn run_package_suite(
         &project,
         &elixir,
         engine_label(engine),
+        engine_label(engine),
         &suite.path,
     ) {
         Ok((verdicts, _)) => Ok((SuiteLog::verdicts_only(verdicts), None)),
@@ -226,6 +227,7 @@ fn run_suite(
     }
 
     let erlc = otp.executable("erlc").map_err(|e| e.to_string())?;
+    let app_src = app_src_dir(otp.root(), &suite.path);
     for source in sorted_erl_sources(&work)? {
         // A helper whose `-module` declaration disagrees with its file name is
         // not broken, it is the fixture. `code_SUITE` ships `code_a_test.erl`
@@ -243,9 +245,12 @@ fn run_suite(
         {
             continue;
         }
-        let status = Command::new(&erlc)
-            .arg("-o")
-            .arg(&work)
+        let mut cmd = Command::new(&erlc);
+        cmd.arg("-o").arg(&work);
+        if let Some(ref dir) = app_src {
+            cmd.arg("-I").arg(dir);
+        }
+        let status = cmd
             .arg(&source)
             .current_dir(&work)
             .status()
@@ -870,6 +875,33 @@ fn copy_suite_inputs(
         }
     }
     Ok(shared_sources)
+}
+
+/// When a suite lives under `lib/<app>/test`, find the matching `<otp_root>/lib/<app>-*/src`
+/// directory so generated build headers (like `beam_opcodes.hrl` for compiler suites)
+/// can be resolved by `erlc`.
+fn app_src_dir(otp_root: &Path, suite_path: &str) -> Option<PathBuf> {
+    if !suite_path.starts_with("lib/") {
+        return None;
+    }
+    let app = suite_path.strip_prefix("lib/")?.split('/').next()?;
+    let lib = otp_root.join("lib");
+    let prefix = format!("{app}-");
+    let entries = std::fs::read_dir(&lib).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let matches = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == app || n.starts_with(&prefix));
+        if matches {
+            let src = path.join("src");
+            if src.is_dir() {
+                return Some(src);
+            }
+        }
+    }
+    None
 }
 
 /// The module names `text` references as a qualified call, `module:function`.

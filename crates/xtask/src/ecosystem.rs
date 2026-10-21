@@ -79,6 +79,27 @@ impl Anchor {
                 .ok_or_else(|| format!("{}: no {} entry", path.display(), self.field))?;
             return Ok(self.rule.replace("{version}", &version));
         }
+        if path.file_name().and_then(|f| f.to_str()) == Some("manifest.toml") {
+            let parsed: toml::Value = toml::from_str(&text)
+                .map_err(|error| format!("parsing {}: {error}", path.display()))?;
+            let version = parsed
+                .get("packages")
+                .and_then(toml::Value::as_array)
+                .and_then(|packages| {
+                    packages.iter().find_map(|entry| {
+                        let name = entry.get("name").and_then(toml::Value::as_str)?;
+                        if name == self.field {
+                            entry.get("version").and_then(toml::Value::as_str)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .ok_or_else(|| {
+                    format!("{}: no package {} in packages", path.display(), self.field)
+                })?;
+            return Ok(self.rule.replace("{version}", version));
+        }
         let parsed: toml::Value = toml::from_str(&text)
             .map_err(|error| format!("parsing {}: {error}", path.display()))?;
         let mut cursor = &parsed;
@@ -283,8 +304,33 @@ pub(crate) fn cmd_ecosystem(
             }
             Ok(())
         }
+        Some("cross") => {
+            let selected: Vec<&Package> = match name {
+                Some(wanted) => packages.iter().filter(|p| p.name == wanted).collect(),
+                None => packages.iter().collect(),
+            };
+            if selected.is_empty() {
+                return Err(format!(
+                    "no ecosystem package named {:?}; `cargo xtask ecosystem list` shows them",
+                    name.unwrap_or("")
+                ));
+            }
+            if selected.len() > 1 && selector.is_some() {
+                return Err(
+                    "a selector narrows one package; name the package too, e.g. \
+                     `cargo xtask ecosystem cross rustler test/atom_test.exs`"
+                        .to_owned(),
+                );
+            }
+            for package in selected {
+                cross_package(&root, package, selector)?;
+            }
+            Ok(())
+        }
         Some("refresh") => refresh(&root, &packages),
-        _ => Err("usage: cargo xtask ecosystem <run|list|refresh> [package] [selector]".to_owned()),
+        _ => Err(
+            "usage: cargo xtask ecosystem <run|list|refresh|cross> [package] [selector]".to_owned(),
+        ),
     }
 }
 
@@ -418,7 +464,7 @@ fn list_selectors(root: &Path, package: &Package) -> Result<(), String> {
         .unwrap_or_else(|| checkout.clone());
     let tests = project.join("test");
     let mut found = Vec::new();
-    collect_test_files(&tests, &tests, &mut found);
+    collect_test_files(&tests, &tests, &package.runner, &mut found);
     found.sort();
     if found.is_empty() {
         eprintln!("{}: no test files under {}", package.name, tests.display());
@@ -436,17 +482,18 @@ fn list_selectors(root: &Path, package: &Package) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_test_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+fn collect_test_files(root: &Path, dir: &Path, runner: &str, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let target_ext = if runner == "gleeunit" { "gleam" } else { "exs" };
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
         if path.is_dir() {
-            collect_test_files(root, &path, out);
+            collect_test_files(root, &path, runner, out);
             continue;
         }
-        if path.extension().and_then(|e| e.to_str()) != Some("exs") {
+        if path.extension().and_then(|e| e.to_str()) != Some(target_ext) {
             continue;
         }
         if let Ok(relative) = path.strip_prefix(root) {
@@ -472,6 +519,324 @@ fn run_package(root: &Path, package: &Package, selector: Option<&str>) -> Result
             package.name
         )),
     }
+}
+
+/// Fetch a package and drive the 4-cell crossed-artifact compilation/execution matrix.
+fn cross_package(root: &Path, package: &Package, selector: Option<&str>) -> Result<(), String> {
+    let checkout = crate::upstream_corpus::materialize_repo(
+        root,
+        &package.name,
+        &package.repo,
+        &package.commit,
+        &package.paths,
+    )?;
+    match package.runner.as_str() {
+        "exunit-mix" => cross_exunit_mix(root, package, &checkout, selector),
+        "gleeunit" => cross_gleeunit(root, package, &checkout, selector),
+        other => Err(format!(
+            "package {}: unknown runner {other:?}; add it to `cross_package`",
+            package.name
+        )),
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("creating {}: {e}", to.display()))?;
+    for entry in std::fs::read_dir(from)
+        .map_err(|e| format!("reading {}: {e}", from.display()))?
+        .filter_map(Result::ok)
+    {
+        let path = entry.path();
+        let target = to.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target)
+                .map_err(|e| format!("copying {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn cross_exunit_mix(
+    root: &Path,
+    package: &Package,
+    checkout: &Path,
+    selector: Option<&str>,
+) -> Result<(), String> {
+    let project = package
+        .paths
+        .first()
+        .map(|first| checkout.join(first))
+        .unwrap_or_else(|| checkout.to_path_buf());
+    if !project.join("mix.exs").is_file() {
+        return Err(format!(
+            "package {}: {} has no mix.exs",
+            package.name,
+            project.display()
+        ));
+    }
+    let elixir =
+        dreamvm_test_toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
+    fetch_package_deps(package, &project, &elixir)?;
+
+    // Precompile under both engines
+    compile_package(root, package, &project, &elixir, "cbeam")?;
+    compile_package(root, package, &project, &elixir, "dream")?;
+
+    let cells = [
+        ("cbeam", "cbeam"),
+        ("dream", "dream"),
+        ("cbeam", "dream"),
+        ("dream", "cbeam"),
+    ];
+
+    let mut outcomes: std::collections::BTreeMap<(&str, &str), bool> =
+        std::collections::BTreeMap::new();
+
+    for (compile_engine, run_engine) in cells {
+        eprintln!(
+            "ecosystem cross: {} [compiled by {compile_engine}, run by {run_engine}] ...",
+            package.name
+        );
+        let mut command = if run_engine == "cbeam" {
+            let mut c = Command::new(elixir.executable("mix").map_err(|e| e.to_string())?);
+            c.arg("test");
+            c
+        } else {
+            let mut c = Command::new(crate::corpus::dream_binary(root)?);
+            c.args(["mix", "test"]);
+            c
+        };
+        if compile_engine != run_engine {
+            command.arg("--no-compile");
+        }
+        if let Some(selector) = selector {
+            command.arg(selector);
+        }
+        let output = command
+            .current_dir(&project)
+            .env("MIX_ENV", "test")
+            .env("MIX_BUILD_ROOT", build_root(compile_engine))
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off")
+            .output()
+            .map_err(|error| {
+                format!(
+                    "running {} compiled by {compile_engine} under {run_engine}: {error}",
+                    package.name
+                )
+            })?;
+        let success = output.status.success();
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        if !success {
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            eprintln!(
+                "ecosystem cross: {} [compiled by {compile_engine}, run by {run_engine}] exited {:?}",
+                package.name,
+                output.status.code()
+            );
+        }
+        outcomes.insert((compile_engine, run_engine), success);
+    }
+
+    let cbeam_cbeam = outcomes[&("cbeam", "cbeam")];
+    let dream_dream = outcomes[&("dream", "dream")];
+    let cbeam_dream = outcomes[&("cbeam", "dream")];
+    let dream_cbeam = outcomes[&("dream", "cbeam")];
+
+    let mut mismatches = Vec::new();
+    if cbeam_dream != cbeam_cbeam {
+        mismatches.push(format!(
+            "crossed cell (cbeam -> dream) result ({cbeam_dream}) disagreed with (cbeam -> cbeam) ({cbeam_cbeam})"
+        ));
+    }
+    if dream_cbeam != dream_dream {
+        mismatches.push(format!(
+            "crossed cell (dream -> cbeam) result ({dream_cbeam}) disagreed with (dream -> dream) ({dream_dream})"
+        ));
+    }
+
+    if !mismatches.is_empty() {
+        return Err(format!(
+            "ecosystem cross for {} detected crossed-artifact divergence:\n{}",
+            package.name,
+            mismatches.join("\n")
+        ));
+    }
+
+    Ok(())
+}
+
+fn cross_gleeunit(
+    root: &Path,
+    package: &Package,
+    checkout: &Path,
+    selector: Option<&str>,
+) -> Result<(), String> {
+    let project = package
+        .paths
+        .first()
+        .filter(|first| first.as_str() != ".")
+        .map_or_else(|| checkout.to_path_buf(), |first| checkout.join(first));
+    if !project.join("gleam.toml").is_file() {
+        return Err(format!(
+            "package {}: {} has no gleam.toml",
+            package.name,
+            project.display()
+        ));
+    }
+    let gleam = dreamvm_test_toolchain::gleam_executable().map_err(|e| e.to_string())?;
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().map_err(|e| e.to_string())?;
+
+    let home = project.join(".dream-home");
+    let cache = project.join(".dream-cache");
+    std::fs::create_dir_all(&home).map_err(|e| format!("creating {}: {e}", home.display()))?;
+    std::fs::create_dir_all(&cache).map_err(|e| format!("creating {}: {e}", cache.display()))?;
+
+    let tools = project.join(".dream-tools");
+    let dream = crate::corpus::dream_binary(root)?;
+    let linked = Command::new(&dream)
+        .current_dir(&project)
+        .arg("link")
+        .arg(&tools)
+        .output()
+        .map_err(|e| format!("creating DREAM tool entries: {e}"))?;
+    if !linked.status.success() {
+        return Err(format!(
+            "creating DREAM tool entries failed (exit {:?}):\n{}",
+            linked.status.code(),
+            String::from_utf8_lossy(&linked.stderr)
+        ));
+    }
+
+    let cbeam_path = otp.root().join("bin");
+    let dream_path = tools.clone();
+
+    let build_dir = project.join("build");
+    let cbeam_saved = project.join(".dream-build-cbeam");
+    let dream_saved = project.join(".dream-build-dream");
+
+    for (engine, path, saved) in [
+        ("cbeam", &cbeam_path, &cbeam_saved),
+        ("dream", &dream_path, &dream_saved),
+    ] {
+        let _ = std::fs::remove_dir_all(&build_dir);
+        let output = Command::new(&gleam)
+            .args(["build", "--target", "erlang"])
+            .current_dir(&project)
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("PATH", path)
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off")
+            .output()
+            .map_err(|e| format!("building {} under {engine}: {e}", package.name))?;
+        if !output.status.success() {
+            return Err(format!(
+                "building {} under {engine} failed (exit {:?}):\n{}",
+                package.name,
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let _ = std::fs::remove_dir_all(saved);
+        if build_dir.is_dir() {
+            copy_tree(&build_dir, saved)
+                .map_err(|e| format!("saving build tree for {engine}: {e}"))?;
+        }
+    }
+
+    let cells = [
+        ("cbeam", "cbeam"),
+        ("dream", "dream"),
+        ("cbeam", "dream"),
+        ("dream", "cbeam"),
+    ];
+
+    let mut outcomes: std::collections::BTreeMap<(&str, &str), bool> =
+        std::collections::BTreeMap::new();
+
+    for (compile_engine, run_engine) in cells {
+        eprintln!(
+            "ecosystem cross: {} [compiled by {compile_engine}, run by {run_engine}] ...",
+            package.name
+        );
+        let saved = if compile_engine == "cbeam" {
+            &cbeam_saved
+        } else {
+            &dream_saved
+        };
+        let _ = std::fs::remove_dir_all(&build_dir);
+        if saved.is_dir() {
+            copy_tree(saved, &build_dir)
+                .map_err(|e| format!("restoring build tree for {compile_engine}: {e}"))?;
+        }
+        let run_path = if run_engine == "cbeam" {
+            &cbeam_path
+        } else {
+            &dream_path
+        };
+        let mut command = Command::new(&gleam);
+        command.arg("test");
+        if let Some(selector) = selector {
+            command.arg("--").arg(selector);
+        }
+        let output = command
+            .current_dir(&project)
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("PATH", run_path)
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off")
+            .output()
+            .map_err(|e| {
+                format!(
+                    "running {} compiled by {compile_engine} under {run_engine}: {e}",
+                    package.name
+                )
+            })?;
+        let success = output.status.success();
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        if !success {
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            eprintln!(
+                "ecosystem cross: {} [compiled by {compile_engine}, run by {run_engine}] exited {:?}",
+                package.name,
+                output.status.code()
+            );
+        }
+        outcomes.insert((compile_engine, run_engine), success);
+    }
+
+    let cbeam_cbeam = outcomes[&("cbeam", "cbeam")];
+    let dream_dream = outcomes[&("dream", "dream")];
+    let cbeam_dream = outcomes[&("cbeam", "dream")];
+    let dream_cbeam = outcomes[&("dream", "cbeam")];
+
+    let mut mismatches = Vec::new();
+    if cbeam_dream != cbeam_cbeam {
+        mismatches.push(format!(
+            "crossed cell (cbeam -> dream) result ({cbeam_dream}) disagreed with (cbeam -> cbeam) ({cbeam_cbeam})"
+        ));
+    }
+    if dream_cbeam != dream_dream {
+        mismatches.push(format!(
+            "crossed cell (dream -> cbeam) result ({dream_cbeam}) disagreed with (dream -> dream) ({dream_dream})"
+        ));
+    }
+
+    if !mismatches.is_empty() {
+        return Err(format!(
+            "ecosystem cross for {} detected crossed-artifact divergence:\n{}",
+            package.name,
+            mismatches.join("\n")
+        ));
+    }
+
+    Ok(())
 }
 
 /// Drive a Mix project's ExUnit suite on C BEAM and on DREAM.
@@ -567,7 +932,7 @@ fn record_exunit_mix(
         None => {
             let tests = project.join("test");
             let mut found = Vec::new();
-            collect_test_files(&tests, &tests, &mut found);
+            collect_test_files(&tests, &tests, &package.runner, &mut found);
             found.sort();
             // Only `_test.exs`: `test/` also holds helpers, fixtures and
             // support modules that `mix test` never runs on their own.
@@ -698,17 +1063,17 @@ fn module_tags(path: &Path) -> Vec<String> {
 /// -- so a package suite is verified through exactly the harness that recorded
 /// it.
 ///
-/// `engine` both compiles and runs: the first call for an engine compiles the
-/// project into that engine's own `build_root`, and every later one reuses it.
-/// That costs one full compile per engine per checkout and is the point rather
-/// than the price -- compiling a real dependency tree is itself DREAM
-/// behaviour under test, and it is behaviour no `.beam` fixture reaches.
+/// `compile_engine` selects the `build_root` (`_build/cbeam` or `_build/dream`),
+/// while `run_engine` selects the execution binary. Diagonal calls pass
+/// `(engine, engine)`; crossed calls pass `("cbeam", "dream")` or `("dream", "cbeam")`
+/// with `--no-compile`.
 pub(crate) fn run_package_file(
     root: &Path,
     package: &Package,
     project: &Path,
     elixir: &dreamvm_test_toolchain::ElixirInstallation,
-    engine: &str,
+    compile_engine: &str,
+    run_engine: &str,
     file: &str,
 ) -> Result<
     (
@@ -718,7 +1083,7 @@ pub(crate) fn run_package_file(
     String,
 > {
     let started = std::time::Instant::now();
-    let mut command = if engine == "cbeam" {
+    let mut command = if run_engine == "cbeam" {
         let mut c = Command::new(elixir.executable("mix").map_err(|e| e.to_string())?);
         c.arg("test");
         c
@@ -727,6 +1092,9 @@ pub(crate) fn run_package_file(
         c.args(["mix", "test"]);
         c
     };
+    if compile_engine != run_engine {
+        command.arg("--no-compile");
+    }
     for tag in module_tags(&project.join(file)) {
         command.arg("--include").arg(tag);
     }
@@ -735,11 +1103,13 @@ pub(crate) fn run_package_file(
         .arg(file)
         .current_dir(project)
         .env("MIX_ENV", "test")
-        .env("MIX_BUILD_ROOT", build_root(engine))
+        .env("MIX_BUILD_ROOT", build_root(compile_engine))
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off")
         .output()
-        .map_err(|error| format!("running {file} under {engine}: {error}"))?;
+        .map_err(|error| {
+            format!("running {file} compiled by {compile_engine} under {run_engine}: {error}")
+        })?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -748,7 +1118,7 @@ pub(crate) fn run_package_file(
     let parsed = crate::corpus::parse_exunit_trace(&text);
     if parsed.is_empty() {
         return Err(format!(
-            "{file} under {engine} produced no per-test lines:\n{text}"
+            "{file} compiled by {compile_engine} under {run_engine} produced no per-test lines:\n{text}"
         ));
     }
     let _ = package;
@@ -874,8 +1244,9 @@ fn record_one_file(
     elixir: &dreamvm_test_toolchain::ElixirInstallation,
     file: &str,
 ) -> Result<(), String> {
-    let (otp, otp_took) = run_package_file(root, package, project, elixir, "cbeam", file)?;
-    let (dream, dream_took) = run_package_file(root, package, project, elixir, "dream", file)?;
+    let (otp, otp_took) = run_package_file(root, package, project, elixir, "cbeam", "cbeam", file)?;
+    let (dream, dream_took) =
+        run_package_file(root, package, project, elixir, "dream", "dream", file)?;
     let budget = (otp_took.max(dream_took) * 3).max(std::time::Duration::from_secs(120));
     let suite = crate::corpus::SuiteId::new(package.name.clone(), file);
     // Both runs above are `?`, so reaching here means both engines completed:
@@ -928,5 +1299,64 @@ mod tests {
         assert_eq!(mix_lock_version(lock, "phoenix").as_deref(), Some("1.8.9"));
         assert_eq!(mix_lock_version(lock, "plug").as_deref(), Some("1.20.3"));
         assert_eq!(mix_lock_version(lock, "absent"), None);
+    }
+
+    #[test]
+    fn gleam_manifest_anchor_reads_version_from_packages_array() {
+        use super::Anchor;
+        use std::path::Path;
+        let dir = std::env::temp_dir().join(format!("dvm-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("manifest.toml");
+        std::fs::write(
+            &path,
+            r#"packages = [
+  { name = "gleam_otp", version = "1.2.0", build_tools = ["gleam"] },
+  { name = "gleam_stdlib", version = "1.0.5", build_tools = ["gleam"] },
+]
+"#,
+        )
+        .expect("write");
+        let anchor_otp = Anchor {
+            file: path.to_string_lossy().into_owned(),
+            field: "gleam_otp".to_owned(),
+            rule: "v{version}".to_owned(),
+        };
+        let anchor_stdlib = Anchor {
+            file: path.to_string_lossy().into_owned(),
+            field: "gleam_stdlib".to_owned(),
+            rule: "v{version}".to_owned(),
+        };
+        assert_eq!(anchor_otp.expected_tag(Path::new("/")).unwrap(), "v1.2.0");
+        assert_eq!(
+            anchor_stdlib.expected_tag(Path::new("/")).unwrap(),
+            "v1.0.5"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_root_distinguishes_engines() {
+        use super::build_root;
+        assert_eq!(build_root("cbeam"), "_build/cbeam");
+        assert_eq!(build_root("dream"), "_build/dream");
+    }
+
+    #[test]
+    fn collect_test_files_discovers_gleam_tests_for_gleeunit() {
+        use super::collect_test_files;
+        let dir = std::env::temp_dir().join(format!("dvm-gleeunit-tests-{}", std::process::id()));
+        let test_dir = dir.join("test");
+        std::fs::create_dir_all(&test_dir).expect("scratch dir");
+        std::fs::write(test_dir.join("actor_test.gleam"), "").expect("write");
+        std::fs::write(test_dir.join("helper.erl"), "").expect("write");
+        std::fs::write(test_dir.join("exs_test.exs"), "").expect("write");
+        let mut found_gleam = Vec::new();
+        collect_test_files(&dir, &test_dir, "gleeunit", &mut found_gleam);
+        assert_eq!(found_gleam, vec!["test/actor_test.gleam"]);
+        let mut found_exs = Vec::new();
+        collect_test_files(&dir, &test_dir, "exunit-mix", &mut found_exs);
+        assert_eq!(found_exs, vec!["test/exs_test.exs"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

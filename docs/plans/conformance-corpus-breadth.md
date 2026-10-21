@@ -57,9 +57,11 @@ or reference setup changes. Do not rebuild the executable beneath a run.
   DREAM failures. Neither an oracle setup failure nor a symmetric skip proves
   VM agreement.
 - Add `lib/compiler/test` to the pinned corpus paths and run its feasible
-  suites. This exercises DREAM executing OTP's own compiler. Attribute build,
-  helper, environment, and runtime failures independently; a timeout alone
-  does not prove which layer is wrong.
+  suites. This exercises DREAM executing OTP's own compiler. `lib/compiler/test`
+  is now in `otp-matrix.toml` with include path discovery for generated compiler
+  headers (`beam_opcodes.hrl`). Attribute build, helper, environment, and
+  runtime failures independently; a timeout alone does not prove which layer
+  is wrong.
 - Keep pure Erlang cases from mixed suites visible even where a C-NIF or driver
   case is out of domain. A whole-suite exclusion needs a boundary that applies
   to the whole suite.
@@ -75,11 +77,14 @@ versions independent of toolchain pins and use the package's real published
 support range when attributing failures.
 
 - Expand anchored Gleam package suites beyond the locked fixture's stdlib
-  list/Unicode probe and supervised counter actor. The actor consumer covers
-  subject calls, selective monitor receives, one-for-one restart and supervisor
-  shutdown; it does not establish complete `gleam_otp` coverage. Keep
-  reproducible offline provisioning and use the existing `gleeunit` runner
-  for package corpus entries, then expand stdlib coverage.
+  list/Unicode probe and supervised counter actor. `gleam_stdlib` and `gleam_otp`
+  are now anchored in `ecosystem-matrix.toml` against the in-tree fixture manifest,
+  with `expected_tag` resolving their pinned versions and the runner discovering
+  `.gleam` test files. The actor consumer covers subject calls, selective
+  monitor receives, one-for-one restart and supervisor shutdown; it does not
+  establish complete `gleam_otp` coverage. Keep reproducible offline
+  provisioning and use the existing `gleeunit` runner for package corpus
+  entries, then expand stdlib coverage.
 - Continue Phoenix coverage through its recorded cases and actual adoption
   boundaries, including Plug/Cowboy lifecycle and capture/teardown. The initial
   harvest exists; it is not still a queue of unrecorded files. Attribute the
@@ -97,13 +102,13 @@ reproducible environment make it useful.
 ## Cover both compilation and execution
 
 The default engine-specific Mix build roots already exercise both diagonal
-cells. Complete the crossed cells using the existing package runner and
-separate artifact roots:
+cells. The crossed cells are executed through `cargo xtask ecosystem cross`
+using separate artifact roots:
 
-| Compiled by | Run by | Work left |
+| Compiled by | Run by | Status |
 | --- | --- | --- |
-| OTP | DREAM | Qualify DREAM consuming the reference toolchain's package artifacts |
-| DREAM | OTP | Qualify reference consumption of DREAM-built artifacts, including regex literals |
+| OTP | DREAM | Exercised via `cargo xtask ecosystem cross` (qualifying DREAM consuming reference artifacts) |
+| DREAM | OTP | Exercised via `cargo xtask ecosystem cross` (qualifying reference consumption of DREAM-built artifacts) |
 
 The regex-export interoperability gap shows why both matter. A self-consistent
 DREAM artifact may still fail when another node imports it. Close that gap

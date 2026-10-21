@@ -91,28 +91,23 @@ observed = { otp = "29.0.5", elixir = "1.20.3", result = "does not build: nif_ve
 tier = "recipe"
 
 
-# gleam_otp is NOT listed yet, and the reason is the anchor rule above.
-#
-# It is the right first Gleam corpus -- it wraps the BEAM's own process
-# primitives (actors, supervisors, monitors, selective receive), so its tests
-# assert VM behaviour, where gleam_stdlib is largely data structures that happen
-# to call Erlang. The `gleeunit` runner for it is implemented and resolves the
-# pinned compiler through mise.
-#
-# What is missing is an anchor. gleam_otp versions independently of the Gleam
-# compiler, and nothing in this tree tracks it, so any `tag` here would be the
-# orphan literal this manifest exists to refuse -- `check-ecosystem-anchors`
-# rejects an anchor rule that interpolates nothing, which is how that was
-# caught rather than shipped.
-#
-# The fix is the backlog item about `examples/gleam-interop` declaring no
-# dependencies (`packages = []`): adding gleam_otp there creates the in-tree
-# version to anchor to AND gives DREAM real coverage of Gleam's OTP layer,
-# which it has none of today. It is not a one-line change -- that example's
-# preflight stage runs `env_clear` with a restricted PATH, and Hex packages in
-# this repo are seeded offline by `scripts/seed-hex-fixtures.sh` under
-# HEX_OFFLINE=1, so the dependency has to join that mechanism rather than
-# reaching for the network mid-stage.
+[package.gleam_stdlib]
+repo = "https://github.com/gleam-lang/stdlib.git"
+tag = "v1.0.5"
+commit = "5b0642a77a38f984db5913548b84668652ca8b5c"
+paths = ["."]
+runner = "gleeunit"
+tier = "recipe"
+anchor = { file = "crates/dreamvm-cli/tests/fixtures/build-projects/gleam/app/manifest.toml", field = "gleam_stdlib", rule = "v{version}" }
+
+[package.gleam_otp]
+repo = "https://github.com/gleam-lang/otp.git"
+tag = "v1.2.0"
+commit = "497966496e9bd27d32077b0337315435b0398d77"
+paths = ["."]
+runner = "gleeunit"
+tier = "recipe"
+anchor = { file = "crates/dreamvm-cli/tests/fixtures/build-projects/gleam/app/manifest.toml", field = "gleam_otp", rule = "v{version}" }
 
 [package.phoenix]
 # The strongest adoption-readiness argument of any candidate, and the weakest

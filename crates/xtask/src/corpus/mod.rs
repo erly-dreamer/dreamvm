@@ -164,13 +164,22 @@ impl std::fmt::Display for SuiteId {
 /// `supervisor_test.exs` files share one baseline.
 fn resolve_suite(root: &Path, arg: &str) -> Result<SuiteId, String> {
     let arg = arg.trim_end_matches('/');
-    let candidates = candidate_suites(root)?;
     let mut matched: Vec<SuiteId> = Vec::new();
-    for ids in candidates.values() {
-        for id in ids {
-            if arg == id.qualified() || arg == id.path || arg == id.name() || arg == id.stem() {
-                matched.push(id.clone());
+    for include_unbaselined_compiler in [false, true] {
+        let candidates = if include_unbaselined_compiler {
+            inventory::discover_suites(root, true)?
+        } else {
+            candidate_suites(root)?
+        };
+        for ids in candidates.values() {
+            for id in ids {
+                if arg == id.qualified() || arg == id.path || arg == id.name() || arg == id.stem() {
+                    matched.push(id.clone());
+                }
             }
+        }
+        if !matched.is_empty() {
+            break;
         }
     }
     matched.sort();

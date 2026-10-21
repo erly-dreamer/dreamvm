@@ -45,6 +45,7 @@ commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 paths = [
     "lib/stdlib/test",
     "lib/kernel/test",
+    "lib/compiler/test",
     "lib/common_test/test_server",
     # The emulator's own test suite: the people who define the behaviour DREAM
     # reimplements, testing the thing DREAM reimplements. 104 suites, of which

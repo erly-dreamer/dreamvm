@@ -643,7 +643,7 @@ pub(crate) fn usage() {
         "  corpus-run-all [--jobs N] [--only PAT]  verify every committed baseline, in parallel"
     );
     eprintln!(
-        "  ecosystem <run|list|refresh> [pkg] [selector]  run an ecosystem package's own suite; \
+        "  ecosystem <run|list|refresh|cross> [pkg] [selector]  run an ecosystem package's own suite; \
          `list <pkg>` shows what a selector can name"
     );
     eprintln!("  check-ecosystem-anchors  ecosystem tags agree with the versions they track");

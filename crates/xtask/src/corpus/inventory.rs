@@ -79,6 +79,13 @@ fn tracked_matching(checkout: &Path, suffix: &str) -> Result<Vec<String>, String
 }
 
 pub(crate) fn candidate_suites(root: &Path) -> Result<BTreeMap<String, Vec<SuiteId>>, String> {
+    discover_suites(root, false)
+}
+
+pub(crate) fn discover_suites(
+    root: &Path,
+    include_unbaselined_compiler: bool,
+) -> Result<BTreeMap<String, Vec<SuiteId>>, String> {
     let matrix = OtpMatrix::load(root)?;
     let mut found: BTreeMap<String, Vec<SuiteId>> = BTreeMap::new();
     for corpus in &matrix.corpora {
@@ -93,6 +100,17 @@ pub(crate) fn candidate_suites(root: &Path) -> Result<BTreeMap<String, Vec<Suite
         let mut paths = tracked_matching(&checkout, suffix)?;
         paths.sort();
         paths.dedup();
+        // lib/compiler/test is in the pinned corpus paths for gradual qualification
+        // (docs/plans/conformance-corpus-breadth.md). Until a compiler suite has a
+        // committed baseline, it is not counted as an active coverage candidate.
+        if !include_unbaselined_compiler {
+            paths.retain(|path| {
+                !path.starts_with("lib/compiler/test")
+                    || SuiteId::new(&corpus.name, path)
+                        .baseline_path(root)
+                        .is_file()
+            });
+        }
         found.entry(corpus.name.clone()).or_default().extend(
             paths
                 .into_iter()

@@ -394,6 +394,13 @@ unmodified, on both engines, and compare them per case:
 - `check-corpus-classification`: no recorded divergence is still
   `UNCLASSIFIED`. Deliberately outside both `gate` and `preflight`: it is
   expected-red until the recorded backlog is classified.
+- `ecosystem <run|list|refresh|cross> [pkg] [selector]`: drive ecosystem
+  package suites (`exunit-mix` and `gleeunit` runners). `run` executes both
+  engines on the diagonal; `cross` executes the 4-cell crossed-artifact
+  compilation and execution matrix (`(cbeam, cbeam)`, `(dream, dream)`,
+  `(cbeam, dream)`, `(dream, cbeam)`).
+- `check-ecosystem-anchors`: assert every ecosystem package tag agrees with
+  the in-tree anchor file (`Cargo.toml`, `mix.lock`, or `manifest.toml`).
 
 On Unix, a distributed OTP corpus run uses a private home under its work
 directory with an owner-only `.erlang.cookie` containing the run's cookie.
