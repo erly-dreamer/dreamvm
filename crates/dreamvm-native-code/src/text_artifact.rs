@@ -906,6 +906,11 @@ impl TextArtifactDescriptor {
                     .execution_word_integer_fingerprints()
                     .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
             }
+            #[cfg(feature = "integer-machine-child-jit")]
+            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
+                manifest.key().execution_word_integer_fingerprints()
+                    .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
+            }
             NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
                 manifest
                     .key()

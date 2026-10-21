@@ -583,7 +583,7 @@ impl PersistentArtifactKey {
         reconstruction: Fingerprint,
         layout: Fingerprint,
     ) -> Result<Self, PersistentArtifactError> {
-        if dimensions.product != NativeExecutionProduct::ExecutionWordIntegerAbi20 {
+        if !dimensions.product.is_execution_word_integer() {
             return Err(PersistentArtifactError::WrongProduct);
         }
         match source {
@@ -841,6 +841,13 @@ impl PersistentArtifactKey {
             }
             NativeExecutionProduct::LegacyOwningAbi12 => PersistentProductInputs::Legacy,
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                PersistentProductInputs::ExecutionWordInteger {
+                    reconstruction: Fingerprint::new(decoder.array()?),
+                    layout: Fingerprint::new(decoder.array()?),
+                }
+            }
+            #[cfg(feature = "integer-machine-child-jit")]
+            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                 PersistentProductInputs::ExecutionWordInteger {
                     reconstruction: Fingerprint::new(decoder.array()?),
                     layout: Fingerprint::new(decoder.array()?),

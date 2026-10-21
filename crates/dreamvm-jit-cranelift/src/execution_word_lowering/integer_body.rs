@@ -35,6 +35,10 @@ use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN, NIL_WORD, SMALL_TAG, TAG_MASK
 
 use super::{InitializedWords, RecursiveCallPublicationError, initialized_function_words};
 
+#[cfg(feature = "integer-machine-child-jit")]
+#[path = "integer_machine_child.rs"]
+mod machine_child;
+
 const CONTINUATION_RECORD_BYTES: i64 = 16;
 const MAX_CONTINUATION_RECORDS: i64 = 1 << 20;
 const METADATA_REDUCTIONS: i32 = 0;
@@ -623,6 +627,12 @@ struct Inputs {
     metadata: Value,
     observed: Value,
     interrupt: Value,
+    #[cfg(feature = "integer-machine-child-jit")]
+    runtime_context: Value,
+    #[cfg(feature = "integer-machine-child-jit")]
+    code_context: Value,
+    #[cfg(feature = "integer-machine-child-jit")]
+    frame_context: Value,
 }
 
 /// Lower the full selected SCC body, including recursion pushes and returns.
@@ -826,7 +836,7 @@ pub(crate) fn lower_integer_body(
         .func
         .signature
         .params
-        .extend([AbiParam::new(I64); 10]);
+        .extend([AbiParam::new(I64); super::entry_adapter::INTEGER_BODY_ARGUMENTS]);
     context.func.signature.returns.push(AbiParam::new(I32));
     let mut frontend = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
@@ -892,7 +902,15 @@ pub(crate) fn lower_integer_body(
         selector,
         parent_count,
     ] = [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]];
+    #[cfg(feature = "integer-machine-child-jit")]
+    let contexts = [p[10], p[11], p[12]];
     let inputs = Inputs {
+        #[cfg(feature = "integer-machine-child-jit")]
+        runtime_context: contexts[0],
+        #[cfg(feature = "integer-machine-child-jit")]
+        code_context: contexts[1],
+        #[cfg(feature = "integer-machine-child-jit")]
+        frame_context: contexts[2],
         x,
         y,
         parents,
@@ -1026,6 +1044,14 @@ pub(crate) fn lower_integer_body(
     parent_facts
         .try_reserve_exact(parent_actions.len())
         .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    #[cfg(feature = "integer-machine-child-jit")]
+    let machine_site = {
+        let mut external = instructions.iter().zip(source_ips).filter(|(instruction, _)| matches!(instruction, Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }));
+        match (external.next(), external.next()) {
+            (Some((Instruction::CallExt { .. }, ip)), None) => Some(*ip),
+            _ => None,
+        }
+    };
     for (&ip, &block) in &blocks {
         builder.switch_to_block(block);
         let local = local_by_ip[&ip];
@@ -1250,6 +1276,17 @@ pub(crate) fn lower_integer_body(
                 builder.ins().jump(handoff, &[]);
             }
             Instruction::CallExt { .. } | Instruction::CallExtOnly { .. } => {
+                #[cfg(feature = "integer-machine-child-jit")]
+                if machine_site == Some(ip)
+                    && let Instruction::CallExt { arity, .. } = instruction
+                {
+                    machine_child::emit(
+                        &mut builder, site, sites[&next_ip], *arity,
+                        next.ok_or(RecursiveCallPublicationError::Semantic)?,
+                        &variables, inputs, &mut pending_exits,
+                    )?;
+                    continue;
+                }
                 // The original call has not executed. Its dispatcher selects
                 // descriptor/saved-call entry cost before its own yield poll.
                 let handoff = exit_block(

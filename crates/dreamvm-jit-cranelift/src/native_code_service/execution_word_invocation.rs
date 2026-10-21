@@ -265,7 +265,7 @@ fn bind_requested_entry(
     // requests must bind the integer product they were nominated for, even
     // while the separate term product is still building.
     let product = (request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::Direct)
-        .then_some(dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20);
+        .then_some(crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT);
     let bind = |server: &mut dreamvm_code_server::CodeServer| {
         service.bind_callable_product_head(
             server,
@@ -510,6 +510,7 @@ impl Drop for Continuation {
 struct PreparedMachineChild {
     site: dreamvm_interp::NativeMachineChildSite,
     continuation: Box<Continuation>,
+    receipt: crate::execution_word_lowering::entry_adapter::MachineChildReceipt,
 }
 #[cfg(feature = "integer-machine-child-jit")]
 impl PreparedMachineChild {
@@ -562,7 +563,7 @@ impl PreparedMachineChild {
                     server,
                     request.callable(),
                     Some((request.entry_ip(), request.arity())),
-                    Some(dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20),
+                    Some(crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT),
                 )
                 .ok()
         })??;
@@ -593,6 +594,7 @@ impl PreparedMachineChild {
             .ok()?;
         Some(Self {
             site,
+            receipt: Default::default(),
             continuation: Box::new(Continuation {
                 service: service.clone(),
                 request,
@@ -1079,7 +1081,7 @@ impl SelectedNativeContinuation for Continuation {
                 let binding = scope.with_native_binding(|server, _| {
                         service.bind_callable_product_head(server, request.callable(),
                             Some((request.entry_ip(), request.arity())),
-                            Some(dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20))
+                            Some(crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT))
                             .ok()
                     }).flatten();
                 drop(service);

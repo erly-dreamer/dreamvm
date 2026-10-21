@@ -20,6 +20,17 @@ use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use cranelift_object::ObjectModule;
 use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 
+#[cfg(not(feature = "integer-machine-child-jit"))]
+pub(crate) const INTEGER_EXECUTION_PRODUCT: dreamvm_native_code::NativeExecutionProduct =
+    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20;
+#[cfg(feature = "integer-machine-child-jit")]
+pub(crate) const INTEGER_EXECUTION_PRODUCT: dreamvm_native_code::NativeExecutionProduct =
+    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21;
+#[cfg(not(feature = "integer-machine-child-jit"))]
+pub(super) const INTEGER_BODY_ARGUMENTS: usize = 10;
+#[cfg(feature = "integer-machine-child-jit")]
+pub(super) const INTEGER_BODY_ARGUMENTS: usize = 13;
+
 #[repr(C)]
 struct RuntimePrefix {
     header: AbiHeader,
@@ -27,22 +38,77 @@ struct RuntimePrefix {
 }
 
 #[repr(C)]
-struct CodePrefix {
-    header: AbiHeader,
+pub(crate) struct CodePrefix {
+    pub(super) header: AbiHeader,
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(super) target: *const MachineChildTarget<'static>,
 }
 
 #[repr(C)]
-struct FramePrefix {
-    header: AbiHeader,
-    x: *mut u64,
-    y: *mut u64,
-    parents: *mut u64,
-    parent_capacity: u64,
-    metadata: *mut [u64; 4],
-    reductions: u64,
-    observed_interrupt: u64,
-    resume: u64,
-    parent_count: u64,
+pub(crate) struct FramePrefix {
+    pub(super) header: AbiHeader,
+    pub(super) x: *mut u64,
+    pub(super) y: *mut u64,
+    pub(super) parents: *mut u64,
+    pub(super) parent_capacity: u64,
+    pub(super) metadata: *mut [u64; 4],
+    pub(super) reductions: u64,
+    pub(super) observed_interrupt: u64,
+    pub(super) resume: u64,
+    pub(super) parent_count: u64,
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(super) child: *mut FramePrefix,
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(super) receipt: *mut MachineChildReceipt,
+}
+
+#[cfg(feature = "integer-machine-child-jit")]
+#[repr(C)]
+pub(crate) struct MachineChildTarget<'borrow> {
+    pub(super) entry: *const u8,
+    pub(super) code: *const CodePrefix,
+    pub(super) view: usize,
+    pub(super) epoch: u64,
+    pub(super) source: u64,
+    pub(super) successor: u64,
+    pub(super) debit: u64,
+    pub(super) kind: u64,
+    borrowed: core::marker::PhantomData<(&'borrow [u8], &'borrow CodePrefix)>,
+}
+#[cfg(feature = "integer-machine-child-jit")]
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub(crate) struct MachineChildReceipt {
+    pub(crate) entered: u64,
+    pub(crate) view: usize,
+    pub(crate) status: u64,
+}
+#[cfg(feature = "integer-machine-child-jit")]
+struct MachineChildInputs<'borrow> {
+    target: &'borrow MachineChildTarget<'borrow>,
+    frame: &'borrow mut FramePrefix,
+    receipt: &'borrow mut MachineChildReceipt,
+}
+#[cfg(feature = "integer-machine-child-jit")]
+impl<'borrow> MachineChildTarget<'borrow> {
+    pub(crate) fn new(
+        entry: &'borrow [u8],
+        code: &'borrow CodePrefix,
+        view: usize,
+        epoch: u64,
+        source: u64,
+        successor: u64,
+        debit: u32,
+    ) -> Option<Self> {
+        if entry.is_empty() || view == 0 || source == 0 || successor == 0 || debit == 0 || !code.target.is_null() {
+            return None;
+        }
+        Some(Self {
+            entry: entry.as_ptr(), code, view, epoch, source, successor,
+            debit: u64::from(debit), kind: 1,
+            borrowed: core::marker::PhantomData,
+        })
+    }
 }
 
 /// A real entry definition and its actual call into a closed local body.
@@ -77,7 +143,7 @@ pub(crate) fn emit_integer_entry_adapter(
     let declaration = object.declarations().get_function_decl(body);
     let target = &declaration.signature;
     if object.target_config().pointer_type() != I64
-        || target.params != [AbiParam::new(I64); 10]
+        || target.params != [AbiParam::new(I64); INTEGER_BODY_ARGUMENTS]
         || target.returns != [AbiParam::new(I32)]
         || declaration.linkage != Linkage::Local
         || object.isa().endianness() != cranelift_codegen::ir::Endianness::Little
@@ -133,7 +199,7 @@ pub(crate) fn emit_integer_entry_adapter(
         offset_of!(FramePrefix, reductions),
         offset_of!(FramePrefix, observed_interrupt),
     ];
-    let mut arguments = Vec::with_capacity(10);
+    let mut arguments = Vec::with_capacity(INTEGER_BODY_ARGUMENTS);
     for offset in fields {
         arguments.push(
             builder
@@ -159,6 +225,8 @@ pub(crate) fn emit_integer_entry_adapter(
         frame,
         offset_of!(FramePrefix, parent_count) as i32,
     ));
+    #[cfg(feature = "integer-machine-child-jit")]
+    arguments.extend([runtime, code, frame]);
     let body_call = builder.ins().call(body_ref, &arguments);
     let result = builder.inst_results(body_call)[0];
     builder.ins().return_(&[result]);
@@ -201,6 +269,17 @@ fn check_header<T>(builder: &mut FunctionBuilder<'_>, address: Value, kind: AbiK
         (AbiHeader::version_offset() + AbiVersion::major_offset()) as i32,
     );
     let version = builder.ins().icmp_imm(IntCC::Equal, major, 2);
+    #[cfg(feature = "integer-machine-child-jit")]
+    let version = {
+        let minor = builder.ins().load(
+            cranelift_codegen::ir::types::I16,
+            MemFlagsData::new(),
+            address,
+            (AbiHeader::version_offset() + AbiVersion::minor_offset()) as i32,
+        );
+        let minor = builder.ins().icmp_imm(IntCC::Equal, minor, 1);
+        builder.ins().band(version, minor)
+    };
     let size = builder.ins().load(
         I32,
         MemFlagsData::new(),
@@ -242,7 +321,7 @@ pub(crate) fn integer_provider_requirements() -> dreamvm_native_code::ArtifactAb
     };
     let requirement = |kind, layout| AbiRequirement {
         kind,
-        minimum_version: AbiVersion::new(2, 0),
+        minimum_version: INTEGER_EXECUTION_PRODUCT.abi_version(),
         minimum_layout: layout,
     };
     dreamvm_native_code::ArtifactAbiRequirements::new(
@@ -292,9 +371,28 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
         digest.update((value as u64).to_le_bytes());
     }
     // Explicit SystemV convention, entry/body I64 args, I32 return and exact exits.
-    for value in [1u64, 3, 10, 64, 32, 0, 1, 2, 3, 4] {
+    for value in [1u64, 3, INTEGER_BODY_ARGUMENTS as u64, 64, 32, 0, 1, 2, 3, 4] {
         digest.update(value.to_le_bytes());
     }
+    #[cfg(feature = "integer-machine-child-jit")]
+    for value in [
+        offset_of!(CodePrefix, target),
+        offset_of!(FramePrefix, child),
+        offset_of!(FramePrefix, receipt),
+        offset_of!(MachineChildTarget<'static>, entry),
+        offset_of!(MachineChildTarget<'static>, code),
+        offset_of!(MachineChildTarget<'static>, view),
+        offset_of!(MachineChildTarget<'static>, epoch),
+        offset_of!(MachineChildTarget<'static>, source),
+        offset_of!(MachineChildTarget<'static>, successor),
+        offset_of!(MachineChildTarget<'static>, debit),
+        offset_of!(MachineChildTarget<'static>, kind),
+        size_of::<MachineChildTarget<'static>>(),
+        offset_of!(MachineChildReceipt, entered),
+        offset_of!(MachineChildReceipt, view),
+        offset_of!(MachineChildReceipt, status),
+        size_of::<MachineChildReceipt>(),
+    ] { digest.update((value as u64).to_le_bytes()); }
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
 
@@ -309,6 +407,8 @@ pub(crate) struct IntegerEntryInputs<'borrow> {
     y: &'borrow mut [ExecutionWord; INTEGER_CURRENT_Y_WORDS],
     parents: &'borrow mut [NativeIntegerParentWord],
     metadata: &'borrow mut [u64; 4],
+    #[cfg(feature = "integer-machine-child-jit")]
+    machine_child: Option<MachineChildInputs<'borrow>>,
 }
 #[cfg(feature = "execution-word-jit")]
 impl<'borrow> IntegerEntryInputs<'borrow> {
@@ -333,20 +433,28 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         fn header<T>(kind: AbiKind) -> AbiHeader {
             AbiHeader::new(
                 kind,
-                dreamvm_native_code::AbiVersion::new(2, 0),
+                INTEGER_EXECUTION_PRODUCT.abi_version(),
                 dreamvm_native_code::AbiLayout::of::<T>(),
             )
         }
         Some(Self {
+            #[cfg(feature = "integer-machine-child-jit")]
+            machine_child: None,
             runtime: RuntimePrefix {
                 header: header::<RuntimePrefix>(AbiKind::RUNTIME_CTX),
                 interrupt: epoch,
             },
             code: CodePrefix {
                 header: header::<CodePrefix>(AbiKind::CODE_CTX),
+                #[cfg(feature = "integer-machine-child-jit")]
+                target: core::ptr::null(),
             },
             frame: FramePrefix {
                 header: header::<FramePrefix>(AbiKind::NATIVE_FRAME),
+                #[cfg(feature = "integer-machine-child-jit")]
+                child: core::ptr::null_mut(),
+                #[cfg(feature = "integer-machine-child-jit")]
+                receipt: core::ptr::null_mut(),
                 x: x.as_mut_ptr().cast(),
                 y: y.as_mut_ptr().cast(),
                 parents: parents.as_mut_ptr().cast(),
@@ -378,6 +486,25 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
             &mut *self.metadata,
         )
     }
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(crate) fn child_contexts(&mut self) -> (&CodePrefix, &mut FramePrefix) {
+        (&self.code, &mut self.frame)
+    }
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(crate) fn with_machine_child(
+        mut self,
+        target: &'borrow MachineChildTarget<'borrow>,
+        frame: &'borrow mut FramePrefix,
+        receipt: &'borrow mut MachineChildReceipt,
+    ) -> Self {
+        self.machine_child = Some(MachineChildInputs { target, frame, receipt });
+        self
+    }
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(crate) fn machine_child_receipt(&self) -> Option<MachineChildReceipt> {
+        self.machine_child.as_ref().map(|child| *child.receipt)
+    }
+
     /// Prepare the frame for the next machine call.
     ///
     /// The bank pointers are re-derived last, from the stored borrows, so no
@@ -397,6 +524,12 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         self.frame.y = self.y.as_mut_ptr().cast();
         self.frame.parents = self.parents.as_mut_ptr().cast();
         self.frame.metadata = core::ptr::from_mut(&mut *self.metadata);
+        #[cfg(feature = "integer-machine-child-jit")]
+        if let Some(child) = &mut self.machine_child {
+            self.code.target = core::ptr::from_ref(child.target).cast();
+            self.frame.child = core::ptr::from_mut(&mut *child.frame);
+            self.frame.receipt = core::ptr::from_mut(&mut *child.receipt);
+        }
         true
     }
     pub(crate) fn contexts(&mut self) -> (*const u8, *const u8, *mut u8) {

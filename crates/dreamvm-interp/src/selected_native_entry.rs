@@ -2860,6 +2860,9 @@ impl Dispatcher<'_, '_> {
             .module()
             .module()
             .resolve_exported_function(target_function.atom(), *arity)?;
+        // jit_skip also records ordinary short-leaf amortization refusals.
+        // Machine-child admission instead requires the exact sealed ready
+        // packet and bound member; this nomination hint grants no authority.
         if callable
             .module()
             .nif_descriptors()

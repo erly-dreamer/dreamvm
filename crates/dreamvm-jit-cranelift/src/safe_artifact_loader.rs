@@ -1105,7 +1105,7 @@ impl TextArtifact {
         identity: dreamvm_native_code::NativeFunctionIdentity,
     ) -> Option<&[u8]> {
         if self.descriptor.product()
-            != dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
+            != crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
             || identity.role() != dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry
         {
             return None;
@@ -4414,7 +4414,11 @@ fn load_parts_with_hooks(
     manifest.validate_object(&object)?;
     match manifest.key().dimensions().product {
         NativeExecutionProduct::LegacyOwningAbi12 => {}
+        #[cfg(feature = "integer-machine-child-jit")]
         NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+            return Err(SafeArtifactLoadError::IntegerProductCommitment);
+        }
+        crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => {
             use crate::execution_word_lowering::entry_adapter::{
                 integer_provider_layout_fingerprint, integer_provider_requirements,
             };

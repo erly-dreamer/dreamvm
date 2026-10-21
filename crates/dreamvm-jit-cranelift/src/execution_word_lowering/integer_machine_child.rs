@@ -1,0 +1,153 @@
+//! One context-bound foreign integer entry, with no Rust callback or owner.
+use super::*;
+use core::mem::offset_of;
+use crate::execution_word_lowering::entry_adapter::{
+    CodePrefix, FramePrefix, MachineChildReceipt, MachineChildTarget,
+};
+
+fn load(builder: &mut FunctionBuilder<'_>, base: Value, offset: usize) -> Value {
+    builder.ins().load(I64, MemFlagsData::new(), base, offset as i32)
+}
+fn store(builder: &mut FunctionBuilder<'_>, base: Value, offset: usize, value: Value) -> Inst {
+    builder.ins().store(MemFlagsData::new(), value, base, offset as i32)
+}
+fn guard(builder: &mut FunctionBuilder<'_>, condition: Value, refused: Block) {
+    let accepted = builder.create_block();
+    builder.ins().brif(condition, accepted, &[], refused, &[]);
+    builder.switch_to_block(accepted);
+}
+fn present(builder: &mut FunctionBuilder<'_>, value: Value, refused: Block) {
+    let condition = builder.ins().icmp_imm(IntCC::NotEqual, value, 0);
+    guard(builder, condition, refused);
+}
+fn equal_constant(builder: &mut FunctionBuilder<'_>, value: Value, expected: i64, refused: Block) {
+    let condition = builder.ins().icmp_imm(IntCC::Equal, value, expected);
+    guard(builder, condition, refused);
+}
+
+pub(super) fn emit(
+    builder: &mut FunctionBuilder<'_>,
+    site: Site,
+    successor: Site,
+    arity: u32,
+    next: Block,
+    variables: &Variables,
+    inputs: Inputs,
+    pending: &mut Vec<(Block, Site, IntegerBodyExit)>,
+) -> Result<(), RecursiveCallPublicationError> {
+    if !variables.tagged_words || !(1..=2).contains(&arity) {
+        return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+    }
+    let fallback = exit_block(builder, site, IntegerBodyExit::Deopt, pending)?;
+    let target = load(builder, inputs.code_context, offset_of!(CodePrefix, target));
+    present(builder, target, fallback);
+    let child = load(builder, inputs.frame_context, offset_of!(FramePrefix, child));
+    let receipt = load(builder, inputs.frame_context, offset_of!(FramePrefix, receipt));
+    present(builder, child, fallback);
+    present(builder, receipt, fallback);
+    let kind = load(builder, target, offset_of!(MachineChildTarget<'static>, kind));
+    equal_constant(builder, kind, 1, fallback);
+    let source = load(builder, target, offset_of!(MachineChildTarget<'static>, source));
+    equal_constant(builder, source, selector_for(site.source.offset.index())?, fallback);
+    let after = load(builder, target, offset_of!(MachineChildTarget<'static>, successor));
+    equal_constant(builder, after, selector_for(successor.source.offset.index())?, fallback);
+    let epoch = load(builder, target, offset_of!(MachineChildTarget<'static>, epoch));
+    let observed = builder.ins().icmp(IntCC::Equal, epoch, inputs.observed);
+    guard(builder, observed, fallback);
+    let current = builder.ins().atomic_load(I64, MemFlagsData::new(), inputs.interrupt);
+    let current = builder.ins().icmp(IntCC::Equal, current, epoch);
+    guard(builder, current, fallback);
+    let entry = load(builder, target, offset_of!(MachineChildTarget<'static>, entry));
+    let code = load(builder, target, offset_of!(MachineChildTarget<'static>, code));
+    let view = load(builder, target, offset_of!(MachineChildTarget<'static>, view));
+    present(builder, entry, fallback);
+    present(builder, code, fallback);
+    present(builder, view, fallback);
+    let nested = load(builder, code, offset_of!(CodePrefix, target));
+    equal_constant(builder, nested, 0, fallback);
+    let debit = load(builder, target, offset_of!(MachineChildTarget<'static>, debit));
+    present(builder, debit, fallback);
+    let bounded = builder.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, debit, i64::from(i32::MAX));
+    guard(builder, bounded, fallback);
+    let remaining = builder.use_var(variables.reductions);
+    let budget = builder.ins().icmp(IntCC::SignedGreaterThan, remaining, debit);
+    guard(builder, budget, fallback);
+    let child_capacity = load(builder, child, offset_of!(FramePrefix, parent_capacity));
+    let bounded = builder.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, child_capacity, MAX_CONTINUATION_RECORDS);
+    guard(builder, bounded, fallback);
+    let child_x = load(builder, child, offset_of!(FramePrefix, x));
+    let child_y = load(builder, child, offset_of!(FramePrefix, y));
+    let child_metadata = load(builder, child, offset_of!(FramePrefix, metadata));
+    present(builder, child_x, fallback);
+    present(builder, child_y, fallback);
+    present(builder, child_metadata, fallback);
+    let separate_x = builder.ins().icmp(IntCC::NotEqual, child_x, inputs.x);
+    guard(builder, separate_x, fallback);
+    let separate_y = builder.ins().icmp(IntCC::NotEqual, child_y, inputs.y);
+    guard(builder, separate_y, fallback);
+    let separate_metadata = builder.ins().icmp(IntCC::NotEqual, child_metadata, inputs.metadata);
+    guard(builder, separate_metadata, fallback);
+
+    // All refusal edges precede the single original CallExt debit. The same
+    // original epoch load and predicted post-debit budget qualify its poll.
+    let remaining = builder.ins().isub(remaining, debit);
+    builder.def_var(variables.reductions, remaining);
+    publish(builder, site, variables, inputs)?;
+    let nil = builder.ins().iconst(I64, NIL_WORD as i64);
+    let non_value = dreamvm_term::execution_word_proof();
+    let non_value = builder.ins().iconst(I64, non_value.execution_bits(non_value.non_value()) as i64);
+    for index in 0..INTEGER_RUNNING_X_WORDS {
+        let word = if index < arity as usize { builder.use_var(variables.x[index]) } else { nil };
+        store(builder, child_x, index * 8, word);
+        store(builder, inputs.x, index * 8, nil);
+    }
+    for index in 0..INTEGER_CURRENT_Y_WORDS {
+        store(builder, child_y, index * 8, non_value);
+        if !successor.initialized.contains(Register::Y(index as u16)) || index >= successor.y_words as usize {
+            store(builder, inputs.y, index * 8, nil);
+        }
+    }
+    let zero = builder.ins().iconst(I64, 0);
+    for (offset, value) in [
+        (offset_of!(FramePrefix, reductions), remaining),
+        (offset_of!(FramePrefix, observed_interrupt), epoch),
+        (offset_of!(FramePrefix, resume), zero),
+        (offset_of!(FramePrefix, parent_count), zero),
+    ] { store(builder, child, offset, value); }
+    for (offset, value) in [(0, remaining), (8, epoch), (16, zero), (24, zero)] {
+        store(builder, child_metadata, offset, value);
+    }
+    store(builder, receipt, offset_of!(MachineChildReceipt, view), view);
+    let mut signature = cranelift_codegen::ir::Signature::new(CallConv::SystemV);
+    signature.params.extend([AbiParam::new(I64); 3]);
+    signature.returns.push(AbiParam::new(I32));
+    let signature = builder.import_signature(signature);
+    let entered = builder.ins().iconst(I64, 1);
+    store(builder, receipt, offset_of!(MachineChildReceipt, entered), entered);
+    let call = builder.ins().call_indirect(signature, entry, &[inputs.runtime_context, code, child]);
+    let status = builder.inst_results(call)[0];
+    let scalar_status = builder.ins().uextend(I64, status);
+    store(builder, receipt, offset_of!(MachineChildReceipt, status), scalar_status);
+    let child_remaining = load(builder, child_metadata, 0);
+    let returned = builder.ins().icmp_imm(IntCC::Equal, status, 0);
+    let success = builder.create_block();
+    let escape = builder.create_block();
+    builder.ins().brif(returned, success, &[], escape, &[]);
+    builder.switch_to_block(escape);
+    // Preserve the stopped child metadata and top binding. Only the caller's
+    // scalar remaining budget changes before every machine frame unwinds.
+    store(builder, inputs.metadata, 0, child_remaining);
+    builder.ins().return_(&[status]);
+    builder.switch_to_block(success);
+    let result = load(builder, child_x, 0);
+    store(builder, inputs.x, 0, result);
+    store(builder, inputs.metadata, 0, child_remaining);
+    for variable in variables.x { builder.def_var(variable, nil); }
+    builder.def_var(variables.x[0], result);
+    builder.def_var(variables.reductions, child_remaining);
+    // This is the only reuse edge. Result and budget are committed to caller
+    // SSA before clearing the one-shot entered receipt.
+    store(builder, receipt, offset_of!(MachineChildReceipt, entered), zero);
+    builder.ins().jump(next, &[]);
+    Ok(())
+}

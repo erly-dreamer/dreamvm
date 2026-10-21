@@ -648,7 +648,7 @@ impl ColdEntryObservation {
             feature = "prepared-effect-loop-jit"
         )))]
         {
-            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
+            crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
         }
     }
 }
@@ -664,7 +664,7 @@ fn cold_entry_range(
         source,
         entry_ip,
         arity,
-        dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
+        crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT,
     )
 }
 #[cfg(feature = "execution-word-jit")]
@@ -2698,7 +2698,7 @@ impl NativeCodeService {
             callable,
             entry_ip,
             arity,
-            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
+            crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT,
         )
     }
     #[cfg(feature = "execution-word-jit")]
@@ -2733,7 +2733,7 @@ impl NativeCodeService {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
         }
-        if product == dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 {
+        if product == crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT {
             // Integer ABI 2.0 eligibility is source-wide. Other heads cannot
             // make a complete source refusal eligible, so check its cached
             // refusal across this source's rows only for that product.
@@ -2774,7 +2774,7 @@ impl NativeCodeService {
                     feature = "prepared-effect-loop-jit"
                 ))]
                 let source_slot = match product {
-                    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => state
+                    crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => state
                         .find_integer_head(source, entry_ip, arity)
                         .or_else(|| state.find_entry(source)),
                     dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
@@ -2797,6 +2797,8 @@ impl NativeCodeService {
                             None
                         }
                     }
+                    #[cfg(feature = "integer-machine-child-jit")]
+                    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => None,
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
                 #[cfg(not(any(
@@ -2872,7 +2874,7 @@ impl NativeCodeService {
             entry_ip,
             arity,
             request,
-            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
+            crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT,
         )
     }
     #[cfg(feature = "execution-word-jit")]
@@ -2902,7 +2904,7 @@ impl NativeCodeService {
             entry_ip,
             arity,
             request,
-            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
+            crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT,
             false,
         );
     }
@@ -3115,7 +3117,7 @@ impl NativeCodeService {
         if state.lifecycle != ServiceLifecycle::Open {
             return IntegerEntryProbe::Declined;
         }
-        let product = dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20;
+        let product = crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT;
         let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
         if state.cold_entries[range].iter().flatten().any(|row| {
             matches!(row.policy, ColdEntryPolicy::UnsupportedHead)
@@ -3189,7 +3191,7 @@ impl NativeCodeService {
             let index = match product {
                 Some(product) => {
                     if product
-                        == dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
+                        == crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
                     {
                         head.and_then(|(ip, arity)| state.find_integer_head(source, ip, arity))
                             .or_else(|| state.find_entry(source))
@@ -3209,7 +3211,7 @@ impl NativeCodeService {
                             source,
                             ip,
                             arity,
-                            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
+                            crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT,
                         )
                     });
                     index

@@ -74,7 +74,7 @@ required-features = ["code-lifetime-tournament"]
 
 [features]
 # Private first cross-binding integer machine-call candidate.
-integer-machine-child-jit = ["execution-word-jit", "dreamvm-interp/integer-machine-child-jit", "dreamvm-sched/integer-machine-child-jit"]
+integer-machine-child-jit = ["dreamvm-native-code/integer-machine-child-jit", "execution-word-jit", "dreamvm-interp/integer-machine-child-jit", "dreamvm-sched/integer-machine-child-jit"]
 # The production C1 runtime uses the selected term and interpreter authority.
 # ADR 0053 selects the bounded integer native default candidate. Acceptance
 # still requires same-source measurement and integrated checks.

@@ -1043,7 +1043,7 @@ impl ArtifactModuleBindingArena {
                         definition.recipe,
                         ArtifactEmissionRecipe::IntegerBody { .. }
                     ) {
-                        10
+                        crate::execution_word_lowering::entry_adapter::INTEGER_BODY_ARGUMENTS
                     } else {
                         3
                     };

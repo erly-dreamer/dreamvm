@@ -82,7 +82,7 @@ impl PreparedIntegerTextArtifactBuild {
         runtime.bif_abi =
             crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;
         let mut dimensions = current_static_artifact_dimensions(runtime);
-        dimensions.product = NativeExecutionProduct::ExecutionWordIntegerAbi20;
+        dimensions.product = crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT;
         // Admission version 4 includes recursive-member external handoffs and
         // zero-argument external calls. Their existing ABI and cost law stay
         // unchanged; older admission commitments must not alias this product.

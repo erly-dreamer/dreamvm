@@ -14,6 +14,9 @@ pub enum NativeExecutionProduct {
     /// Selected execution-word integer product with native ABI 2.0.
     /// Invocation remains gated independently from artifact inspection.
     ExecutionWordIntegerAbi20,
+    /// Private integer machine-child candidate with incompatible ABI 2.1.
+    #[cfg(feature = "integer-machine-child-jit")]
+    ExecutionWordIntegerMachineChildAbi21,
     /// Scoped canonical term-control product with native ABI 3.0.
     /// Invocation remains gated independently from artifact inspection.
     ScopedTermControlAbi30,
@@ -30,8 +33,19 @@ impl NativeExecutionProduct {
         match self {
             Self::LegacyOwningAbi12 => AbiVersion::new(1, 2),
             Self::ExecutionWordIntegerAbi20 => AbiVersion::new(2, 0),
+            #[cfg(feature = "integer-machine-child-jit")]
+            Self::ExecutionWordIntegerMachineChildAbi21 => AbiVersion::new(2, 1),
             Self::ScopedTermControlAbi30 => AbiVersion::new(3, 0),
             Self::PreparedBifEffectLoopAbi21 => AbiVersion::new(2, 1),
+        }
+    }
+
+    pub(crate) const fn is_execution_word_integer(self) -> bool {
+        match self {
+            Self::ExecutionWordIntegerAbi20 => true,
+            #[cfg(feature = "integer-machine-child-jit")]
+            Self::ExecutionWordIntegerMachineChildAbi21 => true,
+            _ => false,
         }
     }
 
@@ -39,6 +53,8 @@ impl NativeExecutionProduct {
         match self {
             Self::LegacyOwningAbi12 => Self::LEGACY_OWNING_ABI12_DISCRIMINANT,
             Self::ExecutionWordIntegerAbi20 => 2,
+            #[cfg(feature = "integer-machine-child-jit")]
+            Self::ExecutionWordIntegerMachineChildAbi21 => 10,
             Self::ScopedTermControlAbi30 => 3,
             Self::PreparedBifEffectLoopAbi21 => 8,
         }
@@ -48,6 +64,8 @@ impl NativeExecutionProduct {
         match discriminant {
             Self::LEGACY_OWNING_ABI12_DISCRIMINANT => Some(Self::LegacyOwningAbi12),
             2 => Some(Self::ExecutionWordIntegerAbi20),
+            #[cfg(feature = "integer-machine-child-jit")]
+            10 => Some(Self::ExecutionWordIntegerMachineChildAbi21),
             3 => Some(Self::ScopedTermControlAbi30),
             8 => Some(Self::PreparedBifEffectLoopAbi21),
             _ => None,
@@ -64,6 +82,10 @@ mod tests {
         let product = NativeExecutionProduct::LegacyOwningAbi12;
         match product {
             NativeExecutionProduct::LegacyOwningAbi12 => {}
+            #[cfg(feature = "integer-machine-child-jit")]
+            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
+                panic!("the historical product must remain selected")
+            }
             NativeExecutionProduct::ExecutionWordIntegerAbi20
             | NativeExecutionProduct::ScopedTermControlAbi30
             | NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {

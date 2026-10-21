@@ -193,10 +193,35 @@ impl ArtifactManifest {
                 }
             }
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                self.validate_integer_graph(AbiLayout::new(24, 4), AbiLayout::new(96, 8))?;
+            }
+            #[cfg(feature = "integer-machine-child-jit")]
+            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
+                self.validate_integer_graph(AbiLayout::new(32, 8), AbiLayout::new(112, 8))?;
+            }
+            NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
                 if self
                     .definitions
                     .iter()
-                    .any(|definition| prepared_effect_role(definition.identity.role()))
+                    .any(|definition| selected_product_role(definition.identity.role()))
+                {
+                    return Err(ArtifactManifestError::IntegerProductGraph);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_integer_graph(
+        &self,
+        code_layout: AbiLayout,
+        frame_layout: AbiLayout,
+    ) -> Result<(), ArtifactManifestError> {
+
+                if self.definitions.iter().any(|definition| matches!(definition.identity.role(),
+                    NativeFunctionRole::PreparedBifEffectLoopEntry
+                    | NativeFunctionRole::PreparedBifEffectLoopBody
+                    | NativeFunctionRole::PreparedBifEffectCallout))
                 {
                     return Err(ArtifactManifestError::IntegerProductGraph);
                 }
@@ -246,25 +271,14 @@ impl ArtifactManifest {
                 }
                 for (actual, expected) in [
                     (self.abi.runtime_ctx.minimum_layout, AbiLayout::new(32, 8)),
-                    (self.abi.code_ctx.minimum_layout, AbiLayout::new(24, 4)),
-                    (self.abi.native_frame.minimum_layout, AbiLayout::new(96, 8)),
+                    (self.abi.code_ctx.minimum_layout, code_layout),
+                    (self.abi.native_frame.minimum_layout, frame_layout),
                 ] {
                     if actual != expected {
                         return Err(ArtifactManifestError::IntegerProductGraph);
                     }
                 }
-            }
-            NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
-                if self
-                    .definitions
-                    .iter()
-                    .any(|definition| selected_product_role(definition.identity.role()))
-                {
-                    return Err(ArtifactManifestError::IntegerProductGraph);
-                }
-            }
-        }
-        Ok(())
+                    Ok(())
     }
 
     fn validate_scoped_product_graph(&self) -> Result<(), ArtifactManifestError> {
@@ -321,6 +335,16 @@ impl ArtifactManifest {
                             AbiLayout::new(128, 8),
                         ]),
                     )
+                }
+                #[cfg(feature = "integer-machine-child-jit")]
+                crate::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
+                    for definition in &self.definitions {
+                        let role = definition.identity.role();
+                        if scoped_role(role) || prepared_effect_role(role) {
+                            return Err(ArtifactManifestError::ScopedTermProductGraph);
+                        }
+                    }
+                    return Ok(());
                 }
                 crate::NativeExecutionProduct::LegacyOwningAbi12
                 | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
