@@ -45,7 +45,7 @@ use crate::execution_word::fragment_lifecycle::{
 use crate::execution_word::persistent_map::{PersistentRoot, PortableImmediate};
 use crate::execution_word::persistent_map_store::{
     CanonicalFragmentMapSchedule, ModuleLiteralMapLineage, ModuleLiteralMapRepresentation,
-    PersistentMapRejection, PersistentMapStore, build_module_literal_hamt_store,
+    PersistentMapRejection, PersistentMapStore, PersistentNestedStoreIdentity, build_module_literal_hamt_store,
     module_literal_fragment_persistent_root, module_literal_nested_persistent_root,
     prepare_fragment_copy_map_schedule,
 };
@@ -654,6 +654,69 @@ pub(super) enum PreparedCopiedMapField {
         placement: FragmentCopyPlacement,
         reused: Option<LiteralResidentCoordinate>,
     },
+}
+
+// The key is valid only while this preparation retains its source vector.
+// Source fields point into that vector, whose entries retain binding Arcs.
+// Each memo value owns its Store edge. Normalization only prunes discovery rows and never sources.
+// The caller owns that vector beyond this memo's final lookup and drop, so
+// neither address can be retired and reused during lookup.
+#[derive(Clone, Copy, Hash)]
+struct NestedMapCopyKey(PersistentNestedStoreIdentity, Option<usize>);
+
+impl PartialEq for NestedMapCopyKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(all(test, feature = "test-observability"))]
+        update_test_lifecycle(|snapshot| snapshot.fragment_nested_memo_comparisons += 1);
+        self.0 == other.0 && self.1 == other.1
+    }
+}
+
+impl Eq for NestedMapCopyKey {}
+
+impl NestedMapCopyKey {
+    fn new(edge: &PersistentNestedStoreEdge, binding: Option<&Arc<PersistentTermValueSource>>) -> Self {
+        Self(edge.identity(), binding.map(|binding| Arc::as_ptr(binding).addr()))
+    }
+}
+
+// Only owning libtests retain the old linear baseline for the matched
+// experiment. The selected production path has one allocator-accounted table.
+struct NestedMapCopyMemo {
+    #[cfg(all(test, not(feature = "fragment-head-memo-index")))]
+    entries: PlanVec<(NestedMapCopyKey, (PersistentNestedStoreEdge, PreparedCopiedMapField))>,
+    #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
+    entries: PlanMap<NestedMapCopyKey, (PersistentNestedStoreEdge, PreparedCopiedMapField)>,
+}
+
+impl NestedMapCopyMemo {
+    fn new(allocator: &OriginAllocator) -> Self {
+        Self {
+            #[cfg(all(test, not(feature = "fragment-head-memo-index")))]
+            entries: PlanVec::new_in(allocator.clone()),
+            #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
+            entries: plan_map(allocator),
+        }
+    }
+
+    fn get(&self, key: NestedMapCopyKey) -> Option<PreparedCopiedMapField> {
+        #[cfg(all(test, not(feature = "fragment-head-memo-index")))]
+        { self.entries.iter().find(|(candidate, _)| *candidate == key).map(|(_, (_, field))| *field) }
+        #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
+        { self.entries.get(&key).map(|(_, field)| *field) }
+    }
+
+    // Callers insert only after a miss, preserving the first representative.
+    fn insert(&mut self, key: NestedMapCopyKey, edge: PersistentNestedStoreEdge, field: PreparedCopiedMapField)
+        -> Result<(), FragmentHeapCopyRejection>
+    {
+        self.entries.try_reserve(1).map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        #[cfg(all(test, not(feature = "fragment-head-memo-index")))]
+        self.entries.push((key, (edge, field)));
+        #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
+        self.entries.insert(key, (edge, field));
+        Ok(())
+    }
 }
 
 pub(super) type PreparedCopiedMapRows =
@@ -4578,7 +4641,7 @@ impl RegionSetOwner {
         origin_source: usize,
         sources: &mut Vec<FragmentHeapCopySource>,
         persistent: Option<&Arc<PersistentTermValueSource>>,
-        nested: &mut Vec<(PersistentNestedStoreEdge, PreparedCopiedMapField)>,
+        nested: &mut NestedMapCopyMemo,
     ) -> Result<PreparedCopiedMapField, FragmentHeapCopyRejection> {
         match field {
             PersistentMapPairRoot::Fragment(root) => {
@@ -4602,20 +4665,9 @@ impl RegionSetOwner {
                 )
             }
             PersistentMapPairRoot::NestedMap(edge) => {
-                if let Some((_, field)) = nested.iter().find(|(candidate, field)| {
-                    if !candidate.same_store(&edge) {
-                        return false;
-                    }
-                    let PreparedCopiedMapField::Source { source, .. } = field else {
-                        return false;
-                    };
-                    match (sources[*source].persistent_value_source(), persistent) {
-                        (None, None) => true,
-                        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                        _ => false,
-                    }
-                }) {
-                    return Ok(*field);
+                let key = NestedMapCopyKey::new(&edge, persistent);
+                if let Some(field) = nested.get(key) {
+                    return Ok(field);
                 }
                 // Activated nested Stores already name an exact original
                 // map locus. Keep that qualification instead of registering a
@@ -4649,10 +4701,7 @@ impl RegionSetOwner {
                         persistent,
                     )?,
                 };
-                nested
-                    .try_reserve(1)
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                nested.push((edge, field));
+                nested.insert(key, edge, field)?;
                 Ok(field)
             }
             field @ PersistentMapPairRoot::Inline(_) => {
@@ -4906,7 +4955,7 @@ impl RegionSetOwner {
                 });
             }
         }
-        let mut nested = Vec::new();
+        let mut nested = NestedMapCopyMemo::new(&allocator);
         let mut joined_head = false;
         let mut redirected_head_body = false;
         while let Some(frame) = work.pop() {
@@ -4926,7 +4975,7 @@ impl RegionSetOwner {
                     &discoveries,
                 )?
             };
-            let head = if frame.exit
+            let head_edge = if frame.exit
                 || discoveries[source]
                     .states
                     .contains_key(&FragmentLocus::from(frame.root))
@@ -4936,27 +4985,10 @@ impl RegionSetOwner {
                 sources[source]
                     .detached_map_head(frame.root)
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-                    .cloned()
+                    .map(|head| PersistentNestedStoreEdge::from_shared(Arc::clone(head)))
             };
-            let prior_head = head.as_ref().and_then(|head| {
-                nested.iter().find_map(
-                    |(edge, field): &(PersistentNestedStoreEdge, PreparedCopiedMapField)| {
-                        let PreparedCopiedMapField::Source { source: prior, .. } = field else {
-                            return None;
-                        };
-                        let same_binding = match (
-                            sources[*prior].persistent_value_source(),
-                            sources[source].persistent_value_source(),
-                        ) {
-                            (None, None) => true,
-                            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                            _ => false,
-                        };
-                        (core::ptr::eq(edge.store(), head.as_ref()) && same_binding)
-                            .then_some(*field)
-                    },
-                )
-            });
+            let head_key = head_edge.as_ref().map(|edge| NestedMapCopyKey::new(edge, sources[source].persistent_value_source()));
+            let prior_head = head_key.and_then(|key| nested.get(key));
             joined_head |= matches!(prior_head,
                 Some(PreparedCopiedMapField::Source { source: prior, root })
                     if prior != source || root != frame.root);
@@ -4977,19 +5009,11 @@ impl RegionSetOwner {
                 ),
                 _ => None,
             });
-            if let Some(head) = head.as_ref()
+            if let Some(edge) = head_edge
+                && let Some(key) = head_key
                 && prior_head.is_none()
             {
-                nested
-                    .try_reserve(1)
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                nested.push((
-                    PersistentNestedStoreEdge::from_shared(Arc::clone(head)),
-                    PreparedCopiedMapField::Source {
-                        source,
-                        root: frame.root,
-                    },
-                ));
+                nested.insert(key, edge, PreparedCopiedMapField::Source { source, root: frame.root })?;
             }
             let mut captured = None;
             let mut charge = None;
