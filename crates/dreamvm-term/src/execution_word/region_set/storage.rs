@@ -13195,7 +13195,7 @@ impl RegionSetOwner {
         core.validate_geometry()?;
         if index >= core.cold.len() { return Err(B5ProjectionRejection::SlotOutOfBounds.into()); }
         let original = core.descriptor.cold_len;
-        core.descriptor.cold_len = core.descriptor.cold_capacity + 1;
+        core.descriptor.cold_len = original.checked_sub(1).ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
         Ok(original)
     }
 

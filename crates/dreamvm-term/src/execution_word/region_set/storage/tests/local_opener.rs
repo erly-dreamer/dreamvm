@@ -202,6 +202,12 @@ fn local_and_standalone_map_projection_refuse_malformed_cold_geometry() {
     let domain = Domain::new();
     let (mut owner, map) = bounded_map_fixture(&domain, 1);
     let original_length = owner.corrupt_cold_length_for_test(0).unwrap();
+    assert!(matches!(
+        LiveB5Source::open(&owner),
+        Err(B5RelocationRejection::Source(
+            B5ProjectionRejection::AllocationExtentMismatch
+        ))
+    ));
 
     let local = owner.with_owner_term_read_loan(|loan| {
         loan.with_term_ref(map, |term| term.bounded_map_pairs(5, 2))
@@ -226,6 +232,12 @@ fn local_and_standalone_binary_size_refuse_malformed_cold_geometry() {
     let (mut owner, roots) = active_writers_fixture(&domain, 1, 1);
     let binary = roots[0];
     let original_length = owner.corrupt_cold_length_for_test(1).unwrap();
+    assert!(matches!(
+        LiveB5Source::open(&owner),
+        Err(B5RelocationRejection::Source(
+            B5ProjectionRejection::AllocationExtentMismatch
+        ))
+    ));
 
     let local = owner.with_owner_term_read_loan(|loan| {
         loan.with_term_ref(binary, |term| term.bitstring_referenced_byte_size())
