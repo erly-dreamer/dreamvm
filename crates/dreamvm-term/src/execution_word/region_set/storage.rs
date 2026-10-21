@@ -9500,7 +9500,9 @@ impl RegionSetOwner {
     /// Return occupied cold record storage in machine words.
     ///
     /// Vacant reserve, direct regions and descriptor slots are excluded.
-    /// Typed payloads occupy fixed-size enum seats; no directory walk occurs.
+    /// Typed payloads occupy fixed-size enum seats and selected payload boxes.
+    /// Exact box extents are maintained at publication and withdrawal; no
+    /// directory walk occurs.
     ///
     /// # Panics
     ///
@@ -9520,11 +9522,8 @@ impl RegionSetOwner {
             .len()
             .checked_mul(size_of::<ColdRecord>())
             .expect("occupied cold payload bytes fit the original vector allocation");
-        let bytes = source.core.cold.iter().fold(bytes, |bytes, slot| {
-            bytes
-                .checked_add(slot.record.boxed_requested_bytes())
-                .expect("occupied boxed payload bytes fit their allocations")
-        });
+        let bytes = bytes.checked_add(source.core.boxed_record_bytes())
+            .expect("prepared cold capacity bounds occupied payload bytes");
         bytes.div_ceil(size_of::<ExecutionWord>())
     }
 
@@ -20951,7 +20950,7 @@ fn write_resident_descriptor_record_at(
     {
         return Err(B5BuildRejection::MissingDescriptorInput);
     }
-    core.cold.push(physical::ColdSlot {
+    core.append_record(physical::ColdSlot {
         generation: DescriptorSlotGeneration::INITIAL,
         age: HeapObjectAge::Fresh,
         placement: HeapObjectPlacement::Heap,

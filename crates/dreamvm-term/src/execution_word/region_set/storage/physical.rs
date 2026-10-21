@@ -77,6 +77,12 @@ impl ColdRecord {
         }
     }
 
+    fn maximum_boxed_bytes() -> usize {
+        size_of::<ResidentFunDescriptor>()
+            .max(size_of::<ResidentNativeRecordDescriptor>())
+            .max(size_of::<ContainedMagicRefDescriptor>())
+    }
+
     pub(super) fn boxed_requested_bytes(&self) -> usize {
         match self {
             Self::MagicRef(_) => size_of::<ContainedMagicRefDescriptor>(),
@@ -316,6 +322,9 @@ pub(super) struct RegionSetCore {
     pub(super) young: DirectBuffer,
     pub(super) old: DirectBuffer,
     pub(super) cold: ControlVec<ColdSlot, OriginAllocator>,
+    // Exact requested extents of payload boxes currently held by cold records.
+    // Publication and withdrawal maintain this scalar for frequent observations.
+    boxed_record_bytes: usize,
     pub(super) literal_origins: Vec<ResidentLiteralOrigin>,
 }
 
@@ -326,6 +335,12 @@ impl RegionSetCore {
         allocator: OriginAllocator,
     ) -> Result<ControlBox<Self, OriginAllocator>, B5BuildRejection> {
         validate_canonical_descriptor_for_build(descriptor)?;
+        // Every admitted record consumes a seat. Bound all possible owned box
+        // extents and seats before allocation so fitting publication adds only
+        // proven in-range values and cannot introduce a refusal after writes.
+        descriptor.cold_capacity
+            .checked_mul(size_of::<ColdRecord>() + ColdRecord::maximum_boxed_bytes())
+            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
         let young = DirectBuffer::prepare(descriptor.young_capacity, &allocator)?;
         let old = DirectBuffer::prepare(descriptor.old_capacity, &allocator)?;
         let mut cold = ControlVec::new_in(allocator.clone());
@@ -340,6 +355,7 @@ impl RegionSetCore {
                 young,
                 old,
                 cold,
+                boxed_record_bytes: 0,
                 literal_origins: Vec::new(),
             },
             allocator,
@@ -381,6 +397,19 @@ impl RegionSetCore {
         }
     }
 
+    pub(super) fn boxed_record_bytes(&self) -> usize {
+        self.boxed_record_bytes
+    }
+
+    pub(super) fn append_record(&mut self, slot: ColdSlot) {
+        assert!(self.cold.len() < self.descriptor.cold_capacity);
+        let boxed_record_bytes = self.boxed_record_bytes
+            .checked_add(slot.record.boxed_requested_bytes())
+            .expect("prepared cold capacity bounds every owned box extent");
+        self.cold.push(slot);
+        self.boxed_record_bytes = boxed_record_bytes;
+    }
+
     /// Requested extents of the actual owning containers, excluding external
     /// payload backing. Vector capacity denotes real allocated elements here.
     pub(super) fn requested_bytes(&self) -> usize {
@@ -389,11 +418,7 @@ impl RegionSetCore {
             + self.old.requested_bytes()
             + self.cold.capacity() * size_of::<ColdSlot>()
             + self.literal_origins.capacity() * size_of::<ResidentLiteralOrigin>()
-            + self
-                .cold
-                .iter()
-                .map(|slot| slot.record.boxed_requested_bytes())
-                .sum::<usize>()
+            + self.boxed_record_bytes
     }
 }
 
@@ -406,6 +431,9 @@ impl RegionSetCore {
         // Published resource drops report through this outer containment,
         // rather than the preparation-only resource wrapper.
         for (index, slot) in self.cold.drain(..).enumerate() {
+            self.boxed_record_bytes = self.boxed_record_bytes
+                .checked_sub(slot.record.boxed_requested_bytes())
+                .expect("each withdrawn box contributes its exact owned extent");
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop_cold_record(slot.record);
             }));
@@ -414,6 +442,7 @@ impl RegionSetCore {
                 core::mem::forget(payload);
             }
         }
+        debug_assert_eq!(self.boxed_record_bytes, 0);
         first_incident
     }
 }

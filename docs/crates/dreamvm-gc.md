@@ -1070,7 +1070,10 @@ bounded cases do not establish complete geometry or cadence parity.
 Process heap observation carries the actual requested extents of the published
 safe core, initialized word/start buffers, typed cold-vector capacity, selected
 Fun, NativeRecord and MagicRef payload boxes, and active literal-origin
-metadata. Each concrete allocation is counted once. It excludes
+metadata. A private exact boxed-payload byte total is maintained when cold
+records gain or lose custody, so both requested extents and occupied cold
+payload pressure remain constant-time observations. Each concrete allocation
+is counted once. It excludes
 borrowed literal owners, external payload/manifest backing and unpublished
 transaction candidates. It is neither allocator usable size
 nor a VM-wide memory total. The scalar follows the existing owner-qualified
