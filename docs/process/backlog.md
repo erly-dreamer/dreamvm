@@ -534,14 +534,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   covers two tagged monitors on one observer; its existence is not unfinished
   infrastructure. Requalify affected clock behavior when its contract changes.
 
-- **Node-wide enumeration and trace selection.** Complete or qualify
-  system_info(procs) using current owners. Session process-domain all/existing
-  selection uses the original global exclusion and physical-seat grants;
-  legacy all and Port-domain bulk enable still need a complete consumer.
-  Verify actual target records, returned counts, and publication ordering.
-  Remove the old four-surface measurements from current claims; a correct
-  global count does not establish global record inspection.
-
 - **Gleam ecosystem suites still need anchored coverage.** The locked Gleam
   build-project fixture runs stdlib list transformations and Unicode/string
   FFI on DREAM and pinned OTP. A real `gleam_otp` counter actor also covers
@@ -566,21 +558,9 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   integers. Revisit when the backend can represent a raw reference version;
   do not fork or locally reimplement Argon2 solely for this uncommon direct
   NIF-stub call.
-- **Classic `high_watermark`/`low_watermark` busy-port flow control.** Both
-  watermarks are stored, reported, and inherited exactly as OTP reports them,
-  but nothing consumes them: DREAM has no send-queue depth to compare against,
-  so a port never goes busy and a sender is never suspended. Closing this needs
-  a modelled send queue on the connected socket, not an option fix. `delay_send`
-  is only a batching hint and stays outside the parity verdict. The remaining
-  modern-host operation tail is enumerated in the inet crate scope and the
-  parity register.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
-- **Debugger introspection.** Extend the supported register/frame inspection
-  contexts to remaining tail, post-body, intercepted, trapped, internal and
-  native stops through their original execution owners. A missing context
-  currently refuses only the query and preserves the suspended target.
 
 ### Acceptance and test infrastructure
 
@@ -786,19 +766,12 @@ must identify the actual build profile and workload.
   nextest's process-per-test avoids). Each passes in isolation. Run them with
   `cargo test -- --ignored` or `just acceptance`, and periodically prove each
   ignore still masks contention rather than a product bug.
-- Add loom harnesses for the cross-scheduler MPSC inbox, work-stealing deque,
-  dist inbox sharding, `PortTable` notify race, `AsyncBifVmState`
-  isolation, and migration FIFO flush. Follow ADR 0014 and use the
-  `SocketDeliveryRegistry` harness as the template.
 - Add a property differential xtask and expand proptest coverage for
   interpreter load/call soundness, ETS match-spec purity, GC reachability, and
   distribution ETF round trips. Add maintained `proper_statem`/`proper_fsm`
   package-level state-machine coverage.
 - Run erlfuzz as a bounded background differential soak. Triage crashes and
   divergences as immediate bugs.
-- Add a real-BEAM N>1 regression for an `erl_tracer` callback returning
-  `remove` while a sibling requests tracee migration. Prove the module-tracer
-  association and process flags clear together.
 - Finish trace-session construction and identity parity: validate the name,
   tracer, and options accepted by `trace_session_create/3`; replace rank-based
   weak references with OTP's monotonic weak identity; make the strong slot
@@ -807,10 +780,6 @@ must identify the actual build profile and workload.
 - Migrate remaining local CLI test helpers when touching their callers. Shared
   tests/support already supplies self-cleaning TempDir and TempFile guards;
   the guard implementation itself is complete. Avoid a bulk mechanical rewrite.
-
-- Add bounded ignored rebar3 differentials for `new`, Common Test pass/fail,
-  release construction and boot, PTY interactive shell, cover, xref, and one
-  locked online dependency. Reuse existing fixtures.
 - Periodically run key suites with `+S {8,16,32}`; ordinary tests use
   `DEBUG_TEST_PIN=2`.
 - Audit hard-coded subprocess timeouts and sleep-based races across CLI
@@ -865,9 +834,6 @@ trace-token propagation.
 - **Distribution serve loop.** Extract the duplicated daemon
   `serve_on_demand_dist_step` only with LiveView and multi-node Phoenix
   acceptance coverage for ordering and lifecycle.
-- **Boot completion.** Replace the boot driver's growing retry-on-`Drained`
-  list with one predicate for processes waiting on unresolved external
-  conditions.
 - **Crate organization.** Finish the physical `dreamvm-sched` split after the
   native-process boundary establishes process-kernel and BEAM-engine
   ownership. Audit `dreamvm-etf` versus `erly-etf` per export when distribution

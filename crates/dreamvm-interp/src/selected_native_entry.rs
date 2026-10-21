@@ -560,6 +560,37 @@ pub(super) struct NativeLocalCallState {
     paid: Option<u32>,
     returned_x_clobber: bool,
 }
+impl NativeLocalCallState {
+    #[cfg(test)]
+    pub(crate) fn new_for_debugger_test(owner: ExecutionModuleDispatchBorrow, arity: u32) -> Self {
+        let module = owner.module().semantic_identity();
+        Self {
+            owner,
+            generation: core::num::NonZeroU64::MIN,
+            entry_ip: 0,
+            arity,
+            kind: NativeLocalCallKind::Call,
+            entry_mode: NativeLocalCallEntryMode::Direct,
+            base_y: 0,
+            base_words: 0,
+            base_calls: 0,
+            capacity: 4,
+            parents: 0,
+            frame_words: 0,
+            resume: 0,
+            source: InstructionSource {
+                function: FunctionSourceIdentity {
+                    module,
+                    entry: Label::NO_FAIL,
+                },
+                offset: InstructionOffset::new(0),
+            },
+            observed: 0,
+            paid: None,
+            returned_x_clobber: false,
+        }
+    }
+}
 // One instruction's move-only debit retirement, retained only across a
 // pre-body scheduling or retained-frame trace checkpoint. It owns no resident
 // word roots.

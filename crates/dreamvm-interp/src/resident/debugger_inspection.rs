@@ -591,6 +591,7 @@ impl ProcessImpl {
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::Dispatch)?
             .dispatch_borrow();
+        let mut ip = self.ip;
         let mut returning = (self.yielding_bif.is_some() && self.ip > 0)
             || self.direct_tail_return_pending
             || self.terminate_on_resume
@@ -600,6 +601,7 @@ impl ProcessImpl {
                 .parked_direct_process_bif_trap
                 .as_ref()
                 .is_some_and(|h| h.stage == ParkedResidentProcessBifTrapStage::Returned);
+        let mut top = self.y_top;
         let mut frames = Vec::new();
         frames
             .try_reserve(self.call_stack.len().saturating_mul(2).saturating_add(2))

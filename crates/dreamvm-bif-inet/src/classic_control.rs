@@ -1037,7 +1037,10 @@ mod tests {
         let _identity = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
         let owner = domain.mint_pid(1, 0).unwrap();
         let port = domain.mint_port(1).unwrap();
-        let route = Arc::new(crate::ClassicTcpRouteRegistry::new());
+        let route = Arc::new(crate::tcp::TcpRegistry::new());
+        route
+            .prepare_classic_locator(port.clone(), &domain)
+            .unwrap();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

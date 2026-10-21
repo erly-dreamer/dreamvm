@@ -10586,7 +10586,7 @@ fn debugger_inspection_post_body_settlement() {
         let mut process2 = make_process();
         process2.seed_activated_dispatch_module(&module);
         let ret_val2 = proof.small(88).unwrap();
-        process2.completed_return = Some(crate::resident::ResidentCompletedReturnHolder {
+        process2.completed_return = Some(crate::ResidentCompletedReturnHolder {
             root: ret_val2,
             detach: None,
             source: None,
@@ -10618,45 +10618,17 @@ fn debugger_inspection_post_body_settlement() {
         let val1 = proof.small(43).unwrap();
         let mut bank = crate::selected_native_entry::NativeIntegerBank::try_new(
             4,
-            process.nil_word,
-            dreamvm_term::ProcessWord::NON_VALUE,
+            proof.nil(),
+            proof.non_value(),
         )
         .unwrap();
         bank.x[0] = val0;
         bank.x[1] = val1;
         bank.live_x = 2;
         let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
-        process.native_local_call.active =
-            Some(crate::selected_native_entry::NativeLocalCallState {
-                owner,
-                generation: core::num::NonZeroU64::MIN,
-                entry_ip: 0,
-                arity: 2,
-                kind: crate::selected_native_entry::NativeLocalCallKind::Call,
-                entry_mode: crate::selected_native_entry::NativeLocalCallEntryMode::Direct,
-                base_y: 0,
-                base_words: 0,
-                base_calls: 0,
-                capacity: 4,
-                parents: 0,
-                frame_words: 0,
-                resume: 0,
-                source: crate::selected_native_entry::InstructionSource {
-                    function: crate::selected_native_entry::FunctionSourceIdentity {
-                        module: process
-                            .dispatch_module
-                            .as_ref()
-                            .unwrap()
-                            .module()
-                            .semantic_identity(),
-                        entry: Label::NO_FAIL,
-                    },
-                    offset: crate::selected_native_entry::InstructionOffset::new(0),
-                },
-                observed: 0,
-                paid: None,
-                returned_x_clobber: false,
-            });
+        process.native_local_call.active = Some(
+            crate::selected_native_entry::NativeLocalCallState::new_for_debugger_test(owner, 2),
+        );
         process.native_local_call.bank = Some(bank);
 
         assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 2);
@@ -10720,12 +10692,11 @@ fn debugger_inspection_post_body_settlement() {
             )
             .unwrap();
 
-        process.parked_direct_process_bif_trap =
-            Some(crate::resident::ParkedResidentProcessBifTrap {
-                call,
-                stage: crate::resident::ParkedResidentProcessBifTrapStage::Declined,
-                fallback: None,
-            });
+        process.parked_direct_process_bif_trap = Some(crate::ParkedResidentProcessBifTrap {
+            call,
+            stage: crate::ParkedResidentProcessBifTrapStage::Declined,
+            fallback: None,
+        });
 
         assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
         let prebody = process
