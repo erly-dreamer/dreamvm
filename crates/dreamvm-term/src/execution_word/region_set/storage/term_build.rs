@@ -4750,69 +4750,71 @@ mod tests {
                     "shared keys use the synchronous graph producer"
                 );
                 let mut session = SelectedTermBuildSession::new();
-                let mut apply = |kind: u8, argument: usize| {
-                    loop {
-                        let step = match kind {
-                            0 => SelectedTermBuildStep::Small(argument as i64),
-                            1 => SelectedTermBuildStep::Tuple(argument),
-                            2 => SelectedTermBuildStep::Map {
-                                pair_count: argument,
-                                budget: map_budget,
-                            },
-                            _ => unreachable!(),
-                        };
-                        let progress = session.apply_bounded(step, slice).unwrap();
-                        #[cfg(feature = "map-census-scratch")]
-                        {
-                            if let Some(scratch) = &session.builder.map_census {
+                {
+                    let mut apply = |kind: u8, argument: usize| {
+                        loop {
+                            let step = match kind {
+                                0 => SelectedTermBuildStep::Small(argument as i64),
+                                1 => SelectedTermBuildStep::Tuple(argument),
+                                2 => SelectedTermBuildStep::Map {
+                                    pair_count: argument,
+                                    budget: map_budget,
+                                },
+                                _ => unreachable!(),
+                            };
+                            let progress = session.apply_bounded(step, slice).unwrap();
+                            #[cfg(feature = "map-census-scratch")]
+                            {
+                                if let Some(scratch) = &session.builder.map_census {
+                                    scratch_peak = scratch_peak.max(
+                                        (scratch.seen_values.capacity()
+                                            + scratch.seen_nodes.capacity()
+                                            + scratch.touched_values.capacity()
+                                            + scratch.touched_nodes.capacity())
+                                            * size_of::<usize>(),
+                                    );
+                                }
+                            }
+                            #[cfg(not(feature = "map-census-scratch"))]
+                            if let Some(SelectedTermBuildPending::MapCensus(census)) =
+                                &session.pending
+                            {
                                 scratch_peak = scratch_peak.max(
-                                    (scratch.seen_values.capacity()
-                                        + scratch.seen_nodes.capacity()
-                                        + scratch.touched_values.capacity()
-                                        + scratch.touched_nodes.capacity())
+                                    (census.seen_values.capacity() + census.seen_nodes.capacity())
                                         * size_of::<usize>(),
                                 );
                             }
-                        }
-                        #[cfg(not(feature = "map-census-scratch"))]
-                        if let Some(SelectedTermBuildPending::MapCensus(census)) = &session.pending
-                        {
-                            scratch_peak = scratch_peak.max(
-                                (census.seen_values.capacity() + census.seen_nodes.capacity())
-                                    * size_of::<usize>(),
-                            );
-                        }
-                        let (done, work) = match progress {
-                            SelectedTermBuildProgress::Complete { work } => (true, work),
-                            SelectedTermBuildProgress::Pending { work } => (false, work),
-                        };
-                        logical_work += work;
-                        if done {
-                            break;
-                        }
-                        if transfer {
-                            session = std::mem::take(&mut session).into_transfer().restore();
-                        }
-                    }
-                };
-                for index in 0..count {
-                    if family != "empty" {
-                        apply(0, index);
-                        if family == "deep" {
-                            for _ in 0..depth {
-                                apply(1, 1);
+                            let (done, work) = match progress {
+                                SelectedTermBuildProgress::Complete { work } => (true, work),
+                                SelectedTermBuildProgress::Pending { work } => (false, work),
+                            };
+                            logical_work += work;
+                            if done {
+                                break;
+                            }
+                            if transfer {
+                                session = std::mem::take(&mut session).into_transfer().restore();
                             }
                         }
-                        apply(0, 9);
+                    };
+                    for index in 0..count {
+                        if family != "empty" {
+                            apply(0, index);
+                            if family == "deep" {
+                                for _ in 0..depth {
+                                    apply(1, 1);
+                                }
+                            }
+                            apply(0, 9);
+                        }
+                        if family == "nonmap" {
+                            apply(1, 2);
+                        } else {
+                            apply(2, usize::from(family != "empty"));
+                        }
                     }
-                    if family == "nonmap" {
-                        apply(1, 2);
-                    } else {
-                        apply(2, usize::from(family != "empty"));
-                    }
+                    apply(1, count);
                 }
-                apply(1, count);
-                drop(apply);
                 session.finish().unwrap()
             };
             assert_eq!(
@@ -4966,6 +4968,9 @@ mod tests {
         loop {
             if let (Some(plan), _) = session.finish_bounded(1).unwrap() {
                 drop(plan);
+                // Completion installs a fresh builder for the next session.
+                // The sealed plan has no census field; RAII owns retirement
+                // of the previous builder's private scratch.
                 assert!(session.builder.map_census.is_none());
                 break;
             }
