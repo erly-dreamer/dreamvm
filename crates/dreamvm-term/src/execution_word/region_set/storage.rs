@@ -1066,21 +1066,25 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
             "true" | "false" => {}
             _ => return Err(()),
         }
+        Ok(definition)
+    }
+
+    fn validate_fields(&self, field_count: usize) -> Result<(), ()> {
         let mut previous = None;
         for index in 0..field_count {
-            let key = definition.atom(5 + index)?;
+            let key = self.atom(5 + index)?;
             if previous.is_some_and(|previous| previous > key.index()) {
                 return Err(());
             }
             previous = Some(key.index());
-            let ordinal = definition.value_index(index).ok_or(())?;
+            let ordinal = self.value_index(index).ok_or(())?;
             if ordinal >= field_count
-                || (0..index).any(|earlier| definition.value_index(earlier) == Some(ordinal))
+                || (0..index).any(|earlier| self.value_index(earlier) == Some(ordinal))
             {
                 return Err(());
             }
         }
-        Ok(definition)
+        Ok(())
     }
 
     fn tuple_coordinate(&self, word: ExecutionWord) -> Result<(DirectSpace, usize), ()> {
@@ -1171,7 +1175,9 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
         else {
             return None;
         };
-        usize::try_from(value).ok()
+        usize::try_from(value)
+            .ok()
+            .filter(|physical| self.tuple_arity(order).is_ok_and(|count| *physical < count))
     }
 
     fn field_name(&self, index: usize) -> Option<&'static AtomIndex> {
@@ -16126,6 +16132,9 @@ fn initialize_term_build_native_record(
         fields.len(),
     )
     .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    definition
+        .validate_fields(fields.len())
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
     if definition.module() != &resolve_term_build_atom(plan, module)?
         || definition.name() != &resolve_term_build_atom(plan, name)?
         || definition.is_exported() != is_exported

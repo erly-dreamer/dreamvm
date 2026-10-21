@@ -1096,7 +1096,14 @@ impl TermBuildNode {
                     fields.get(index - 1).copied().flatten()
                 }
             }
-            Self::NativeRecord { definition, module, name, field_names, fields, .. } => match index {
+            Self::NativeRecord {
+                definition,
+                module,
+                name,
+                field_names,
+                fields,
+                ..
+            } => match index {
                 0 => Some(*definition),
                 1 => Some(*module),
                 2 => Some(*name),
