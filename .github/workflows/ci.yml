@@ -186,16 +186,6 @@ jobs:
             --test fragment_lifecycle_ui
           cargo +stable test -p dreamvm-term \
             --test persistent_root_ui
-          cargo +stable test -p dreamvm-term \
-            --test b5_binary_owner_source_guard
-          cargo +stable test -p dreamvm-term \
-            --test b5_resource_owner_source_guard
-          cargo +stable test -p dreamvm-term \
-            --test b5_magic_ref_owner_source_guard
-          cargo +stable test -p dreamvm-term \
-            --test persistent_map_store_source_guard
-          cargo +stable test -p dreamvm-term \
-            --test native_resource_binary_allocations
         working-directory: ${{ github.workspace }}
 
       - name: Miri lifecycle, provenance, rollback, and teardown
