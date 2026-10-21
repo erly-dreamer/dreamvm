@@ -18,7 +18,21 @@
 %%   list_dict/0     -> true        (list-form dict == single-key dict)
 %%   list_has_dict/0 -> [{a,1},{b,2}] (sorted; order-independent compare)
 -module(process_info_self_list_dict).
--export([run/0, list_dict/0, list_dict_sorted/0]).
+-export([run/0, list_dict/0, list_dict_sorted/0, duplicate_receipts/0]).
+
+%% The same compiled bracket measures duplicate atom keys and duplicate
+%% dictionary tuples. OTP caches the ordinary atom item by index but calls
+%% process_info_aux for each dictionary tuple occurrence.
+duplicate_receipts() ->
+    Pid = self(),
+    {receipt(Pid, [status, status]),
+     receipt(Pid, [{dictionary, a}, {dictionary, a}])}.
+
+receipt(Pid, Keys) ->
+    {reductions, Before} = erlang:process_info(Pid, reductions),
+    _ = erlang:process_info(Pid, Keys),
+    {reductions, After} = erlang:process_info(Pid, reductions),
+    After - Before.
 
 list_dict() ->
     put(a, 1),

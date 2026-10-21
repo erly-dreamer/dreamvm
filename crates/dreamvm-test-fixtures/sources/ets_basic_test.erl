@@ -8,23 +8,30 @@
 %%        round trip, then insert {key, 42}, look up key, and return the value
 %%        field (position 2) of the first result.
 -module(ets_basic_test).
--export([run/0, member_private_work/0]).
+-export([run/0, member_table_owner/0, member_private_work/0]).
 
 %% Measure both keys through the same compiled call and receipt bracket.
-%% The table and keys exist before either bracket, so construction is outside
-%% the marginal member receipt. The deep key exceeds one semantic work slice.
-member_private_work() ->
-    Table = ets:new(member_private_work, [set]),
+%% Keep the named table alive while a separate process measures member/2.
+%% The test starts its caller only after this owner blocks in receive.
+member_table_owner() ->
+    member_private_work = ets:new(member_private_work, [named_table, public, set]),
     Deep = deep_key(96, leaf),
     Shallow = deep_key(1, leaf),
-    true = ets:insert(Table, {Deep, present}),
-    true = ets:insert(Table, {Shallow, present}),
+    true = ets:insert(member_private_work, {Deep, present}),
+    true = ets:insert(member_private_work, {Shallow, present}),
+    receive stop -> ok end.
+
+%% The table is externally populated before this process starts. Build keys
+%% before either receipt bracket; the deep key exceeds one semantic work slice.
+member_private_work() ->
+    Deep = deep_key(96, leaf),
+    Shallow = deep_key(1, leaf),
+    Table = member_private_work,
     DeepReds = member_reds(Table, Deep),
     ShallowReds = member_reds(Table, Shallow),
     {reductions, BeforePut} = process_info(self(), reductions),
     _ = erlang:put(member_private_work_followon, ok),
     {reductions, AfterPut} = process_info(self(), reductions),
-    true = ets:delete(Table),
     {DeepReds, ShallowReds, AfterPut - BeforePut}.
 
 member_reds(Table, Key) ->

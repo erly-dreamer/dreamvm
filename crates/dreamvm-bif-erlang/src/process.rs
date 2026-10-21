@@ -3282,19 +3282,48 @@ fn selected_process_info_request(args: BifArgs<'_>) -> Result<(SelectedIntrospec
 
         let mut valid = true;
         let mut projection_failed = false;
+        let mut charged_items = 0u32;
+        let mut seen_atoms = Vec::<Atom>::new();
         let visit = key
             .visit_list(usize::MAX, |item| match item {
-                TermRefListItem::Element(item) => match selected_process_info_key_is_valid(item) {
-                    Ok(true) => true,
-                    Ok(false) => {
-                        valid = false;
-                        false
+                TermRefListItem::Element(item) => {
+                    match item.as_atom().map_err(|_| ()) {
+                        Ok(Some(atom)) => {
+                            if selected_process_info_atom_request(&atom).is_none() {
+                                valid = false;
+                                return false;
+                            }
+                            // OTP caches each ordinary atom key's value in
+                            // part_res[ix]. Duplicates reuse that one billed
+                            // process_info_aux call.
+                            if !seen_atoms.contains(&atom) {
+                                seen_atoms.push(atom);
+                                charged_items = charged_items.saturating_add(1);
+                            }
+                            true
+                        }
+                        Ok(None) => match selected_process_info_key_is_valid(item) {
+                            Ok(true) => {
+                                // Tuple2 dictionary keys bypass part_res and
+                                // call process_info_aux for every occurrence.
+                                charged_items = charged_items.saturating_add(1);
+                                true
+                            }
+                            Ok(false) => {
+                                valid = false;
+                                false
+                            }
+                            Err(()) => {
+                                projection_failed = true;
+                                false
+                            }
+                        },
+                        Err(()) => {
+                            projection_failed = true;
+                            false
+                        }
                     }
-                    Err(()) => {
-                        projection_failed = true;
-                        false
-                    }
-                },
+                }
                 TermRefListItem::ImproperTail(_) => {
                     valid = false;
                     false
@@ -3304,14 +3333,14 @@ fn selected_process_info_request(args: BifArgs<'_>) -> Result<(SelectedIntrospec
         if projection_failed || !valid {
             return Err(());
         }
-        let RegionSetListVisit::Proper { elements } = visit else {
+        let RegionSetListVisit::Proper { .. } = visit else {
             return Err(());
         };
         Ok((
             SelectedIntrospectRequest::KeyList {
                 request_argument: 1,
             },
-            u32::try_from(elements).unwrap_or(u32::MAX),
+            charged_items,
         ))
     })
     .map_err(|_| ())?

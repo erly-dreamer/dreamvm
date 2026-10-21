@@ -185,6 +185,33 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                     fixture = Some(module);
                 }
             }
+            let module = fixture.unwrap();
+            let owner_entry = scheduler
+                .prepare_selected_direct_entry(
+                    scheduler.atom_table().intern("member_table_owner").unwrap(),
+                    &[],
+                )
+                .unwrap();
+            let owner = scheduler.spawn_activated_module(
+                Arc::clone(&module),
+                owner_entry,
+                SpawnOpts {
+                    min_heap_size: Some(1_000_000),
+                    ..SpawnOpts::default()
+                },
+            );
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                assert!(Instant::now() < deadline, "ETS owner setup deadline");
+                match scheduler.run_one() {
+                    crate::RunResult::Waiting(pid) if pid == owner => break,
+                    crate::RunResult::Exception(pid, failure) => {
+                        panic!("ETS owner {pid:?}: {failure:?}")
+                    }
+                    crate::RunResult::Drained => scheduler.park_for_io_public(1),
+                    _ => {}
+                }
+            }
             let entry = scheduler
                 .prepare_selected_direct_entry(
                     scheduler
@@ -194,7 +221,7 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                     &[],
                 )
                 .unwrap();
-            let module = fixture.unwrap();
+            let probe_module = Arc::clone(&module);
             // Match the pinned OTP oracle's presized spawn. Importing the
             // resident candidate otherwise triggers a public GC charge that
             // is unrelated to ETS member's authored receipt.
@@ -212,13 +239,36 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                 .vm_registries
                 .runtime_metrics
                 .reductions_total();
-            let mut yielded = 0;
+            let mut yielded_member = 0;
             let deadline = Instant::now() + Duration::from_secs(60);
             let result = loop {
                 assert!(Instant::now() < deadline, "ETS member receipt deadline");
                 match scheduler.run_one() {
                     crate::RunResult::Yielded(pid) if pid == caller => {
-                        yielded += 1;
+                        let at_member = scheduler
+                            .kernel
+                            .with_beam_task(&caller, |task| {
+                                use dreamvm_ir::Instruction;
+                                let instruction = probe_module
+                                    .module()
+                                    .instructions
+                                    .get(task.interp.ip);
+                                let dest = match instruction {
+                                    Some(Instruction::CallExt { dest, .. }
+                                    | Instruction::CallExtOnly { dest, .. }) => dest,
+                                    _ => return false,
+                                };
+                                probe_module
+                                    .module()
+                                    .atom(dest.module)
+                                    .is_some_and(|atom| atom.as_str() == "ets")
+                                    && probe_module
+                                        .module()
+                                        .atom(dest.function)
+                                        .is_some_and(|atom| atom.as_str() == "member")
+                            })
+                            .unwrap_or(false);
+                        yielded_member += usize::from(at_member);
                         let process_reductions = scheduler
                             .test_with_resident(&caller, |process| process.reductions)
                             .expect("yielded process remains resident");
@@ -251,7 +301,10 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                 scheduler.kernel.gc_accounting.totals().0,
                 collections_before
             );
-            assert!(yielded > 0, "the nested key must resume semantic work");
+            assert!(
+                yielded_member > 0,
+                "the measured ETS member call must resume semantic work"
+            );
             let Term::Tuple(ref receipts) = result else {
                 panic!("ETS fixture returned {result:?}");
             };
