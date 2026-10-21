@@ -477,7 +477,7 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
         expected: 2,
         identity: Some(owner.root_scan_identity(&domain.lease).unwrap()),
         qualification: Some(Arc::clone(&qualification)),
-        matches: Vec::new(),
+        matches: Default::default(),
         values: vec![PreparedGetMapElementsValueSelection::Resident(pin)],
     });
     let forward = workspace
