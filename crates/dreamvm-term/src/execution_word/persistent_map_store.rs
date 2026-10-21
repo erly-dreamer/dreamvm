@@ -8813,6 +8813,48 @@ impl PersistentSemanticForest {
         }
     }
 
+    /// Retain one original source selection for the existing immutable
+    /// visitor. This operation-local owner does not confer receiver ingress
+    /// authority or replace the binding's publication epoch.
+    pub(super) fn literal_source_visit_root(
+        &self,
+        source: PersistentLiteralSource,
+        offset: u64,
+        shape: FragmentRootShape,
+    ) -> Result<PersistentMapPairRoot, PersistentMapRejection> {
+        if !self.literal_source_contains(source, offset, shape) {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        match source {
+            PersistentLiteralSource::Fragment { owner, segment } => {
+                let edge = self
+                    .fragment_edges
+                    .get(owner)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let segment = super::SegmentId::new(segment)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                let offset = super::WordOffset::new(offset)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                let location = FragmentRootLocation::from_region_set_detach(shape, segment, offset);
+                let object = edge
+                    .semantic_backing()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .resolve_location(location)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                Ok(PersistentMapPairRoot::Fragment(
+                    edge.select_semantic_child(object)
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+                ))
+            }
+            PersistentLiteralSource::Store { store } => Ok(PersistentMapPairRoot::NestedMap(
+                self.nested_stores
+                    .get(store)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .clone_for_root(),
+            )),
+        }
+    }
+
     pub(super) fn literal_root_projection(
         &self,
         root: usize,

@@ -354,7 +354,7 @@ impl<'source> LiveRegionSemanticSource<'source> {
                     .then_some(descriptor),
             ));
         }
-        self.descriptor_value(qualified, projected)
+        self.descriptor_value(reference, qualified, projected)
             .map(|value| (value, None))
     }
 
@@ -471,13 +471,14 @@ impl<'source> LiveRegionSemanticSource<'source> {
             }
             DecodedExecutionWord::External(reference) => {
                 let (qualified, projected) = self.qualified_descriptor_view(reference)?;
-                self.descriptor_value(qualified, projected)
+                self.descriptor_value(reference, qualified, projected)
             }
         }
     }
 
     fn descriptor_value<'value>(
         &'value self,
+        reference: crate::execution_word::ExternalReference,
         qualified: DescriptorReference,
         projected: Result<ResidentDescriptorView<'value>, B5ProjectionRejection>,
     ) -> Result<SemanticValue<'value, LiveSemanticObject>, PersistentMapRejection> {
@@ -607,7 +608,7 @@ impl<'source> LiveRegionSemanticSource<'source> {
                         let child = Self::flat_map_field_word(map, index)?;
                         return self.word_value(child);
                     }
-                    projected => self.descriptor_value(qualified, projected)?,
+                    projected => self.descriptor_value(reference, qualified, projected)?,
                 }
             }
             _ => self.word_value(word)?,
@@ -634,7 +635,7 @@ impl<'source> LiveRegionSemanticSource<'source> {
                         let child = Self::flat_map_loader_field_word(map, index)?;
                         return self.word_value(child);
                     }
-                    projected => self.descriptor_value(qualified, projected)?,
+                    projected => self.descriptor_value(reference, qualified, projected)?,
                 }
             }
             _ => self.word_value(word)?,
