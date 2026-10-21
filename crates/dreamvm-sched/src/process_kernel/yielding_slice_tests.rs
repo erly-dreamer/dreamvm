@@ -19,12 +19,12 @@ struct Probe {
     /// `fcalls` at the start of each resumed slice.
     fcalls_at_resume: Vec<i32>,
     public_reductions_at_resume: Vec<u64>,
-    printer_pid: Option<DreamPid>,
-    printer_order_calls: usize,
-    printer_semantic_calls: usize,
-    printer_snapshots: usize,
-    printer_ordered_snapshots: usize,
-    printer_refuse_order_once: bool,
+    root_order_pid: Option<DreamPid>,
+    root_order_calls: usize,
+    root_semantic_calls: usize,
+    root_snapshots: usize,
+    root_ordered_snapshots: usize,
+    root_refuse_order_once: bool,
 }
 
 thread_local! {
@@ -36,9 +36,9 @@ pub(super) fn observe_printer_order(
 ) -> Result<(), YieldingResumeFailure> {
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
-        if probe.printer_pid.as_ref() == Some(&destination.task.interp.pid) {
-            probe.printer_order_calls += 1;
-            if core::mem::take(&mut probe.printer_refuse_order_once) {
+        if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.root_order_calls += 1;
+            if core::mem::take(&mut probe.root_refuse_order_once) {
                 return Err(YieldingResumeFailure::Allocation);
             }
         }
@@ -51,8 +51,8 @@ pub(super) fn observe_printer_semantic_pair(
 ) {
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
-        if probe.printer_pid.as_ref() == Some(&destination.task.interp.pid) {
-            probe.printer_semantic_calls += 1;
+        if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.root_semantic_calls += 1;
         }
     });
 }
@@ -63,9 +63,9 @@ pub(super) fn observe_printer_snapshot(
 ) {
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
-        if probe.printer_pid.as_ref() == Some(&destination.task.interp.pid) {
-            probe.printer_snapshots += 1;
-            probe.printer_ordered_snapshots +=
+        if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.root_snapshots += 1;
+            probe.root_ordered_snapshots +=
                 usize::from(order != dreamvm_error::YieldingMapSnapshotOrder::Representation);
         }
     });
@@ -474,8 +474,8 @@ fn check_printer_root_order(refuse_order_once: bool) {
             );
             PROBE.with(|probe| {
                 let mut probe = probe.borrow_mut();
-                probe.printer_pid = Some(caller.clone());
-                probe.printer_refuse_order_once = refuse_order_once;
+                probe.root_order_pid = Some(caller.clone());
+                probe.root_refuse_order_once = refuse_order_once;
             });
             let collections_before = scheduler.kernel.gc_accounting.totals().0;
             scheduler.test_surrender_slot_per_yielded_slice(true);
@@ -539,14 +539,11 @@ fn check_printer_root_order(refuse_order_once: bool) {
             );
             PROBE.with(|probe| {
                 let probe = probe.borrow();
-                assert_eq!(
-                    probe.printer_order_calls,
-                    1 + usize::from(refuse_order_once)
-                );
-                assert_eq!(probe.printer_semantic_calls, 0);
-                assert_eq!(probe.printer_snapshots, 1);
-                assert_eq!(probe.printer_ordered_snapshots, 0);
-                assert!(!probe.printer_refuse_order_once);
+                assert_eq!(probe.root_order_calls, 1 + usize::from(refuse_order_once));
+                assert_eq!(probe.root_semantic_calls, 0);
+                assert_eq!(probe.root_snapshots, 1);
+                assert_eq!(probe.root_ordered_snapshots, 0);
+                assert!(!probe.root_refuse_order_once);
             });
             // Pinned OTP 29.0.5 sort_worker_receipt: the complete result
             // summary checks the precision-limited diagnostic bytes as well.
@@ -562,6 +559,164 @@ fn check_printer_root_order(refuse_order_once: bool) {
                     ]),
                 ])
             );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn real_map_construction_root_order_survives_collection_and_refusal() {
+    use erly_etf::Term;
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+            let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+            let mut bifs = dreamvm_bif_erlang::BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+            let mut fixture = None;
+            let mut observer_module = None;
+            for name in [
+                "otp/erlang",
+                "otp/erts_internal",
+                "otp/lists",
+                "otp/maps",
+                "maps_advanced_diff",
+                "selected_counters_magic_ref",
+            ] {
+                let parsed =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+                let lowered =
+                    dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+                let module = scheduler
+                    .activate_portable_module(Arc::new(lowered))
+                    .unwrap();
+                if name == "maps_advanced_diff" {
+                    fixture = Some(Arc::clone(&module));
+                }
+                if name == "selected_counters_magic_ref" {
+                    observer_module = Some(module);
+                }
+            }
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    scheduler.atom_table().intern("await_one").unwrap(),
+                    &[],
+                )
+                .unwrap();
+            let observer = scheduler.spawn_activated_module(
+                observer_module.unwrap(),
+                entry,
+                SpawnOpts::default(),
+            );
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    scheduler
+                        .atom_table()
+                        .intern("constructor_nested_hybrid")
+                        .unwrap(),
+                    &[],
+                )
+                .unwrap();
+            let caller = scheduler.spawn_activated_module(
+                fixture.unwrap(),
+                entry,
+                SpawnOpts {
+                    min_heap_size: Some(1_000_000),
+                    ..SpawnOpts::default()
+                },
+            );
+            PROBE.with(|probe| {
+                *probe.borrow_mut() = Probe {
+                    root_order_pid: Some(caller.clone()),
+                    ..Probe::default()
+                };
+            });
+            scheduler.test_surrender_slot_per_yielded_slice(true);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut gc_before = None;
+            let mut collected_while_live = false;
+            let mut gc_reply = false;
+            let mut result = None;
+            while result.is_none() || !gc_reply || scheduler.kernel.has_beam_tasks() {
+                assert!(
+                    Instant::now() < deadline,
+                    "constructor root-order collection deadline"
+                );
+                match scheduler.run_one() {
+                    crate::RunResult::Yielded(pid) if pid == caller => {
+                        let in_order = PROBE.with(|probe| probe.borrow().root_order_calls > 1000);
+                        if gc_before.is_none()
+                            && in_order
+                            && scheduler.kernel.test_has_resident_yielding_bif(&caller)
+                        {
+                            gc_before = Some(scheduler.vm_registries().gc_accounting.totals().0);
+                            PROBE.with(|probe| probe.borrow_mut().root_refuse_order_once = true);
+                            assert!(
+                                scheduler
+                                    .kernel
+                                    .test_request_major_gc(&caller, &observer, 94103)
+                            );
+                        }
+                    }
+                    crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) => {
+                        let value = dreamvm_etf::owned_to_etf(value).unwrap();
+                        if pid == caller {
+                            assert!(result.replace(value).is_none());
+                        } else {
+                            assert_eq!(pid, observer);
+                            assert!(!gc_reply);
+                            assert_eq!(
+                                value,
+                                Term::Tuple(vec![
+                                    Term::Atom(erly_symbols::Atom::known("garbage_collect")),
+                                    Term::Integer(94103),
+                                    Term::Atom(erly_symbols::Atom::known("true")),
+                                ])
+                            );
+                            gc_reply = true;
+                        }
+                    }
+                    crate::RunResult::Exception(pid, failure) => {
+                        panic!("constructor fixture {pid:?}: {failure:?}")
+                    }
+                    crate::RunResult::Exited(_, reason, _) => {
+                        panic!("constructor fixture abnormal exit: {reason:?}")
+                    }
+                    crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => {
+                        panic!("constructor fixture terminated VM")
+                    }
+                    crate::RunResult::Drained => scheduler.park_for_io_public(1),
+                    _ => {}
+                }
+                if let Some(before) = gc_before
+                    && scheduler.vm_registries().gc_accounting.totals().0 > before
+                    && scheduler.kernel.test_has_resident_yielding_bif(&caller)
+                {
+                    collected_while_live = true;
+                }
+            }
+            scheduler.test_surrender_slot_per_yielded_slice(false);
+            assert!(gc_before.is_some());
+            assert!(collected_while_live);
+            assert!(gc_reply);
+            assert_eq!(result, Some(Term::Atom(erly_symbols::Atom::known("true"))));
+            PROBE.with(|probe| {
+                let probe = probe.borrow();
+                assert!(probe.root_order_calls > 1000);
+                assert!(
+                    !probe.root_refuse_order_once,
+                    "the actual comparator retry consumed the refusal"
+                );
+            });
         })
         .unwrap()
         .join()
