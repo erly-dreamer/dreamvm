@@ -3628,11 +3628,30 @@ fn b5_miri_binary_match_context_only_root_retains_exact_lease() {
 #[test]
 fn binary_context_cursor_build_reuses_source_view_without_mutating_aliases() {
     let domain = Domain::new();
-    let fixture = binary_graph_fixture(&domain);
+    let fixture = binary_graph_fixture_with_cold_capacity(&domain, 4);
     let mut owner = fixture.owner;
     let mut roots = fixture.roots.into_vec();
     let mut context_ordinal = 2;
     for fitting in [false, true] {
+        if fitting {
+            let descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
+            let grown = owner
+                .grow_stopped_inner(
+                    Some(&domain.lease),
+                    roots.into_boxed_slice(),
+                    B5Growth {
+                        young_capacity: descriptor.young_capacity,
+                        old_capacity: descriptor.old_capacity,
+                        cold_capacity: descriptor.cold_len + 1,
+                    },
+                    RelocationFaultSelector::default(),
+                )
+                .unwrap_or_else(|failure| {
+                    panic!("fitting cursor fixture reserve: {:?}", failure.rejection)
+                });
+            owner = grown.owner;
+            roots = grown.roots.into_vec();
+        }
         let original = roots[context_ordinal];
         let mut source = owner
             .with_owner_term_ref(original, |term| {
@@ -3725,8 +3744,8 @@ fn binary_context_cursor_build_reuses_source_view_without_mutating_aliases() {
         roots.push(commit.exported_root);
         context_ordinal = roots.len() - 1;
     }
-    // The two original commits consume the fixture's spare directory
-    // slots. Reserve another slot through the canonical stopped growth
+    // The replacement and fitting controls consume their actual cold slots.
+    // Reserve another slot through the canonical stopped growth
     // before requiring the additional fused cohort to fit without moving.
     let descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
     let grown = owner

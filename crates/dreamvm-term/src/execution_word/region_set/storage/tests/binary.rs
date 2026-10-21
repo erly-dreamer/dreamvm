@@ -515,7 +515,16 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
         .unwrap();
     assert!(appended.rewritten_existing_roots.is_none());
     assert_eq!(super::b5_families::physical_identity(&owner), before_base);
-    assert_eq!(owner.requested_bytes().unwrap(), before_bytes);
+    assert_eq!(
+        owner.requested_bytes().unwrap(),
+        before_bytes
+            + size_of::<ResidentFunDescriptor>()
+            + size_of::<ContainedMagicRefDescriptor>()
+    );
+    assert_eq!(
+        owner.requested_bytes().unwrap(),
+        super::b5_families::physical_requested_bytes(&owner)
+    );
     assert!(owner.requested_bytes().unwrap() >= resident_bytes);
     assert_eq!(
         appended.replacement_young_binary_words,

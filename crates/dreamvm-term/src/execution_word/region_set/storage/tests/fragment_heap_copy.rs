@@ -534,7 +534,10 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
         .unwrap_or_else(|_| panic!("one inhabited MagicRef import must install"));
     let after = owner_projection_state(&success.owner);
     assert_fragment_reserved_geometry(&success.owner, 7);
-    assert_eq!(after.requested_bytes, before.requested_bytes);
+    assert_eq!(
+        after.requested_bytes,
+        before.requested_bytes + size_of::<ContainedMagicRefDescriptor>()
+    );
     assert_eq!(
         after.requested_bytes,
         super::b5_families::physical_requested_bytes(&success.owner)

@@ -3058,7 +3058,16 @@ fn fused_tuple_update_relocates_existing_compound_roots_once() {
                 assert!(!commit.retirement_incident);
                 let after = owner_projection_state(&owner);
                 assert_eq!(after.base_address, before.base_address);
-                assert_eq!(after.requested_bytes, before.requested_bytes);
+                assert_eq!(
+                    after.requested_bytes,
+                    before.requested_bytes
+                        + (after.literal_origin_capacity - before.literal_origin_capacity)
+                            * size_of::<ResidentLiteralOrigin>()
+                );
+                assert_eq!(
+                    after.requested_bytes,
+                    b5_families::physical_requested_bytes(&owner)
+                );
                 assert_eq!(after.descriptor.old_len, before.descriptor.old_len);
                 assert_eq!(
                     after.descriptor.cold_len,
@@ -4002,6 +4011,13 @@ struct BinaryGraphFixture {
 }
 
 fn binary_graph_fixture(domain: &Domain) -> BinaryGraphFixture {
+    binary_graph_fixture_with_cold_capacity(domain, 6)
+}
+
+fn binary_graph_fixture_with_cold_capacity(
+    domain: &Domain,
+    cold_capacity: usize,
+) -> BinaryGraphFixture {
     let payload: Arc<[u8]> = Arc::from(vec![0x5a; 1024]);
     let mut young = direct_input_with_capacity(5, 5, DirectStartShape::Boxed);
     let young_binary_index = append_direct_object(
@@ -4062,7 +4078,7 @@ fn binary_graph_fixture(domain: &Domain) -> BinaryGraphFixture {
         ]
         .into_boxed_slice(),
         hamt_descriptors: Box::new([]),
-        descriptor_capacity: 6,
+        descriptor_capacity: cold_capacity,
     };
     let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
     let tuple = owner
@@ -4291,6 +4307,7 @@ struct OwnerProjectionState {
     base_address: usize,
     backing_identity: (usize, usize, usize, usize, usize, usize),
     requested_bytes: usize,
+    literal_origin_capacity: usize,
     identity: (RegionOwnerGeneration, TermScopeEpoch),
     descriptor: CanonicalDescriptor,
     direct_words: Box<[(DirectSpace, usize, DirectStartShape, ObjectStorageWord)]>,
@@ -4432,6 +4449,7 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
         base_address: b5_families::physical_identity(owner).0,
         backing_identity: b5_families::physical_identity(owner),
         requested_bytes: source.core.requested_bytes(),
+        literal_origin_capacity: source.core.literal_origins.capacity(),
         identity: owner.owner_identity().unwrap(),
         descriptor: source.descriptor,
         direct_words: direct_words.into_boxed_slice(),

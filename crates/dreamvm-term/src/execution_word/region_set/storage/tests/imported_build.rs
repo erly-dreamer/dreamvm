@@ -511,7 +511,14 @@ fn fitting_native_record_term_tail_preserves_roots_and_field_aliases() {
         .unwrap();
     let after = owner_projection_state(&owner);
     assert_eq!(after.base_address, before.base_address);
-    assert_eq!(after.requested_bytes, before.requested_bytes);
+    assert_eq!(
+        after.requested_bytes,
+        before.requested_bytes + size_of::<ResidentNativeRecordDescriptor>()
+    );
+    assert_eq!(
+        after.requested_bytes,
+        super::b5_families::physical_requested_bytes(&owner)
+    );
     assert!(commit.rewritten_existing_roots.is_none());
     assert_eq!(after.descriptor.cold_len, 4);
     let DecodedExecutionWord::External(reference) = commit.exported_root.decode().unwrap() else {
@@ -3571,7 +3578,16 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
     assert!(commit.rewritten_existing_roots.is_none());
     let after = owner_projection_state(&owner);
     assert_eq!(after.base_address, before.base_address);
-    assert_eq!(after.requested_bytes, before.requested_bytes);
+    assert_eq!(
+        after.requested_bytes,
+        before.requested_bytes
+            + (after.literal_origin_capacity - before.literal_origin_capacity)
+                * size_of::<ResidentLiteralOrigin>()
+    );
+    assert_eq!(
+        after.requested_bytes,
+        super::b5_families::physical_requested_bytes(&owner)
+    );
     assert_eq!(after.descriptors, before.descriptors);
     assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len);
     assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 22);
@@ -3946,7 +3962,16 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
             let after = owner_projection_state(&owner);
             if !refuse_before_swap {
                 assert_eq!(after.base_address, before.base_address);
-                assert_eq!(after.requested_bytes, before.requested_bytes);
+                assert_eq!(
+                    after.requested_bytes,
+                    before.requested_bytes
+                        + (after.literal_origin_capacity - before.literal_origin_capacity)
+                            * size_of::<ResidentLiteralOrigin>()
+                );
+                assert_eq!(
+                    after.requested_bytes,
+                    super::b5_families::physical_requested_bytes(&owner)
+                );
                 assert_eq!(
                     after.descriptor.young_len,
                     before.descriptor.young_len + [3, 2, 0, 5][literal_index]
@@ -4182,7 +4207,16 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
         .unwrap();
     let after = owner_projection_state(&owner);
     assert_eq!(after.base_address, before.base_address);
-    assert_eq!(after.requested_bytes, before.requested_bytes);
+    assert_eq!(
+        after.requested_bytes,
+        before.requested_bytes
+            + (after.literal_origin_capacity - before.literal_origin_capacity)
+                * size_of::<ResidentLiteralOrigin>()
+    );
+    assert_eq!(
+        after.requested_bytes,
+        super::b5_families::physical_requested_bytes(&owner)
+    );
     assert_eq!(after.direct_words, before.direct_words);
     assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 1);
     assert_eq!(
