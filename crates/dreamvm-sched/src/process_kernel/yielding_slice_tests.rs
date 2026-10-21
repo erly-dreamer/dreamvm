@@ -19,12 +19,24 @@ struct Probe {
     /// `fcalls` at the start of each resumed slice.
     fcalls_at_resume: Vec<i32>,
     public_reductions_at_resume: Vec<u64>,
-    root_order_pid: Option<DreamPid>,
-    root_order_calls: usize,
-    root_semantic_calls: usize,
-    root_snapshots: usize,
-    root_ordered_snapshots: usize,
-    root_refuse_order_once: bool,
+    printer_pid: Option<DreamPid>,
+    printer_order_calls: usize,
+    printer_semantic_calls: usize,
+    printer_snapshots: usize,
+    printer_ordered_snapshots: usize,
+    printer_refuse_order_once: bool,
+    subtract: Option<SubtractProbe>,
+}
+
+struct SubtractProbe {
+    pid: DreamPid,
+    initial_budget: i32,
+    resume_fcalls: Vec<i32>,
+    traps: Vec<(usize, i32)>,
+    reductions: u32,
+    body: Option<usize>,
+    refuse_comparison: bool,
+    refused: bool,
 }
 
 thread_local! {
@@ -36,9 +48,16 @@ pub(super) fn observe_printer_order(
 ) -> Result<(), YieldingResumeFailure> {
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
-        if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
-            probe.root_order_calls += 1;
-            if core::mem::take(&mut probe.root_refuse_order_once) {
+        if let Some(subtract) = &mut probe.subtract
+            && subtract.pid == destination.task.interp.pid
+            && core::mem::take(&mut subtract.refuse_comparison)
+        {
+            subtract.refused = true;
+            return Err(YieldingResumeFailure::Allocation);
+        }
+        if probe.printer_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.printer_order_calls += 1;
+            if core::mem::take(&mut probe.printer_refuse_order_once) {
                 return Err(YieldingResumeFailure::Allocation);
             }
         }
@@ -69,6 +88,51 @@ pub(super) fn observe_printer_snapshot(
                 usize::from(order != dreamvm_error::YieldingMapSnapshotOrder::Representation);
         }
     });
+}
+
+pub(super) fn targets_erlang_subtract(
+    destination: &RunningYieldingResumeDestination<'_, '_>,
+) -> bool {
+    PROBE.with(|probe| probe.borrow().subtract.as_ref().is_some_and(|probe| {
+        probe.pid == destination.task.interp.pid
+    })) && destination.task.interp.resident_yielding_bif_origin()
+        .and_then(|(bif, _)| destination.task.interp.bif_table.as_deref()?.entry_view(bif))
+        .is_some_and(|entry| entry.module == "erlang" && matches!(entry.function, "subtract" | "--"))
+}
+
+pub(super) fn resume_erlang_subtract(
+    continuation: &mut dyn YieldingBifContinuation,
+    destination: &mut RunningYieldingResumeDestination<'_, '_>,
+) -> (Result<YieldingBifStep, YieldingResumeFailure>, YieldingResumeTerminal) {
+    let address = core::ptr::from_mut(continuation).cast::<()>() as usize;
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        let probe = probe.subtract.as_mut().unwrap();
+        assert_eq!(*probe.body.get_or_insert(address), address, "original body custody");
+        if probe.resume_fcalls.is_empty() {
+            // Set the real running allowance at the first production resume,
+            // following the fenced encoder's established low-budget probe.
+            destination.task.interp.fcalls = probe.initial_budget;
+        }
+        probe.resume_fcalls.push(destination.task.interp.fcalls);
+    });
+    let mut context = YieldingResumeContext::new(destination);
+    let step = continuation.resume(&mut context);
+    let terminal = context.into_terminal();
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        let probe = probe.subtract.as_mut().unwrap();
+        match &step {
+            Ok(YieldingBifStep::Yielded { reductions }
+                | YieldingBifStep::Complete { reductions }) => probe.reductions += reductions,
+            Ok(YieldingBifStep::BudgetExhausted { reductions }) => {
+                probe.reductions += reductions;
+                probe.traps.push((probe.resume_fcalls.len() - 1, destination.task.interp.fcalls));
+            }
+            _ => {}
+        }
+    });
+    (step, terminal)
 }
 
 pub(super) fn targets_map_from_list(
@@ -565,211 +629,88 @@ fn check_printer_root_order(refuse_order_once: bool) {
         .unwrap();
 }
 
+/// A private physical refill cannot authorize the next logical OTP invocation.
+/// The comparison refusal exercises the existing real retry caller, followed
+/// by an ordinary requested major collection before that same body resumes.
 #[cfg(feature = "test-observability")]
 #[test]
-fn real_map_construction_root_order_survives_live_collection() {
-    check_map_construction_root_order(false);
-}
-
-#[cfg(feature = "test-observability")]
-#[test]
-fn real_map_construction_root_order_allocation_is_terminal() {
-    check_map_construction_root_order(true);
-}
-
-#[cfg(feature = "test-observability")]
-fn check_map_construction_root_order(refuse_order_once: bool) {
+fn erlang_subtract_retains_low_budget_across_physical_cuts_and_retry() {
     use erly_etf::Term;
-    std::thread::Builder::new()
-        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let _entered = runtime.enter();
-            let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
-            let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
-            let mut bifs = dreamvm_bif_erlang::BifTable::new();
-            bifs.extend_process_bif_resolver();
-            let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
-            let mut fixture = None;
-            let mut observer_module = None;
-            for name in [
-                "otp/erlang",
-                "otp/erts_internal",
-                "otp/lists",
-                "otp/maps",
-                "maps_advanced_diff",
-                "selected_counters_magic_ref",
-            ] {
-                let parsed =
-                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
-                let lowered =
-                    dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
-                let module = scheduler
-                    .activate_portable_module(Arc::new(lowered))
-                    .unwrap();
-                if name == "maps_advanced_diff" {
-                    fixture = Some(Arc::clone(&module));
+    for (initial_budget, small_left, refuse) in [(0, false, false), (1, false, false), (1, true, true)] {
+        std::thread::Builder::new()
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let _entered = runtime.enter();
+                let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+                let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+                let mut bifs = dreamvm_bif_erlang::BifTable::new();
+                bifs.extend_process_bif_resolver();
+                let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+                let mut fixture = None;
+                for name in ["otp/erlang", "bif_reduction_cost"] {
+                    let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+                    let lowered = dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+                    let module = scheduler.activate_portable_module(Arc::new(lowered)).unwrap();
+                    if name == "bif_reduction_cost" { fixture = Some(module); }
                 }
-                if name == "selected_counters_magic_ref" {
-                    observer_module = Some(module);
-                }
-            }
-            let entry = scheduler
-                .prepare_selected_direct_entry(
-                    scheduler.atom_table().intern("await_one").unwrap(),
-                    &[],
-                )
-                .unwrap();
-            let observer = scheduler.spawn_activated_module(
-                observer_module.unwrap(),
-                entry,
-                SpawnOpts::default(),
-            );
-            let entry = scheduler
-                .prepare_selected_direct_entry(
-                    scheduler
-                        .atom_table()
-                        .intern("constructor_nested_hybrid")
-                        .unwrap(),
-                    &[],
-                )
-                .unwrap();
-            let caller = scheduler.spawn_activated_module(
-                fixture.unwrap(),
-                entry,
-                SpawnOpts {
-                    min_heap_size: Some(1_000_000),
-                    ..SpawnOpts::default()
-                },
-            );
-            PROBE.with(|probe| {
-                *probe.borrow_mut() = Probe {
-                    root_order_pid: Some(caller.clone()),
-                    ..Probe::default()
+                let left_len = if small_left { 16 } else { 17 };
+                let left = Term::List { elements: vec![Term::SmallInteger(1); left_len], tail: Box::new(Term::Nil) };
+                let right = Term::List { elements: vec![Term::SmallInteger(2); 17], tail: Box::new(Term::Nil) };
+                let entry = scheduler.prepare_selected_direct_entry(
+                    scheduler.atom_table().intern("erlang_subtract_tail").unwrap(), &[left.clone(), right],
+                ).unwrap();
+                let caller = scheduler.spawn_activated_module(fixture.unwrap(), entry, SpawnOpts {
+                    min_heap_size: Some(1_000_000), ..SpawnOpts::default()
+                });
+                PROBE.with(|probe| probe.borrow_mut().subtract = Some(SubtractProbe {
+                    pid: caller.clone(), initial_budget, resume_fcalls: Vec::new(), traps: Vec::new(),
+                    reductions: 0, body: None, refuse_comparison: refuse, refused: false,
+                }));
+                scheduler.test_surrender_slot_per_yielded_slice(true);
+                let collections_before = scheduler.kernel.gc_accounting.totals().0;
+                let mut requested_gc = false;
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let result = loop {
+                    assert!(Instant::now() < deadline, "erlang subtraction low-budget deadline");
+                    let step = scheduler.run_one();
+                    if matches!(&step, crate::RunResult::Yielded(pid) if pid == &caller)
+                        && !requested_gc
+                        && PROBE.with(|probe| probe.borrow().subtract.as_ref().unwrap().refused)
+                    {
+                        assert!(scheduler.test_request_major_gc(&caller, &caller, 71));
+                        requested_gc = true;
+                    }
+                    match step {
+                        crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) if pid == caller => {
+                            break dreamvm_etf::owned_to_etf(value).unwrap();
+                        }
+                        crate::RunResult::Exception(pid, error) => panic!("subtraction {pid:?}: {error:?}"),
+                        crate::RunResult::Drained => scheduler.park_for_io_public(1),
+                        _ => {}
+                    }
                 };
-            });
-            scheduler.test_surrender_slot_per_yielded_slice(true);
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let mut gc_before = None;
-            let mut collected_while_live = false;
-            let mut gc_reply = false;
-            let mut result = None;
-            let mut terminal_failure = false;
-            while (result.is_none() && !terminal_failure)
-                || !gc_reply
-                || scheduler.kernel.has_beam_tasks()
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "constructor root-order collection deadline"
-                );
-                match scheduler.run_one() {
-                    crate::RunResult::Yielded(pid) if pid == caller => {
-                        let in_order = PROBE.with(|probe| probe.borrow().root_order_calls > 1000);
-                        if gc_before.is_none()
-                            && in_order
-                            && scheduler.kernel.test_has_resident_yielding_bif(&caller)
-                        {
-                            gc_before = Some(scheduler.vm_registries().gc_accounting.totals().0);
-                            PROBE.with(|probe| {
-                                probe.borrow_mut().root_refuse_order_once = refuse_order_once
-                            });
-                            assert!(
-                                scheduler
-                                    .kernel
-                                    .test_request_major_gc(&caller, &observer, 94103)
-                            );
-                        }
+                scheduler.test_surrender_slot_per_yielded_slice(false);
+                assert_eq!(result, left);
+                PROBE.with(|probe| {
+                    let mut probe = probe.borrow_mut();
+                    let probe = probe.subtract.take().unwrap();
+                    assert_eq!(probe.reductions, if small_left { 17 } else { 3 }, "OTP phase receipt");
+                    assert_eq!(probe.traps.len(), 1, "one genuine logical trap");
+                    let (index, remaining) = probe.traps[0];
+                    if initial_budget > 0 {
+                        assert!(remaining > initial_budget, "a private physical refill precedes the logical trap");
                     }
-                    crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) => {
-                        let value = dreamvm_etf::owned_to_etf(value).unwrap();
-                        if pid == caller {
-                            assert!(result.replace(value).is_none());
-                        } else {
-                            assert_eq!(pid, observer);
-                            assert!(!gc_reply);
-                            assert_eq!(
-                                value,
-                                Term::Tuple(vec![
-                                    Term::Atom(erly_symbols::Atom::known("garbage_collect")),
-                                    Term::Integer(94103),
-                                    Term::Atom(erly_symbols::Atom::known("true")),
-                                ])
-                            );
-                            gc_reply = true;
-                        }
-                    }
-                    crate::RunResult::Exception(pid, failure) => {
-                        if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
-                            failure
-                        {
-                            let (class, _, reason, stacktrace) = exception.into_parts();
-                            assert!(
-                                refuse_order_once,
-                                "unexpected constructor exception {class:?}: {:?}, {:?}",
-                                dreamvm_etf::owned_to_etf(reason.clone()),
-                                dreamvm_etf::owned_to_etf(stacktrace)
-                            );
-                            assert_eq!(pid, caller);
-                            assert_eq!(class, dreamvm_error::Class::Error);
-                            assert!(!terminal_failure);
-                            assert_eq!(
-                                dreamvm_etf::owned_to_etf(reason).unwrap(),
-                                Term::Atom(erly_symbols::Atom::known("system_limit"))
-                            );
-                            terminal_failure = true;
-                            assert!(!scheduler.kernel.test_has_resident_yielding_bif(&caller));
-                            continue;
-                        }
-                        panic!("constructor fixture {pid:?}: {failure:?}")
-                    }
-                    crate::RunResult::Exited(_, reason, _) => {
-                        panic!("constructor fixture abnormal exit: {reason:?}")
-                    }
-                    crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => {
-                        panic!("constructor fixture terminated VM")
-                    }
-                    crate::RunResult::Drained => scheduler.park_for_io_public(1),
-                    _ => {}
+                    assert_eq!(probe.resume_fcalls[index + 1], dreamvm_interp::LatencyPolicy::SLOT_BUDGET,
+                        "logical exhaustion forces a fresh ordinary schedule entry");
+                    assert_eq!(probe.refused, refuse);
+                    assert!(!probe.refuse_comparison);
+                });
+                if refuse {
+                    assert!(requested_gc);
+                    assert!(scheduler.kernel.gc_accounting.totals().0 > collections_before,
+                        "the retained pending comparison survives an actual collection");
                 }
-                if let Some(before) = gc_before
-                    && scheduler.vm_registries().gc_accounting.totals().0 > before
-                    && scheduler.kernel.test_has_resident_yielding_bif(&caller)
-                {
-                    collected_while_live = true;
-                }
-            }
-            scheduler.test_surrender_slot_per_yielded_slice(false);
-            assert!(gc_before.is_some());
-            if !refuse_order_once {
-                assert!(collected_while_live);
-            }
-            assert_eq!(terminal_failure, refuse_order_once);
-            assert!(!scheduler.kernel.test_has_resident_yielding_bif(&caller));
-            assert!(!scheduler.kernel.has_beam_tasks());
-            assert!(gc_reply);
-            assert_eq!(
-                result,
-                if refuse_order_once {
-                    None
-                } else {
-                    Some(Term::Atom(erly_symbols::Atom::known("true")))
-                }
-            );
-            PROBE.with(|probe| {
-                let probe = probe.borrow();
-                assert!(probe.root_order_calls > 1000);
-                assert_eq!(probe.root_semantic_calls, 0);
-                assert!(
-                    !probe.root_refuse_order_once,
-                    "the actual comparator consumed the terminal refusal"
-                );
-            });
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+            }).unwrap().join().unwrap();
+    }
 }

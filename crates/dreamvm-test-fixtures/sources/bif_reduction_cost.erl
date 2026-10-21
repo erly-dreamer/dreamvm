@@ -39,7 +39,7 @@
 -module(bif_reduction_cost).
 -export([slope/0, interleave/0, slope_trapping/0, slope_deep/0,
          subtract_interleave/2, subtract_tail/2, subtract_catch/2,
-         erlang_subtract_oracle/0,
+         erlang_subtract_oracle/0, erlang_subtract_tail/2,
          reverse_interleave/1, reverse_tail/1, reverse_catch/1,
          argument_pin_oracle/0,
          seq_interleave/3, seq_tail/3,
@@ -312,6 +312,9 @@ subtract_catch(Lhs, Rhs) ->
 %% These probes select erlang:subtract/2, not the independent native lists
 %% provider above. Inputs and receiver copies precede each reduction bracket.
 %% OTP 29.0.5 erl_bif_lists.c owns the threshold and phase-rounding laws.
+erlang_subtract_tail(L, R) ->
+    erlang:subtract(L, R).
+
 erlang_subtract_oracle() ->
     Cases = [{lists:duplicate(16, x), lists:duplicate(33, y)},
              {lists:duplicate(17, x), lists:duplicate(16, y)},
