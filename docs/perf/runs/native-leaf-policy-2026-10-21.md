@@ -6,9 +6,10 @@ The target complete consumer costs 53.94 times the baseline child CPU and
 and host arithmetic projection. This does not close S4 or establish a first
 machine-native link.
 
-This draft records the initial quiet comparison. Additional target
-confirmation and compact raw sidecar packaging remain pending before final
-acceptance of this record.
+An additional four A/A and four A/B target repetitions confirm the rejection:
+child CPU rises 54.23 times and instructions rise 34.10 times. The initial
+and confirmation phases retain their separate summaries and all raw records;
+together they provide eleven paired A/B target observations.
 
 ## Frozen products
 
@@ -64,7 +65,7 @@ cell, ABI fusion or new native-call exit is measured.
 
 ## Complete-consumer measurements
 
-Each row uses seven A/A and seven interleaved A/B repetitions, pinned to CPU
+Each initial row uses seven A/A and seven interleaved A/B repetitions, pinned to CPU
 8, with checked stdout and work digest. User instructions and cycles come
 from perf. Child CPU is `wait4` user plus system CPU; perf task-clock is
 retained separately. Measurements include process startup and teardown.
@@ -82,6 +83,20 @@ the nearly unchanged instruction count does not establish an improvement.
 Fibonacci is within noise, with A/A CPU changing +1.322%. All peak RSS
 ranges overlap; no memory improvement is claimed.
 
+The separate target confirmation uses four further A/A and four A/B
+repetitions under the same frozen source and products. Median child CPU is
+226.3785 ms baseline and 12275.768 ms candidate (+5322.674%, 54.23 times).
+Instructions increase 3309.701% and cycles increase 5671.370%. A/A CPU
+changes -1.031%. The confirmation CPU ranges are 221.575 to 229.960 ms
+baseline and 12158.779 to 12346.404 ms candidate. RSS ranges still overlap.
+Neither phase is discarded or substituted for the other.
+
+The quiet-window evidence includes host samples and the compiler hold and
+resume record: the TLS compiler process group is held before test clocks at
+02:35:33 UTC and resumed at 02:56:02 UTC after all bounded measurements and
+confirmation finish. This qualifies this local policy comparison, not broader
+runtime recovery.
+
 Replay the commands with each frozen CLI, using the frozen source fixture
 directory as `FIXTURES`:
 
@@ -95,8 +110,18 @@ Expected results are respectively `12500002500000`, `16`, and `24157817`.
 The checked launchers, run driver, host observations and initial row JSON
 remain under
 `/home/devuser/dream-slot-4-disk/native-leaf-fixed-work-4844d3bb30/`.
-Each case directory contains `compare-7.json`; the run driver is
-`run-matrix.py`. Compact repository sidecar preservation is pending.
+Each case directory contains `compare-7.json`; the target also contains
+`compare-4.json`. The run driver is `run-matrix.py`.
+
+The [raw sidecar](native-leaf-policy-2026-10-21.json.zst) preserves those
+complete initial and confirmation JSON records, exact command arrays, checked
+launchers and driver, host samples, compiler hold/resume record, original
+freeze manifests, full Cargo JSON feature closures, correctness smokes and
+qualification logs. Each archived file has its original absolute path,
+SHA-256 and UTF-8 content; fixture input hashes are retained separately.
+The ELF hashes above are independently rechecked during packaging. Compression
+uses one zstd worker. The sidecar SHA-256 is
+`7d4b645d3723d40d5758d038fa329633355788f55f8dc060bc809afa204d42d0`.
 
 ## Disposition
 

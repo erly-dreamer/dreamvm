@@ -22,8 +22,11 @@
   Actual cold and warm callee entry, return, overflow deopt and boxed-input
   refusal are independently qualified on real fixtures. The
   [dated record](../runs/native-leaf-policy-2026-10-21.md) owns frozen product
-  identities and replay commands. Additional target confirmation and compact
-  raw packaging remain pending in that draft.
+  identities, replay commands and compact raw evidence. Four additional A/A
+  and four A/B target repetitions confirm the result: 226.3785 ms baseline
+  versus 12275.768 ms candidate (+5322.674% CPU), +3309.701% instructions and
+  +5671.370% cycles. Initial and confirmation phases are preserved separately,
+  giving eleven paired A/B target observations.
 - **Reopen when:** A concrete cheaper call boundary can compete with existing
   host scalar projection on complete consumers without changing admission,
   epoch, refusal, root or reduction contracts. Merely nominating short leaves
