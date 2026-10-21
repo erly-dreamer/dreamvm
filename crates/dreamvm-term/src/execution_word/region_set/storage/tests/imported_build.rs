@@ -983,6 +983,51 @@ fn native_record_update_retains_definition_and_applies_final_field_value() {
 }
 
 #[test]
+fn fused_module_empty_tuple_update_constructs_no_object_or_words() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Tuple(vec![]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let source = builder.existing(roots.get(0).unwrap())?;
+        let result = builder.tuple_update(source, 0, &[])?;
+        builder.select_result(result)
+    })
+    .unwrap()
+    .prepare_same_vm_module_literal_term_build(
+        prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([]),
+            plan,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(commit.exported_root, ExecutionWord::empty_tuple());
+    assert_eq!(
+        (
+            commit.constructed_objects,
+            commit.constructed_words,
+            commit.allocation_words
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(owner.generation_word_lens(), (0, 0));
+    owner.close();
+}
+
+#[test]
 fn fused_module_literal_build_supports_zero_and_one_role_with_root_relocation() {
     let domain = Domain::new();
     let mut empty = RegionSetOwner::build_empty(&domain.lease).unwrap();

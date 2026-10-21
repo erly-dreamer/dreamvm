@@ -2306,7 +2306,11 @@ impl RegionSetOwner {
             shared,
             plan,
         } = prepared;
-        let constructed_objects = plan.nodes.len();
+        let constructed_objects = plan
+            .node_placements
+            .iter()
+            .filter(|placement| !matches!(placement, TermBuildNodePlacement::EmptyTuple))
+            .count();
         let constructed_words = plan.direct_words;
         let allocation_words = plan.allocation_words;
         let mut shared = Some(shared);

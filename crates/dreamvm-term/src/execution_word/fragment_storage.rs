@@ -506,12 +506,14 @@ impl ExecutionWordProof {
         FragmentStorageWord::atom(index)
     }
 
-    /// Mint the proof-only Fragment nil encoding.
+    /// Mint the proof-only zero-word Fragment empty tuple encoding.
     #[must_use]
     pub const fn fragment_empty_tuple(&self) -> FragmentStorageWord {
         FragmentStorageWord::empty_tuple()
     }
 
+    /// Mint the proof-only Fragment nil encoding.
+    #[must_use]
     pub const fn fragment_nil(&self) -> FragmentStorageWord {
         FragmentStorageWord::nil()
     }

@@ -246,7 +246,19 @@ fn repeated_native_record_updates_match_pinned_otp() {
         let actual = vm
             .run_scheduled_etf("native_records", function, &args)
             .map(dreamvm_etf::owned_to_etf)
-            .unwrap_or_else(|error| panic!("DREAM {function}/{iterations} failed: {error}"))
+            .unwrap_or_else(|error| {
+                if let dreamvm::VmError::CallError(inner) = &error
+                    && let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                        inner.as_ref()
+                {
+                    panic!(
+                        "DREAM {function}/{iterations} failed: reason={:?}, stack={:?}",
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                    );
+                }
+                panic!("DREAM {function}/{iterations} failed: {error}")
+            })
             .expect("fixed-work record result must project to ETF");
         let expected = dreamvm_test_harness::parse_term_notation(notation)
             .expect("fixed OTP result notation must parse");

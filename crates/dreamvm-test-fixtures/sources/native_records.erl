@@ -20,7 +20,7 @@
          gc_stress/1,
          update_register_fixed/1, update_literal_fixed/1, create_fixed/1,
          canonical_empty_tuple_probe/1, canonical_empty_tuple_receiver/1,
-         canonical_empty_tuple_pterm_info/1]).
+         canonical_empty_tuple_pterm_info/1, canonical_empty_tuple_receive/1]).
 
 %% Local (unexported) records.
 -record #point{x=0, y=0}.
@@ -192,15 +192,16 @@ canonical_empty_tuple_probe(N) ->
 
 canonical_empty_tuple_receiver(N) ->
     Parent = self(),
-    Receiver = spawn(fun() ->
-        receive {First, Second} ->
-            Parent ! {erts_debug:same(First, Second),
-                      erts_debug:same(First, {}),
-                      First =:= {}, term_to_binary(First)}
-        end
-    end),
+    Receiver = spawn(?MODULE, canonical_empty_tuple_receive, [Parent]),
     Receiver ! {erlang:make_tuple(N - N, unused), {}},
     receive Result -> Result end.
+
+canonical_empty_tuple_receive(Parent) ->
+    receive {First, Second} ->
+        Parent ! {erts_debug:same(First, Second),
+                  erts_debug:same(First, {}),
+                  First =:= {}, term_to_binary(First)}
+    end.
 
 canonical_empty_tuple_pterm_info(_N) ->
     [begin
