@@ -8813,6 +8813,39 @@ impl PersistentSemanticForest {
         }
     }
 
+    /// Borrow original Fragment storage for the actual selected literal
+    /// object. Copy writers use this before scalarization so leaf payloads
+    /// and manifest joins retain their original physical qualification.
+    pub(super) fn literal_fragment_source(
+        &self,
+        source: PersistentLiteralSource,
+        offset: u64,
+        shape: FragmentRootShape,
+    ) -> Result<(&PersistentFragmentSemanticEdge, ResolvedFragmentRoot), PersistentMapRejection>
+    {
+        if !self.literal_source_contains(source, offset, shape) {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let PersistentLiteralSource::Fragment { owner, segment } = source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let edge = self
+            .fragment_edges
+            .get(owner)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let segment = super::SegmentId::new(segment)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        let offset = super::WordOffset::new(offset)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        let location = FragmentRootLocation::from_region_set_detach(shape, segment, offset);
+        let object = edge
+            .semantic_backing()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+            .resolve_location(location)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        Ok((edge, object))
+    }
+
     /// Retain one original source selection for the existing immutable
     /// visitor. This operation-local owner does not confer receiver ingress
     /// authority or replace the binding's publication epoch.
@@ -8826,21 +8859,8 @@ impl PersistentSemanticForest {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
         match source {
-            PersistentLiteralSource::Fragment { owner, segment } => {
-                let edge = self
-                    .fragment_edges
-                    .get(owner)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                let segment = super::SegmentId::new(segment)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let offset = super::WordOffset::new(offset)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let location = FragmentRootLocation::from_region_set_detach(shape, segment, offset);
-                let object = edge
-                    .semantic_backing()
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                    .resolve_location(location)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            PersistentLiteralSource::Fragment { .. } => {
+                let (edge, object) = self.literal_fragment_source(source, offset, shape)?;
                 Ok(PersistentMapPairRoot::Fragment(
                     edge.select_semantic_child(object)
                         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,

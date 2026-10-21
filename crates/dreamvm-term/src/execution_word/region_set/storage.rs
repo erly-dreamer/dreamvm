@@ -195,7 +195,8 @@ use super::super::fragment_lifecycle::{
 };
 use super::super::otp_internal_hash_source;
 use super::super::persistent_map::{
-    PersistentMapPairRoot, PersistentRoot, PersistentTermValueSource, PortableImmediate,
+    PersistentFragmentSemanticEdge, PersistentMapPairRoot, PersistentRoot,
+    PersistentTermValueSource, PortableImmediate,
 };
 use super::super::persistent_map_store::{
     CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource, FixedMapKeyState,
@@ -8134,6 +8135,39 @@ impl<'owner> LiveB5Source<'owner> {
             }
         }
         Ok(consume(slot, plan, record))
+    }
+
+    fn literal_fragment_source(
+        &self,
+        reference: ExternalReference,
+    ) -> Result<
+        (&'owner PersistentFragmentSemanticEdge, ResolvedFragmentRoot),
+        PersistentMapRejection,
+    > {
+        self.with_validated_external(
+            reference,
+            RelocationWordLocation::Root(0),
+            |_, plan, record| {
+                if plan.kind != DescriptorRecordKind::ResidentLiteralArea {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let descriptor = record.literal_area();
+                descriptor
+                    .source
+                    .literal_forest
+                    .as_deref()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .literal_fragment_source(
+                        descriptor.selection,
+                        reference.word_offset(),
+                        match reference.kind() {
+                            ExternalKind::Boxed => FragmentRootShape::Boxed,
+                            ExternalKind::Cons => FragmentRootShape::Cons,
+                        },
+                    )
+            },
+        )
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
     }
 
     fn literal_field_word(
