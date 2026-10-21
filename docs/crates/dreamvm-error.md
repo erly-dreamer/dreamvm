@@ -217,3 +217,12 @@ a heap movement claim. It retains the scalar read's active-interval checks.
 Destinations without that running-owner boundary return a typed refusal. A
 consumer that privately slices one logical OTP invocation retains its receipt
 across slices rather than treating scheduler slot refills as new work budgets.
+
+`YieldingBifStep::BudgetExhausted` distinguishes a logical OTP trap from a
+private bounded slice. The running scheduler charges its completed receipt
+once, surrenders residual physical allowance through the existing virtual
+reduction adjustment, and restores the original continuation for ordinary
+schedule reentry. This prevents a private physical refill from authorizing
+a second logical invocation in the same slot. Non-running consumers reject
+this disposition as a typed unsupported boundary. Terminal completion keeps
+its ordinary completed receipt even when its final phase exhausts allowance.

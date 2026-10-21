@@ -4880,6 +4880,12 @@ impl SubtractContinuation {
         true
     }
 
+    fn exhausted_step(&mut self) -> YieldingBifStep {
+        YieldingBifStep::BudgetExhausted {
+            reductions: core::mem::take(&mut self.reductions_pending),
+        }
+    }
+
     fn charged_step(&mut self, complete: bool) -> YieldingBifStep {
         let reductions = core::mem::take(&mut self.reductions_pending);
         if complete {
@@ -5001,7 +5007,7 @@ impl SubtractContinuation {
                         continue;
                     }
                     if self.budget_exhausted(32) {
-                        return Ok(self.charged_step(false));
+                        return Ok(self.exhausted_step());
                     }
                     self.left.try_reserve(1).map_err(|_| YieldingResumeFailure::Allocation)?;
                     let YieldingListCell::Cons { head } = context.pop_list_root(self.left_cursor)? else {
@@ -5030,7 +5036,7 @@ impl SubtractContinuation {
                         continue;
                     }
                     if self.budget_exhausted(32) {
-                        return Ok(self.charged_step(false));
+                        return Ok(self.exhausted_step());
                     }
                     self.right.try_reserve(1).map_err(|_| YieldingResumeFailure::Allocation)?;
                     let YieldingListCell::Cons { head } = context.pop_list_root(self.right_cursor)? else {
@@ -5052,7 +5058,7 @@ impl SubtractContinuation {
                             continue;
                         }
                         if self.budget_exhausted(16) {
-                            return Ok(self.charged_step(false));
+                            return Ok(self.exhausted_step());
                         }
                         let YieldingListCell::Cons { head } = context.pop_list_root(self.right_cursor)? else {
                             return Err(YieldingResumeFailure::BackendInvariant);
@@ -5088,7 +5094,7 @@ impl SubtractContinuation {
                         continue;
                     }
                     if candidate == self.right.len() && self.budget_exhausted(16) {
-                        return Ok(self.charged_step(false));
+                        return Ok(self.exhausted_step());
                     }
                     let key = self.left[next].ok_or(YieldingResumeFailure::InvalidRoot)?;
                     let found = candidate > 0 && context.roots_total_cmp(key, self.right[candidate - 1])?
@@ -5195,7 +5201,7 @@ impl SubtractContinuation {
                         continue;
                     }
                     if self.budget_exhausted(16) {
-                        return Ok(self.charged_step(false));
+                        return Ok(self.exhausted_step());
                     }
                     let key = self.right[next];
                     let duplicate = if let Some(group) = self.groups.last() {
@@ -5227,7 +5233,7 @@ impl SubtractContinuation {
                         continue;
                     }
                     if low == 0 && high == self.groups.len() && self.budget_exhausted(8) {
-                        return Ok(self.charged_step(false));
+                        return Ok(self.exhausted_step());
                     }
                     if low == high {
                         self.advance_suffix(context)?;

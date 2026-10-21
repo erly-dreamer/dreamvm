@@ -88,7 +88,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if !matches!(
             (&step, &terminal),
             (
-                Ok(dreamvm_error::YieldingBifStep::Yielded { .. }),
+                Ok(dreamvm_error::YieldingBifStep::Yielded { .. }
+                    | dreamvm_error::YieldingBifStep::BudgetExhausted { .. }),
                 dreamvm_error::YieldingResumeTerminal::Active
             )
         ) {
@@ -98,12 +99,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 continuation.take().expect("one resumed yielding body"),
             )?;
         }
+        let budget_exhausted = matches!(
+            &step,
+            Ok(dreamvm_error::YieldingBifStep::BudgetExhausted { .. })
+        );
         match (step, terminal) {
             (
-                Ok(dreamvm_error::YieldingBifStep::Yielded { reductions }),
+                Ok(dreamvm_error::YieldingBifStep::Yielded { reductions }
+                    | dreamvm_error::YieldingBifStep::BudgetExhausted { reductions }),
                 dreamvm_error::YieldingResumeTerminal::Active,
             ) => {
                 task.interp.charge_resident_yielding_reductions(reductions);
+                if budget_exhausted {
+                    // Private slices may have refilled the physical slot while
+                    // the consumer kept its original logical allowance.
+                    task.interp.bump_leave_reductions(0);
+                }
                 task.interp.restore_resident_yielding_continuation(
                     continuation.take().expect("active yielding body"),
                 )?;

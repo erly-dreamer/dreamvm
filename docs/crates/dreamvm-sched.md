@@ -7676,3 +7676,10 @@ so off-heap fragment accounting is preserved across collection sweeps. After set
 a running non-tail external process BIF, the run loop yields for garbage collection
 when `is_gc_desired` holds, there is no resident exception, and no direct tail return
 is pending.
+
+A yielding `BudgetExhausted` step carries the completed logical OTP receipt
+through the original running owner. Settlement charges that receipt before
+`bump_leave_reductions(0)` surrenders any residual physical allowance without
+a public debit. The same body is restored; the ordinary zero-budget loop
+handoff supplies its next schedule entry. Private `Yielded` slices retain
+the existing anti-spin floor and may continue within the physical slot.

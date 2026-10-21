@@ -466,7 +466,8 @@ impl YieldingBifContinuation for XofContinuation {
                             self.phase = XofPhase::Done;
                             return Ok(step);
                         }
-                        YieldingBifStep::Trap { .. }
+                        YieldingBifStep::BudgetExhausted { .. }
+                        | YieldingBifStep::Trap { .. }
                         | YieldingBifStep::DisplayStringTrap { .. }
                         | YieldingBifStep::RegexTrap { .. } => {
                             return Err(YieldingResumeFailure::BackendInvariant);

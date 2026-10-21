@@ -2196,7 +2196,9 @@ impl SelectedEtfContinuation {
                 future,
                 reductions: reductions.saturating_add(extra),
             },
-            YieldingBifStep::DisplayStringTrap { .. } | YieldingBifStep::RegexTrap { .. } => {
+            YieldingBifStep::BudgetExhausted { .. }
+            | YieldingBifStep::DisplayStringTrap { .. }
+            | YieldingBifStep::RegexTrap { .. } => {
                 return Err(YieldingResumeFailure::BackendInvariant);
             }
         })
