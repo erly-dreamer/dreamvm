@@ -2780,6 +2780,8 @@ pub struct ProcessKernel {
     online_transitions: Option<Arc<crate::offline_evacuation::SchedulerOnlineTransitions>>,
     #[cfg(feature = "beam")]
     migration_home: Option<Box<crate::offline_evacuation::MigrationHome>>,
+    #[cfg(feature = "beam")]
+    pub(crate) dist_outbox_publisher: Option<Box<dyn crate::dist_outbox::DistOutboxPublisher>>,
     spawn_child_tx: std::sync::mpsc::Sender<SpawnChildRequest>,
     #[cfg_attr(feature = "beam", allow(dead_code))]
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
@@ -2967,6 +2969,27 @@ impl ProcessKernel {
         );
     }
 
+    /// Install an outbox publisher that flushes pending distribution signals
+    /// before owner transfer or scheduler-offline acknowledgement.
+    #[cfg(feature = "beam")]
+    pub fn install_dist_outbox_publisher(
+        &mut self,
+        publisher: Box<dyn crate::dist_outbox::DistOutboxPublisher>,
+    ) {
+        self.dist_outbox_publisher = Some(publisher);
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn publish_dist_outbox_before_owner_transfer(&mut self) -> bool {
+        if !self.state.has_pending_dist_outbox() {
+            return true;
+        }
+        let Some(publisher) = self.dist_outbox_publisher.as_mut() else {
+            return false;
+        };
+        publisher.publish_dist_outbox(&mut self.state) && !self.state.has_pending_dist_outbox()
+    }
+
     /// Reoffer only the exact original unsent send after its busy wait.
     #[cfg(feature = "beam")]
     pub(crate) fn install_parked_busy_port_send_retry(
@@ -3144,6 +3167,8 @@ impl ProcessKernel {
             online_transitions: None,
             #[cfg(feature = "beam")]
             migration_home: None,
+            #[cfg(feature = "beam")]
+            dist_outbox_publisher: None,
             spawn_child_tx,
             spawn_child_rx,
             #[cfg(feature = "beam")]

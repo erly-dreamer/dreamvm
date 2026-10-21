@@ -45,6 +45,7 @@ pub struct DistributionRuntime {
         dreamvm_term::Pid,
         dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle,
     )>,
+    primary_publisher_installed: bool,
 }
 
 pub(crate) struct DistributionWorkerRuntime {
@@ -53,6 +54,7 @@ pub(crate) struct DistributionWorkerRuntime {
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
     node_name: Option<erly_symbols::NodeName>,
     identity_installed: bool,
+    publisher_installed: bool,
 }
 
 pub(crate) struct DynamicDistributionWorkerRuntime {
@@ -69,7 +71,7 @@ struct DynamicWorkerBinding {
     coordinator: DistributionWorkerCoordinatorLease,
 }
 
-struct DistributionWorkerCoordinator {
+pub(crate) struct DistributionWorkerCoordinator {
     queued: Mutex<VecDeque<WorkerDistOp>>,
     queued_count: AtomicUsize,
     #[cfg(test)]
@@ -181,7 +183,7 @@ impl DistributionWorkerCoordinatorLease {
 }
 
 impl DistributionWorkerSender {
-    fn coordinator(
+    pub(crate) fn coordinator(
         &self,
     ) -> Result<Arc<DistributionWorkerCoordinator>, DistributionWorkerCoordinatorStopped> {
         self.0.upgrade().ok_or(DistributionWorkerCoordinatorStopped)
@@ -192,7 +194,7 @@ impl DistributionWorkerCoordinator {
     // Queue refusal returns the original owned operation for restoration.
     // Boxing that refusal would add allocation after its batch was withdrawn.
     #[allow(clippy::result_large_err)]
-    fn try_send(&self, op: WorkerDistOp) -> Result<(), WorkerDistOp> {
+    pub(crate) fn try_send(&self, op: WorkerDistOp) -> Result<(), WorkerDistOp> {
         let mut queued = match self.queued.try_lock() {
             Ok(queued) => queued,
             Err(TryLockError::WouldBlock) => return Err(op),
@@ -323,6 +325,36 @@ impl DistributionControl {
     }
 }
 
+struct ChannelDistOutboxPublisher {
+    worker_ops_tx: mpsc::Sender<WorkerDistOp>,
+    coordinator_notify: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl dreamvm_sched::DistOutboxPublisher for ChannelDistOutboxPublisher {
+    fn publish_dist_outbox(&mut self, state: &mut dreamvm_process::ProcessState) -> bool {
+        let claim = state.take_dist_outbox();
+        if claim.is_empty() {
+            return true;
+        }
+        let detached = claim.map_payloads(
+            crate::driver::detach_owned_dist_send,
+            crate::driver::detach_dist_spawn_link,
+        );
+        if self
+            .worker_ops_tx
+            .send(WorkerDistOp::Outbox(detached))
+            .is_ok()
+        {
+            if let Some(notify) = &self.coordinator_notify {
+                notify.notify_one();
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
 impl DistributionRuntime {
     /// Compose an already configured node with its EPMD ownership.
     ///
@@ -348,6 +380,29 @@ impl DistributionRuntime {
             coordinator_notify: None,
             worker_node_name: None,
             configured_kernel: None,
+            primary_publisher_installed: false,
+        }
+    }
+
+    /// Install an outbox publisher on the primary scheduler so owner transfers
+    /// publish outbound distribution work before handing off processes.
+    pub fn install_primary_dist_outbox_publisher(&mut self, scheduler: &mut Scheduler) {
+        if self.primary_publisher_installed {
+            return;
+        }
+        self.primary_publisher_installed = true;
+        if let Some(binding) = &self.dynamic_workers {
+            scheduler.install_dist_outbox_publisher(Box::new(
+                crate::worker_bridge::CoordinatorDistOutboxPublisher {
+                    coordinator: binding.coordinator.sender(),
+                    coordinator_notify: self.coordinator_notify.clone(),
+                },
+            ));
+        } else {
+            scheduler.install_dist_outbox_publisher(Box::new(ChannelDistOutboxPublisher {
+                worker_ops_tx: self.worker_ops_tx.clone(),
+                coordinator_notify: self.coordinator_notify.clone(),
+            }));
         }
     }
 
@@ -509,6 +564,7 @@ impl DistributionRuntime {
             primary_scheduler,
             coordinator: DistributionWorkerCoordinatorLease::new(),
         });
+        self.primary_publisher_installed = false;
         Ok(())
     }
 
@@ -568,6 +624,7 @@ impl DistributionRuntime {
             return Err(DistributionWorkerDrainError::ForeignPrimary);
         }
         let coordinator = binding.coordinator.clone();
+        self.install_primary_dist_outbox_publisher(primary);
         if matches!(
             primary.arc_environment().halt_cell.get(),
             Some((_, dreamvm_sched::HaltKind::Immediate))
@@ -825,10 +882,12 @@ impl SchedulerRuntimeService for DistributionRuntime {
             coordinator_notify: self.coordinator_notify.clone(),
             node_name: self.worker_node_name.clone(),
             identity_installed: false,
+            publisher_installed: false,
         }))
     }
 
     fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
+        self.install_primary_dist_outbox_publisher(scheduler);
         let context = self.node.allocation_context().cloned();
         runtime.block_on(AccountedNodeFuture::new(
             async {
@@ -946,7 +1005,7 @@ impl DistributionRuntime {
             return drained;
         }
 
-        if self.node.selected_dist_outbound_pending() {
+        if !self.node.outbound_ingress_is_empty() {
             return 0;
         }
         let mut drained = 0;
@@ -986,7 +1045,7 @@ impl DistributionRuntime {
         ) {
             return self.retire_terminal_dynamic_worker_ops(scheduler, coordinator, limit);
         }
-        if self.node.selected_dist_outbound_pending() {
+        if !self.node.outbound_ingress_is_empty() {
             return 0;
         }
         let mut drained = 0;
@@ -1010,7 +1069,7 @@ impl DistributionRuntime {
         let WorkerDistOp::Outbox(claim) = op;
         self.node.install_outbound_claim(claim);
         self.node.advance_outbound_controls(scheduler).await;
-        self.node.selected_dist_outbound_pending()
+        !self.node.outbound_ingress_is_empty()
     }
 
     fn retire_terminal_dynamic_worker_ops(
@@ -1202,6 +1261,13 @@ fn publish_worker_ops(
 
 impl SchedulerRuntimeService for DistributionWorkerRuntime {
     fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        if !self.publisher_installed {
+            self.publisher_installed = true;
+            scheduler.install_dist_outbox_publisher(Box::new(ChannelDistOutboxPublisher {
+                worker_ops_tx: self.ops.clone(),
+                coordinator_notify: self.coordinator_notify.clone(),
+            }));
+        }
         self.publish_ops(scheduler);
     }
 

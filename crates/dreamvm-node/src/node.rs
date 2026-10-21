@@ -532,10 +532,8 @@ pub struct DreamNode {
     /// for the allocation failure that refuses them in production.
     #[cfg(test)]
     pub(crate) reverse_exit_admission_refusals: std::sync::atomic::AtomicU32,
-    /// Sole outbound head (send, group-leader control, spawn request or spawn
-    /// reply), retained across bounded encoder and transport drive calls. While
-    /// present, no later distribution operation may pass it.
-    pub(crate) selected_dist_head: Option<crate::driver::SelectedDistHead>,
+    /// Per-peer outbound lanes, allowing independent progress across peers.
+    pub(crate) outbound_lanes: Vec<crate::driver::PeerOutboundLane>,
     /// Outbound heads retired so far. A serve loop reads it to tell a stream of
     /// heads that each finish from one head that is stuck.
     pub(crate) selected_dist_heads_retired: u64,
@@ -1159,7 +1157,7 @@ impl DreamNode {
             outbound_ingress: None,
             #[cfg(test)]
             reverse_exit_admission_refusals: std::sync::atomic::AtomicU32::new(0),
-            selected_dist_head: None,
+            outbound_lanes: Vec::new(),
             selected_dist_heads_retired: 0,
             dialer,
             acceptor: None,

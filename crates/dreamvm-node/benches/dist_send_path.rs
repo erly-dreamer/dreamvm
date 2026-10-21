@@ -162,9 +162,126 @@ fn assert_server_live(result: RunResult, server: &dreamvm_term::Pid) {
 
 fn default_iterations(workload: &str) -> u32 {
     match workload {
-        "pingpong" => 1_000,
+        "pingpong" | "multi_peer_head_isolation" => 1_000,
         _ => 2_000,
     }
+}
+
+async fn step3(
+    a: &mut Side,
+    b: &mut Side,
+    c: &mut Side,
+    watched: &dreamvm_term::Pid,
+    server_b: &dreamvm_term::Pid,
+    server_c: &dreamvm_term::Pid,
+) -> bool {
+    let mut finished = false;
+    for _ in 0..64 {
+        match a.scheduler.run_one() {
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if &pid == watched =>
+            {
+                assert!(
+                    matches!(value.as_portable_atom(), Some(atom) if atom.as_str() == "ok"),
+                    "benchmark driver returned something other than ok: {value:?}"
+                );
+                finished = true;
+            }
+            RunResult::Exited(pid, reason, value) if &pid == watched => {
+                panic!("benchmark driver exited abnormally: {reason:?}, {value:?}")
+            }
+            RunResult::Exception(pid, error) if &pid == watched => {
+                panic!("the benchmark process raised: {error:?}")
+            }
+            RunResult::Drained => break,
+            _ => {}
+        }
+    }
+    for _ in 0..64 {
+        let result = b.scheduler.run_one();
+        if matches!(result, RunResult::Drained) {
+            break;
+        }
+        assert_server_live(result, server_b);
+    }
+    for _ in 0..64 {
+        let result = c.scheduler.run_one();
+        if matches!(result, RunResult::Drained) {
+            break;
+        }
+        assert_server_live(result, server_c);
+    }
+    a.node
+        .drive_scheduler_boot_once(&mut a.scheduler)
+        .await
+        .expect("drive node A");
+    b.node
+        .drive_scheduler_boot_once(&mut b.scheduler)
+        .await
+        .expect("drive node B");
+    c.node
+        .drive_scheduler_boot_once(&mut c.scheduler)
+        .await
+        .expect("drive node C");
+    finished
+}
+
+async fn run_multi_peer_head_isolation(epmd: &EpmdGuard, iterations: u32) {
+    let a_name = NodeName::parse("bench_a@127.0.0.1").unwrap();
+    let b_name = NodeName::parse("bench_b@127.0.0.1").unwrap();
+    let c_name = NodeName::parse("bench_c@127.0.0.1").unwrap();
+    let mut a = side(a_name.as_str(), epmd.addr());
+    let mut b = side(b_name.as_str(), epmd.addr());
+    let mut c = side(c_name.as_str(), epmd.addr());
+    for side in [&mut a, &mut b, &mut c] {
+        side.node
+            .listen("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("listen and register with EPMD");
+    }
+    let (accepted_b, connected_b) = tokio::join!(
+        b.node.accept_loop(Some(1), Some(Duration::from_secs(10))),
+        a.node.connect(&b_name)
+    );
+    accepted_b.expect("B accepts A");
+    connected_b.expect("A dials B");
+
+    let (accepted_c, connected_c) = tokio::join!(
+        c.node.accept_loop(Some(1), Some(Duration::from_secs(10))),
+        a.node.connect(&c_name)
+    );
+    accepted_c.expect("C accepts A");
+    connected_c.expect("A dials C");
+
+    let server_b = spawn(&mut b, "serve", &[]);
+    let server_c = spawn(&mut c, "serve", &[]);
+    for _ in 0..200 {
+        assert_server_live(b.scheduler.run_one(), &server_b);
+        assert_server_live(c.scheduler.run_one(), &server_c);
+    }
+
+    let peer_b = Term::Atom(erly_symbols::Atom::from_utf8(b_name.as_str().as_bytes()).unwrap());
+    let peer_c = Term::Atom(erly_symbols::Atom::from_utf8(c_name.as_str().as_bytes()).unwrap());
+    let driver = spawn(
+        &mut a,
+        "multi_peer_isolation",
+        &[
+            peer_b,
+            peer_c,
+            Term::Integer(i32::try_from(iterations).expect("iterations fit i32")),
+        ],
+    );
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(600);
+    while !step3(&mut a, &mut b, &mut c, &driver, &server_b, &server_c).await {
+        assert!(Instant::now() < deadline, "the workload never finished");
+    }
+    let elapsed = started.elapsed();
+    println!(
+        "workload=multi_peer_head_isolation iterations={iterations} elapsed_ms={:.1}",
+        elapsed.as_secs_f64() * 1000.0
+    );
+    println!("work_digest=multi_peer_head_isolation-{iterations}-ok");
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -181,8 +298,8 @@ async fn main() {
         return;
     }
     assert!(
-        ["pingpong", "flood", "mixed"].contains(&workload.as_str()),
-        "workload must be pingpong, flood, mixed or layout"
+        ["pingpong", "flood", "mixed", "multi_peer_head_isolation"].contains(&workload.as_str()),
+        "workload must be pingpong, flood, mixed, multi_peer_head_isolation or layout"
     );
     let iterations = args
         .next()
@@ -190,6 +307,11 @@ async fn main() {
         .unwrap_or_else(|| default_iterations(&workload));
 
     let epmd = EpmdGuard::start();
+    if workload == "multi_peer_head_isolation" {
+        run_multi_peer_head_isolation(&epmd, iterations).await;
+        return;
+    }
+
     let a_name = NodeName::parse("bench_a@127.0.0.1").unwrap();
     let b_name = NodeName::parse("bench_b@127.0.0.1").unwrap();
     let mut a = side(a_name.as_str(), epmd.addr());

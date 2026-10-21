@@ -6,6 +6,7 @@
 //! order, polls peers into the scheduler inbox, and publishes node state back to
 //! BEAM-facing registries.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::time::Duration;
 
@@ -14,10 +15,10 @@ use dreamvm_distribution::term_conv::{
 };
 
 use dreamvm_process::{
-    DistOutboxClaim, DistSignal, OffVmRemoteAction, PendingDistDemonitor, PendingDistExit,
-    PendingDistGroupLeader, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
-    PendingDistRelationshipNoproc, PendingDistSpawnLink, PendingDistSpawnMonitor,
-    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    DistOutboxClaim, DistSendTarget, DistSignal, OffVmRemoteAction, PendingDistDemonitor,
+    PendingDistExit, PendingDistGroupLeader, PendingDistLink, PendingDistLinkExit,
+    PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSpawnLink,
+    PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
     PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor,
 };
 use dreamvm_resources::{DistEvent, DistInboxSender, DistMonitorObject, DistMonitorRecipient};
@@ -365,6 +366,13 @@ impl Drop for OutboundDistIngress {
             }
         }
     }
+}
+
+/// One peer's independent outbound signal lane.
+pub(crate) struct PeerOutboundLane {
+    pub(crate) peer: erly_symbols::Atom,
+    pub(crate) head: Option<SelectedDistHead>,
+    pub(crate) queue: VecDeque<OutboundDistSignal>,
 }
 
 /// The one outbound signal being driven, across bounded turns.
@@ -3039,25 +3047,17 @@ impl DreamNode {
         // the local-exit fan-out that reads them.
         flush_pending_dist_name_monitor_binds(self, scheduler);
 
-        if !self.selected_dist_outbound_pending() {
+        if self.outbound_ingress_is_empty() {
             self.claim_next_outbox_batch(scheduler).await;
         }
 
         self.advance_outbound_controls(scheduler).await;
-        if self.selected_dist_head.is_some() {
+        if self.has_active_dist_head() {
             self.drive_selected_dist_head_once(scheduler).await;
-            if self.selected_dist_head.is_none() {
+            self.advance_outbound_controls(scheduler).await;
+            if self.outbound_ingress_is_empty() {
+                self.claim_next_outbox_batch(scheduler).await;
                 self.advance_outbound_controls(scheduler).await;
-                // The head that just completed was the last of its claim, so
-                // the claim is fully drained and the next one may be taken now.
-                // Work the scheduler queued while that head was in flight (a
-                // reply to the message that arrived meanwhile) would otherwise
-                // wait for the next call, and the read window below would see
-                // an idle node and block a full quiet-peer window on it.
-                if !self.selected_dist_outbound_pending() {
-                    self.claim_next_outbox_batch(scheduler).await;
-                    self.advance_outbound_controls(scheduler).await;
-                }
             }
         }
 
@@ -3413,6 +3413,40 @@ const SELECTED_DIST_ETF_WORK_BUDGET: usize = 64;
 const SELECTED_DIST_SEND_TURNS_PER_DRIVE: usize = 8;
 
 impl DreamNode {
+    pub(crate) fn has_active_dist_head(&self) -> bool {
+        self.outbound_lanes.iter().any(|lane| lane.head.is_some())
+    }
+
+    pub(crate) fn any_peer_lane_busy(&self) -> bool {
+        self.outbound_lanes
+            .iter()
+            .any(|lane| lane.head.is_some() || !lane.queue.is_empty())
+    }
+
+    pub(crate) fn lane_mut_or_insert(&mut self, peer: erly_symbols::Atom) -> usize {
+        if let Some(pos) = self
+            .outbound_lanes
+            .iter()
+            .position(|lane| lane.peer == peer)
+        {
+            pos
+        } else {
+            let idx = self.outbound_lanes.len();
+            self.outbound_lanes.push(PeerOutboundLane {
+                peer,
+                head: None,
+                queue: VecDeque::new(),
+            });
+            idx
+        }
+    }
+
+    pub(crate) fn outbound_ingress_is_empty(&self) -> bool {
+        self.outbound_ingress
+            .as_ref()
+            .is_none_or(OutboundDistIngress::is_empty)
+    }
+
     /// Take the scheduler's next outbox batch, dialing first for the nodes its
     /// sends address.
     ///
@@ -3423,6 +3457,9 @@ impl DreamNode {
     /// when the previous one has fully drained, so every stamp in it is later
     /// than all that went before.
     async fn claim_next_outbox_batch(&mut self, scheduler: &mut Scheduler) {
+        if !self.outbound_ingress_is_empty() {
+            return;
+        }
         request_autoconnect_for_pending_dist_sends(self, scheduler);
         drain_beam_connect_requests(self, scheduler).await;
         self.install_outbound_claim(claim_detached_outbox(scheduler));
@@ -3435,7 +3472,11 @@ impl DreamNode {
     #[doc(hidden)]
     #[must_use]
     pub fn selected_dist_outbound_pending(&self) -> bool {
-        self.selected_dist_head.is_some()
+        self.has_active_dist_head()
+            || self
+                .outbound_lanes
+                .iter()
+                .any(|lane| !lane.queue.is_empty())
             || self
                 .outbound_ingress
                 .as_ref()
@@ -3452,13 +3493,13 @@ impl DreamNode {
     /// Take a claimed outbox as the durable, production-ordered ingress.
     ///
     /// A later claim cannot pass signals already waiting, so the caller
-    /// installs only once the previous ingress and head have drained.
+    /// installs only once the previous ingress has drained.
     pub(crate) fn install_outbound_claim(&mut self, claim: DetachedDistOutboxClaim) {
         if claim.is_empty() {
             return;
         }
         assert!(
-            !self.selected_dist_outbound_pending(),
+            self.outbound_ingress_is_empty(),
             "a later outbound claim cannot pass the durable outbound FIFO"
         );
         self.outbound_ingress = Some(OutboundDistIngress::new(claim));
@@ -3471,15 +3512,30 @@ impl DreamNode {
     /// noconnection replies through their existing ingress. Installed frames
     /// retain their connection-owned node-down completion.
     pub(crate) fn fail_unpublished_dist_spawns(&mut self, scheduler: &mut Scheduler) {
-        if let Some(head) = self.selected_dist_head.take() {
-            match head {
-                SelectedDistHead::Spawn(head)
-                    if !matches!(head.stage, Some(SelectedDistSpawnStage::Installed { .. })) =>
-                {
-                    let _ = head.fail_noconnection(scheduler);
+        for lane in &mut self.outbound_lanes {
+            if let Some(head) = lane.head.take() {
+                match head {
+                    SelectedDistHead::Spawn(head)
+                        if !matches!(
+                            head.stage,
+                            Some(SelectedDistSpawnStage::Installed { .. })
+                        ) =>
+                    {
+                        let _ = head.fail_noconnection(scheduler);
+                    }
+                    other => lane.head = Some(other),
                 }
-                other => self.selected_dist_head = Some(other),
             }
+            let mut non_spawn = VecDeque::new();
+            while let Some(signal) = lane.queue.pop_front() {
+                match signal {
+                    DistSignal::SpawnRequest(request) => {
+                        let _ = SelectedDistSpawnHead::new(request).fail_noconnection(scheduler);
+                    }
+                    other => non_spawn.push_back(other),
+                }
+            }
+            lane.queue = non_spawn;
         }
         let pending = self
             .outbound_ingress
@@ -3510,154 +3566,191 @@ impl DreamNode {
             scheduler.arc_environment().halt_cell.get(),
             Some((_, dreamvm_sched::HaltKind::Immediate))
         ));
-        if let Some(head) = self.selected_dist_head.take() {
-            match head {
-                SelectedDistHead::Send(head) => {
-                    if let Some(head) = head.retire_terminal(self, scheduler) {
-                        self.selected_dist_head = Some(SelectedDistHead::Send(head));
-                        return false;
+        let mut lanes = std::mem::take(&mut self.outbound_lanes);
+        let mut early_exit = false;
+        for lane in &mut lanes {
+            if let Some(head) = lane.head.take() {
+                match head {
+                    SelectedDistHead::Send(head) => {
+                        if let Some(head) = head.retire_terminal(self, scheduler) {
+                            lane.head = Some(SelectedDistHead::Send(head));
+                            early_exit = true;
+                            break;
+                        }
                     }
+                    other => retire_terminal_source(other),
                 }
-                // These original sources carry no live caller receipt after
-                // final halt.
-                other => retire_terminal_source(other),
             }
+            while let Some(signal) = lane.queue.pop_front() {
+                if let Some(head) = retire_terminal_signal(self, signal, scheduler) {
+                    lane.head = Some(head);
+                    early_exit = true;
+                    break;
+                }
+            }
+            if early_exit {
+                break;
+            }
+        }
+        self.outbound_lanes = lanes;
+        if early_exit {
+            return false;
         }
         while let Some(signal) = self
             .outbound_ingress
             .as_mut()
             .and_then(OutboundDistIngress::next)
         {
-            match signal {
-                DistSignal::Send(send) => {
-                    if let Some(head) =
-                        SelectedDistSendHead::new_terminal(send).retire_terminal(self, scheduler)
-                    {
-                        self.selected_dist_head = Some(SelectedDistHead::Send(head));
-                        return false;
-                    }
-                }
-                DistSignal::SpawnRequest(request) => retire_selected_dist_spawn_request(request),
-                DistSignal::Exit(entry) => retire_terminal_exit(entry.reason, entry.trace_token),
-                DistSignal::LinkExit(entry) => retire_terminal_link_exit(entry),
-                DistSignal::SpawnLink(entry) => {
-                    if let DetachedDistSpawnLinkOutcome::Exit(reason) = entry.outcome {
-                        retire_selected_owned(reason);
-                    }
-                }
-                other => retire_terminal_source(other),
+            if let Some(head) = retire_terminal_signal(self, signal, scheduler) {
+                let peer = match &head {
+                    SelectedDistHead::Send(head) => match &head.target {
+                        dreamvm_process::DistSendTarget::Pid { pid, .. } => pid.node_atom(),
+                        dreamvm_process::DistSendTarget::AliasRef { alias, .. } => {
+                            alias.node_atom()
+                        }
+                        dreamvm_process::DistSendTarget::RegName { node, .. } => {
+                            node.atom().clone()
+                        }
+                    },
+                    _ => unreachable!(),
+                };
+                let idx = self.lane_mut_or_insert(peer);
+                self.outbound_lanes[idx].head = Some(head);
+                return false;
             }
         }
         self.outbound_ingress = None;
+        self.outbound_lanes.clear();
         true
     }
 
-    /// Run the signals at the front of the ingress until one needs a head.
-    ///
-    /// Controls (links, exits, monitors, ...) complete inline. A send, group
-    /// leader, spawn request or spawn reply installs as the head and stops the
-    /// walk, so nothing behind it reaches the wire first. A reverse-exit
-    /// admission refusal parks that signal at the front and stops the same way.
-    pub(crate) async fn advance_outbound_controls(&mut self, scheduler: &mut Scheduler) {
-        while self.selected_dist_head.is_none() {
-            let Some(signal) = self
-                .outbound_ingress
-                .as_mut()
-                .and_then(OutboundDistIngress::next)
-            else {
-                self.outbound_ingress = None;
-                return;
+    async fn advance_peer_lane_controls(&mut self, lane_idx: usize, scheduler: &mut Scheduler) {
+        while self.outbound_lanes[lane_idx].head.is_none() {
+            let Some(signal) = self.outbound_lanes[lane_idx].queue.pop_front() else {
+                break;
             };
-            match signal {
-                DistSignal::Send(send) => {
-                    self.selected_dist_head =
-                        Some(SelectedDistHead::Send(SelectedDistSendHead::new(send)));
-                }
-                DistSignal::GroupLeader(control) => {
-                    self.selected_dist_head = Some(SelectedDistHead::GroupLeader(control));
-                }
-                DistSignal::SpawnRequest(request) => {
-                    self.selected_dist_head =
-                        Some(SelectedDistHead::Spawn(SelectedDistSpawnHead::new(request)));
-                }
-                DistSignal::SpawnReply(reply) => {
-                    self.selected_dist_head = Some(SelectedDistHead::SpawnReply(
-                        SelectedDistSpawnReplyHead::new(reply),
-                    ));
-                }
-                DistSignal::Link(entry) => flush_dist_link(self, entry, scheduler).await,
-                DistSignal::Unlink(entry) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    flush_dist_unlink(self, entry, &inbox).await;
-                }
-                DistSignal::Monitor(entry) => flush_dist_monitor(self, entry, scheduler).await,
-                DistSignal::Demonitor(entry) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    flush_dist_demonitor(self, entry, &inbox).await;
-                }
-                DistSignal::Exit(entry) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    flush_dist_exit(self, entry, &inbox).await;
-                }
-                DistSignal::RelationshipNoproc(entry) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    flush_dist_relationship_noproc(self, entry, &inbox).await;
-                }
-                DistSignal::LinkExit(entry) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    if let Err(entry) = flush_dist_link_exit(self, entry, &inbox).await {
-                        self.outbound_ingress
-                            .as_mut()
-                            .expect("the ingress that yielded a signal still exists")
-                            .retain_front(DistSignal::LinkExit(entry));
-                        return;
-                    }
-                }
-                DistSignal::SpawnLink(entry) => flush_dist_spawn_link(self, entry, scheduler).await,
-                DistSignal::SpawnMonitor(entry) => {
-                    flush_dist_spawn_monitor(self, entry, scheduler).await;
-                }
-                DistSignal::OffVmMonitor(entry) => {
-                    flush_dist_off_vm_channel_monitor(self, entry, scheduler).await;
-                }
-                DistSignal::OffVmDemonitor(entry) => {
-                    flush_dist_off_vm_channel_demonitor(self, entry, scheduler).await;
-                }
+            if is_head_kind(&signal) {
+                self.outbound_lanes[lane_idx].head = Some(make_selected_dist_head(signal));
+                break;
             }
+            flush_inline_control(self, signal, scheduler).await;
         }
     }
 
-    /// Advance exactly one bounded step of the sole outbound head.
+    /// Run the signals at the front of each lane until one needs a head, and
+    /// drain the ingress into per-peer lanes.
+    ///
+    /// Controls (links, exits, monitors, ...) complete inline. A send, group
+    /// leader, spawn request or spawn reply installs as the head of its peer
+    /// lane and stops that lane's walk, so nothing behind it reaches the wire
+    /// first. Cross-peer work is partitioned into independent lanes so that a
+    /// slow send to Peer B does not block Peer C. Barrier signals like
+    /// `LinkExit` wait for all lanes to be idle.
+    pub(crate) async fn advance_outbound_controls(&mut self, scheduler: &mut Scheduler) {
+        for lane_idx in 0..self.outbound_lanes.len() {
+            if self.outbound_lanes[lane_idx].head.is_none()
+                && !self.outbound_lanes[lane_idx].queue.is_empty()
+            {
+                self.advance_peer_lane_controls(lane_idx, scheduler).await;
+            }
+        }
+
+        while let Some(signal) = self
+            .outbound_ingress
+            .as_mut()
+            .and_then(OutboundDistIngress::next)
+        {
+            if matches!(signal, DistSignal::LinkExit(_)) {
+                if self.any_peer_lane_busy() {
+                    self.outbound_ingress
+                        .as_mut()
+                        .expect("the ingress that yielded a signal still exists")
+                        .retain_front(signal);
+                    return;
+                }
+                let DistSignal::LinkExit(entry) = signal else {
+                    unreachable!()
+                };
+                let inbox = scheduler.dist_inbox_sender();
+                if let Err(entry) = flush_dist_link_exit(self, entry, &inbox).await {
+                    self.outbound_ingress
+                        .as_mut()
+                        .expect("the ingress that yielded a signal still exists")
+                        .retain_front(DistSignal::LinkExit(entry));
+                    return;
+                }
+                continue;
+            }
+
+            let Some(peer) = signal_target_peer_atom(&signal) else {
+                flush_inline_control(self, signal, scheduler).await;
+                continue;
+            };
+
+            let lane_idx = self.lane_mut_or_insert(peer);
+            if self.outbound_lanes[lane_idx].head.is_none()
+                && self.outbound_lanes[lane_idx].queue.is_empty()
+            {
+                if is_head_kind(&signal) {
+                    self.outbound_lanes[lane_idx].head = Some(make_selected_dist_head(signal));
+                } else {
+                    flush_inline_control(self, signal, scheduler).await;
+                }
+            } else {
+                self.outbound_lanes[lane_idx].queue.push_back(signal);
+            }
+        }
+        self.outbound_ingress = None;
+    }
+
+    /// Advance exactly one bounded step of each active outbound lane head.
     pub(crate) async fn drive_selected_dist_head_once(&mut self, scheduler: &mut Scheduler) {
-        if matches!(
-            self.selected_dist_head,
-            Some(SelectedDistHead::GroupLeader(_))
-        ) {
+        if self
+            .outbound_lanes
+            .iter()
+            .any(|lane| matches!(lane.head, Some(SelectedDistHead::GroupLeader(_))))
+        {
             drain_beam_connect_requests(self, scheduler).await;
         }
-        let Some(head) = self.selected_dist_head.take() else {
-            return;
-        };
-        let next = match head {
-            SelectedDistHead::Send(head) => self.drive_selected_dist_send_head(head, scheduler),
-            SelectedDistHead::GroupLeader(control) => self
-                .drive_selected_dist_group_leader_once(control, scheduler)
-                .map(SelectedDistHead::GroupLeader),
-            SelectedDistHead::Spawn(head) => match head.drive(self, scheduler) {
-                SelectedDistSpawnDrive::Pending(head) => Some(SelectedDistHead::Spawn(head)),
-                SelectedDistSpawnDrive::Complete => None,
-            },
-            SelectedDistHead::SpawnReply(head) => match head.drive(self, scheduler) {
-                SelectedDistSpawnReplyDrive::Pending(head) => {
-                    Some(SelectedDistHead::SpawnReply(head))
-                }
-                SelectedDistSpawnReplyDrive::Complete => None,
-            },
-        };
-        if next.is_none() {
-            self.selected_dist_heads_retired += 1;
+
+        let lane_count = self.outbound_lanes.len();
+        for lane_idx in 0..lane_count {
+            if lane_idx >= self.outbound_lanes.len() {
+                break;
+            }
+            let Some(head) = self.outbound_lanes[lane_idx].head.take() else {
+                continue;
+            };
+            let next = match head {
+                SelectedDistHead::Send(head) => self.drive_selected_dist_send_head(head, scheduler),
+                SelectedDistHead::GroupLeader(control) => self
+                    .drive_selected_dist_group_leader_once(control, scheduler)
+                    .map(SelectedDistHead::GroupLeader),
+                SelectedDistHead::Spawn(head) => match head.drive(self, scheduler) {
+                    SelectedDistSpawnDrive::Pending(head) => Some(SelectedDistHead::Spawn(head)),
+                    SelectedDistSpawnDrive::Complete => None,
+                },
+                SelectedDistHead::SpawnReply(head) => match head.drive(self, scheduler) {
+                    SelectedDistSpawnReplyDrive::Pending(head) => {
+                        Some(SelectedDistHead::SpawnReply(head))
+                    }
+                    SelectedDistSpawnReplyDrive::Complete => None,
+                },
+            };
+            if next.is_none() {
+                self.selected_dist_heads_retired += 1;
+                self.advance_peer_lane_controls(lane_idx, scheduler).await;
+            } else {
+                self.outbound_lanes[lane_idx].head = next;
+            }
         }
-        self.selected_dist_head = next;
+
+        if !self.outbound_ingress_is_empty() && !self.any_peer_lane_busy() {
+            self.advance_outbound_controls(scheduler).await;
+        }
+
+        self.outbound_lanes
+            .retain(|lane| lane.head.is_some() || !lane.queue.is_empty());
     }
 
     /// Take consecutive turns of a send head while each one advances it.
@@ -3720,6 +3813,133 @@ impl DreamNode {
             }
         }
     }
+}
+
+fn is_head_kind(signal: &OutboundDistSignal) -> bool {
+    matches!(
+        signal,
+        DistSignal::Send(_)
+            | DistSignal::GroupLeader(_)
+            | DistSignal::SpawnRequest(_)
+            | DistSignal::SpawnReply(_)
+    )
+}
+
+fn make_selected_dist_head(signal: OutboundDistSignal) -> SelectedDistHead {
+    match signal {
+        DistSignal::Send(send) => SelectedDistHead::Send(SelectedDistSendHead::new(send)),
+        DistSignal::GroupLeader(control) => SelectedDistHead::GroupLeader(control),
+        DistSignal::SpawnRequest(request) => {
+            SelectedDistHead::Spawn(SelectedDistSpawnHead::new(request))
+        }
+        DistSignal::SpawnReply(reply) => {
+            SelectedDistHead::SpawnReply(SelectedDistSpawnReplyHead::new(reply))
+        }
+        _ => unreachable!("make_selected_dist_head called on non-head signal"),
+    }
+}
+
+fn signal_target_peer_atom(signal: &OutboundDistSignal) -> Option<erly_symbols::Atom> {
+    match signal {
+        DistSignal::Send(send) => match &send.target {
+            DistSendTarget::Pid { pid, .. } => Some(pid.node_atom()),
+            DistSendTarget::AliasRef { alias, .. } => Some(alias.node_atom()),
+            DistSendTarget::RegName { node, .. } => Some(node.atom().clone()),
+        },
+        DistSignal::GroupLeader(control) => Some(control.target_node.as_atom().clone()),
+        DistSignal::SpawnRequest(request) => Some(request.target_node.as_atom().clone()),
+        DistSignal::SpawnReply(reply) => Some(reply.peer_node.as_atom().clone()),
+        DistSignal::Link(entry) => Some(entry.target_node.as_atom().clone()),
+        DistSignal::Unlink(entry) => Some(entry.target_node.as_atom().clone()),
+        DistSignal::Exit(entry) => Some(entry.target_node.as_atom().clone()),
+        DistSignal::OffVmDemonitor(entry) => Some(entry.target_node.as_atom().clone()),
+        DistSignal::Monitor(entry) => Some(entry.target.node_atom()),
+        DistSignal::Demonitor(entry) => Some(entry.target.node_atom()),
+        DistSignal::OffVmMonitor(entry) => Some(entry.target.node_atom()),
+        DistSignal::RelationshipNoproc(entry) => match entry {
+            PendingDistRelationshipNoproc::Link { remote, .. } => Some(remote.node_atom()),
+            PendingDistRelationshipNoproc::Monitor { watcher, .. }
+            | PendingDistRelationshipNoproc::MonitorName { watcher, .. } => {
+                Some(watcher.node_atom())
+            }
+        },
+        DistSignal::SpawnLink(entry) => Some(entry.peer_node.as_atom().clone()),
+        DistSignal::SpawnMonitor(entry) => Some(entry.peer_node.as_atom().clone()),
+        DistSignal::LinkExit(_) => None,
+    }
+}
+
+async fn flush_inline_control(
+    node: &mut DreamNode,
+    signal: OutboundDistSignal,
+    scheduler: &mut Scheduler,
+) {
+    match signal {
+        DistSignal::Link(entry) => flush_dist_link(node, entry, scheduler).await,
+        DistSignal::Unlink(entry) => {
+            let inbox = scheduler.dist_inbox_sender();
+            flush_dist_unlink(node, entry, &inbox).await;
+        }
+        DistSignal::Monitor(entry) => flush_dist_monitor(node, entry, scheduler).await,
+        DistSignal::Demonitor(entry) => {
+            let inbox = scheduler.dist_inbox_sender();
+            flush_dist_demonitor(node, entry, &inbox).await;
+        }
+        DistSignal::Exit(entry) => {
+            let inbox = scheduler.dist_inbox_sender();
+            flush_dist_exit(node, entry, &inbox).await;
+        }
+        DistSignal::RelationshipNoproc(entry) => {
+            let inbox = scheduler.dist_inbox_sender();
+            flush_dist_relationship_noproc(node, entry, &inbox).await;
+        }
+        DistSignal::SpawnLink(entry) => flush_dist_spawn_link(node, entry, scheduler).await,
+        DistSignal::SpawnMonitor(entry) => {
+            flush_dist_spawn_monitor(node, entry, scheduler).await;
+        }
+        DistSignal::OffVmMonitor(entry) => {
+            flush_dist_off_vm_channel_monitor(node, entry, scheduler).await;
+        }
+        DistSignal::OffVmDemonitor(entry) => {
+            flush_dist_off_vm_channel_demonitor(node, entry, scheduler).await;
+        }
+        DistSignal::LinkExit(entry) => {
+            let inbox = scheduler.dist_inbox_sender();
+            let _ = flush_dist_link_exit(node, entry, &inbox).await;
+        }
+        DistSignal::Send(_)
+        | DistSignal::GroupLeader(_)
+        | DistSignal::SpawnRequest(_)
+        | DistSignal::SpawnReply(_) => {
+            unreachable!("flush_inline_control called on head signal");
+        }
+    }
+}
+
+fn retire_terminal_signal(
+    node: &mut DreamNode,
+    signal: OutboundDistSignal,
+    scheduler: &mut Scheduler,
+) -> Option<SelectedDistHead> {
+    match signal {
+        DistSignal::Send(send) => {
+            if let Some(head) =
+                SelectedDistSendHead::new_terminal(send).retire_terminal(node, scheduler)
+            {
+                return Some(SelectedDistHead::Send(head));
+            }
+        }
+        DistSignal::SpawnRequest(request) => retire_selected_dist_spawn_request(request),
+        DistSignal::Exit(entry) => retire_terminal_exit(entry.reason, entry.trace_token),
+        DistSignal::LinkExit(entry) => retire_terminal_link_exit(entry),
+        DistSignal::SpawnLink(entry) => {
+            if let DetachedDistSpawnLinkOutcome::Exit(reason) = entry.outcome {
+                retire_selected_owned(reason);
+            }
+        }
+        other => retire_terminal_source(other),
+    }
+    None
 }
 
 /// Send one monitor setup collected from any scheduler.
@@ -4518,10 +4738,12 @@ mod selected_tests {
     }
 
     fn send_head(node: &DreamNode) -> Option<&SelectedDistSendHead> {
-        match node.selected_dist_head.as_ref() {
-            Some(SelectedDistHead::Send(head)) => Some(head),
-            _ => None,
-        }
+        node.outbound_lanes
+            .iter()
+            .find_map(|lane| match lane.head.as_ref() {
+                Some(SelectedDistHead::Send(head)) => Some(head),
+                _ => None,
+            })
     }
 
     /// Install the next ingress signal if no head is active, then advance the
@@ -4728,7 +4950,8 @@ mod selected_tests {
         let primary_request = requests.pop().unwrap();
         let suffix = requests.pop().unwrap();
         let head = SelectedDistSpawnHead::new(requests.pop().unwrap());
-        node.selected_dist_head = Some(SelectedDistHead::Spawn(head));
+        let lane_idx = node.lane_mut_or_insert(peer.as_atom().clone());
+        node.outbound_lanes[lane_idx].head = Some(SelectedDistHead::Spawn(head));
         primary.test_with_resident_ops(|residents| residents.queue_dist_spawn_request(suffix));
         node.outbound_ingress = Some(OutboundDistIngress::new(claim_detached_outbox(
             &mut primary,

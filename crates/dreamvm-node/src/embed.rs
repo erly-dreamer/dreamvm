@@ -306,6 +306,7 @@ fn build_named_node(
         let mut distribution = DistributionRuntime::new(node, Some(epmd));
         distribution.set_coordinator_notify(scheduler.scheduler_inbox_notify());
         distribution.set_worker_node_name(canonical_name);
+        distribution.install_primary_dist_outbox_publisher(scheduler);
         if let Some(publisher) = config.control {
             let control = distribution.enable_control();
             let _ = publisher.send(control);

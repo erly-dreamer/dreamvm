@@ -9,7 +9,7 @@
 %% harness knows to stop the clock.
 -module(dist_send_bench).
 
--export([serve/0, pingpong/2, flood/2, mixed/2]).
+-export([serve/0, pingpong/2, flood/2, mixed/2, multi_peer_isolation/3]).
 
 -define(SERVER, bench_server).
 -define(TICK_EVERY, 64).
@@ -82,6 +82,19 @@ mixed_loop(R, I, N) ->
         _ -> ok
     end,
     mixed_loop(R, I + 1, N).
+
+%% Request/reply round trips to PeerC while streaming multi-fragment large binaries to PeerB.
+multi_peer_isolation(PeerB, PeerC, N) ->
+    ServerB = {?SERVER, PeerB},
+    ServerC = {?SERVER, PeerC},
+    spawn_link(fun() -> large_sender_loop(ServerB, N) end),
+    pingpong_loop(ServerC, N).
+
+large_sender_loop(_Server, 0) ->
+    ok;
+large_sender_loop(Server, N) ->
+    Server ! {msg, <<0:262144>>},
+    large_sender_loop(Server, N - 1).
 
 finish(Server, N) ->
     Server ! {done, self()},

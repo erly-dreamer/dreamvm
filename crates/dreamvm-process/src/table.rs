@@ -11020,6 +11020,27 @@ impl ProcessState {
         )
     }
 
+    /// Returns `true` if any outbound distribution signals are pending in this
+    /// process state's outbox queues.
+    #[doc(hidden)]
+    pub fn has_pending_dist_outbox(&self) -> bool {
+        !self.pending_owned_dist_sends.is_empty()
+            || !self.pending_dist_monitors.is_empty()
+            || !self.pending_dist_demonitors.is_empty()
+            || !self.pending_dist_links.is_empty()
+            || !self.pending_dist_unlinks.is_empty()
+            || !self.pending_dist_group_leaders.is_empty()
+            || !self.pending_dist_exits.is_empty()
+            || !self.pending_dist_link_exits.is_empty()
+            || !self.pending_dist_relationship_noprocs.is_empty()
+            || !self.pending_dist_spawn_requests.is_empty()
+            || !self.pending_dist_spawn_req_replies.is_empty()
+            || !self.pending_dist_spawn_links.is_empty()
+            || !self.pending_dist_spawn_monitors.is_empty()
+            || !self.pending_off_vm_remote_channel_monitors.is_empty()
+            || !self.pending_off_vm_remote_channel_demonitors.is_empty()
+    }
+
     /// Withdraw only the unclaimed distributed-spawn requests.
     ///
     /// Every other parked signal keeps its queue position and stamp.

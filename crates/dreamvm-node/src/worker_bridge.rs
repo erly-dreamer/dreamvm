@@ -46,6 +46,36 @@ impl WorkerCapability {
     }
 }
 
+pub(crate) struct CoordinatorDistOutboxPublisher {
+    pub(crate) coordinator: DistributionWorkerSender,
+    pub(crate) coordinator_notify: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl dreamvm_sched::DistOutboxPublisher for CoordinatorDistOutboxPublisher {
+    fn publish_dist_outbox(&mut self, state: &mut dreamvm_process::ProcessState) -> bool {
+        let Ok(coordinator) = self.coordinator.coordinator() else {
+            return false;
+        };
+        let claim = state.take_dist_outbox();
+        if claim.is_empty() {
+            return true;
+        }
+        let detached = claim.map_payloads(
+            crate::driver::detach_owned_dist_send,
+            crate::driver::detach_dist_spawn_link,
+        );
+        match coordinator.try_send(crate::driver::WorkerDistOp::Outbox(detached)) {
+            Ok(()) => {
+                if let Some(notify) = &self.coordinator_notify {
+                    notify.notify_one();
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ActiveCapability {
     worker: WorkerCapability,
@@ -733,6 +763,10 @@ impl DistributionWorkerEndpoint {
             WorkerCommand::Activate {
                 capability, ack, ..
             } => {
+                scheduler.install_dist_outbox_publisher(Box::new(CoordinatorDistOutboxPublisher {
+                    coordinator: capability.coordinator.clone(),
+                    coordinator_notify: Some(Arc::clone(&capability.coordinator_notify)),
+                }));
                 let mut runtime = capability.runtime();
                 // `publish_ops` confirms the endpoint observes the VM-shared
                 // identity generation and installs its operation capability

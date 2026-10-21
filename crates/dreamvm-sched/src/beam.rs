@@ -39,7 +39,7 @@ pub use controllers::boot_executor::{
     BootExecError, BootExecutor, BootWaiter, DEFAULT_APPLY_SLOT_BUDGET, ensure_prim_loader_config,
 };
 pub use crashdump::CrashDumpHandle;
-pub use dist_outbox::DistOutbox;
+pub use dist_outbox::{DistOutbox, DistOutboxPublisher};
 pub use dreamvm_node_substrate::{
     BreakInfoKind, ProcessKillEntry, SubstrateQuery, SubstrateQuerySender, query_break_info,
     query_kill_process,
@@ -6524,6 +6524,15 @@ impl Scheduler {
         self.kernel
             .state_mut()
             .install_cross_sched_outbox(home, senders, home_of);
+    }
+
+    /// Install an outbox publisher that flushes pending distribution signals
+    /// before owner transfer or scheduler-offline acknowledgement.
+    pub fn install_dist_outbox_publisher(
+        &mut self,
+        publisher: Box<dyn DistOutboxPublisher>,
+    ) {
+        self.kernel.install_dist_outbox_publisher(publisher);
     }
 
     /// Install the exact-route sibling lane after the raw coordination outbox.

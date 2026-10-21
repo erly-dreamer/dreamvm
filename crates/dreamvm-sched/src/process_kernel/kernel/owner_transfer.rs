@@ -75,6 +75,9 @@ impl ProcessKernel {
         let batch = dreamvm_resources::cross_sched::PreparedOwnedBatch::try_with_capacity(1)
             .map_err(|_| ())?;
         let reply = home.prepare_reply()?;
+        if !self.publish_dist_outbox_before_owner_transfer() {
+            return Err(());
+        }
         let ingress = self
             .with_resident(&pid, |process| {
                 process
@@ -663,12 +666,12 @@ impl ProcessKernel {
             let _ = self.begin_resident_owner_transfer(&mut home, pid, 0, halt);
         }
         if !home.has_pending_custody()
-            && let Some(transitions) = self.online_transitions.as_ref()
+            && let Some(transitions) = self.online_transitions.clone()
             && let Some(request) = transitions.home_request(home.home)
         {
             let ready = home.home < request.target()
                 || matches!(self.residents.migration_candidate(), Ok(None));
-            if ready {
+            if ready && self.publish_dist_outbox_before_owner_transfer() {
                 let _ = transitions.acknowledge_home(home.home, request);
             }
         }

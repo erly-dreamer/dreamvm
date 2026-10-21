@@ -23,6 +23,15 @@ use dreamvm_term::Ref as DreamRef;
 
 use crate::ProcessKernel;
 
+/// Publishes a scheduler's pending [`dreamvm_process::DistOutboxClaim`] to the
+/// node distribution ingress before an owner transfer or scheduler-offline
+/// acknowledgement can expose the process on another scheduler.
+pub trait DistOutboxPublisher: Send {
+    /// Drains and publishes `state`'s pending distribution outbox, returning
+    /// `true` once `state` has no unpublished outbound distribution signals.
+    fn publish_dist_outbox(&mut self, state: &mut dreamvm_process::ProcessState) -> bool;
+}
+
 /// One scheduler's outbound distribution work, as a node driver claims it.
 ///
 /// Obtained from [`Scheduler::dist_outbox`](crate::Scheduler::dist_outbox) and

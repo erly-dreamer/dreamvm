@@ -316,6 +316,8 @@ impl ProcessKernel {
             online_transitions,
             #[cfg(feature = "beam")]
             migration_home,
+            #[cfg(feature = "beam")]
+                dist_outbox_publisher: _,
             spawn_child_tx: _,
             spawn_child_rx: _,
             #[cfg(feature = "beam")]
@@ -726,6 +728,8 @@ impl ProcessKernel {
                 online_transitions: _,
             #[cfg(feature = "beam")]
                 migration_home: _,
+            #[cfg(feature = "beam")]
+                dist_outbox_publisher: _,
             #[cfg(feature = "beam")]
                 retained_spawn_child_request: _,
         } = self;

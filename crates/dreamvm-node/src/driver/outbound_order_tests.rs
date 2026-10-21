@@ -733,3 +733,453 @@ fn remote_spawn_request_with_large_args_reaches_peer_without_noconnection() {
         "pending reply state must remain registered while awaiting peer"
     );
 }
+
+fn decode_evacuate_message(msg: &DistMessage, expected_tag: &str) -> Option<(u32, usize)> {
+    let payload = match msg {
+        DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } => message,
+        _ => return None,
+    };
+    let elements = match payload {
+        Term::Tuple(elements) => elements,
+        _ => return None,
+    };
+    if elements.len() != 3 {
+        return None;
+    }
+    let tag = match &elements[0] {
+        Term::Atom(atom) => atom.as_str(),
+        _ => return None,
+    };
+    if tag != expected_tag {
+        return None;
+    }
+    let seq = match elements[1] {
+        Term::SmallInteger(n) => n as u32,
+        Term::Integer(n) => n as u32,
+        _ => return None,
+    };
+    let sched_id = match elements[2] {
+        Term::SmallInteger(n) => n as usize,
+        Term::Integer(n) => n as usize,
+        _ => return None,
+    };
+    Some((seq, sched_id))
+}
+
+struct FleetWire {
+    rt: tokio::runtime::Runtime,
+    schedulers: Vec<Scheduler>,
+    runtime: DistributionRuntime,
+    worker_services: Vec<Box<dyn SchedulerRuntimeService>>,
+    peer: DistConnection,
+    remote: DreamPid,
+    module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
+}
+
+impl FleetWire {
+    fn new() -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("fleet-test runtime");
+        let bifs = selected_test_bif_table();
+        let repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("dist_signal_order"))
+                .expect("parse dist_signal_order");
+        let module = dreamvm_ir::lower(&repr, &bifs).expect("lower dist_signal_order");
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
+        for name in ["erlang", "erts_internal"] {
+            let repr = dreamvm_loader::parse_beam(
+                dreamvm_test_fixtures::otp_fixture_bytes(name).expect("pinned wrapper fixture"),
+            )
+            .expect("parse wrapper");
+            let wrapper =
+                dreamvm_ir::lower(&repr, &selected_test_bif_table()).expect("lower wrapper");
+            scheduler
+                .activate_portable_module(Arc::new(wrapper))
+                .expect("activate wrapper");
+        }
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate fixture");
+        let mut node = DreamNode::with_epmd_in_domain(
+            NodeName::parse("fleet-dream@identity.test").unwrap(),
+            "cookie",
+            scheduler.arc_atom_table(),
+            "127.0.0.1:9".parse().unwrap(),
+            scheduler.vm_identity_domain().clone(),
+            scheduler.port_id_generator(),
+        )
+        .expect("construct fleet node");
+        node.activate_identity_without_listener()
+            .expect("coordinator owns distribution identity");
+
+        let peer_name = NodeName::parse("fleet-peer@127.0.0.1").unwrap();
+        let peer_connect_name = peer_name.clone();
+        let (node, peer) = rt.block_on(async move {
+            let identity = HandshakeIdentity::new(
+                peer_connect_name.clone(),
+                1,
+                HandshakeRole::Acceptor,
+                DFlags::default(),
+            );
+            let mut listener = bind_without_epmd(
+                &identity,
+                "cookie",
+                "127.0.0.1:0".parse().unwrap(),
+                AcceptOptions::default(),
+            )
+            .await
+            .expect("bind raw peer");
+            node = node.with_erl_dist_port(Some(listener.local_addr().port()));
+            let (accepted, connected) =
+                tokio::join!(listener.accept(), node.connect(&peer_connect_name));
+            connected.expect("DREAM dials peer");
+            (node, accepted.expect("peer accepts DREAM"))
+        });
+
+        let remote =
+            DreamPid::external(erly_symbols::Pid::new(peer_name.as_atom().clone(), 9, 0, 1));
+        let mut schedulers = SchedulerSet::build(scheduler, 3).into_schedulers();
+        let mut runtime = DistributionRuntime::new(node, None);
+        runtime.install_primary_dist_outbox_publisher(&mut schedulers[0]);
+        let ws2 = runtime.worker_service().expect("ws 2");
+        let ws3 = runtime.worker_service().expect("ws 3");
+        Self {
+            rt,
+            schedulers,
+            runtime,
+            worker_services: vec![ws2, ws3],
+            peer,
+            remote,
+            module,
+        }
+    }
+
+    fn turn(&mut self) {
+        let handle = self.rt.handle().clone();
+        self.worker_services[0].drive(&mut self.schedulers[1], &handle);
+        self.worker_services[1].drive(&mut self.schedulers[2], &handle);
+        self.runtime.drive(&mut self.schedulers[0], &handle);
+    }
+
+    fn step_schedulers(&mut self) {
+        for scheduler in &mut self.schedulers {
+            let _ = scheduler.run_one();
+        }
+    }
+
+    fn peer_messages(&mut self) -> Vec<DistMessage> {
+        let events = self
+            .rt
+            .block_on(self.peer.poll_with_timeout(Duration::from_millis(20)))
+            .expect("peer polls");
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                WireEvent::Message(message) => Some(*message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn run_evacuate_sequence(&mut self, from_idx: usize, target_sched_id: usize, tag_name: &str) {
+        let remote = self.remote.to_erly();
+        let module = self.module.clone();
+        let tag = self.schedulers[from_idx]
+            .atom_table()
+            .intern(tag_name)
+            .unwrap();
+        let function = self.schedulers[from_idx]
+            .atom_table()
+            .intern("send_evacuate_send")
+            .unwrap();
+        let entry = self.schedulers[from_idx]
+            .prepare_selected_direct_entry(
+                function,
+                &[
+                    Term::Pid(remote),
+                    Term::SmallInteger(target_sched_id as u8),
+                    Term::Atom(tag.into()),
+                ],
+            )
+            .expect("prepare send_evacuate_send args");
+        let _pid =
+            self.schedulers[from_idx].spawn_activated_module(module, entry, SpawnOpts::default());
+
+        let mut observed = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            self.step_schedulers();
+            self.turn();
+            let chunk = self.peer_messages();
+            for msg in chunk {
+                if let Some((seq, sched_id)) = decode_evacuate_message(&msg, tag_name) {
+                    observed.push((seq, sched_id));
+                }
+            }
+            if observed.len() >= 2 && !self.runtime.node().selected_dist_outbound_pending() {
+                break;
+            }
+        }
+        assert_eq!(
+            observed.len(),
+            2,
+            "must observe both signals for {tag_name}; got {observed:?}"
+        );
+        let (seq1, src_sched) = observed[0];
+        let (seq2, dst_sched) = observed[1];
+        assert_eq!(seq1, 1, "first signal must be sequence 1");
+        assert_eq!(seq2, 2, "second signal must be sequence 2");
+        assert_eq!(
+            src_sched,
+            from_idx + 1,
+            "source scheduler must match origin"
+        );
+        assert_eq!(
+            dst_sched, target_sched_id,
+            "destination scheduler must match target"
+        );
+        assert_ne!(
+            src_sched, dst_sched,
+            "source and destination schedulers must differ"
+        );
+    }
+}
+
+/// A process evacuating mid-sequence preserves outbound signal order across
+/// worker-to-worker, primary-to-worker, worker-to-primary, and offline migration.
+#[test]
+fn evacuating_process_mid_sequence_preserves_remote_signal_order() {
+    let mut fleet = FleetWire::new();
+
+    // 1. Worker 2 (idx 1, Sched 2) -> Worker 3 (idx 2, Sched 3)
+    fleet.run_evacuate_sequence(1, 3, "w2_to_w3");
+
+    // 2. Primary 1 (idx 0, Sched 1) -> Worker 2 (idx 1, Sched 2)
+    fleet.run_evacuate_sequence(0, 2, "p1_to_w2");
+
+    // 3. Worker 2 (idx 1, Sched 2) -> Primary 1 (idx 0, Sched 1)
+    fleet.run_evacuate_sequence(1, 1, "w2_to_p1");
+
+    // 4. Worker 3 (idx 2, Sched 3) -> Primary 1 (idx 0, Sched 1)
+    fleet.run_evacuate_sequence(2, 1, "w3_to_p1");
+}
+
+/// A slow multi-fragment send head to Peer B does not block independent
+/// outbound lanes to Peer C.
+#[test]
+fn slow_send_head_to_peer_b_does_not_block_peer_c() {
+    use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion};
+    use dreamvm_nif::Bytes;
+    use dreamvm_sched::fiber::spawn_fiber;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("multipeer-test runtime");
+    let bifs = selected_test_bif_table();
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
+    let mut node = DreamNode::with_epmd_in_domain(
+        NodeName::parse("multipeer-dream@127.0.0.1").unwrap(),
+        "cookie",
+        scheduler.arc_atom_table(),
+        "127.0.0.1:9".parse().unwrap(),
+        scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
+    )
+    .expect("construct the multipeer-test node");
+    node.activate_identity_without_listener()
+        .expect("coordinator owns distribution identity");
+
+    let peer_b_name = NodeName::parse("peer-b@127.0.0.1").unwrap();
+    let peer_c_name = NodeName::parse("peer-c@127.0.0.1").unwrap();
+    let peer_b_connect_name = peer_b_name.clone();
+    let peer_c_connect_name = peer_c_name.clone();
+
+    let (node, mut peer_b, mut peer_c) = rt.block_on(async move {
+        let id_b = HandshakeIdentity::new(
+            peer_b_connect_name.clone(),
+            1,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener_b = bind_without_epmd(
+            &id_b,
+            "cookie",
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions::default(),
+        )
+        .await
+        .expect("bind raw peer B");
+
+        let id_c = HandshakeIdentity::new(
+            peer_c_connect_name.clone(),
+            1,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener_c = bind_without_epmd(
+            &id_c,
+            "cookie",
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions::default(),
+        )
+        .await
+        .expect("bind raw peer C");
+
+        node = node.with_erl_dist_port(Some(listener_b.local_addr().port()));
+        let (accepted_b, connected_b) =
+            tokio::join!(listener_b.accept(), node.connect(&peer_b_connect_name));
+        connected_b.expect("DREAM dials peer B");
+        let peer_b = accepted_b.expect("peer B accepts DREAM");
+
+        node = node.with_erl_dist_port(Some(listener_c.local_addr().port()));
+        let (accepted_c, connected_c) =
+            tokio::join!(listener_c.accept(), node.connect(&peer_c_connect_name));
+        connected_c.expect("DREAM dials peer C");
+        let peer_c = accepted_c.expect("peer C accepts DREAM");
+
+        (node, peer_b, peer_c)
+    });
+
+    let remote_b = DreamPid::external(erly_symbols::Pid::new(
+        peer_b_name.as_atom().clone(),
+        9,
+        0,
+        1,
+    ));
+    let remote_c = DreamPid::external(erly_symbols::Pid::new(
+        peer_c_name.as_atom().clone(),
+        9,
+        0,
+        1,
+    ));
+
+    let mut runtime = DistributionRuntime::new(node, None);
+    runtime.install_primary_dist_outbox_publisher(&mut scheduler);
+
+    // Enqueue a 20 MiB multi-fragment binary send to Peer B
+    let payload_b_len = 20 * 1024 * 1024;
+    let fiber_b = FiberFuture::from_body(
+        FiberBuild {
+            label: "large-send-b".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        },
+        move |fiber| {
+            fiber
+                .send(remote_b, Bytes::from(vec![42u8; payload_b_len]))
+                .expect("payload b must admit");
+            selected_normal_completion()
+        },
+    )
+    .expect("alloc large-send fiber B");
+    spawn_fiber(&mut scheduler, fiber_b);
+
+    // Enqueue a small message to Peer C in the same batch
+    let payload_c_len = 100;
+    let fiber_c = FiberFuture::from_body(
+        FiberBuild {
+            label: "small-send-c".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        },
+        move |fiber| {
+            fiber
+                .send(remote_c, Bytes::from(vec![99u8; payload_c_len]))
+                .expect("payload c must admit");
+            selected_normal_completion()
+        },
+    )
+    .expect("alloc small-send fiber C");
+    spawn_fiber(&mut scheduler, fiber_c);
+
+    // Run scheduler until drained so both sends are pending in dist outbox
+    for _ in 0..100 {
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            break;
+        }
+    }
+
+    // Drive one outbound turn on Node A
+    let handle = rt.handle().clone();
+    runtime.drive(&mut scheduler, &handle);
+
+    // Verify that Peer B's lane still has head in flight
+    let b_head_active = runtime
+        .node()
+        .outbound_lanes
+        .iter()
+        .find(|lane| lane.peer == *peer_b_name.as_atom())
+        .is_some_and(|lane| lane.head.is_some());
+    assert!(
+        b_head_active,
+        "Peer B's lane must still have an active multi-fragment head in flight"
+    );
+
+    // Verify Peer C has already received its message in full!
+    let events_c = rt
+        .block_on(peer_c.poll_with_timeout(Duration::from_millis(100)))
+        .expect("peer C polls");
+    let c_messages: Vec<_> = events_c
+        .into_iter()
+        .filter_map(|e| match e {
+            WireEvent::Message(m) => Some(*m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        c_messages.len(),
+        1,
+        "Peer C must have received its message without waiting for Peer B's head"
+    );
+    let c_payload = match &c_messages[0] {
+        DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } => message,
+        _ => panic!("expected send message on peer C"),
+    };
+    let Term::Binary(c_bytes) = c_payload else {
+        panic!("expected binary payload on peer C");
+    };
+    assert_eq!(c_bytes.len(), payload_c_len);
+    assert_eq!(c_bytes[0], 99);
+
+    // Drive remaining turns until Peer B receives all fragments in exact order
+    let mut b_messages = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        runtime.drive(&mut scheduler, &handle);
+        let events_b = rt
+            .block_on(peer_b.poll_with_timeout(Duration::from_millis(50)))
+            .expect("peer B polls");
+        for e in events_b {
+            if let WireEvent::Message(m) = e {
+                b_messages.push(*m);
+            }
+        }
+        if !b_messages.is_empty() && !runtime.node().selected_dist_outbound_pending() {
+            break;
+        }
+    }
+    assert_eq!(
+        b_messages.len(),
+        1,
+        "Peer B must receive its message in full"
+    );
+    let b_payload = match &b_messages[0] {
+        DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } => message,
+        _ => panic!("expected send message on peer B"),
+    };
+    let Term::Binary(b_bytes) = b_payload else {
+        panic!("expected binary payload on peer B");
+    };
+    assert_eq!(b_bytes.len(), payload_b_len);
+    assert_eq!(b_bytes[0], 42);
+    assert_eq!(b_bytes[payload_b_len - 1], 42);
+}

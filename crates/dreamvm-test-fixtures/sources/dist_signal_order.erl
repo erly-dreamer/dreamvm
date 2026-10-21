@@ -21,7 +21,8 @@
     quick_exit/0,
     group_leader_then_send/1,
     exit_then_large_send/1,
-    large_send_then_exit/1
+    large_send_then_exit/1,
+    send_evacuate_send/3
 ]).
 
 exit_then_send(R) ->
@@ -89,6 +90,12 @@ large_send_then_exit(R) ->
     R ! <<0:8388608>>,
     exit(R, second),
     hold().
+
+send_evacuate_send(Remote, TargetScheduler, Tag) ->
+    Remote ! {Tag, 1, erlang:system_info(scheduler_id)},
+    _Old = erlang:process_flag(scheduler, TargetScheduler),
+    Remote ! {Tag, 2, erlang:system_info(scheduler_id)},
+    erlang:system_info(scheduler_id).
 
 %% The test flushes the link while the process waits here. Its quiet window is
 %% longer than this timeout, so the timer is due by the time the test resumes

@@ -819,8 +819,8 @@ must identify the actual build profile and workload.
 
 ### Remaining distribution spawn boundaries
 
-The option-list receiver and cross-worker ordering obligations below are
-independent of distributed spawn trace-token propagation.
+The option-list receiver obligation below is independent of distributed spawn
+trace-token propagation.
 
 - **A wire-level improper spawn `Opts` is unreachable from a conforming
   sender.** `dream_dist_spawn_opts_diff.rs` now drives the improper-tail and
@@ -834,26 +834,6 @@ independent of distributed spawn trace-token propagation.
   distribution controller (`erlang:setnode/2` plus `dist_ctrl_put_data`)
   emitting a frame no released VM produces -- worth building only alongside
   other malformed-frame receiver coverage, not for this arm alone.
-
-- **Evacuating a process can reorder its remote signals.** A process moved
-  between workers can have earlier signals in the source worker's unpublished
-  outbox while the destination publishes later ones, so the two reach the
-  coordinator out of production order (already true for two plain sends).
-  No setup is lost: the drive filters nothing by liveness, so a LINK or MONITOR
-  queued before the move still reaches the wire. Only the order can break. The
-  fix is for the evacuation source step to publish its distribution outbox
-  before it mints the move acknowledgement. That needs a seam from the
-  scheduler to the node's worker service (publication belongs to the node, not
-  `dreamvm-sched`), so it is not a local change. Test first: a process that sends
-  to a remote peer, is evacuated mid-slice sequence, and sends again, with the
-  peer asserting arrival order.
-
-- **One outbound head blocks every peer.** The node-global outbound head makes
-  a control for peer C wait behind an earlier large send to peer B. OTP keeps
-  one queue per connection. The production-ordered claim stamps every signal,
-  so splitting the ingress into per-peer lanes keeps each peer's order exact
-  while removing the cross-peer wait. Do it when a mixed-peer workload shows
-  the head-of-line latency; measure with the node send-path benchmark.
 
 ## v0.9 and pre-1.0 work
 

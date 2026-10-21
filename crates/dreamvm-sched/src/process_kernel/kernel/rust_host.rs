@@ -102,6 +102,8 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
                 migration_home: _,
             #[cfg(feature = "beam")]
+                dist_outbox_publisher: _,
+            #[cfg(feature = "beam")]
                 retained_spawn_child_request: _,
         } = self;
         #[cfg(test)]
