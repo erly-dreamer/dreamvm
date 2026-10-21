@@ -714,6 +714,7 @@ fn check_map_construction_root_order(refuse_order_once: bool) {
                                 dreamvm_etf::owned_to_etf(stacktrace)
                             );
                             assert_eq!(pid, caller);
+                            assert_eq!(class, dreamvm_error::Class::Error);
                             assert!(!terminal_failure);
                             assert_eq!(
                                 dreamvm_etf::owned_to_etf(reason).unwrap(),
