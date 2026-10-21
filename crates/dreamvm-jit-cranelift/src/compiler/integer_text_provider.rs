@@ -268,11 +268,8 @@ mod tests {
         // The existing integer product has no authority for foreign calls.
         // Imports alone cannot detect a pointer call, including dead code.
         let mut backend = baseline_object_module(prepared.key()).expect("object backend");
-        let arena = ArtifactModuleBindingArena::declare(
-            &mut backend,
-            &prepared.prepared.consumer,
-        )
-        .expect("integer declarations bind");
+        let arena = ArtifactModuleBindingArena::declare(&mut backend, &prepared.prepared.consumer)
+            .expect("integer declarations bind");
         for identity in [prepared.entry_identity, prepared.body_identity] {
             for unreachable in [false, true] {
                 let bound = &arena.definitions[&identity];
@@ -293,17 +290,42 @@ mod tests {
                 }
                 let signature = builder.import_signature(Signature::new(CallConv::SystemV));
                 let pointer = builder.ins().iconst(I64, 1);
-                builder.ins().call_indirect(signature, pointer, &[]);
+                let call = builder.ins().call_indirect(signature, pointer, &[]);
                 let result = builder.ins().iconst(I32, 0);
                 builder.ins().return_(&[result]);
                 builder.seal_all_blocks();
                 builder.finalize();
+                for opcode in [
+                    cranelift_codegen::ir::Opcode::CallIndirect,
+                    cranelift_codegen::ir::Opcode::ReturnCall,
+                    cranelift_codegen::ir::Opcode::ReturnCallIndirect,
+                    cranelift_codegen::ir::Opcode::TryCall,
+                    cranelift_codegen::ir::Opcode::TryCallIndirect,
+                ] {
+                    // Tamper the opcode without supplying a producer witness.
+                    // Rejection must precede any interpretation of call data.
+                    let cranelift_codegen::ir::InstructionData::CallIndirect {
+                        opcode: emitted,
+                        ..
+                    } = &mut function.dfg.insts[call]
+                    else {
+                        panic!("the actual pointer call keeps its instruction format");
+                    };
+                    *emitted = opcode;
+                    assert!(matches!(
+                        arena.validate_completed_clif(identity, &function),
+                        Err(ArtifactConsumerError::UnsupportedIntegerCall {
+                            definition,
+                            opcode: rejected,
+                        }) if definition == identity && rejected == opcode
+                    ));
+                }
+                // Detached instructions are absent from layout traversal but
+                // still belong to the completed DFG inventory.
+                function.layout.remove_inst(call);
                 assert!(matches!(
                     arena.validate_completed_clif(identity, &function),
-                    Err(ArtifactConsumerError::UnsupportedIntegerCall {
-                        definition,
-                        opcode: cranelift_codegen::ir::Opcode::CallIndirect,
-                    }) if definition == identity
+                    Err(ArtifactConsumerError::UnsupportedIntegerCall { .. })
                 ));
             }
         }

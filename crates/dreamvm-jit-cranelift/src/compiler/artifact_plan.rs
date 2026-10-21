@@ -1137,8 +1137,11 @@ impl ArtifactModuleBindingArena {
             // Inspect the completed instruction inventory, including detached
             // and unreachable instructions. External-symbol closure alone
             // says nothing about an indirect pointer or exception/tail call.
-            for (_, instruction) in function.dfg.insts.iter() {
-                let opcode = instruction.opcode();
+            for index in 0..function.dfg.num_insts() {
+                let inst = cranelift_codegen::ir::Inst::from_u32(
+                    u32::try_from(index).expect("DFG instruction indices fit their entity type"),
+                );
+                let opcode = function.dfg.insts[inst].opcode();
                 if opcode.is_call() && opcode != cranelift_codegen::ir::Opcode::Call {
                     return Err(ArtifactConsumerError::UnsupportedIntegerCall {
                         definition,
