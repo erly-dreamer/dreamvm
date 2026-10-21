@@ -115,6 +115,27 @@ fn actual_binary_sizing_reads_no_payload_chunks() {
 }
 
 #[test]
+fn actual_tuple_encoding_completes_at_host_step_boundaries() {
+    // A tuple with scalar children takes two steps per field, plus its begin
+    // and end. Arities 127 and 255 end exactly at a 256-step host boundary.
+    for arity in [126, 127, 128, 254, 255, 256] {
+        let term = Term::Tuple((1..=arity).map(Term::Integer).collect());
+        let expected = erly_etf::encode_with_prefix(&term);
+        let (encoded, _) = run_fixture("encode", std::slice::from_ref(&term));
+        assert_eq!(encoded, Term::Binary(expected.clone()), "arity={arity}");
+        let (iovec, _) = run_fixture("iovec", std::slice::from_ref(&term));
+        assert_iovec_wire(&iovec, &term);
+        let (size, _) = run_size(&term);
+        let size = match size {
+            Term::SmallInteger(value) => usize::from(value),
+            Term::Integer(value) => usize::try_from(value).unwrap(),
+            _ => panic!("external_size must return the wire width"),
+        };
+        assert_eq!(size, expected.len(), "arity={arity}");
+    }
+}
+
+#[test]
 fn actual_bigint_sizing_reads_only_its_high_limb() {
     for width in [1024, 65_536] {
         let term = Term::BigInt(BigInt {

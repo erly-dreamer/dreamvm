@@ -887,7 +887,10 @@ impl SelectedEtfContinuation {
                             }
                             let mut host_steps = 0;
                             loop {
-                                if host_steps == 256 {
+                                // An empty traversal still needs its constant-time
+                                // Complete step before another reader can seed a root.
+                                // Sizing can then seed output at this same boundary.
+                                if host_steps >= 256 && !frames.is_empty() {
                                     budget = Some(SelectedEtfEncodeBudget::Active {
                                         initial,
                                         remaining: units,
