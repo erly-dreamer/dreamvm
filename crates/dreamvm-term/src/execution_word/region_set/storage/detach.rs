@@ -51,7 +51,7 @@ impl RegionSetDetachNode {
             // each encountered shell even though ordinary creation costs zero.
             return Ok(fun.carrier == FunCarrier::GlobalExport);
         }
-        Ok(plan.kind == DescriptorRecordKind::ResidentLiteralArea)
+        Ok(false)
     }
 
     /// Read one actual owning field without reconstructing an intermediate
@@ -98,18 +98,7 @@ impl RegionSetDetachNode {
                     .ok_or_else(invalid)?,
                     index: field,
                 };
-                let word = if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
-                    let DecodedExecutionWord::External(reference) =
-                        self.selection.resident_word()?.decode().map_err(|error| {
-                            RegionSetFragmentDetachRejection::Word(error.into())
-                        })?
-                    else {
-                        return Err(invalid());
-                    };
-                    source
-                        .literal_field_word(reference, field)
-                        .map_err(|_| invalid())?
-                } else {
+                let word = {
                     let children = match plan.kind {
                         DescriptorRecordKind::ResidentFun => &record.fun().children.slots,
                         DescriptorRecordKind::ResidentFlatMap => &record.flat_map().children.slots,
@@ -548,103 +537,6 @@ pub(super) fn next_detach_manifest_id(
     Ok(id)
 }
 
-pub(super) fn detach_literal_descriptor_plan(
-    source: &LiveB5Source<'_>,
-    reference: ExternalReference,
-    manifest_count: &mut usize,
-) -> Result<RegionSetDetachDescriptorPlan, RegionSetFragmentDetachRejection> {
-    let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
-    let (edge, object) = source
-        .literal_fragment_source(reference)
-        .map_err(|_| invalid())?;
-    let backing = edge.semantic_backing().map_err(|_| invalid())?;
-    let mut manifest = None;
-    let (fragment_span, field_count) = match object.shape() {
-        FragmentObjectShape::Cons => (2, 2),
-        FragmentObjectShape::Tuple => {
-            let count = backing.object_fields(object).map_err(|_| invalid())?.len();
-            (
-                count
-                    .checked_add(1)
-                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-                count,
-            )
-        }
-        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
-            use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
-            let (projection, _) = source
-                .literal_binary_projection(reference)
-                .map_err(|_| invalid())?;
-            let span = match projection {
-                JoinedFragmentBinaryProjection::Inline { data, .. } => data
-                    .len()
-                    .checked_add(3)
-                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-                JoinedFragmentBinaryProjection::Leased { .. } => 5,
-            };
-            (span, 0)
-        }
-        FragmentObjectShape::Fun => {
-            let fun = backing.fun_projection(object).map_err(|_| invalid())?;
-            (
-                fun.env
-                    .len()
-                    .checked_add(FRAGMENT_FUN_METADATA_WORDS + 1)
-                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-                fun.env.len(),
-            )
-        }
-        FragmentObjectShape::Resource => {
-            edge.joined_resource_identity(object)
-                .map_err(|_| invalid())?;
-            manifest = Some(RegionSetDetachManifestMode::Resource {
-                manifest_id: next_detach_manifest_id(manifest_count)?,
-            });
-            (2, 0)
-        }
-        FragmentObjectShape::MagicRef => {
-            // The original manifest join also proves local VM provenance.
-            // A retained source remains readable after publication retires.
-            edge.joined_local_magic_identity(object)
-                .map_err(|_| invalid())?;
-            manifest = Some(RegionSetDetachManifestMode::Magic {
-                manifest_id: next_detach_manifest_id(manifest_count)?,
-            });
-            (2, 0)
-        }
-        FragmentObjectShape::Float => {
-            let FragmentNumericProjection::FloatBits(bits) =
-                backing.numeric_projection(object).map_err(|_| invalid())?
-            else {
-                return Err(invalid());
-            };
-            ExactFiniteFloat::from_bits(bits).map_err(|_| invalid())?;
-            (2, 0)
-        }
-        FragmentObjectShape::BigInt => {
-            let FragmentNumericProjection::BigInt { limbs, .. } =
-                backing.numeric_projection(object).map_err(|_| invalid())?
-            else {
-                return Err(invalid());
-            };
-            (
-                limbs
-                    .len()
-                    .checked_add(2)
-                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-                0,
-            )
-        }
-        _ => return Err(invalid()),
-    };
-    Ok(RegionSetDetachDescriptorPlan {
-        shape: object.shape(),
-        fragment_span,
-        manifest,
-        field_count,
-    })
-}
-
 pub(super) fn trace_region_set_detach_cohort(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
@@ -780,25 +672,6 @@ pub(super) fn refresh_detach_traversal_after_collection(
                 let (slot, _, _) = source
                     .record_pointer(slot_index)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                if matches!(
-                    node.shape,
-                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
-                ) {
-                    let (_, current_key) = source
-                        .literal_binary_projection(reference)
-                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                    match (&mut node.binary, current_key) {
-                        (Some(RegionSetDetachBinaryMode::Inline), None) => {}
-                        (
-                            Some(
-                                RegionSetDetachBinaryMode::Carrier { key, .. }
-                                | RegionSetDetachBinaryMode::Alias { key, .. },
-                            ),
-                            Some(current_key),
-                        ) => *key = current_key,
-                        _ => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
-                    }
-                }
                 RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference)
             }
             DecodedExecutionWord::Small(_)

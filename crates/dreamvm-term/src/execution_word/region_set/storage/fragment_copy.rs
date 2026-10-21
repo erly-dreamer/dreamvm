@@ -2334,8 +2334,7 @@ impl FragmentCopyPlan {
                         | ResidentDescriptorInput::Pid(_)
                         | ResidentDescriptorInput::Fun(_)
                         | ResidentDescriptorInput::BinaryLease(_)
-                        | ResidentDescriptorInput::MatchContext(_)
-                        | ResidentDescriptorInput::LiteralArea(_),
+                        | ResidentDescriptorInput::MatchContext(_),
                     ) => {}
                 }
             }

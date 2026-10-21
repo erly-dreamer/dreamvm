@@ -7151,7 +7151,6 @@ struct PersistentSemanticWorkspace {
     complete_literal_roots: bool,
     prepare_literal_routes: bool,
     pending_literal_overrides: Vec<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot, usize)>,
-    literal_store_roles: Vec<bool>,
     nested_stores: Vec<PersistentNestedStoreEdge>,
     nested_store_indices: SemanticTable<PersistentNestedStoreIdentity, usize>,
     nested_plan_store_roots: Vec<usize>,
@@ -7219,7 +7218,6 @@ impl Default for PersistentSemanticWorkspace {
             complete_literal_roots: false,
             prepare_literal_routes: false,
             pending_literal_overrides: Vec::new(),
-            literal_store_roles: Vec::new(),
             nested_stores: Vec::new(),
             nested_store_indices: SemanticTable::default(),
             nested_plan_store_roots: Vec::new(),
@@ -7260,12 +7258,6 @@ pub(super) enum PersistentLiteralProjection<'source> {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PersistentLiteralSource {
-    Fragment { owner: usize, segment: u32 },
-    Store { store: usize },
-}
-
 /// Immutable semantic plan retained beside activated or resident HAMT Stores.
 ///
 /// One forest owns the exact Store cohort edges, canonical map order, and a
@@ -7281,7 +7273,6 @@ pub(super) enum PersistentLiteralSource {
 )]
 pub(super) struct PersistentSemanticForest {
     roots: Box<[PersistentRoot]>,
-    pub(super) literal_sources: Box<[PersistentLiteralSource]>,
     cohort_census: PersistentSemanticRootCensus,
     fragment_edges: Box<[PersistentFragmentSemanticEdge]>,
     nested_stores: Box<[PersistentNestedStoreEdge]>,
@@ -8713,7 +8704,6 @@ impl PersistentSemanticForest {
             .count()
             .checked_add(workspace.nested_stores.len())
             .ok_or(PersistentMapRejection::CounterOverflow)?;
-        let literal_sources = workspace.finish_literal_sources(Some(budget))?;
         let (plan, fragment_edges, nested_stores, dense_nested_schedule) =
             PersistentSemanticPlan::finish(&mut workspace, budget)?;
         let fragment_map_store_overrides =
@@ -8740,13 +8730,6 @@ impl PersistentSemanticForest {
                     size_of::<((SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize)>(),
                 )?)
             })
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    literal_sources
-                        .len()
-                        .checked_mul(size_of::<PersistentLiteralSource>())?,
-                )
-            })
             .and_then(|bytes| bytes.checked_add(plan.retained_known_payload_bytes()))
             .and_then(|bytes| {
                 bytes.checked_add(
@@ -8761,7 +8744,6 @@ impl PersistentSemanticForest {
         drop(preparation_scratch);
         Ok(Self {
             roots,
-            literal_sources,
             cohort_census,
             fragment_edges,
             nested_stores,
@@ -8773,124 +8755,6 @@ impl PersistentSemanticForest {
         })
     }
 
-    pub(super) fn literal_source_contains(
-        &self,
-        source: PersistentLiteralSource,
-        offset: u64,
-        shape: FragmentRootShape,
-    ) -> bool {
-        match source {
-            PersistentLiteralSource::Fragment { owner, segment } => self
-                .fragment_edges
-                .get(owner)
-                .and_then(|edge| edge.semantic_backing().ok())
-                .is_some_and(|backing| backing.literal_area_contains(segment, offset, shape)),
-            PersistentLiteralSource::Store { store } => {
-                offset == 0
-                    && shape == FragmentRootShape::Boxed
-                    && self.nested_stores.get(store).is_some()
-                    && self.literal_sources.contains(&source)
-            }
-        }
-    }
-
-    pub(super) fn literal_source_value(
-        &self,
-        source: PersistentLiteralSource,
-        offset: u64,
-        shape: FragmentRootShape,
-    ) -> Result<SemanticValue<'_, PreparedSemanticObject>, PersistentMapRejection> {
-        if !self.literal_source_contains(source, offset, shape) {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        }
-        let semantic = self.source_for(0)?;
-        match source {
-            PersistentLiteralSource::Fragment { owner, segment } => {
-                let segment = super::SegmentId::new(segment)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let offset = super::WordOffset::new(offset)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let location = FragmentRootLocation::from_region_set_detach(shape, segment, offset);
-                let object = self.fragment_edges[owner]
-                    .semantic_backing()
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                    .resolve_location(location)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                semantic.fragment_object_value(SemanticFragmentOwnerLocus(owner), object)
-            }
-            PersistentLiteralSource::Store { store } => {
-                semantic.require_available_store(store)?;
-                Ok(SemanticValue::Object(PreparedSemanticObject::Map(
-                    SemanticMapLocation::Store(store),
-                )))
-            }
-        }
-    }
-
-    /// Borrow original Fragment storage for the actual selected literal
-    /// object. Copy writers use this before scalarization so leaf payloads
-    /// and manifest joins retain their original physical qualification.
-    pub(super) fn literal_fragment_source(
-        &self,
-        source: PersistentLiteralSource,
-        offset: u64,
-        shape: FragmentRootShape,
-    ) -> Result<(&PersistentFragmentSemanticEdge, ResolvedFragmentRoot), PersistentMapRejection>
-    {
-        if !self.literal_source_contains(source, offset, shape) {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        }
-        let PersistentLiteralSource::Fragment { owner, segment } = source else {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        };
-        let edge = self
-            .fragment_edges
-            .get(owner)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        let segment = super::SegmentId::new(segment)
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-        let offset = super::WordOffset::new(offset)
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-        let location = FragmentRootLocation::from_region_set_detach(shape, segment, offset);
-        let object = edge
-            .semantic_backing()
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-            .resolve_location(location)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        Ok((edge, object))
-    }
-
-    /// Retain one original source selection for the existing immutable
-    /// visitor. This operation-local owner does not confer receiver ingress
-    /// authority or replace the binding's publication epoch.
-    pub(super) fn literal_source_visit_root(
-        &self,
-        source: PersistentLiteralSource,
-        offset: u64,
-        shape: FragmentRootShape,
-    ) -> Result<PersistentMapPairRoot, PersistentMapRejection> {
-        if !self.literal_source_contains(source, offset, shape) {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        }
-        match source {
-            PersistentLiteralSource::Fragment { .. } => {
-                let (edge, object) = self.literal_fragment_source(source, offset, shape)?;
-                Ok(PersistentMapPairRoot::Fragment(
-                    edge.select_semantic_child(object)
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
-                ))
-            }
-            PersistentLiteralSource::Store { store } => Ok(PersistentMapPairRoot::NestedMap(
-                self.nested_stores
-                    .get(store)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                    .clone_for_root(),
-            )),
-        }
-    }
-
-    /// Reborrow an original owner through the forest's existing identity table.
-    /// Copy traversal coordinates retain this real identity, never the table row.
     pub(super) fn original_copy_fragment(
         &self,
         identity: UniqueFragmentIdentity,
@@ -10737,76 +10601,6 @@ impl PersistentSemanticWorkspace {
         Ok(index)
     }
 
-    fn retain_literal_store_role(
-        &mut self,
-        store: usize,
-        budget: Option<&SemanticWorkspaceBudget>,
-    ) -> Result<(), PersistentMapRejection> {
-        if !self.prepare_literal_routes {
-            return Ok(());
-        }
-        let additional = self
-            .nested_stores
-            .len()
-            .saturating_sub(self.literal_store_roles.len());
-        Self::reserve_vec(
-            &mut self.literal_store_roles,
-            additional,
-            true,
-            "persistent literal Store source roles",
-            budget,
-        )?;
-        self.literal_store_roles
-            .resize(self.nested_stores.len(), false);
-        *self
-            .literal_store_roles
-            .get_mut(store)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)? = true;
-        Ok(())
-    }
-
-    fn finish_literal_sources(
-        &self,
-        budget: Option<&SemanticWorkspaceBudget>,
-    ) -> Result<Box<[PersistentLiteralSource]>, PersistentMapRejection> {
-        let mut sources = Vec::new();
-        if self.prepare_literal_routes {
-            for (owner, edge) in self.fragment_edges.iter().enumerate() {
-                let count = edge
-                    .semantic_backing()
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                    .literal_area_segment_count();
-                Self::reserve_vec(
-                    &mut sources,
-                    count,
-                    true,
-                    "persistent literal Fragment source seats",
-                    budget,
-                )?;
-                for index in 0..count {
-                    let segment = index
-                        .checked_add(1)
-                        .and_then(|value| u32::try_from(value).ok())
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    sources.push(PersistentLiteralSource::Fragment { owner, segment });
-                }
-            }
-            for (store, selected) in self.literal_store_roles.iter().copied().enumerate() {
-                if selected {
-                    Self::reserve_vec(
-                        &mut sources,
-                        1,
-                        true,
-                        "persistent literal Store source seats",
-                        budget,
-                    )?;
-                    sources.push(PersistentLiteralSource::Store { store });
-                }
-            }
-        }
-        finish_semantic_exact_box(sources, "persistent literal source directory", budget)
-    }
-
     fn register_nested_root(
         &mut self,
         root: &PersistentRoot,
@@ -10824,7 +10618,6 @@ impl PersistentSemanticWorkspace {
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         self.record_nested_edge_clone(simultaneous)?;
         let index = self.register_nested_edge(edge, budget)?;
-        self.retain_literal_store_role(index, budget)?;
         Self::reserve_vec(
             &mut self.nested_plan_store_roots,
             1,
@@ -10905,7 +10698,6 @@ impl PersistentSemanticWorkspace {
                             .ok_or(PersistentMapRejection::CounterOverflow)?;
                         self.record_nested_edge_clone(simultaneous)?;
                         let child = self.register_nested_edge(child, budget)?;
-                        self.retain_literal_store_role(child, budget)?;
                         self.nested_dependencies.push(child);
                     }
                 }

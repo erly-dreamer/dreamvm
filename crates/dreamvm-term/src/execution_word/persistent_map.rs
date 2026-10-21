@@ -311,10 +311,6 @@ impl PersistentTermValuePublication {
 }
 
 impl PersistentTermValueSource {
-    pub(super) fn vm(&self) -> &VmIdentityDomain {
-        self.root.vm()
-    }
-
     pub(super) fn is_published(&self) -> bool {
         self.publication.is_published()
     }

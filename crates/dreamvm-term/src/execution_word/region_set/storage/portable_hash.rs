@@ -1016,38 +1016,6 @@ impl RegionSetOwner {
                             )
                             .map_err(portable_hash_projection)?;
                             match descriptor.kind {
-                                DescriptorRecordKind::ResidentLiteralArea => {
-                                    need_traversal!(
-                                        1,
-                                        RegionSetPortableHashWork::Resident(root),
-                                        work_charged
-                                    );
-                                    let literal = self
-                                        .project_literal_area_descriptor_in_source(
-                                            descriptor,
-                                            Some(&live),
-                                        )
-                                        .map_err(portable_hash_projection)?;
-                                    let forest = literal
-                                        .source
-                                        .literal_forest
-                                        .as_deref()
-                                        .ok_or(RegionSetPortableHashRejection::Projection)?;
-                                    let selected = forest
-                                        .literal_source_visit_root(
-                                            literal.selection,
-                                            reference.word_offset(),
-                                            match reference.kind() {
-                                                ExternalKind::Boxed => FragmentRootShape::Boxed,
-                                                ExternalKind::Cons => FragmentRootShape::Cons,
-                                            },
-                                        )
-                                        .map_err(portable_hash_projection)?;
-                                    session
-                                        .work
-                                        .push(RegionSetPortableHashWork::Persistent(selected));
-                                    work_charged += 1;
-                                }
                                 DescriptorRecordKind::ResidentBigInt => {
                                     let ResidentDescriptorView::BigInt(value) = self
                                         .project_descriptor_in_source(descriptor, Some(&live))

@@ -76,16 +76,24 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
             else {
                 return Ok(None);
             };
-            let source = term
-                .source
+            let slot = NonZeroU32::new(reference.owner_slot())
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let Some(fun) = source.fun_projection(reference)? else {
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(slot, term.source)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind != DescriptorRecordKind::ResidentFun {
                 return Ok(None);
-            };
-            if index >= fun.environment_len() {
-                return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
             }
-            let child = fun.environment_word(source, index)?;
+            let descriptor = self
+                .owner
+                .project_fun_descriptor_in_source(qualified, term.source)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let child = descriptor
+                .environment
+                .get(index)
+                .copied()
+                .ok_or(RegionSetTermProjectionRejection::TraversalControlMismatch)?;
             self.with_term_ref(child, |_| ())
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             Ok(Some(child))
@@ -830,9 +838,8 @@ impl<'owner> RegionSetTermRef<'owner> {
     ///
     /// This is the predicate used by `erts_debug:same/2`, not semantic term
     /// equality. Internal PID and Port values are BEAM immediates, so their
-    /// canonical local identities and global exports compare independently
-    /// of the private B5 descriptor coordinate. Other boxed values require
-    /// the same execution word.
+    /// canonical local identities compare independently of the private B5
+    /// descriptor coordinate. Boxed values require the same execution word.
     /// Both views must belong to the same resident owner.
     ///
     /// # Errors
@@ -1116,11 +1123,8 @@ impl<'owner> RegionSetTermRef<'owner> {
             DecodedExecutionWord::External(reference) => {
                 let qualified =
                     LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)?;
-                if matches!(
-                    qualified.kind,
-                    DescriptorRecordKind::HamtMap | DescriptorRecordKind::ResidentLiteralArea
-                ) {
-                    // Immutable semantic roots retain their original projection.
+                if qualified.kind == DescriptorRecordKind::HamtMap {
+                    // Detached semantic roots retain their original projection.
                     return Ok(None);
                 }
                 if qualified.kind == DescriptorRecordKind::ResidentFun {
@@ -2094,11 +2098,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 // test consumes no backing bytes or source-relative position.
                 return Ok(true);
             }
-            if qualified.kind == DescriptorRecordKind::ResidentLiteralArea
-                && source.fun_projection(reference)?.is_some()
-            {
-                return Ok(false);
-            }
             // Detached fun and HAMT records have their own typed projectors;
             // the generic descriptor projector deliberately refuses them.
             match qualified.kind {
@@ -2403,11 +2402,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .owner
                 .descriptor_reference_in_source(one_based_slot, Some(source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            if qualified.kind == DescriptorRecordKind::ResidentLiteralArea
-                && source.fun_projection(reference)?.is_some()
-            {
-                return Ok(None);
-            }
             // Detached Fun and HAMT descriptors require typed projection,
             // even for a non-match answer. Keep their payload validation;
             // private map-origin descriptors still fail external validation.
@@ -2585,8 +2579,19 @@ impl<'owner> RegionSetTermRef<'owner> {
             source.ensure_domain_live().map_err(|_| {
                 map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
             })?;
-            if let Some(fun) = source.fun_projection(reference)? {
-                return Ok(Some(fun.arity()));
+            let qualified =
+                LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)
+                    .map_err(map_live_semantic_rejection)?;
+            if qualified.kind == DescriptorRecordKind::ResidentFun {
+                let fun = self
+                    .owner
+                    .project_fun_descriptor_in_source(qualified, Some(source))
+                    .map_err(|_| {
+                        map_live_semantic_rejection(
+                            PersistentMapRejection::InvalidFragmentProjection,
+                        )
+                    })?;
+                return Ok(Some(fun.arity));
             }
         }
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
@@ -2632,9 +2637,36 @@ impl<'owner> RegionSetTermRef<'owner> {
         source: &LiveB5Source<'_>,
     ) -> Result<Option<RegionSetFunMetadata>, RegionSetTermProjectionRejection> {
         source
-            .fun_projection(reference)?
-            .map(|fun| fun.metadata())
-            .transpose()
+            .validate_external(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let one_based_slot = NonZeroU32::new(reference.owner_slot())
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        // Qualify only this descriptor through the immutable checked source.
+        // Its slot, record extent and payload remain checked at each projection.
+        let qualified = self
+            .owner
+            .descriptor_reference_in_source(one_based_slot, Some(source))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if qualified.kind != DescriptorRecordKind::ResidentFun {
+            return Ok(None);
+        }
+        let descriptor = self
+            .owner
+            .project_fun_descriptor_in_source(qualified, Some(source))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some(RegionSetFunMetadata {
+            module: descriptor.module.clone(),
+            function: descriptor.function.clone(),
+            creator: descriptor.creator.cloned(),
+            new_uniq: descriptor.new_uniq.copied(),
+            arity: descriptor.arity,
+            fun_label: descriptor.fun_label,
+            index: descriptor.index,
+            old_index: descriptor.old_index,
+            old_uniq: descriptor.old_uniq,
+            kind: descriptor.kind,
+            environment_len: descriptor.environment.len(),
+        }))
     }
 
     /// Classify one `is_function/2` arity operand without retaining its source.
@@ -3755,7 +3787,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             .map_err(map_live_semantic_rejection)
     }
 
-    /// Project the arity of one tuple.
+    /// Project the arity of one direct tuple.
     ///
     /// Returns `Ok(None)` for every other term family.
     ///
@@ -3774,13 +3806,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let DecodedExecutionWord::Direct(reference) = decoded else {
-            if !matches!(decoded, DecodedExecutionWord::External(_)) {
-                return Ok(None);
-            }
-            return match self.class()? {
-                LexicalTermClass::Tuple { arity } => Ok(Some(arity)),
-                _ => Ok(None),
-            };
+            return Ok(None);
         };
         if reference.kind() != DirectKind::Boxed {
             return Ok(None);
@@ -3792,7 +3818,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         })
     }
 
-    /// Lend one tuple element inside this exact owner borrow.
+    /// Lend one direct tuple element inside this exact owner borrow.
     ///
     /// Returns `Ok(None)` for every other term family. The child view cannot
     /// escape the higher-ranked callback.
@@ -3819,17 +3845,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let DecodedExecutionWord::Direct(reference) = decoded else {
-            let Some(word) = self.tuple_element_word(index)? else {
-                return Ok(None);
-            };
-            return self.with_published_source(|source| {
-                Ok(Some(read(RegionSetTermRef {
-                    owner: self.owner,
-                    word,
-                    source: Some(source),
-                    _thread_bound: PhantomData,
-                })))
-            });
+            return Ok(None);
         };
         if reference.kind() != DirectKind::Boxed {
             return Ok(None);
@@ -3942,7 +3958,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         Ok(Some((tuple.finish(), work_charged)))
     }
 
-    /// Lend the head and tail of one cons cell.
+    /// Lend the head and tail of one direct cons cell.
     ///
     /// Returns `Ok(None)` for every other term family. Both child views share
     /// this exact owner borrow and cannot escape the higher-ranked callback.
@@ -3955,19 +3971,33 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         read: impl for<'child> FnOnce(RegionSetTermRef<'child>, RegionSetTermRef<'child>) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
-        let decoded = self
+        let DecodedExecutionWord::Direct(reference) = self
             .word
             .decode()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if !matches!(decoded, DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons)
-            && !matches!(decoded, DecodedExecutionWord::External(reference) if reference.kind() == ExternalKind::Cons)
-        {
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Cons {
             return Ok(None);
         }
         self.with_published_source(|source| {
-            let Some((head, tail)) = self.cons_words_in_source(source)? else {
+            let (space, start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if kind != DirectKind::Cons {
                 return Ok(None);
-            };
+            }
+            let head = source
+                .word(space, start)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_execution()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let tail = source
+                .word(space, start + 1)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_execution()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             Ok(Some(read(
                 RegionSetTermRef {
                     owner: self.owner,
@@ -4015,13 +4045,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 DecodedExecutionWord::Nil => {
                     return Ok(RegionSetListVisit::Proper { elements });
                 }
-                decoded
-                    if matches!(decoded,
-                        DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons
-                    ) || matches!(decoded,
-                        DecodedExecutionWord::External(reference) if reference.kind() == ExternalKind::Cons
-                    ) =>
-                {
+                DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
                     if elements == element_limit {
                         return Ok(RegionSetListVisit::Limit { elements });
                     }
@@ -4038,22 +4062,28 @@ impl<'owner> RegionSetTermRef<'owner> {
                             .as_ref()
                             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
                     };
-                    let current = RegionSetTermRef {
-                        owner: self.owner,
-                        word,
-                        source: Some(source),
-                        _thread_bound: PhantomData,
-                    };
-                    let (head, tail) = current
-                        .cons_words_in_source(source)?
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let identity = current.walk_identity_in_source(source, DirectKind::Cons)?;
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if kind != DirectKind::Cons {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
                     visited
                         .try_reserve(1)
                         .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-                    if !visited.insert(identity) {
+                    if !visited.insert((space, start)) {
                         return Ok(RegionSetListVisit::Cycle { elements });
                     }
+                    let head = source
+                        .word(space, start)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let tail = source
+                        .word(space, start + 1)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                     elements += 1;
                     if !visit(RegionSetListItem::Element(RegionSetTermRef {
                         owner: self.owner,
@@ -4138,7 +4168,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                             let child = current.tuple_element_word(index)?.ok_or(
                                 RegionSetTermProjectionRejection::TraversalControlMismatch,
                             )?;
-                            let identity = current.walk_identity(DirectKind::Boxed)?;
+                            let identity = current.walk_direct_identity(DirectKind::Boxed)?;
                             active
                                 .try_reserve(1)
                                 .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
@@ -4164,7 +4194,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                             let (head, tail) = current.cons_words()?.ok_or(
                                 RegionSetTermProjectionRejection::TraversalControlMismatch,
                             )?;
-                            let identity = current.walk_identity(DirectKind::Cons)?;
+                            let identity = current.walk_direct_identity(DirectKind::Cons)?;
                             active
                                 .try_reserve(1)
                                 .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
@@ -4206,100 +4236,63 @@ impl<'owner> RegionSetTermRef<'owner> {
         Ok(RegionSetTermWalkVisit::Complete { entered })
     }
 
-    fn walk_identity(
+    fn walk_direct_identity(
         &self,
         expected: DirectKind,
-    ) -> Result<RegionSetDetachCoordinate, RegionSetTermProjectionRejection> {
-        self.with_published_source(|source| self.walk_identity_in_source(source, expected))
-    }
-
-    fn walk_identity_in_source(
-        &self,
-        source: &LiveB5Source<'_>,
-        expected: DirectKind,
-    ) -> Result<RegionSetDetachCoordinate, RegionSetTermProjectionRejection> {
-        let invalid = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
-        match self.word.decode().map_err(|_| invalid())? {
-            DecodedExecutionWord::Direct(reference) => {
-                if reference.kind() != expected {
-                    return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
-                }
-                let (space, index, kind) = source
-                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| invalid())?;
-                if kind != expected {
-                    return Err(invalid());
-                }
-                Ok(RegionSetDetachCoordinate::Direct { space, index })
-            }
-            DecodedExecutionWord::External(reference) => {
-                if !matches!(
-                    (reference.kind(), expected),
-                    (ExternalKind::Boxed, DirectKind::Boxed)
-                        | (ExternalKind::Cons, DirectKind::Cons)
-                ) {
-                    return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
-                }
-                source
-                    .validate_external(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| invalid())?;
-                let index = usize::try_from(reference.owner_slot() - 1).map_err(|_| invalid())?;
-                let (slot, plan, _) = source.record_pointer(index).map_err(|_| invalid())?;
-                if plan.kind != DescriptorRecordKind::ResidentLiteralArea {
-                    return Err(invalid());
-                }
-                Ok(RegionSetDetachCoordinate::descriptor(
-                    index,
-                    slot.generation,
-                    reference,
-                ))
-            }
-            _ => Err(RegionSetTermProjectionRejection::TraversalControlMismatch),
+    ) -> Result<(DirectSpace, usize), RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::Direct(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
+        };
+        if reference.kind() != expected {
+            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
         }
+        let source = LiveB5Source::open_region_set_detach(self.owner)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let (space, start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != expected {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        Ok((space, start))
     }
 
     fn cons_words(
         &self,
     ) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
-        self.with_published_source(|source| self.cons_words_in_source(source))
-    }
-
-    fn cons_words_in_source(
-        &self,
-        source: &LiveB5Source<'_>,
-    ) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
-        let invalid = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
-        match self.word.decode().map_err(|_| invalid())? {
-            DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
-                let (space, start, kind) = source
-                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| invalid())?;
-                if kind != DirectKind::Cons {
-                    return Err(invalid());
-                }
-                let head = source
-                    .word(space, start)
-                    .map_err(|_| invalid())?
-                    .decode_execution()
-                    .map_err(|_| invalid())?;
-                let tail = source
-                    .word(space, start + 1)
-                    .map_err(|_| invalid())?
-                    .decode_execution()
-                    .map_err(|_| invalid())?;
-                Ok(Some((head, tail)))
-            }
-            DecodedExecutionWord::External(reference) if reference.kind() == ExternalKind::Cons => {
-                let head = source
-                    .literal_field_word(reference, 0)
-                    .map_err(map_live_semantic_rejection)?;
-                let tail = source
-                    .literal_field_word(reference, 1)
-                    .map_err(map_live_semantic_rejection)?;
-                Ok(Some((head, tail)))
-            }
-            _ => Ok(None),
+        let DecodedExecutionWord::Direct(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Cons {
+            return Ok(None);
         }
+        let source = LiveB5Source::open_region_set_detach(self.owner)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let (space, start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != DirectKind::Cons {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        let head = source
+            .word(space, start)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_execution()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let tail = source
+            .word(space, start + 1)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_execution()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some((head, tail)))
     }
 
     /// Lend one ordinary reference identity inside this exact owner borrow.
@@ -4452,8 +4445,6 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// The descriptor of an external PID or Port word, or `None` for every
     /// other value. Other descriptor kinds (hash-array maps, funs) have no
     /// plain projection and take no part in local identity comparison.
-    /// OTP keeps one global export literal per canonical MFA in a VM.
-    /// Heap-copied external shells deliberately have no such identity.
     fn global_export_identity(
         &self,
     ) -> Result<Option<(u32, u32, u32)>, RegionSetTermProjectionRejection> {
@@ -4479,24 +4470,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                     if plan.kind == DescriptorRecordKind::ResidentFun {
                         let fun = record.fun();
                         fun.validate_marker(source.marker())
-                            .map_err(|_| invalid())?;
-                        return Ok((fun.carrier == FunCarrier::GlobalExport).then_some((
-                            fun.module.index(),
-                            fun.function.index(),
-                            fun.arity,
-                        )));
-                    }
-                    if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
-                        let Ok((edge, object)) = source.literal_fragment_source(reference) else {
-                            return Ok(None);
-                        };
-                        if object.shape() != FragmentObjectShape::Fun {
-                            return Ok(None);
-                        }
-                        let fun = edge
-                            .semantic_backing()
-                            .map_err(|_| invalid())?
-                            .fun_projection(object)
                             .map_err(|_| invalid())?;
                         return Ok((fun.carrier == FunCarrier::GlobalExport).then_some((
                             fun.module.index(),
@@ -4567,41 +4540,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let DecodedExecutionWord::Direct(reference) = decoded else {
-            let DecodedExecutionWord::External(reference) = decoded else {
-                return Ok(None);
-            };
-            return self.with_published_source(|source| {
-                let qualified =
-                    LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)
-                        .map_err(map_live_semantic_rejection)?;
-                if qualified.kind != DescriptorRecordKind::ResidentLiteralArea {
-                    return Ok(None);
-                }
-                let semantic =
-                    LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)
-                        .map_err(map_live_semantic_rejection)?;
-                let SemanticValue::Object(object) =
-                    semantic.root_value().map_err(map_live_semantic_rejection)?
-                else {
-                    return Ok(None);
-                };
-                let SemanticObjectHeader::Tuple { arity } = semantic
-                    .object_header(object)
-                    .map_err(map_live_semantic_rejection)?
-                else {
-                    return Ok(None);
-                };
-                if index >= arity {
-                    return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
-                        index,
-                        arity,
-                    });
-                }
-                source
-                    .literal_field_word(reference, index)
-                    .map(Some)
-                    .map_err(map_live_semantic_rejection)
-            });
+            return Ok(None);
         };
         if reference.kind() != DirectKind::Boxed {
             return Ok(None);

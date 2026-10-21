@@ -5573,7 +5573,7 @@ fn persistent_binding_raw_store_children_keep_the_original_fragment_loci() {
 }
 
 #[test]
-fn persistent_literal_sources_distinguish_physical_heads_and_store_only_roles() {
+fn original_copy_selections_distinguish_physical_heads_and_store_roles() {
     let domains = TestDomains::new();
     let store = Arc::new(
         PersistentMapStore::from_hamt_pairs_last_wins(
@@ -5586,18 +5586,6 @@ fn persistent_literal_sources_distinguish_physical_heads_and_store_only_roles() 
     let nested =
         PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(store));
     let forest = PersistentSemanticForest::from_persistent_binding_roots(physical, nested).unwrap();
-    assert_eq!(forest.literal_sources.len(), 2);
-    assert!(matches!(
-        forest.literal_sources[0],
-        PersistentLiteralSource::Fragment {
-            owner: 0,
-            segment: 1
-        }
-    ));
-    assert!(matches!(
-        forest.literal_sources[1],
-        PersistentLiteralSource::Store { .. }
-    ));
     assert!(matches!(
         forest.literal_root_projection(0).unwrap(),
         PersistentLiteralProjection::Fragment { .. }

@@ -1000,9 +1000,6 @@ fn extend_implicit_old_cold_reachability(
         )
         .expect("an admitted cold index has a nonzero slot");
         match root {
-            ImplicitOldColdRoot::LiteralArea(range) => {
-                reachability.descriptors[range].fill(1);
-            }
             ImplicitOldColdRoot::Word(word) => extend_b5_reachability(
                 source,
                 reachability,

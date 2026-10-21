@@ -264,20 +264,6 @@ fn traverse(
                         }
                     }
                     DecodedExecutionWord::External(reference) => {
-                        source
-                            .validate_external(reference, RelocationWordLocation::Root(0))
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                        let literal_slot = usize::try_from(reference.owner_slot() - 1)
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                        if source
-                            .record_pointer(literal_slot)
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                            .1
-                            .kind
-                            == DescriptorRecordKind::ResidentLiteralArea
-                        {
-                            continue;
-                        }
                         if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
                             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
                         }
