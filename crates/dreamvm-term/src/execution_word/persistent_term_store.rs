@@ -311,7 +311,7 @@ impl ResidentPersistentTermMutation {
     /// outside its publication loan. Ordinary standalone consumers may drop
     /// the complete mutation result normally.
     #[doc(hidden)]
-    #[must_use]
+    #[must_use = "unused owners retire outside the publication lock"]
     pub fn take_unused_inputs(&mut self) -> impl Iterator<Item = OwnedTerm> + use<> {
         self.superseded_inputs
             .take()
@@ -739,7 +739,6 @@ impl ResidentPersistentTermStoreVersion {
 
     /// Prepare an empty version retaining this exact publication capability.
     #[doc(hidden)]
-    #[must_use]
     pub fn empty_version(&self) -> Self {
         Self::new(self.publication.clone())
     }
@@ -852,7 +851,14 @@ impl ResidentPersistentTermStoreVersion {
                     .store
                     .persistent_term_put_cohort(key, value, &self.publication)
                 {
-                    Ok((store, release, unused, unused_key, superseded)) => {
+                    Ok(mut mutation) => {
+                        let release = mutation.take_persistent_release();
+                        let (store, unused, unused_key, superseded) = (
+                            mutation.store,
+                            mutation.unused,
+                            mutation.unused_key,
+                            mutation.superseded_inputs,
+                        );
                         Ok(ResidentPersistentTermMutation {
                             version: Some(Self {
                                 store,
@@ -911,7 +917,14 @@ impl ResidentPersistentTermStoreVersion {
                     .store
                     .persistent_term_put_with_release(key, value, &self.publication)
                 {
-                    Ok((store, release, unused, unused_key, superseded)) => {
+                    Ok(mut mutation) => {
+                        let release = mutation.take_persistent_release();
+                        let (store, unused, unused_key, superseded) = (
+                            mutation.store,
+                            mutation.unused,
+                            mutation.unused_key,
+                            mutation.superseded_inputs,
+                        );
                         Ok(ResidentPersistentTermMutation {
                             version: Some(Self {
                                 store,
@@ -976,7 +989,14 @@ impl ResidentPersistentTermStoreVersion {
                     .store
                     .persistent_term_put_with_release(key, value, &self.publication)
                 {
-                    Ok((store, release, unused, unused_key, superseded)) => {
+                    Ok(mut mutation) => {
+                        let release = mutation.take_persistent_release();
+                        let (store, unused, unused_key, superseded) = (
+                            mutation.store,
+                            mutation.unused,
+                            mutation.unused_key,
+                            mutation.superseded_inputs,
+                        );
                         Ok(ResidentPersistentTermMutation {
                             version: Some(Self {
                                 store,
@@ -1048,7 +1068,14 @@ impl ResidentPersistentTermStoreVersion {
                     .store
                     .persistent_term_put_cohort(key, value, &self.publication)
                 {
-                    Ok((store, release, unused, unused_key, superseded)) => {
+                    Ok(mut mutation) => {
+                        let release = mutation.take_persistent_release();
+                        let (store, unused, unused_key, superseded) = (
+                            mutation.store,
+                            mutation.unused,
+                            mutation.unused_key,
+                            mutation.superseded_inputs,
+                        );
                         Ok(ResidentPersistentTermMutation {
                             version: Some(Self {
                                 store,

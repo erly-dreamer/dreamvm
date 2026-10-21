@@ -11943,19 +11943,32 @@ impl PersistentMapMaterializationReport {
 )]
 #[doc(hidden)]
 pub struct PersistentMapMutation {
-    store: PersistentMapStore,
+    pub(super) store: PersistentMapStore,
     report: PersistentMapOperationReport,
     previous: Option<Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>>,
     removed: Option<Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>>,
-    unused: Option<(PersistentRoot, PersistentRoot)>,
-    unused_key: Option<PersistentRoot>,
-    superseded_inputs: Option<(PersistentRoot, PersistentRoot)>,
+    pub(super) unused: Option<(PersistentRoot, PersistentRoot)>,
+    pub(super) unused_key: Option<PersistentRoot>,
+    pub(super) superseded_inputs: Option<(PersistentRoot, PersistentRoot)>,
 }
 
 impl PersistentMapMutation {
+    pub(super) fn take_persistent_release(
+        &mut self,
+    ) -> Option<super::persistent_term_store::ResidentPersistentTermRelease> {
+        self.previous
+            .take()
+            .and_then(super::persistent_term_store::ResidentPersistentTermRelease::from_entry)
+    }
+
     /// Withdraw the prepared successor and unused candidate roles.
     /// The publication owner retires previous storage and unused roles only
     /// after releasing its mutation lock.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a generic candidate carries a persistent binding handoff,
+    /// which is an internal ownership-policy invariant.
     #[must_use]
     pub fn into_point_parts(
         self,
@@ -18089,6 +18102,16 @@ impl PersistentMapStore {
 
     /// Prepare an independently owned point insertion before publication.
     /// Refusal returns both candidate roles unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original candidate pair if point admission or preparation
+    /// fails, without publishing a replacement.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the Store rejects its own identity domain, an implementation
+    /// invariant.
     #[allow(
         clippy::result_large_err,
         reason = "refusal retains both original candidate owners"
@@ -18196,16 +18219,7 @@ impl PersistentMapStore {
         key: PersistentRoot,
         value: PersistentRoot,
         publication: &crate::FragmentVmDomain,
-    ) -> Result<
-        (
-            Self,
-            Option<super::persistent_term_store::ResidentPersistentTermRelease>,
-            Option<(PersistentRoot, PersistentRoot)>,
-            Option<PersistentRoot>,
-            Option<(PersistentRoot, PersistentRoot)>,
-        ),
-        PersistentMapMutationError,
-    > {
+    ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
         self.scope(&self.vm)
             .expect("a Store accepts its own VM domain")
             .put_with_policy(
@@ -18214,18 +18228,6 @@ impl PersistentMapStore {
                 PutPolicy::LastWins,
                 PersistentMapPointOwnership::PersistentTermIndependent { publication },
             )
-            .map(|mutation| {
-                let release = mutation.previous.and_then(
-                    super::persistent_term_store::ResidentPersistentTermRelease::from_entry,
-                );
-                (
-                    mutation.store,
-                    release,
-                    mutation.unused,
-                    mutation.unused_key,
-                    mutation.superseded_inputs,
-                )
-            })
     }
 
     #[allow(
@@ -18237,16 +18239,7 @@ impl PersistentMapStore {
         key: PersistentRoot,
         value: PersistentRoot,
         publication: &crate::FragmentVmDomain,
-    ) -> Result<
-        (
-            Self,
-            Option<super::persistent_term_store::ResidentPersistentTermRelease>,
-            Option<(PersistentRoot, PersistentRoot)>,
-            Option<PersistentRoot>,
-            Option<(PersistentRoot, PersistentRoot)>,
-        ),
-        PersistentMapMutationError,
-    > {
+    ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
         let ownership = match persistent_term_cohort_policy(&key, &value, publication) {
             Ok(ownership) => ownership,
             Err(cause) => return Err(PersistentMapMutationError { cause, key, value }),
@@ -18254,18 +18247,6 @@ impl PersistentMapStore {
         self.scope(&self.vm)
             .expect("a Store accepts its own VM domain")
             .put_with_policy(key, value, PutPolicy::LastWins, ownership)
-            .map(|mutation| {
-                let release = mutation.previous.and_then(
-                    super::persistent_term_store::ResidentPersistentTermRelease::from_entry,
-                );
-                (
-                    mutation.store,
-                    release,
-                    mutation.unused,
-                    mutation.unused_key,
-                    mutation.superseded_inputs,
-                )
-            })
     }
 
     pub(super) fn persistent_term_remove(

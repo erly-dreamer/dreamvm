@@ -838,8 +838,9 @@ impl<'owner> RegionSetTermRef<'owner> {
     ///
     /// This is the predicate used by `erts_debug:same/2`, not semantic term
     /// equality. Internal PID and Port values are BEAM immediates, so their
-    /// canonical local identities compare independently of the private B5
-    /// descriptor coordinate. Boxed values require the same execution word.
+    /// canonical local identities and global exports compare independently
+    /// of the private B5 descriptor coordinate. Other boxed values require
+    /// the same execution word.
     /// Both views must belong to the same resident owner.
     ///
     /// # Errors

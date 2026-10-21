@@ -18831,13 +18831,11 @@ fn trace_region_set_detach_source(
                     inherited_literal: true,
                     ..
                 } = selection
-                {
-                    if let RegionSetDetachSelection::Fragment {
+                    && let RegionSetDetachSelection::Fragment {
                         inherited_literal, ..
                     } = &mut nodes[ordinal].selection
-                    {
-                        *inherited_literal = true;
-                    }
+                {
+                    *inherited_literal = true;
                 }
                 if let Some(parent) = parent {
                     edges[parent]
@@ -20402,16 +20400,16 @@ fn seal_region_set_detach_borrowed_source(
         .try_reserve_exact(roots.len())
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     for (root_index, root) in roots.clone().enumerate() {
-        if let RegionSetDetachSelection::Resident(word) = root {
-            if matches!(
+        if let RegionSetDetachSelection::Resident(word) = root
+            && matches!(
                 word.decode()
                     .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?,
                 DecodedExecutionWord::NonValue
-            ) {
-                return Err(RegionSetFragmentDetachRejection::Word(
-                    FragmentStorageWordError::InternalNonValueForbidden,
-                ));
-            }
+            )
+        {
+            return Err(RegionSetFragmentDetachRejection::Word(
+                FragmentStorageWordError::InternalNonValueForbidden,
+            ));
         }
         let coordinate = source_view
             .coordinate(root, RelocationWordLocation::Root(root_index))?

@@ -518,6 +518,10 @@ impl RegionSetDetachSource<'_, '_> {
     /// Author original storage in the same destination and occurrence ledger
     /// as resident storage. Metadata remains original; only owning fields and
     /// manifest ordinals are rewritten.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one writer borrows the existing traversal, occurrence ledger and destination"
+    )]
     pub(super) fn write_original(
         self,
         node_ordinal: usize,
