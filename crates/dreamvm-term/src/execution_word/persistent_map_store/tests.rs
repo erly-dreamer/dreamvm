@@ -9671,13 +9671,24 @@ fn point_binary_validation_retains_preparation_budgets_and_fallback_work() {
     let (compound, _) = domains.tuple_of_smalls(&[1, 2, 3]);
     let immediate = small(7);
     for root in [&inline, &leased, &compound, &immediate] {
-        for limit in [0, 1, 64, 256, 1024, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES] {
+        for limit in [
+            0,
+            1,
+            64,
+            256,
+            1024,
+            MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+        ] {
             let mut hashed = PersistentSemanticWorkspace::default();
-            let expected = hashed.hash_root_with_operation_limit(&FixedMapKeyState, root, limit)
+            let expected = hashed
+                .hash_root_with_operation_limit(&FixedMapKeyState, root, limit)
                 .map(|_| ());
             let mut validated = PersistentSemanticWorkspace::default();
             let observed = validated.validate_point_value(root, limit);
-            assert_eq!(observed, expected, "the preparation refusal is unchanged at {limit}");
+            assert_eq!(
+                observed, expected,
+                "the preparation refusal is unchanged at {limit}"
+            );
             if observed.is_ok() {
                 let mut expected_work = hashed.work();
                 if std::ptr::eq(root, &inline) || std::ptr::eq(root, &leased) {
@@ -9703,14 +9714,27 @@ fn point_binary_validation_keeps_key_routing_and_refused_value_custody() {
     );
     let expected_hash = empty.map_update_hash_for_test(&key).unwrap();
     arm_fault(PersistentMapFault::BeforeKernelMutation);
-    let failure = empty.scope(&domains.vm).unwrap().put(key, value).err().unwrap();
-    assert_eq!(failure.cause(), &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation));
+    let failure = empty
+        .scope(&domains.vm)
+        .unwrap()
+        .put(key, value)
+        .err()
+        .unwrap();
+    assert_eq!(
+        failure.cause(),
+        &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+    );
     assert!(value_probe.upgrade().is_some());
     let (_, key, value) = failure.into_parts();
     assert_eq!(empty.map_update_hash_for_test(&key).unwrap(), expected_hash);
     let inserted = empty.scope(&domains.vm).unwrap().put(key, value).unwrap();
     let (query, _) = domains.inline_binary(&[0x5a], 8);
-    let (entry, _) = inserted.store.scope(&domains.vm).unwrap().get(&query).unwrap();
+    let (entry, _) = inserted
+        .store
+        .scope(&domains.vm)
+        .unwrap()
+        .get(&query)
+        .unwrap();
     let entry = entry.unwrap();
     let (expected, _) = domains.leased_binary(
         BinaryStorage::ordinary(Arc::from(vec![0xa5; 66])),

@@ -8785,7 +8785,13 @@ impl PersistentSemanticWorkspace {
             let work = match value {
                 SemanticValue::Scalar(SemanticScalar::Binary(_)) => SemanticWork::default(),
                 value => {
-                    exact_semantic_value_hash_using_budget(&FixedMapKeyState, &source, value, budget)?.1
+                    exact_semantic_value_hash_using_budget(
+                        &FixedMapKeyState,
+                        &source,
+                        value,
+                        budget,
+                    )?
+                    .1
                 }
             };
             prepared.record(work)?;

@@ -6007,7 +6007,11 @@ fn point_validation_fragment(
             let unaligned = family == "unaligned";
             fragments.sealed_leased_binary(
                 BinaryStorage::ordinary(Arc::clone(bytes)),
-                if unaligned { ObjectKind::BitBinary } else { ObjectKind::Binary },
+                if unaligned {
+                    ObjectKind::BitBinary
+                } else {
+                    ObjectKind::Binary
+                },
                 (len * 8) as u64 - if unaligned { 5 } else { 0 },
                 if unaligned { 3 } else { 0 },
                 1,
@@ -6018,19 +6022,105 @@ fn point_validation_fragment(
     }
 }
 
-fn point_validation_value_score(value: &PersistentRoot) -> u64 {
+fn point_validation_value_score(
+    value: &PersistentRoot,
+    family: &str,
+    bytes: &Arc<[u8]>,
+    len: usize,
+) -> u64 {
+    use crate::execution_word::persistent_map::PersistentRootProjection;
     use crate::execution_word::persistent_map_store::{
-        SemanticObjectHeader, SemanticScalar, SemanticValue,
-        socket_persistent_header, socket_persistent_root_value,
+        SemanticObjectHeader, SemanticScalar, SemanticValue, socket_persistent_header,
+        socket_persistent_root_value,
     };
+    use crate::execution_word::structural_fragment::FragmentBinaryProjection;
     match socket_persistent_root_value(value).unwrap() {
-        SemanticValue::Scalar(SemanticScalar::Binary(binary)) => binary.bit_len(),
+        SemanticValue::Scalar(SemanticScalar::Binary(binary)) => {
+            let PersistentRootProjection::Fragment { backing, resolved } = value.project().unwrap()
+            else {
+                panic!("the point value retains its admitted Fragment");
+            };
+            match backing.binary_projection(resolved).unwrap() {
+                FragmentBinaryProjection::Inline { bit_len, data, .. } => {
+                    assert_eq!(family, "inline");
+                    assert_eq!(bit_len, (len * 8) as u64);
+                    for (index, word) in data.iter().enumerate() {
+                        let width = (len - index * 8).min(8);
+                        let expected =
+                            u64::from_be_bytes([0xa5; 8]) & (u64::MAX << ((8 - width) * 8));
+                        assert_eq!(word.scalar_payload_bits(), expected);
+                    }
+                }
+                FragmentBinaryProjection::Leased {
+                    bit_start,
+                    bit_len,
+                    kind,
+                    ..
+                }
+                | FragmentBinaryProjection::Alias {
+                    bit_start,
+                    bit_len,
+                    kind,
+                    ..
+                } => {
+                    let unaligned = family == "unaligned";
+                    assert_eq!(
+                        kind,
+                        if unaligned {
+                            ObjectKind::BitBinary
+                        } else {
+                            ObjectKind::Binary
+                        }
+                    );
+                    assert_eq!(bit_start, if unaligned { 3 } else { 0 });
+                    assert_eq!(bit_len, (len * 8) as u64 - if unaligned { 5 } else { 0 });
+                    // The exact immutable bytes and window establish content
+                    // without reading the large payload a second time.
+                    let (_, info, _) = value
+                        .fragment_root()
+                        .unwrap()
+                        .joined_binary_observation(resolved)
+                        .unwrap();
+                    let info = info.expect("the leased value retains its original immutable bytes");
+                    assert_eq!(info.id, bytes.as_ptr() as usize);
+                    assert_eq!(info.size, bytes.len());
+                }
+            }
+            binary.bit_len()
+        }
         SemanticValue::Scalar(SemanticScalar::Small(value)) => value.value() as u64,
         SemanticValue::Object(object) => match socket_persistent_header(object).unwrap() {
             SemanticObjectHeader::Tuple { arity } => arity as u64,
             _ => panic!("the compound control must remain a tuple"),
         },
         _ => panic!("unexpected point-validation output family"),
+    }
+}
+
+fn point_validation_resident_score(
+    value: RegionSetTermRef<'_>,
+    family: &str,
+    bytes: &Arc<[u8]>,
+    len: usize,
+) -> u64 {
+    match family {
+        "small" => value.as_small().unwrap() as u64,
+        "compound" => value.tuple_arity().unwrap().unwrap() as u64,
+        _ => {
+            let source = value.prepare_binary_match_source().unwrap().unwrap();
+            let unaligned = family == "unaligned";
+            assert_eq!(
+                source.bit_len,
+                (len * 8) as u64 - if unaligned { 5 } else { 0 }
+            );
+            assert_eq!(source.backing_bit_start(), if unaligned { 3 } else { 0 });
+            if family == "inline" {
+                assert_eq!(source.bytes(), &bytes[..len]);
+            } else {
+                assert!(std::ptr::eq(source.bytes(), bytes.as_ref()));
+            }
+            source.bit_len
+        }
     }
 }
 
@@ -6042,61 +6132,98 @@ fn point_validation_hybrid(
     bytes: &Arc<[u8]>,
     len: usize,
 ) -> (RegionSetOwner, ExecutionWord) {
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        hamt_only_input(base, 1, 1),
-    ).unwrap();
+    let mut owner = RegionSetOwner::build(&domain.lease, hamt_only_input(base, 1, 1)).unwrap();
     let mut map = external_word(1);
     let value = if family == "small" {
         ExecutionWord::small(7).unwrap()
     } else {
-        let installed = owner.install_fragment_root_batch(
-            &domain.lease,
-            Box::new([map]),
-            point_validation_fragment(fragments, family, bytes, len),
-            1,
-            RegionSetFragmentInstallVHeapBase::default(),
-        ).unwrap();
+        let installed = owner
+            .install_fragment_root_batch(
+                &domain.lease,
+                Box::new([map]),
+                point_validation_fragment(fragments, family, bytes, len),
+                1,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
         map = installed.rewritten_existing_roots[0];
         installed.exported_roots[0]
     };
     let key = ExecutionWord::small(1000).unwrap();
-    let hash = base.map_update_hash_for_test(&persistent_small(1000)).unwrap();
-    let receipt = owner.prepare_map_update_point_receipt(
-        &domain.lease, 900, 0, map, 1, key, 2, value, hash,
-        PreparedMapUpdatePointRoute::Missing { insertion: base.len() },
-    ).unwrap();
+    let hash = base
+        .map_update_hash_for_test(&persistent_small(1000))
+        .unwrap();
+    let receipt = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            900,
+            0,
+            map,
+            1,
+            key,
+            2,
+            value,
+            hash,
+            PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+        )
+        .unwrap();
     let RegionSetMapUpdatePointCommit::Changed {
-        rewritten_existing_roots, result_root_ordinal, ..
-    } = owner.install_prepared_map_update_point(
-        &domain.lease, 900, Box::new([map, key, value]), receipt,
-    ).unwrap() else {
+        rewritten_existing_roots,
+        result_root_ordinal,
+        ..
+    } = owner
+        .install_prepared_map_update_point(&domain.lease, 900, Box::new([map, key, value]), receipt)
+        .unwrap()
+    else {
         panic!("a missing key must publish a resident Hybrid overlay");
     };
     let map = rewritten_existing_roots[result_root_ordinal];
-    assert!(!owner.project_hamt_descriptor(root_descriptor_reference(&owner, map))
-        .unwrap().origins.is_empty());
+    assert!(
+        !owner
+            .project_hamt_descriptor(root_descriptor_reference(&owner, map))
+            .unwrap()
+            .origins
+            .is_empty()
+    );
     (owner, map)
 }
 
 fn point_validation_workload(operation: &str, family: &str, len: usize, repetitions: usize) -> u64 {
     assert!(len > 0 && repetitions > 0);
     assert!(matches!(operation, "point" | "hybrid"));
-    assert!(matches!(family, "inline" | "leased" | "unaligned" | "compound" | "small" | "mixed"));
+    assert!(matches!(
+        family,
+        "inline" | "leased" | "unaligned" | "compound" | "small" | "mixed"
+    ));
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let bytes: Arc<[u8]> = Arc::from(vec![0xa5; len.checked_add(1).unwrap()]);
-    let base = Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(
-        domain.vm.clone(),
-        (0..33).map(|key| (persistent_small(key), persistent_small(key))).collect(),
-    ).unwrap());
+    let base = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            (0..33)
+                .map(|key| (persistent_small(key), persistent_small(key)))
+                .collect(),
+        )
+        .unwrap(),
+    );
     let first_family = if family == "mixed" { "leased" } else { family };
-    let families = [first_family, if family == "mixed" { "small" } else { first_family }];
-    let mut hybrids = if operation == "hybrid" {
-        Some(families.map(|family| point_validation_hybrid(
-            &domain, &fragments, &base, family, &bytes, len,
-        )))
-    } else { None };
+    let families = [
+        first_family,
+        if family == "mixed" {
+            "small"
+        } else {
+            first_family
+        },
+    ];
+    let mut hybrids =
+        if operation == "hybrid" {
+            Some(families.map(|family| {
+                point_validation_hybrid(&domain, &fragments, &base, family, &bytes, len)
+            }))
+        } else {
+            None
+        };
     let key = persistent_small(1000);
     let mut digest = 0_u64;
     for index in 0..repetitions {
@@ -6109,22 +6236,57 @@ fn point_validation_workload(operation: &str, family: &str, len: usize, repetiti
         };
         let score = if let Some(hybrids) = hybrids.as_mut() {
             let (owner, root) = &mut hybrids[index % 2];
-            let mut session = owner.start_fragment_root_batch_detach(&domain.lease, vec![*root]).unwrap();
+            let mut session = owner
+                .start_fragment_root_batch_detach(&domain.lease, vec![*root])
+                .unwrap();
             finish_fragment_detach_session_for_test(owner, &domain.lease, &mut session);
-            let detached = owner.finish_fragment_root_batch_detach(&domain.lease, session).unwrap();
+            let detached = owner
+                .finish_fragment_root_batch_detach(&domain.lease, session)
+                .unwrap();
             assert_eq!(detached.report.exported_roots, 1);
             let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
-            let installed = receiver.install_fragment_root_batch(
-                &domain.lease, Box::new([]), detached.fragment, 1,
-                RegionSetFragmentInstallVHeapBase::default(),
-            ).unwrap();
-            let descriptor = receiver.project_hamt_descriptor(root_descriptor_reference(
-                &receiver, installed.exported_roots[0],
-            )).unwrap();
-            assert!(descriptor.origins.is_empty());
-            assert_eq!(descriptor.store.len(), 34);
-            let value = descriptor.store.persistent_term_lookup(&key).unwrap().unwrap();
-            let score = point_validation_value_score(&value);
+            let installed = receiver
+                .install_fragment_root_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    detached.fragment,
+                    1,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            let descriptor = receiver
+                .project_hamt_descriptor(root_descriptor_reference(
+                    &receiver,
+                    installed.exported_roots[0],
+                ))
+                .unwrap();
+            assert_eq!(descriptor.logical_len().unwrap(), 34);
+            let score = if descriptor.origins.is_empty() {
+                let value = descriptor
+                    .store
+                    .persistent_term_lookup(&key)
+                    .unwrap()
+                    .unwrap();
+                point_validation_value_score(&value, family, &bytes, len)
+            } else {
+                let mut selected = None;
+                receiver
+                    .with_term_ref(&domain.lease, installed.exported_roots[0], |map| {
+                        map.visit_map_entries(|key, value| {
+                            if key.as_small() == Some(1000) {
+                                selected = Some(point_validation_resident_score(
+                                    value, family, &bytes, len,
+                                ));
+                                false
+                            } else {
+                                true
+                            }
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                selected.expect("the admitted receiver retains the selected overlay value")
+            };
             std::hint::black_box(&receiver);
             score
         } else {
@@ -6132,16 +6294,19 @@ fn point_validation_workload(operation: &str, family: &str, len: usize, repetiti
                 persistent_small(7)
             } else {
                 let shared = point_validation_fragment(&fragments, family, &bytes, len)
-                    .into_shared().unwrap();
+                    .into_shared()
+                    .unwrap();
                 let group = shared.publish_roots().unwrap();
                 drop(shared);
                 PersistentRoot::from_fragment_group(group, 0).unwrap()
             };
+            let original_identity = value.fragment_storage_identity();
             let (updated, changed) = base.persistent_term_put(key.clone(), value).unwrap();
             assert!(changed);
             assert_eq!(updated.len(), 34);
             let value = updated.persistent_term_lookup(&key).unwrap().unwrap();
-            let score = point_validation_value_score(&value);
+            assert_eq!(value.fragment_storage_identity(), original_identity);
+            let score = point_validation_value_score(&value, family, &bytes, len);
             std::hint::black_box(&updated);
             score
         };
@@ -6155,12 +6320,21 @@ fn point_validation_workload(operation: &str, family: &str, len: usize, repetiti
 fn point_binary_validation_real_point_and_hybrid_consumers_preserve_values() {
     for operation in ["point", "hybrid"] {
         for (family, len, score) in [
-            ("inline", 8, 64), ("leased", 65, 520), ("unaligned", 65, 515),
-            ("compound", 1, 3), ("small", 1, 7),
+            ("inline", 8, 64),
+            ("leased", 65, 520),
+            ("unaligned", 65, 515),
+            ("compound", 1, 3),
+            ("small", 1, 7),
         ] {
-            assert_eq!(point_validation_workload(operation, family, len, 1), score + 34);
+            assert_eq!(
+                point_validation_workload(operation, family, len, 1),
+                score + 34
+            );
         }
-        assert_eq!(point_validation_workload(operation, "mixed", 65, 2), 520 + 7 + 68);
+        assert_eq!(
+            point_validation_workload(operation, "mixed", 65, 2),
+            520 + 7 + 68
+        );
     }
 }
 
@@ -6169,10 +6343,15 @@ fn point_binary_validation_real_point_and_hybrid_consumers_preserve_values() {
 fn measure_point_binary_validation() {
     let operation = std::env::var("DREAMVM_POINT_OPERATION").unwrap_or_else(|_| "point".into());
     let family = std::env::var("DREAMVM_POINT_FAMILY").unwrap_or_else(|_| "leased".into());
-    let parameter = |name: &str, default| std::env::var(name)
-        .map(|value| value.parse::<usize>().unwrap()).unwrap_or(default);
+    let parameter = |name: &str, default| {
+        std::env::var(name)
+            .map(|value| value.parse::<usize>().unwrap())
+            .unwrap_or(default)
+    };
     let len = parameter("DREAMVM_POINT_BYTES", 65536);
     let repetitions = parameter("DREAMVM_POINT_REPS", 100);
     let digest = point_validation_workload(&operation, &family, len, repetitions);
-    eprintln!("point_binary_validation operation={operation} family={family} bytes={len} repetitions={repetitions} digest={digest}");
+    eprintln!(
+        "point_binary_validation operation={operation} family={family} bytes={len} repetitions={repetitions} digest={digest}"
+    );
 }
