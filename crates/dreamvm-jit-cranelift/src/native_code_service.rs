@@ -4773,7 +4773,8 @@ mod tests {
                     RunResult::Exited(owner, SchedulerExitReason::Abnormal(reason), _)
                         if owner == pid =>
                     {
-                        let Term::Tuple(mut fields) = dreamvm_etf::owned_to_etf(reason).unwrap()
+                        let Term::Tuple(ref mut fields) =
+                            dreamvm_etf::owned_to_etf(reason).unwrap()
                         else {
                             panic!("typed exit reason");
                         };
