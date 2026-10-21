@@ -8395,8 +8395,8 @@ fn dispatch_shard(module: &AtomIndex) -> usize {
 ///
 /// Release-ordered bumps follow the scheduler-side module registry's composite
 /// publication and delete removal.
-/// Call-observer publications advance the same counter before releasing their
-/// registry transaction so guarded native calls revalidate the current policy.
+/// Interpreted-module breakpoint publications advance the same counter before
+/// releasing their registry write lock so native calls revalidate the policy.
 ///
 /// Readers observe the new epoch with Acquire ordering after publication.
 #[derive(Debug, Default)]

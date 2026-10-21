@@ -4874,6 +4874,10 @@ mod tests {
         ] {
             let native = run(true, acc.clone(), false);
             let control = run(false, acc.clone(), false);
+            println!(
+                "machine-child input={acc:?}, entered={:?}, original_source={:?}",
+                native.2, native.3
+            );
             assert_eq!(
                 native.0, control.0,
                 "full typed result/error and trace for {acc:?}"
@@ -4917,6 +4921,7 @@ mod tests {
         }
         let native = run(true, big(1u64 << 60), true);
         let control = run(false, big(1u64 << 60), true);
+        println!("machine-child interpreted-target entered={:?}", native.2);
         assert_eq!(
             native.0, control.0,
             "active registry retains ordinary dispatch"
