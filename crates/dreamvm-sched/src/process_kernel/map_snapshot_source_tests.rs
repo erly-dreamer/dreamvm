@@ -283,7 +283,11 @@ fn proof_with_partition_and_retained(
                             "proof"
                         })
                         .unwrap(),
-                    if host_value.is_some() { &host_args[..] } else { &args[..] },
+                    if host_value.is_some() {
+                        &host_args[..]
+                    } else {
+                        &args[..]
+                    },
                 )
                 .unwrap();
             let pid = scheduler.spawn_activated_module(fixture, entry, SpawnOpts::default());
@@ -303,7 +307,9 @@ fn proof_with_partition_and_retained(
                     )
                     .unwrap();
             }
-            eprintln!("snapshot_receiver builder={builder} size={size} retained_cells={retained_cells}");
+            eprintln!(
+                "snapshot_receiver builder={builder} size={size} retained_cells={retained_cells}"
+            );
             wait_stage(&mut scheduler, &pid, 0, kind, deadline);
             #[cfg(feature = "test-observability")]
             if keys == "inline" {
@@ -456,9 +462,14 @@ fn snapshot_association_exact_live_source_partition_and_major_gc() {
     }
     for size in [33, 256, 1024] {
         proof_with_partition("persistent", "inline", size, Kind::Hamt, Some((0, size)));
-        proof_with_partition("persistent_updated", "inline", size, Kind::Hamt, Some((0, size)));
+        proof_with_partition(
+            "persistent_updated",
+            "inline",
+            size,
+            Kind::Hamt,
+            Some((0, size)),
+        );
         proof_with_partition("mutated", "inline", size, Kind::Hamt, Some((0, size)));
-
     }
 }
 
@@ -468,8 +479,12 @@ fn snapshot_association_runtime_persistent_value_native_send_preserves_store_bas
     for size in [33, 256, 1024] {
         for retained_cells in [0, 4096] {
             proof_with_partition_and_retained(
-                "host_persistent", "inline", size, Kind::Hamt,
-                Some((size, 0)), retained_cells,
+                "host_persistent",
+                "inline",
+                size,
+                Kind::Hamt,
+                Some((size, 0)),
+                retained_cells,
             );
         }
     }
