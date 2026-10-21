@@ -3091,13 +3091,13 @@ thread_local! {
 }
 
 /// Private marks survive sibling maps, but never enter a sealed plan.
-/// Dirty marks are cleared before reuse, including after a refused census.
+/// Every key reserves a fresh stamp; only stamp exhaustion clears old marks.
 #[cfg(feature = "map-census-scratch")]
 pub(super) struct TermBuildMapCensusScratch {
     pub(super) seen_values: BuildVec<usize>,
     pub(super) seen_nodes: BuildVec<usize>,
-    pub(super) touched_values: BuildVec<usize>,
-    pub(super) touched_nodes: BuildVec<usize>,
+    last_stamp: usize,
+    reset_remaining: usize,
 }
 
 #[cfg(feature = "map-census-scratch")]
@@ -3106,9 +3106,29 @@ impl TermBuildMapCensusScratch {
         Self {
             seen_values: BuildVec::new_in(values.allocator().clone()),
             seen_nodes: BuildVec::new_in(values.allocator().clone()),
-            touched_values: BuildVec::new_in(values.allocator().clone()),
-            touched_nodes: BuildVec::new_in(values.allocator().clone()),
+            last_stamp: 0,
+            reset_remaining: 0,
         }
+    }
+
+    pub(super) fn reserve_key_stamps(
+        &mut self,
+        count: usize,
+    ) -> Result<usize, RegionSetTermBuildRejection> {
+        let base = self.last_stamp;
+        if let Some(last) = base.checked_add(count) {
+            self.last_stamp = last;
+            return Ok(base);
+        }
+        // A refused cursor still burns its range. Reset progress belongs to
+        // the builder, so replacing that cursor cannot expose old stamps.
+        self.reset_remaining = self
+            .seen_values
+            .len()
+            .checked_add(self.seen_nodes.len())
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        self.last_stamp = count;
+        Ok(0)
     }
 
     pub(super) fn initialize_one(
@@ -3116,10 +3136,16 @@ impl TermBuildMapCensusScratch {
         values: usize,
         nodes: usize,
     ) -> Result<bool, RegionSetTermBuildRejection> {
-        if let Some(index) = self.touched_values.pop() {
-            self.seen_values[index] = 0;
-        } else if let Some(index) = self.touched_nodes.pop() {
-            self.seen_nodes[index] = 0;
+        if self.reset_remaining != 0 {
+            // Finish clearing the fixed old extents before growing either
+            // vector, keeping this flattened boundary stable across refusal.
+            self.reset_remaining -= 1;
+            let index = self.reset_remaining;
+            if index < self.seen_values.len() {
+                self.seen_values[index] = 0;
+            } else {
+                self.seen_nodes[index - self.seen_values.len()] = 0;
+            }
         } else if self.seen_values.len() < values {
             self.seen_values
                 .try_reserve(1)
@@ -3138,24 +3164,13 @@ impl TermBuildMapCensusScratch {
 
     pub(super) fn visit(
         marks: &mut BuildVec<usize>,
-        touched: &mut BuildVec<usize>,
         index: usize,
         stamp: usize,
     ) -> Result<bool, RegionSetTermBuildRejection> {
         let mark = marks
             .get_mut(index)
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-        if *mark == stamp {
-            return Ok(false);
-        }
-        if *mark == 0 {
-            touched
-                .try_reserve(1)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            touched.push(index);
-        }
-        *mark = stamp;
-        Ok(true)
+        Ok(core::mem::replace(mark, stamp) != stamp)
     }
 }
 
@@ -3165,6 +3180,7 @@ pub(super) struct SelectedTermBuildMapCensus {
     budget: CanonicalMapBuildBudget,
     pairs: BuildVec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
     initialization_remaining: usize,
+    stamp_base: usize,
     stack: BuildVec<SelectedTermBuildCensusTask>,
     next_root: usize,
     /// Work of the key being walked; folded into `source_work` when it ends.
@@ -3189,6 +3205,11 @@ impl SelectedTermBuildMapCensus {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
         builder.prepare_map_census_scratch()?;
+        let stamp_base = builder
+            .map_census
+            .as_deref_mut()
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            .reserve_key_stamps(pairs.len())?;
         let mut stack = BuildVec::new_in(builder.values.allocator().clone());
         stack
             .try_reserve_exact(builder.values.len())
@@ -3198,6 +3219,7 @@ impl SelectedTermBuildMapCensus {
             budget,
             pairs,
             initialization_remaining: builder.values.len().saturating_add(builder.nodes.len()),
+            stamp_base,
             stack,
             next_root: 0,
             key_work: 0,
@@ -3226,9 +3248,9 @@ impl SelectedTermBuildMapCensus {
     ) -> Result<(Option<CanonicalMapSourceWork>, usize), RegionSetTermBuildRejection> {
         let mut work = 0usize;
         while work < budget {
-            // Each index enters the touched lists only on its first visit in
-            // a map. Clearing the prior touched prefix plus initializing the
-            // new suffix therefore needs at most the original prefix charge.
+            // Overflow clears only old initialized marks, before suffix
+            // growth. Together these physical steps fit the original prefix
+            // charge; ordinary maps skip already initialized marks.
             if self.initialization_remaining != 0 {
                 if builder
                     .map_census
@@ -3270,17 +3292,12 @@ impl SelectedTermBuildMapCensus {
             }
             match self.stack.pop().expect("nonempty census stack") {
                 SelectedTermBuildCensusTask::Value(value) => {
-                    let stamp = self.next_root;
+                    let stamp = self.stamp_base + self.next_root;
                     let scratch = builder
                         .map_census
                         .as_deref_mut()
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    if TermBuildMapCensusScratch::visit(
-                        &mut scratch.seen_values,
-                        &mut scratch.touched_values,
-                        value,
-                        stamp,
-                    )? {
+                    if TermBuildMapCensusScratch::visit(&mut scratch.seen_values, value, stamp)? {
                         self.charge(1)?;
                         match builder
                             .values
@@ -3302,7 +3319,6 @@ impl SelectedTermBuildMapCensus {
                                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                                 if TermBuildMapCensusScratch::visit(
                                     &mut scratch.seen_nodes,
-                                    &mut scratch.touched_nodes,
                                     node_index,
                                     stamp,
                                 )? {
@@ -4677,10 +4693,10 @@ mod tests {
                 )
                 .is_ok()
         );
-        #[cfg(feature = "map-census-scratch")]
-        assert_eq!(builder.map_census.as_ref().unwrap().touched_values.len(), 1);
         let work = census_source_work(&mut builder, &[key.value]);
         assert_eq!((work.total, work.largest_key), (1, 1));
+        #[cfg(feature = "map-census-scratch")]
+        assert_eq!(builder.map_census.as_ref().unwrap().last_stamp, 3);
     }
 
     fn census_source_work(
@@ -4765,6 +4781,94 @@ mod tests {
             }
             session = session.into_transfer().restore();
         }
+    }
+
+    #[cfg(feature = "map-census-scratch")]
+    #[test]
+    fn map_census_stamp_rollover_retains_partial_reset_across_custody() {
+        let mut builder = TermBuilder::new(0);
+        let scalar = builder.small(1).unwrap();
+        let key = builder.tuple(&[scalar, scalar]).unwrap();
+        let work = census_source_work(&mut builder, &[key.value]);
+        assert_eq!((work.total, work.largest_key), (5, 5));
+        let pairs = || {
+            let mut pairs = BuildVec::new_in(capture_allocator());
+            pairs.push((key, scalar));
+            pairs
+        };
+        let budget = CanonicalMapBuildBudget::new(1, 1, 1000, 4096);
+        builder.map_census.as_mut().unwrap().last_stamp = usize::MAX;
+        let mut census = SelectedTermBuildMapCensus::new(0, pairs(), budget, &mut builder).unwrap();
+        assert_eq!(census.stamp_base, 0);
+        assert_eq!(builder.map_census.as_ref().unwrap().last_stamp, 1);
+        assert!(matches!(census.resume(&mut builder, 1).unwrap(), (None, 1)));
+        assert_eq!(builder.map_census.as_ref().unwrap().reset_remaining, 2);
+
+        let mut session = SelectedTermBuildSession::new();
+        session.builder = builder;
+        session.pending = Some(SelectedTermBuildPending::MapCensus(census));
+        let mut session = session.into_transfer().restore();
+        assert_eq!(
+            session.builder.map_census.as_ref().unwrap().reset_remaining,
+            2
+        );
+        // Retiring this private cursor leaves its unfinished reset in the
+        // builder. An independently refused recipe cannot discard that state.
+        drop(session.pending.take());
+        let refused = SelectedTermBuildMapCensus::new(
+            0,
+            pairs(),
+            CanonicalMapBuildBudget::new(1, 1, 2, 4096),
+            &mut session.builder,
+        );
+        assert!(matches!(
+            refused,
+            Err(RegionSetTermBuildRejection::Capacity)
+        ));
+        assert_eq!(
+            session.builder.map_census.as_ref().unwrap().reset_remaining,
+            2
+        );
+        assert_eq!(session.builder.map_census.as_ref().unwrap().last_stamp, 1);
+
+        // Another rollover during a partial reset restarts the complete old
+        // extents. It still fits this new cursor's original prefix charge.
+        session.builder.map_census.as_mut().unwrap().last_stamp = usize::MAX;
+        let census =
+            SelectedTermBuildMapCensus::new(0, pairs(), budget, &mut session.builder).unwrap();
+        assert_eq!(
+            session.builder.map_census.as_ref().unwrap().reset_remaining,
+            3
+        );
+        session.pending = Some(SelectedTermBuildPending::MapCensus(census));
+        let mut receipts = Vec::new();
+        loop {
+            let (result, work) = {
+                let SelectedTermBuildSession {
+                    builder, pending, ..
+                } = &mut session;
+                let Some(SelectedTermBuildPending::MapCensus(census)) = pending else {
+                    panic!("map census cursor")
+                };
+                census.resume(builder, 1).unwrap()
+            };
+            receipts.push(work);
+            if let Some(result) = result {
+                assert_eq!((result.total, result.largest_key), (5, 5));
+                break;
+            }
+            session = session.into_transfer().restore();
+        }
+        assert_eq!(receipts, vec![1; 10]);
+        assert_eq!(
+            session.builder.map_census.as_ref().unwrap().reset_remaining,
+            0
+        );
+        assert_eq!(session.builder.map_census.as_ref().unwrap().last_stamp, 1);
+        drop(session.pending.take());
+        let work = census_source_work(&mut session.builder, &[key.value]);
+        assert_eq!((work.total, work.largest_key), (5, 5));
+        assert_eq!(session.builder.map_census.as_ref().unwrap().last_stamp, 2);
     }
 
     #[test]

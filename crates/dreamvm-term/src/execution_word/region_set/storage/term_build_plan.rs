@@ -754,7 +754,7 @@ pub(super) fn canonical_map_semantic_source_work(
     values: &[TermBuildValue],
     nodes: &[TermBuildNode],
     scratch: &mut term_build::TermBuildMapCensusScratch,
-    roots: impl IntoIterator<Item = usize>,
+    roots: impl ExactSizeIterator<Item = usize>,
     maximum: usize,
 ) -> Result<CanonicalMapSourceWork, RegionSetTermBuildRejection> {
     fn charge(
@@ -774,6 +774,7 @@ pub(super) fn canonical_map_semantic_source_work(
     if values.len().saturating_add(nodes.len()) > maximum {
         return Err(RegionSetTermBuildRejection::Capacity);
     }
+    let stamp_base = scratch.reserve_key_stamps(roots.len())?;
     while scratch.initialize_one(values.len(), nodes.len())? {}
     let mut stack = Vec::new();
     stack
@@ -785,13 +786,12 @@ pub(super) fn canonical_map_semantic_source_work(
     };
 
     for (ordinal, root) in roots.into_iter().enumerate() {
-        let stamp = ordinal + 1;
+        let stamp = stamp_base + ordinal + 1;
         let mut work = 0usize;
         stack.push(root);
         while let Some(value) = stack.pop() {
             if !term_build::TermBuildMapCensusScratch::visit(
                 &mut scratch.seen_values,
-                &mut scratch.touched_values,
                 value,
                 stamp,
             )? {
@@ -810,7 +810,6 @@ pub(super) fn canonical_map_semantic_source_work(
                 TermBuildValue::Node(node) => {
                     if !term_build::TermBuildMapCensusScratch::visit(
                         &mut scratch.seen_nodes,
-                        &mut scratch.touched_nodes,
                         *node,
                         stamp,
                     )? {

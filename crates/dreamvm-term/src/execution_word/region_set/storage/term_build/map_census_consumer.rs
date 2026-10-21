@@ -56,10 +56,7 @@ pub(super) fn map_census_consumer(
                     {
                         let scratch = builder.map_census.as_ref().unwrap();
                         scratch_peak = scratch_peak.max(
-                            (scratch.seen_values.capacity()
-                                + scratch.seen_nodes.capacity()
-                                + scratch.touched_values.capacity()
-                                + scratch.touched_nodes.capacity())
+                            (scratch.seen_values.capacity() + scratch.seen_nodes.capacity())
                                 * size_of::<usize>(),
                         );
                     }
@@ -93,9 +90,7 @@ pub(super) fn map_census_consumer(
                             if let Some(scratch) = &session.builder.map_census {
                                 scratch_peak = scratch_peak.max(
                                     (scratch.seen_values.capacity()
-                                        + scratch.seen_nodes.capacity()
-                                        + scratch.touched_values.capacity()
-                                        + scratch.touched_nodes.capacity())
+                                        + scratch.seen_nodes.capacity())
                                         * size_of::<usize>(),
                                 );
                             }
@@ -261,7 +256,7 @@ pub fn run_map_census_consumer() {
     #[cfg(not(feature = "map-census-scratch"))]
     let scratch_owner = 0;
     println!(
-        "map_census producer={producer} family={family} count={count} depth={depth} repetitions={repetitions} slice={slice} transfer={transfer} logical_work={logical_work} work_digest={digest}:{logical_work} census_mark_and_touched_capacity_peak_bytes={scratch_peak} census_scratch_owner_allocation_bytes={scratch_owner} builder_bytes={} partial_bytes={} pending_bytes={}",
+        "map_census producer={producer} family={family} count={count} depth={depth} repetitions={repetitions} slice={slice} transfer={transfer} logical_work={logical_work} work_digest={digest}:{logical_work} census_mark_capacity_peak_bytes={scratch_peak} census_scratch_owner_allocation_bytes={scratch_owner} builder_bytes={} partial_bytes={} pending_bytes={}",
         size_of::<TermBuilder<'static>>(),
         size_of::<SelectedTermBuildSessionTransfer>(),
         size_of::<SelectedTermBuildPending>(),
