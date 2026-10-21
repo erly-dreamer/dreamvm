@@ -3203,6 +3203,13 @@ struct BinaryViewSourceExpectation {
     context_cursor: Option<(u64, u64)>,
 }
 
+#[derive(Clone, Copy)]
+struct NativeRecordDefinitionField {
+    name: usize,
+    value: usize,
+    original: usize,
+}
+
 enum TermBuildNode {
     Ref {
         identity: Ref,
@@ -3244,6 +3251,8 @@ enum TermBuildNode {
         fields: BuildBox<Option<usize>>,
     },
     NativeRecord {
+        definition: usize,
+        definition_fields: Option<BuildBox<NativeRecordDefinitionField>>,
         module: usize,
         name: usize,
         is_exported: bool,

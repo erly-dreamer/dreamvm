@@ -127,12 +127,16 @@ fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
             updates: exact_copy_control_box(updates)?,
         }),
         TermBuildNode::NativeRecord {
+            definition,
+            definition_fields,
             module,
             name,
             is_exported,
             field_names,
             fields,
         } => Ok(TermBuildNode::NativeRecord {
+            definition: *definition,
+            definition_fields: definition_fields.as_ref().map(exact_copy_control_box).transpose()?,
             module: *module,
             name: *name,
             is_exported: *is_exported,
@@ -880,12 +884,14 @@ pub(super) fn canonical_map_semantic_source_work(
                             }
                         }
                         TermBuildNode::NativeRecord {
+                            definition,
                             module,
                             name,
                             field_names,
                             fields,
                             ..
                         } => {
+                            push(*definition, 0)?;
                             push(*module, 0)?;
                             push(*name, 0)?;
                             for field_name in field_names.iter().copied() {
@@ -2375,6 +2381,50 @@ impl PreparedTermBuildPlan {
                         _ => unreachable!("a staged atom resolves to one inline atom word"),
                     });
                 }
+            }
+        }
+        // All shape and storage admission precedes this in-place finalization.
+        // Generated definitions keep ordinary tuple nodes; only their payload
+        // order changes once the destination VM's atom indices are known.
+        for record in 0..nodes.len() {
+            let (definition, mut rows) = match &mut nodes[record] {
+                TermBuildNode::NativeRecord { definition, definition_fields, .. } => {
+                    let Some(rows) = definition_fields.take() else { continue; };
+                    (*definition, rows)
+                }
+                _ => continue,
+            };
+            rows.sort_unstable_by_key(|row| match values[row.name] {
+                PreparedTermBuildValue::Inline(word) => word.raw(),
+                _ => unreachable!("record field atoms resolve to inline atom words"),
+            });
+            let PreparedTermBuildValue::Node(definition) = values[definition] else {
+                unreachable!("a generated definition retains its ordinary tuple node");
+            };
+            let TermBuildNode::Tuple { fields } = &mut nodes[definition] else {
+                unreachable!("a generated definition remains a tuple");
+            };
+            let order = fields[0];
+            for (key, row) in fields[5..].iter_mut().zip(rows.iter()) {
+                *key = row.name;
+            }
+            let PreparedTermBuildValue::Node(order) = values[order] else {
+                unreachable!("a generated definition retains its order tuple");
+            };
+            let TermBuildNode::Tuple { fields } = &mut nodes[order] else {
+                unreachable!("a generated field order remains a tuple");
+            };
+            if let Some(base) = fields.first().copied() {
+                for (sorted, row) in rows.iter().enumerate() {
+                    fields[row.original] = base + sorted;
+                }
+            }
+            let TermBuildNode::NativeRecord { fields, field_names, .. } = &mut nodes[record] else {
+                unreachable!("the selected record retains its node kind");
+            };
+            for ((field, name), row) in fields.iter_mut().zip(field_names.iter_mut()).zip(rows.iter()) {
+                *field = row.value;
+                *name = row.name;
             }
         }
         Ok(PreparedTermBuild {
