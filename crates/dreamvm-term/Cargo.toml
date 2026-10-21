@@ -13,7 +13,7 @@ map-census-consumer = []
 map-census-scratch = []
 # Isolated owning-test allocation evidence; ordinary timing stays unobserved.
 collection-lease-observation = ["dreamvm-alloc/count-allocations", "test-observability"]
-# Runs the observing allocator tests against the jemalloc origin-arena provider.
+# Selects the Jemalloc origin-arena provider for owning consumers and tests.
 jemalloc-provider = ["dreamvm-alloc/jemalloc", "dep:tikv-jemallocator"]
 # Root-free checkpoints for isolated collection allocation evidence.
 test-observability = []
