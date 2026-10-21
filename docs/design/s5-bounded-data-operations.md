@@ -903,9 +903,10 @@ land.
 
 #### 3.4.1 Physical layout
 
-The proposed collector replaces B5's coallocation with independently owned
-storage under the same `RegionSetOwner`. Current B5 remains production until
-this complete owner and its consumers are qualified. ADR 0058 reopens the
+The physical owner conversion replaces B5's coallocation with independently
+owned storage under the same `RegionSetOwner`, retaining the current
+replacement collector. It may precede Part E. Current B5 remains production
+until this complete owner and its consumers are qualified. ADR 0058 reopens the
 physical choice; it grants no new unsafe permission.
 
 The current layout cannot preserve old addresses across every admitted
@@ -921,7 +922,7 @@ Minor from its free space and old binary-vheap limit. It independently sizes
 the new young block from `stack_size + max(size_before, need)`. Young growth
 is not a reason to move the existing old block or select Full.
 
-The selected future owner has:
+The physical conversion selects:
 
 - one stable boxed core containing the existing publication marker and
   storage geometry;
@@ -929,7 +930,14 @@ The selected future owner has:
   old storage, using the existing allocator-aware safe `Vec`/`Box` primitives;
 - one independent safe cold-slot vector whose occupied payload is a typed
   record, with the existing slot generation and placement; and
-- the young cold-slot index of 3.4.3 and the ordinary stopped-root contract.
+- the ordinary stopped-root contract.
+
+The existing weak `literal_origins` move unchanged into the core while their
+current producers and readers remain active. The physical conversion retains
+current Minor, Full and Hibernate replacement, generation and placement facts,
+semantic graphs, HAMT Store/overlay ownership and logical work receipts. It
+adds no future young index, promotion chunk or preserving-Minor metadata.
+The young cold-slot index of 3.4.3 belongs to preserving Minor itself.
 
 Young replacement never resizes the existing old buffers. Cold words name a
 slot and checked field offset, not a record address. Ordinary cold admission
@@ -939,7 +947,8 @@ pages, a box per record, another owner and a range registry are unnecessary.
 Record packing remains private; an unmeasured density or speed improvement is
 not claimed.
 
-The complete literal-area cut in Part E precedes this collector. Current
+The complete literal-area cut in Part E precedes preserving Minor, rather
+than the physical conversion that retains replacement collection. Current
 module and persistent-value origins exclude arbitrary copied bodies from
 semantic occupancy, while those bodies still occupy process direct words.
 They admit no finite physical-old reservation derived from OTP's old block.
@@ -1505,8 +1514,9 @@ publication swaps in `storage/collection.rs`, draft publication and terminal
 retirement. Existing refusal/root/resource lifecycle coverage plus an unwind
 case must prove owner restoration or terminal state and contained single
 retirement. This is the current ownership boundary, not a precursor Box for
-the later physical layout. The later safe-owner cut moves its complete boxed
-core through this same API, including the sole node-retention chain.
+the later physical layout. The safe physical-owner cut moves its complete boxed core through this same
+API. The sole node-retention chain belongs to the later preserving-Minor
+consumer, after its complete semantic and mixed-map ownership prerequisites.
 
 The direct cutover covers every constructor, append/build/import writer,
 lexical reader, segment, stopped relocation, root holder, collector, transfer,
@@ -1517,7 +1527,13 @@ semantic transaction and rollback law while consuming the new owned buffers
 and typed records. Tagged execution words and canonical Fragment ownership
 remain unchanged; ADR 0049's one-allocation physical selection is amended.
 
-Delete Minor-mode old-root enumeration (`collection.rs:452-466`), the minor
+The physical conversion deletes coallocation-derived projection, raw record
+casts, initialization ledgers and pointer retirement after every actual
+consumer moves. It reports the new allocations truthfully, including the
+stable core, independent word/start buffers and typed cold-vector capacity.
+Typed-vector density is an unresolved measurement gate, not an assumed win.
+
+Preserving Minor subsequently deletes Minor-mode old-root enumeration (`collection.rs:452-466`), the minor
 branch of `extend_implicit_old_cold_reachability` (`:865-925`), the `Minor` arms of
 `B5CollectionPlan::prepare` and `replacement_descriptor`
 (`:1135-1149`, `:1300-1316`), `size_limits_after_minor`
@@ -1968,8 +1984,9 @@ section S5:
   "Suspension and completion ownership" sentence that a continuation retains
   only scalar state and `YieldingRootId`s is narrowed to unfenced
   continuations.
-- **ADR 0049, amended.** Part E deletes weak literal origins before Part D
-  replaces coallocation with one safe owner of independent storage. Complete
+- **ADR 0049, amended.** Part D may replace coallocation with one safe owner of independent
+  storage while retaining replacement collection and weak literal origins.
+  Part E deletes those origins before preserving Minor. Complete
   constructor, reader, writer, collector and retirement cutover replaces the
   raw physical authority without a selector or new unsafe grant. Full and
   Hibernate retain their complete-root replacement and rollback contract.
@@ -2242,7 +2259,9 @@ commit 6)
 
 First assign the allocation-free whole-owner transaction cut of 3.4.7 to its
 complete current file fence. It removes existing handle-only duplication
-without landing the future physical representation or unused metadata.
+without landing unused metadata. Next, the complete safe physical-owner
+conversion may retain replacement collection before the literal and semantic
+geometry cuts. It does not establish preserving Minor or a performance win.
 
 10. **refactor(dreamvm-gc)!: one OTP heap geometry model.** `OtpHeapGeometry`,
     every transition of 3.4.6, `gc_cost` with `adjust_size`, `process_info` and
@@ -2263,7 +2282,7 @@ without landing the future physical representation or unused metadata.
 
 The older diagram orders preserving collection before literals. This series
 requires the complete literal producer, carrier, persistent-value and release
-cut first: zero-semantic copied literal bodies cannot fit a physical-old bound
+cut before preserving Minor: zero-semantic copied literal bodies cannot fit a physical-old bound
 derived from OTP heap geometry. The current replacement collector already
 traces and compacts cold slots; the current release consumer uses a completed
 Major followed by replacement relocation. Neither requires preserving Minor.

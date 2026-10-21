@@ -332,6 +332,21 @@ observation, transfer and retirement consumer; the old physical authority is
 deleted. Fresh property, fault, allocator, density, Miri and pinned-OTP evidence
 must qualify this whole change. Historical B5 measurements do not qualify it.
 
+The complete safe physical-owner conversion may precede literal areas while
+retaining today's replacement collector. It moves the active weak
+`literal_origins` unchanged into the stable core and retains current
+Minor/Full/Hibernate choices, generation and placement, Store/overlay and
+Fragment ownership, logical stocks and work receipts. All actual construction,
+append, growth, import, relocation, collection, observation, transfer and
+contained retirement consumers move together; raw allocation, offset
+reconstruction, typed casts, initialization ledgers and pointer retirement
+are deleted. No future young index or promotion custody is added at this
+boundary. Physical-byte reporting counts the actual new allocations, and
+typed cold-vector density remains an unresolved measurement gate. This cut
+does not establish preserving Minor, accepted performance or complete OTP
+geometry. Preserving Minor still requires literal areas, complete semantic
+stocks and mixed-map node custody described here.
+
 The current admission view is not the proposed bounded metadata reader.
 `RegionSetRootAdmissionView::admit` uses the geometry-only detach opener,
 which avoids the separate full opener's cold-directory allocation/scan, but
