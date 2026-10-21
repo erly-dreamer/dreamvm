@@ -32,6 +32,10 @@ use dreamvm_term::{
 use erly_symbols::Atom;
 
 use crate::reply_cell::ReplyCell;
+pub use crate::seq_trace::{
+    OwnedSeqTraceToken, ResidentSeqTraceMetadata, SelectedEtfSeqTraceToken, SeqTraceFlag,
+    SeqTraceGenerationStamp, SeqTraceResetGeneration, SeqTraceSender, SeqTraceToken,
+};
 
 #[cfg(not(loom))]
 use std::sync::{
@@ -127,39 +131,6 @@ impl StagedToken {
             }
         }
     }
-}
-
-/// Rootless sender identity carried by OTP's sequential-trace token.
-///
-/// Ordinary sends name their process. A refused distributed spawn replies on
-/// behalf of the receiving node, so its token retains the node atom instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SeqTraceSender {
-    Pid(Pid),
-    Node(Atom),
-}
-
-impl From<Pid> for SeqTraceSender {
-    fn from(pid: Pid) -> Self {
-        Self::Pid(pid)
-    }
-}
-
-/// Typed selected sequence-trace token with a compiled inbound ETF label.
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct SelectedEtfSeqTraceToken {
-    label: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
-    serial_prev: i64,
-    serial_curr: i64,
-    send: bool,
-    recv: bool,
-    print: bool,
-    timestamp: bool,
-    monotonic_timestamp: bool,
-    strict_monotonic_timestamp: bool,
-    sender: Option<SeqTraceSender>,
 }
 
 /// Selected inbound distribution exit reason before destination materialization.
@@ -262,186 +233,6 @@ impl SelectedEtfExitEnvelope {
     #[doc(hidden)]
     pub const fn has_trace_token(&self) -> bool {
         self.trace_token.is_some()
-    }
-}
-
-impl SelectedEtfSeqTraceToken {
-    /// Seal one decoded distribution token without constructing a term owner.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn new(
-        label: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
-        serial_prev: i64,
-        serial_curr: i64,
-        send: bool,
-        recv: bool,
-        print: bool,
-        timestamp: bool,
-        monotonic_timestamp: bool,
-        strict_monotonic_timestamp: bool,
-        sender: Option<SeqTraceSender>,
-    ) -> Self {
-        Self {
-            label,
-            serial_prev,
-            serial_curr,
-            send,
-            recv,
-            print,
-            timestamp,
-            monotonic_timestamp,
-            strict_monotonic_timestamp,
-            sender,
-        }
-    }
-
-    /// Consume the token into its compiled label and scalar metadata.
-    #[allow(clippy::type_complexity)]
-    #[doc(hidden)]
-    pub fn into_parts(
-        self,
-    ) -> (
-        Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
-        i64,
-        i64,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        Option<SeqTraceSender>,
-    ) {
-        (
-            self.label,
-            self.serial_prev,
-            self.serial_curr,
-            self.send,
-            self.recv,
-            self.print,
-            self.timestamp,
-            self.monotonic_timestamp,
-            self.strict_monotonic_timestamp,
-            self.sender,
-        )
-    }
-
-    fn assert_recipe_contract(&self) {
-        let _: &Arc<dreamvm_etf::SelectedEtfTermBuildRecipe> = &self.label;
-    }
-}
-
-/// Typed selected sequence-trace token retained outside a process owner.
-///
-/// The arbitrary label owns its immutable term graph. Every other field is
-/// identity or scalar metadata from OTP's five-field token. This transport
-/// value exposes no `Term`, execution word, fragment coordinate, or raw owner
-/// projection.
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct OwnedSeqTraceToken {
-    label: OwnedTerm,
-    serial_prev: i64,
-    serial_curr: i64,
-    send: bool,
-    recv: bool,
-    print: bool,
-    timestamp: bool,
-    monotonic_timestamp: bool,
-    strict_monotonic_timestamp: bool,
-    sender: Option<SeqTraceSender>,
-}
-
-impl OwnedSeqTraceToken {
-    /// Construct one complete owned transport token.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn new(
-        label: OwnedTerm,
-        serial_prev: i64,
-        serial_curr: i64,
-        send: bool,
-        recv: bool,
-        print: bool,
-        timestamp: bool,
-        monotonic_timestamp: bool,
-        strict_monotonic_timestamp: bool,
-        sender: Option<SeqTraceSender>,
-    ) -> Self {
-        Self {
-            label,
-            serial_prev,
-            serial_curr,
-            send,
-            recv,
-            print,
-            timestamp,
-            monotonic_timestamp,
-            strict_monotonic_timestamp,
-            sender,
-        }
-    }
-
-    /// Borrow the immutable owned label without projecting its representation.
-    #[doc(hidden)]
-    pub const fn label(&self) -> &OwnedTerm {
-        &self.label
-    }
-
-    /// Consume the token into its owned label and typed scalar metadata.
-    #[doc(hidden)]
-    #[allow(clippy::type_complexity)]
-    pub fn into_parts(
-        self,
-    ) -> (
-        OwnedTerm,
-        i64,
-        i64,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        Option<SeqTraceSender>,
-    ) {
-        (
-            self.label,
-            self.serial_prev,
-            self.serial_curr,
-            self.send,
-            self.recv,
-            self.print,
-            self.timestamp,
-            self.monotonic_timestamp,
-            self.strict_monotonic_timestamp,
-            self.sender,
-        )
-    }
-
-    fn assert_owned_root_contract(&self) {
-        let Self {
-            label,
-            serial_prev,
-            serial_curr,
-            send,
-            recv,
-            print,
-            timestamp,
-            monotonic_timestamp,
-            strict_monotonic_timestamp,
-            sender,
-        } = self;
-        let _: &OwnedTerm = label;
-        let _: &i64 = serial_prev;
-        let _: &i64 = serial_curr;
-        let _: &bool = send;
-        let _: &bool = recv;
-        let _: &bool = print;
-        let _: &bool = timestamp;
-        let _: &bool = monotonic_timestamp;
-        let _: &bool = strict_monotonic_timestamp;
-        let _: &Option<SeqTraceSender> = sender;
     }
 }
 

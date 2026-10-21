@@ -570,8 +570,16 @@ impl DeferredMessageBuilder for SelectedDeferredHttpMessageBuilder {
         self.current = string_field(&self.parsed, self.field).map(|_| self.nil);
     }
 
-    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        Box::new(self.built.iter_mut().chain(self.current.iter_mut()))
+    fn visit_execution_word_roots_mut<'roots>(
+        &'roots mut self,
+        visit: &mut dyn FnMut(&'roots mut ExecutionWord),
+    ) {
+        for root in &mut self.built {
+            visit(root);
+        }
+        if let Some(root) = self.current.as_mut() {
+            visit(root);
+        }
     }
 
     fn term_root_count(&self) -> usize {

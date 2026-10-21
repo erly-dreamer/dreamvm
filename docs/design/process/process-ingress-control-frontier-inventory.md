@@ -397,7 +397,7 @@ per-PID authority; the non-PID owner remains separate.
   `crates/dreamvm-process/tests/loom_pid_route_epoch.rs`;
   exact delivery-wake stage, repost, route-classification, and action
   conservation counters;
-  `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
+  `crates/dreamvm-process/tests/loom_current_routing_wake.rs`;
   `loom_pid_directory_reclamation.rs`; the selected layout packet in
   [PID-directory and resident-layout tournament](../../perf/experiments/pid-directory-resident-layout-tournament.md);
   the selected safe physical packet in
@@ -551,7 +551,7 @@ per-PID authority; the non-PID owner remains separate.
 - **VM and density risk:** keep same-owner send to one local index lookup and no
   shared-line access. Wake-frontier storage belongs to the stable
   multi-scheduler ingress allocation, not every N=1 process row.
-- **Evidence:** the named methods; `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
+- **Evidence:** the named methods; `crates/dreamvm-process/tests/loom_current_routing_wake.rs`;
   `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs`;
   `crates/dreamvm-sched/tests/pinned_residency_delivery.rs`;
   [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
@@ -1166,7 +1166,7 @@ per-PID authority; the non-PID owner remains separate.
   activity cells stay one cache-line-separated vector per scheduler set, not
   per process and not host-global.
 - **Evidence:** the named sources;
-  `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
+  `crates/dreamvm-process/tests/loom_current_routing_wake.rs`;
   `crates/dreamvm-process/tests/loom_pid_route_epoch.rs`;
   `crates/dreamvm-sched/tests/pinned_residency_delivery.rs` exact-route wake
   regressions; scheduler authority conservation counters; scheduler

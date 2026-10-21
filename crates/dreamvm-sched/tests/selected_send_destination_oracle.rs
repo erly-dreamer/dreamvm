@@ -345,7 +345,7 @@ impl Scenario {
     }
 
     fn deliver_tokenized_go(&mut self, target: &dreamvm_term::Pid) {
-        let token = TransportSeqTraceToken::new(
+        let token = TransportSeqTraceToken::from_scalars(
             OwnedTerm::portable_atom(Atom::known("send_destination")),
             0,
             0,

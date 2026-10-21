@@ -408,7 +408,7 @@ fn decode_selected_trace_token(
         return Ok(None);
     };
     let timestamp = flags & 0x38;
-    Ok(Some(SelectedEtfSeqTraceToken::new(
+    Ok(Some(SelectedEtfSeqTraceToken::from_scalars(
         Arc::new(label),
         serial_prev,
         serial_curr,

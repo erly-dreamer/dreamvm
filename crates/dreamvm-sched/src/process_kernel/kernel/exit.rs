@@ -483,18 +483,7 @@ impl ProcessKernel {
         }
 
         let trace = if let Some(trace) = trace {
-            let (
-                label,
-                serial_prev,
-                serial_curr,
-                send,
-                recv,
-                print,
-                timestamp,
-                monotonic_timestamp,
-                strict_monotonic_timestamp,
-                sender,
-            ) = trace.into_parts();
+            let (label, metadata) = trace.into_parts();
             match self.build_selected_inbound_exit_role(label.as_ref()) {
                 Ok((label, incident)) => {
                     retirement_incident |= incident;
@@ -518,17 +507,7 @@ impl ProcessKernel {
                     };
                 }
             }
-            Some(dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
-                serial_prev,
-                serial_curr,
-                send,
-                recv,
-                print,
-                timestamp,
-                monotonic_timestamp,
-                strict_monotonic_timestamp,
-                sender,
-            ))
+            Some(metadata)
         } else {
             None
         };

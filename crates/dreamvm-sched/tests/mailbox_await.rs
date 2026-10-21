@@ -452,7 +452,7 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
             .sched
             .prepare_selected_direct_entry(function.clone(), &[value])
             .unwrap();
-        let token = dreamvm_resources::OwnedSeqTraceToken::new(
+        let token = dreamvm_resources::OwnedSeqTraceToken::from_scalars(
             OwnedTerm::portable_small(label).unwrap(),
             previous,
             current,

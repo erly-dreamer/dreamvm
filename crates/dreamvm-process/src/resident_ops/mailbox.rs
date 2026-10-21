@@ -908,7 +908,7 @@ pub(super) fn install_arrived_seq_trace_token(
     rare: &mut crate::process::ProcessRareState,
     token: crate::inbox::ResidentSeqTraceToken,
 ) -> ResidentSeqTraceMetadata {
-    let metadata = ResidentSeqTraceMetadata::snapshot(&token);
+    let metadata = token.metadata.clone();
     let arriving_serial = metadata.arriving_serial();
     rare.seq_trace_counter_generation = metadata.generation_stamp();
     rare.seq_trace_lastcnt = arriving_serial;
@@ -2239,14 +2239,11 @@ impl ProcessTermContext<'_> {
                     (
                         Some(crate::OwnedSeqTraceToken::new(
                             delivery_label,
-                            ResidentSeqTraceMetadata::snapshot(token),
+                            token.metadata.clone(),
                         )),
                         Some((
                             source.clone(),
-                            crate::OwnedSeqTraceToken::new(
-                                event_label,
-                                ResidentSeqTraceMetadata::snapshot(token),
-                            ),
+                            crate::OwnedSeqTraceToken::new(event_label, token.metadata.clone()),
                         )),
                     )
                 }

@@ -1604,15 +1604,22 @@ The bounded process-layer route-epoch race model is reproduced with:
 ```console
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-process \
   --test loom_pid_route_epoch
+RUSTFLAGS="--cfg loom" cargo test -p dreamvm-process \
+  --test loom_current_routing_wake
 ```
 
-This model uses an `Arc` live entry, identity-only weak tombstone, lookup and
-movement-flight pins, and an exact close claim. It covers competing close
-claims, one-shot admission release, pin-gated reuse, phase-preserving pending
-movement at destination, restoration and abandonment, terminal route
+The route-epoch model uses an `Arc` live entry, identity-only weak tombstone,
+lookup and movement-flight pins, and an exact close claim. It covers competing
+close claims, one-shot admission release, pin-gated reuse, phase-preserving
+pending movement at destination, restoration and abandonment, terminal route
 exhaustion, a movement flight retained across close with reuse racing its final
 pin drop, zero-pin reclamation after shard unlock, and concurrent last-pin and
 VM-owner drop. It does not model the scheduler handoff.
+
+`loom_current_routing_wake` exercises production `ArrivalIngress` staged message
+commit, drain, and wake claims directly, proving payload and run-queue
+conservation for stage, drain, park, close, exit, serial-advancing ID reuse, and
+stale base-home wake forwarding through a freshly published static placement.
 
 Deterministic tests exercise the production lifecycle directly. They cover a
 zero-preexisting-pin close, cross-thread last-pin reclamation, dropped cleanup

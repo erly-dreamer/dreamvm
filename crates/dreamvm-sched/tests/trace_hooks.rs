@@ -556,7 +556,7 @@ fn native_receive_installs_and_resets_seq_trace_token() {
             .is_none()
     );
 
-    let arrived = dreamvm_resources::OwnedSeqTraceToken::new(
+    let arrived = dreamvm_resources::OwnedSeqTraceToken::from_scalars(
         OwnedTerm::portable_small(77).expect("label"),
         4,
         5,

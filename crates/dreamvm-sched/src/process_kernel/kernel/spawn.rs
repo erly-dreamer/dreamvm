@@ -107,18 +107,7 @@ impl ProcessKernel {
         reference: &DreamRef,
     ) -> Result<SelectedInboundDistSpawnTraceRoles, SelectedInboundExitRoleBuildFailure> {
         use SelectedInboundExitRoleBuildFailure as Failure;
-        let (
-            label,
-            previous,
-            current,
-            send,
-            recv,
-            print,
-            timestamp,
-            monotonic,
-            strict_monotonic,
-            sender,
-        ) = trace.token.clone().into_parts();
+        let (label, mut metadata) = trace.token.clone().into_parts();
         let (label, label_incident) = self.build_selected_inbound_exit_role(&label)?;
         if label_incident {
             if let Some(incident) = retire_selected_send_values(label) {
@@ -155,17 +144,6 @@ impl ProcessKernel {
         let option_incident = retire_selected_send_values(options);
         match (request, option_incident) {
             (Ok(request), None) => {
-                let mut metadata = dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
-                    previous,
-                    current,
-                    send,
-                    recv,
-                    print,
-                    timestamp,
-                    monotonic,
-                    strict_monotonic,
-                    sender,
-                );
                 metadata.admit_destination(&self.state.seq_trace_generation());
                 Ok(SelectedInboundDistSpawnTraceRoles {
                     request,

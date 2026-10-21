@@ -2350,10 +2350,11 @@ macro_rules! impl_single_root_deferred_socket_builder {
                 self.slice.commit_yield();
             }
 
-            fn execution_word_roots_mut(
-                &mut self,
-            ) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-                Box::new(std::iter::once(&mut self.slice.current))
+            fn visit_execution_word_roots_mut<'roots>(
+                &'roots mut self,
+                visit: &mut dyn FnMut(&'roots mut ExecutionWord),
+            ) {
+                visit(&mut self.slice.current);
             }
 
             fn term_root_count(&self) -> usize {
@@ -2448,8 +2449,10 @@ impl DeferredMessageBuilder for SelectedDeferredSocketDataBuilder {
         self.prepare_complete()
     }
 
-    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        Box::new(std::iter::empty())
+    fn visit_execution_word_roots_mut<'roots>(
+        &'roots mut self,
+        _visit: &mut dyn FnMut(&'roots mut ExecutionWord),
+    ) {
     }
 
     fn term_root_count(&self) -> usize {
@@ -2568,8 +2571,10 @@ impl DeferredMessageBuilder for SelectedDeferredSocketPassiveBuilder {
         self.prepare_complete()
     }
 
-    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        Box::new(std::iter::empty())
+    fn visit_execution_word_roots_mut<'roots>(
+        &'roots mut self,
+        _visit: &mut dyn FnMut(&'roots mut ExecutionWord),
+    ) {
     }
 
     fn term_root_count(&self) -> usize {
@@ -3498,16 +3503,14 @@ impl DeferredMessageBuilder for SelectedDeferredSocketSctpBuilder {
         }
     }
 
-    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        Box::new(
-            [
-                &mut self.payload_or_causes,
-                &mut self.event_info_flags,
-                &mut self.current_ancillary_flags,
-                &mut self.ancillary_list,
-            ]
-            .into_iter(),
-        )
+    fn visit_execution_word_roots_mut<'roots>(
+        &'roots mut self,
+        visit: &mut dyn FnMut(&'roots mut ExecutionWord),
+    ) {
+        visit(&mut self.payload_or_causes);
+        visit(&mut self.event_info_flags);
+        visit(&mut self.current_ancillary_flags);
+        visit(&mut self.ancillary_list);
     }
 
     fn term_root_count(&self) -> usize {
@@ -4743,7 +4746,9 @@ mod tests {
                 let (plan, local_roots, reductions, disposition) = prepared.into_parts();
                 assert_eq!(local_roots.as_ref(), [0, 1, 2, 3]);
                 assert_eq!(builder.term_root_count(), 4);
-                assert_eq!(builder.execution_word_roots_mut().count(), 4);
+                let mut root_count = 0;
+                builder.visit_execution_word_roots_mut(&mut |_| root_count += 1);
+                assert_eq!(root_count, 4);
                 let root_map = TermBuildRootMap::from_complete_inventory_ordinals(4, local_roots)
                     .expect("four exact SCTP roots");
                 let commit = self
@@ -4757,9 +4762,17 @@ mod tests {
                                 |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
                                 |admission| {
                                     let mut roots = Rootset::with_capacity(4);
-                                    for root in builder.execution_word_roots_mut() {
-                                        admission.admit(*root)?;
-                                        roots.push(root);
+                                    let mut rejection = None;
+                                    builder.visit_execution_word_roots_mut(&mut |root| {
+                                        if rejection.is_none() {
+                                            match admission.admit(*root) {
+                                                Ok(_) => roots.push(root),
+                                                Err(err) => rejection = Some(err),
+                                            }
+                                        }
+                                    });
+                                    if let Some(err) = rejection {
+                                        return Err(err);
                                     }
                                     Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
                                 },
@@ -5060,7 +5073,9 @@ mod tests {
             let mut builder = SelectedDeferredSocketSctpBuilder::try_from_delivery(&pending)
                 .expect("typed SCTP list");
             assert_eq!(builder.term_root_count(), 4);
-            assert_eq!(builder.execution_word_roots_mut().count(), 4);
+            let mut root_count = 0;
+            builder.visit_execution_word_roots_mut(&mut |_| root_count += 1);
+            assert_eq!(root_count, 4);
             let first = builder.prepare_selected().expect("first immutable prepare");
             let second = builder
                 .prepare_selected()

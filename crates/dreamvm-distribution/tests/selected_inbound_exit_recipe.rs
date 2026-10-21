@@ -89,12 +89,25 @@ fn exit_retains_rootless_sentinel_and_typed_token_at_fifo_head() {
     let (reason, token) = envelope.into_parts();
     assert!(reason.is_normal());
     let token = token.expect("the _TT opcode retains one typed token");
-    let (label, prev, curr, send, recv, print, timestamp, monotonic, strict, sender) =
-        token.into_parts();
-    assert_eq!((prev, curr), (11, 12));
-    assert_eq!((send, recv, print), (true, true, true));
-    assert_eq!((timestamp, monotonic, strict), (false, true, false));
-    let Some(dreamvm_resources::SeqTraceSender::Pid(sender)) = sender else {
+    let (label, metadata) = token.into_parts();
+    assert_eq!(metadata.selected_serial_pair(), (11, 12));
+    assert_eq!(
+        (
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::Send),
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::Receive),
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::Print),
+        ),
+        (true, true, true)
+    );
+    assert_eq!(
+        (
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::Timestamp),
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::MonotonicTimestamp),
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::StrictMonotonicTimestamp),
+        ),
+        (false, true, false)
+    );
+    let Some(dreamvm_resources::SeqTraceSender::Pid(sender)) = metadata.sender else {
         panic!("original typed token retains its process sender")
     };
     assert_eq!(sender.to_erly(), remote_pid(9));

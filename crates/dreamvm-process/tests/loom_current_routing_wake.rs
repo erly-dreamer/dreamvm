@@ -1,17 +1,15 @@
 //! Bounded Loom proof for DREAM's fixed-residency routing and wake records.
 //!
-//! The production `ArrivalIngress`, `InboxDirectory`, process status, and task
-//! pool live above this crate and pull Tokio into their dependency graph. This
-//! harness mirrors a reduced form of their concurrency-sensitive records beside
-//! the real loom-backed [`Channel`]: the stable producer queue and close bit (a
-//! pre-`ArrivalIngress` shape, not its accepted/observed frontier), the exact
-//! `(id, serial)` directory key, fresh static non-base placement, and the
+//! The production `ArrivalIngress` models multi-scheduler staging, the
+//! accepted/observed frontier, seal, and wake states. This harness exercises
+//! the real [`ArrivalIngress`] alongside the real loom-backed [`Channel`]:
+//! the exact `(id, serial)` directory key, fresh static non-base placement, and the
 //! scheduler owner's status and queue-membership decisions.
 //!
 //! Run with:
 //!
 //! ```text
-//! RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources \
+//! RUSTFLAGS="--cfg loom" cargo test -p dreamvm-process \
 //!   --test loom_current_routing_wake
 //! ```
 //!
@@ -22,13 +20,22 @@
 #![cfg(loom)]
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
+use dreamvm_process::inbox::{
+    ArrivalIngress, ArrivalOwnerClaim, ArrivalWakeClaim, PreparedResidentMessageBatch,
+    ResidentStagedMessage,
+};
 use dreamvm_resources::cross_sched::{Channel, Receiver, Sender};
-use loom::sync::atomic::{AtomicBool, AtomicUsize};
-use loom::sync::{Arc, Mutex, RwLock};
+use loom::sync::RwLock;
 
 const MESSAGE: u8 = 7;
+
+fn sender_pid() -> dreamvm_resources::SelectedMessageFrom {
+    dreamvm_resources::SelectedMessageFrom::Process(dreamvm_term::Pid::external(
+        erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 1, 0, 1),
+    ))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct LocalPidKey {
@@ -42,57 +49,10 @@ impl LocalPidKey {
     }
 }
 
-/// Mirror of the ordering-relevant fields of the retired `InboxProducer`.
-///
-/// It keeps `closed` atomic but reads and writes it while holding `staged`.
-/// `staged_len` models an acquire/release empty-drain fast path rather than an
-/// always-locked queue.
-struct StableProducer {
-    staged: Mutex<Vec<u8>>,
-    staged_len: AtomicUsize,
-    closed: AtomicBool,
-}
-
-impl StableProducer {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            staged: Mutex::new(Vec::new()),
-            staged_len: AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
-        })
-    }
-
-    fn stage(&self, value: u8) -> bool {
-        let mut staged = self.staged.lock().expect("producer staging lock");
-        if self.closed.load(Ordering::Relaxed) {
-            return false;
-        }
-        staged.push(value);
-        self.staged_len.store(staged.len(), Ordering::Release);
-        true
-    }
-
-    fn drain(&self) -> Vec<u8> {
-        if self.staged_len.load(Ordering::Acquire) == 0 {
-            return Vec::new();
-        }
-        let mut staged = self.staged.lock().expect("producer staging lock");
-        self.staged_len.store(0, Ordering::Release);
-        std::mem::take(&mut *staged)
-    }
-
-    fn close_and_drain(&self) -> Vec<u8> {
-        let mut staged = self.staged.lock().expect("producer staging lock");
-        self.closed.store(true, Ordering::Relaxed);
-        self.staged_len.store(0, Ordering::Release);
-        std::mem::take(&mut *staged)
-    }
-}
-
 #[derive(Clone)]
 struct DirectoryEntry {
     home: usize,
-    producer: Arc<StableProducer>,
+    producer: Arc<ArrivalIngress>,
 }
 
 /// One-shard bounded mirror of `InboxDirectory`.
@@ -119,7 +79,7 @@ impl Directory {
             .cloned()
     }
 
-    fn set(&self, key: LocalPidKey, home: usize, producer: Arc<StableProducer>) {
+    fn set(&self, key: LocalPidKey, home: usize, producer: Arc<ArrivalIngress>) {
         self.entries
             .write()
             .expect("directory write lock")
@@ -168,9 +128,10 @@ impl StaticPlacements {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Wake {
     target: LocalPidKey,
+    claim: Option<ArrivalWakeClaim>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,16 +146,17 @@ enum Status {
 /// mutated by one scheduler owner in serial slot order.
 struct Resident {
     key: LocalPidKey,
-    producer: Arc<StableProducer>,
+    producer: Arc<ArrivalIngress>,
     inbox: Vec<u8>,
     status: Status,
     in_queue: bool,
     wake_enqueues: usize,
     wake_coalesces: usize,
+    owner_claim: Option<ArrivalOwnerClaim>,
 }
 
 impl Resident {
-    fn new(key: LocalPidKey, producer: Arc<StableProducer>, status: Status) -> Self {
+    fn new(key: LocalPidKey, producer: Arc<ArrivalIngress>, status: Status) -> Self {
         Self {
             key,
             producer,
@@ -203,18 +165,38 @@ impl Resident {
             in_queue: status == Status::Runnable,
             wake_enqueues: 0,
             wake_coalesces: 0,
+            owner_claim: None,
         }
     }
 
     fn ingest(&mut self) -> usize {
-        let staged = self.producer.drain();
-        let count = staged.len();
-        self.inbox.extend(staged);
+        let Some(owner) = self.owner_claim.take().or_else(|| {
+            if self.producer.has_staged() {
+                self.producer.try_claim_owner()
+            } else {
+                None
+            }
+        }) else {
+            return 0;
+        };
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        let mut count = 0;
+        while let Some(mut front) = drain.claim_front() {
+            let _ = front.take_owned_message();
+            count += 1;
+            self.inbox.push(MESSAGE);
+            front.commit();
+        }
         count
     }
 
     /// Mirror pending-wakeup application plus Store lane coalescing.
-    fn apply_wake(&mut self) {
+    fn apply_wake(&mut self, claim: Option<ArrivalWakeClaim>) {
+        if let Some(claim) = claim {
+            if self.owner_claim.is_none() {
+                self.owner_claim = claim.into_owner_claim();
+            }
+        }
         let _ = self.ingest();
         match self.status {
             Status::Waiting => {
@@ -274,7 +256,7 @@ fn drain_home(
         if let Some(process) = resident.as_mut()
             && process.key == wake.target
         {
-            process.apply_wake();
+            process.apply_wake(wake.claim);
             continue;
         }
         match placements.get(wake.target) {
@@ -297,7 +279,7 @@ fn bounded_model(f: impl Fn() + Send + Sync + 'static) {
 fn stage_drain_and_park_conserve_payload_and_one_queue_token() {
     bounded_model(|| {
         let key = LocalPidKey::new(11, 0);
-        let producer = StableProducer::new();
+        let producer = ArrivalIngress::new(false);
         let directory = Directory::new();
         directory.set(key, 0, Arc::clone(&producer));
         let placements = StaticPlacements::new();
@@ -307,9 +289,29 @@ fn stage_drain_and_park_conserve_payload_and_one_queue_token() {
         let wake_tx = senders[0].clone();
         let sender = loom::thread::spawn(move || {
             let route = sender_directory.get(key).expect("live route");
-            let admitted = route.producer.stage(MESSAGE);
+            let prepared = PreparedResidentMessageBatch::try_new(
+                ResidentStagedMessage::try_from_selected_system_payload(
+                    dreamvm_term::OwnedTerm::portable_small(MESSAGE as i64).expect("small int"),
+                    sender_pid(),
+                )
+                .expect("valid system payload"),
+            )
+            .expect("prepared message batch");
+            let commit = route
+                .producer
+                .begin_prepared_resident_message_commit(prepared);
+            let (admitted, wake_claim) = match commit {
+                Some(commit) => {
+                    let claim = commit.commit();
+                    (true, claim)
+                }
+                None => (false, None),
+            };
             if admitted {
-                wake_tx.send(Wake { target: key });
+                wake_tx.send(Wake {
+                    target: key,
+                    claim: wake_claim,
+                });
             }
             admitted
         });
@@ -363,7 +365,7 @@ fn stage_drain_and_park_conserve_payload_and_one_queue_token() {
 fn stale_base_home_wake_and_fresh_non_base_seating_conserve_payload_and_queue_token() {
     bounded_model(|| {
         let key = LocalPidKey::new(17, 0);
-        let producer = StableProducer::new();
+        let producer = ArrivalIngress::new(false);
         let directory = Directory::new();
         let placements = StaticPlacements::new();
 
@@ -378,12 +380,32 @@ fn stale_base_home_wake_and_fresh_non_base_seating_conserve_payload_and_queue_to
         let sender = loom::thread::spawn(move || {
             let route = sender_directory.get(key).expect("live route");
             assert_eq!(route.home, 1, "the published owner remains fixed");
-            let admitted = route.producer.stage(MESSAGE);
+            let prepared = PreparedResidentMessageBatch::try_new(
+                ResidentStagedMessage::try_from_selected_system_payload(
+                    dreamvm_term::OwnedTerm::portable_small(MESSAGE as i64).expect("small int"),
+                    sender_pid(),
+                )
+                .expect("valid system payload"),
+            )
+            .expect("prepared message batch");
+            let commit = route
+                .producer
+                .begin_prepared_resident_message_commit(prepared);
+            let (admitted, wake_claim) = match commit {
+                Some(commit) => {
+                    let claim = commit.commit();
+                    (true, claim)
+                }
+                None => (false, None),
+            };
             if admitted {
                 // A compatibility caller may still derive the pure PID home.
                 // The owner drain forwards this stale base-home wake through
                 // the already-published static placement.
-                stale_base_wake.send(Wake { target: key });
+                stale_base_wake.send(Wake {
+                    target: key,
+                    claim: wake_claim,
+                });
             }
             admitted
         });
@@ -418,12 +440,12 @@ fn stale_base_home_wake_and_fresh_non_base_seating_conserve_payload_and_queue_to
                 owner_resident
                     .as_mut()
                     .expect("seated resident")
-                    .apply_wake();
+                    .apply_wake(wake.claim);
             }
         }
         let installed = owner_resident.as_mut().expect("seated resident");
         if installed.ingest() != 0 {
-            installed.apply_wake();
+            installed.apply_wake(None);
         }
 
         assert!(sender.join().expect("sender panicked"));
@@ -471,7 +493,7 @@ fn close_exit_and_serial_advance_isolate_stale_route_from_reused_id() {
     bounded_model(|| {
         let old_key = LocalPidKey::new(23, 4);
         let new_key = LocalPidKey::new(23, 5);
-        let old_producer = StableProducer::new();
+        let old_producer = ArrivalIngress::new(false);
         let directory = Directory::new();
         directory.set(old_key, 0, Arc::clone(&old_producer));
         let stale_route = directory.get(old_key).expect("old route");
@@ -480,21 +502,47 @@ fn close_exit_and_serial_advance_isolate_stale_route_from_reused_id() {
 
         let wake_tx = senders[0].clone();
         let sender = loom::thread::spawn(move || {
-            let admitted = stale_route.producer.stage(MESSAGE);
+            let prepared = PreparedResidentMessageBatch::try_new(
+                ResidentStagedMessage::try_from_selected_system_payload(
+                    dreamvm_term::OwnedTerm::portable_small(MESSAGE as i64).expect("small int"),
+                    sender_pid(),
+                )
+                .expect("valid system payload"),
+            )
+            .expect("prepared message batch");
+            let commit = stale_route
+                .producer
+                .begin_prepared_resident_message_commit(prepared);
+            let (admitted, wake_claim) = match commit {
+                Some(commit) => {
+                    let claim = commit.commit();
+                    (true, claim)
+                }
+                None => (false, None),
+            };
             if admitted {
-                wake_tx.send(Wake { target: old_key });
+                wake_tx.send(Wake {
+                    target: old_key,
+                    claim: wake_claim,
+                });
             }
             admitted
         });
 
         // Exit closes under the same producer lock as stage, then drains every
         // entry admitted first and removes the exact directory key.
-        let exited_payload = old_producer.close_and_drain();
+        old_producer.close_admission();
+        let exited_payload = if let Some(owner) = old_producer.try_claim_owner() {
+            let drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+            drain.seal_and_take_staged()
+        } else {
+            Vec::new()
+        };
         directory.remove(old_key);
 
         // Ordinary numeric-id reuse advances serial. The replacement receives a
         // different exact key and a different stable producer.
-        let new_producer = StableProducer::new();
+        let new_producer = ArrivalIngress::new(false);
         directory.set(new_key, 0, Arc::clone(&new_producer));
         let mut replacement = Some(Resident::new(new_key, new_producer, Status::Waiting));
         let admitted = sender.join().expect("sender panicked");
@@ -514,9 +562,6 @@ fn close_exit_and_serial_advance_isolate_stale_route_from_reused_id() {
             usize::from(admitted),
             "every pre-close admission belongs to exit cleanup exactly once"
         );
-        if admitted {
-            assert_eq!(exited_payload, vec![MESSAGE]);
-        }
         let replacement = replacement.expect("replacement process");
         assert!(replacement.inbox.is_empty());
         assert_eq!(replacement.status, Status::Waiting);

@@ -5,7 +5,7 @@ use dreamvm_resources::dist_inbox::{DistEvent, DistInbox};
 use dreamvm_resources::native_message_inbox::NativeMessageInbox;
 use dreamvm_resources::{
     OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload, OwnedSeqTraceToken,
-    SelectedMessageFrom, SocketRegistryAction, StagedToken,
+    SelectedMessageFrom, SeqTraceFlag, SocketRegistryAction, StagedToken,
 };
 use dreamvm_term::{OwnedTerm, Pid, Ref, VmIdentityDomain};
 use erly_symbols::{Atom, Ref as ErlRef};
@@ -31,7 +31,7 @@ fn message(tag: &'static str, token: StagedToken, priority: bool) -> OwnedMessag
 fn cross_scheduler_message_retains_typed_token_metadata_and_fifo() {
     let target = pid(1);
     let source = pid(2);
-    let token = OwnedSeqTraceToken::new(
+    let token = OwnedSeqTraceToken::from_scalars(
         OwnedTerm::portable_atom(Atom::known("label")),
         11,
         12,
@@ -84,12 +84,26 @@ fn cross_scheduler_message_retains_typed_token_metadata_and_fifo() {
     let StagedToken::Install(token) = token else {
         panic!("typed install token must survive the queue clone")
     };
-    let (label, prev, curr, send, recv, print, timestamp, monotonic, strict, sender) =
-        token.into_parts();
+    let sender = token.from().cloned();
+    let (label, metadata) = token.into_parts();
     assert_eq!(label.as_portable_atom().map(Atom::as_str), Some("label"));
-    assert_eq!((prev, curr), (11, 12));
-    assert_eq!((send, recv, print), (true, false, true));
-    assert_eq!((timestamp, monotonic, strict), (false, true, false));
+    assert_eq!(metadata.selected_serial_pair(), (11, 12));
+    assert_eq!(
+        (
+            metadata.selected_flag(SeqTraceFlag::Send),
+            metadata.selected_flag(SeqTraceFlag::Receive),
+            metadata.selected_flag(SeqTraceFlag::Print),
+        ),
+        (true, false, true)
+    );
+    assert_eq!(
+        (
+            metadata.selected_flag(SeqTraceFlag::Timestamp),
+            metadata.selected_flag(SeqTraceFlag::MonotonicTimestamp),
+            metadata.selected_flag(SeqTraceFlag::StrictMonotonicTimestamp),
+        ),
+        (false, true, false)
+    );
     assert_eq!(sender, Some(source.into()));
 }
 

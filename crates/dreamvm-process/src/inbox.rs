@@ -19,7 +19,12 @@ use std::num::NonZeroU64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+
+#[cfg(loom)]
+use loom::sync::{Condvar, Mutex, MutexGuard};
+#[cfg(not(loom))]
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use dreamvm_gc::{
     ProcessRegionFragmentInstallPreparationFailure,
@@ -59,12 +64,12 @@ pub use arrival::{
     GuardedResidentStagedFront, GuardedResidentStagedPublication, OwnerLocalArrivalCommit,
     PreparedArrivalOwnerAction, PreparedOwnerLocalArrivalBatch, PreparedOwnerLocalArrivalStorage,
     PreparedOwnerLocalArrivalStorageError, PreparedResidentCallTraceBatch,
-    PreparedResidentExitTraceBatch, PreparedResidentMessageBatch, PreparedResidentPortExitReason,
-    PreparedResidentSendTraceBatch, PreparedResidentSeqTraceReceiveBatch,
-    PreparedResidentSeqTraceSendBatch, PreparedResidentSignalBatch,
-    PreparedResidentSystemTaskReplyBatch, PreparedSameOwnerInboxArrival,
-    ResidentRootlessStagedFrontPreparation, ResidentStagedFrontPreparation,
-    RoutedArrivalOwnerClaim, SameOwnerInboxArrival,
+    PreparedResidentEntryCommit, PreparedResidentExitTraceBatch, PreparedResidentMessageBatch,
+    PreparedResidentPortExitReason, PreparedResidentSendTraceBatch,
+    PreparedResidentSeqTraceReceiveBatch, PreparedResidentSeqTraceSendBatch,
+    PreparedResidentSignalBatch, PreparedResidentSystemTaskReplyBatch,
+    PreparedSameOwnerInboxArrival, ResidentRootlessStagedFrontPreparation,
+    ResidentStagedFrontPreparation, RoutedArrivalOwnerClaim, SameOwnerInboxArrival,
 };
 #[cfg(test)]
 use publication::InboxPublicationReservation;
@@ -313,26 +318,11 @@ fn message_gc_root_count(token: &ResidentInboxMsgToken) -> usize {
     token.gc_root_count()
 }
 
+pub use dreamvm_resources::seq_trace::{
+    seq_trace_counter_from_serial, seq_trace_serial_from_counter,
+};
 /// Scalar state of one live sequential-trace token stored beside a mailbox
-/// message.
-///
-/// The arbitrary label is deliberately absent. The owner-scoped heap install
-/// fills that label into the publication candidate's second word slot. This
-/// metadata cannot manufacture a resident value or inspect an installed word.
-#[derive(Clone, Debug)]
-#[doc(hidden)]
-pub struct ResidentSeqTraceMetadata {
-    generation: Option<crate::seq_trace_generation::SeqTraceGenerationStamp>,
-    serial_prev: i64,
-    serial_curr: i64,
-    send: bool,
-    recv: bool,
-    print: bool,
-    timestamp: bool,
-    monotonic_timestamp: bool,
-    strict_monotonic_timestamp: bool,
-    sender: Option<dreamvm_resources::SeqTraceSender>,
-}
+pub use dreamvm_resources::{OwnedSeqTraceToken, ResidentSeqTraceMetadata};
 
 /// Exact sequence-token purpose for a scheduler-owned mailbox insertion.
 #[derive(Debug)]
@@ -341,418 +331,6 @@ pub enum InboxMessageTokenPurpose {
     Preserve,
     Reset,
     Install(ResidentSeqTraceMetadata),
-}
-
-// OTP's unsigned_val strips the four immediate tag bits. The process
-// retains a full Uint counter; only token publication uses make_small's
-// signed sixty-bit projection.
-
-pub(crate) const fn seq_trace_counter_from_serial(serial: i64) -> u64 {
-    (serial as u64) & ((1_u64 << 60) - 1)
-}
-
-pub(crate) const fn seq_trace_serial_from_counter(counter: u64) -> i64 {
-    ((counter << 4) as i64) >> 4
-}
-
-impl ResidentSeqTraceMetadata {
-    /// Scalar token state not yet admitted to a counter generation.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn new_unadmitted(
-        serial_prev: i64,
-        serial_curr: i64,
-        send: bool,
-        recv: bool,
-        print: bool,
-        timestamp: bool,
-        monotonic_timestamp: bool,
-        strict_monotonic_timestamp: bool,
-        sender: Option<dreamvm_resources::SeqTraceSender>,
-    ) -> Self {
-        Self {
-            generation: None,
-            serial_prev,
-            serial_curr,
-            send,
-            recv,
-            print,
-            timestamp,
-            monotonic_timestamp,
-            strict_monotonic_timestamp,
-            sender,
-        }
-    }
-
-    pub(crate) fn selected_default(
-        generation: crate::SeqTraceGenerationStamp,
-        sender: dreamvm_term::Pid,
-        last_count: u64,
-    ) -> Self {
-        Self {
-            generation: Some(generation),
-            serial_prev: seq_trace_serial_from_counter(last_count),
-            serial_curr: 0,
-            send: false,
-            recv: false,
-            print: false,
-            timestamp: false,
-            monotonic_timestamp: false,
-            strict_monotonic_timestamp: false,
-            sender: Some(sender.into()),
-        }
-    }
-
-    /// Read one validated sequential-token flag.
-    #[doc(hidden)]
-    pub fn selected_flag(&self, flag: crate::SeqTraceFlag) -> bool {
-        match flag {
-            crate::SeqTraceFlag::Send => self.send,
-            crate::SeqTraceFlag::Receive => self.recv,
-            crate::SeqTraceFlag::Print => self.print,
-            crate::SeqTraceFlag::Timestamp => self.timestamp,
-            crate::SeqTraceFlag::MonotonicTimestamp => self.monotonic_timestamp,
-            crate::SeqTraceFlag::StrictMonotonicTimestamp => self.strict_monotonic_timestamp,
-        }
-    }
-
-    /// Replace one validated flag on an unpublished metadata snapshot.
-    #[doc(hidden)]
-    pub fn selected_replace_flag(&mut self, flag: crate::SeqTraceFlag, value: bool) {
-        match flag {
-            crate::SeqTraceFlag::Send => self.send = value,
-            crate::SeqTraceFlag::Receive => self.recv = value,
-            crate::SeqTraceFlag::Print => self.print = value,
-            crate::SeqTraceFlag::Timestamp => self.timestamp = value,
-            crate::SeqTraceFlag::MonotonicTimestamp => self.monotonic_timestamp = value,
-            crate::SeqTraceFlag::StrictMonotonicTimestamp => {
-                self.strict_monotonic_timestamp = value
-            }
-        }
-    }
-
-    /// Preserve every independently selected flag in the whole token tuple.
-    #[doc(hidden)]
-    pub fn selected_flag_bits(&self) -> i64 {
-        (if self.send { 1 } else { 0 })
-            | (if self.recv { 2 } else { 0 })
-            | (if self.print { 4 } else { 0 })
-            | (if self.timestamp { 8 } else { 0 })
-            | (if self.strict_monotonic_timestamp {
-                16
-            } else {
-                0
-            })
-            | (if self.monotonic_timestamp { 32 } else { 0 })
-    }
-
-    /// Read the exact signed token serials.
-    #[doc(hidden)]
-    pub fn selected_serial_pair(&self) -> (i64, i64) {
-        (self.serial_prev, self.serial_curr)
-    }
-
-    /// Reconstruct the header receive hop before the wire's argument-list serial.
-    #[doc(hidden)]
-    pub fn selected_dist_spawn_header(&self) -> Self {
-        let mut header = self.clone();
-        header.serial_curr = seq_trace_serial_from_counter(
-            seq_trace_counter_from_serial(self.serial_curr).wrapping_sub(1),
-        );
-        header
-    }
-
-    /// Prepare the local child's synthetic reply hop from its inherited serial.
-    #[doc(hidden)]
-    pub fn selected_spawn_reply(
-        &self,
-        child: impl Into<dreamvm_resources::SeqTraceSender>,
-    ) -> Self {
-        let mut reply = self.clone();
-        reply.serial_prev = self.serial_curr;
-        reply.serial_curr = seq_trace_serial_from_counter(
-            seq_trace_counter_from_serial(self.serial_curr).wrapping_add(1),
-        );
-        reply.sender = Some(child.into());
-        reply
-    }
-
-    /// Join an immutable detached label to this exact stamped snapshot.
-    #[doc(hidden)]
-    pub fn with_owned_label(self, label: OwnedTerm) -> OwnedSeqTraceToken {
-        OwnedSeqTraceToken::new(label, self)
-    }
-
-    /// Replace the direct call's validated signed sixty-bit serials.
-    #[doc(hidden)]
-    pub fn selected_replace_serial(&mut self, previous: i64, current: i64) {
-        self.serial_prev = previous;
-        self.serial_curr = current;
-    }
-
-    /// Read the token sender, using the exact current owner for a fresh token.
-    #[doc(hidden)]
-    pub fn selected_sender(&self, owner: &dreamvm_term::Pid) -> dreamvm_resources::SeqTraceSender {
-        self.sender.clone().unwrap_or_else(|| owner.clone().into())
-    }
-
-    pub(crate) fn generation_stamp(
-        &self,
-    ) -> Option<crate::seq_trace_generation::SeqTraceGenerationStamp> {
-        self.generation.clone()
-    }
-
-    /// Whether these token fields belong to the VM's active reset generation.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn is_current(&self) -> bool {
-        self.generation
-            .as_ref()
-            .is_none_or(|stamp| stamp.is_current())
-    }
-
-    /// Bind a retained inbound token to the original destination reset owner.
-    /// Synthetic distribution events and pending wire replies use the same
-    /// admission as ordinary destination mailbox tokens.
-    #[doc(hidden)]
-    pub fn admit_destination(&mut self, service: &crate::SeqTraceResetGeneration) {
-        match &self.generation {
-            None => self.generation = Some(service.stamp()),
-            Some(stamp) if stamp.belongs_to(service) => {}
-            Some(_) => self.generation = Some(service.invalid_stamp()),
-        }
-    }
-
-    pub(crate) fn snapshot(token: &ResidentSeqTraceToken) -> Self {
-        let Self {
-            generation,
-            serial_prev,
-            serial_curr,
-            send,
-            recv,
-            print,
-            timestamp,
-            monotonic_timestamp,
-            strict_monotonic_timestamp,
-            sender,
-        } = &token.metadata;
-        Self {
-            generation: generation.clone(),
-            serial_prev: *serial_prev,
-            serial_curr: *serial_curr,
-            send: *send,
-            recv: *recv,
-            print: *print,
-            timestamp: *timestamp,
-            monotonic_timestamp: *monotonic_timestamp,
-            strict_monotonic_timestamp: *strict_monotonic_timestamp,
-            sender: sender.clone(),
-        }
-    }
-
-    pub(crate) fn retain_scalar_contract(&self) {
-        let Self {
-            generation,
-            serial_prev,
-            serial_curr,
-            send,
-            recv,
-            print,
-            timestamp,
-            monotonic_timestamp,
-            strict_monotonic_timestamp,
-            sender,
-        } = self;
-        let _: &Option<crate::seq_trace_generation::SeqTraceGenerationStamp> = generation;
-        let _: &i64 = serial_prev;
-        let _: &i64 = serial_curr;
-        let _: &bool = send;
-        let _: &bool = recv;
-        let _: &bool = print;
-        let _: &bool = timestamp;
-        let _: &bool = monotonic_timestamp;
-        let _: &bool = strict_monotonic_timestamp;
-        let _: &Option<dreamvm_resources::SeqTraceSender> = sender;
-    }
-
-    /// Serial installed in the receiver's process-local trace counters.
-    pub(crate) const fn arriving_serial(&self) -> u64 {
-        seq_trace_counter_from_serial(self.serial_curr)
-    }
-
-    fn into_wire_parts(
-        self,
-        owner: dreamvm_term::Pid,
-    ) -> (i64, i64, dreamvm_resources::SeqTraceSender, i64) {
-        let ts_bits = (if self.timestamp { 0x08 } else { 0 })
-            | (if self.strict_monotonic_timestamp {
-                0x10
-            } else {
-                0
-            })
-            | (if self.monotonic_timestamp { 0x20 } else { 0 });
-        let flags = (if self.send { 0x01 } else { 0 })
-            | (if self.recv { 0x02 } else { 0 })
-            | (if self.print { 0x04 } else { 0 })
-            | ts_bits;
-        (
-            flags,
-            self.serial_curr,
-            self.sender.unwrap_or_else(|| owner.into()),
-            self.serial_prev,
-        )
-    }
-
-    fn into_receive_event_parts(
-        self,
-    ) -> (i64, i64, Option<dreamvm_resources::SeqTraceSender>, i64) {
-        let ts_bits = (if self.timestamp { 0x08 } else { 0 })
-            | (if self.strict_monotonic_timestamp {
-                0x10
-            } else {
-                0
-            })
-            | (if self.monotonic_timestamp { 0x20 } else { 0 });
-        let flags = (if self.send { 0x01 } else { 0 })
-            | (if self.recv { 0x02 } else { 0 })
-            | (if self.print { 0x04 } else { 0 })
-            | ts_bits;
-        (flags, self.serial_curr, self.sender, self.serial_prev)
-    }
-
-    pub(crate) fn selected_introspect_parts(
-        &self,
-        owner: dreamvm_term::Pid,
-    ) -> (i64, i64, dreamvm_resources::SeqTraceSender, i64) {
-        let ts_bits = (if self.timestamp { 0x08 } else { 0 })
-            | (if self.strict_monotonic_timestamp {
-                0x10
-            } else {
-                0
-            })
-            | (if self.monotonic_timestamp { 0x20 } else { 0 });
-        let flags = (if self.send { 0x01 } else { 0 })
-            | (if self.recv { 0x02 } else { 0 })
-            | (if self.print { 0x04 } else { 0 })
-            | ts_bits;
-        (
-            flags,
-            self.serial_curr,
-            self.sender.clone().unwrap_or_else(|| owner.into()),
-            self.serial_prev,
-        )
-    }
-}
-
-/// Move-only selected sequential-trace token awaiting wire conversion.
-///
-/// The arbitrary label remains an owned term. Distribution consumes it beside
-/// these scalar fields and builds the canonical five-tuple at the connection;
-/// no source resident tuple or legacy term is manufactured.
-#[derive(Clone, Debug)]
-#[doc(hidden)]
-pub struct OwnedSeqTraceToken {
-    label: OwnedTerm,
-    metadata: ResidentSeqTraceMetadata,
-}
-
-impl OwnedSeqTraceToken {
-    /// Whether the token belongs to its VM's active reset generation.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn is_current(&self) -> bool {
-        self.metadata.is_current()
-    }
-
-    /// Retain the exact scalar stamp for a derived sequential event.
-    #[doc(hidden)]
-    pub fn event_generation(&self) -> Option<crate::SeqTraceGenerationStamp> {
-        self.metadata.generation_stamp()
-    }
-
-    pub(crate) fn new(label: OwnedTerm, metadata: ResidentSeqTraceMetadata) -> Self {
-        Self { label, metadata }
-    }
-
-    /// Build a deterministic selected wire token for cross-crate fixtures.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn fixture(
-        label: OwnedTerm,
-        serial_prev: i64,
-        serial_curr: i64,
-        sender: Option<dreamvm_resources::SeqTraceSender>,
-        send: bool,
-    ) -> Self {
-        Self {
-            label,
-            metadata: ResidentSeqTraceMetadata {
-                generation: None,
-                serial_prev,
-                serial_curr,
-                sender,
-                send,
-                recv: false,
-                print: false,
-                timestamp: false,
-                monotonic_timestamp: false,
-                strict_monotonic_timestamp: false,
-            },
-        }
-    }
-
-    /// Consume the exact wire roles without exposing the owned label graph.
-    #[doc(hidden)]
-    pub fn into_wire_parts(
-        self,
-        owner: dreamvm_term::Pid,
-    ) -> (OwnedTerm, i64, i64, dreamvm_resources::SeqTraceSender, i64) {
-        let Self { label, metadata } = self;
-        let (flags, serial, sender, last_count) = metadata.into_wire_parts(owner);
-        (label, flags, serial, sender, last_count)
-    }
-
-    /// Consume the exact local receive-event roles.
-    ///
-    /// Unlike the distribution wire form, a missing sender stays absent so
-    /// the destination builder can emit OTP's `undefined` atom.
-    #[doc(hidden)]
-    pub fn into_receive_event_parts(
-        self,
-    ) -> (
-        OwnedTerm,
-        i64,
-        i64,
-        Option<dreamvm_resources::SeqTraceSender>,
-        i64,
-    ) {
-        let Self { label, metadata } = self;
-        let (flags, serial, sender, last_count) = metadata.into_receive_event_parts();
-        (label, flags, serial, sender, last_count)
-    }
-
-    /// Consume the exact local SEND-event roles.
-    ///
-    /// A token prepared by the sender always carries that sender identity.
-    /// Absence is returned explicitly so the provider can fail closed rather
-    /// than inventing an ambient process owner.
-    #[doc(hidden)]
-    pub fn try_into_send_event_parts(
-        self,
-    ) -> Result<(OwnedTerm, i64, i64, dreamvm_resources::SeqTraceSender, i64), Self> {
-        if self.metadata.sender.is_none() {
-            return Err(self);
-        }
-        let Self { label, metadata } = self;
-        let (flags, serial, sender, last_count) = metadata.into_receive_event_parts();
-        Ok((
-            label,
-            flags,
-            serial,
-            sender.expect("the selected SEND token retained its sender"),
-            last_count,
-        ))
-    }
 }
 
 /// Destination-neutral selected user-send payload.
@@ -808,7 +386,8 @@ impl ResidentOwnedSendPayload {
         roles.push(message);
         let token = match token {
             None => ResidentStagedSeqTrace::Reset,
-            Some(OwnedSeqTraceToken { label, metadata }) => {
+            Some(token) => {
+                let (label, metadata) = token.into_parts();
                 roles.push(label);
                 ResidentStagedSeqTrace::Live(metadata)
             }
@@ -851,7 +430,8 @@ impl ResidentOwnedSendPayload {
         } else {
             drop(message);
         }
-        let trace = token.map(|OwnedSeqTraceToken { label, metadata }| {
+        let trace = token.map(|token| {
+            let (label, metadata) = token.into_parts();
             roots.push(label);
             metadata
         });
@@ -884,7 +464,8 @@ impl ResidentOwnedSendPayload {
         roots.push(message);
         let token = match token {
             None => ResidentStagedSeqTrace::Reset,
-            Some(OwnedSeqTraceToken { label, metadata }) => {
+            Some(token) => {
+                let (label, metadata) = token.into_parts();
                 roots.push(label);
                 ResidentStagedSeqTrace::Live(metadata)
             }
@@ -934,7 +515,7 @@ impl ResidentSeqTraceToken {
     ) -> Self {
         let mut prepared = Self {
             label: self.label,
-            metadata: ResidentSeqTraceMetadata::snapshot(self),
+            metadata: self.metadata.clone(),
         };
         prepared.advance_for_send(sender, clock, lastcnt);
         prepared
@@ -947,7 +528,7 @@ impl ResidentSeqTraceToken {
     }
 
     pub(crate) fn fanout_parts(&self) -> (ExecutionWord, ResidentSeqTraceMetadata) {
-        (self.label, ResidentSeqTraceMetadata::snapshot(self))
+        (self.label, self.metadata.clone())
     }
 
     #[cfg(test)]
@@ -1152,7 +733,7 @@ impl ResidentInboxMsgToken {
             Self::Undefined | Self::Nil => None,
             Self::Token(token) => token
                 .is_current()
-                .then(|| (token.label, ResidentSeqTraceMetadata::snapshot(token))),
+                .then(|| (token.label, token.metadata.clone())),
             Self::MonitorDown(message) => message.token().live_trace_parts(),
         }
     }

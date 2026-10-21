@@ -139,9 +139,11 @@ macro_rules! observe_selective_receive_scan {
 pub mod name_registry;
 mod pending;
 mod pending_work_limits;
-mod seq_trace_generation;
 #[doc(hidden)]
-pub use seq_trace_generation::{SeqTraceGenerationStamp, SeqTraceResetGeneration};
+pub use dreamvm_resources::{
+    OwnedSeqTraceToken, ResidentSeqTraceMetadata, SeqTraceFlag, SeqTraceGenerationStamp,
+    SeqTraceResetGeneration, SeqTraceSender,
+};
 mod pid_directory;
 mod pid_gen;
 mod pid_route;
@@ -199,12 +201,11 @@ pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
 pub use inbox::{
     InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection,
     InboxMessageTokenPurpose, PreparedOwnerLocalAliasSignal, PreparedOwnerLocalDirectMessage,
-    ResidentSeqTraceMetadata,
 };
 
 #[doc(hidden)]
 pub use inbox::{
-    OwnedSeqTraceToken, PreparedResidentInboxPublication, PreparedResidentPortExitReason,
+    PreparedResidentInboxPublication, PreparedResidentPortExitReason,
     PreparedResidentSignalPublication, PreparedSchedulerResidentInboxPostcommitPublication,
     PrevalidatedResidentCallTracePublication, PrevalidatedResidentInboxPublication,
     PrevalidatedResidentSendTracePublication, PrevalidatedResidentSeqTraceReceivePublication,
@@ -352,7 +353,7 @@ pub use resident_ops::{
     ExportLookupCallback as ResidentExportLookupCallback,
     IdentityDomain as ResidentIdentityDomainCallback, NativeResidentSnapshot,
     ResidentCallbackBackend, ResidentCallbacks, ResidentExecutionSnapshot, ResidentExitWatch,
-    ResidentInstructionAction, ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag,
+    ResidentInstructionAction, ResidentOps, ResidentSemanticCallbacks,
     TraceCodeBarrierCallback as ResidentTraceCodeBarrierCallback,
     VisitProcess as ResidentVisitProcess, VisitProcessByKey as ResidentVisitProcessByKey,
     VisitProcessByKeyMut as ResidentVisitProcessByKeyMut,

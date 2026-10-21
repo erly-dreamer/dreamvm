@@ -101,32 +101,10 @@ impl ProcessKernel {
         let (payload, staged_token, priority, from) = message.into_parts();
         let (payload, token) = match (payload, staged_token) {
             (OwnedMessagePayload::Etf(payload), StagedToken::InstallEtf(token)) => {
-                let (
-                    label,
-                    serial_prev,
-                    serial_curr,
-                    send,
-                    recv,
-                    print,
-                    timestamp,
-                    monotonic_timestamp,
-                    strict_monotonic_timestamp,
-                    sender,
-                ) = token.into_parts();
+                let (label, metadata) = token.into_parts();
                 let plan = payload
                     .prepare_mailbox_payload_and_label_plan(label.as_ref())
                     .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
-                let metadata = dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
-                    serial_prev,
-                    serial_curr,
-                    send,
-                    recv,
-                    print,
-                    timestamp,
-                    monotonic_timestamp,
-                    strict_monotonic_timestamp,
-                    sender,
-                );
                 (
                     SelectedMailboxPayload::BuildPair(plan),
                     dreamvm_process::InboxMessageTokenPurpose::Install(metadata),
@@ -149,35 +127,13 @@ impl ProcessKernel {
                 dreamvm_process::InboxMessageTokenPurpose::Reset,
             ),
             (OwnedMessagePayload::Owned(message), StagedToken::Install(token)) => {
-                let (
-                    label,
-                    serial_prev,
-                    serial_curr,
-                    send,
-                    recv,
-                    print,
-                    timestamp,
-                    monotonic_timestamp,
-                    strict_monotonic_timestamp,
-                    sender,
-                ) = token.into_parts();
+                let (label, metadata) = token.into_parts();
                 let mut owned = Vec::new();
                 owned
                     .try_reserve_exact(2)
                     .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
                 owned.push(message);
                 owned.push(label);
-                let metadata = dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
-                    serial_prev,
-                    serial_curr,
-                    send,
-                    recv,
-                    print,
-                    timestamp,
-                    monotonic_timestamp,
-                    strict_monotonic_timestamp,
-                    sender,
-                );
                 (
                     SelectedMailboxPayload::OwnedPair(owned),
                     dreamvm_process::InboxMessageTokenPurpose::Install(metadata),
@@ -2127,29 +2083,7 @@ impl ProcessKernel {
         }
 
         let trace = trace_token.cloned().map(|token| {
-            let (
-                label,
-                previous,
-                current,
-                send,
-                recv,
-                print,
-                timestamp,
-                monotonic,
-                strict_monotonic,
-                sender,
-            ) = token.into_parts();
-            let mut metadata = dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
-                previous,
-                current,
-                send,
-                recv,
-                print,
-                timestamp,
-                monotonic,
-                strict_monotonic,
-                sender,
-            );
+            let (label, mut metadata) = token.into_parts();
             metadata.admit_destination(&self.state.seq_trace_generation());
             (label, metadata)
         });

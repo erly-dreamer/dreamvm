@@ -129,17 +129,33 @@ fn selected_trace_token(sender: ErlPid, label: u8, curr: u8, prev: u8) -> EtfTer
 }
 
 fn assert_selected_token(token: SelectedEtfSeqTraceToken, expected: (i64, i64)) {
-    let (label, prev, curr, send, recv, print, timestamp, monotonic, strict, sender) =
-        token.into_parts();
+    let (label, metadata) = token.into_parts();
     drop(
         label
             .prepare_plan()
             .expect("selected token label remains buildable"),
     );
-    assert_eq!((prev, curr), expected);
-    assert_eq!((send, recv, print), (true, true, false));
-    assert_eq!((timestamp, monotonic, strict), (false, false, false));
-    assert!(sender.is_some(), "wire token retains its sender pid");
+    assert_eq!(metadata.selected_serial_pair(), expected);
+    assert_eq!(
+        (
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::Send),
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::Receive),
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::Print),
+        ),
+        (true, true, false)
+    );
+    assert_eq!(
+        (
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::Timestamp),
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::MonotonicTimestamp),
+            metadata.selected_flag(dreamvm_resources::SeqTraceFlag::StrictMonotonicTimestamp),
+        ),
+        (false, false, false)
+    );
+    assert!(
+        metadata.sender.is_some(),
+        "wire token retains its sender pid"
+    );
 }
 
 fn assert_selected_message(

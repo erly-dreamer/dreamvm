@@ -254,23 +254,6 @@ trait ResidentBackend: ResidentSemanticBackend {
     fn record_selective_receive_removal(&mut self);
 }
 
-/// Boolean component of a process sequential-trace token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SeqTraceFlag {
-    /// Emit send events.
-    Send,
-    /// Emit receive events.
-    Receive,
-    /// Emit explicit print events.
-    Print,
-    /// Attach an ordinary timestamp.
-    Timestamp,
-    /// Attach a monotonic timestamp.
-    MonotonicTimestamp,
-    /// Attach a strict monotonic timestamp.
-    StrictMonotonicTimestamp,
-}
-
 /// Owned native-process metadata for DREAM-only diagnostics.
 #[derive(Clone)]
 pub struct NativeResidentSnapshot {

@@ -4154,8 +4154,11 @@ impl DeferredMessageEntry {
         self.builder.commit_selected_yield();
     }
 
-    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        self.builder.execution_word_roots_mut()
+    fn visit_execution_word_roots_mut<'roots>(
+        &'roots mut self,
+        visit: &mut dyn FnMut(&'roots mut ExecutionWord),
+    ) {
+        self.builder.visit_execution_word_roots_mut(visit);
     }
 
     #[doc(hidden)]
@@ -4245,10 +4248,14 @@ impl dreamvm_error::DeferredMessageBuilder for DeferredSignalMessageBuilder {
         }
     }
 
-    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        match &mut self.roots {
-            DeferredSignalMessageRoots::Resident(roots) => Box::new(roots.iter_mut()),
-            DeferredSignalMessageRoots::Owned { .. } => Box::new(core::iter::empty()),
+    fn visit_execution_word_roots_mut<'roots>(
+        &'roots mut self,
+        visit: &mut dyn FnMut(&'roots mut ExecutionWord),
+    ) {
+        if let DeferredSignalMessageRoots::Resident(roots) = &mut self.roots {
+            for root in roots {
+                visit(root);
+            }
         }
     }
 
@@ -4579,8 +4586,7 @@ pub struct ProcessRareState {
     /// Serial observed at the most recent token-carrying receive.
     pub(crate) seq_trace_lastcnt: u64,
     /// Exact VM generation that produced the retained sequential counters.
-    pub(crate) seq_trace_counter_generation:
-        Option<crate::seq_trace_generation::SeqTraceGenerationStamp>,
+    pub(crate) seq_trace_counter_generation: Option<crate::SeqTraceGenerationStamp>,
     /// The process's explicit pending-work constraints.
     ///
     /// VM defaults stay in the shared table store. Keeping only an actual
@@ -4947,8 +4953,7 @@ impl ProcessRareState {
         let _: &u64 = seq_trace_clock;
         let _: &u64 = seq_trace_lastcnt;
 
-        let _: &Option<crate::seq_trace_generation::SeqTraceGenerationStamp> =
-            seq_trace_counter_generation;
+        let _: &Option<crate::SeqTraceGenerationStamp> = seq_trace_counter_generation;
         let _: &Option<PendingWorkLimits> = pending_work_limits;
 
         let _: &u64 = resident_send_detach_generation;
@@ -8219,10 +8224,10 @@ impl Process {
                 }
             }
             for builder in rare.deferred_message_builders.values_mut() {
-                for slot in builder.execution_word_roots_mut() {
+                builder.visit_execution_word_roots_mut(&mut |slot| {
                     visit(ProcessExecutionRootKind::DeferredMessage, slot);
                     visited.increment(ProcessExecutionRootKind::DeferredMessage);
-                }
+                });
             }
             for value in rare.io_opts.values_mut() {
                 visit(ProcessExecutionRootKind::IoOption, value);
@@ -12397,7 +12402,7 @@ struct ProcessRareOwnerFlight {
     parked_process_dictionary: Option<NativeDictionaryStorage>,
     seq_trace_clock: u64,
     seq_trace_lastcnt: u64,
-    seq_trace_counter_generation: Option<crate::seq_trace_generation::SeqTraceGenerationStamp>,
+    seq_trace_counter_generation: Option<crate::SeqTraceGenerationStamp>,
     pending_work_limits: Option<PendingWorkLimits>,
     resident_send_detach_generation: u64,
     resident_send_detach: Option<(
@@ -14941,10 +14946,7 @@ mod migration_tests {
         assert_eq!(serials, (-1, 0));
         assert_eq!(process.rare_opt().unwrap().seq_trace_clock, 1_u64 << 60);
         let token = ResidentSeqTraceToken::fixture(proof.small(17).unwrap(), 0, -1);
-        assert_eq!(
-            crate::inbox::ResidentSeqTraceMetadata::snapshot(&token).arriving_serial(),
-            mask
-        );
+        assert_eq!(token.metadata.arriving_serial(), mask);
         process.rare_mut().seq_trace_clock = u64::MAX;
         process
             .with_prepared_resident_seq_trace_for_send(|token| {

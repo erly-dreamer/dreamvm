@@ -157,11 +157,19 @@ pub mod resource_registry;
 pub mod runtime_metrics;
 pub mod scheduler_doorbell;
 pub mod sendfile_duplication;
+#[doc(hidden)]
+pub mod seq_trace;
 pub mod socket_delivery;
 #[doc(hidden)]
 pub mod trace_lifecycle;
 pub mod vm_services;
 pub mod vm_settings;
+
+#[doc(hidden)]
+pub use seq_trace::{
+    OwnedSeqTraceToken, ResidentSeqTraceMetadata, SelectedEtfSeqTraceToken, SeqTraceFlag,
+    SeqTraceGenerationStamp, SeqTraceResetGeneration, SeqTraceSender, SeqTraceToken,
+};
 
 pub use build_info::{ApplicationBuildInfo, BuildInfo, NativeCrate, build_info, set_build_info};
 pub use cancel::{CancelOnDrop, CancelToken};
@@ -172,15 +180,14 @@ pub use cross_sched::{
 #[doc(hidden)]
 pub use cross_sched::{
     CrossSchedPortMonitorDown, CrossSchedPortMonitorObject, DebuggerInspection, InetAsyncResult,
-    OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload, OwnedSeqTraceToken,
-    ProcessLivenessAck, ProcessLivenessReplyFence, ProcessLivenessWait, ProcessSuspensionAck,
+    OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload, ProcessLivenessAck,
+    ProcessLivenessReplyFence, ProcessLivenessWait, ProcessSuspensionAck,
     ProcessSuspensionReplyFence, ProcessSuspensionResult, ProcessSuspensionWait,
     ResidentIntrospectReplyAck, ResidentIntrospectReplyFence, ResidentIntrospectReplyWait,
-    ResidentIntrospectResult, SelectedEtfExitEnvelope, SelectedEtfExitReason,
-    SelectedEtfSeqTraceToken, SelectedMessageFrom, SelectedTimerAccessAck,
-    SelectedTimerAccessCompletion, SelectedTimerAccessWait, SelectedTimerArmAck,
-    SelectedTimerArmResult, SelectedTimerArmWait, SelectedTimerPauseAck, SelectedTimerPausePoll,
-    SelectedTimerPauseWait, SeqTraceSender, SocketRegistryAction, SocketSelectEvent,
+    ResidentIntrospectResult, SelectedEtfExitEnvelope, SelectedEtfExitReason, SelectedMessageFrom,
+    SelectedTimerAccessAck, SelectedTimerAccessCompletion, SelectedTimerAccessWait,
+    SelectedTimerArmAck, SelectedTimerArmResult, SelectedTimerArmWait, SelectedTimerPauseAck,
+    SelectedTimerPausePoll, SelectedTimerPauseWait, SocketRegistryAction, SocketSelectEvent,
 };
 #[doc(hidden)]
 pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch, PreparedSendCommit};

@@ -143,15 +143,16 @@ fn final_builder(
         ) {
             break;
         }
-        let all: Vec<_> = builder
-            .execution_word_roots_mut()
-            .map(|word| *word)
-            .collect();
+        let mut all = Vec::new();
+        builder.visit_execution_word_roots_mut(&mut |word| all.push(*word));
         let roots = local.iter().map(|index| all[*index]).collect();
         let (word, roots) = publish(plan, roots, heap, lease);
-        for (slot, updated) in builder.execution_word_roots_mut().zip(roots) {
-            *slot = updated;
-        }
+        let mut roots_iter = roots.into_iter();
+        builder.visit_execution_word_roots_mut(&mut |slot| {
+            if let Some(updated) = roots_iter.next() {
+                *slot = updated;
+            }
+        });
         *builder.selected_partial_root_mut().unwrap() = word;
         builder.commit_selected_yield();
     }
@@ -242,9 +243,12 @@ pub(super) fn run_owner(mode: &str, case: &str, iterations: usize, barrier: &Bar
     };
     let (word, roots) = publish(warm_plan, roots, &mut heap, &lease);
     if let Some(builder) = &mut builder {
-        for (slot, updated) in builder.execution_word_roots_mut().zip(roots) {
-            *slot = updated;
-        }
+        let mut roots_iter = roots.into_iter();
+        builder.visit_execution_word_roots_mut(&mut |slot| {
+            if let Some(updated) = roots_iter.next() {
+                *slot = updated;
+            }
+        });
     }
     let prepare = || match mode {
         "binary" => {

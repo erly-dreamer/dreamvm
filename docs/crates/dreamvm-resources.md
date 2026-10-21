@@ -1024,7 +1024,6 @@ The `cfg(loom)` test binaries model the shared concurrency seams:
 
 - `loom_socket_delivery`
 - `loom_cross_sched_inbox`
-- `loom_current_routing_wake`
 - `loom_owner_grant`
 - `loom_demand_cell`
 - `loom_pid_directory_reclamation`
@@ -1037,7 +1036,6 @@ Run them separately because loom substitutes synchronization primitives:
 cargo test -p dreamvm-resources
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_socket_delivery
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_cross_sched_inbox
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_current_routing_wake
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant_runtime
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_demand_cell
@@ -1046,17 +1044,9 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_run_transfer_
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_introspect_reply
 ```
 
-`loom_current_routing_wake` is a bounded resources-side mirror because the
-production process and scheduler crates pull Tokio and cannot use loom's
-synchronization substitutions. It maps each mirrored field and transition back
-to the production record and uses the real loom-backed `cross_sched::Channel`
-for Wake transport. It proves payload and run-queue conservation for stage,
-drain, park, close, exit, serial-advancing id reuse, and stale base-home wake
-forwarding through a freshly published static placement. The modeled resident
-is admitted directly to its fixed owner and never moves. PID allocation, key
-reuse, route epochs, and wake sequences remain outside this bounded model. The
-detailed proof boundary is in
-`docs/design/scheduler/scheduler-migration.md`.
+The process-ingress arrival model lives in `dreamvm-process` as
+`loom_current_routing_wake`, exercising production `ArrivalIngress` staged
+message commit, drain, and wake claims directly.
 
 `loom_owner_grant` is the bounded resources-side model for the selected
 shadow-only balancing reservation protocol. It uses the real Loom-backed

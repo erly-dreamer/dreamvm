@@ -2081,10 +2081,11 @@ pub trait DeferredMessageBuilder: Send + 'static {
     ///
     /// The complete RootInventory is the only production consumer. Detached
     /// staging owners are not resident roots and must remain in their named
-    /// move-only holder instead of entering this iterator.
-    fn execution_word_roots_mut(
-        &mut self,
-    ) -> Box<dyn Iterator<Item = &mut dreamvm_term::ExecutionWord> + '_>;
+    /// move-only holder instead of entering this visitor.
+    fn visit_execution_word_roots_mut<'roots>(
+        &'roots mut self,
+        visit: &mut dyn FnMut(&'roots mut dreamvm_term::ExecutionWord),
+    );
 
     /// Exact number of slots returned by the selected root visitor.
     ///
@@ -2113,10 +2114,10 @@ mod deferred_builder_owner_tests {
             self.observed.store(next, Ordering::Release);
         }
 
-        fn execution_word_roots_mut(
-            &mut self,
-        ) -> Box<dyn Iterator<Item = &mut dreamvm_term::ExecutionWord> + '_> {
-            Box::new(std::iter::empty())
+        fn visit_execution_word_roots_mut<'roots>(
+            &'roots mut self,
+            _visit: &mut dyn FnMut(&'roots mut dreamvm_term::ExecutionWord),
+        ) {
         }
 
         fn term_root_count(&self) -> usize {

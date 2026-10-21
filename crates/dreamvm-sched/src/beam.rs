@@ -13850,7 +13850,7 @@ mod tests {
             limits,
         )
         .expect("the exact wire label compiles before ingress");
-        let token = dreamvm_resources::SelectedEtfSeqTraceToken::new(
+        let token = dreamvm_resources::SelectedEtfSeqTraceToken::from_scalars(
             Arc::new(label),
             0,
             4,

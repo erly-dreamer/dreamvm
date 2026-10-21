@@ -124,6 +124,14 @@ pub struct ArrivalWakeClaim {
     generation: u64,
 }
 
+impl std::fmt::Debug for ArrivalWakeClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArrivalWakeClaim")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Move-only owner authority carried by the resident from notice admission
 /// through the exact `RunLease` which drains the corresponding FIFO batch.
 #[doc(hidden)]
@@ -153,7 +161,8 @@ std::thread_local! {
 }
 
 impl PreparedArrivalOwnerClaimStorage {
-    pub(crate) fn try_new() -> Result<Self, ()> {
+    #[doc(hidden)]
+    pub fn try_new() -> Result<Self, ()> {
         #[cfg(test)]
         if FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(|failure| failure.replace(false)) {
             return Err(());
@@ -253,6 +262,10 @@ pub(super) enum ArrivalOwnerClaimKind {
     OwnerLocal {
         target: dreamvm_term::Pid,
         state: OwnerLocalArrivalState,
+    },
+    Direct {
+        ingress: Arc<ArrivalIngress>,
+        generation: u64,
     },
 }
 
@@ -398,6 +411,13 @@ impl ArrivalOwnerClaim {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 inspect(&state)
             }
+            ArrivalOwnerClaimKind::Direct { ingress, .. } => {
+                let state = ingress
+                    .staged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inspect(&state)
+            }
             ArrivalOwnerClaimKind::OwnerLocal { state, .. } => inspect(state),
         }
     }
@@ -415,6 +435,13 @@ impl ArrivalOwnerClaim {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 update(&mut state)
             }
+            ArrivalOwnerClaimKind::Direct { ingress, .. } => {
+                let mut state = ingress
+                    .staged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                update(&mut state)
+            }
             ArrivalOwnerClaimKind::OwnerLocal { state, .. } => update(state),
         }
     }
@@ -425,16 +452,23 @@ impl ArrivalOwnerClaim {
             .expect("an owner claim retains its admitted purpose")
         {
             ArrivalOwnerClaimKind::Routed(claim) => claim.generation,
+            ArrivalOwnerClaimKind::Direct { generation, .. } => *generation,
             ArrivalOwnerClaimKind::OwnerLocal { state, .. } => state.wake.generation(),
         }
     }
 
     fn notify_quiesced(&self) {
-        if let ArrivalOwnerClaimKind::Routed(claim) = self.storage.0[0]
+        match self.storage.0[0]
             .as_ref()
             .expect("an owner claim retains its admitted purpose")
         {
-            claim.ingress.quiesced.notify_all();
+            ArrivalOwnerClaimKind::Routed(claim) => {
+                claim.ingress.quiesced.notify_all();
+            }
+            ArrivalOwnerClaimKind::Direct { ingress, .. } => {
+                ingress.quiesced.notify_all();
+            }
+            ArrivalOwnerClaimKind::OwnerLocal { .. } => {}
         }
     }
 
@@ -604,6 +638,40 @@ pub struct ArrivalWakeNotice {
 }
 
 impl ArrivalWakeClaim {
+    /// Exact wake generation published by this claim.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Claim ownership directly for one exact wake generation.
+    #[doc(hidden)]
+    pub fn into_owner_claim(self) -> Option<ArrivalOwnerClaim> {
+        let storage = PreparedArrivalOwnerClaimStorage::try_new().ok()?;
+        let mut state = self
+            .ingress
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(
+            state.wake,
+            ArrivalWakeState::Claimed(generation) if generation == self.generation
+        ) {
+            drop(state);
+            return None;
+        }
+        state.wake = ArrivalWakeState::OwnerClaimed(self.generation);
+        let generation = self.generation;
+        let ingress = Arc::clone(&self.ingress);
+        state.assert_invariants();
+        drop(state);
+        Some(storage.install(ArrivalOwnerClaimKind::Direct {
+            ingress,
+            generation,
+        }))
+    }
+
     pub(crate) fn retire_claimed(&self) -> Vec<StagedEntry> {
         let mut state = self
             .ingress
@@ -1709,7 +1777,7 @@ impl PreparedResidentSignalBatch {
 /// detached signal batch.
 pub(crate) struct PreparedResidentSignalCommit<'producer> {
     producer: &'producer Arc<ArrivalIngress>,
-    staged: Option<std::sync::MutexGuard<'producer, ArrivalIngressState>>,
+    staged: Option<MutexGuard<'producer, ArrivalIngressState>>,
     batch: Option<PreparedOwnedBatch<StagedEntry>>,
     system_task_request: bool,
     high_priority: bool,
@@ -1793,9 +1861,10 @@ impl Drop for PreparedResidentSignalCommit<'_> {
 }
 
 /// One producer admission held after its paired reply notice is prepared.
-pub(crate) struct PreparedResidentEntryCommit<'producer> {
+#[doc(hidden)]
+pub struct PreparedResidentEntryCommit<'producer> {
     producer: &'producer Arc<ArrivalIngress>,
-    staged: Option<std::sync::MutexGuard<'producer, ArrivalIngressState>>,
+    staged: Option<MutexGuard<'producer, ArrivalIngressState>>,
     batch: Option<PreparedOwnedBatch<StagedEntry>>,
 }
 
@@ -1819,7 +1888,8 @@ impl PreparedResidentEntryCommit<'_> {
         }
     }
 
-    pub(crate) fn commit(mut self) -> Option<ArrivalWakeClaim> {
+    #[doc(hidden)]
+    pub fn commit(mut self) -> Option<ArrivalWakeClaim> {
         let batch = self.batch.take()?;
         let Some(staged) = self.staged.as_mut() else {
             drop(batch);
@@ -2095,7 +2165,8 @@ impl GuardedResidentStagedFront<'_> {
         ))
     }
 
-    pub(crate) fn take_owned_message(&mut self) -> ResidentStagedMessage {
+    #[doc(hidden)]
+    pub fn take_owned_message(&mut self) -> ResidentStagedMessage {
         let Some(StagedEntry::ResidentMessage(message)) = self.entry.take() else {
             unreachable!("the prevalidated owned arrival retains its original message")
         };
@@ -2337,7 +2408,8 @@ impl GuardedResidentStagedFront<'_> {
         owner.notify_quiesced();
     }
 
-    pub(crate) fn commit(mut self) {
+    #[doc(hidden)]
+    pub fn commit(mut self) {
         self.commit_state();
     }
 
@@ -2986,12 +3058,47 @@ impl ArrivalIngress {
     }
 
     /// A fresh, empty producer handle.
-    pub(crate) fn new(closed: bool) -> Arc<Self> {
+    #[doc(hidden)]
+    pub fn new(closed: bool) -> Arc<Self> {
         Arc::new(Self {
             staged: Mutex::new(ArrivalIngressState::new(closed)),
 
             quiesced: Condvar::new(),
         })
+    }
+
+    /// Take one owner claim when this ingress has pending arrivals or has been closed.
+    #[doc(hidden)]
+    pub fn try_claim_owner(self: &Arc<Self>) -> Option<ArrivalOwnerClaim> {
+        let storage = PreparedArrivalOwnerClaimStorage::try_new().ok()?;
+        let mut state = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.owner_transfer || state.borrowed != 0 {
+            return None;
+        }
+        let generation = match state.wake {
+            ArrivalWakeState::Quiet(wake_gen) => {
+                if state.closed {
+                    return None;
+                }
+                let next = wake_gen.checked_add(1)?;
+                state.wake = ArrivalWakeState::OwnerClaimed(next);
+                next
+            }
+            ArrivalWakeState::Claimed(wake_gen) | ArrivalWakeState::Posted(wake_gen) => {
+                state.wake = ArrivalWakeState::OwnerClaimed(wake_gen);
+                wake_gen
+            }
+            ArrivalWakeState::OwnerClaimed(_) | ArrivalWakeState::Terminal(_) => return None,
+        };
+        state.assert_invariants();
+        drop(state);
+        Some(storage.install(ArrivalOwnerClaimKind::Direct {
+            ingress: Arc::clone(self),
+            generation,
+        }))
     }
 
     /// Commit one allocation-complete selected signal entry.
@@ -3065,7 +3172,8 @@ impl ArrivalIngress {
     }
 
     /// Admit one allocation-complete resident user message with its wake.
-    pub(crate) fn begin_prepared_resident_message_commit(
+    #[doc(hidden)]
+    pub fn begin_prepared_resident_message_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentMessageBatch,
     ) -> Option<PreparedResidentEntryCommit<'_>> {
@@ -3140,7 +3248,8 @@ impl ArrivalIngress {
         }
     }
 
-    pub(crate) fn close_admission(&self) {
+    #[doc(hidden)]
+    pub fn close_admission(&self) {
         let mut state = self
             .staged
             .lock()
