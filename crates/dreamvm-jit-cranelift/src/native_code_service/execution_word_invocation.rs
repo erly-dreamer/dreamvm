@@ -607,6 +607,71 @@ impl PreparedMachineChild {
             }),
         })
     }
+
+    fn stopped(&self) -> Result<dreamvm_interp::NativeIntegerBankResume, ()> {
+        let continuation = &self.continuation;
+        let scratch = continuation.scratch.as_ref().ok_or(())?;
+        let packet = continuation.binding.binding.artifact.as_ref()
+            .and_then(|artifact| artifact.integer_packet()).ok_or(())?;
+        if self.receipt.entered != 1
+            || self.receipt.view != Arc::as_ptr(&continuation.binding.binding) as usize
+            || !matches!(self.receipt.status, 1..=4)
+            || scratch.metadata[1] != self.site.observed_epoch()
+        { return Err(()); }
+        let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
+        let parent_count = usize::try_from(scratch.metadata[3]).map_err(|_| ())?;
+        if parent_count > scratch.capacity { return Err(()); }
+        let (source, frame_words) = if self.receipt.status == 4 {
+            if scratch.metadata[2] != 0 || parent_count != 0 { return Err(()); }
+            (self.site.child_entry_source(), 0)
+        } else {
+            let site = packet.sites().iter().find(|site| {
+                site.source().offset.index() as u64 + 1 == scratch.metadata[2]
+            }).ok_or(())?;
+            (site.source(), site.frame_words())
+        };
+        Ok(dreamvm_interp::NativeIntegerBankResume {
+            source, frame_words, parent_count, reductions,
+            observed_epoch: scratch.metadata[1],
+        })
+    }
+
+    fn freeze_entered(
+        &self,
+        caller_binding: &CodeBindingLease,
+        caller_scratch: &Scratch,
+        loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
+    ) -> Result<(), ()> {
+        let stopped = self.stopped()?;
+        let caller_packet = caller_binding.binding.artifact.as_ref()
+            .and_then(|artifact| artifact.integer_packet()).ok_or(())?;
+        let child_packet = self.continuation.binding.binding.artifact.as_ref()
+            .and_then(|artifact| artifact.integer_packet()).ok_or(())?;
+        if caller_scratch.metadata[2] != self.site.source().offset.index() as u64 + 1
+            || caller_scratch.metadata[0] != i64::from(stopped.reductions) as u64
+        { return Err(()); }
+        let caller_site = caller_packet.verify_current_frame(
+            self.site.source(), INTEGER_RUNNING_X_WORDS, INTEGER_CURRENT_Y_WORDS,
+        ).map_err(|_| ())?;
+        let (x, y) = loan.with_integer_bank(|bank| {
+            let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
+            let mut y = [NativeIntegerSlot::NonValue; INTEGER_CURRENT_Y_WORDS];
+            for (slot, word) in x.iter_mut().zip(bank.x) { *slot = decode(word)?; }
+            for (slot, word) in y.iter_mut().zip(bank.y) { *slot = decode(word)?; }
+            Ok::<_, ()>((x, y))
+        }).map_err(|_| ())??;
+        let frame = NativeIntegerFrame {
+            x, y, source: self.site.source(), frame_words: caller_site.frame_words(),
+            parent_count: usize::try_from(caller_scratch.metadata[3]).map_err(|_| ())?,
+            resume: caller_scratch.metadata[2], reductions: stopped.reductions,
+            observed_epoch: caller_scratch.metadata[1],
+        };
+        loan.freeze_entered_native_machine_caller(
+            &self.site, caller_packet, frame, &self.continuation.request,
+            child_packet, stopped, self.receipt.status as u32,
+        ).map_err(|_| ())
+    }
+
 }
 
 // Data projections of current exported arithmetic leaves, never callable owners.
