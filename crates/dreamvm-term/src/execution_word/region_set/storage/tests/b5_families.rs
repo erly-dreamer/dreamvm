@@ -4158,3 +4158,89 @@ fn b5_original_local_fun_environment_keeps_aliases_and_retired_reads() {
     drop(source);
     assert!(probe.upgrade().is_none());
 }
+
+#[test]
+fn b5_borrowed_original_detach_keeps_provenance_and_occurrence_aliases() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (fragment, probe) = fragments.sealed_fun_with_aliased_tuple();
+    let shared = fragment.into_shared().unwrap();
+    let group = shared.publish_roots().unwrap();
+    drop(shared);
+    let value = PersistentRoot::from_fragment_group(group, 0).unwrap();
+    let ordinary = Arc::new(
+        PersistentSemanticForest::from_persistent_binding_roots(persistent_small(7), value.clone())
+            .unwrap(),
+    );
+    let binding = PersistentRoot::from_persistent_term_value(
+        value.fragment_root().unwrap().clone(),
+        std::num::NonZeroUsize::new(10),
+        Some(Arc::clone(&ordinary)),
+    );
+    let inherited = PersistentSemanticForest::from_persistent_binding_roots(
+        persistent_small(7),
+        binding.clone(),
+    )
+    .unwrap();
+    for (forest, literal) in [(&*ordinary, false), (&inherited, true)] {
+        let source = RegionSetDetachSource::Original(forest);
+        let root = source
+            .original_projection(forest.literal_root_projection(1).unwrap())
+            .unwrap();
+        let roots = [root, root];
+        let traversal = trace_region_set_detach_source(
+            capture_allocator(),
+            source,
+            roots.iter().copied(),
+            RegionSetFragmentDetachFaultSelector::default(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(traversal.nodes.len(), 2);
+        assert_eq!(source.is_literal(&traversal.nodes[0]).unwrap(), literal);
+        let detached = seal_region_set_detach_borrowed_source(
+            source,
+            &domain.lease,
+            roots.iter().copied(),
+            traversal,
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+        .unwrap();
+        assert_eq!(detached.report.copied_objects, if literal { 6 } else { 2 });
+        assert_eq!(
+            detached.report.segment_live_words,
+            if literal { 46 } else { 20 }
+        );
+        assert_eq!(detached.report.manifest_leases, 0);
+        let destination = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = destination
+            .prepare_fragment_heap_copy_transit(&domain.lease, detached.fragment)
+            .unwrap();
+        let imported = destination
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("borrowed originals install through the existing writer"));
+        assert_eq!(
+            imported.imported_allocation_words,
+            if literal { 20 } else { 7 }
+        );
+        let mut first = [ExecutionWord::nil(); 2];
+        let mut second = first;
+        imported
+            .owner
+            .project_owner_fun_environment_into(imported.exported_roots[0], &mut first)
+            .unwrap();
+        imported
+            .owner
+            .project_owner_fun_environment_into(imported.exported_roots[1], &mut second)
+            .unwrap();
+        assert_eq!(first[0] == first[1], !literal);
+        assert_eq!(first == second, !literal);
+        imported.owner.close();
+    }
+    drop(inherited);
+    drop(binding);
+    drop(ordinary);
+    drop(value);
+    assert!(probe.upgrade().is_none());
+}

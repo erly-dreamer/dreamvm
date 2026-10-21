@@ -2541,10 +2541,9 @@ fn literal_seal_fixed_work_consumer() {
                         .iter()
                         .filter(|node| {
                             !copy_literals
-                                && source
-                                    .literal_origins
-                                    .iter()
-                                    .any(|origin| origin.word == node.word)
+                                && source.literal_origins.iter().any(|origin| {
+                                    node.selection.resident_word().ok() == Some(origin.word)
+                                })
                         })
                         .count();
                     {
@@ -2560,10 +2559,11 @@ fn literal_seal_fixed_work_consumer() {
                             assert_eq!(
                                 selected.get(ordinal).copied().flatten(),
                                 (!copy_literals && traversal.nodes.len() > 1)
-                                    .then(|| source
-                                        .literal_origins
-                                        .iter()
-                                        .position(|origin| origin.word == node.word))
+                                    .then(|| source.literal_origins.iter().position(|origin| node
+                                        .selection
+                                        .resident_word()
+                                        .ok()
+                                        == Some(origin.word)))
                                     .flatten()
                             );
                         }

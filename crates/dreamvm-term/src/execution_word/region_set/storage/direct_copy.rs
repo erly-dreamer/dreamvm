@@ -711,7 +711,7 @@ impl RegionSetOwner {
                 source
                     .literal_origins
                     .iter()
-                    .any(|origin| origin.word == node.word)
+                    .any(|origin| node.selection.resident_word().ok() == Some(origin.word))
             })
         } else {
             source.literal_origins.iter().any(|origin| {
@@ -738,7 +738,9 @@ impl RegionSetOwner {
                         _ => return None,
                     };
                     let index = traversal.index.get(&coordinate)?;
-                    Some(traversal.nodes[*index].word == origin.word)
+                    Some(
+                        traversal.nodes[*index].selection.resident_word().ok() == Some(origin.word),
+                    )
                 })()
                 .unwrap_or(false)
             })
@@ -851,14 +853,24 @@ impl RegionSetOwner {
                 }
                 FragmentObjectShape::Pid => TermBuildNode::Pid {
                     identity: reader
-                        .with_term_ref(node.word, |term| term.with_pid(Clone::clone))
+                        .with_term_ref(
+                            node.selection
+                                .resident_word()
+                                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                            |term| term.with_pid(Clone::clone),
+                        )
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 },
                 FragmentObjectShape::Ref => TermBuildNode::Ref {
                     identity: reader
-                        .with_term_ref(node.word, |term| term.with_ordinary_ref(Clone::clone))
+                        .with_term_ref(
+                            node.selection
+                                .resident_word()
+                                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                            |term| term.with_ordinary_ref(Clone::clone),
+                        )
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,

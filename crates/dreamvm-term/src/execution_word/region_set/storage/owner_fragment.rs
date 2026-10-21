@@ -202,7 +202,7 @@ impl RegionSetOwner {
             .traversal
             .nodes
             .get(current.node_ordinal)
-            .map(|node| node.word)
+            .and_then(|node| node.selection.resident_word().ok())
             .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
         let placeholder = current
             .semantic_roots
@@ -248,7 +248,7 @@ impl RegionSetOwner {
                 .traversal
                 .nodes
                 .get(current.node_ordinal)
-                .map(|node| node.word)
+                .and_then(|node| node.selection.resident_word().ok())
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?];
             self.refresh_map_update_candidate_semantics_after_collection(
                 lease,

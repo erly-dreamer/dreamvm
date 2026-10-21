@@ -5417,6 +5417,21 @@ impl SharedFragmentRoot {
             })
     }
 
+    /// Test actual inherited literal provenance for a copy occurrence.
+    /// Retirement changes borrowing eligibility, not the retained shell's origin.
+    pub(super) fn is_literal_copy_root(&self, resolved: ResolvedFragmentRoot) -> bool {
+        self.fragment
+            .backing
+            .activated_module_literal_origin
+            .is_some()
+            || self
+                .fragment
+                .backing
+                .detached_module_literal_origins
+                .iter()
+                .any(|origin| origin.detached_root == resolved.root_location())
+    }
+
     /// Exact Fragment and manifest generations retained by this root.
     #[must_use]
     pub fn fragment_identity(&self) -> UniqueFragmentIdentity {

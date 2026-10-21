@@ -7240,6 +7240,8 @@ pub(super) enum PersistentLiteralProjection<'source> {
     Fragment {
         owner: usize,
         object: ResolvedFragmentRoot,
+        /// Actual PersistentTermValue role before its source is unwrapped.
+        inherited_literal: bool,
     },
     Store {
         store: usize,
@@ -8875,6 +8877,151 @@ impl PersistentSemanticForest {
         }
     }
 
+    /// Reborrow an original owner through the forest's existing identity table.
+    /// Copy traversal coordinates retain this real identity, never the table row.
+    pub(super) fn original_copy_fragment(
+        &self,
+        identity: UniqueFragmentIdentity,
+    ) -> Result<&PersistentFragmentSemanticEdge, PersistentMapRejection> {
+        let owner = *self
+            .plan
+            .fragment_edge_indices
+            .get(&identity)
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        self.fragment_edges
+            .get(owner)
+            .filter(|edge| edge.identity() == identity)
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)
+    }
+
+    pub(super) fn original_copy_fragment_identity(
+        &self,
+        owner: usize,
+    ) -> Result<UniqueFragmentIdentity, PersistentMapRejection> {
+        self.fragment_edges
+            .get(owner)
+            .map(PersistentFragmentSemanticEdge::identity)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    pub(super) fn original_copy_store(
+        &self,
+        identity: PersistentNestedStoreIdentity,
+    ) -> Result<&PersistentNestedStoreEdge, PersistentMapRejection> {
+        let store = *self
+            .plan
+            .nested_store_indices
+            .get(&identity)
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        self.nested_stores
+            .get(store)
+            .filter(|edge| edge.identity() == identity)
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)
+    }
+
+    pub(super) fn original_copy_store_identity(
+        &self,
+        store: usize,
+    ) -> Result<PersistentNestedStoreIdentity, PersistentMapRejection> {
+        self.nested_stores
+            .get(store)
+            .map(PersistentNestedStoreEdge::identity)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    pub(super) fn original_copy_fragment_field_count(
+        &self,
+        identity: UniqueFragmentIdentity,
+        object: ResolvedFragmentRoot,
+    ) -> Result<usize, PersistentMapRejection> {
+        let edge = self.original_copy_fragment(identity)?;
+        let backing = edge
+            .semantic_backing()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        if matches!(
+            object.shape(),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+        ) {
+            let owner = *self
+                .plan
+                .fragment_edge_indices
+                .get(&identity)
+                .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+            let source = self.source_for(0)?;
+            return match source.fragment_object_value(SemanticFragmentOwnerLocus(owner), object)? {
+                SemanticValue::Object(PreparedSemanticObject::Map(SemanticMapLocation::Store(
+                    store,
+                ))) => source
+                    .nested_order(store)?
+                    .len
+                    .checked_mul(2)
+                    .ok_or(PersistentMapRejection::CounterOverflow),
+                SemanticValue::Object(PreparedSemanticObject::Map(
+                    SemanticMapLocation::Fragment { owner, map },
+                )) => source
+                    .fragment_plan(owner)?
+                    .order(map)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .pair_count
+                    .checked_mul(2)
+                    .ok_or(PersistentMapRejection::CounterOverflow),
+                _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+            };
+        }
+        fragment_object_field_count(edge, backing, object)
+    }
+
+    pub(super) fn original_copy_fragment_field(
+        &self,
+        identity: UniqueFragmentIdentity,
+        object: ResolvedFragmentRoot,
+        index: usize,
+    ) -> Result<PersistentLiteralProjection<'_>, PersistentMapRejection> {
+        let owner = *self
+            .plan
+            .fragment_edge_indices
+            .get(&identity)
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        let edge = self.original_copy_fragment(identity)?;
+        let backing = edge
+            .semantic_backing()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        if matches!(
+            object.shape(),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+        ) {
+            let source = self.source_for(0)?;
+            let SemanticValue::Object(map) =
+                source.fragment_object_value(SemanticFragmentOwnerLocus(owner), object)?
+            else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            self.literal_object_field_projection(map, index)
+        } else {
+            self.literal_fragment_word_projection(
+                SemanticFragmentOwnerLocus(owner),
+                fragment_object_field(backing, object, index)?,
+            )
+        }
+    }
+
+    pub(super) fn original_copy_store_field(
+        &self,
+        identity: PersistentNestedStoreIdentity,
+        index: usize,
+    ) -> Result<PersistentLiteralProjection<'_>, PersistentMapRejection> {
+        let store = *self
+            .plan
+            .nested_store_indices
+            .get(&identity)
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        self.original_copy_store(identity)?;
+        self.literal_object_field_projection(
+            PreparedSemanticObject::Map(SemanticMapLocation::Store(store)),
+            index,
+        )
+    }
+
     pub(super) fn literal_root_projection(
         &self,
         root: usize,
@@ -8902,7 +9049,11 @@ impl PersistentSemanticForest {
             let object = fragment
                 .resolve()
                 .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-            return Ok(PersistentLiteralProjection::Fragment { owner, object });
+            return Ok(PersistentLiteralProjection::Fragment {
+                owner,
+                object,
+                inherited_literal: root.persistent_term_source().is_some(),
+            });
         }
         let edge = root
             .nested_store_edge()
@@ -8935,6 +9086,7 @@ impl PersistentSemanticForest {
                 Ok(PersistentLiteralProjection::Fragment {
                     owner: owner.0,
                     object,
+                    inherited_literal: false,
                 })
             }
             DecodedFragmentStorageWord::Small(_)
@@ -8990,10 +9142,7 @@ impl PersistentSemanticForest {
             }
             PreparedSemanticObject::Fragment { owner, object } => {
                 let backing = source.fragment_edge(owner)?.fragment_backing()?;
-                let word = *backing
-                    .object_fields(object)?
-                    .get(index)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let word = fragment_object_field(backing, object, index)?;
                 self.literal_fragment_word_projection(owner, word)
             }
         }
@@ -17683,7 +17832,7 @@ impl PersistentNestedStoreWeakEdge {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PersistentNestedStoreIdentity(usize);
 
 impl PersistentNestedStoreIdentity {

@@ -25,7 +25,7 @@ impl RegionSetDetachNode {
         if source
             .literal_origins
             .iter()
-            .any(|origin| origin.word == self.word)
+            .any(|origin| self.selection.resident_word().ok() == Some(origin.word))
         {
             return Ok(true);
         }
@@ -99,10 +99,10 @@ impl RegionSetDetachNode {
                     index: field,
                 };
                 let word = if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
-                    let DecodedExecutionWord::External(reference) = self
-                        .word
-                        .decode()
-                        .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
+                    let DecodedExecutionWord::External(reference) =
+                        self.selection.resident_word()?.decode().map_err(|error| {
+                            RegionSetFragmentDetachRejection::Word(error.into())
+                        })?
                     else {
                         return Err(invalid());
                     };
@@ -122,6 +122,9 @@ impl RegionSetDetachNode {
                 };
                 Ok((word, location))
             }
+            RegionSetDetachCoordinate::Fragment { .. } | RegionSetDetachCoordinate::Store(_) => {
+                Err(invalid())
+            }
         }
     }
 
@@ -130,7 +133,9 @@ impl RegionSetDetachNode {
     ) -> Result<(DirectSpace, usize), RegionSetFragmentDetachRejection> {
         match self.coordinate {
             RegionSetDetachCoordinate::Direct { space, index } => Ok((space, index)),
-            RegionSetDetachCoordinate::Descriptor { .. } => {
+            RegionSetDetachCoordinate::Descriptor { .. }
+            | RegionSetDetachCoordinate::Fragment { .. }
+            | RegionSetDetachCoordinate::Store(_) => {
                 Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
             }
         }
@@ -273,7 +278,9 @@ impl RegionSetFragmentDetachSession {
             visit(root);
         }
         for node in &mut self.traversal.nodes {
-            visit(&mut node.word);
+            if let Some(word) = node.selection.resident_word_mut() {
+                visit(word);
+            }
         }
         if let Some(current) = &mut self.hybrid.current {
             for root in &mut current.semantic_roots {
@@ -370,76 +377,38 @@ pub(super) fn detach_direct_plan(
     }
 }
 
-pub(super) fn encode_detached_execution_word(
-    source: &LiveB5Source<'_>,
+/// Encode one original or resident selection through the same traversal.
+/// Compound selections always use their admitted node's destination locus.
+pub(super) fn encode_detached_selection(
+    source: RegionSetDetachSource<'_, '_>,
     nodes: &[RegionSetDetachNode],
     index: &DetachMap<RegionSetDetachCoordinate, usize>,
     segment: SegmentId,
-    word: ExecutionWord,
+    selection: RegionSetDetachSelection,
     location: RelocationWordLocation,
 ) -> Result<FragmentStorageWord, RegionSetFragmentDetachRejection> {
-    match word
-        .decode()
-        .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
-    {
-        DecodedExecutionWord::Small(_)
-        | DecodedExecutionWord::Atom(_)
-        | DecodedExecutionWord::EmptyTuple
-        | DecodedExecutionWord::Nil
-        | DecodedExecutionWord::NonValue => FragmentStorageWord::from_region_set_immediate(word)
-            .map_err(RegionSetFragmentDetachRejection::Word),
-        DecodedExecutionWord::Direct(reference) => {
-            let (space, source_index, kind) = source
-                .direct_coordinate(reference, location)
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let ordinal = *index
-                .get(&RegionSetDetachCoordinate::Direct {
-                    space,
-                    index: source_index,
-                })
-                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let offset = nodes
-                .get(ordinal)
-                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-                .offset;
-            let kind = match kind {
-                DirectKind::Boxed => FragmentReferenceKind::Boxed,
-                DirectKind::Cons => FragmentReferenceKind::Cons,
-            };
-            Ok(FragmentStorageWord::from_region_set_local(
-                kind, segment, offset,
-            ))
-        }
-        DecodedExecutionWord::External(reference) => {
-            source
-                .validate_external(reference, location)
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let slot_index = usize::try_from(reference.owner_slot() - 1)
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let (slot, _, _) = source
-                .record_pointer(slot_index)
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let ordinal = *index
-                .get(&RegionSetDetachCoordinate::descriptor(
-                    slot_index,
-                    slot.generation,
-                    reference,
-                ))
-                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let offset = nodes
-                .get(ordinal)
-                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-                .offset;
-            Ok(FragmentStorageWord::from_region_set_local(
-                match reference.kind() {
-                    ExternalKind::Boxed => FragmentReferenceKind::Boxed,
-                    ExternalKind::Cons => FragmentReferenceKind::Cons,
-                },
-                segment,
-                offset,
-            ))
-        }
-    }
+    let Some(ordinal) = source.ordinal(index, selection, location)? else {
+        return match selection {
+            RegionSetDetachSelection::Resident(word) => {
+                FragmentStorageWord::from_region_set_immediate(word)
+                    .map_err(RegionSetFragmentDetachRejection::Word)
+            }
+            RegionSetDetachSelection::Immediate(word) => Ok(word),
+            _ => Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
+        };
+    };
+    let node = nodes
+        .get(ordinal)
+        .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+    Ok(FragmentStorageWord::from_region_set_local(
+        if node.shape == FragmentObjectShape::Cons {
+            FragmentReferenceKind::Cons
+        } else {
+            FragmentReferenceKind::Boxed
+        },
+        segment,
+        node.offset,
+    ))
 }
 
 pub(super) fn encode_detached_execution_word_with_occurrence(
@@ -451,8 +420,28 @@ pub(super) fn encode_detached_execution_word_with_occurrence(
     location: RelocationWordLocation,
     occurrence: Option<usize>,
 ) -> Result<FragmentStorageWord, RegionSetFragmentDetachRejection> {
+    encode_detached_selection_with_occurrence(
+        RegionSetDetachSource::Resident(source),
+        nodes,
+        index,
+        segment,
+        RegionSetDetachSelection::Resident(word),
+        location,
+        occurrence,
+    )
+}
+
+pub(super) fn encode_detached_selection_with_occurrence(
+    source: RegionSetDetachSource<'_, '_>,
+    nodes: &[RegionSetDetachNode],
+    index: &DetachMap<RegionSetDetachCoordinate, usize>,
+    segment: SegmentId,
+    selection: RegionSetDetachSelection,
+    location: RelocationWordLocation,
+    occurrence: Option<usize>,
+) -> Result<FragmentStorageWord, RegionSetFragmentDetachRejection> {
     let Some(occurrence) = occurrence else {
-        return encode_detached_execution_word(source, nodes, index, segment, word, location);
+        return encode_detached_selection(source, nodes, index, segment, selection, location);
     };
     let node = nodes
         .get(occurrence)
@@ -532,7 +521,7 @@ pub(super) fn validate_detach_binary_lease_key(
         .lease
         .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
     if key
-        != (RegionSetDetachBinaryLeaseKey {
+        != (RegionSetDetachBinaryLeaseKey::Resident {
             slot_index: lease.slot_index,
             slot_generation: lease.slot_generation,
             word_offset: 0,
@@ -742,7 +731,8 @@ pub(super) fn refresh_detach_traversal_after_collection(
     traversal.binary_carriers.clear();
     for (ordinal, node) in traversal.nodes.iter_mut().enumerate() {
         let decoded = node
-            .word
+            .selection
+            .resident_word()?
             .decode()
             .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?;
         let coordinate = match decoded {
@@ -771,7 +761,7 @@ pub(super) fn refresh_detach_traversal_after_collection(
                         ),
                         Some(lease),
                     ) => {
-                        *key = RegionSetDetachBinaryLeaseKey {
+                        *key = RegionSetDetachBinaryLeaseKey::Resident {
                             slot_index: lease.slot_index,
                             slot_generation: lease.slot_generation,
                             word_offset: 0,
@@ -1046,7 +1036,7 @@ fn detach_hybrid_start_current(
         .nodes
         .get(node_ordinal)
         .filter(|node| node.hybrid)
-        .map(|node| node.word)
+        .and_then(|node| node.selection.resident_word().ok())
         .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
     let descriptor = owner
         .map_update_hamt_descriptor(word)
@@ -1142,7 +1132,7 @@ pub(super) fn advance_detach_hybrid_materializer(
         .nodes
         .get(current.node_ordinal)
         .filter(|node| node.hybrid)
-        .map(|node| node.word)
+        .and_then(|node| node.selection.resident_word().ok())
         .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
     if let Some((need, role)) = &current.pending_need {
         return Ok(RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {

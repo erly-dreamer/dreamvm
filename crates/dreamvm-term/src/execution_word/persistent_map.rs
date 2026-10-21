@@ -371,6 +371,10 @@ impl PersistentFragmentSemanticEdge {
         self.owner.fragment_identity()
     }
 
+    pub(super) fn is_literal_copy_root(&self, resolved: ResolvedFragmentRoot) -> bool {
+        self.owner.is_literal_copy_root(resolved)
+    }
+
     pub(super) fn semantic_backing(&self) -> Result<&FragmentBackingV1, RootResolutionRejection> {
         self.owner.projection().map(|(backing, _)| backing)
     }
@@ -432,6 +436,14 @@ impl PersistentFragmentSemanticEdge {
         resolved: ResolvedFragmentRoot,
     ) -> Result<JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection> {
         self.owner.joined_local_magic_identity(resolved)
+    }
+
+    pub(super) fn clone_external_identity_for_detach(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<super::fragment_lifecycle::B5ExternalIdentityHandoff>, FragmentBuildRejection>
+    {
+        self.owner.clone_external_identity_for_portable(resolved)
     }
 
     pub(super) fn joined_external_identity_semantic(

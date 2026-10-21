@@ -1986,6 +1986,30 @@ impl FragmentBackingV1 {
         .ok_or(FragmentProjectionRejection::MalformedObject)
     }
 
+    /// Borrow the exact sealed object span for the existing detach writer.
+    /// Owning fields still pass through its original-selection encoder.
+    pub(super) fn detach_object_words(
+        &self,
+        object: ResolvedFragmentRoot,
+    ) -> Result<&[FragmentStorageWord], FragmentProjectionRejection> {
+        let segment = self.segment_for(object)?;
+        let offset = WordOffset::new(object.word_offset())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let (_, span) = segment
+            .exact_start_shape_and_span(offset)
+            .filter(|(shape, _)| *shape == object.shape())
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let start = usize::try_from(offset.get())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let end = start
+            .checked_add(span)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        segment
+            .words
+            .get(start..end)
+            .ok_or(FragmentProjectionRejection::MalformedObject)
+    }
+
     pub(super) fn object_fields(
         &self,
         resolved: ResolvedFragmentRoot,

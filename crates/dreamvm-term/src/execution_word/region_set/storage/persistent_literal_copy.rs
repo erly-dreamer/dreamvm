@@ -106,46 +106,6 @@ struct Occurrence {
     destination: Destination,
 }
 
-fn ordinal(
-    source: &LiveB5Source<'_>,
-    index: &DetachMap<RegionSetDetachCoordinate, usize>,
-    word: ExecutionWord,
-) -> Result<Option<usize>, RegionSetFragmentDetachRejection> {
-    let coordinate = match word
-        .decode()
-        .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
-    {
-        DecodedExecutionWord::Small(_)
-        | DecodedExecutionWord::Atom(_)
-        | DecodedExecutionWord::EmptyTuple
-        | DecodedExecutionWord::Nil => return Ok(None),
-        DecodedExecutionWord::NonValue => {
-            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-        }
-        DecodedExecutionWord::Direct(reference) => {
-            let (space, index, _) = source
-                .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            RegionSetDetachCoordinate::Direct { space, index }
-        }
-        DecodedExecutionWord::External(reference) => {
-            source
-                .validate_external(reference, RelocationWordLocation::Root(0))
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let slot_index = (reference.owner_slot() - 1) as usize;
-            let (slot, _, _) = source
-                .record_pointer(slot_index)
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference)
-        }
-    };
-    index
-        .get(&coordinate)
-        .copied()
-        .map(Some)
-        .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
-}
-
 fn set_destination(
     bindings: &mut PersistentLiteralBindings,
     destination: Destination,
@@ -186,18 +146,19 @@ fn reset_manifest(
 /// OTP copy_literals preserves runtime sharing, but blunt-copies each literal
 /// edge and every object below it (copy.c copy_shared_calculate/copy_perform).
 /// Stage that distinction in the original traversal before its leaf writer.
-pub(super) fn prepare(
-    source: &LiveB5Source<'_>,
-    roots: &[ExecutionWord],
+pub(super) fn prepare_source(
+    source: RegionSetDetachSource<'_, '_>,
+    roots: impl ExactSizeIterator<Item = RegionSetDetachSelection>,
     traversal: &mut RegionSetDetachTraversal,
     faults: RegionSetFragmentDetachFaultSelector,
 ) -> Result<Option<PersistentLiteralBindings>, RegionSetFragmentDetachRejection> {
+    let root_count = roots.len();
     if !traversal.copy_literals {
         return Ok(None);
     }
     let mut has_literal = false;
     for node in &traversal.nodes {
-        has_literal |= node.is_literal(source)?;
+        has_literal |= source.is_literal(node)?;
     }
     if !has_literal {
         return Ok(None);
@@ -228,11 +189,11 @@ pub(super) fn prepare(
             RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
         )?;
         for field in 0..fields {
-            let (word, _) = node.field_word(source, field)?;
-            original_children.push(ordinal(source, &traversal.index, word)?);
+            let (selection, location) = source.field(node, field)?;
+            original_children.push(source.ordinal(&traversal.index, selection, location)?);
         }
         ranges.push(start..original_children.len());
-        literals.push(node.is_literal(source)?);
+        literals.push(source.is_literal(node)?);
     }
 
     // Memoized flat extents reject compact DAG overflow before expanded arrays
@@ -307,13 +268,14 @@ pub(super) fn prepare(
     // inline key/value roles separately and restores their original positions.
     reserve_detach_vec(
         &mut original_roots,
-        roots.len(),
+        root_count,
         faults,
         RegionSetFragmentDetachFaultPoint::RootBackingAllocation,
     )?;
     for root in roots {
         original_roots.push(
-            ordinal(source, &traversal.index, *root)?
+            source
+                .ordinal(&traversal.index, root, RelocationWordLocation::Root(0))?
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
         );
     }
@@ -328,7 +290,7 @@ pub(super) fn prepare(
     let mut pending = BuildVec::new_in(allocator.clone());
     reserve_detach_vec(
         &mut pending,
-        original_roots.len(),
+        original_root_count,
         faults,
         RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
     )?;
@@ -382,17 +344,17 @@ pub(super) fn prepare(
     )?;
     reserve_detach_vec(
         &mut bindings.roots,
-        roots.len(),
+        root_count,
         faults,
         RegionSetFragmentDetachFaultPoint::RootBackingAllocation,
     )?;
-    bindings.roots.resize(roots.len(), usize::MAX);
+    bindings.roots.resize(root_count, usize::MAX);
     let mut work = BuildVec::new_in(allocator.clone());
     reserve_detach_vec(
         &mut work,
         total
             .fields
-            .checked_add(roots.len())
+            .checked_add(root_count)
             .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
         faults,
         RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
