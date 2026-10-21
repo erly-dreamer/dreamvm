@@ -212,6 +212,19 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                     _ => {}
                 }
             }
+            while scheduler.has_runnable_work() {
+                assert!(Instant::now() < deadline, "ETS setup quiescence deadline");
+                match scheduler.run_one() {
+                    crate::RunResult::Exception(pid, failure) => {
+                        panic!("ETS setup {pid:?}: {failure:?}")
+                    }
+                    crate::RunResult::Drained => scheduler.park_for_io_public(1),
+                    _ => {}
+                }
+            }
+            let owner_reductions_before = scheduler
+                .test_with_resident(&owner, |process| process.reductions)
+                .expect("waiting ETS owner remains alive");
             let entry = scheduler
                 .prepare_selected_direct_entry(
                     scheduler
@@ -246,7 +259,26 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
             let deadline = Instant::now() + Duration::from_secs(60);
             let result = loop {
                 assert!(Instant::now() < deadline, "ETS member receipt deadline");
-                match scheduler.run_one() {
+                let before_step = scheduler
+                    .env
+                    .vm_registries
+                    .runtime_metrics
+                    .reductions_total();
+                let step = scheduler.run_one();
+                let after_step = scheduler
+                    .env
+                    .vm_registries
+                    .runtime_metrics
+                    .reductions_total();
+                if !matches!(&step, crate::RunResult::Yielded(pid) if pid == &caller)
+                    && after_step != before_step
+                {
+                    eprintln!(
+                        "noncaller runtime debit {} -> {} at {step:?}",
+                        before_step, after_step
+                    );
+                }
+                match step {
                     crate::RunResult::Yielded(pid) if pid == caller => {
                         let at_member = scheduler
                             .kernel
@@ -275,6 +307,9 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                         let process_reductions = scheduler
                             .test_with_resident(&caller, |process| process.reductions)
                             .expect("yielded process remains resident");
+                        let owner_reductions = scheduler
+                            .test_with_resident(&owner, |process| process.reductions)
+                            .expect("waiting ETS owner remains alive");
                         let runtime_now = scheduler
                             .env
                             .vm_registries
@@ -283,8 +318,9 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                         let runtime_reductions = runtime_now - runtime_before;
                         assert_eq!(
                             runtime_reductions,
-                            process_reductions - caller_reductions_before,
-                            "owner reached Waiting before baselines; caller initial={caller_reductions_before}, current={process_reductions}; runtime initial={runtime_before}, current={runtime_now}"
+                            (process_reductions - caller_reductions_before)
+                                + (owner_reductions - owner_reductions_before),
+                            "owner reached Waiting and setup quiesced before baselines; caller initial={caller_reductions_before}, current={process_reductions}; owner initial={owner_reductions_before}, current={owner_reductions}; runtime initial={runtime_before}, current={runtime_now}"
                         );
                         assert_eq!(
                             scheduler.kernel.gc_accounting.totals().0,
