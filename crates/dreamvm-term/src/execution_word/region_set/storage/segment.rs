@@ -15,12 +15,10 @@
 use super::*;
 use crate::execution_word::term_domain::DomainPin;
 
-/// Private: the allocation layout, descriptor copy and direct layout.
+/// Private: committed scalar geometry qualified under the original owner.
 #[derive(Clone, Copy)]
 pub(super) struct SegmentGeometry {
-    pub(super) allocation: Layout,
     pub(super) descriptor: CanonicalDescriptor,
-    pub(super) direct: DirectLayout,
 }
 
 /// Storage a segment keeps beside its owner: the qualified geometry and a

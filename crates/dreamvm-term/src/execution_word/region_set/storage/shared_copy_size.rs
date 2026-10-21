@@ -67,12 +67,12 @@ fn collect_literal_coords(
             .record_pointer(index)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         if plan.kind == DescriptorRecordKind::ResidentBinaryLease {
-            let desc = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+            let desc = record.binary_lease();
             if desc.borrowed_immutable {
                 literal_coords.insert(SharedSizeLocus::BinRef(desc.owner.root_identity()));
             }
         } else if plan.kind == DescriptorRecordKind::ResidentFun {
-            let desc = unsafe { &*record.cast::<ResidentFunDescriptor>().as_ptr() };
+            let desc = record.fun();
             if desc.kind == FunKind::External {
                 let slot_num = NonZeroU32::new(
                     u32::try_from(index + 1)
@@ -284,9 +284,7 @@ fn traverse(
                         match plan.kind {
                             DescriptorRecordKind::ResidentBigInt => {
                                 if count_words {
-                                    let integer = unsafe {
-                                        &*record.cast::<ResidentBigIntDescriptor>().as_ptr()
-                                    };
+                                    let integer = record.big_int();
                                     let bigint_words = u64::try_from(integer.limbs.len())
                                         .ok()
                                         .and_then(|w| w.checked_add(1))
@@ -305,9 +303,7 @@ fn traverse(
                             }
                             DescriptorRecordKind::ResidentRef => {
                                 if count_words {
-                                    let desc = unsafe {
-                                        &*record.cast::<ResidentRefDescriptor>().as_ptr()
-                                    };
+                                    let desc = record.reference();
                                     let ref_words = desc.identity.beam_heap_words();
                                     *total_words = total_words
                                         .checked_add(ref_words)
@@ -316,9 +312,7 @@ fn traverse(
                             }
                             DescriptorRecordKind::ResidentPort => {
                                 if count_words {
-                                    let desc = unsafe {
-                                        &*record.cast::<ResidentPortDescriptor>().as_ptr()
-                                    };
+                                    let desc = record.port();
                                     let port_words = desc.identity.beam_heap_words();
                                     *total_words = total_words
                                         .checked_add(port_words)
@@ -327,9 +321,7 @@ fn traverse(
                             }
                             DescriptorRecordKind::ResidentPid => {
                                 if count_words {
-                                    let desc = unsafe {
-                                        &*record.cast::<ResidentPidDescriptor>().as_ptr()
-                                    };
+                                    let desc = record.pid();
                                     let pid_words = desc.identity.beam_heap_words();
                                     *total_words = total_words
                                         .checked_add(pid_words)
@@ -346,7 +338,7 @@ fn traverse(
                             }
                             DescriptorRecordKind::ResidentFun => {
                                 let desc =
-                                    unsafe { &*record.cast::<ResidentFunDescriptor>().as_ptr() };
+                                    record.fun();
                                 if desc.kind == FunKind::External {
                                     continue;
                                 }
@@ -364,9 +356,7 @@ fn traverse(
                                 }
                             }
                             DescriptorRecordKind::ResidentNativeRecord => {
-                                let desc = unsafe {
-                                    &*record.cast::<ResidentNativeRecordDescriptor>().as_ptr()
-                                };
+                                let desc = record.native_record();
                                 if count_words {
                                     let rec_words = u64::try_from(desc.children.len())
                                         .ok()
@@ -381,15 +371,11 @@ fn traverse(
                                 }
                             }
                             DescriptorRecordKind::ResidentMatchContext => {
-                                let desc = unsafe {
-                                    &*record.cast::<ResidentMatchContextDescriptor>().as_ptr()
-                                };
+                                let desc = record.match_context();
                                 work_stack.push(Work::Word(desc.source));
                             }
                             DescriptorRecordKind::ResidentFlatMap => {
-                                let desc = unsafe {
-                                    &*record.cast::<ResidentFlatMapDescriptor>().as_ptr()
-                                };
+                                let desc = record.flat_map();
                                 let pair_count = desc.pair_count;
                                 if pair_count == 0 {
                                     if count_words {
@@ -440,7 +426,7 @@ fn traverse(
                                 }
                             }
                             DescriptorRecordKind::HamtMap => {
-                                let desc = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
+                                let desc = record.hamt();
                                 traverse_hamt_map(
                                     source,
                                     one_based_slot,

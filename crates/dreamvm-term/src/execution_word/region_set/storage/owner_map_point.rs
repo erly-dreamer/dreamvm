@@ -1335,14 +1335,14 @@ impl RegionSetOwner {
                     }),
                 )
             };
-            if record_layout.pad_to_align().size() <= source.allocation.size() {
+            if record_layout.pad_to_align().size() <= source.core.requested_bytes() {
                 for plan in [Some(result_plan), origin_plan].into_iter().flatten() {
                     PackedDescriptorRecordLocator::new(plan.kind, plan.offset)
                         .map_err(map_map_update_point_build_rejection)?;
                     validate_record_extent(
                         plan.offset,
                         plan.kind.layout(),
-                        source.allocation.size(),
+                        source.core.requested_bytes(),
                     )
                     .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
                 }
@@ -1447,7 +1447,7 @@ impl RegionSetOwner {
             record_reserve_bytes,
         )
         .map_err(map_map_update_point_build_rejection)?;
-        let (mut draft, destination) = begin_stopped_replacement(
+        let mut draft = begin_stopped_replacement(
             Some(lease),
             &source,
             Some(descriptor_layout),
@@ -1461,7 +1461,6 @@ impl RegionSetOwner {
         initialize_relocated_direct_space(
             &mut draft,
             &source,
-            &destination,
             DirectSpace::Young,
             descriptor_layout.young_capacity,
             faults,
@@ -1472,7 +1471,6 @@ impl RegionSetOwner {
         initialize_relocated_direct_space(
             &mut draft,
             &source,
-            &destination,
             DirectSpace::Old,
             descriptor_layout.old_capacity,
             faults,
@@ -1484,7 +1482,6 @@ impl RegionSetOwner {
             existing_roots,
             &source,
             draft.base(),
-            &destination,
             faults,
             &mut work,
         )
@@ -1500,7 +1497,6 @@ impl RegionSetOwner {
         initialize_relocated_descriptors(
             &mut draft,
             &source,
-            &destination,
             None,
             faults,
             &mut work,
@@ -1519,7 +1515,7 @@ impl RegionSetOwner {
         }
         // the private draft reserves this exact next Hamt record and
         // the initialized prefix excludes it.
-        write_hamt_descriptor_record(draft.base(), draft.layout, result_plan, replacement)
+        write_hamt_descriptor_record(draft.core_mut(), result_plan, replacement)
             .expect("the private draft reserves the checked HAMT extent");
         draft.descriptor_records_initialized += 1;
         initialize_relocated_descriptor_slot(
@@ -1712,7 +1708,7 @@ impl RegionSetOwner {
             let (record_layout, offset) = record_layout
                 .extend(DescriptorRecordKind::ResidentFlatMap.layout())
                 .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-            if record_layout.pad_to_align().size() <= source.allocation.size() {
+            if record_layout.pad_to_align().size() <= source.core.requested_bytes() {
                 let result_plan = DescriptorRecordPlan {
                     kind: DescriptorRecordKind::ResidentFlatMap,
                     offset,
@@ -1723,7 +1719,7 @@ impl RegionSetOwner {
                 validate_record_extent(
                     result_plan.offset,
                     result_plan.kind.layout(),
-                    source.allocation.size(),
+                    source.core.requested_bytes(),
                 )
                 .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
                 let identity = self
@@ -1821,7 +1817,7 @@ impl RegionSetOwner {
                 return Ok(PreparedRegionSetMapUpdatePoint::FlatAppend {
                     tail: PreparedTermBuildTail {
                         placement: HeapObjectPlacement::Heap,
-                        base: source.base,
+                        base: source.core,
                         allocation: source.allocation,
                         direct: source.direct,
                         descriptor: source.descriptor,
@@ -1876,7 +1872,7 @@ impl RegionSetOwner {
             reserve,
         )
         .map_err(map_map_update_point_build_rejection)?;
-        let (mut draft, destination) = begin_stopped_replacement(
+        let mut draft = begin_stopped_replacement(
             Some(lease),
             &source,
             Some(descriptor_layout),
@@ -1890,7 +1886,6 @@ impl RegionSetOwner {
         initialize_relocated_direct_space(
             &mut draft,
             &source,
-            &destination,
             DirectSpace::Young,
             descriptor_layout.young_capacity,
             faults,
@@ -1901,7 +1896,6 @@ impl RegionSetOwner {
         initialize_relocated_direct_space(
             &mut draft,
             &source,
-            &destination,
             DirectSpace::Old,
             descriptor_layout.old_capacity,
             faults,
@@ -1913,7 +1907,6 @@ impl RegionSetOwner {
             existing_roots,
             &source,
             draft.base(),
-            &destination,
             faults,
             &mut work,
         )
@@ -1921,7 +1914,6 @@ impl RegionSetOwner {
         initialize_relocated_descriptors(
             &mut draft,
             &source,
-            &destination,
             None,
             faults,
             &mut work,
@@ -1953,7 +1945,7 @@ impl RegionSetOwner {
                 index: source_index,
             };
             let rewritten = source
-                .rewrite_execution_word(word, location, draft_base, &destination, work)
+                .rewrite_execution_word(word, location, draft_base, work)
                 .map_err(map_map_update_point_relocation_rejection)?;
             work.interior_words_rewritten = work
                 .interior_words_rewritten
@@ -2296,7 +2288,7 @@ impl RegionSetOwner {
                 layout = next;
                 plans.push(DescriptorRecordPlan { kind, offset });
             }
-            if layout.pad_to_align().size() <= source.allocation.size() {
+            if layout.pad_to_align().size() <= source.core.requested_bytes() {
                 let identity = self
                     .root_scan_identity(lease)
                     .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
@@ -2354,7 +2346,7 @@ impl RegionSetOwner {
                     validate_record_extent(
                         plan.offset,
                         plan.kind.layout(),
-                        source.allocation.size(),
+                        source.core.requested_bytes(),
                     )
                     .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
                     let locator = PackedDescriptorRecordLocator::new(plan.kind, plan.offset)
@@ -2398,7 +2390,7 @@ impl RegionSetOwner {
                 return Ok(PreparedRegionSetMapUpdatePoint::FlatAppend {
                     tail: PreparedTermBuildTail {
                         placement: HeapObjectPlacement::Heap,
-                        base: source.base,
+                        base: source.core,
                         allocation: source.allocation,
                         direct: source.direct,
                         descriptor: source.descriptor,
@@ -2457,7 +2449,7 @@ impl RegionSetOwner {
             reserve,
         )
         .map_err(map_map_update_point_build_rejection)?;
-        let (mut draft, destination) = begin_stopped_replacement(
+        let mut draft = begin_stopped_replacement(
             Some(lease),
             &source,
             Some(descriptor_layout),
@@ -2471,7 +2463,6 @@ impl RegionSetOwner {
         initialize_relocated_direct_space(
             &mut draft,
             &source,
-            &destination,
             DirectSpace::Young,
             descriptor_layout.young_capacity,
             faults,
@@ -2482,7 +2473,6 @@ impl RegionSetOwner {
         initialize_relocated_direct_space(
             &mut draft,
             &source,
-            &destination,
             DirectSpace::Old,
             descriptor_layout.old_capacity,
             faults,
@@ -2494,7 +2484,6 @@ impl RegionSetOwner {
             existing_roots,
             &source,
             draft.base(),
-            &destination,
             faults,
             &mut work,
         )
@@ -2502,7 +2491,6 @@ impl RegionSetOwner {
         initialize_relocated_descriptors(
             &mut draft,
             &source,
-            &destination,
             None,
             faults,
             &mut work,
@@ -2522,7 +2510,7 @@ impl RegionSetOwner {
         }
         // the prepared result record is the exact next uninitialized
         // descriptor slot in the private draft.
-        write_hamt_descriptor_record(draft.base(), draft.layout, result_plan, replacement)
+        write_hamt_descriptor_record(draft.core_mut(), result_plan, replacement)
             .expect("the private draft reserves the checked HAMT extent");
         draft.descriptor_records_initialized += 1;
         initialize_relocated_descriptor_slot(
@@ -2551,7 +2539,7 @@ impl RegionSetOwner {
                 index: source_index,
             };
             let rewritten = source
-                .rewrite_execution_word(word, location, draft_base, &destination, work)
+                .rewrite_execution_word(word, location, draft_base, work)
                 .map_err(map_map_update_point_relocation_rejection)?;
             work.interior_words_rewritten = work
                 .interior_words_rewritten

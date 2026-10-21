@@ -113,7 +113,7 @@ fn binary_snapshot(owner: &RegionSetOwner, root: ExecutionWord) -> BinarySnapsho
         Some(lease) => {
             let (_, plan, record) = source.record_pointer(lease.slot_index).unwrap();
             assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
-            let descriptor = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+            let descriptor = record.binary_lease();
             let bit_start = window.bit_start.unwrap();
             BinarySnapshot {
                 kind: header.kind(),

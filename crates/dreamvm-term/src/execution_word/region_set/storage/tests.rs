@@ -4365,7 +4365,7 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
             let (_, _, record) = source.record_pointer(index).unwrap();
             // SAFETY: the checked record reference names this exact live
             // private descriptor kind in the stopped test owner.
-            let descriptor = unsafe { &*record.cast::<ResidentMapOriginDescriptor>().as_ptr() };
+            let descriptor = record.map_origin();
             descriptors.push(DescriptorProjectionState::MapOrigin {
                 reference,
                 children: Box::new(descriptor.children),
@@ -4444,8 +4444,8 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
         });
     }
     OwnerProjectionState {
-        base_address: source.base.as_ptr().addr(),
-        requested_bytes: source.allocation.size(),
+        base_address: source.core.as_ptr().addr(),
+        requested_bytes: source.core.requested_bytes(),
         identity: owner.owner_identity().unwrap(),
         descriptor: source.descriptor,
         direct_words: direct_words.into_boxed_slice(),
@@ -5807,7 +5807,7 @@ fn built_binary_snapshot(owner: &RegionSetOwner, root: ExecutionWord) -> (Vec<u8
         Some(lease) => {
             let (_, plan, record) = source.record_pointer(lease.slot_index).unwrap();
             assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
-            let descriptor = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+            let descriptor = record.binary_lease();
             (descriptor.owner.accessible_bytes().to_vec(), true)
         }
     }
@@ -5850,7 +5850,7 @@ fn built_bitstring_snapshot(
         Some(lease) => {
             let (_, plan, record) = source.record_pointer(lease.slot_index).unwrap();
             assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
-            let descriptor = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+            let descriptor = record.binary_lease();
             (descriptor.owner.accessible_bytes().to_vec(), true)
         }
     };
@@ -5910,7 +5910,7 @@ fn active_writable_state(
     let lease = window.lease.expect("the writable fixture stays leased");
     let (_, plan, record) = source.record_pointer(lease.slot_index).unwrap();
     assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
-    let descriptor = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+    let descriptor = record.binary_lease();
     (
         window.active_writable_epoch,
         descriptor.writable_epoch,
@@ -7822,7 +7822,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             assert_eq!(plan.kind, DescriptorRecordKind::HamtMap);
             // SAFETY: the original checked record selects this exact initialized
             // HAMT descriptor under the immutable source loan.
-            let map = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
+            let map = record.hamt();
             assert_eq!(
                 map.store.len(),
                 0,

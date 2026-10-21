@@ -245,7 +245,7 @@ impl<'source> LiveRegionSemanticSource<'source> {
             .owner
             .live_base_and_layout()
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-        if self.source.base != base {
+        if self.source.core != base {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
         self.source

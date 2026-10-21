@@ -895,7 +895,7 @@ impl RegionSetOwner {
                 DirectStartShape::Vacant
             );
             let pointer =
-                destination_direct_pointer(source.base, &source.direct, DirectSpace::Young, index)
+                destination_direct_pointer(source.core, DirectSpace::Young, index)
                     .expect("reserved snapshot cons pointer belongs to the live owner");
             ExecutionWord::direct(pointer, DirectKind::Cons)
                 .expect("reserved snapshot cons pointer remains encodable");
@@ -1102,7 +1102,7 @@ impl RegionSetOwner {
             // Preserve the exact extent when neither side appends typed
             // records. A header-only owner's virtual direct layout is larger
             // than its allocation; no record pointer is needed for this tail.
-            source.allocation.size()
+            source.core.requested_bytes()
         } else {
             let source_record_end = if source.descriptor.cold_len == 0 {
                 source.direct.through_cold_slots.size()
@@ -1175,7 +1175,7 @@ impl RegionSetOwner {
                 record_count += 1;
             }
         }
-        if layout.pad_to_align().size() > source.allocation.size() {
+        if layout.pad_to_align().size() > source.core.requested_bytes() {
             return Ok(None);
         }
         if record_count != plan.cold_descriptors || plan.direct_starts.len() != plan.direct_words {
@@ -1459,8 +1459,7 @@ impl RegionSetOwner {
                             imported_roots,
                             *value,
                             source,
-                            source.base,
-                            &source.direct,
+                            source.core,
                             descriptor.young_len,
                             descriptor.cold_len,
                             RelocationWordLocation::Direct {
@@ -1499,8 +1498,7 @@ impl RegionSetOwner {
                             imported_roots,
                             *value,
                             source,
-                            source.base,
-                            &source.direct,
+                            source.core,
                             descriptor.young_len,
                             descriptor.cold_len,
                             RelocationWordLocation::Direct {
@@ -1549,8 +1547,7 @@ impl RegionSetOwner {
                             imported_roots,
                             value,
                             source,
-                            source.base,
-                            &source.direct,
+                            source.core,
                             descriptor.young_len,
                             descriptor.cold_len,
                             RelocationWordLocation::DescriptorChild {
@@ -1614,8 +1611,7 @@ impl RegionSetOwner {
                             imported_roots,
                             field,
                             source,
-                            source.base,
-                            &source.direct,
+                            source.core,
                             descriptor.young_len,
                             descriptor.cold_len,
                             RelocationWordLocation::DescriptorChild {
@@ -1676,8 +1672,7 @@ impl RegionSetOwner {
                             imported_roots,
                             value,
                             source,
-                            source.base,
-                            &source.direct,
+                            source.core,
                             descriptor.young_len,
                             descriptor.cold_len,
                             RelocationWordLocation::DescriptorChild {
@@ -1723,8 +1718,7 @@ impl RegionSetOwner {
                         *value,
                         expected.as_ref(),
                         source,
-                        source.base,
-                        &source.direct,
+                        source.core,
                         descriptor.young_len,
                         descriptor.cold_len,
                         RelocationWordLocation::Root(roots.len()),
@@ -1754,7 +1748,7 @@ impl RegionSetOwner {
                 validate_record_extent(
                     typed_plan.offset,
                     typed_plan.kind.layout(),
-                    source.allocation.size(),
+                    source.core.requested_bytes(),
                 )
                 .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                 let slot = ColdDescriptorSlot {
@@ -1783,8 +1777,7 @@ impl RegionSetOwner {
             imported_roots,
             plan.root,
             source,
-            source.base,
-            &source.direct,
+            source.core,
             descriptor.young_len,
             descriptor.cold_len,
             RelocationWordLocation::Root(roots.len()),
@@ -1794,8 +1787,7 @@ impl RegionSetOwner {
             plan,
             roots,
             source,
-            source.base,
-            &source.direct,
+            source.core,
             descriptor.young_len,
             descriptor.cold_len,
             &mut work,
@@ -1806,7 +1798,7 @@ impl RegionSetOwner {
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         Ok(Some(PreparedTermBuildTailStage {
             placement: HeapObjectPlacement::Heap,
-            base: source.base,
+            base: source.core,
             allocation: source.allocation,
             direct: source.direct,
             descriptor,
@@ -1957,23 +1949,17 @@ impl RegionSetOwner {
                 return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
             }
         }
-        let pointer = destination_direct_pointer(
-            source.base,
-            &source.direct,
-            DirectSpace::Young,
-            descriptor.young_len,
-        )
+        let pointer = destination_direct_pointer(source.core, DirectSpace::Young, descriptor.young_len)
         .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
         let result = ExecutionWord::direct(pointer, DirectKind::Boxed)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         Ok(Some(PreparedSingleTupleTail {
             placement: HeapObjectPlacement::Heap,
-            base: source.base,
-            allocation: source.allocation,
-            direct: source.direct,
+            publication: source.marker().pin_receipt(),
             descriptor,
             end,
             result,
+
         }))
     }
 
@@ -1983,19 +1969,36 @@ impl RegionSetOwner {
         initialized: Words,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> RegionSetTermBuildCommit {
-        let words = initialized.as_ref().len();
-        self.commit_prepared_term_tail(PreparedTermBuildTail {
-            placement: stage.placement,
-            base: stage.base,
-            allocation: stage.allocation,
-            direct: stage.direct,
-            descriptor: stage.descriptor,
-            young_end: stage.end,
-            cold_end: stage.descriptor.cold_len,
-            words: initialized,
-            starts: PreparedTermTailStarts::Tuple(words),
-            records: BuildVec::new_in(capture_allocator()),
-        });
+        let initialized = initialized.as_ref();
+        let words = initialized.len();
+        let core = self.core.as_mut().expect("a staged tuple retains its owner");
+        assert!(
+            core.marker.same_domain(&stage.publication)
+                && core.marker.generation() == stage.publication.generation()
+                && core.marker.epoch() == stage.publication.epoch(),
+            "a staged tuple joins its original publication"
+        );
+        assert_eq!(core.descriptor, stage.descriptor);
+        assert_eq!(words, stage.end - stage.descriptor.young_len);
+        assert!(stage.end <= core.descriptor.young_capacity);
+        core.validate_geometry().expect("a staged tuple retains its admitted buffers");
+        core.young.words[stage.descriptor.young_len..stage.end].copy_from_slice(initialized);
+        for index in stage.descriptor.young_len..stage.end {
+            let shape = if index == stage.descriptor.young_len {
+                DirectStartShape::Boxed
+            } else {
+                DirectStartShape::Interior
+            };
+            core.young.set_start(
+                index, DirectStartMetadata::allocated(shape, stage.placement),
+            ).expect("a staged tuple retains its admitted starts");
+        }
+        core.descriptor = CanonicalDescriptor {
+            young_len: stage.end,
+            young_fragment_words: stage.descriptor.young_fragment_words
+                + if stage.placement == HeapObjectPlacement::Fragment { words } else { 0 },
+            ..stage.descriptor
+        };
         RegionSetTermBuildCommit {
             cohort_outputs: None,
             rewritten_existing_roots: None,
@@ -2128,11 +2131,11 @@ impl RegionSetOwner {
         let (layout, offset) = layout
             .extend(kind.layout())
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        if layout.pad_to_align().size() > source.allocation.size() {
+        if layout.pad_to_align().size() > source.core.requested_bytes() {
             return Ok(None);
         }
         let record_plan = DescriptorRecordPlan { kind, offset };
-        validate_record_extent(offset, kind.layout(), source.allocation.size())
+        validate_record_extent(offset, kind.layout(), source.core.requested_bytes())
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         let slot = ColdDescriptorSlot {
             generation: DescriptorSlotGeneration::INITIAL,
@@ -2185,7 +2188,7 @@ impl RegionSetOwner {
         Ok(Some((
             PreparedTermBuildTail {
                 placement: HeapObjectPlacement::Heap,
-                base: source.base,
+                base: source.core,
                 allocation: source.allocation,
                 direct: source.direct,
                 descriptor,
@@ -2716,12 +2719,7 @@ impl RegionSetOwner {
             PreparedTermBuildValue::ExistingRoot(index) => Ok(roots[index]),
             PreparedTermBuildValue::Inline(word) => Ok(word),
             PreparedTermBuildValue::Node(index) => {
-                let pointer = destination_direct_pointer(
-                    source.base,
-                    &source.direct,
-                    DirectSpace::Young,
-                    source.descriptor.young_len + index * 2,
-                )
+                let pointer = destination_direct_pointer(source.core, DirectSpace::Young, source.descriptor.young_len + index * 2)
                 .map_err(|rejection| {
                     map_term_build_relocation_rejection(B5RelocationRejection::from(rejection))
                 })?;

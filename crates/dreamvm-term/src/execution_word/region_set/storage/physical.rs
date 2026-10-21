@@ -9,108 +9,98 @@
 
 use super::*;
 
-/// The existing resident payload variants and HAMT's existing special input
-/// share one physical record authority. A record's kind is derived here,
-/// rather than stored in a second tag next to its payload.
-pub(super) enum ColdRecord {
-    Resident(ResidentDescriptorInput),
-    Hamt(HamtDescriptor),
-}
+/// The original resident variants also receive HAMT's separately prepared
+/// input. One enum owns each published payload and derives its kind.
+pub(super) type ColdRecord = ResidentDescriptorInput;
 
 impl ColdRecord {
-    pub(super) fn kind(&self) -> DescriptorRecordKind {
-        match self {
-            Self::Resident(record) => record.kind(),
-            Self::Hamt(_) => DescriptorRecordKind::HamtMap,
-        }
-    }
     pub(super) fn big_int(&self) -> &ResidentBigIntDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::BigInt(record)) => record,
+            Self::BigInt(record) => record,
             _ => panic!("a qualified record retains its BigInt kind"),
         }
     }
 
     pub(super) fn float(&self) -> &ResidentFloatDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::Float(record)) => record,
+            Self::Float(record) => record,
             _ => panic!("a qualified record retains its Float kind"),
         }
     }
 
     pub(super) fn reference(&self) -> &ResidentRefDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::Ref(record)) => record,
+            Self::Ref(record) => record,
             _ => panic!("a qualified record retains its Ref kind"),
         }
     }
 
     pub(super) fn magic_ref(&self) -> &ResidentMagicRefDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::MagicRef(record)) => record.get(),
+            Self::MagicRef(record) => record.get(),
             _ => panic!("a qualified record retains its MagicRef kind"),
         }
     }
 
     pub(super) fn fun(&self) -> &ResidentFunDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::Fun(record)) => record,
+            Self::Fun(record) => record,
             _ => panic!("a qualified record retains its Fun kind"),
         }
     }
 
     pub(super) fn port(&self) -> &ResidentPortDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::Port(record)) => record,
+            Self::Port(record) => record,
             _ => panic!("a qualified record retains its Port kind"),
         }
     }
 
     pub(super) fn resource(&self) -> &ResidentResourceDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::Resource(record)) => record.get(),
+            Self::Resource(record) => record.get(),
             _ => panic!("a qualified record retains its Resource kind"),
         }
     }
 
     pub(super) fn pid(&self) -> &ResidentPidDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::Pid(record)) => record,
+            Self::Pid(record) => record,
             _ => panic!("a qualified record retains its Pid kind"),
         }
     }
 
     pub(super) fn flat_map(&self) -> &ResidentFlatMapDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::FlatMap(record)) => record,
+            Self::FlatMap(record) => record,
             _ => panic!("a qualified record retains its FlatMap kind"),
         }
     }
 
     pub(super) fn map_origin(&self) -> &ResidentMapOriginDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::MapOrigin(record)) => record,
+            Self::MapOrigin(record) => record,
             _ => panic!("a qualified record retains its MapOrigin kind"),
         }
     }
 
     pub(super) fn binary_lease(&self) -> &ResidentBinaryLeaseDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::BinaryLease(record)) => record,
+            Self::BinaryLease(record) => record,
             _ => panic!("a qualified record retains its BinaryLease kind"),
         }
     }
 
     pub(super) fn match_context(&self) -> &ResidentMatchContextDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::MatchContext(record)) => record,
+            Self::MatchContext(record) => record,
             _ => panic!("a qualified record retains its MatchContext kind"),
         }
     }
 
     pub(super) fn native_record(&self) -> &ResidentNativeRecordDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::NativeRecord(record)) => record,
+            Self::NativeRecord(record) => record,
             _ => panic!("a qualified record retains its NativeRecord kind"),
         }
     }
@@ -124,42 +114,42 @@ impl ColdRecord {
 
     pub(super) fn fun_mut(&mut self) -> &mut ResidentFunDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::Fun(record)) => record,
+            Self::Fun(record) => record,
             _ => panic!("a qualified record retains its Fun kind"),
         }
     }
 
     pub(super) fn flat_map_mut(&mut self) -> &mut ResidentFlatMapDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::FlatMap(record)) => record,
+            Self::FlatMap(record) => record,
             _ => panic!("a qualified record retains its FlatMap kind"),
         }
     }
 
     pub(super) fn map_origin_mut(&mut self) -> &mut ResidentMapOriginDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::MapOrigin(record)) => record,
+            Self::MapOrigin(record) => record,
             _ => panic!("a qualified record retains its MapOrigin kind"),
         }
     }
 
     pub(super) fn binary_lease_mut(&mut self) -> &mut ResidentBinaryLeaseDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::BinaryLease(record)) => record,
+            Self::BinaryLease(record) => record,
             _ => panic!("a qualified record retains its BinaryLease kind"),
         }
     }
 
     pub(super) fn match_context_mut(&mut self) -> &mut ResidentMatchContextDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::MatchContext(record)) => record,
+            Self::MatchContext(record) => record,
             _ => panic!("a qualified record retains its MatchContext kind"),
         }
     }
 
     pub(super) fn native_record_mut(&mut self) -> &mut ResidentNativeRecordDescriptor {
         match self {
-            Self::Resident(ResidentDescriptorInput::NativeRecord(record)) => record,
+            Self::NativeRecord(record) => record,
             _ => panic!("a qualified record retains its NativeRecord kind"),
         }
     }
@@ -349,15 +339,7 @@ impl RegionSetCore {
         // rather than the preparation-only resource wrapper.
         for (index, slot) in self.cold.drain(..).enumerate() {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                match slot.record {
-                    ColdRecord::Resident(ResidentDescriptorInput::Resource(record)) => {
-                        drop(record.into_inner());
-                    }
-                    ColdRecord::Resident(ResidentDescriptorInput::MagicRef(record)) => {
-                        drop(record.into_inner());
-                    }
-                    record => drop(record),
-                }
+                drop_cold_record(slot.record);
             }));
             if let Err(payload) = result {
                 first_incident.get_or_insert(B5RetirementIncident::Descriptor(index));

@@ -1665,8 +1665,7 @@ impl RegionSetOwner {
                         object_ordinal,
                         field_index,
                         field,
-                        source.base,
-                        &source.direct,
+                        source.core,
                     )?));
                     copy_faults
                         .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
@@ -1681,7 +1680,7 @@ impl RegionSetOwner {
                     .objects()
                     .get(*index)
                     .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                exported_roots.push(fragment_object_word(object, source.base, &source.direct)?);
+                exported_roots.push(fragment_object_word(object, source.core)?);
                 copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(
                     exported_roots.len(),
                 ))?;
@@ -1709,7 +1708,7 @@ impl RegionSetOwner {
         Ok((
             PreparedTermBuildTail {
                 placement: HeapObjectPlacement::Heap,
-                base: source.base,
+                base: source.core,
                 allocation: source.allocation,
                 direct: source.direct,
                 descriptor: source.descriptor,
@@ -2140,7 +2139,7 @@ impl RegionSetOwner {
                             .get(*root)
                             .and_then(|index| imported.objects().get(*index))
                             .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                        fragment_object_word(object, source.base, &source.direct)?
+                        fragment_object_word(object, source.core)?
                     }
                 };
                 imported_roots.push(word);
@@ -2492,7 +2491,7 @@ impl RegionSetOwner {
                 && validate_record_extent(
                     record.offset,
                     record.kind.layout(),
-                    source.allocation.size(),
+                    source.core.requested_bytes(),
                 )
                 .is_ok()
                 && source.allocation.align() >= record.kind.layout().align()
@@ -2508,7 +2507,7 @@ impl RegionSetOwner {
                 // is unchanged; the added object has no children or leases.
                 for index in plans[0].exported() {
                     let object = &plans[0].objects()[*index];
-                    exported_roots.push(fragment_object_word(object, source.base, &source.direct)?);
+                    exported_roots.push(fragment_object_word(object, source.core)?);
                     copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(
                         exported_roots.len(),
                     ))?;
@@ -2531,7 +2530,7 @@ impl RegionSetOwner {
                 copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
                 let tail = PreparedTermBuildTail {
                     placement: HeapObjectPlacement::Heap,
-                    base: source.base,
+                    base: source.core,
                     allocation: source.allocation,
                     direct: source.direct,
                     descriptor: source.descriptor,
@@ -2582,7 +2581,6 @@ impl RegionSetOwner {
         initialize_relocated_direct_space(
             &mut draft,
             &source,
-            &direct,
             DirectSpace::Young,
             descriptor.young_capacity,
             &faults,
@@ -2593,7 +2591,6 @@ impl RegionSetOwner {
         initialize_relocated_direct_space(
             &mut draft,
             &source,
-            &direct,
             DirectSpace::Old,
             descriptor.old_capacity,
             &faults,
@@ -2605,12 +2602,11 @@ impl RegionSetOwner {
             existing_roots,
             &source,
             draft.base(),
-            &direct,
             &faults,
             &mut work,
         )
         .map_err(map_fragment_relocation_rejection)?;
-        initialize_relocated_descriptors(&mut draft, &source, &direct, None, &faults, &mut work)
+        initialize_relocated_descriptors(&mut draft, &source, None, &faults, &mut work)
             .map_err(map_fragment_relocation_rejection)?;
 
         let mut first_direct = source.descriptor.young_len;
@@ -2624,7 +2620,6 @@ impl RegionSetOwner {
             initialize_fragment_copy_objects(
                 &mut draft,
                 &source,
-                &direct,
                 fragment,
                 plan,
                 source.descriptor.young_len,
@@ -2675,7 +2670,7 @@ impl RegionSetOwner {
                                 .get(*root)
                                 .and_then(|object| plan.objects().get(*object))
                                 .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                            fragment_object_word(object, draft.base(), &direct)
+                            fragment_object_word(object, draft.base())
                         }
                     }?;
                     literal_roots.push(word);
@@ -2683,7 +2678,6 @@ impl RegionSetOwner {
                 let exported_root = initialize_term_build_nodes(
                     &mut draft,
                     &source,
-                    &direct,
                     plan,
                     existing_roots,
                     &literal_roots,
@@ -2711,9 +2705,9 @@ impl RegionSetOwner {
                 match &plan.role {
                     PersistentMapSnapshotBuildRole::Association { key, value } => {
                         let key =
-                            persistent_map_pair_build_root_word(key, &plans, &draft, &direct)?;
+                            persistent_map_pair_build_root_word(key, &plans, &draft)?;
                         let value =
-                            persistent_map_pair_build_root_word(value, &plans, &draft, &direct)?;
+                            persistent_map_pair_build_root_word(value, &plans, &draft)?;
                         let tuple_index = fragment_direct_end;
                         let cons_index = tuple_index
                             .checked_add(3)
@@ -2721,23 +2715,13 @@ impl RegionSetOwner {
                         let header = ObjectStorageWord::header(ObjectKind::Tuple, 2)
                             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
                         let tuple_word = ExecutionWord::direct(
-                            destination_direct_pointer(
-                                draft.base(),
-                                &direct,
-                                DirectSpace::Young,
-                                tuple_index,
-                            )
+                            destination_direct_pointer(draft.base(), DirectSpace::Young, tuple_index)
                             .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                             DirectKind::Boxed,
                         )
                         .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
                         let result_word = ExecutionWord::direct(
-                            destination_direct_pointer(
-                                draft.base(),
-                                &direct,
-                                DirectSpace::Young,
-                                cons_index,
-                            )
+                            destination_direct_pointer(draft.base(), DirectSpace::Young, cons_index)
                             .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                             DirectKind::Cons,
                         )
@@ -2787,15 +2771,10 @@ impl RegionSetOwner {
                     }
                     PersistentMapSnapshotBuildRole::Root(root) => {
                         let root =
-                            persistent_map_pair_build_root_word(root, &plans, &draft, &direct)?;
+                            persistent_map_pair_build_root_word(root, &plans, &draft)?;
                         let cons_index = fragment_direct_end;
                         let result_word = ExecutionWord::direct(
-                            destination_direct_pointer(
-                                draft.base(),
-                                &direct,
-                                DirectSpace::Young,
-                                cons_index,
-                            )
+                            destination_direct_pointer(draft.base(), DirectSpace::Young, cons_index)
                             .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                             DirectKind::Cons,
                         )
@@ -2859,7 +2838,7 @@ impl RegionSetOwner {
                                 .ok_or(FragmentHeapCopyRejection::InvalidRoot)?
                         }
                         GetMapElementsBuildRoot::Imported(root) => {
-                            persistent_map_pair_build_root_word(root, &plans, &draft, &direct)?
+                            persistent_map_pair_build_root_word(root, &plans, &draft)?
                         }
                     };
                     if matches!(root, GetMapElementsBuildRoot::Imported(_)) {
@@ -2903,7 +2882,6 @@ impl RegionSetOwner {
                 append_fragment_copy_roots(
                     plan,
                     &draft,
-                    &direct,
                     &mut exported_roots,
                     copy_faults,
                 )?;

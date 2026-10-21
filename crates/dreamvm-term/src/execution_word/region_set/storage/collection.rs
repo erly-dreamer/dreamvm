@@ -385,7 +385,7 @@ impl RegionSetOwner {
             reserve,
         )?;
 
-        let (mut draft, destination) = begin_stopped_replacement(
+        let mut draft = begin_stopped_replacement(
             lease,
             &source,
             Some(replacement_descriptor),
@@ -398,7 +398,6 @@ impl RegionSetOwner {
         initialize_relocated_direct_space(
             &mut draft,
             &source,
-            &destination,
             DirectSpace::Young,
             replacement_descriptor.young_capacity,
             faults,
@@ -408,7 +407,6 @@ impl RegionSetOwner {
         initialize_relocated_direct_space(
             &mut draft,
             &source,
-            &destination,
             DirectSpace::Old,
             replacement_descriptor.old_capacity,
             faults,
@@ -420,14 +418,12 @@ impl RegionSetOwner {
             roots,
             &source,
             draft.base(),
-            &destination,
             faults,
             &mut work,
         )?;
         initialize_relocated_descriptors(
             &mut draft,
             &source,
-            &destination,
             None,
             faults,
             &mut work,
@@ -753,7 +749,7 @@ impl RegionSetOwner {
             reserve,
         )?;
 
-        let (mut draft, destination) = begin_stopped_replacement(
+        let mut draft = begin_stopped_replacement(
             lease,
             &source,
             descriptor_for_layout,
@@ -767,7 +763,6 @@ impl RegionSetOwner {
             initialize_collected_direct_space(
                 &mut draft,
                 &source,
-                &destination,
                 direct,
                 &collection,
                 faults,
@@ -776,7 +771,6 @@ impl RegionSetOwner {
         }
         initialize_collected_direct_tails_and_starts(
             &mut draft,
-            &destination,
             replacement_descriptor,
             &collection,
             faults,
@@ -785,7 +779,6 @@ impl RegionSetOwner {
             traced_roots,
             &source,
             draft.base(),
-            &destination,
             Some(&collection),
             faults,
             &mut work,
@@ -793,7 +786,6 @@ impl RegionSetOwner {
         initialize_relocated_descriptors(
             &mut draft,
             &source,
-            &destination,
             Some(&collection),
             faults,
             &mut work,

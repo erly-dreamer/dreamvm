@@ -2946,12 +2946,7 @@ impl RegionSetOwner {
                 ))?;
             }
             drop(admission);
-            let pointer = destination_direct_pointer(
-                source.base,
-                &source.direct,
-                DirectSpace::Young,
-                tuple_start,
-            )
+            let pointer = destination_direct_pointer(source.core, DirectSpace::Young, tuple_start)
             .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
             let exported_root = ExecutionWord::direct(pointer, DirectKind::Boxed)
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
@@ -3098,7 +3093,7 @@ impl RegionSetOwner {
             return Err(FragmentHeapCopyRejection::InvalidReference);
         }
         if record_count != 0
-            && (layout.pad_to_align().size() > source.allocation.size()
+            && (layout.pad_to_align().size() > source.core.requested_bytes()
                 || record_plans
                     .iter()
                     .any(|plan| source.allocation.align() < plan.kind.layout().align()))
@@ -3155,15 +3150,13 @@ impl RegionSetOwner {
                                     object,
                                     index,
                                     field,
-                                    source.base,
-                                    &source.direct,
+                                    source.core,
                                 )?,
                                 None => fragment_term_word(
                                     fragment,
                                     copy_plan,
                                     field,
-                                    source.base,
-                                    &source.direct,
+                                    source.core,
                                 )?,
                             });
                             copy_faults.check(
@@ -3225,7 +3218,7 @@ impl RegionSetOwner {
                 validate_record_extent(
                     record_plan.offset,
                     record_plan.kind.layout(),
-                    source.allocation.size(),
+                    source.core.requested_bytes(),
                 )
                 .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
                 let locator =
@@ -3402,8 +3395,7 @@ impl RegionSetOwner {
                     &inline_roles,
                     value,
                     &source,
-                    source.base,
-                    &source.direct,
+                    source.core,
                     descriptor.young_len,
                     descriptor.cold_len,
                     RelocationWordLocation::Direct {
@@ -3442,8 +3434,7 @@ impl RegionSetOwner {
             &inline_roles,
             plan.root,
             &source,
-            source.base,
-            &source.direct,
+            source.core,
             descriptor.young_len,
             descriptor.cold_len,
             RelocationWordLocation::Root(0),
@@ -3466,7 +3457,7 @@ impl RegionSetOwner {
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
         let tail = PreparedTermBuildTail {
             placement: HeapObjectPlacement::Heap,
-            base: source.base,
+            base: source.core,
             allocation: source.allocation,
             direct: source.direct,
             descriptor,
