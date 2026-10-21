@@ -1019,10 +1019,17 @@ impl RegionSetOwner {
                 return Ok(callback(None));
             }
         };
-        // Expansion visits every copied occurrence and retains its exact BEAM
-        // word total. Reuse that receipt for placement instead of walking the
-        // same source graph again.
-        let words = plan.allocation_words;
+        // Expansion visits every copied occurrence. Its allocation receipt is
+        // the copied size except for a large flat descriptor: OTP copies that
+        // map under canonical HAMT routes, which only the borrowed observer
+        // can count from the original key graph.
+        let words = if plan.nodes.iter().any(|node| {
+            matches!(node, TermBuildNode::FlatMap { pair_count, .. } if *pair_count > 32)
+        }) {
+            flat_words()?
+        } else {
+            plan.allocation_words
+        };
         // An off-heap queue never receives its message on the heap.
         let placement = allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
             allocation.placement(Some(words))

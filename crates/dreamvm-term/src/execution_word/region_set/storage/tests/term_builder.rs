@@ -3584,6 +3584,76 @@ fn lexical_peer_message_copy_reuses_flat_map_word_receipt() {
 }
 
 #[test]
+fn lexical_peer_message_copy_routes_large_flat_map_placement() {
+    let domain = Domain::new();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut pairs = Vec::new();
+        for i in 1..=33 {
+            let key = builder.small(i)?;
+            let value = builder.small(i + 100)?;
+            pairs.push((key, value));
+        }
+        let map = builder.canonical_map_from_destination_ordered_roots(&pairs)?;
+        let tuple = builder.tuple(&[map])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+        .unwrap()
+        .exported_root;
+    let copied_words = sender
+        .with_term_ref(&domain.lease, root, |term| term.flat_copy_words())
+        .unwrap()
+        .unwrap() as usize;
+    assert_ne!(
+        copied_words,
+        3 + 4 + 2 * 33,
+        "HAMT routes change the map shell"
+    );
+    for (free, expect_fragment) in [(copied_words, true), (copied_words + 1, false)] {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 16;
+        let mut receiver = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 4,
+            },
+        )
+        .unwrap();
+        let commit = receiver
+            .with_prepared_resident_message_copy(
+                &sender,
+                &domain.lease,
+                &[root],
+                base,
+                Some(RegionSetIncomingMessageAllocation::new(free)),
+                |loan| {
+                    loan.expect("large flat map still copies directly")
+                        .commit()
+                        .unwrap()
+                },
+            )
+            .unwrap();
+        assert_eq!(commit.fragment_words > 0, expect_fragment, "free {free}");
+        receiver.close();
+    }
+    sender.close();
+}
+
+#[test]
 fn resource_magic_reference_produces_reference_class_and_recovers_same_vm() {
     let domain = Domain::new();
     let (resource, _close_calls, _drops) = resource_fixture(None);
