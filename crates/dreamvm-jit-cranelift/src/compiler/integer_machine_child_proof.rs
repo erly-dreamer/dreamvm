@@ -520,6 +520,12 @@ pub(crate) fn verify_body(
     draft: &IntegerBodyDraft,
     identity: NativeFunctionIdentity,
 ) -> Option<VerifiedIntegerMachineChildClif> {
+    // GlobalValueData::Load and stack-limit lowering can introduce implicit
+    // backend memory operations outside the instruction memory inventory.
+    // This closed producer needs neither mechanism.
+    if !draft.context.func.global_values.is_empty() || draft.context.func.stack_limit.is_some() {
+        return None;
+    }
     draft.before_instruction_schema().ok()?;
     let function = &draft.context.func;
     let entry_block = function.layout.blocks().next()?;
@@ -1461,7 +1467,10 @@ pub(crate) fn verify_entry(
     function: &Function,
     identity: NativeFunctionIdentity,
 ) -> Option<VerifiedIntegerMachineChildClif> {
-    if identity.role() != NativeFunctionRole::ExecutionWordIntegerEntry {
+    if identity.role() != NativeFunctionRole::ExecutionWordIntegerEntry
+        || !function.global_values.is_empty()
+        || function.stack_limit.is_some()
+    {
         return None;
     }
     let entry = function.layout.blocks().next()?;
