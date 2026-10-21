@@ -2494,4 +2494,5 @@ counter-law test on a real `.beam` fixture and an OTP differential.
 5. **Register.** Close the literal and persistent-term heap-size rows of the
    parity register.
 
-Funs come after the literal areas.
+Fun ownership and copy-purpose accounting must qualify before complete-family
+literal borrowing is admitted.
