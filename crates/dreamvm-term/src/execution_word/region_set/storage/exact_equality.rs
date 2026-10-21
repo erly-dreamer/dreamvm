@@ -63,7 +63,7 @@ enum ExactNode<'a> {
 pub(super) enum ExactSource<'a> {
     Resident(&'a SocketMessageSource<'a>),
     Activated(&'a ActivatedModuleLiteralTermRef<'a>),
-    EncodePersistent(etf_read::PersistentRead<'a>),
+    EncodePersistent(&'a etf_read::PersistentRead<'a>),
 }
 
 impl<'a> ExactSource<'a> {

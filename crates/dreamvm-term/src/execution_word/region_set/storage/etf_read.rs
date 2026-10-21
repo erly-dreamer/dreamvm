@@ -505,7 +505,7 @@ impl EncodeRead<'_> {
                 read(&exact_equality::ExactSource::Resident(&source))
             }
             Self::Persistent(source) => {
-                read(&exact_equality::ExactSource::EncodePersistent(*source))
+                read(&exact_equality::ExactSource::EncodePersistent(source))
             }
         }
     }
