@@ -242,3 +242,104 @@ fn busy_dist_port_without_flag_is_discarded() {
     drop(route_call(&mut sched, "clear_monitor", vec![]));
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 }
+
+/// An outbound sender with `process_flag(async_dist, true)` suppresses the
+/// `busy_dist_port` system_monitor delivery (`erts/emulator/beam/dist.c:3755`).
+#[test]
+fn busy_dist_port_with_async_dist_is_suppressed() {
+    let mut sched = make_scheduler();
+    dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
+    let mon_pid = spawn_and_arm_monitor(&mut sched, "busy_dist_port");
+    let sender = mon_pid.clone();
+    let controller = sched.vm_identity_domain().mint_port(7).unwrap();
+
+    // Mark sender as having async_dist enabled.
+    sched
+        .test_with_resident_mut(&sender, |proc| {
+            proc.flags.async_dist = true;
+        })
+        .expect("sender present");
+
+    sched.dist_inbox_sender().push(DistEvent::BusyDistPort {
+        sus_pid: sender,
+        dist_port: controller.clone(),
+    });
+    for _ in 0..8 {
+        let _ = sched.run_one();
+    }
+
+    let messages = take_messages(&mut sched, &mon_pid);
+    assert_eq!(
+        messages.len(),
+        0,
+        "busy_dist_port must be suppressed when sender has async_dist enabled"
+    );
+
+    drop(route_call(&mut sched, "clear_monitor", vec![]));
+    dreamvm_bif_erlang::vm_registries::clear_current_vm();
+}
+
+/// A custom trace session with `busy_dist_port` enabled receives the
+/// `{monitor, SusPid, busy_dist_port, DistPort}` monitor message.
+#[test]
+fn busy_dist_port_delivers_to_custom_trace_session() {
+    let mut sched = make_scheduler();
+    dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
+    // Arm only `busy_port` on default session so it won't receive the event.
+    let default_mon_pid = spawn_and_arm_monitor(&mut sched, "busy_port");
+    let custom_mon_pid = spawn_and_arm_monitor(&mut sched, "busy_port");
+    let sender = default_mon_pid.clone();
+    let controller = sched.vm_identity_domain().mint_port(7).unwrap();
+
+    // Configure custom trace session with busy_dist_port enabled.
+    {
+        let mut sessions = sched.vm_registries().trace.write().expect("trace registry");
+        let custom = sessions.get_or_default_mut(42);
+        custom.system_monitor.pid = Some(custom_mon_pid.clone());
+        custom.system_monitor.busy_dist_port = true;
+    }
+
+    sched.dist_inbox_sender().push(DistEvent::BusyDistPort {
+        sus_pid: sender.clone(),
+        dist_port: controller.clone(),
+    });
+    for _ in 0..8 {
+        let _ = sched.run_one();
+    }
+
+    // Default monitor (only busy_port) receives nothing.
+    let default_messages = take_messages(&mut sched, &default_mon_pid);
+    assert_eq!(
+        default_messages.len(),
+        0,
+        "default session without busy_dist_port receives nothing"
+    );
+
+    // Custom session monitor receives the message.
+    let custom_messages = take_messages(&mut sched, &custom_mon_pid);
+    assert_eq!(
+        custom_messages.len(),
+        1,
+        "custom session with busy_dist_port receives the event"
+    );
+    let message = custom_messages.into_iter().next().unwrap();
+    let mut identities = MonitorIdentities::default();
+    message
+        .clone()
+        .visit_consuming(&mut identities)
+        .unwrap_or_else(|_| panic!("monitor identities project exactly"));
+    assert_eq!(identities.pid, Some(sender));
+    assert_eq!(identities.port, Some(controller));
+    let msg = dreamvm_etf::owned_to_etf(message).unwrap();
+    let EtfTerm::Tuple(elems) = &msg else {
+        panic!("monitor message must be a tuple: {msg:?}")
+    };
+    assert_eq!(elems.len(), 4);
+    assert!(matches!(&elems[0], EtfTerm::Atom(a) if a.as_str()=="monitor"));
+    assert!(matches!(&elems[1], EtfTerm::Pid(_)));
+    assert!(matches!(&elems[2], EtfTerm::Atom(a) if a.as_str()=="busy_dist_port"));
+    assert!(matches!(&elems[3], EtfTerm::Port(_)));
+
+    drop(route_call(&mut sched, "clear_monitor", vec![]));
+    dreamvm_bif_erlang::vm_registries::clear_current_vm();
+}

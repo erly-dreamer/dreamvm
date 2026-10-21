@@ -312,6 +312,11 @@ fn parse_atom_option(
             })?,
             "return_trailer" => options.return_trailer = true,
             "dedupe_keys" => options.dedupe_keys = true,
+            // TermBuilder::binary always constructs independent owned binaries
+            // (avoiding pinning the entire input JSON document in memory across
+            // surviving string values, and matching the flattened continuation buffer
+            // needed for iodata and escaped strings), so `copy_strings` is accepted
+            // as a no-op by design.
             "copy_strings" => {}
             _ => return Ok(false),
         },

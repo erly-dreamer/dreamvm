@@ -13014,24 +13014,50 @@ impl Scheduler {
                 if self.local_pid_key(sus_pid).is_none() || !self.is_local_port(dist_port) {
                     return Ok(());
                 }
-                let snapshot = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
+                if match self.forward_dist_event_to_owner(&event, sus_pid) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
+                    return Ok(());
+                }
+                if self
+                    .kernel
+                    .with_resident(sus_pid, |process| process.flags.async_dist)
+                    .unwrap_or(false)
+                {
+                    return Ok(());
+                }
+                if !dreamvm_bif_erlang::trace::system_monitor_busy_dist_port_on(
                     &self.env.vm_registries,
-                );
-                if !snapshot.busy_dist_port {
+                ) {
                     return Ok(());
                 }
-                let Some(monitor) = snapshot.pid else {
-                    return Ok(());
+                let sessions = match dreamvm_bif_erlang::trace::system_monitor_sessions_on(
+                    &self.env.vm_registries,
+                ) {
+                    Ok(sessions) => sessions,
+                    Err(_) => return Err(event),
                 };
-                let plan =
-                    match dreamvm_port::prepare_selected_busy_dist_port_plan(sus_pid, dist_port) {
-                        Ok(plan) => plan,
-                        Err(_) => return Err(event),
-                    };
-                match self.kernel.publish_selected_system_message(&monitor, plan) {
-                    Ok(()) => Ok(()),
-                    Err(()) => Err(event),
+                for (_, snapshot) in sessions {
+                    if snapshot.busy_dist_port {
+                        if let Some(monitor) = snapshot.pid {
+                            let plan = match dreamvm_port::prepare_selected_busy_dist_port_plan(
+                                sus_pid, dist_port,
+                            ) {
+                                Ok(plan) => plan,
+                                Err(_) => return Err(event),
+                            };
+                            if self
+                                .kernel
+                                .publish_selected_system_message(&monitor, plan)
+                                .is_err()
+                            {
+                                return Err(event);
+                            }
+                        }
+                    }
                 }
+                Ok(())
             }
             DistEvent::NativeFiberSendComplete {
                 sender,

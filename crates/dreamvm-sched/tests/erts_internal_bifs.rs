@@ -307,3 +307,55 @@ fn erts_internal_notify_breakpoint_hit_returns_noproc_without_debugger() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `erts_internal:trace_info(Session, system, all)` and `erlang:trace_info(system, all)`
+/// return `{system, [Options]}` and enforce OTP cause parity.
+#[test]
+fn erts_internal_trace_info_system_all_and_error_causes() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("trace-info-system");
+
+    compile(
+        &erlc,
+        &dir,
+        "erts_internal_trace_info_test",
+        "-module(erts_internal_trace_info_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Legacy = erts_internal:trace_info(legacy, system, all),\n\
+             LegacyPub = erlang:trace_info(system, all),\n\
+             Sess = erts_internal:trace_session_create(info_sess, self(), []),\n\
+             Scoped = erts_internal:trace_info(Sess, system, all),\n\
+             true = erts_internal:trace_session_destroy(Sess),\n\
+             BadSess = try erts_internal:trace_info(invalid_session, system, all) catch error:badarg -> caught_sess end,\n\
+             BadTarget = try erts_internal:trace_info(legacy, invalid_target, all) catch error:badarg -> caught_target end,\n\
+             BadItem = try erts_internal:trace_info(legacy, system, invalid_item) catch error:badarg -> caught_item end,\n\
+             {Legacy, LegacyPub, Scoped, BadSess, BadTarget, BadItem}.\n",
+    );
+
+    let value = drive_caller(&dir, "erts_internal_trace_info_test", false);
+    let Term::Tuple(elems) = &value else {
+        panic!("expected tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 6);
+    let Term::Tuple(legacy) = &elems[0] else {
+        panic!("expected tuple for Legacy");
+    };
+    assert!(matches!(&legacy[0], Term::Atom(a) if a.as_str() == "system"));
+    let Term::Tuple(pub_res) = &elems[1] else {
+        panic!("expected tuple for LegacyPub");
+    };
+    assert!(matches!(&pub_res[0], Term::Atom(a) if a.as_str() == "system"));
+    let Term::Tuple(scoped) = &elems[2] else {
+        panic!("expected tuple for Scoped");
+    };
+    assert!(matches!(&scoped[0], Term::Atom(a) if a.as_str() == "system"));
+    assert!(matches!(&elems[3], Term::Atom(a) if a.as_str() == "caught_sess"));
+    assert!(matches!(&elems[4], Term::Atom(a) if a.as_str() == "caught_target"));
+    assert!(matches!(&elems[5], Term::Atom(a) if a.as_str() == "caught_item"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

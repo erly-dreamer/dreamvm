@@ -3739,6 +3739,7 @@ struct SelectedFunctionTraceInfo {
 enum SelectedTraceInfoAnswer {
     Undefined,
     UndefinedItem(Atom),
+    System(SystemMonitorSnapshot),
     Process {
         item: Atom,
         snapshot: dreamvm_resources::ResidentTraceInfoSnapshot,
@@ -3826,6 +3827,7 @@ fn selected_trace_info_valid_item(
             // A disabled on_load pattern returns undefined for any atom key.
             // The guarded original pattern performs the enabled-item check.
             "on_load" => session || item == "session",
+            "system" => session && item == "all",
             "any" => !session && item == "session",
             _ => false,
         },
@@ -4362,6 +4364,10 @@ fn selected_trace_info_build<'build>(
         SelectedTraceInfoAnswer::UndefinedItem(item) => {
             (item.clone(), builder.atom(Atom::known("undefined"))?)
         }
+        SelectedTraceInfoAnswer::System(snapshot) => (
+            Atom::known("system"),
+            selected_build_monitor_options_list(builder, snapshot)?,
+        ),
         SelectedTraceInfoAnswer::Sessions(sessions) => (
             Atom::known("session"),
             selected_trace_info_sessions_build(builder, sessions)?,
@@ -4525,7 +4531,7 @@ enum SelectedTraceInfoTarget {
 
 fn selected_trace_info_target(
     value: TermRef<'_>,
-    legacy: bool,
+    has_session: bool,
 ) -> Result<SelectedTraceInfoTarget, ExceptionSpec> {
     if let Some(pid) = value
         .with_pid(Clone::clone)
@@ -4537,19 +4543,24 @@ fn selected_trace_info_target(
         return Ok(SelectedTraceInfoTarget::Port(port));
     }
     if let Some(atom) = value.as_atom().map_err(selected_monitor_projection)? {
-        if legacy
-            && !matches!(
+        if has_session {
+            if !matches!(
                 atom.as_str(),
                 "new" | "new_processes" | "new_ports" | "on_load" | "send" | "receive" | "system"
-            )
-        {
+            ) {
+                return Err(ExceptionSpec::BadOption);
+            }
+        } else if !matches!(
+            atom.as_str(),
+            "any" | "new" | "new_processes" | "new_ports" | "on_load" | "send" | "receive"
+        ) {
             return Err(ExceptionSpec::BadOption);
         }
         return Ok(SelectedTraceInfoTarget::Atom(atom));
     }
     match value.tuple_arity().map_err(selected_monitor_projection)? {
         Some(3) => {}
-        None if legacy => return Err(ExceptionSpec::BadOption),
+        None => return Err(ExceptionSpec::BadOption),
         _ => return Err(ExceptionSpec::Badarg),
     }
     let module = value
@@ -4589,46 +4600,15 @@ fn selected_trace_info_query<'call>(
     scoped: bool,
 ) -> NativeOutcome<'call> {
     let offset = usize::from(scoped);
-    let read_target = || {
-        args.with_term_ref(offset, |value| selected_trace_info_target(value, !scoped))
-            .map_err(|_| ExceptionSpec::RustPanic)
-            .and_then(|target| target)
-    };
-    // OTP trace_info selects its tracee before inspecting the requested item.
-    // The scoped entry retains its separate session-validation path below.
-    let legacy_target = if scoped {
-        None
-    } else {
-        match read_target() {
-            Ok(target) => Some(target),
-            Err(error) => return selected_monitor_raise(call, error),
-        }
-    };
-    let item = match args.with_term_ref(offset + 1, |value| value.as_atom()) {
-        Ok(Ok(Some(item))) => item,
-        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
-        _ => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
-    };
-    let target = match legacy_target {
-        Some(target) => target,
-        None => match read_target() {
-            Ok(target) => target,
-            Err(error) => return selected_monitor_raise(call, error),
-        },
-    };
     let session = if scoped {
-        let session = args
+        let session_res = args
             .with_term_ref(0, |value| {
                 if value
                     .as_atom()
                     .map_err(selected_monitor_projection)?
                     .is_some_and(|atom| atom.as_str() == "any")
                 {
-                    return if item.as_str() == "session" {
-                        Ok(None)
-                    } else {
-                        Err(ExceptionSpec::Badarg)
-                    };
+                    return Ok(None);
                 }
                 let specifier = if value
                     .as_atom()
@@ -4640,30 +4620,61 @@ fn selected_trace_info_query<'call>(
                     let argument = value
                         .with_joined(selected_session_argument)
                         .map_err(selected_monitor_projection)?
-                        .ok_or(ExceptionSpec::Badarg)?;
+                        .ok_or(ExceptionSpec::Session)?;
                     SelectedMonitorSessionSpecifier::Custom(argument)
                 };
-                if !selected_trace_info_valid_item(&target, item.as_str(), true) {
-                    return Err(ExceptionSpec::Badarg);
-                }
                 process
                     .with_trace_info_snapshot(|sessions| {
                         selected_trace_info_pin_sessions(call, sessions)?;
                         selected_live_monitor_session(sessions, specifier)
                             .map(|(id, _)| Some(id))
-                            .ok_or(ExceptionSpec::Badarg)
+                            .ok_or(ExceptionSpec::Session)
                     })
                     .ok_or(ExceptionSpec::SystemLimit)?
             })
             .map_err(|_| ExceptionSpec::RustPanic)
             .and_then(|result| result);
-        match session {
+        match session_res {
             Ok(session) => session,
             Err(error) => return selected_monitor_raise(call, error),
         }
     } else {
         Some(SESSION_DEFAULT)
     };
+
+    let target = match args.with_term_ref(offset, |value| {
+        selected_trace_info_target(value, session.is_some())
+    }) {
+        Ok(Ok(target)) => target,
+        Ok(Err(error)) => return selected_monitor_raise(call, error),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+
+    if let SelectedTraceInfoTarget::Atom(atom) = &target {
+        if atom.as_str() == "system" && session.is_some() {
+            let is_all = args
+                .with_term_ref(offset + 1, |value| {
+                    value
+                        .as_atom()
+                        .map(|atom| atom.is_some_and(|atom| atom.as_str() == "all"))
+                })
+                .unwrap_or(Ok(false))
+                .unwrap_or(false);
+            if !is_all {
+                return selected_monitor_raise(call, ExceptionSpec::BadOption);
+            }
+        }
+    }
+
+    let item = match args.with_term_ref(offset + 1, |value| value.as_atom()) {
+        Ok(Ok(Some(item))) => item,
+        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+        _ => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+
+    if session.is_none() && item.as_str() != "session" {
+        return selected_monitor_raise(call, ExceptionSpec::Badarg);
+    }
     if !selected_trace_info_valid_item(&target, item.as_str(), session.is_some()) {
         return selected_monitor_raise(call, ExceptionSpec::Badarg);
     }
@@ -4676,7 +4687,7 @@ fn selected_trace_info_query<'call>(
         }
         if !process.is_local_pid(pid) {
             if !process.is_local_node(&pid.node_atom()) {
-                return selected_monitor_raise(call, ExceptionSpec::Badarg);
+                return selected_monitor_raise(call, ExceptionSpec::BadOption);
             }
             return NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedTraceInfoSeed {
                 answer: Some(SelectedTraceInfoAnswer::Undefined),
@@ -4718,7 +4729,7 @@ fn selected_trace_info_query<'call>(
     };
     let port_alive = if let SelectedTraceInfoTarget::Port(port) = &target {
         if port.local_parts(process.identity_domain()).is_none() {
-            return selected_monitor_raise(call, ExceptionSpec::Badarg);
+            return selected_monitor_raise(call, ExceptionSpec::BadOption);
         }
         match process.trace_info_port_alive(port) {
             Some(alive) => alive,
@@ -4930,6 +4941,9 @@ fn selected_trace_info_query<'call>(
                                 ),
                             })
                         }
+                        "system" => Ok(SelectedTraceInfoAnswer::System(
+                            registry.system_monitor.clone(),
+                        )),
                         _ => Err(ExceptionSpec::Badarg),
                     }
                 }
@@ -5989,13 +6003,10 @@ impl YieldingBifContinuation for SelectedLegacySystemMonitorContinuation {
     }
 }
 
-fn selected_build_monitor_snapshot<'build>(
+fn selected_build_monitor_options_list<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     snapshot: &SystemMonitorSnapshot,
 ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-    let Some(pid) = snapshot.pid.as_ref() else {
-        return builder.atom(Atom::known("undefined"));
-    };
     let mut options = builder.nil()?;
     if snapshot.long_msgq_on != 0 {
         let tag = builder.atom(Atom::known("long_message_queue"))?;
@@ -6025,6 +6036,17 @@ fn selected_build_monitor_snapshot<'build>(
         let option = builder.atom(Atom::known("busy_dist_port"))?;
         options = builder.cons(option, options)?;
     }
+    Ok(options)
+}
+
+fn selected_build_monitor_snapshot<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    snapshot: &SystemMonitorSnapshot,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let Some(pid) = snapshot.pid.as_ref() else {
+        return builder.atom(Atom::known("undefined"));
+    };
+    let options = selected_build_monitor_options_list(builder, snapshot)?;
     let receiver = builder.pid(pid.clone())?;
     builder.tuple(&[receiver, options])
 }
@@ -7229,5 +7251,44 @@ mod selected_profile_tests {
             Ok::<_, ()>(42)
         });
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn trace_info_system_all_valid_item() {
+        let system_target = SelectedTraceInfoTarget::Atom(Atom::known("system"));
+        assert!(selected_trace_info_valid_item(&system_target, "all", true));
+        assert!(!selected_trace_info_valid_item(
+            &system_target,
+            "all",
+            false
+        ));
+        assert!(!selected_trace_info_valid_item(
+            &system_target,
+            "flags",
+            true
+        ));
+        assert!(!selected_trace_info_valid_item(
+            &system_target,
+            "tracer",
+            true
+        ));
+    }
+
+    #[test]
+    fn build_monitor_options_list_round_trip() {
+        let mut snapshot = SystemMonitorSnapshot::default();
+        snapshot.busy_dist_port = true;
+        snapshot.busy_port = true;
+        snapshot.long_gc_ms = 10;
+        snapshot.long_schedule_ms = 20;
+        snapshot.large_heap = 1000;
+        snapshot.long_msgq_on = 15;
+        snapshot.long_msgq_off = 5;
+
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let options = selected_build_monitor_options_list(builder, &snapshot)?;
+            builder.select_result(options)
+        });
+        assert!(plan.is_ok());
     }
 }
