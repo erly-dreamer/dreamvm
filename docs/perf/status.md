@@ -8,6 +8,13 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [inline map match metadata](runs/inline-map-match-2026-10-21.md)
+uses 3.776% less scheduled task CPU on the final repeated wide-match consumer.
+The single-key control remains within noise. Each interpreter Task grows by
+560 bytes (1.420%); allocated lexical and hybrid workspaces also grow. This
+cost is accepted for the measured gain and simpler one-value metadata. Evidence
+covers the fixed GetMapElements commands and actual compiled type sizes.
+
 The selected [literal-origin sealing](runs/literal-origin-sealing-2026-10-21.md)
 uses about 81% less child CPU and 74% fewer instructions on the confirmed
 large unrelated/late commands. A single actual traced node keeps the original
