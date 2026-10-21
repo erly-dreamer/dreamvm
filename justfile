@@ -370,8 +370,11 @@ acceptance-fixtures:
     # asset-providing deps keep a stale `_build` dir with no priv symlink and
     # `mix compile` fails ENOENT. Force-all is safe here: this is the rare
     # one-time fixture-build step, not a per-commit gate.
+    rm -f acceptance/phoenix_app/.mix/compile.lock
     cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix deps.compile --force
-    cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile
+    cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile --force
+    rm -f acceptance/phoenix_app/.mix/compile.lock
+    test -f acceptance/phoenix_app/_build/prod/lib/dream_acceptance/ebin/dream_acceptance.app
     @echo "Built acceptance app ebin under acceptance/phoenix_app/_build/"
 
 # Build and install DREAM into ~/.local/share/dream/<vsn>/ (OTP-compatible FHS
@@ -416,7 +419,10 @@ _acceptance-dev-runtime: _guard-cargo-target
     # editing `phoenix_app/lib` without re-running `acceptance-fixtures` leaves
     # the harness serving an old beam -- e.g. a new `handle_event` clause is
     # absent, so the LV crashes FunctionClauseError and the test times out.
+    rm -f acceptance/phoenix_app/.mix/compile.lock
     cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile
+    rm -f acceptance/phoenix_app/.mix/compile.lock
+    test -f acceptance/phoenix_app/_build/prod/lib/dream_acceptance/ebin/dream_acceptance.app
 
 # Run one acceptance test binary without risking stale release or Phoenix
 # artifacts. `filter` is optional; an empty filter runs the whole test binary.

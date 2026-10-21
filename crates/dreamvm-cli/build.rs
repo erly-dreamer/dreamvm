@@ -357,6 +357,7 @@ fn add_source_workspace<W: std::io::Write + std::io::Seek>(
     archive_root: &str,
     opts: zip::write::FileOptions,
 ) -> std::io::Result<()> {
+    println!("cargo:rerun-if-changed={}", root.display());
     for name in [
         "Cargo.toml",
         "Cargo.lock",
@@ -387,6 +388,7 @@ fn add_source_tree<W: std::io::Write + std::io::Seek>(
     dir: &Path,
     opts: zip::write::FileOptions,
 ) -> std::io::Result<()> {
+    println!("cargo:rerun-if-changed={}", dir.display());
     for entry in sorted_dir(dir)? {
         if entry.is_dir() {
             if is_crate_development_dir(root, &entry) {

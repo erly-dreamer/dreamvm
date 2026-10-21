@@ -103,10 +103,11 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     // Deadline ordering. This test runs by default, so nextest's whole-test cap
     // applies, and the cap must never fire before one of the deadlines below:
     // the cap SIGKILLs and prints "test timed out", where these panic with the
-    // child's stdout and stderr. Six legs run sequentially -- `provision` is two
-    // `mix` calls and it runs for both the oracle tree and the DREAM tree -- so
-    // what has to fit under the cap is their SUM. The cap is the scoped one in
-    // `.config/nextest.toml`, not the 180s default, for the reason below.
+    // child's stdout and stderr. Four legs run sequentially -- `provision` is two
+    // `mix` calls and runs once for the shared app tree, then the oracle and
+    // DREAM runs execute against it -- so what has to fit under the cap is
+    // their SUM. The cap is the scoped one in `.config/nextest.toml`, not the
+    // 180s default, for the reason below.
     //
     // These budgets are sized from a SATURATED host, because that is the one
     // the test runs on and the difference is not a margin, it is an order of
@@ -132,9 +133,9 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     // is mostly Elixir and BEAM startup is what contention hurts most, which is
     // why the cheapest leg in isolation moves the furthest under load.
     //
-    // Verified at these budgets on a harsher host still -- load average peaking
-    // at 125 on 32 cores -- where the whole test took 497.6s and no leg's
-    // deadline fired.
+    // With single provision, the four legs sum to 470s in debug
+    // (270s provision + 30s oracle + ~170s DREAM), which clears under nextest's
+    // 480s (8 * 60s) cap.
     //
     // Only the DREAM run executes on DREAM's interpreter, so only it takes
     // `scaled`, which carries the debug-vs-release build factor.
@@ -151,7 +152,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
 
     let elixir_bin = elixir_root.join("bin");
 
-    // Provision (deps.get) + compile each temp dir offline with the OTP
+    // Provision (deps.get) + compile the temp dir offline with the OTP
     // toolchain. The compiled `.beam` set is VM-agnostic and is the thing under
     // test on DREAM's side -- ADR 0012: DREAM runs Elixir's own compiled .beam
     // set on its VM. Compiling Plug/Bandit under DREAM's `mix compile` is a
@@ -192,16 +193,16 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         }
     };
 
-    // --- oracle: pinned Elixir + OTP via bin/elixir + bin/mix ---
-    let oracle_dir = scratch.join("oracle");
-    support::copy_tree(&fixture_root(), &oracle_dir, &["_build", "deps"]);
-    provision(&oracle_dir);
+    let app_dir = scratch.join("app");
+    support::copy_tree(&fixture_root(), &app_dir, &["_build", "deps"]);
+    provision(&app_dir);
 
+    // --- oracle: pinned Elixir + OTP via bin/elixir + bin/mix ---
     let mut oracle_cmd = Command::new(elixir_bin.join("elixir"));
     oracle_cmd
         .arg(elixir_bin.join("mix"))
         .args(["run", "driver.exs"])
-        .current_dir(&oracle_dir)
+        .current_dir(&app_dir)
         .env(
             "PATH",
             prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
@@ -231,14 +232,10 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     );
 
     // --- DREAM: consume the same pinned Elixir .beam set on DREAM's VM ---
-    let dream_dir = scratch.join("dream");
-    support::copy_tree(&fixture_root(), &dream_dir, &["_build", "deps"]);
-    provision(&dream_dir);
-
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .args(["mix", "run", "driver.exs"])
-        .current_dir(&dream_dir)
+        .current_dir(&app_dir)
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
