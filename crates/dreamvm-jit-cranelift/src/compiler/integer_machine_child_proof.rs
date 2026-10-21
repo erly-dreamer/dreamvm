@@ -1720,6 +1720,96 @@ mod tests {
     }
 
     #[test]
+    fn designated_call_operands_offsets_signature_and_flags_cannot_drift() {
+        for mutation in 0..4 {
+            let (mut draft, identity) = draft("jit_callext_a", "run");
+            let function = &mut draft.context.func;
+            let call = machine_call(function);
+            let entry_load = definition(function, function.dfg.inst_args(call)[0]).unwrap();
+            match mutation {
+                0 => {
+                    function.dfg.inst_args_mut(call)[0] = function.dfg.inst_args(call)[1];
+                }
+                1 => {
+                    let InstructionData::Load { offset, .. } = &mut function.dfg.insts[entry_load]
+                    else {
+                        unreachable!()
+                    };
+                    *offset = (i32::from(*offset) + 8).into();
+                }
+                2 => {
+                    let InstructionData::CallIndirect { sig_ref, .. } = function.dfg.insts[call]
+                    else {
+                        unreachable!()
+                    };
+                    function.dfg.signatures[sig_ref].params[1] = AbiParam::new(I32);
+                }
+                _ => {
+                    let changed = function
+                        .dfg
+                        .mem_flags
+                        .insert(
+                            MemFlagsData::new()
+                                .with_endianness(cranelift_codegen::ir::Endianness::Big),
+                        )
+                        .unwrap();
+                    let InstructionData::Load { flags, .. } = &mut function.dfg.insts[entry_load]
+                    else {
+                        unreachable!()
+                    };
+                    *flags = changed;
+                }
+            }
+            assert!(
+                verify_body(&draft, identity).is_none(),
+                "mutation {mutation}"
+            );
+        }
+    }
+
+    #[test]
+    fn admission_cannot_mutate_the_caller_before_guard_refusal() {
+        let (mut draft, identity) = draft("jit_callext_a", "run");
+        let call = machine_call(&draft.context.func);
+        let InstructionData::CallIndirect { .. } = draft.context.func.dfg.insts[call] else {
+            unreachable!()
+        };
+        let source = draft
+            .execution
+            .iter()
+            .flat_map(|ir| ir.instructions())
+            .find(|node| {
+                node.actions().iter().any(|action| {
+                    matches!(
+                        action.kind,
+                        ControlFlowEdgeKind::CallReturn {
+                            target: CallTarget::External { .. }
+                        }
+                    )
+                })
+            })
+            .unwrap()
+            .source;
+        let start = draft
+            .publications
+            .iter()
+            .find(|site| site.source == source)
+            .unwrap()
+            .resume_target;
+        let function = &mut draft.context.func;
+        let parent_x = function
+            .dfg
+            .block_params(function.layout.blocks().next().unwrap())[0];
+        let first = function.layout.first_inst(start).unwrap();
+        let mut cursor = FuncCursor::new(function).at_inst(first);
+        let nil = cursor
+            .ins()
+            .iconst(I64, dreamvm_term::fixnum::NIL_WORD as i64);
+        cursor.ins().store(MemFlagsData::new(), nil, parent_x, 0);
+        assert!(verify_body(&draft, identity).is_none());
+    }
+
+    #[test]
     fn wrapper_headers_returns_and_memory_are_a_closed_shape() {
         use cranelift_codegen::settings;
         use cranelift_module::{Linkage, Module, default_libcall_names};
