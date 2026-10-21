@@ -35,7 +35,9 @@ use super::fragment_lifecycle::{
     JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
     RootResolutionRejection, WeakSharedFragmentRoot,
 };
-use super::persistent_map_store::{PersistentMapStore, PersistentNestedStoreEdge};
+use super::persistent_map_store::{
+    PersistentMapStore, PersistentNestedStoreEdge, PersistentSemanticForest,
+};
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
 use super::{SMALL_MAX, SMALL_MIN, SharedFragmentRoot, SharedFragmentRootGroup};
 use crate::VmIdentityDomain;
@@ -278,6 +280,7 @@ enum PersistentRootRepr {
 pub(super) struct PersistentTermValueSource {
     pub(super) root: SharedFragmentRoot,
     pub(super) publication: Arc<PersistentTermValuePublication>,
+    pub(super) literal_forest: Option<Arc<PersistentSemanticForest>>,
 }
 
 // The source and installed origins share this one publication authority.
@@ -503,10 +506,12 @@ impl PersistentRoot {
     pub(super) fn from_persistent_term_value(
         root: SharedFragmentRoot,
         literal_area_words: Option<core::num::NonZeroUsize>,
+        literal_forest: Option<Arc<PersistentSemanticForest>>,
     ) -> Self {
         Self {
             repr: PersistentRootRepr::PersistentTermValue(Arc::new(PersistentTermValueSource {
                 root,
+                literal_forest,
                 publication: Arc::new(PersistentTermValuePublication {
                     retired: std::sync::atomic::AtomicBool::new(false),
                     literal_area_words,

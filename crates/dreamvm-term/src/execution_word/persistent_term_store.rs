@@ -1084,11 +1084,12 @@ fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {
 fn owned_value_into_root(
     owned: OwnedTerm,
     literal_area_words: Option<core::num::NonZeroUsize>,
+    literal_forest: Option<Arc<super::persistent_map_store::PersistentSemanticForest>>,
 ) -> PersistentRoot {
     match owned.storage {
         OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
         OwnedTermStorage::FragmentRoot(root) => {
-            PersistentRoot::from_persistent_term_value(root, literal_area_words)
+            PersistentRoot::from_persistent_term_value(root, literal_area_words, literal_forest)
         }
         OwnedTermStorage::PersistentTermValue(_) => {
             unreachable!("new table sources require the original detached write role")
@@ -1134,9 +1135,28 @@ fn detached_mutation_inputs(
             });
         }
     };
+    // Construct the immutable forest from detached roots before the binding
+    // source exists. Its ownership can never point back to that source.
+    let literal_forest = if literal_area_words.is_some() {
+        match super::persistent_map_store::PersistentSemanticForest::from_persistent_binding_roots(
+            key.clone_persistent_root_for_semantics(),
+            value.clone_persistent_root_for_semantics(),
+        ) {
+            Ok(forest) => Some(Arc::new(forest)),
+            Err(rejection) => {
+                return Err(ResidentPersistentTermMutationFailure {
+                    key,
+                    value,
+                    rejection: rejection.into(),
+                });
+            }
+        }
+    } else {
+        None
+    };
     Ok((
         owned_into_root(key),
-        owned_value_into_root(value, literal_area_words),
+        owned_value_into_root(value, literal_area_words, literal_forest),
     ))
 }
 

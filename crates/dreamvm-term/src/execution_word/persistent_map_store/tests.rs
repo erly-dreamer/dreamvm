@@ -1350,7 +1350,8 @@ fn shared_persistent_value_source_refuses_independent_admission() {
     let PersistentMapPairRoot::Fragment(root) = root.into_map_pair_root() else {
         panic!("the tuple fixture retains its original Fragment");
     };
-    let value = PersistentRoot::from_persistent_term_value(root, core::num::NonZeroUsize::new(6));
+    let value =
+        PersistentRoot::from_persistent_term_value(root, core::num::NonZeroUsize::new(6), None);
     let retained = value.clone();
     assert!(value.same_storage(&retained));
     assert_eq!(value.fragment_backing_strong_count(), Some(1));

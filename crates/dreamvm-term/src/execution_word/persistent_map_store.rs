@@ -7136,6 +7136,7 @@ struct PersistentSemanticWorkspace {
     fragment_edge_peak: usize,
     fragment_schedule_builder_peak: u64,
     retain_fragment_schedules: bool,
+    complete_literal_roots: bool,
     nested_stores: Vec<PersistentNestedStoreEdge>,
     nested_store_indices: SemanticTable<PersistentNestedStoreIdentity, usize>,
     nested_plan_store_roots: Vec<usize>,
@@ -7200,6 +7201,7 @@ impl Default for PersistentSemanticWorkspace {
             fragment_edge_peak: 0,
             fragment_schedule_builder_peak: 0,
             retain_fragment_schedules: false,
+            complete_literal_roots: false,
             nested_stores: Vec::new(),
             nested_store_indices: SemanticTable::default(),
             nested_plan_store_roots: Vec::new(),
@@ -8507,13 +8509,27 @@ pub(super) struct PersistentSemanticForestRoot<'forest> {
 }
 
 impl PersistentSemanticForest {
+    /// Retain pre-binding roots, never the source that will own this forest.
+    pub(super) fn from_persistent_binding_roots(
+        key: PersistentRoot,
+        value: PersistentRoot,
+    ) -> Result<Self, PersistentMapRejection> {
+        let budget = SemanticWorkspaceBudget::new(usize::MAX);
+        let mut preparation_scratch = budget.scratch();
+        let mut roots = Vec::new();
+        preparation_scratch.reserve_vec(&mut roots, 2, true, "persistent literal-area roots")?;
+        roots.push(key);
+        roots.push(value);
+        Self::finish_roots(roots, None, true, &budget, preparation_scratch)
+    }
+
     pub(super) fn from_module_literal_roots(
         roots: Vec<PersistentRoot>,
         stores: &[Arc<PersistentMapStore>],
     ) -> Result<Self, PersistentMapRejection> {
         let budget = SemanticWorkspaceBudget::new(usize::MAX);
         let preparation_scratch = budget.scratch();
-        Self::finish_roots(roots, Some(stores), &budget, preparation_scratch)
+        Self::finish_roots(roots, Some(stores), false, &budget, preparation_scratch)
     }
 
     #[cfg(test)]
@@ -8548,7 +8564,7 @@ impl PersistentSemanticForest {
         roots.extend(stores.into_iter().map(|store| {
             PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(store))
         }));
-        Self::finish_roots(roots, None, budget, preparation_scratch)
+        Self::finish_roots(roots, None, false, budget, preparation_scratch)
     }
 
     pub(super) fn from_store(
@@ -8568,6 +8584,7 @@ impl PersistentSemanticForest {
     fn finish_roots(
         roots: Vec<PersistentRoot>,
         module_literal_stores: Option<&[Arc<PersistentMapStore>]>,
+        complete_literal_roots: bool,
         budget: &SemanticWorkspaceBudget,
         mut preparation_scratch: SemanticWorkspaceScratchBudget<'_>,
     ) -> Result<Self, PersistentMapRejection> {
@@ -8581,7 +8598,10 @@ impl PersistentSemanticForest {
             "live semantic Store root references",
         )?;
         root_refs.extend(roots.iter());
-        let mut workspace = PersistentSemanticWorkspace::default();
+        let mut workspace = PersistentSemanticWorkspace {
+            complete_literal_roots,
+            ..PersistentSemanticWorkspace::default()
+        };
         if let Some(stores) = module_literal_stores {
             workspace.prepare_module_literal_fragment_schedule(&root_refs, stores, Some(budget))?;
         }
@@ -9067,7 +9087,30 @@ impl PersistentSemanticWorkspace {
         root: &PersistentRoot,
         budget: Option<&SemanticWorkspaceBudget>,
     ) -> Result<Option<(usize, ResolvedFragmentRoot)>, PersistentMapRejection> {
-        self.register_fragment_root_with_schedule_roots(root, None, budget)
+        if self.complete_literal_roots {
+            let Some(fragment) = root.fragment_root() else {
+                return Ok(None);
+            };
+            if let Some(identity) = root.fragment_storage_identity()
+                && self.fragment_edge_indices.contains_key(&identity)
+            {
+                return self.register_fragment_root_with_schedule_roots(root, None, budget);
+            }
+            let mut resolved = Vec::new();
+            Self::reserve_vec(
+                &mut resolved,
+                fragment.literal_area_roots().len(),
+                true,
+                "persistent literal-area complete backing roots",
+                budget,
+            )?;
+            for root in fragment.literal_area_roots() {
+                resolved.push(root.map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?);
+            }
+            self.register_fragment_root_with_schedule_roots(root, Some(&resolved), budget)
+        } else {
+            self.register_fragment_root_with_schedule_roots(root, None, budget)
+        }
     }
 
     fn register_fragment_root_with_schedule_roots(
@@ -10176,7 +10219,8 @@ impl PersistentSemanticWorkspace {
         budget: Option<&SemanticWorkspaceBudget>,
     ) -> Result<(), PersistentMapRejection> {
         for root in roots {
-            if let [left, right] = roots
+            if !self.complete_literal_roots
+                && let [left, right] = roots
                 && let Some(identity) = left.fragment_storage_identity()
                 && right.fragment_storage_identity() == Some(identity)
                 && !self.fragment_edge_indices.contains_key(&identity)

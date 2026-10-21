@@ -5397,6 +5397,21 @@ impl WeakSharedFragmentRoot {
 }
 
 impl SharedFragmentRoot {
+    /// Borrow the complete original root table for literal-area preparation.
+    /// Discovery roots retain backing closure without becoming process roots.
+    pub(super) fn literal_area_roots(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Result<ResolvedFragmentRoot, RootResolutionRejection>> + '_
+    {
+        let backing = &self.fragment.backing;
+        (0..backing.root_group.roots.count().get() as usize).map(|index| {
+            let root = backing
+                .root_id(index)
+                .ok_or(RootResolutionRejection::UnknownRoot)?;
+            backing.resolve_root(&root)
+        })
+    }
+
     /// Exact Fragment and manifest generations retained by this root.
     #[must_use]
     pub fn fragment_identity(&self) -> UniqueFragmentIdentity {
