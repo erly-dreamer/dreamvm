@@ -1071,7 +1071,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let index = activated
                         .iter()
                         .position(|candidate: &ResidentActivatedOperandCoordinate| {
-                            candidate.value == **value
+                            matches!(candidate, ResidentActivatedOperandCoordinate::Literal { owner: ResidentActivatedOperandOwner::Execution, value: candidate } if *candidate == **value)
                         })
                         .unwrap_or_else(|| {
                             let index = activated.len();

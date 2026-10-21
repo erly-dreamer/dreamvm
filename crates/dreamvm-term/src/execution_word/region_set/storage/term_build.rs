@@ -1616,6 +1616,14 @@ impl<'build> TermBuilder<'build> {
         let definition = definition
             .map(|value| self.validate_value(value))
             .transpose()?;
+        if definition.is_some_and(|definition| {
+            !matches!(
+                self.values.get(definition),
+                Some(TermBuildValue::ExistingRoot(_))
+            )
+        }) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
         let module = self.validate_value(module)?;
         let name = self.validate_value(name)?;
         let mut field_names = BuildVec::new_in(self.values.allocator().clone());

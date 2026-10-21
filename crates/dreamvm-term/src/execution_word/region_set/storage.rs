@@ -1147,7 +1147,7 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
         let DecodedExecutionWord::Atom(index) = self.field(index)?.decode().map_err(|_| ())? else {
             return Err(());
         };
-        atom_registry::resolve(index)
+        crate::atom_registry::resolve(index)
             .map(|entry| entry.atom_index())
             .ok_or(())
     }
@@ -20844,6 +20844,17 @@ fn reachable_cold_heap_words(
                     } else {
                         4 + 2 * descriptor.pair_count
                     })
+                }
+                DescriptorRecordKind::ResidentNativeRecord => {
+                    let descriptor = record.native_record();
+                    descriptor.validate()?;
+                    Some(
+                        descriptor
+                            .children
+                            .len()
+                            .checked_add(1)
+                            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+                    )
                 }
                 DescriptorRecordKind::ResidentBinaryLease => {
                     // SAFETY: the qualified slot kind and checked record extent

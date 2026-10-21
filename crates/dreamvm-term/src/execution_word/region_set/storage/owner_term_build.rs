@@ -1089,6 +1089,18 @@ impl RegionSetOwner {
         if young_end > descriptor.young_capacity || cold_end > descriptor.cold_capacity {
             return Ok(None);
         }
+        // Imported definitions may still be staged outside the published
+        // source. The complete transaction validates their actual tuple before
+        // installing the record. Generated ordinary definitions are typed
+        // tuple nodes in this same tail.
+        if plan.nodes.iter().any(|node| {
+            matches!(node,
+                TermBuildNode::NativeRecord { definition, .. }
+                    if !matches!(plan.values[*definition], PreparedTermBuildValue::Node(_))
+            )
+        }) {
+            return Ok(None);
+        }
         let mut record_count = 0;
         for node in &plan.nodes {
             let kind = match node {
@@ -1514,15 +1526,9 @@ impl RegionSetOwner {
                     ))
                 }
                 TermBuildNode::NativeRecord {
-                    module,
-                    name,
-                    is_exported,
-                    field_names,
-                    fields,
+                    definition, fields, ..
                 } => {
-                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
-                        if ordinal == records.len())
-                        || field_names.len() != fields.len()
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal } if ordinal == records.len())
                     {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
@@ -1533,23 +1539,21 @@ impl RegionSetOwner {
                         .and_then(|n| u32::try_from(n).ok())
                         .and_then(NonZeroU32::new)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let mut names = Vec::new();
+                    let count = fields
+                        .len()
+                        .checked_add(1)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
                     let mut children = Vec::new();
-                    names
-                        .try_reserve_exact(field_names.len())
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                     children
-                        .try_reserve_exact(fields.len())
+                        .try_reserve_exact(count)
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    if !has_exact_capacity(&names, field_names.len())
-                        || !has_exact_capacity(&children, fields.len())
-                    {
+                    if !has_exact_capacity(&children, count) {
                         return Err(RegionSetTermBuildRejection::Allocation);
                     }
-                    for field_name in field_names.iter().copied() {
-                        names.push(resolve_term_build_atom(plan, field_name)?);
-                    }
-                    for (index, field) in fields.iter().copied().enumerate() {
+                    for (index, field) in core::iter::once(*definition)
+                        .chain(fields.iter().copied())
+                        .enumerate()
+                    {
                         children.push(resolve_term_build_value(
                             plan,
                             roots,
@@ -1566,19 +1570,11 @@ impl RegionSetOwner {
                             &mut work,
                         )?);
                     }
-                    let names = finish_exact_box(names, field_names.len())
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    let children = finish_exact_box(children, fields.len())
+                    let children = finish_exact_box(children, count)
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                     Some(ResidentDescriptorInput::NativeRecord(
-                        ResidentNativeRecordDescriptor::new(
-                            resolve_term_build_atom(plan, *module)?,
-                            resolve_term_build_atom(plan, *name)?,
-                            *is_exported,
-                            names,
-                            children,
-                        )
-                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+                        ResidentNativeRecordDescriptor::new(children)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
                     ))
                 }
                 TermBuildNode::Fun {

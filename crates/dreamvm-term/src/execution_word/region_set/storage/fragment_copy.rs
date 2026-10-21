@@ -627,8 +627,8 @@ enum UnplacedFragmentBinary {
 }
 
 pub(super) struct PreparedFragmentNativeRecord {
-    source_children: Box<[FragmentStorageWord]>,
-    destination_children: Vec<ExecutionWord>,
+    pub(super) source_children: Box<[FragmentStorageWord]>,
+    pub(super) destination_children: Vec<ExecutionWord>,
 }
 
 pub(super) struct PreparedFragmentFlatMap {
@@ -4937,7 +4937,7 @@ impl RegionSetOwner {
                         .storage()
                         .native_record_projection(frame.root)
                         .map_err(FragmentHeapCopyRejection::Projection)?
-                        .values,
+                        .physical_children,
                 ),
                 _ => None,
             };
