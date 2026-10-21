@@ -630,7 +630,9 @@ impl PreparedMachineChild {
         if parent_count > scratch.capacity {
             return Err(());
         }
-        let site = packet.sites().iter()
+        let site = packet
+            .sites()
+            .iter()
             .find(|site| site.source().offset.index() as u64 + 1 == scratch.metadata[2])
             .ok_or(())?;
         let (source, frame_words) = (site.source(), site.frame_words());
@@ -1227,7 +1229,10 @@ impl SelectedNativeContinuation for Continuation {
                     // The original spare still owns this control's retirement
                     // token. Terminal process cleanup marks it for the normal
                     // post-lease Task drain; do not drop the caller here.
-                    let prepared = self.external.take().expect("preadmitted incident caller seat");
+                    let prepared = self
+                        .external
+                        .take()
+                        .expect("preadmitted incident caller seat");
                     scope.park_ready_native_caller(prepared.park(self));
                     return SelectedNativeScopedRunResult::new(
                         SelectedNativeOutcome::FrameworkPanic {
@@ -1575,7 +1580,10 @@ fn execute(
     };
     let capacity = scratch.capacity;
     #[cfg(test)]
-    observation::record_opaque_alias(module.metadata.source_identity, loan.test_native_integer_child_alias());
+    observation::record_opaque_alias(
+        module.metadata.source_identity,
+        loan.test_native_integer_child_alias(),
+    );
     #[cfg(test)]
     observation::record_opaque_return(loan.test_native_integer_return_alias());
     let (entry_reductions, observed_epoch, resume, parent_count) = if private_resume {
@@ -1661,11 +1669,7 @@ fn execute(
     };
     let mut run_bank =
         |bank: &mut dreamvm_interp::NativeIntegerBank,
-         reader: dreamvm_interp::NativeLocalCallReader<
-            '_,
-            '_,
-            '_,
-        >,
+         reader: dreamvm_interp::NativeLocalCallReader<'_, '_, '_>,
          _child_bank: Option<&mut dreamvm_interp::NativeIntegerBank>| {
             let active = u32::try_from(parent_count).map_err(|_| ())?;
             let capacity = u32::try_from(capacity).map_err(|_| ())?;
@@ -2383,7 +2387,9 @@ pub(super) mod observation {
         if !matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source) {
             return;
         }
-        let Some((aliased, identity)) = evidence else { return; };
+        let Some((aliased, identity)) = evidence else {
+            return;
+        };
         watch.counts.opaque_alias_observations += 1;
         watch.counts.opaque_aliases_valid &= aliased;
         if let Some(original) = watch.opaque_identity {
@@ -2396,11 +2402,12 @@ pub(super) mod observation {
 
     pub(super) fn record_opaque_return(evidence: Option<bool>) {
         let mut watch = WATCH.get();
-        if watch.counts.opaque_alias_observations == 0 { return; }
+        if watch.counts.opaque_alias_observations == 0 {
+            return;
+        }
         if let Some(aliased) = evidence {
-            watch.counts.opaque_return_alias = Some(
-                watch.counts.opaque_return_alias.unwrap_or(true) && aliased,
-            );
+            watch.counts.opaque_return_alias =
+                Some(watch.counts.opaque_return_alias.unwrap_or(true) && aliased);
             WATCH.set(watch);
         }
     }

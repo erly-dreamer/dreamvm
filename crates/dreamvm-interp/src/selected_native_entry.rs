@@ -3051,15 +3051,17 @@ impl Dispatcher<'_, '_> {
                 .external_spare
                 .as_ref()
                 .and_then(|attachment| attachment.bank.as_ref())
-                .is_none_or(|bank| {
-                    bank.parents.len() != child_capacity || !bank.frozen
-                })
+                .is_none_or(|bank| bank.parents.len() != child_capacity || !bank.frozen)
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        let child_site = child_packet.verify_current_frame(
-            stopped.source, INTEGER_RUNNING_X_WORDS, INTEGER_CURRENT_Y_WORDS,
-        ).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let child_site = child_packet
+            .verify_current_frame(
+                stopped.source,
+                INTEGER_RUNNING_X_WORDS,
+                INTEGER_CURRENT_Y_WORDS,
+            )
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
         let child_words = self
             .process
             .stack_words
@@ -3070,11 +3072,7 @@ impl Dispatcher<'_, '_> {
                     .ok_or(NativeLocalCallEntryRefusal::Publication)?,
             )
             .and_then(|words| words.checked_add(usize::from(stopped.frame_words)))
-            .and_then(|words| {
-                words.checked_add(usize::from(
-                    child_site.frame_open(),
-                ))
-            })
+            .and_then(|words| words.checked_add(usize::from(child_site.frame_open())))
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         let mut attachment = self
             .process
@@ -3120,20 +3118,20 @@ impl Dispatcher<'_, '_> {
         self.slot_steps = child.slot_steps;
         self.process.gates.clear_paid_call_source();
         self.commit_native_local_call_entry(child, site.commit);
-            let state = self
-                .process
-                .native_local_call
-                .active
-                .as_mut()
-                .expect("entered child owns active state");
-            state.capacity = child_capacity;
-            state.parents = stopped.parent_count;
-            state.frame_words = stopped.frame_words;
-            state.source = stopped.source;
-            state.resume = stopped.source.offset.index() as u64 + 1;
-            state.paid = child_site.debit().paid_reductions();
-            self.process.ip = stopped.source.offset.index();
-            self.process.stack_words = child_words;
+        let state = self
+            .process
+            .native_local_call
+            .active
+            .as_mut()
+            .expect("entered child owns active state");
+        state.capacity = child_capacity;
+        state.parents = stopped.parent_count;
+        state.frame_words = stopped.frame_words;
+        state.source = stopped.source;
+        state.resume = stopped.source.offset.index() as u64 + 1;
+        state.paid = child_site.debit().paid_reductions();
+        self.process.ip = stopped.source.offset.index();
+        self.process.stack_words = child_words;
         self.process.gates.note_native_state();
         Ok(())
     }
@@ -4089,17 +4087,35 @@ impl NativeLocalCallLoan<'_, '_> {
         use std::hash::{Hash, Hasher};
         let state = self.process.native_local_call.active.as_ref()?;
         let child = self.process.native_local_call.bank.as_ref()?;
-        if !child.frozen || state.parents == 0 { return None; }
+        if !child.frozen || state.parents == 0 {
+            return None;
+        }
         let caller = self.process.call_stack.iter().rev().find_map(|frame| {
-            frame.native_caller.as_ref()?.frozen_bank().map(|(bank, _)| bank)
+            frame
+                .native_caller
+                .as_ref()?
+                .frozen_bank()
+                .map(|(bank, _)| bank)
         })?;
-        let original = caller.y.iter().enumerate()
-            .find(|(index, _)| caller.live_y & (1 << index) != 0)?.1;
-        let aliased = child.parents[..state.parents].iter().all(|parent| parent.y0 == *original)
-            && child.y.iter().enumerate().filter(|(index, _)| child.live_y & (1 << index) != 0)
+        let original = caller
+            .y
+            .iter()
+            .enumerate()
+            .find(|(index, _)| caller.live_y & (1 << index) != 0)?
+            .1;
+        let aliased = child.parents[..state.parents]
+            .iter()
+            .all(|parent| parent.y0 == *original)
+            && child
+                .y
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| child.live_y & (1 << index) != 0)
                 .all(|(_, word)| word == original);
         let mut identity = std::collections::hash_map::DefaultHasher::new();
-        dreamvm_term::execution_word_proof().execution_bits(*original).hash(&mut identity);
+        dreamvm_term::execution_word_proof()
+            .execution_bits(*original)
+            .hash(&mut identity);
         Some((aliased, identity.finish()))
     }
     /// Compare the actual returned X0 with the restored caller's held root.
@@ -4108,9 +4124,15 @@ impl NativeLocalCallLoan<'_, '_> {
     pub fn test_native_integer_return_alias(&self) -> Option<bool> {
         let state = self.process.native_local_call.active.as_ref()?;
         let bank = self.process.native_local_call.bank.as_ref()?;
-        if !state.returned_x_clobber || bank.live_x & 1 == 0 { return None; }
-        let held = bank.y.iter().enumerate()
-            .find(|(index, _)| bank.live_y & (1 << index) != 0)?.1;
+        if !state.returned_x_clobber || bank.live_x & 1 == 0 {
+            return None;
+        }
+        let held = bank
+            .y
+            .iter()
+            .enumerate()
+            .find(|(index, _)| bank.live_y & (1 << index) != 0)?
+            .1;
         Some(bank.x[0] == *held)
     }
     /// Current original slot budget, including the accepted call debit.
@@ -4617,31 +4639,31 @@ impl NativeLocalCallLoan<'_, '_> {
         }
         let mut live_x = 0u8;
         let mut live_y = 0u8;
-            let current = child_packet
-                .verify_current_frame(
-                    stopped.source,
-                    INTEGER_RUNNING_X_WORDS,
-                    INTEGER_CURRENT_Y_WORDS,
-                )
-                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
-            if current.frame_words() != stopped.frame_words {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            }
-            for root in current.roots() {
-                match root.location {
-                    StatepointLocation::RunningXBank { index }
-                        if usize::from(index) < INTEGER_RUNNING_X_WORDS =>
-                    {
-                        live_x |= 1 << index
-                    }
-                    StatepointLocation::ActivationWordSpill { word, .. }
-                        if (word as usize) < INTEGER_CURRENT_Y_WORDS =>
-                    {
-                        live_y |= 1 << word
-                    }
-                    _ => return Err(NativeLocalCallEntryRefusal::Publication),
+        let current = child_packet
+            .verify_current_frame(
+                stopped.source,
+                INTEGER_RUNNING_X_WORDS,
+                INTEGER_CURRENT_Y_WORDS,
+            )
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        if current.frame_words() != stopped.frame_words {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        for root in current.roots() {
+            match root.location {
+                StatepointLocation::RunningXBank { index }
+                    if usize::from(index) < INTEGER_RUNNING_X_WORDS =>
+                {
+                    live_x |= 1 << index
                 }
+                StatepointLocation::ActivationWordSpill { word, .. }
+                    if (word as usize) < INTEGER_CURRENT_Y_WORDS =>
+                {
+                    live_y |= 1 << word
+                }
+                _ => return Err(NativeLocalCallEntryRefusal::Publication),
             }
+        }
         let bank = self
             .process
             .native_local_call

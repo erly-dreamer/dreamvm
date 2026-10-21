@@ -7095,11 +7095,21 @@ mod tests {
             // the prepared native caller, with its single external call.
             for head in ["run", "burn"] {
                 let arity = if head == "run" { 2 } else { 1 };
-                let entry = caller.resolve_exported_function(&erly_symbols::Atom::known(head), arity)
-                    .or_else(|| caller.functions.iter().find(|function| {
-                        function.arity == arity
-                            && caller.atom_image.get(function.name).is_some_and(|name| name.as_str() == head)
-                    }).and_then(|function| caller.label_offsets.get(&function.entry).copied()))
+                let entry = caller
+                    .resolve_exported_function(&erly_symbols::Atom::known(head), arity)
+                    .or_else(|| {
+                        caller
+                            .functions
+                            .iter()
+                            .find(|function| {
+                                function.arity == arity
+                                    && caller
+                                        .atom_image
+                                        .get(function.name)
+                                        .is_some_and(|name| name.as_str() == head)
+                            })
+                            .and_then(|function| caller.label_offsets.get(&function.entry).copied())
+                    })
                     .expect("real interpreted prefix head");
                 caller.jit_skip_mark(entry);
             }
@@ -7201,7 +7211,14 @@ mod tests {
             assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
             if matches!(head, "hold_native" | "hold_retire") || machine_child {
                 let entry = nested
-                    .resolve_exported_function(&erly_symbols::Atom::known(if machine_child { "hold" } else { "hold_unwind" }), 2)
+                    .resolve_exported_function(
+                        &erly_symbols::Atom::known(if machine_child {
+                            "hold"
+                        } else {
+                            "hold_unwind"
+                        }),
+                        2,
+                    )
                     .unwrap();
                 let waiter = pending(owner.request_integer_head(
                     &nested,
@@ -7350,7 +7367,14 @@ mod tests {
                 )
                 .unwrap();
             let pid = scheduler
-                .try_spawn_activated_boot_driver(Arc::clone(if machine_child { &caller_driver } else { &observer }), entry)
+                .try_spawn_activated_boot_driver(
+                    Arc::clone(if machine_child {
+                        &caller_driver
+                    } else {
+                        &observer
+                    }),
+                    entry,
+                )
                 .unwrap();
             let signal_from = (measured_run && action == RetainedCallerAction::SignalFrontier)
                 .then(|| scheduler.test_admit_resident(Default::default()));
@@ -7372,7 +7396,8 @@ mod tests {
             if let Some(probe) = &ready_probe {
                 probe.reset();
             }
-            if head == "hold_retire" || action == RetainedCallerAction::QuietReturn || machine_child {
+            if head == "hold_retire" || action == RetainedCallerAction::QuietReturn || machine_child
+            {
                 execution_word_invocation::observation::begin(sources[1], 256);
             } else if recursive {
                 execution_word_invocation::observation::begin(sources[0], parent_capacity);
@@ -7630,9 +7655,13 @@ mod tests {
                             .is_some_and(|value| value.0 > 0))
                 {
                     if native && machine_child {
-                        let (banks, parents, _, actual_root) = scheduler.test_retained_native_integer_banks(&pid).unwrap();
+                        let (banks, parents, _, actual_root) =
+                            scheduler.test_retained_native_integer_banks(&pid).unwrap();
                         assert_eq!((banks, parents), (1, 0), "actual acyclic caller attachment");
-                        assert!(actual_root.is_some(), "opaque root in the actual caller bank");
+                        assert!(
+                            actual_root.is_some(),
+                            "opaque root in the actual caller bank"
+                        );
                     }
                     if action == RetainedCallerAction::MinorGc {
                         assert!(scheduler.test_request_minor_gc(&pid, &pid, 97104));
@@ -7750,7 +7779,10 @@ mod tests {
                 result.max_owned_controls = counts.max_owned_controls;
                 result.collections = scheduler.vm_registries().gc_accounting.totals().0 - gc_before;
                 result.put_boundary = put_probe.as_ref().map(|probe| probe.snapshot());
-                if head == "hold_retire" || action == RetainedCallerAction::QuietReturn || machine_child {
+                if head == "hold_retire"
+                    || action == RetainedCallerAction::QuietReturn
+                    || machine_child
+                {
                     result.nested_execution =
                         Some(execution_word_invocation::observation::snapshot());
                 }
@@ -7764,31 +7796,61 @@ mod tests {
     }
 
     #[cfg(all(
-        target_arch = "x86_64", target_os = "linux", not(miri),
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
         feature = "integer-machine-child-jit"
     ))]
     #[test]
     fn real_scheduler_machine_child_yield_preserves_opaque_banks() {
         for action in [RetainedCallerAction::MinorGc, RetainedCallerAction::MajorGc] {
-            let native = real_scheduler_retained_external_from(true, "jit_machine_child", "hold", action);
-            let control = real_scheduler_retained_external_from(false, "jit_machine_child", "hold", action);
+            let native =
+                real_scheduler_retained_external_from(true, "jit_machine_child", "hold", action);
+            let control =
+                real_scheduler_retained_external_from(false, "jit_machine_child", "hold", action);
             assert_eq!(native.outcome, control.outcome);
             native.assert_same_semantic_reductions(&control);
             assert_eq!(native.retained_calls, 0, "no host CallOut retention");
             assert_eq!(native.ready_transfers, 0, "no host ready transfer");
-            let execution = native.nested_execution.expect("actual closed child observations");
-            assert!(execution.resumes > 0, "fresh child entry after the real slot end: {execution:?}");
-            assert_eq!(execution.exits[0], 1, "one actual child Return: {execution:?}");
-            assert!(execution.opaque_alias_observations >= 2, "actual caller and child bank reads: {execution:?}");
-            assert!(execution.opaque_aliases_valid && execution.opaque_root_relocated,
-                "same original object in caller and child roles before and after moving GC: {execution:?}");
-            assert_eq!(execution.opaque_return_alias, Some(true),
-                "actual returned caller X0 aliases its held T: {execution:?}");
+            let execution = native
+                .nested_execution
+                .expect("actual closed child observations");
+            assert!(
+                execution.resumes > 0,
+                "fresh child entry after the real slot end: {execution:?}"
+            );
+            assert_eq!(
+                execution.exits[0], 1,
+                "one actual child Return: {execution:?}"
+            );
+            assert!(
+                execution.opaque_alias_observations >= 2,
+                "actual caller and child bank reads: {execution:?}"
+            );
+            assert!(
+                execution.opaque_aliases_valid && execution.opaque_root_relocated,
+                "same original object in caller and child roles before and after moving GC: {execution:?}"
+            );
+            assert_eq!(
+                execution.opaque_return_alias,
+                Some(true),
+                "actual returned caller X0 aliases its held T: {execution:?}"
+            );
             assert!(native.collections > 0 && control.collections > 0);
             if action == RetainedCallerAction::MinorGc {
-                assert!(native.collection_ends.iter().any(|collection| collection.minor_passes > 0));
+                assert!(
+                    native
+                        .collection_ends
+                        .iter()
+                        .any(|collection| collection.minor_passes > 0)
+                );
             } else {
-                assert!(native.collection_ends.iter().any(|collection| collection.major_full_sweep_passes > 0));
+                assert!(
+                    native
+                        .collection_ends
+                        .iter()
+                        .any(|collection| collection.major_full_sweep_passes > 0)
+                );
             }
         }
     }

@@ -1468,7 +1468,8 @@ pub(crate) fn lower_integer_body(
                 let done = builder.create_block();
                 builder.ins().brif(has_parent, restore, &[], done, &[]);
                 builder.switch_to_block(done);
-                let (term_stores, _normalization_stores, scalar_stores) = publish(&mut builder, site, &variables, inputs)?;
+                let (term_stores, _normalization_stores, scalar_stores) =
+                    publish(&mut builder, site, &variables, inputs)?;
                 emitted_exits
                     .try_reserve(1)
                     .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -1589,7 +1590,8 @@ pub(crate) fn lower_integer_body(
     builder.ins().return_(&[status]);
     for (block, site, exit) in pending_exits {
         builder.switch_to_block(block);
-        let (term_stores, _normalization_stores, scalar_stores) = publish(&mut builder, site, &variables, inputs)?;
+        let (term_stores, _normalization_stores, scalar_stores) =
+            publish(&mut builder, site, &variables, inputs)?;
         emitted_exits
             .try_reserve(1)
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -1997,7 +1999,8 @@ fn publish(
     #[cfg(feature = "integer-machine-child-jit")]
     let mut normalization_stores = {
         let mut stores = Vec::new();
-        stores.try_reserve_exact(INTEGER_RUNNING_X_WORDS + INTEGER_CURRENT_Y_WORDS)
+        stores
+            .try_reserve_exact(INTEGER_RUNNING_X_WORDS + INTEGER_CURRENT_Y_WORDS)
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
         stores
     };
@@ -2008,7 +2011,10 @@ fn publish(
     for index in 0..INTEGER_RUNNING_X_WORDS as u16 {
         if variables.used_x[index as usize] && !site.initialized.contains(Register::X(index)) {
             let nil = builder.ins().iconst(I64, NIL_WORD as i64);
-            let _store = builder.ins().store(MemFlagsData::new(), nil, inputs.x, i32::from(index) * 8);
+            let _store =
+                builder
+                    .ins()
+                    .store(MemFlagsData::new(), nil, inputs.x, i32::from(index) * 8);
             #[cfg(feature = "integer-machine-child-jit")]
             normalization_stores.push((Register::X(index), _store));
         }
@@ -2020,7 +2026,10 @@ fn publish(
                 .ins()
                 .iconst(I64, proof.execution_bits(proof.non_value()) as i64);
             let _store = builder.ins().store(
-                MemFlagsData::new(), non_value, inputs.y, i32::from(index) * 8,
+                MemFlagsData::new(),
+                non_value,
+                inputs.y,
+                i32::from(index) * 8,
             );
             #[cfg(feature = "integer-machine-child-jit")]
             normalization_stores.push((Register::Y(index), _store));

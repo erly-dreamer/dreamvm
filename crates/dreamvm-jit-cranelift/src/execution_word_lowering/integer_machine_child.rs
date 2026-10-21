@@ -186,9 +186,16 @@ pub(super) fn emit(
             store(builder, inputs.y, index * 8, value);
         }
     }
-    let source = builder.ins().iconst(I64, selector_for(site.source.offset.index())?);
+    let source = builder
+        .ins()
+        .iconst(I64, selector_for(site.source.offset.index())?);
     let parent_count = builder.use_var(variables.parent_count);
-    for (offset, value) in [(0, remaining), (8, inputs.observed), (16, source), (24, parent_count)] {
+    for (offset, value) in [
+        (0, remaining),
+        (8, inputs.observed),
+        (16, source),
+        (24, parent_count),
+    ] {
         store(builder, inputs.metadata, offset, value);
     }
     let zero = builder.ins().iconst(I64, 0);
