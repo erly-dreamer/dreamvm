@@ -9656,3 +9656,70 @@ fn persistent_map_nested_store_contains_hostile_retirement_during_drop_and_unwin
     assert!(hostile_probe.upgrade().is_none());
     assert_eq!(unwind_hostile_drops.load(AtomicOrdering::Relaxed), 1);
 }
+
+#[cfg(feature = "point-binary-validation")]
+#[test]
+fn point_binary_validation_retains_preparation_budgets_and_fallback_work() {
+    let domains = TestDomains::new();
+    let (inline, _) = domains.inline_binary(&[0xa5, 0x80], 9);
+    let (leased, _) = domains.leased_binary(
+        BinaryStorage::ordinary(Arc::from(vec![0xa5; 66])),
+        ObjectKind::BitBinary,
+        519,
+        3,
+    );
+    let (compound, _) = domains.tuple_of_smalls(&[1, 2, 3]);
+    let immediate = small(7);
+    for root in [&inline, &leased, &compound, &immediate] {
+        for limit in [0, 1, 64, 256, 1024, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES] {
+            let mut hashed = PersistentSemanticWorkspace::default();
+            let expected = hashed.hash_root_with_operation_limit(&FixedMapKeyState, root, limit)
+                .map(|_| ());
+            let mut validated = PersistentSemanticWorkspace::default();
+            let observed = validated.validate_point_value(root, limit);
+            assert_eq!(observed, expected, "the preparation refusal is unchanged at {limit}");
+            if observed.is_ok() {
+                let mut expected_work = hashed.work();
+                if std::ptr::eq(root, &inline) || std::ptr::eq(root, &leased) {
+                    expected_work.mixer_finishes -= 1;
+                }
+                assert_eq!(validated.work(), expected_work);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "point-binary-validation")]
+#[test]
+fn point_binary_validation_keeps_key_routing_and_refused_value_custody() {
+    let domains = TestDomains::new();
+    let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
+    let (key, _) = domains.inline_binary(&[0x5a], 8);
+    let (value, value_probe) = domains.leased_binary(
+        BinaryStorage::ordinary(Arc::from(vec![0xa5; 66])),
+        ObjectKind::Binary,
+        520,
+        3,
+    );
+    let expected_hash = empty.map_update_hash_for_test(&key).unwrap();
+    arm_fault(PersistentMapFault::BeforeKernelMutation);
+    let failure = empty.scope(&domains.vm).unwrap().put(key, value).err().unwrap();
+    assert_eq!(failure.cause(), &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation));
+    assert!(value_probe.upgrade().is_some());
+    let (_, key, value) = failure.into_parts();
+    assert_eq!(empty.map_update_hash_for_test(&key).unwrap(), expected_hash);
+    let inserted = empty.scope(&domains.vm).unwrap().put(key, value).unwrap();
+    let (query, _) = domains.inline_binary(&[0x5a], 8);
+    let (entry, _) = inserted.store.scope(&domains.vm).unwrap().get(&query).unwrap();
+    let entry = entry.unwrap();
+    let (expected, _) = domains.leased_binary(
+        BinaryStorage::ordinary(Arc::from(vec![0xa5; 66])),
+        ObjectKind::Binary,
+        520,
+        3,
+    );
+    assert!(semantic_equal(entry.value(), &expected).unwrap().0);
+    drop(entry);
+    drop(inserted);
+    assert!(value_probe.upgrade().is_none());
+}

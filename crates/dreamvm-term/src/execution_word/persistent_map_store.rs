@@ -8765,6 +8765,36 @@ impl PersistentSemanticWorkspace {
         Ok(hash)
     }
 
+    #[cfg(feature = "point-binary-validation")]
+    fn validate_point_value(
+        &mut self,
+        root: &PersistentRoot,
+        configured_known_payload_bytes: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        let mut operation = PreparedSemanticOperation::with_limit(
+            PersistentSemanticWorkspace::default(),
+            configured_known_payload_bytes,
+        );
+        let operation_work = {
+            let PreparedSemanticOperation { prepared, budget } = &mut operation;
+            prepared.prepare_nested_maps(&[root], Some(budget))?;
+            let source = prepared.prepared_source(root)?;
+            let value = source.root_value()?;
+            // The joined Binary view already qualifies the immutable owner,
+            // manifest and visible window. A value needs no routing digest.
+            let work = match value {
+                SemanticValue::Scalar(SemanticScalar::Binary(_)) => SemanticWork::default(),
+                value => {
+                    exact_semantic_value_hash_using_budget(&FixedMapKeyState, &source, value, budget)?.1
+                }
+            };
+            prepared.record(work)?;
+            prepared.finish_nested_operation()?;
+            prepared.work()
+        };
+        self.record(operation_work)
+    }
+
     fn exact_equal_operation(
         &mut self,
         left: &PersistentRoot,
@@ -18987,6 +19017,9 @@ impl PersistentMapScope<'_, '_> {
                     None
                 }
             };
+            #[cfg(feature = "point-binary-validation")]
+            workspace.validate_point_value(&value, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)?;
+            #[cfg(not(feature = "point-binary-validation"))]
             workspace.hash_root(&FixedMapKeyState, &value)?;
             let lineage = self.prepare_put_lineage(lookup.entry.as_ref(), &key, &mut workspace)?;
             if let PersistentMapPointOwnership::PersistentTermCohort {
