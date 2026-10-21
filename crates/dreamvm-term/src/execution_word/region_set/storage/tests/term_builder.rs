@@ -3616,7 +3616,7 @@ fn lexical_peer_message_copy_routes_large_flat_map_placement() {
         .unwrap() as usize;
     assert_ne!(
         copied_words,
-        3 + 4 + 2 * 33,
+        2 + 4 + 2 * 33,
         "HAMT routes change the map shell"
     );
     for (free, expect_fragment) in [(copied_words, true), (copied_words + 1, false)] {
