@@ -533,10 +533,23 @@ impl PreparedMachineChild {
         }
         let (request, mut site) = scope.prepare_native_machine_child(caller, packet, source)?;
         let owner = service.upgrade()?;
-        let binding = scope.with_native_binding(|server, _| {
+        let binding = scope.with_native_binding(|server, bifs| {
             // Readiness alone is not permission: this same original service
             // must still be Open when it issues the exact generation binding.
             if !owner.machine_child_integer_entry_ready(request.callable(), request.entry_ip(), request.arity()) {
+                // Only pure source preparation is submitted. The existing
+                // worker retains no callable request or invocation owner, and
+                // the caller keeps its ordinary projection or CallOut path.
+                let declaration = owner.inner.plan.limits().artifact().prebuild_declaration();
+                let pending = owner.request_integer_head_for(
+                    request.callable().module().module(),
+                    request.entry_ip(),
+                    request.arity(),
+                    bifs,
+                    declaration,
+                    IntegerEntryPurpose::MachineChild,
+                );
+                drop(pending);
                 return None;
             }
             owner.bind_callable_product_head(
