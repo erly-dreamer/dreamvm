@@ -33,8 +33,8 @@
 //!   and every curated entry in full.
 
 use super::{
-    compile_term_formatter, mise_available, mise_in_workspace, render_expected_values,
-    verify_resolved_otp_version, workspace_root,
+    compile_term_formatter, mise_in_workspace, read_oracle_preamble, render_expected_values,
+    verify_oracle_output, write_oracle_output,
 };
 
 /// The committed counters oracle path, relative to the workspace root.
@@ -93,17 +93,13 @@ fn parse_entries(committed: &str) -> Result<CountersFile, String> {
 /// pinned OTP and write it.  Curated entries are read through.
 pub fn gen_counters_oracle() -> Result<(), String> {
     let (toml, otp_version, n) = build_counters_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(COUNTERS_ORACLE_REL);
-    std::fs::write(&oracle_path, toml)
-        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
-
-    eprintln!(
-        "gen-counters-oracle: regenerated {} from OTP {otp_version} ({n} entries)",
-        oracle_path.display(),
-    );
-    Ok(())
+    write_oracle_output(
+        "gen-counters-oracle",
+        COUNTERS_ORACLE_REL,
+        &toml,
+        &otp_version,
+        &format!("{n} entries"),
+    )
 }
 
 /// Verify the committed counters oracle WITHOUT mutating it.
@@ -114,44 +110,20 @@ pub fn gen_counters_oracle() -> Result<(), String> {
 /// uses so the aggregate sweep leaves the worktree clean (ADR 0008).
 pub(crate) fn verify_counters_oracle() -> Result<(), String> {
     let (regenerated, otp_version, _n) = build_counters_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(COUNTERS_ORACLE_REL);
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
-
-    if committed == regenerated {
-        eprintln!(
-            "gen-counters-oracle (verify): {} matches OTP {otp_version} -- ok",
-            oracle_path.display()
-        );
-        Ok(())
-    } else {
-        Err(format!(
-            "counters oracle drift: regenerating from OTP {otp_version} produces a file that \
-             differs from the committed {}. Run `cargo xtask gen-counters-oracle` to refresh \
-             it, then review the diff (ADR 0008).",
-            oracle_path.display()
-        ))
-    }
+    verify_oracle_output(
+        "gen-counters-oracle",
+        "counters",
+        COUNTERS_ORACLE_REL,
+        &regenerated,
+        &otp_version,
+    )
 }
 
 /// Drive the pinned OTP over every non-curated entry and render the oracle TOML
 /// in memory.  Returns `(toml, otp_version, entry_count)`.  Spawns `erl` once
 /// but writes nothing -- both the write and verify paths build on this.
 fn build_counters_oracle_toml() -> Result<(String, String, usize), String> {
-    let workspace_root = workspace_root()?;
-    if !mise_available(&workspace_root) {
-        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
-             then run `mise install` to activate the pinned OTP toolchain"
-            .to_string());
-    }
-
-    let otp_version = verify_resolved_otp_version(&workspace_root)?;
-    let oracle_path = workspace_root.join(COUNTERS_ORACLE_REL);
-
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    let (workspace_root, otp_version, committed) = read_oracle_preamble(COUNTERS_ORACLE_REL)?;
     let parsed = parse_entries(&committed)?;
 
     // Compile the canonical numeric term formatter (see compile_term_formatter).

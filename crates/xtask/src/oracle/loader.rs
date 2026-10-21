@@ -19,7 +19,9 @@
 
 use std::path::Path;
 
-use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
+use super::{
+    mise_in_workspace, oracle_toolchain_preamble, verify_oracle_output, write_oracle_output,
+};
 
 const LOADER_ORACLE_REL: &str = "crates/dreamvm-loader/tests/oracles/loader_oracle.toml";
 const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";
@@ -102,49 +104,29 @@ struct Local {
 /// Regenerate the entire committed loader oracle from pinned OTP output.
 pub fn gen_loader_oracle() -> Result<(), String> {
     let (toml, otp_version) = build_loader_oracle_toml()?;
-    let oracle_path = workspace_root()?.join(LOADER_ORACLE_REL);
-    std::fs::write(&oracle_path, toml)
-        .map_err(|error| format!("writing {}: {error}", oracle_path.display()))?;
-    eprintln!(
-        "gen-loader-oracle: regenerated {} from OTP {otp_version} ({} fixtures)",
-        oracle_path.display(),
-        FIXTURES.len()
-    );
-    Ok(())
+    write_oracle_output(
+        "gen-loader-oracle",
+        LOADER_ORACLE_REL,
+        &toml,
+        &otp_version,
+        &format!("{} fixtures", FIXTURES.len()),
+    )
 }
 
 /// Regenerate in memory and byte-compare without changing the worktree.
 pub(crate) fn verify_loader_oracle() -> Result<(), String> {
     let (regenerated, otp_version) = build_loader_oracle_toml()?;
-    let oracle_path = workspace_root()?.join(LOADER_ORACLE_REL);
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|error| format!("reading {}: {error}", oracle_path.display()))?;
-
-    if committed == regenerated {
-        eprintln!(
-            "gen-loader-oracle (verify): {} matches OTP {otp_version} -- ok",
-            oracle_path.display()
-        );
-        Ok(())
-    } else {
-        Err(format!(
-            "loader oracle drift: pinned OTP {otp_version} produces a projection that differs \
-             from {}. Run `cargo xtask gen-loader-oracle`, then review the diff (ADR 0008).",
-            oracle_path.display()
-        ))
-    }
+    verify_oracle_output(
+        "gen-loader-oracle",
+        "loader",
+        LOADER_ORACLE_REL,
+        &regenerated,
+        &otp_version,
+    )
 }
 
 fn build_loader_oracle_toml() -> Result<(String, String), String> {
-    let root = workspace_root()?;
-    if !mise_available(&root) {
-        return Err(
-            "mise not found on PATH; install it and run `mise install` to activate pinned OTP"
-                .to_string(),
-        );
-    }
-
-    let otp_version = verify_resolved_otp_version(&root)?;
+    let (root, otp_version) = oracle_toolchain_preamble()?;
     let fixtures_dir = root.join(FIXTURES_REL);
     let mut projections = Vec::with_capacity(FIXTURES.len());
 

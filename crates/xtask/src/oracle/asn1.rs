@@ -28,7 +28,9 @@
 //! The DREAM-side oracle test (`tests/ber_oracle.rs`) replays every entry
 //! against DREAM's codec and asserts equality.
 
-use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
+use super::{
+    mise_in_workspace, oracle_toolchain_preamble, verify_oracle_output, write_oracle_output,
+};
 
 /// A PER fixture: an instruction stream and a human-readable name.
 struct PerCase {
@@ -94,20 +96,17 @@ type Asn1OracleBuild = (String, String, (usize, usize, usize, usize, usize));
 /// pinned OTP NIF and write it to disk.
 pub fn gen_asn1_oracle() -> Result<(), String> {
     let (toml, otp_version, counts) = build_asn1_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(ASN1_ORACLE_REL);
-    std::fs::write(&oracle_path, toml)
-        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
-
     let (per, dec, rt, derr, enc) = counts;
-    eprintln!(
-        "gen-asn1-oracle: regenerated {} from OTP {otp_version} \
-         ({per} PER + {dec} decode + {rt} roundtrip + {derr} decode-error \
-         + {enc} encode entries)",
-        oracle_path.display(),
-    );
-    Ok(())
+    write_oracle_output(
+        "gen-asn1-oracle",
+        ASN1_ORACLE_REL,
+        &toml,
+        &otp_version,
+        &format!(
+            "{per} PER + {dec} decode + {rt} roundtrip + {derr} decode-error \
+             + {enc} encode entries"
+        ),
+    )
 }
 
 /// Verify the committed asn1 oracle WITHOUT mutating it.
@@ -120,26 +119,13 @@ pub fn gen_asn1_oracle() -> Result<(), String> {
 /// sweep already honours (ADR 0008).
 pub fn verify_asn1_oracle() -> Result<(), String> {
     let (regenerated, otp_version, _counts) = build_asn1_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(ASN1_ORACLE_REL);
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
-
-    if committed == regenerated {
-        eprintln!(
-            "gen-asn1-oracle (verify): {} matches OTP {otp_version} -- ok",
-            oracle_path.display()
-        );
-        Ok(())
-    } else {
-        Err(format!(
-            "asn1 oracle drift: regenerating from OTP {otp_version} produces a \
-             file that differs from the committed {}. Run `cargo xtask \
-             gen-asn1-oracle` to refresh it, then review the diff (ADR 0008).",
-            oracle_path.display()
-        ))
-    }
+    verify_oracle_output(
+        "gen-asn1-oracle",
+        "asn1",
+        ASN1_ORACLE_REL,
+        &regenerated,
+        &otp_version,
+    )
 }
 
 /// Drive the pinned OTP `asn1rt_nif` NIF over the fixture table and render the
@@ -150,14 +136,7 @@ pub fn verify_asn1_oracle() -> Result<(), String> {
 /// filesystem: it spawns `erl` but writes nothing. Both `gen_asn1_oracle`
 /// (which writes) and `verify_asn1_oracle` (which compares) build on this.
 fn build_asn1_oracle_toml() -> Result<Asn1OracleBuild, String> {
-    let workspace_root = workspace_root()?;
-    if !mise_available(&workspace_root) {
-        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
-             then run `mise install` to activate the pinned OTP toolchain"
-            .to_string());
-    }
-
-    let otp_version = verify_resolved_otp_version(&workspace_root)?;
+    let (workspace_root, otp_version) = oracle_toolchain_preamble()?;
 
     // PER instruction-stream fixtures. Each exercises a distinct opcode path.
     let per_cases: &[PerCase] = &[

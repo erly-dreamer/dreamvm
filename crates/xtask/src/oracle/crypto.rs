@@ -37,7 +37,9 @@
 //! The DREAM-side oracle test (`tests/oracle.rs`) replays every entry against
 //! DREAM's crypto BIFs and asserts the output bytes (or exception) match.
 
-use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
+use super::{
+    mise_in_workspace, oracle_toolchain_preamble, verify_oracle_output, write_oracle_output,
+};
 
 /// The committed crypto oracle path, relative to the workspace root.
 const CRYPTO_ORACLE_REL: &str = "crates/dreamvm-bif-crypto/tests/oracles/crypto_oracle.toml";
@@ -505,17 +507,13 @@ fn scenarios() -> Vec<Scenario> {
 /// Fully regenerate the crypto oracle TOML from the pinned OTP and write it.
 pub fn gen_crypto_oracle() -> Result<(), String> {
     let (toml, otp_version, n) = build_crypto_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(CRYPTO_ORACLE_REL);
-    std::fs::write(&oracle_path, toml)
-        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
-
-    eprintln!(
-        "gen-crypto-oracle: regenerated {} from OTP {otp_version} ({n} entries)",
-        oracle_path.display(),
-    );
-    Ok(())
+    write_oracle_output(
+        "gen-crypto-oracle",
+        CRYPTO_ORACLE_REL,
+        &toml,
+        &otp_version,
+        &format!("{n} entries"),
+    )
 }
 
 /// Verify the committed crypto oracle WITHOUT mutating it.
@@ -526,40 +524,20 @@ pub fn gen_crypto_oracle() -> Result<(), String> {
 /// uses so the aggregate sweep leaves the worktree clean (ADR 0008).
 pub fn verify_crypto_oracle() -> Result<(), String> {
     let (regenerated, otp_version, _n) = build_crypto_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(CRYPTO_ORACLE_REL);
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
-
-    if committed == regenerated {
-        eprintln!(
-            "gen-crypto-oracle (verify): {} matches OTP {otp_version} -- ok",
-            oracle_path.display()
-        );
-        Ok(())
-    } else {
-        Err(format!(
-            "crypto oracle drift: regenerating from OTP {otp_version} produces a \
-             file that differs from the committed {}. Run `cargo xtask \
-             gen-crypto-oracle` to refresh it, then review the diff (ADR 0008).",
-            oracle_path.display()
-        ))
-    }
+    verify_oracle_output(
+        "gen-crypto-oracle",
+        "crypto",
+        CRYPTO_ORACLE_REL,
+        &regenerated,
+        &otp_version,
+    )
 }
 
 /// Drive the pinned OTP over the scenario table and render the oracle TOML in
 /// memory. Returns `(toml, otp_version, entry_count)`. Spawns `erl` but writes
 /// nothing -- both the write and verify paths build on this.
 fn build_crypto_oracle_toml() -> Result<(String, String, usize), String> {
-    let workspace_root = workspace_root()?;
-    if !mise_available(&workspace_root) {
-        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
-             then run `mise install` to activate the pinned OTP toolchain"
-            .to_string());
-    }
-
-    let otp_version = verify_resolved_otp_version(&workspace_root)?;
+    let (workspace_root, otp_version) = oracle_toolchain_preamble()?;
     let oracle_path = workspace_root.join(CRYPTO_ORACLE_REL);
 
     // Preserve the committed `generated_at` so a no-op regeneration is

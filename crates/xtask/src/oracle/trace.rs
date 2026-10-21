@@ -52,8 +52,7 @@
 //! (`docs/design/observability/beam-observability-surface.md`).
 
 use super::{
-    mise_available, mise_in_workspace, read_pinned_otp_version, verify_resolved_otp_version,
-    workspace_root,
+    mise_in_workspace, oracle_toolchain_preamble, read_pinned_otp_version, workspace_root,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -73,14 +72,7 @@ const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";
 pub fn gen_trace_oracle(args: &[String]) -> Result<(), String> {
     let write = args.iter().any(|a| a == "--write");
 
-    let workspace_root = workspace_root()?;
-    if !mise_available(&workspace_root) {
-        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
-             then run `mise install` to activate the pinned OTP toolchain"
-            .to_string());
-    }
-
-    let otp_version = verify_resolved_otp_version(&workspace_root)?;
+    let (workspace_root, otp_version) = oracle_toolchain_preamble()?;
     let fixtures_dir = workspace_root.join(FIXTURES_REL);
     if !fixtures_dir.is_dir() {
         return Err(format!(

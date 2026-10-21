@@ -8,7 +8,7 @@
 
 use std::process::Command;
 
-use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
+use super::{mise_in_workspace, oracle_toolchain_preamble};
 
 const FIXTURE_DIR: &str = "crates/dreamvm-messaging/tests/fixtures";
 const SOURCE: &str = "messaging_oracle.escript";
@@ -49,11 +49,7 @@ pub(crate) fn verify_messaging_oracle() -> Result<(), String> {
 }
 
 fn checked_root() -> Result<std::path::PathBuf, String> {
-    let root = workspace_root()?;
-    if !mise_available(&root) {
-        return Err("mise not found on PATH; install it and run `mise install`".to_string());
-    }
-    let pinned = verify_resolved_otp_version(&root)?;
+    let (root, pinned) = oracle_toolchain_preamble()?;
     let provenance_path = root.join(FIXTURE_DIR).join(PROVENANCE);
     let provenance = std::fs::read_to_string(&provenance_path)
         .map_err(|e| format!("reading {}: {e}", provenance_path.display()))?;

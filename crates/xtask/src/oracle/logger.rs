@@ -17,7 +17,7 @@
 
 use std::path::Path;
 
-use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
+use super::{mise_in_workspace, oracle_toolchain_preamble};
 
 /// Spot-check the committed logger oracle TOML against the pinned OTP.
 ///
@@ -25,14 +25,7 @@ use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, work
 /// committed comparison and allow-set entries still hold. This command does not
 /// regenerate the file.
 pub fn gen_logger_oracle() -> Result<(), String> {
-    let workspace_root = workspace_root()?;
-    if !mise_available(&workspace_root) {
-        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
-             then run `mise install` to activate the pinned OTP toolchain"
-            .to_string());
-    }
-
-    let otp_version = verify_resolved_otp_version(&workspace_root)?;
+    let (workspace_root, otp_version) = oracle_toolchain_preamble()?;
 
     // Pin the comparison directions and the allow-sets in one `=` chain. `gt`
     // means the event level is MORE severe than the threshold (passes); allow

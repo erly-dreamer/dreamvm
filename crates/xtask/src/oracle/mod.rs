@@ -433,9 +433,137 @@ pub(crate) fn mise_available(workspace_root: &Path) -> bool {
         .is_ok()
 }
 
+/// Verify that mise is available on PATH and that the resolved live OTP matches
+/// the pinned `mise.toml` version.
+pub(crate) fn verify_pinned_otp(workspace_root: &Path) -> Result<String, String> {
+    if !mise_available(workspace_root) {
+        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
+             then run `mise install` to activate the pinned OTP toolchain"
+            .to_string());
+    }
+    verify_resolved_otp_version(workspace_root)
+}
+
+/// Standard toolchain check for oracle generators. Resolves the workspace root
+/// and confirms the pinned OTP toolchain is active.
+pub(crate) fn oracle_toolchain_preamble() -> Result<(std::path::PathBuf, String), String> {
+    let workspace_root = workspace_root()?;
+    let otp_version = verify_pinned_otp(&workspace_root)?;
+    Ok((workspace_root, otp_version))
+}
+
+/// Standard oracle generation preamble: verifies the pinned toolchain and reads
+/// the committed oracle file relative to the workspace root.
+pub(crate) fn read_oracle_preamble(
+    oracle_rel: impl AsRef<Path>,
+) -> Result<(std::path::PathBuf, String, String), String> {
+    let (workspace_root, otp_version) = oracle_toolchain_preamble()?;
+    let oracle_path = workspace_root.join(oracle_rel);
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    Ok((workspace_root, otp_version, committed))
+}
+
+/// Write regenerated oracle output to disk and emit the standard progress report.
+pub(crate) fn write_oracle_output(
+    subcommand: &str,
+    oracle_rel: impl AsRef<Path>,
+    content: &str,
+    otp_version: &str,
+    summary: &str,
+) -> Result<(), String> {
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(oracle_rel);
+    std::fs::write(&oracle_path, content)
+        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
+    eprintln!(
+        "{subcommand}: regenerated {} from OTP {otp_version} ({summary})",
+        oracle_path.display(),
+    );
+    Ok(())
+}
+
+/// Verify that the regenerated oracle matches the committed file byte-for-byte
+/// without modifying the file. Emits a progress message on match or returns an
+/// error describing the drift with instructions to run the refresh subcommand.
+pub(crate) fn verify_oracle_output(
+    subcommand: &str,
+    oracle_label: &str,
+    oracle_rel: impl AsRef<Path>,
+    regenerated: &str,
+    otp_version: &str,
+) -> Result<(), String> {
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(oracle_rel);
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+
+    if committed == regenerated {
+        eprintln!(
+            "{subcommand} (verify): {} matches OTP {otp_version} -- ok",
+            oracle_path.display(),
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "{oracle_label} oracle drift: regenerating from OTP {otp_version} produces a \
+             file that differs from the committed {}. Run `cargo xtask \
+             {subcommand}` to refresh it, then review the diff (ADR 0008).",
+            oracle_path.display(),
+        ))
+    }
+}
+
 /// Escape a captured term for embedding in a double-quoted TOML basic string.
 pub(crate) fn toml_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Re-emit a committed oracle file, substituting each driveable entry's
+/// named field with OTP's authored output. The header, comment blocks, entry
+/// skeletons, and curated entries are read through verbatim, so a no-op
+/// regeneration is byte-stable except for lines authored from OTP.
+///
+/// Entries are matched to their OTP capture by *position* (not name): the
+/// n-th `name = "` line in `committed` belongs to `entries[n]`.
+pub(crate) fn render_field_values<'a, E: 'a>(
+    committed: &str,
+    entries: &'a [E],
+    name: impl Fn(&'a E) -> &'a str,
+    curated: impl Fn(&E) -> bool,
+    field_name: &str,
+    captured: &std::collections::HashMap<usize, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(committed.len());
+    // The index of the entry whose block we are currently inside.
+    // `None` until the first `name = ` line; each `name = ` advances.
+    let mut cur_idx: Option<usize> = None;
+    let field_prefix = format!("{field_name} = ");
+
+    for line in committed.lines() {
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with("name = \"") {
+            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+        }
+
+        if let Some(idx) = cur_idx
+            && let Some(entry) = entries.get(idx)
+            && !curated(entry)
+            && trimmed.starts_with(&field_prefix)
+        {
+            let value = captured.get(&idx).ok_or_else(|| {
+                format!("entry {:?}: no OTP capture for {field_name}", name(entry))
+            })?;
+            out.push_str(&format!("{field_name} = \"{}\"\n", toml_escape(value)));
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    Ok(out)
 }
 
 /// Re-emit a committed oracle file, substituting each driveable entry's
@@ -452,35 +580,14 @@ pub(crate) fn render_expected_values<'a, E: 'a>(
     curated: impl Fn(&E) -> bool,
     captured: &std::collections::HashMap<usize, String>,
 ) -> Result<String, String> {
-    let mut out = String::with_capacity(committed.len());
-    // The index of the entry whose block we are currently inside.
-    // `None` until the first `name = ` line; each `name = ` advances.
-    let mut cur_idx: Option<usize> = None;
-
-    for line in committed.lines() {
-        let trimmed = line.trim_start();
-
-        if trimmed.starts_with("name = \"") {
-            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
-        }
-
-        if let Some(idx) = cur_idx
-            && let Some(entry) = entries.get(idx)
-            && !curated(entry)
-            && trimmed.starts_with("expected_value = ")
-        {
-            let value = captured.get(&idx).ok_or_else(|| {
-                format!("entry {:?}: no OTP capture for expected_value", name(entry))
-            })?;
-            out.push_str(&format!("expected_value = \"{}\"\n", toml_escape(value)));
-            continue;
-        }
-
-        out.push_str(line);
-        out.push('\n');
-    }
-
-    Ok(out)
+    render_field_values(
+        committed,
+        entries,
+        name,
+        curated,
+        "expected_value",
+        captured,
+    )
 }
 
 /// Parse the `[tools] erlang = "X.Y"` line from `mise.toml` in the workspace

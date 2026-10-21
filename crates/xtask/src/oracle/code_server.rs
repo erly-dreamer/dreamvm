@@ -47,8 +47,8 @@
 //!   no-op regeneration is byte-stable.
 
 use super::{
-    compile_term_formatter, mise_available, mise_in_workspace, render_expected_values,
-    verify_resolved_otp_version, workspace_root,
+    compile_term_formatter, mise_in_workspace, read_oracle_preamble, render_expected_values,
+    verify_oracle_output, write_oracle_output,
 };
 
 /// The committed code_server oracle path, relative to the workspace root.
@@ -107,17 +107,13 @@ fn parse_entries(committed: &str) -> Result<CodeServerFile, String> {
 /// pinned OTP and write it.  Curated entries are read through.
 pub fn gen_code_server_oracle() -> Result<(), String> {
     let (toml, otp_version, n) = build_code_server_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(CODE_SERVER_ORACLE_REL);
-    std::fs::write(&oracle_path, toml)
-        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
-
-    eprintln!(
-        "gen-code-server-oracle: regenerated {} from OTP {otp_version} ({n} entries)",
-        oracle_path.display(),
-    );
-    Ok(())
+    write_oracle_output(
+        "gen-code-server-oracle",
+        CODE_SERVER_ORACLE_REL,
+        &toml,
+        &otp_version,
+        &format!("{n} entries"),
+    )
 }
 
 /// Verify the committed code_server oracle WITHOUT mutating it.
@@ -128,44 +124,20 @@ pub fn gen_code_server_oracle() -> Result<(), String> {
 /// uses so the aggregate sweep leaves the worktree clean (ADR 0008).
 pub(crate) fn verify_code_server_oracle() -> Result<(), String> {
     let (regenerated, otp_version, _n) = build_code_server_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(CODE_SERVER_ORACLE_REL);
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
-
-    if committed == regenerated {
-        eprintln!(
-            "gen-code-server-oracle (verify): {} matches OTP {otp_version} -- ok",
-            oracle_path.display()
-        );
-        Ok(())
-    } else {
-        Err(format!(
-            "code_server oracle drift: regenerating from OTP {otp_version} produces a file that \
-             differs from the committed {}. Run `cargo xtask gen-code-server-oracle` to refresh \
-             it, then review the diff (ADR 0008).",
-            oracle_path.display()
-        ))
-    }
+    verify_oracle_output(
+        "gen-code-server-oracle",
+        "code_server",
+        CODE_SERVER_ORACLE_REL,
+        &regenerated,
+        &otp_version,
+    )
 }
 
 /// Drive the pinned OTP over every non-curated entry and render the oracle TOML
 /// in memory.  Returns `(toml, otp_version, entry_count)`.  Spawns `erl` once
 /// but writes nothing -- both the write and verify paths build on this.
 fn build_code_server_oracle_toml() -> Result<(String, String, usize), String> {
-    let workspace_root = workspace_root()?;
-    if !mise_available(&workspace_root) {
-        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
-             then run `mise install` to activate the pinned OTP toolchain"
-            .to_string());
-    }
-
-    let otp_version = verify_resolved_otp_version(&workspace_root)?;
-    let oracle_path = workspace_root.join(CODE_SERVER_ORACLE_REL);
-
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    let (workspace_root, otp_version, committed) = read_oracle_preamble(CODE_SERVER_ORACLE_REL)?;
     let parsed = parse_entries(&committed)?;
 
     // Compile the canonical numeric term formatter (see compile_term_formatter).

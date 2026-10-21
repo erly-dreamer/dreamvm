@@ -38,7 +38,10 @@
 //! spurious timestamp churn) and the verify mode -- used by `gen-all-oracles`
 //! -- can compare byte-for-byte. Bump it deliberately when the OTP pin changes.
 
-use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
+use super::{
+    mise_in_workspace, read_oracle_preamble, render_field_values, verify_oracle_output,
+    write_oracle_output,
+};
 
 /// The committed zlib oracle path, relative to the workspace root.
 const ZLIB_ORACLE_REL: &str = "crates/dreamvm-bif-erlang/tests/oracles/zlib_oracle.toml";
@@ -109,17 +112,13 @@ fn parse_entries(committed: &str) -> Result<ZlibFile, String> {
 /// Regenerate the zlib oracle TOML from the pinned OTP and write it.
 pub fn gen_zlib_oracle() -> Result<(), String> {
     let (toml, otp_version, n) = build_zlib_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(ZLIB_ORACLE_REL);
-    std::fs::write(&oracle_path, toml)
-        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
-
-    eprintln!(
-        "gen-zlib-oracle: regenerated {} from OTP {otp_version} ({n} compression entries driven)",
-        oracle_path.display(),
-    );
-    Ok(())
+    write_oracle_output(
+        "gen-zlib-oracle",
+        ZLIB_ORACLE_REL,
+        &toml,
+        &otp_version,
+        &format!("{n} compression entries driven"),
+    )
 }
 
 /// Verify the committed zlib oracle WITHOUT mutating it.
@@ -130,26 +129,13 @@ pub fn gen_zlib_oracle() -> Result<(), String> {
 /// uses so the aggregate sweep leaves the worktree clean (ADR 0008).
 pub fn verify_zlib_oracle() -> Result<(), String> {
     let (regenerated, otp_version, _n) = build_zlib_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(ZLIB_ORACLE_REL);
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
-
-    if committed == regenerated {
-        eprintln!(
-            "gen-zlib-oracle (verify): {} matches OTP {otp_version} -- ok",
-            oracle_path.display()
-        );
-        Ok(())
-    } else {
-        Err(format!(
-            "zlib oracle drift: regenerating from OTP {otp_version} produces a \
-             file that differs from the committed {}. Run `cargo xtask \
-             gen-zlib-oracle` to refresh it, then review the diff (ADR 0008).",
-            oracle_path.display()
-        ))
-    }
+    verify_oracle_output(
+        "gen-zlib-oracle",
+        "zlib",
+        ZLIB_ORACLE_REL,
+        &regenerated,
+        &otp_version,
+    )
 }
 
 /// Drive the pinned OTP over every compression entry and render the oracle
@@ -157,23 +143,19 @@ pub fn verify_zlib_oracle() -> Result<(), String> {
 /// Spawns `erl` once but writes nothing -- both the write and verify paths
 /// build on this.
 fn build_zlib_oracle_toml() -> Result<(String, String, usize), String> {
-    let workspace_root = workspace_root()?;
-    if !mise_available(&workspace_root) {
-        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
-             then run `mise install` to activate the pinned OTP toolchain"
-            .to_string());
-    }
-
-    let otp_version = verify_resolved_otp_version(&workspace_root)?;
-    let oracle_path = workspace_root.join(ZLIB_ORACLE_REL);
-
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    let (workspace_root, otp_version, committed) = read_oracle_preamble(ZLIB_ORACLE_REL)?;
     let parsed = parse_entries(&committed)?;
 
     let captured = drive_entries(&workspace_root, &parsed)?;
 
-    let toml = render_toml(&committed, &parsed, &captured)?;
+    let toml = render_field_values(
+        &committed,
+        &parsed.entries,
+        |e| e.name.as_str(),
+        |e| !e.is_compression(),
+        "compressed_hex",
+        &captured,
+    )?;
     let n = captured.len();
     Ok((toml, otp_version, n))
 }
@@ -250,48 +232,4 @@ fn drive_entries(
         captured.insert(idx, hex.to_string());
     }
     Ok(captured)
-}
-
-/// Re-emit the committed file, substituting each compression entry's
-/// `compressed_hex` with OTP's authored output. The header, comment blocks,
-/// entry skeletons, error entries, and decompression entries are read through
-/// verbatim, so a no-op regeneration is byte-stable except for
-/// `compressed_hex` lines authored from OTP.
-///
-/// Entries are matched to their OTP capture by *position* (not name): the
-/// renderer counts `[[entries]]` blocks (one per `name = ` line) and uses that
-/// index into `parsed.entries`.
-fn render_toml(
-    committed: &str,
-    parsed: &ZlibFile,
-    captured: &std::collections::HashMap<usize, String>,
-) -> Result<String, String> {
-    let mut out = String::with_capacity(committed.len());
-    let mut cur_idx: Option<usize> = None;
-
-    for line in committed.lines() {
-        let trimmed = line.trim_start();
-
-        if trimmed.starts_with("name = \"") {
-            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
-        }
-
-        if let Some(idx) = cur_idx
-            && let Some(entry) = parsed.entries.get(idx)
-            && entry.is_compression()
-            && trimmed.starts_with("compressed_hex = ")
-        {
-            let name = &entry.name;
-            let hex = captured
-                .get(&idx)
-                .ok_or_else(|| format!("entry {name:?}: no OTP capture for compressed_hex"))?;
-            out.push_str(&format!("compressed_hex = \"{hex}\"\n"));
-            continue;
-        }
-
-        out.push_str(line);
-        out.push('\n');
-    }
-
-    Ok(out)
 }

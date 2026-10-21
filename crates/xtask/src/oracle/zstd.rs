@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 
-use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
+use super::{mise_in_workspace, read_oracle_preamble, verify_oracle_output, write_oracle_output};
 
 /// The committed zstd oracle path, relative to the workspace root.
 const ZSTD_ORACLE_REL: &str = "crates/dreamvm-bif-zstd/tests/oracles/zstd_oracle.toml";
@@ -122,17 +122,13 @@ fn parse_entries(committed: &str) -> Result<Vec<ZstdEntry>, String> {
 /// rewritten file cannot be written.
 pub fn gen_zstd_oracle() -> Result<(), String> {
     let (toml, otp_version, n) = build_zstd_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(ZSTD_ORACLE_REL);
-    std::fs::write(&oracle_path, toml)
-        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
-
-    eprintln!(
-        "gen-zstd-oracle: regenerated {} from OTP {otp_version} ({n} entries driven)",
-        oracle_path.display(),
-    );
-    Ok(())
+    write_oracle_output(
+        "gen-zstd-oracle",
+        ZSTD_ORACLE_REL,
+        &toml,
+        &otp_version,
+        &format!("{n} entries driven"),
+    )
 }
 
 /// Verify the committed zstd oracle WITHOUT mutating it.
@@ -147,44 +143,20 @@ pub fn gen_zstd_oracle() -> Result<(), String> {
 /// the committed one, or when the toolchain or committed file is unavailable.
 pub(crate) fn verify_zstd_oracle() -> Result<(), String> {
     let (regenerated, otp_version, _n) = build_zstd_oracle_toml()?;
-
-    let workspace_root = workspace_root()?;
-    let oracle_path = workspace_root.join(ZSTD_ORACLE_REL);
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
-
-    if committed == regenerated {
-        eprintln!(
-            "gen-zstd-oracle (verify): {} matches OTP {otp_version} -- ok",
-            oracle_path.display()
-        );
-        Ok(())
-    } else {
-        Err(format!(
-            "zstd oracle drift: regenerating from OTP {otp_version} produces a \
-             file that differs from the committed {}. Run `cargo xtask \
-             gen-zstd-oracle` to refresh it, then review the diff (ADR 0008).",
-            oracle_path.display()
-        ))
-    }
+    verify_oracle_output(
+        "gen-zstd-oracle",
+        "zstd",
+        ZSTD_ORACLE_REL,
+        &regenerated,
+        &otp_version,
+    )
 }
 
 /// Drive the pinned OTP over every committed entry and render the oracle TOML
 /// in memory. Returns `(toml, otp_version, entry_count)`. Spawns `erl` once and
 /// writes nothing; both the write and verify paths build on this.
 fn build_zstd_oracle_toml() -> Result<(String, String, usize), String> {
-    let workspace_root = workspace_root()?;
-    if !mise_available(&workspace_root) {
-        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
-             then run `mise install` to activate the pinned OTP toolchain"
-            .to_string());
-    }
-
-    let otp_version = verify_resolved_otp_version(&workspace_root)?;
-    let oracle_path = workspace_root.join(ZSTD_ORACLE_REL);
-
-    let committed = std::fs::read_to_string(&oracle_path)
-        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+    let (workspace_root, otp_version, committed) = read_oracle_preamble(ZSTD_ORACLE_REL)?;
     let entries = parse_entries(&committed)?;
     let captured = drive_entries(&workspace_root, &entries)?;
     let toml = render_toml(&committed, &entries, &captured)?;

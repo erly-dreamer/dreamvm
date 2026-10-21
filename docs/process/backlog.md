@@ -59,14 +59,6 @@ release A/A and interleaved A/B evidence.
 
 Verified duplication that survives the shared `workspace_root`, `toml_escape`,
 `render_expected_values`, and `rust_files_where` helpers:
-
-- Oracle generators (`crates/xtask/src/oracle/`): the `gen_*` / `verify_*`
-  pair and the `build_*` preamble (mise probe, pinned OTP version, committed
-  file read) repeat across about fourteen generators, and eight more
-  `render_toml` bodies (asn1, bif, crypto, interp, lists, maps, zlib, zstd)
-  have shapes that differ only in how captures are keyed. Replace them with one
-  driver in `oracle/mod.rs` that takes the per-generator input and projection
-  hooks. ADR 0008 requires the gen/verify shape, not the copies.
 - `dreamvm-test-harness::compare_etf_map_keys` re-derives OTP's exact-mode key
   order that `erly-etf` already implements privately. Expose
   `compare_terms_exact(a, b)` (a free function beside `compare_terms`, no
