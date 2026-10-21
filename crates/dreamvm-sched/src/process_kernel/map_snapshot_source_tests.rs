@@ -32,7 +32,14 @@ fn classify(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<(Kind, i64)> {
 }
 
 fn send(scheduler: &mut crate::Scheduler, pid: &DreamPid, name: &str) {
-    let value = erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap());
+    send_term(
+        scheduler,
+        pid,
+        erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap()),
+    );
+}
+
+fn send_term(scheduler: &mut crate::Scheduler, pid: &DreamPid, value: erly_etf::Term) {
     let recipe = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
         &value,
         scheduler.vm_identity_domain(),
@@ -95,6 +102,7 @@ fn check_inline_partition_and_appends(
     pid: &DreamPid,
     size: usize,
     stage: i64,
+    operation: &str,
     expected: Option<(usize, usize)>,
     previous_appends: &mut u64,
 ) {
@@ -138,13 +146,17 @@ fn check_inline_partition_and_appends(
         "the original root retains its exact Store/overlay partition"
     );
     let successful = partition.1.checked_sub(*previous_appends).unwrap();
+    let population = if operation == "merge" { 2 * size } else { size };
     assert!(
-        successful <= size as u64,
-        "one traversal cannot append more than its population"
+        successful <= population as u64,
+        "one traversal cannot append more than its input populations"
     );
-    assert_eq!(successful > 0, expected.is_some_and(|(base, _)| base > 0));
+    assert_eq!(
+        successful > 0,
+        operation != "keys_values" && expected.is_some_and(|(base, _)| base > 0)
+    );
     eprintln!(
-        "snapshot_source stage={stage} size={size} partition={expected:?} successful_store_inline_association_appends={successful}/{size}"
+        "snapshot_source stage={stage} operation={operation} size={size} partition={expected:?} successful_store_inline_association_appends={successful}/{population}"
     );
     *previous_appends = partition.1;
 }
@@ -218,6 +230,7 @@ fn proof_with_partition(
                     &pid,
                     size,
                     0,
+                    "to_list",
                     _expected_partition,
                     &mut previous_appends,
                 );
@@ -232,6 +245,7 @@ fn proof_with_partition(
                     &pid,
                     size,
                     1,
+                    "to_list",
                     _expected_partition,
                     &mut previous_appends,
                 );
@@ -251,9 +265,35 @@ fn proof_with_partition(
                     &pid,
                     size,
                     2,
+                    "to_list",
                     _expected_partition,
                     &mut previous_appends,
                 );
+            }
+            #[cfg(feature = "test-observability")]
+            if keys == "inline" {
+                for (operation, stage) in [("next", 3), ("keys_values", 4), ("merge", 5)] {
+                    send_term(
+                        &mut scheduler,
+                        &pid,
+                        erly_etf::Term::Tuple(vec![
+                            erly_etf::Term::Atom(erly_symbols::Atom::known("traverse")),
+                            erly_etf::Term::Atom(
+                                erly_symbols::Atom::from_utf8(operation.as_bytes()).unwrap(),
+                            ),
+                        ]),
+                    );
+                    wait_stage(&mut scheduler, &pid, stage, kind, deadline);
+                    check_inline_partition_and_appends(
+                        &mut scheduler,
+                        &pid,
+                        size,
+                        stage,
+                        operation,
+                        _expected_partition,
+                        &mut previous_appends,
+                    );
+                }
             }
             send(&mut scheduler, &pid, "stop");
             loop {
@@ -327,14 +367,16 @@ fn snapshot_association_exact_live_source_partition_and_major_gc() {
         proof_with_partition("bulk", "inline", size, Kind::Flat, None);
     }
     for size in [33, 256, 1200] {
-        proof_with_partition("persistent", "inline", size, Kind::Hamt, Some((size, 0)));
+        proof_with_partition("persistent", "inline", size, Kind::Hamt, Some((0, size)));
+        proof_with_partition("mostly_base", "inline", size, Kind::Hamt, Some((0, size)));
+        proof_with_partition("mutated", "inline", size, Kind::Hamt, Some((0, size)));
+        proof_with_partition("literal", "inline", size, Kind::Hamt, Some((size, 0)));
         proof_with_partition(
-            "mostly_base",
+            "updated_literal",
             "inline",
             size,
             Kind::Hamt,
             Some((size - 1, 1)),
         );
-        proof_with_partition("mutated", "inline", size, Kind::Hamt, Some((0, size)));
     }
 }
