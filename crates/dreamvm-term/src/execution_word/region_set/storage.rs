@@ -136,8 +136,6 @@ use std::alloc::Layout;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
 
 use erly_symbols::Atom;
