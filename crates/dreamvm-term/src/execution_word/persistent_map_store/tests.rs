@@ -9657,7 +9657,6 @@ fn persistent_map_nested_store_contains_hostile_retirement_during_drop_and_unwin
     assert_eq!(unwind_hostile_drops.load(AtomicOrdering::Relaxed), 1);
 }
 
-#[cfg(feature = "point-binary-validation")]
 #[test]
 fn point_binary_validation_retains_preparation_budgets_and_fallback_work() {
     let domains = TestDomains::new();
@@ -9700,7 +9699,6 @@ fn point_binary_validation_retains_preparation_budgets_and_fallback_work() {
     }
 }
 
-#[cfg(feature = "point-binary-validation")]
 #[test]
 fn point_binary_validation_keeps_key_routing_and_refused_value_custody() {
     let domains = TestDomains::new();

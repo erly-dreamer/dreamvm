@@ -8765,7 +8765,6 @@ impl PersistentSemanticWorkspace {
         Ok(hash)
     }
 
-    #[cfg(feature = "point-binary-validation")]
     fn validate_point_value(
         &mut self,
         root: &PersistentRoot,
@@ -19023,10 +19022,7 @@ impl PersistentMapScope<'_, '_> {
                     None
                 }
             };
-            #[cfg(feature = "point-binary-validation")]
             workspace.validate_point_value(&value, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)?;
-            #[cfg(not(feature = "point-binary-validation"))]
-            workspace.hash_root(&FixedMapKeyState, &value)?;
             let lineage = self.prepare_put_lineage(lookup.entry.as_ref(), &key, &mut workspace)?;
             if let PersistentMapPointOwnership::PersistentTermCohort {
                 identity,

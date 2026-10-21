@@ -2130,11 +2130,10 @@ deduplication and per-generation charging remain separate. The
 [collection census comparison](../perf/runs/collection-lease-census-2026-10-21.md)
 qualifies this private scaling change without a whole-runtime recovery claim.
 
-The private default-off `point-binary-validation` experiment changes only
-Store point-value preflight. It retains the same budgeted semantic preparation,
-qualified original root and joined Binary view before omitting an unused
-payload digest. Nonbinary values keep the original exact hashing fallback;
-keys, mutation refusal, independent-cohort admission and Hybrid detach's
-logical work charges stay unchanged. The owning ignored consumer compares
-actual immutable point puts and bounded Hybrid detach with matched value
-families. This experiment has no measured acceptance or facade forwarding.
+Store point-value preflight retains budgeted semantic preparation and the
+qualified original root. A joined Binary view validates its immutable owner,
+manifest and visible window without computing an unused payload digest.
+Other value families retain the exact hashing fallback. Key routing, mutation
+refusal, independent-cohort admission and Hybrid detach's logical work charges
+stay unchanged. The owning ignored consumer exercises actual immutable point
+puts and bounded Hybrid detach with matched value families.
