@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Owned-input grouping indexes rejected, 2026-10-21](owned-input-grouping-2026-10-21.md)
+
 - [Retained map-key census stamps, 2026-10-21](map-census-stamps-2026-10-21.md)
 
 - [Inline one-value map match metadata, 2026-10-21](inline-map-match-2026-10-21.md)

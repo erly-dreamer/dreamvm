@@ -1,5 +1,27 @@
 # Rejected term performance candidates
 
+## Generic owned-input and activated-literal grouping indexes
+
+**Idea:** Promote source and selected-root grouping from linear vectors to
+fallibly reserved invocation-local HashMaps after a bounded prefix.
+
+**Verdict:** reject the initial, miss-only and final compact-group forms.
+Final large independent and distinct-root commands use about 21% to 59% less
+child CPU, but extended shared, mixed and inline controls cost more. Jemalloc
+owned shared, distinct and mixed 1,024-role controls cost +3.289% to +3.849%;
+literal shared/1,024 costs +2.683% on Jemalloc and +7.200% on System. The
+additional scratch and complexity do not pay for these common-path penalties.
+Retain existing linear grouping, without further threshold tuning.
+
+**Evidence:** The [dated report](../runs/owned-input-grouping-2026-10-21.md)
+and [raw packet](../runs/owned-input-grouping-2026-10-21.json.zst) separate the
+three frozen campaigns, ordinary observed-Jemalloc and System products, and
+instrumented resource-only products. Actual rejected source patches and file
+contents survive in the packet without branch or tag dependencies. Final group
+builders return from 80 to 32 bytes, but composite-root entries grow to 24
+payload bytes; usable index capacity is not bucket bytes or total peak scratch.
+No whole-runtime gain or memory saving is established.
+
 ## Touched-index map census reset
 
 **Idea:** Retain builder mark arrays and two touched-index vectors, resetting

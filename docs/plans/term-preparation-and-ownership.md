@@ -47,17 +47,11 @@ consumers, with a fresh review of each coherent implementation chunk.
 Documentation is maintainer-only for private algorithms; update public
 rustdoc, guides or references if an accepted change alters a user contract.
 
-## Binary preparation
-
-| Priority | Current evidence and consumer | Candidate and deciding workload |
-| --- | --- | --- |
-
 ## Map, literal and snapshot preparation
 
 | Priority | Current evidence and consumer | Candidate and deciding workload |
 | --- | --- | --- |
 | Medium | HAMT socket field projection restarts the Store checkpoint or overlay `nth` search for each key ordinal. An absent optional control-map field scans quadratic prefixes. | Carry one existing snapshot cursor through Store and one overlay iteration, preserving first-match order. Compare incrementally updated TTL control maps of 3/32/33/256/1,027 entries in sendmsg/sendmmsg; distinguish reconstructed Flat controls and valid address-map constraints. |
-| High | Borrowed owned-import grouping linearly searches prior backings; activated-literal batching linearly searches prior selected roots within each activation. Both ordinary complete snapshots/tuple operands can be large. | For measured large batches add fallibly reserved invocation-local indexes, keeping first-seen source/root order and small-batch path. Compare 1/3/32/1,024 roles, independent backings, duplicate roots, large single-activation batches and VM/refusal controls. |
 | Medium | Persistent-term info starts serialization cursors; `PersistentTermWordMeter` ignores BinaryChunk events after each full payload extraction. | Add a narrow default-true content requirement, opting only the meter out after unchanged joined-view/extent checks. Retain BinaryChunks progression, width, capacity and charge. Coordinate Resource observation with the critical backlog bug; diagnostic constructor substitution alone changes work and MagicRef publication. Compare large binaries, mixed graphs, tiny budgets and default serialization. |
 | Medium | `SemanticHashScratch::reserve_digests` uses exact growth for every scalar child. A wide tuple key reallocates digest storage once per field during persistent-term lookup. | Change only this scratch reservation to amortized growth; retain budget preflight and actual-capacity accounting. Compare tuple arities 1/32/1,024, nested keys, strict scratch limits and typed refusal. Keep exact final boxes and no-growth reservations elsewhere. |
 | Medium | `TermBuildRootMap::from_complete_inventory_ordinals` scans every accepted prefix for duplicate ordinals, including increasing dictionary GetKeys roots. | Track accepted maximum; skip only ordinals above it and keep first-duplicate search otherwise. Preserve range-before-duplicate errors and arbitrary order. Compare increasing/descending/random maps, `[2,1,2]`, out-of-range values, empty maps and dictionary sizes through 1,024. |

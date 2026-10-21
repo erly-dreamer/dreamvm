@@ -8,6 +8,11 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The [generic owned-input grouping indexes](runs/owned-input-grouping-2026-10-21.md)
+are rejected. Large component commands improve, but confirmed shared, mixed
+and small controls cost more CPU after the final geometry revision. Existing
+linear grouping remains selected; this establishes no whole-runtime result.
+
 The selected [map-key census stamps](runs/map-census-stamps-2026-10-21.md)
 use 42.915% to 45.975% less scheduled task CPU on the final observed Jemalloc
 host-thread 1,024-map construction commands. Singleton CPU costs +2.347% and
