@@ -30,10 +30,10 @@ use std::sync::Arc;
 use erly_symbols::Atom;
 
 use super::fragment_lifecycle::{
-    FragmentBinaryLeaseObservation, FragmentBuildRejection, JoinedFragmentBinarySemanticView,
-    JoinedFragmentExternalIdentitySemantic, JoinedFragmentLocalMagicIdentity,
-    JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
-    RootResolutionRejection, WeakSharedFragmentRoot,
+    FragmentBinaryLeaseObservation, FragmentBuildRejection, JoinedFragmentBinaryProjection,
+    JoinedFragmentBinarySemanticView, JoinedFragmentExternalIdentitySemantic,
+    JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection,
+    JoinedFragmentResourceIdentity, RootResolutionRejection, WeakSharedFragmentRoot,
 };
 use super::persistent_map_store::{
     PersistentMapStore, PersistentNestedStoreEdge, PersistentSemanticForest,
@@ -402,6 +402,13 @@ impl PersistentFragmentSemanticEdge {
         resolved: ResolvedFragmentRoot,
     ) -> Result<JoinedFragmentResourceIdentity<'_>, FragmentBuildRejection> {
         self.owner.joined_resource_identity(resolved)
+    }
+
+    pub(super) fn joined_binary_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinaryProjection<'_>, FragmentBuildRejection> {
+        self.owner.joined_binary_projection(resolved)
     }
 
     pub(super) fn joined_binary_semantic_view(

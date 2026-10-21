@@ -483,6 +483,39 @@ pub(super) fn detach_vec_payload_bytes<T>(
         .ok_or(RegionSetFragmentDetachRejection::Capacity)
 }
 
+pub(super) fn detach_binary_mode(
+    is_binary: bool,
+    key: Option<RegionSetDetachBinaryLeaseKey>,
+    ordinal: usize,
+    carriers: &mut DetachMap<RegionSetDetachBinaryLeaseKey, usize>,
+    manifest_count: &mut usize,
+    faults: RegionSetFragmentDetachFaultSelector,
+) -> Result<Option<RegionSetDetachBinaryMode>, RegionSetFragmentDetachRejection> {
+    let Some(key) = key else {
+        return Ok(is_binary.then_some(RegionSetDetachBinaryMode::Inline));
+    };
+    if let Some(carrier_ordinal) = carriers.get(&key).copied() {
+        return Ok(Some(RegionSetDetachBinaryMode::Alias {
+            key,
+            carrier_ordinal,
+        }));
+    }
+    if carriers.capacity() == carriers.len() {
+        faults.check(RegionSetFragmentDetachFaultPoint::BinaryCarrierIndexAllocation)?;
+        carriers
+            .try_reserve(1)
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    }
+    let manifest_id = next_detach_manifest_id(manifest_count)?;
+    if carriers.insert(key, ordinal).is_some() {
+        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+    }
+    Ok(Some(RegionSetDetachBinaryMode::Carrier {
+        key,
+        manifest_id,
+    }))
+}
+
 pub(super) fn validate_detach_binary_lease_key(
     window: ValidatedBinaryWindow,
     key: RegionSetDetachBinaryLeaseKey,
@@ -494,6 +527,7 @@ pub(super) fn validate_detach_binary_lease_key(
         != (RegionSetDetachBinaryLeaseKey {
             slot_index: lease.slot_index,
             slot_generation: lease.slot_generation,
+            word_offset: 0,
         })
     {
         return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
@@ -536,6 +570,20 @@ pub(super) fn detach_literal_descriptor_plan(
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
                 count,
             )
+        }
+        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+            use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+            let (projection, _) = source
+                .literal_binary_projection(reference)
+                .map_err(|_| invalid())?;
+            let span = match projection {
+                JoinedFragmentBinaryProjection::Inline { data, .. } => data
+                    .len()
+                    .checked_add(3)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                JoinedFragmentBinaryProjection::Leased { .. } => 5,
+            };
+            (span, 0)
         }
         FragmentObjectShape::Float => {
             let FragmentNumericProjection::FloatBits(bits) =
@@ -666,11 +714,13 @@ pub(super) fn refresh_detach_traversal_after_collection(
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                 let plan = detach_direct_plan(&source, space, index)?;
                 if plan.shape != node.shape
-                    || plan.source_span != node.source_span
+                    || (matches!(node.coordinate, RegionSetDetachCoordinate::Direct { .. })
+                        && plan.source_span != node.source_span)
                     || plan.fragment_span != node.fragment_span
                 {
                     return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
                 }
+                node.source_span = plan.source_span;
                 match (
                     &mut node.binary,
                     plan.binary_window.and_then(|window| window.lease),
@@ -686,6 +736,7 @@ pub(super) fn refresh_detach_traversal_after_collection(
                         *key = RegionSetDetachBinaryLeaseKey {
                             slot_index: lease.slot_index,
                             slot_generation: lease.slot_generation,
+                            word_offset: 0,
                         };
                     }
                     _ => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
@@ -701,6 +752,25 @@ pub(super) fn refresh_detach_traversal_after_collection(
                 let (slot, _, _) = source
                     .record_pointer(slot_index)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                if matches!(
+                    node.shape,
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                ) {
+                    let (_, current_key) = source
+                        .literal_binary_projection(reference)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    match (&mut node.binary, current_key) {
+                        (Some(RegionSetDetachBinaryMode::Inline), None) => {}
+                        (
+                            Some(
+                                RegionSetDetachBinaryMode::Carrier { key, .. }
+                                | RegionSetDetachBinaryMode::Alias { key, .. },
+                            ),
+                            Some(current_key),
+                        ) => *key = current_key,
+                        _ => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
+                    }
+                }
                 RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference)
             }
             DecodedExecutionWord::Small(_)

@@ -83,11 +83,12 @@ use collection::{
     trace_b5_reachability_charging_descriptor_suffix,
 };
 use detach::{
-    advance_detach_hybrid_materializer, detach_direct_plan, detach_hybrid_generation,
-    detach_literal_descriptor_plan, detach_region_set_root_batch, detach_vec_payload_bytes,
-    encode_detached_execution_word_with_occurrence, next_detach_manifest_id,
-    prepare_detach_hybrid_materializer, refresh_detach_traversal_after_collection,
-    reserve_detach_vec, trace_region_set_detach_cohort, validate_detach_binary_lease_key,
+    advance_detach_hybrid_materializer, detach_binary_mode, detach_direct_plan,
+    detach_hybrid_generation, detach_literal_descriptor_plan, detach_region_set_root_batch,
+    detach_vec_payload_bytes, encode_detached_execution_word_with_occurrence,
+    next_detach_manifest_id, prepare_detach_hybrid_materializer,
+    refresh_detach_traversal_after_collection, reserve_detach_vec, trace_region_set_detach_cohort,
+    validate_detach_binary_lease_key,
 };
 #[cfg(test)]
 use lexical_semantic::validate_lexical_hash_object_arity;
@@ -8224,6 +8225,76 @@ impl<'owner> LiveB5Source<'owner> {
                             ExternalKind::Cons => FragmentRootShape::Cons,
                         },
                     )
+            },
+        )
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+    }
+
+    /// Borrow a binary's original shell and qualify its physical carrier in
+    /// this receiver. Equal payload owners do not merge distinct carriers.
+    fn literal_binary_projection(
+        &self,
+        reference: ExternalReference,
+    ) -> Result<
+        (
+            crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection<'owner>,
+            Option<RegionSetDetachBinaryLeaseKey>,
+        ),
+        PersistentMapRejection,
+    > {
+        use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+        self.with_validated_external(
+            reference,
+            RelocationWordLocation::Root(0),
+            |_, plan, record| {
+                let invalid = || PersistentMapRejection::InvalidFragmentProjection;
+                if plan.kind != DescriptorRecordKind::ResidentLiteralArea {
+                    return Err(invalid());
+                }
+                let descriptor = record.literal_area();
+                let forest = descriptor
+                    .source
+                    .literal_forest
+                    .as_deref()
+                    .ok_or_else(invalid)?;
+                let PersistentLiteralSource::Fragment { owner, .. } = descriptor.selection else {
+                    return Err(invalid());
+                };
+                let (edge, object) = forest.literal_fragment_source(
+                    descriptor.selection,
+                    reference.word_offset(),
+                    FragmentRootShape::Boxed,
+                )?;
+                let projection = edge
+                    .joined_binary_projection(object)
+                    .map_err(|_| invalid())?;
+                let key = match &projection {
+                    JoinedFragmentBinaryProjection::Inline { .. } => None,
+                    JoinedFragmentBinaryProjection::Leased { carrier, .. } => {
+                        let word = self.literal_projection_word(
+                            descriptor,
+                            PersistentLiteralProjection::Fragment {
+                                owner,
+                                object: *carrier,
+                            },
+                        )?;
+                        let DecodedExecutionWord::External(carrier) =
+                            word.decode().map_err(|_| invalid())?
+                        else {
+                            return Err(invalid());
+                        };
+                        let slot_index =
+                            usize::try_from(carrier.owner_slot() - 1).map_err(|_| invalid())?;
+                        let (slot, _, _) =
+                            self.record_pointer(slot_index).map_err(|_| invalid())?;
+                        Some(RegionSetDetachBinaryLeaseKey {
+                            slot_index,
+                            slot_generation: slot.generation,
+                            word_offset: carrier.word_offset(),
+                        })
+                    }
+                };
+                Ok((projection, key))
             },
         )
         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
@@ -18702,6 +18773,9 @@ enum RegionSetDetachManifestMode {
 struct RegionSetDetachBinaryLeaseKey {
     slot_index: usize,
     slot_generation: DescriptorSlotGeneration,
+    /// Original carrier locus within a literal source seat. Ordinary process
+    /// binary leases each occupy their own cold record and use offset zero.
+    word_offset: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -19320,6 +19394,26 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                 } else {
                     (false, None)
                 };
+                let binary_shape = matches!(
+                    descriptor.shape,
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                );
+                let binary_key = if binary_shape {
+                    source
+                        .literal_binary_projection(reference)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                        .1
+                } else {
+                    None
+                };
+                let binary = detach_binary_mode(
+                    binary_shape,
+                    binary_key,
+                    ordinal,
+                    &mut binary_carriers,
+                    &mut manifest_lease_count,
+                    faults,
+                )?;
                 nodes.push(RegionSetDetachNode {
                     word,
                     coordinate,
@@ -19335,7 +19429,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                     field_count: descriptor.field_count,
                     fragment_span: descriptor.fragment_span,
                     offset,
-                    binary: None,
+                    binary,
                     manifest: descriptor.manifest,
                     hybrid,
                     persistent_map,
@@ -19448,42 +19542,21 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                 )
                 .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?;
                 let ordinal = nodes.len();
-                let binary = match direct.binary_window.and_then(|window| window.lease) {
-                    None if direct.binary_window.is_some() => {
-                        Some(RegionSetDetachBinaryMode::Inline)
-                    }
-                    None => None,
-                    Some(lease) => {
-                        let key = RegionSetDetachBinaryLeaseKey {
+                let binary = detach_binary_mode(
+                    direct.binary_window.is_some(),
+                    direct
+                        .binary_window
+                        .and_then(|window| window.lease)
+                        .map(|lease| RegionSetDetachBinaryLeaseKey {
                             slot_index: lease.slot_index,
                             slot_generation: lease.slot_generation,
-                        };
-                        match binary_carriers.get(&key).copied() {
-                            Some(carrier_ordinal) => Some(RegionSetDetachBinaryMode::Alias {
-                                key,
-                                carrier_ordinal,
-                            }),
-                            None => {
-                                if binary_carriers.capacity() == binary_carriers.len() {
-                                    faults.check(
-                                        RegionSetFragmentDetachFaultPoint::BinaryCarrierIndexAllocation,
-                                    )?;
-                                    binary_carriers.try_reserve(1).map_err(|_| {
-                                        RegionSetFragmentDetachRejection::AllocationFailure
-                                    })?;
-                                }
-                                let manifest_id =
-                                    next_detach_manifest_id(&mut manifest_lease_count)?;
-                                if binary_carriers.insert(key, ordinal).is_some() {
-                                    return Err(
-                                        RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                                    );
-                                }
-                                Some(RegionSetDetachBinaryMode::Carrier { key, manifest_id })
-                            }
-                        }
-                    }
-                };
+                            word_offset: 0,
+                        }),
+                    ordinal,
+                    &mut binary_carriers,
+                    &mut manifest_lease_count,
+                    faults,
+                )?;
                 nodes.push(RegionSetDetachNode {
                     word,
                     coordinate,
@@ -19836,6 +19909,111 @@ fn seal_region_set_detach_source(
                 }
             }
             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                if let DecodedExecutionWord::External(reference) = node
+                    .word
+                    .decode()
+                    .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
+                {
+                    use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+                    let (projection, actual_key) = source
+                        .literal_binary_projection(reference)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    match (projection, node.binary) {
+                        (
+                            JoinedFragmentBinaryProjection::Inline {
+                                kind,
+                                bit_len,
+                                data,
+                            },
+                            Some(RegionSetDetachBinaryMode::Inline),
+                        ) => {
+                            if actual_key.is_some() {
+                                return Err(
+                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                );
+                            }
+                            words.push(
+                                FragmentStorageWord::from_region_set_header(
+                                    kind,
+                                    u64::try_from(data.len() + 2)
+                                        .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                                )
+                                .map_err(RegionSetFragmentDetachRejection::Word)?,
+                            );
+                            words.push(FragmentStorageWord::from_region_set_scalar(
+                                BINARY_WINDOW_INLINE,
+                            ));
+                            words.push(FragmentStorageWord::from_region_set_scalar(bit_len));
+                            words.extend_from_slice(data);
+                        }
+                        (
+                            JoinedFragmentBinaryProjection::Leased {
+                                kind,
+                                bit_len,
+                                bit_start,
+                                ..
+                            },
+                            Some(mode),
+                        ) => {
+                            let (key, carrier_word) = match mode {
+                                RegionSetDetachBinaryMode::Carrier { key, manifest_id } => (
+                                    key,
+                                    FragmentStorageWord::from_region_set_scalar(u64::from(
+                                        manifest_id.get(),
+                                    )),
+                                ),
+                                RegionSetDetachBinaryMode::Alias {
+                                    key,
+                                    carrier_ordinal,
+                                } => {
+                                    let carrier = nodes.get(carrier_ordinal).ok_or(
+                                        RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                    )?;
+                                    if !matches!(carrier.binary, Some(RegionSetDetachBinaryMode::Carrier { key: other, .. }) if other == key)
+                                    {
+                                        return Err(
+                                            RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                        );
+                                    }
+                                    (
+                                        key,
+                                        FragmentStorageWord::from_region_set_local(
+                                            FragmentReferenceKind::Boxed,
+                                            segment,
+                                            carrier.offset,
+                                        ),
+                                    )
+                                }
+                                RegionSetDetachBinaryMode::Inline => {
+                                    return Err(
+                                        RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                    );
+                                }
+                            };
+                            if actual_key != Some(key) {
+                                return Err(
+                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                );
+                            }
+                            words.push(
+                                FragmentStorageWord::from_region_set_header(kind, 4)
+                                    .map_err(RegionSetFragmentDetachRejection::Word)?,
+                            );
+                            words.push(FragmentStorageWord::from_region_set_scalar(
+                                if matches!(mode, RegionSetDetachBinaryMode::Carrier { .. }) {
+                                    BINARY_WINDOW_LEASED
+                                } else {
+                                    BINARY_WINDOW_ALIAS
+                                },
+                            ));
+                            words.push(FragmentStorageWord::from_region_set_scalar(bit_len));
+                            words.push(FragmentStorageWord::from_region_set_scalar(bit_start));
+                            words.push(carrier_word);
+                        }
+                        _ => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
+                    }
+                    continue;
+                }
                 let (space, start) = node.direct_coordinate()?;
                 let kind = match node.shape {
                     FragmentObjectShape::Binary => ObjectKind::Binary,
@@ -20437,17 +20615,39 @@ fn seal_region_set_detach_source(
                 let (slot, plan, record) = source
                     .record_pointer(key.slot_index)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                if slot.generation != key.slot_generation
-                    || plan.kind != DescriptorRecordKind::ResidentBinaryLease
-                {
+                if slot.generation != key.slot_generation {
                     return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
                 }
-                // SAFETY: the exact checked descriptor kind and immutable
-                // slot locator select one initialized BinaryLease record.
-                let descriptor = record.binary_lease();
-                descriptor
-                    .validate()
-                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                let owner = if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+                    use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+                    let DecodedExecutionWord::External(reference) = node
+                        .word
+                        .decode()
+                        .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
+                    else {
+                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                    };
+                    let (projection, actual_key) = source
+                        .literal_binary_projection(reference)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    if actual_key != Some(key) {
+                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                    }
+                    let JoinedFragmentBinaryProjection::Leased { owner, .. } = projection else {
+                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                    };
+                    owner
+                } else if plan.kind == DescriptorRecordKind::ResidentBinaryLease
+                    && key.word_offset == 0
+                {
+                    let descriptor = record.binary_lease();
+                    descriptor
+                        .validate()
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    &descriptor.owner
+                } else {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                };
                 let lease_word_offset = node
                     .offset
                     .get()
@@ -20457,8 +20657,7 @@ fn seal_region_set_detach_source(
                 (
                     manifest_id,
                     RegionSetDetachBinaryManifestEntry::new(
-                        descriptor
-                            .owner
+                        owner
                             .clone_pinned_exact()
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
                         segment,
@@ -20626,7 +20825,10 @@ fn seal_region_set_detach_source(
         let (_, plan, record) = source
             .record_pointer(key.slot_index)
             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        if plan.kind != DescriptorRecordKind::ResidentBinaryLease {
+        if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+            continue;
+        }
+        if plan.kind != DescriptorRecordKind::ResidentBinaryLease || key.word_offset != 0 {
             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
         }
         let descriptor = record.binary_lease();
@@ -20643,7 +20845,10 @@ fn seal_region_set_detach_source(
         let (_, plan, record) = source
             .record_pointer(key.slot_index)
             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        if plan.kind != DescriptorRecordKind::ResidentBinaryLease {
+        if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+            continue;
+        }
+        if plan.kind != DescriptorRecordKind::ResidentBinaryLease || key.word_offset != 0 {
             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
         }
         let descriptor = record.binary_lease();

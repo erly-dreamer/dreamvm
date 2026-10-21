@@ -3504,3 +3504,139 @@ fn b5_literal_source_admission_refuses_foreign_and_incomplete_cohorts() {
     );
     owner.close();
 }
+
+#[test]
+fn b5_literal_binary_detach_keeps_original_carriers_and_copy_purpose() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    for (fragment, objects, words, leases) in [
+        (
+            fragments.sealed_inline_binary(ObjectKind::BitBinary, 9, &[0]),
+            1,
+            4,
+            0,
+        ),
+        (
+            fragments.sealed_leased_binary(
+                BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])),
+                ObjectKind::BitBinary,
+                513,
+                7,
+                1,
+            ),
+            1,
+            5,
+            1,
+        ),
+        // These shells share a payload owner, but have distinct original
+        // carrier loci. They must not collapse to one manifest owner entry.
+        (
+            fragments
+                .sealed_many_leased_binaries(BinaryStorage::ordinary(Arc::from(vec![0x6b; 65])), 2),
+            3,
+            13,
+            2,
+        ),
+    ] {
+        let shared = fragment.into_shared().unwrap();
+        let group = shared.publish_roots().unwrap();
+        drop(shared);
+        let value = PersistentRoot::from_fragment_group(group, 0).unwrap();
+        let forest = Arc::new(
+            PersistentSemanticForest::from_persistent_binding_roots(
+                PersistentRoot::inline(PortableImmediate::small(7).unwrap()),
+                value.clone(),
+            )
+            .unwrap(),
+        );
+        let area_words =
+            crate::execution_word::persistent_map_store::persistent_literal_area_words(&forest)
+                .unwrap()
+                .expect("the original binary families have a complete area census");
+        let binding = PersistentRoot::from_persistent_term_value(
+            value.fragment_root().unwrap().clone(),
+            std::num::NonZeroUsize::new(usize::try_from(area_words).unwrap()),
+            Some(Arc::clone(&forest)),
+        );
+        let source = Arc::clone(binding.persistent_term_source().unwrap());
+        let count = NonZeroU32::new(u32::try_from(forest.literal_sources.len()).unwrap()).unwrap();
+        let descriptors = forest
+            .literal_sources
+            .iter()
+            .map(|selection| {
+                Some(ResidentDescriptorInput::LiteralArea(
+                    ResidentLiteralAreaDescriptor {
+                        source: Arc::clone(&source),
+                        selection: *selection,
+                        first_slot: NonZeroU32::new(1).unwrap(),
+                        slot_count: count,
+                    },
+                ))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: descriptors,
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: count.get() as usize,
+            },
+        )
+        .unwrap();
+        let opened = LiveB5Source::open(&owner).unwrap();
+        let root = opened
+            .literal_projection_word(
+                opened.core.cold[0].record.literal_area(),
+                forest.literal_root_projection(1).unwrap(),
+            )
+            .unwrap();
+        // Retirement ends new borrowing, but cannot invalidate a retained
+        // original source while an existing holder copies its shells.
+        source.retire();
+        let before = owner_projection_state(&owner);
+        for copy_literals in [false, true] {
+            let roots = [root, root];
+            let mut traversal = trace_region_set_detach_cohort(
+                &opened,
+                &roots,
+                RegionSetFragmentDetachFaultSelector::default(),
+                copy_literals,
+            )
+            .unwrap();
+            refresh_detach_traversal_after_collection(&owner, &mut traversal).unwrap();
+            let detached = seal_region_set_detach_traversal(
+                &owner,
+                &domain.lease,
+                &roots,
+                traversal,
+                RegionSetFragmentDetachFaultSelector::default(),
+            )
+            .unwrap();
+            let occurrences = if copy_literals { 2 } else { 1 };
+            assert_eq!(detached.report.copied_objects, objects * occurrences);
+            assert_eq!(detached.report.segment_live_words, words * occurrences);
+            assert_eq!(detached.report.manifest_leases, leases * occurrences);
+            let terms = detached
+                .fragment
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .collect::<Vec<_>>();
+            let first = terms[0].clone_persistent_root_for_semantics();
+            let second = terms[1].clone_persistent_root_for_semantics();
+            assert!(first.persistent_term_source().is_none());
+            assert!(second.persistent_term_source().is_none());
+            assert_eq!(
+                first.resolve_fragment().unwrap().unwrap()
+                    == second.resolve_fragment().unwrap().unwrap(),
+                !copy_literals
+            );
+            assert_eq!(owner_projection_state(&owner), before);
+        }
+        drop(opened);
+        owner.close();
+    }
+}

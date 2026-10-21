@@ -5534,6 +5534,15 @@ impl SharedFragmentRoot {
             })
     }
 
+    /// Borrow the original binary shell and its exact joined carrier.
+    /// Retaining payload owners remains the final detach writer's operation.
+    pub(super) fn joined_binary_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinaryProjection<'_>, FragmentBuildRejection> {
+        self.fragment.backing.joined_binary_projection(resolved)
+    }
+
     pub(super) fn joined_binary_semantic_view(
         &self,
         resolved: ResolvedFragmentRoot,
