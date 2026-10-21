@@ -9147,7 +9147,7 @@ fn fragment_forest_totals_overflow_refuses_before_schedule_publication() {
     workspace.begin_bulk_operation();
     workspace.fragment_schedule_report_totals = (u64::MAX, 0);
     assert!(matches!(
-        workspace.hash_root(&FixedMapKeyState, &root),
+        workspace.hash_root_bulk_preparation(&FixedMapKeyState, &root),
         Err(PersistentMapRejection::CounterOverflow)
     ));
     assert!(workspace.fragment_schedules.is_empty());
