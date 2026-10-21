@@ -527,7 +527,100 @@ conserve each product's total as those debits plus its actual observed GC
 cost. Aggregated kept words cannot replace per-pass costs because OTP floors
 each collection's charge independently.
 
-### 2.1.2 Later native stack and direct cross-binding calls
+### 2.1.2 First machine-link candidate: one entered child
+
+This is a proposed proof boundary, not current production or full L3/S4
+closure. The first consumer is one real non-tail external user-module
+`CallExt` to a published native integer packet with no external calls. The
+child may recurse locally and retain an opaque argument across an actual
+slot end. Only one cross-binding machine call may be outstanding. Miss,
+epoch mismatch, unsupported shape or capacity refusal takes ordinary
+`CallOut` before commitment. A packed `NativeStack` is not a prerequisite.
+The selected producer is `execution_word_lowering/integer_body.rs`, not
+retired `compiler/lowering.rs`. A ready driver that runs after native exit
+and the bank loan ends is neither a machine link nor a live caller frame.
+
+**Entry and synchronous return.** Before entry, admit the child bank, caller
+attachment, eventual ordinary return frame, canonical materialization slack
+and Task control seats. Generated code loads one immutable target, guards
+its bounds, null, kind and epoch, spills caller successor-live roles, pays
+the target-dependent original debit exactly once and performs the
+source-qualified poll. It records an exact borrowed child view and an
+already-started caller receipt, then actually calls the target entry with
+the child bank and context. Entry, code and view must come from that same
+target. Synchronous success consumes the child's real X0, clobbers other X
+registers and continues the caller without a native exit. Child Yield,
+Interrupt or Deopt propagates the child exit and top binding unchanged;
+caller bookkeeping must not overwrite the stopped child state.
+
+**Escape and ownership.** All machine frames unwind first. Before GC, frame
+observation, resident release or bytecode execution, consume the receipt to
+pin the entered child, move the caller bank into the existing
+`NativeExternalCallerAttachment`, install the ordinary cross-module
+`ReturnFrame::return_module` from the caller's Task control owner, install
+the child's actual active frozen state and continuation, and park the caller
+in `Task::parked_native_callers`. Reuse the move-only continuation's request,
+packet and `CodeBindingLease`. This needs a dedicated already-started-call
+commit: `commit_ready_native_external_call` requalifies a new call and pays
+its debit, so invoking it here would replay a committed boundary. Never
+re-resolve an MFA or replay stale source state after child execution.
+`restore_native_external_caller` and `materialize_retained_native_caller`
+consume the actual retained root extents.
+
+No pin or escape conversion may require fallible growth after the child has
+executed. If conversion refuses, materialize or terminate through the
+existing incident policy before barrier acknowledgement; never replay
+`CallExt`. Normalize dead caller X and inactive Y. Root successor-live caller
+Y, active parents and the child stopped-site roles, with identical count
+planner and visitor extents. Logical stack occupancy includes both bindings'
+live Y and continuations, not reserved bank capacity. Fresh resume derives
+pointers under fresh leases; no address, machine frame or loan survives a
+schedule. Cancellation, exception, hibernate and terminal paths retire the
+original controls outside the heap loan.
+
+**Two lifetime owners.** `CodeBindingLease` pins native text and packet;
+ordinary `NativeLocalCallEntryRequest` also needs a
+`CallableGenerationLease` through `ExecutionModuleDispatchBorrow`.
+`NativeGenerationAdmissionLease` retains only a weak callable reference, and
+`bind_callable_product_head` refuses Closing. Thus native-view retention
+alone cannot authorize the escape above. The proposal must join code-server
+callable-record and native-view close barriers. An exact already-entered
+witness can pin both owners while Closing without granting new entry. Purge
+scan and release of the registry's last callable owner wait until every
+affected slot has pinned or discarded its entered extents. This is a
+prospective clarification of ADR 0050's per-entry lease rule, limited to
+witnessed in-slot borrows, not an accepted amendment to that ADR.
+
+**Qualification before execution.** Existing closed-local-body entry safety
+does not cover a foreign binding target. `validate_completed_clif` external
+symbol checks do not prove indirect pointer provenance. Both the producer
+and an independent consumer must inspect the completed entire call inventory,
+including unreachable blocks: designated code-context cell provenance;
+bounds, null, kind and epoch guards; entry, code and view from the same
+target; exact signature and child frame; caller spill, debit, continuation
+and escaping-child publication. Reject unrelated indirect, tail and
+exception call forms. Seal the exact object/product commitment and mutate
+operands, offsets, signatures, guards and stores to test refusal. This
+broadens the machine-entry safety contract and needs its own scoped proof.
+No Rust helper callback, unused helper slot or new exit kind is needed for
+this vertical. ADR 0062 alone grants no unsafe authority; helper bridges
+need separate ADR 0009 qualification, with no standing grant from ADR 0054
+or a lifetime tournament.
+
+**Evidence gate.** Use real BEAM fixtures with opaque caller Y, child
+allocation, local recursive child roots, forced actual slot end, nested minor
+and major GC, fresh resume, return, deopt, exception, frame observation,
+trace, reload, soft/hard purge and the close-borrow-pin race. Compare results,
+debits, reductions, context switches and stack/resource controls with the
+interpreter and pinned OTP 29.0.5. Test-only evidence must observe the actual
+emitted indirect call and zero native exits on synchronous success; host
+projection and ready transfer cannot count. Measure against the current
+arithmetic projection, even if the candidate loses. Delete ready/projection
+paths only for replaced sites; ordinary `CallOut` remains the semantic
+fallback. A fully qualified integer ABI cuts over directly without another
+production selector. Broader stack and helper work below remains future work.
+
+### 2.1.3 Later native stack and broader cross-binding calls
 
 The whole-S4 product generalizes those retained runs to records in a
 process-owned `NativeStack`, in OTP stack order. Each record is `[header,
@@ -690,22 +783,28 @@ Retirement requires a slot barrier analogous to OTP's
 `erts_schedule_code_barrier` (called from pinned OTP's
 `erts/emulator/beam/beam_bif_load.c` at the code-commit boundary):
 
-1. Purge, delete or replacement closes the generation's callable admission
-   (code server, as today) and moves each service binding view to `Closing`.
-   It rings every home doorbell after publishing the close.
-2. Every scheduler ends its current slot within one budget. Its epilogue pins
-   every borrowed link into the same Task control (allowed in `Open` and
-   `Closing`) and publishes its slot generation.
-3. The view retires (`Retired`, unmap, free targets and cells) only after
-   every scheduler's slot generation has advanced past the close and its lease
-   count is zero. An idle scheduler counts as passed.
+1. Publish close or rebind, then ring all affected homes. Retain both
+   Closing views and replaced immutable targets until readers quiesce;
+   repeated rebind in an Open view must not free an Acquire-loaded target.
+2. End machine execution and bank/read borrows, pin surviving entered extents
+   into their Task controls, then acknowledge the scheduler generation.
+   Quiet logical budget refill is not quiescence.
+3. Retire only after affected readers acknowledge and leases permit it.
+   Idle homes acknowledge only when no old reader exists; offline homes drain
+   or transfer readers before acknowledgement. Newly registered homes join
+   after the published generation and cannot acquire old targets. Shutdown
+   drains or discards entered extents before service/view teardown.
 
-Pinning in `Closing` is not a new admission: it converts a borrow that already
-exists into the lease ADR 0050 requires for a parked continuation. The purge
-scan then sees the process's frames in the old code, exactly as OTP's
-`check_process_code` sees CP words in the old region
-(`beam_bif_load.c:1149-1214`), and a hard purge kills the process
-(`erts/preloaded/src/erts_code_purger.erl:259-260`) before the lease drops.
+Targets hold borrowed ids/addresses, never strong callee-view or callable
+leases: otherwise idle cells pin generations and cycles such as A to B to A
+cannot retire. Retired-target capacity is bounded and accounted; exhaustion
+refuses binding. Entry retains a live service-side capability through the
+pin/acknowledgement epilogue. Existing continuations' weak service reference
+and an upgrade dropped before entry are insufficient after a child executes.
+The already-entered witness joins both callable and native owners as required
+by section 2.1.2. Pinning while Closing converts that witnessed borrow, never
+opens new admission. Purge scans surviving entered extents before releasing
+the last callable owner, and hard purge kills the process before its pins drop.
 
 **Upgrade semantics.** A fully qualified call goes through its cell and
 therefore to the current version; a local call is a direct branch in the
@@ -1102,52 +1201,22 @@ ABI 4.0 and the SDK consumer modes.
 ## 9. Next implementation boundary and file fence
 
 The current ABI has already cut over Direct entry, quiet in-slot refill and
-process-owned typed banks across real budget yields. Section 2.1.1 extends
-that current boundary to qualified warmed non-tail external calls, including
-recursive members with actual native parents. It keeps the actual integer
-artifact, invocation, packet and Task lease. Its handoff uses the
-status-3 `CallExt` exit in `dreamvm-jit-cranelift`'s
-`native_code_service/execution_word_invocation.rs`; the bank and attachment
-move in `dreamvm-interp/src/selected_native_entry.rs`; non-tail call, return,
-tail fallback and resident-exception seams in `dreamvm-interp/src/lib.rs`,
-`error.rs` and `resident/exception.rs`; root visitor and count in that same
-`lib.rs`; exact frame observer and old-code scan in
-`dreamvm-sched/src/process_kernel/active_scope/system.rs`,
-`process_kernel/kernel/parked.rs`, `task.rs` and
-`selected_native_execution.rs`. The run-loop's current Direct result and
-retirement arms consume the same attached control. The existing
-`jit_retained_external` and `jit_retained_recursive` fixtures exercise the
-bounded producer with nested native and interpreted returns, exception,
-observer, moving-GC and refusal consumers. Tail calls retain their original
-publication path; broader linking and helpers require their own complete
-producer and consumer proof.
+process-owned typed banks across real budget yields. Section 2.1.1 defines
+the retained external-caller boundary. The next machine-link candidate is
+section 2.1.2, reusing its banks and Task controls rather than requiring the
+later packed stack. Its source fence includes the selected integer producer,
+completed-product verifier/consumer, invocation, interpreter attachment and
+return consumers, Task controls, and the joined code-server/native-service
+close barrier. The implementation must close that full boundary before entry
+is admitted; a ready transfer alone cannot earn the machine-link law.
 
-That cut deletes whole-parent publication and later parent re-collection at
-the selected non-tail external handoff. Tail publication remains. It retains
-the current packet verifier and parked Task control. Acceptance requires that
-the unchanged native caller survives nested minor and major collections,
-returns with exact X0 and paid debit, or materializes before every canonical
-observer and unwind. Test-only
-counters must distinguish parent publication, parent verification, new bank
-allocation, physical entries and logical turns. Compare output, reductions,
-context switches, stack and heap limits with the interpreter and pinned OTP,
-then measure a matched native external-call workload. No performance claim
-follows merely from removing copies if nested bank admission dominates.
-
-Direct machine links and collecting helpers are a later product boundary.
-Only after mixed extents are live may `ExecutionWordNativeAbi40` replace the
-integer product with a complete linked-call producer and consumer: binding
-views, cell targets, closed admission, epoch and trace invalidation, slot
-barrier, Task-owned pinning, packet-sealed site facts, generated calls, callout
-fallback, purge and teardown. The helper bridge must separately prove its
-take-once loan, writable X/Y roots across collection, reload, refusal and
-panic containment before helper-callable operations replace the host loop.
-One persistent ABI schema must describe exactly the features admitted by its
-first real consumer; unused table slots or a parallel product are not a
-prelude. The current `ScalarCalls` projection, per-call source lookup and
-entry-cost derivation are deleted only as their actual call sites are replaced.
-The ABI 4.0 discriminant, helper catalog and ADR 0062 stay proposed until
-their executable, loader and interop evidence closes.
+The broader ABI 4.0, helper catalog and segment representation stay proposed.
+Each later complete producer/consumer switch deletes only the actual old
+paths it replaces. One persistent schema describes features its real consumer
+admits; unused helper slots and parallel production selectors are not a
+prelude. The helper bridge separately proves its take-once loan, writable
+roots, relocation reload, refusal and panic containment. No performance claim
+or architectural acceptance follows from this documentation amendment.
 
 S4 consumes the existing S1 resident lease and S2 term segment; it does not
 change those owners or S3's effect semantics. S5's collector consumes the

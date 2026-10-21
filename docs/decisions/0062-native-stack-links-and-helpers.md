@@ -88,6 +88,57 @@ parent publication on the non-tail external user-module handoff. It grants no
 link target, helper call or new unsafe bridge. The design's section 2.1.1 closes
 its full producer, consumer and differential test boundary.
 
+### First actual machine-link proof boundary
+
+The next candidate is one real non-tail external user-module `CallExt` into
+a published integer callee packet without external calls, with one outstanding
+cross-binding machine call. Local child recursion and an opaque retained
+argument must survive an actual slot end. It reuses the current typed banks,
+external-caller attachment, move-only Task continuation and parked callers;
+a packed native stack is not a prerequisite. Section 2.1.2 of the S4 design
+specifies its bounded producer, consumer and evidence gate. The ready driver
+runs after native exit and is not evidence of a machine link.
+
+Before child entry, preadmit every bank, attachment, ordinary return frame,
+materialization reserve and Task control seat. Generated code spills caller
+successor roles, pays the original target debit once, polls at the qualified
+source and makes an actual indirect call through one guarded immutable
+target. Synchronous return uses the real child X0 without a native exit.
+Child escape first unwinds every machine frame, then commits the
+already-started call before GC, observation, resident release or bytecode.
+This commit pins the exact entered child, parks the caller and installs the
+child stopped state and ordinary cross-module return frame from the caller's
+control owner. It cannot use `commit_ready_native_external_call`, whose new
+qualification and debit would replay the boundary. Post-execution refusal
+must materialize or terminate before barrier acknowledgement, never replay.
+
+The proof must join two owners: a native `CodeBindingLease` does not supply
+the callable lease needed by `ExecutionModuleDispatchBorrow`. Native admission
+currently retains only a weak callable, and ordinary binding refuses Closing.
+An exact already-entered witness must pin both callable and native owners
+while Closing; purge scan and last-callable-owner release wait for all
+entered extents to pin or discard. This prospectively clarifies ADR 0050 only
+for witnessed in-slot borrows. It changes no accepted rule by itself.
+
+Closed-local-body entry safety and external-symbol checks do not qualify
+foreign indirect targets. Producer and independent completed-product consumer
+must inspect all calls, including unreachable blocks, prove context-cell
+provenance, same-target entry/code/view, guards, exact signature and child
+frame, spills, debit, continuation and child-escape publication, and reject
+unrelated indirect, tail and exception calls. Seal the exact object/product;
+mutation tests must reject changed operands, offsets, signatures, guards and
+stores. This is a new scoped machine-entry proof, not an unsafe grant from
+ADR 0062, ADR 0054 or a lifetime tournament. No helper callback, unused helper
+slot or new exit kind is required for this first capability slice.
+
+Real fixtures must cover moving GC over caller and recursive child roots,
+forced actual slot end, fresh resume, observer/unwind, trace, reload, purge
+and close-borrow-pin races against the interpreter and pinned OTP 29.0.5.
+Test evidence must witness the emitted indirect call and zero native exits on
+synchronous success. Measure against today's arithmetic projection, which may
+win. Delete only replaced ready/projection sites; retain ordinary `CallOut`.
+This does not close full L3 or S4, select the broader ABI, or claim a gain.
+
 ### One product
 
 Select `ExecutionWordNativeAbi40`, artifact discriminant 9, ABI 4.0, for
@@ -183,14 +234,24 @@ the same slot.
 For ADR 0050, cells are binding consumers, and in-slot activations borrow
 binding views without a per-call lease. Retirement follows OTP's code barrier:
 
-1. Close moves each view to `Closing` and rings every home doorbell for the
-   barrier.
-2. Each scheduler ends its slot within one budget, pins its Task-owned
-   borrowed links (allowed while `Closing`) and advances its slot generation.
-3. The view retires once every scheduler has passed and its leases are gone.
+1. Publish close or rebind and ring affected homes. Retain Closing views
+   and replaced immutable targets until readers quiesce, even on repeated
+   rebind while a view stays Open.
+2. Unwind machine frames, end bank/read borrows, pin surviving entered
+   extents into Task controls, then acknowledge the scheduler generation.
+   Quiet logical refill does not acknowledge quiescence.
+3. Retire after reader acknowledgements and lease release. Idle homes must
+   have no old readers; offline homes drain or transfer them. New homes join
+   after the published generation. Shutdown drains or discards entered
+   extents before service teardown.
 
-The purge scan sees pinned links as frames in old code, and a hard purge
-kills the process before its lease drops.
+Targets contain borrowed ids/addresses, not strong callable or callee-view
+leases that create idle pins or cycles. Bound and account retired-target
+capacity; exhaustion refuses binding. Entry holds a live service capability
+through pin/acknowledgement, not just a weak reference or an upgrade dropped
+before machine entry. The joined callable/native barrier above permits only
+already-entered witness conversion while Closing. Purge scans these exact
+extents; hard purge kills the process before its pins drop.
 
 Admission refuses native execution, and a refused resume materializes, while
 any of these is active:
