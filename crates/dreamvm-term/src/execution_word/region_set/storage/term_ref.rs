@@ -838,8 +838,9 @@ impl<'owner> RegionSetTermRef<'owner> {
     ///
     /// This is the predicate used by `erts_debug:same/2`, not semantic term
     /// equality. Internal PID and Port values are BEAM immediates, so their
-    /// canonical local identities compare independently of the private B5
-    /// descriptor coordinate. Boxed values require the same execution word.
+    /// canonical local identities and global exports compare independently
+    /// of the private B5 descriptor coordinate. Other boxed values require
+    /// the same execution word.
     /// Both views must belong to the same resident owner.
     ///
     /// # Errors
@@ -855,6 +856,12 @@ impl<'owner> RegionSetTermRef<'owner> {
         }
         if self.word == other.word {
             return Ok(true);
+        }
+        if let (Some(left), Some(right)) = (
+            self.global_export_identity()?,
+            other.global_export_identity()?,
+        ) {
+            return Ok(left == right);
         }
         Ok(
             match (
@@ -4481,6 +4488,64 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// The descriptor of an external PID or Port word, or `None` for every
     /// other value. Other descriptor kinds (hash-array maps, funs) have no
     /// plain projection and take no part in local identity comparison.
+    /// OTP keeps one global export literal per canonical MFA in a VM.
+    /// Heap-copied external shells deliberately have no such identity.
+    fn global_export_identity(
+        &self,
+    ) -> Result<Option<(u32, u32, u32)>, RegionSetTermProjectionRejection> {
+        let invalid = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+        let DecodedExecutionWord::External(reference) =
+            self.word.decode().map_err(|_| invalid())?
+        else {
+            return Ok(None);
+        };
+        let opened;
+        let source = match self.source {
+            Some(source) => source,
+            None => {
+                opened = LiveB5Source::open(self.owner).map_err(|_| invalid())?;
+                &opened
+            }
+        };
+        source
+            .with_validated_external(
+                reference,
+                RelocationWordLocation::Root(0),
+                |_, plan, record| {
+                    if plan.kind == DescriptorRecordKind::ResidentFun {
+                        let fun = record.fun();
+                        fun.validate_marker(source.marker())
+                            .map_err(|_| invalid())?;
+                        return Ok((fun.carrier == FunCarrier::GlobalExport).then_some((
+                            fun.module.index(),
+                            fun.function.index(),
+                            fun.arity,
+                        )));
+                    }
+                    if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+                        let Ok((edge, object)) = source.literal_fragment_source(reference) else {
+                            return Ok(None);
+                        };
+                        if object.shape() != FragmentObjectShape::Fun {
+                            return Ok(None);
+                        }
+                        let fun = edge
+                            .semantic_backing()
+                            .map_err(|_| invalid())?
+                            .fun_projection(object)
+                            .map_err(|_| invalid())?;
+                        return Ok((fun.carrier == FunCarrier::GlobalExport).then_some((
+                            fun.module.index(),
+                            fun.function.index(),
+                            fun.arity,
+                        )));
+                    }
+                    Ok(None)
+                },
+            )
+            .map_err(|_| invalid())?
+    }
+
     fn external_identity_descriptor(
         &self,
     ) -> Result<Option<ResidentDescriptorView<'_>>, RegionSetTermProjectionRejection> {

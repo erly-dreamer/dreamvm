@@ -264,8 +264,8 @@ BEAM heap sizing: cons cells (2 words), nonempty tuples (`len + 1`), empty
 tuples (0), finite floats
 (`FLOAT_HEAP_WORDS` = 2), normalized boxed integers (`limbs.len() + 1`),
 canonical identities (`beam_heap_words`), magic references and native resources
-(3 words, `ERTS_MAGIC_REF_WORDS`), local funs (`2 + env.len()`), external funs
-(0), native records (`2 + field_count`), flat maps (empty = 3 words, non-empty =
+(3 words, `ERTS_MAGIC_REF_WORDS`), local funs (`2 + env.len()`), global
+external export literals (0), heap-copied external fun shells (2), native records (`2 + field_count`), flat maps (empty = 3 words, non-empty =
 `4 + 2 * pair_count`), match contexts and sub-binary slices (5 words,
 `ERL_SUB_BITS_WORDS`), and direct binaries (heap binary `<= 64` bytes:
 `2 + bit_len.div_ceil(64)`; refc binary `> 64` bytes: 8 words, `ERL_REFC_BITS_WORDS`).
@@ -2190,10 +2190,17 @@ shared subgraphs and excludes literals. Physical C1 allocation extents are a
 separate quantity.
 
 The observation traversal maintains a locus visited set and a work queue.
-Module literals, borrowed immutable leases, and external fun coordinates are
-pre-seeded from the owner's `LiveB5Source` metadata (`literal_origins`,
-`borrowed_immutable`, `external_funs`) so that literal subgraphs contribute zero
-words.
+Module literals, borrowed immutable leases and global export coordinates are
+pre-seeded from the owner's `LiveB5Source` origins, binary descriptors and
+physical Fun carriers so that literal subgraphs contribute zero words.
+Copied external Fun shells retain their physical identity and two-word charge.
+The private carrier classification derives canonical `FunKind` and survives
+Fragment import, ordinary copying and collection relocation. It is independent
+of Module/Persistent source provenance. Persistent forced copying creates one
+external shell per global export occurrence, as OTP `copy.c` copies literals;
+ordinary global export identity still uses the qualified canonical MFA.
+Original Fun literal-area admission remains closed until its complete original
+census and environment-copy boundary is qualified.
 
 Graph loci track physical and semantic identity:
 - Heap words: direct heap space and index, or external descriptor index.

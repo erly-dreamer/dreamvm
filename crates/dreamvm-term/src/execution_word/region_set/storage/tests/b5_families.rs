@@ -3780,14 +3780,29 @@ fn b5_literal_manifest_leaves_preserve_shells_faults_and_retirement() {
 #[test]
 fn b5_external_fun_copy_retains_heap_shell_through_import_and_collection() {
     let domain = Domain::new();
+    let canonical_export = |carrier, arity| {
+        let ResidentDescriptorInput::Fun(mut fun) = external_fun(arity) else {
+            unreachable!()
+        };
+        fun.module = atom_registry::intern_atom(&Atom::known("literal_external_fun_module"));
+        fun.function = atom_registry::intern_atom(&Atom::known("literal_external_fun_function"));
+        fun.carrier = carrier;
+        ResidentDescriptorInput::Fun(fun)
+    };
     let original = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(external_fun(300))].into_boxed_slice(),
+            resident_descriptors: vec![
+                Some(canonical_export(FunCarrier::GlobalExport, 300)),
+                Some(canonical_export(FunCarrier::GlobalExport, 300)),
+                Some(canonical_export(FunCarrier::CopiedExternal, 300)),
+                Some(canonical_export(FunCarrier::GlobalExport, 301)),
+            ]
+            .into_boxed_slice(),
             hamt_descriptors: Box::new([]),
-            descriptor_capacity: 1,
+            descriptor_capacity: 4,
         },
     )
     .unwrap();
@@ -3804,6 +3819,16 @@ fn b5_external_fun_copy_retains_heap_shell_through_import_and_collection() {
         .unwrap(),
         0
     );
+    let global = |slot| RegionSetTermRef {
+        owner: &original,
+        word: external_word(slot),
+        source: Some(&opened),
+        _thread_bound: PhantomData,
+    };
+    assert!(global(1).same_tagged_word(&global(2)).unwrap());
+    assert!(!global(1).same_tagged_word(&global(3)).unwrap());
+    assert!(!global(3).same_tagged_word(&global(2)).unwrap());
+    assert!(!global(1).same_tagged_word(&global(4)).unwrap());
     let before = owner_projection_state(&original);
     for copy_literals in [false, true] {
         let roots = [root, root];

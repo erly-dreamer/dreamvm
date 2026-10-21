@@ -9195,7 +9195,8 @@ fn run_fragment_forest_totals_consumer(roles: usize, shared: bool) -> u64 {
         .collect();
     let budget = SemanticWorkspaceBudget::new(usize::MAX);
     let forest =
-        PersistentSemanticForest::finish_roots(roots, None, &budget, budget.scratch()).unwrap();
+        PersistentSemanticForest::finish_roots(roots, None, false, &budget, budget.scratch())
+            .unwrap();
     assert_eq!(
         forest.semantic_plan().observation().fragment_bindings,
         if shared { 1 } else { roles }
