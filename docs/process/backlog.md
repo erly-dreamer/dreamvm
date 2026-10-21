@@ -130,72 +130,6 @@ duplicate-helper cleanup:
   keeping the twelve `#[cfg(test)]` `_with_fault` wrappers in `storage.rs` as
   the model.
 
-### Share the inert-transfer cohort ceremony across recipes
-
-`dreamvm-messaging` `Dest` (`DestTransfer` plus `DestCohortForward`,
-`DestCohortTransfer`, `DestCohortInverse` in `dest.rs`) repeats the
-`EncodeRecipeCohort*` ceremony in `dreamvm-nif/src/encode.rs`
-method for method: `prepare` via `try_reserve_exact(original.capacity())`,
-`withdraw` with the empty-and-capacity assert pair, and `prepare_restore` /
-`restore` refilling the original allocation. `dreamvm-term` hand-copies the
-same ceremony across further type pairs. Proposed shape: one small
-`InertTransfer` trait (an associated `Transfer` type with `into_transfer` /
-`restore`) and one generic cohort in `dreamvm-nif`, implemented by `Dest` and
-`EncodeRecipe`, so `DestTransfer` collapses into the trait impl. This
-is a cross-crate seam change, so land it with the `dreamvm-term` copies as one
-coherent chunk and check cohort allocation behavior is unchanged.
-
-### Concretize the interpreter on `LatencyPolicy`
-
-`LatencyPolicy` in `dreamvm-interp` is the sole scheduling policy, yet `P` is
-threaded through `ProcessImpl<P>` and `Dispatcher<.., P>`: about 125
-type-parameter sites in `dreamvm-interp/src/lib.rs` (counted before it was split into modules), roughly 100 more across 15 further files in
-`dreamvm-interp`, `dreamvm-sched`, `dreamvm-jit-cranelift`, and `dreamvm-cli`.
-Monomorphisation makes the parameter zero-cost, so the case is readability
-only. Shape: move the two consts onto `LatencyPolicy` (or plain constants), and
-drop the parameter in one mechanical change. Land it between `lib.rs` and
-`process_kernel.rs` decompositions or while those files are quiet, because the
-churn touches hot dispatch signatures; mark the commit perf-relevant and confirm
-with an instructions:u A/B. Reintroduce a parameterised policy in the change
-that adds a second pool.
-
-### Consolidate `dreamvm-acceptance` test scaffolding
-
-The OS-process and in-process acceptance tests still carry per-file copies of
-shared scaffolding. Each item below needs an acceptance run to prove
-behaviour-preservation, so none was done blind:
-
-- Daemon spawn: the release-binary locator (`DREAM_CLI_BIN` plus fallback) is
-  stated in eight places, `DaemonGuard` exists in `harness/mod.rs`,
-  `harness/cluster_lab.rs`, `dist_exit_link_e2e.rs`, and
-  `dist_disconnect_node_diff.rs`, and the config writers, readiness polls,
-  `epmd_has` probes, and SKIP-and-return starters repeat in
-  `interactive_dist_connect_diff.rs`, `slave_start_diff.rs`,
-  `inbound_ping_diff.rs`, and `dist_startup_ordering_diff.rs`. One harness API
-  should serve all of them; `dist_disconnect_node_diff.rs` is then a scenario
-  over the exit-link scaffold instead of a 236-line copy.
-- Battery-diff template (driver compile, OTP oracle, two-daemon lab,
-  parse-and-diff): `decode_charlist` is byte-identical in seven files. Move
-  driver staging, dual compile, and the diff loop into
-  `tests/harness/battery_diff.rs`.
-- Four private in-process mutual-TLS mesh harnesses (`tls_mesh.rs`,
-  `partition_heal.rs`, `multi_peer_remote_monitor.rs`, `dynamic_member.rs`)
-  become one parameterized mesh-node harness module.
-- `ClusterLab` client helpers (drive-with-retry, await_ping, mesh-wait, boot_lab
-  wrappers) are re-declared in about nine test files; make them methods.
-- The single-daemon boot/runtime/cert preamble (about 20 lines, 18 sites in
-  `liveview_deep_wire.rs`, `channels.rs`, `http2.rs`, `phoenix_features.rs`,
-  `live_dashboard_os_data.rs`, `perf.rs`, `serving_saturation_pinned.rs`,
-  `liveview_wire.rs`) becomes one `boot_single_daemon` helper.
-- The LiveView scrape/join/await-reply protocol is implemented in
-  `ws_load.rs`, `cluster.rs`, `liveview_wire.rs`, and `liveview_deep_wire.rs`;
-  keep one driver in the library on top of `dreamvm_acceptance::ws`.
-- `ws_load.rs` result reporting: seven near-identical result structs with
-  hand-written `to_json`, a renaming `run_mix_class`, and inline percentile
-  closures beside `percentile_fn`. One report schema and one renderer.
-- `ws_load::build_client_config` rebuilds the rustls config per call while the
-  harness caches it in `https_client_config`; share one cached builder.
-
 ### Re-record the two corpus throughput benchmarks on an idle host
 
 socket_ttest_SUITE and socket_traffic_SUITE still lack recorded DREAM failure
@@ -590,17 +524,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   could share storage. Decide whether the saved copy is worth a second string
   path before changing it.
 
-- **`os:set_signal(Sig, default)` after the signal was armed.** OTP restores
-  `SIG_DFL` through `sigaction`. DREAM stops forwarding and disarms its watcher,
-  but Tokio keeps the libc handler it installed for the life of the process
-  (`tokio/src/signal/unix.rs`), so a signal that was ever `handle`d or `ignore`d
-  stays swallowed instead of regaining its default action (for example SIGTERM
-  or SIGQUIT terminating the VM). A signal never armed already has its OS
-  default. Closing it needs a safe `sigaction` binding or ownership of signal
-  registration outside Tokio; confirm against `erts_set_signal` in
-  `erts/emulator/sys/unix/sys.c` with a probe that `kill`s the VM after
-  `handle` then `default`.
-
 - **`dreamvm-cli` `-args_file` reader consolidation.** Two `-args_file` readers
   (`expand_erlexec_args_file`, token level with a 128-file depth cap, erlexec
   quoting, and `-extra` / `--` partitioning, and `read_vm_args_recursive`, parsed
@@ -656,20 +579,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   establish complete API coverage. Extend corpus acquisition through the
   existing package locks and runner. See
   `docs/plans/conformance-corpus-breadth.md`.
-- **Ejected example builds cache a vendored erly that nothing invalidates.**
-  `dreamvm build --eject` extracts `dreamvm-cli`'s embedded source zip into
-  `<eject>/.dreamvm/source/{dreamvm,erly}`, and the assembled workspace
-  compiles against that copy rather than the sibling checkouts. Both lower
-  layers are sound -- `embed_source` emits a per-file `cargo:rerun-if-changed`
-  for every packed erly file, and the extraction step prunes and rewrites the
-  tree byte-exactly on each run -- but nothing regenerates
-  `examples/*/build/assembled/` outside an explicit
-  `cargo xtask check-<example>` run, and no recipe cleans it. Between runs the
-  tree is a frozen snapshot with no relationship to erly, which has already
-  misled source searches. Decide whether the eject step should be cleaned by a
-  recipe, stamped against its inputs, or left uncached; separately,
-  `add_source_tree` emits no directory-level `rerun-if-changed`, so an erly
-  file that is *added* rather than modified does not repack the zip.
 - **`MfaParseError::Format` diagnostic for unquoted Elixir modules.**
   `MfaParseError::Format` renders as "mfa string must have the form
   `module:function/arity`", which is misleading for the most common Elixir
@@ -755,21 +664,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
     over the real APIs, keeping only the true privacy/constructor-capability
     guards.
   Land these together in one lane, since they touch the same publication code.
-
-- **`gen_tcp:recv/2,3` length wraps as an int32 in OTP.** `prim_inet.erl` (line
-  821) and `inet_drv.c` (lines 12289 and 13129) carry `Length` as a C `int`, so
-  a `Length` of 2^31 or more behaves like a negative or zero length and
-  `2^32 + K` behaves like `K`. DREAM answers `{error, enomem}` for anything over
-  the 64 MiB `TCP_MAX_PACKET_SIZE` bound. Probe the pinned OTP for lengths
-  around 2^31 and 2^32, then decide whether the wrap is worth reproducing or
-  belongs in `upstream-footguns.md`.
-- **Accept and connect dup the descriptor after dequeueing the connection.**
-  `SocketState::new` duplicates the descriptor for option calls. At the
-  descriptor limit that dup fails with `EMFILE` after `accept(2)` has taken the
-  connection off the listen queue, so the peer sees a close and the caller gets
-  `{error, emfile}`; OTP fails `accept` before dequeueing, leaving the
-  connection queued for a retry. Removing the dup (borrow the descriptor from
-  the retained write half or a `socket2::SockRef`) removes the failure point.
 
 ### Acceptance and test infrastructure
 
@@ -974,19 +868,6 @@ must identify the actual build profile and workload.
   differentials (two legs at 90s over drivers that self-cap at 55), which took
   scoped caps for the same reason.
 
-- **`dream_plug_bandit_http_cycle_matches_oracle` builds the same `.beam` set
-  twice.** It provisions and compiles the Plug/Bandit fixture with the pinned
-  Elixir once for the oracle tree and again for the DREAM tree, and the test's
-  own comment says why that is unnecessary: the compiled `.beam` set is
-  VM-agnostic, which is the whole premise of running it on both engines. The two
-  `mix compile` legs are the test's worst by a wide margin under contention --
-  3.6s isolated, 150.1s on a saturated host -- so provisioning once and copying
-  `_build` and `deps` into the second tree removes the two most expensive legs
-  and most of the reason this test needs a 780s scoped cap at all. The cap and
-  the per-leg budgets are sized for the shape it has now; both should shrink
-  with the duplicate provision, and the scoped override in
-  `.config/nextest.toml` should be re-derived rather than kept.
-
 - **The pinned OTP has no classic SCTP on this host, so three differentials
   skip.** `netinet/sctp.h` and `libsctp` are not installed, so when mise built
   Erlang 29.0.5 from source the inet driver's configure left SCTP out.
@@ -1035,13 +916,6 @@ must identify the actual build profile and workload.
   nothing. If these are meant to gate anything, the fixture needs a
   preflight-side prerequisite check like the pinned Erlang and Elixir ones,
   rather than existing by per-slot accident.
-- **`just acceptance-fixtures` leaves no evidence of a partial run.** An
-  interrupted invocation compiles the 18 dependencies, fails to compile the app
-  under test, and leaves a tree that looks complete to anything checking the
-  container - the only trace is a zero-byte `.mix/compile.lock`. That state
-  produced five failures that read as a VM boot-ordering defect and cost two
-  lanes an investigation each. The recipe could clean or re-drive on a stale
-  lock.
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.
@@ -1186,10 +1060,6 @@ independent of distributed spawn trace-token propagation.
   Keep resumable state with its process owner. Introduce declarative tables
   only when they make the current dispatch easier to read or cheaper; the
   retired owning Env interface is not the target.
-- **Scheduling-policy surface.** Review unused policy generality when it
-  complicates a current consumer. LatencyPolicy is the ordinary production
-  specialization; preserve useful test or embedding boundaries rather than
-  requiring another production policy merely to justify an abstraction.
 - **Interpreter decomposition.** Extract only coherent ownership seams such as
   a process-execution kernel. Moving match arms between files is not a useful
   split.
@@ -1432,20 +1302,6 @@ Changing these boundaries requires a fresh ADR and a real trigger.
 
 ## Recurring maintenance and research
 
-- `mise-dream/README.md` still describes a 0.4.0-era layout with best-effort
-  symlinks to the system `run_erl`, `to_erl`, and `erl_call`. DREAM now ships
-  its own entries for all three and `dreamvm link` installs them, so the file
-  contradicts current behaviour. It sits outside the documentation ladder, so
-  neither `check-doc-links` nor `check-doc-style` looks at it.
-- Fold `docs/design/scheduler/sched-decomposition.md` and
-  `scheduler-environment-decomposition.md` into `multi-scheduler-runtime.md`.
-  Preserve their current environment, lock-order, and ownership contracts and
-  update inbound links when consolidating. Their former counts and no-reference
-  claim are obsolete.
-- Backfill current Status headers where design pages still lack one. Recount
-  from the current tree; copied inventory totals are not a task. Consider a
-  checker only if maintaining the distinction is actually error-prone.
-
 - Extend the source-only check-doc-links to validate Markdown destinations,
   heading anchors (including explicit HTML IDs), and reachability from
   docs/README.md. Include added files and handle unstaged deletions rather than
@@ -1457,12 +1313,6 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   Evaluate interpreted module compilation only for a concrete fixture or
   assembly cost, including stacktrace and fun-arity tradeoffs. Do not retain
   the old Elixir 1.20.2 upgrade as an unfinished version change.
-
-- Add source/provenance drift detection for the Elixir LiveView adapter and
-  test-clock fixtures, extending the current .erl/.S fixture mechanism to .ex.
-  Their builder-specific path normalization already exists. Continue using
-  normalize-fixture-paths after regeneration; do not repeat that completed
-  implementation.
 
 - On every OTP bump, run `cargo xtask bif-gap-sweep`, update
   `INTERP_DISPATCH_BIFS` if intercepts changed, and recheck
