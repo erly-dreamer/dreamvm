@@ -661,19 +661,19 @@ fn persistent_root_from_detach_word(
             if let Some(descriptor) = owner.map_update_hamt_descriptor(word) {
                 let store = match &descriptor.semantic {
                     HamtSemanticAuthority::Detached { .. } => Arc::clone(
-                        original_traversal.nodes.get(node_ordinal)
+                        original_traversal
+                            .nodes
+                            .get(node_ordinal)
                             .and_then(|node| node.persistent_map.as_ref())
                             .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
                     ),
-                    HamtSemanticAuthority::Hybrid { .. } => {
-                        Arc::clone(
-                            &replacements
-                                .iter()
-                                .find(|replacement| replacement.node_ordinal == node_ordinal)
-                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-                                .store,
-                        )
-                    }
+                    HamtSemanticAuthority::Hybrid { .. } => Arc::clone(
+                        &replacements
+                            .iter()
+                            .find(|replacement| replacement.node_ordinal == node_ordinal)
+                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                            .store,
+                    ),
                 };
                 let root = PersistentRoot::from_nested_store_edge(
                     PersistentNestedStoreEdge::from_shared(store),
@@ -806,7 +806,10 @@ fn detach_hybrid_start_current(
         .map_update_hamt_descriptor(word)
         .filter(|descriptor| matches!(&descriptor.semantic, HamtSemanticAuthority::Hybrid { .. }))
         .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-    descriptor.origins.lineage.as_ref()
+    descriptor
+        .origins
+        .lineage
+        .as_ref()
         .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
     Ok(RegionSetDetachHybridCurrent {
         hybrid_ordinal,

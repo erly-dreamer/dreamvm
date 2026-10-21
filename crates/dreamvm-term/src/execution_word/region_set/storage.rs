@@ -20298,7 +20298,10 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
     faults: RegionSetFragmentDetachFaultSelector,
-    hybrid_replacements: Option<(&RegionSetDetachTraversal, &[RegionSetDetachHybridReplacement])>,
+    hybrid_replacements: Option<(
+        &RegionSetDetachTraversal,
+        &[RegionSetDetachHybridReplacement],
+    )>,
 ) -> Result<RegionSetDetachTraversal, RegionSetFragmentDetachRejection> {
     let mut work = BuildVec::<(ExecutionWord, RelocationWordLocation, Option<usize>)>::new_in(
         allocator.clone(),
@@ -20384,8 +20387,10 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                     let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
                     match (&descriptor.semantic, hybrid_replacements) {
                         (HamtSemanticAuthority::Hybrid { .. }, Some((inventory, replacements))) => {
-                            let original_node = inventory.index.get(&coordinate).copied()
-                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                            let original_node =
+                                inventory.index.get(&coordinate).copied().ok_or(
+                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                )?;
                             let replacement = replacements
                                 .iter()
                                 .find(|replacement| replacement.node_ordinal == original_node)
@@ -20396,14 +20401,22 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                             (true, Some(Arc::clone(&descriptor.store)))
                         }
                         (HamtSemanticAuthority::Detached { .. }, Some((inventory, _))) => {
-                            let original_node = inventory.index.get(&coordinate)
+                            let original_node = inventory
+                                .index
+                                .get(&coordinate)
                                 .and_then(|ordinal| inventory.nodes.get(*ordinal))
                                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                            (false, Some(Arc::clone(original_node.persistent_map.as_ref()
-                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?)))
+                            (
+                                false,
+                                Some(Arc::clone(original_node.persistent_map.as_ref().ok_or(
+                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                )?)),
+                            )
                         }
                         (HamtSemanticAuthority::Detached { .. }, None) => {
-                            let head = descriptor.store.clone_for_detach_head()
+                            let head = descriptor
+                                .store
+                                .clone_for_detach_head()
                                 .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
                             (false, Some(Arc::new(head)))
                         }

@@ -255,7 +255,8 @@ impl ContainedFragmentLeaseOwner {
             FragmentLeaseOwner::Binary(_)
             | FragmentLeaseOwner::Resource(_)
             | FragmentLeaseOwner::ExternalIdentity(_)
-            | FragmentLeaseOwner::PersistentMap(_) | FragmentLeaseOwner::DetachedMapHead(_) => None,
+            | FragmentLeaseOwner::PersistentMap(_)
+            | FragmentLeaseOwner::DetachedMapHead(_) => None,
             FragmentLeaseOwner::Magic(owners) => {
                 let [owner] = owners.as_ref() else {
                     panic!("one MagicRef locus owns one manifest entry");
@@ -276,13 +277,15 @@ impl ContainedFragmentLeaseOwner {
             FragmentLeaseOwner::Binary(_)
             | FragmentLeaseOwner::Resource(_)
             | FragmentLeaseOwner::Magic(_)
-            | FragmentLeaseOwner::PersistentMap(_) | FragmentLeaseOwner::DetachedMapHead(_) => None,
+            | FragmentLeaseOwner::PersistentMap(_)
+            | FragmentLeaseOwner::DetachedMapHead(_) => None,
         }
     }
 
     fn persistent_map_owner(&self) -> Option<&Arc<PersistentMapStore>> {
         match self.0.as_ref().expect("live contained Fragment owner") {
-            FragmentLeaseOwner::PersistentMap(owner) | FragmentLeaseOwner::DetachedMapHead(owner) => Some(owner),
+            FragmentLeaseOwner::PersistentMap(owner)
+            | FragmentLeaseOwner::DetachedMapHead(owner) => Some(owner),
             FragmentLeaseOwner::Binary(_)
             | FragmentLeaseOwner::Resource(_)
             | FragmentLeaseOwner::Magic(_)
@@ -324,7 +327,9 @@ impl ContainedFragmentLeaseOwner {
                     1,
                 ))
             }
-            FragmentLeaseOwner::PersistentMap(_) | FragmentLeaseOwner::DetachedMapHead(_) => Some((0, 0)),
+            FragmentLeaseOwner::PersistentMap(_) | FragmentLeaseOwner::DetachedMapHead(_) => {
+                Some((0, 0))
+            }
         }
     }
 
@@ -538,11 +543,16 @@ impl RegionSetDetachBinaryManifestEntry {
     // Only inventoried process-head sealing uses this constructor. Generic
     // opaque Store wrappers deliberately remain ordinary PersistentMap owners.
     pub(super) const fn detached_map_head(
-        owner: Arc<PersistentMapStore>, segment: SegmentId, lease_word_offset: WordOffset,
+        owner: Arc<PersistentMapStore>,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
     ) -> Self {
-        Self { owner: FragmentLeaseOwner::DetachedMapHead(owner), segment, lease_word_offset }
+        Self {
+            owner: FragmentLeaseOwner::DetachedMapHead(owner),
+            segment,
+            lease_word_offset,
+        }
     }
-
 }
 
 impl Drop for ContainedFragmentLeaseOwner {
@@ -1901,7 +1911,9 @@ impl FragmentVmDomain {
                     }
                     ExternalLeaseKind::ExternalIdentity
                 }
-                FragmentLeaseOwner::PersistentMap(_) | FragmentLeaseOwner::DetachedMapHead(_) => ExternalLeaseKind::PersistentMap,
+                FragmentLeaseOwner::PersistentMap(_) | FragmentLeaseOwner::DetachedMapHead(_) => {
+                    ExternalLeaseKind::PersistentMap
+                }
             };
             let owner = ContainedFragmentLeaseOwner(Some(owner));
             let carrier = FragmentLeaseCarrier {
@@ -2961,15 +2973,21 @@ impl SealedFragmentBacking {
     }
 
     fn persistent_map_owner(
-        &self, resolved: ResolvedFragmentRoot,
+        &self,
+        resolved: ResolvedFragmentRoot,
     ) -> Result<Option<&Arc<PersistentMapStore>>, FragmentBuildRejection> {
-        Ok(self.joined_persistent_map_owner(resolved)?.and_then(ContainedFragmentLeaseOwner::persistent_map_owner))
+        Ok(self
+            .joined_persistent_map_owner(resolved)?
+            .and_then(ContainedFragmentLeaseOwner::persistent_map_owner))
     }
 
     fn detached_map_head_owner(
-        &self, resolved: ResolvedFragmentRoot,
+        &self,
+        resolved: ResolvedFragmentRoot,
     ) -> Result<Option<&Arc<PersistentMapStore>>, FragmentBuildRejection> {
-        Ok(self.joined_persistent_map_owner(resolved)?.and_then(ContainedFragmentLeaseOwner::detached_map_head_owner))
+        Ok(self
+            .joined_persistent_map_owner(resolved)?
+            .and_then(ContainedFragmentLeaseOwner::detached_map_head_owner))
     }
 
     pub(super) fn joined_external_identity_semantic(
@@ -6249,7 +6267,8 @@ impl FragmentHeapCopySource {
 
     /// Join the private inventoried-head qualification at this exact map locus.
     pub(super) fn detached_map_head(
-        &self, root: ResolvedFragmentRoot,
+        &self,
+        root: ResolvedFragmentRoot,
     ) -> Result<Option<&Arc<PersistentMapStore>>, FragmentBuildRejection> {
         if root.shape() != super::structural_fragment::FragmentObjectShape::HamtMap {
             return Ok(None);

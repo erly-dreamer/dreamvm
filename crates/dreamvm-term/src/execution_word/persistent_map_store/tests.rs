@@ -4948,20 +4948,46 @@ fn persistent_map_resource_miri_fault_and_version_retirement_matrix() {
 #[test]
 fn detached_head_clone_preserves_flat_order() {
     let vm = VmIdentityDomain::new();
-    let original = PersistentMapStore::from_flat_pairs_last_wins(vm.clone(), vec![
-        (small(3), small(30)), (small(1), small(10)), (small(2), small(20)),
-    ]).unwrap();
+    let original = PersistentMapStore::from_flat_pairs_last_wins(
+        vm.clone(),
+        vec![
+            (small(3), small(30)),
+            (small(1), small(10)),
+            (small(2), small(20)),
+        ],
+    )
+    .unwrap();
     let cloned = original.clone_for_detach_head().unwrap();
-    let (PersistentMapOrderLineage::Flat(original_order), PersistentMapOrderLineage::Flat(cloned_order)) =
-        (&original.order_lineage, &cloned.order_lineage)
-    else { panic!("a detached wrapper preserves Flat lineage"); };
+    let (
+        PersistentMapOrderLineage::Flat(original_order),
+        PersistentMapOrderLineage::Flat(cloned_order),
+    ) = (&original.order_lineage, &cloned.order_lineage)
+    else {
+        panic!("a detached wrapper preserves Flat lineage");
+    };
     assert_eq!(original_order, cloned_order);
-    assert_ne!(original_order.as_ptr(), cloned_order.as_ptr(),
-        "the fresh wrapper owns its fallibly copied order");
-    let original_rows = original.scope(&vm).unwrap().materialize_beam_key_order().unwrap().0;
-    let cloned_rows = cloned.scope(&vm).unwrap().materialize_beam_key_order().unwrap().0;
-    let keys = |rows: &[(PersistentRoot, PersistentRoot)]| rows.iter()
-        .map(|(key, _)| key.as_inline().unwrap().as_small().unwrap()).collect::<Vec<_>>();
+    assert_ne!(
+        original_order.as_ptr(),
+        cloned_order.as_ptr(),
+        "the fresh wrapper owns its fallibly copied order"
+    );
+    let original_rows = original
+        .scope(&vm)
+        .unwrap()
+        .materialize_beam_key_order()
+        .unwrap()
+        .0;
+    let cloned_rows = cloned
+        .scope(&vm)
+        .unwrap()
+        .materialize_beam_key_order()
+        .unwrap()
+        .0;
+    let keys = |rows: &[(PersistentRoot, PersistentRoot)]| {
+        rows.iter()
+            .map(|(key, _)| key.as_inline().unwrap().as_small().unwrap())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(keys(original_rows.rows()), keys(cloned_rows.rows()));
 }
 

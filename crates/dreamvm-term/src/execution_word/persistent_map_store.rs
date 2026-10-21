@@ -17240,14 +17240,20 @@ impl PersistentMapStore {
             PersistentMapOrderLineage::HamtDynamic => PersistentMapOrderLineage::HamtDynamic,
             PersistentMapOrderLineage::Flat(order) => {
                 let mut copied = Vec::new();
-                copied.try_reserve_exact(order.len()).map_err(|_| PersistentMapRejection::Storage {
-                    stage: "detached map head order",
+                copied.try_reserve_exact(order.len()).map_err(|_| {
+                    PersistentMapRejection::Storage {
+                        stage: "detached map head order",
+                    }
                 })?;
                 copied.extend_from_slice(order);
                 PersistentMapOrderLineage::Flat(copied)
             }
         };
-        Ok(Self { vm: self.vm.clone(), map: self.map.clone(), order_lineage })
+        Ok(Self {
+            vm: self.vm.clone(),
+            map: self.map.clone(),
+            order_lineage,
+        })
     }
 
     pub(super) fn persistent_term_clone_version(&self) -> Self {
