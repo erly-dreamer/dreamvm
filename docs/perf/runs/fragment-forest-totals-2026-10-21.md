@@ -54,10 +54,13 @@ The JSON `files` map contains original text under campaign, products,
 freeze-logs and frozen-source paths. No samples are excluded.
 
 `scripts/perf-fixed-compare.py` drives direct Rust libtests without a measured
-Python adapter. CPU is wait4 child user plus system CPU. Instructions/cycles
-are user-mode perf counters; separate perf task-clock and peak RSS remain in
+Python workload adapter. CPU is wait4 child user plus system CPU for the
+whole Rust command. Instructions/cycles are user-mode perf counters and include
+the Python wait4 supervisor; separate perf task-clock and peak RSS remain in
 the artifact. Each initial cell has seven interleaved A/A and A/B pairs; the
 extended campaign repeats every cell with 21 pairs, retaining initial results.
+The campaigns remain separate: neither pooling nor favorable sample selection
+produces the reported medians.
 Environment variables `DREAM_FOREST_ROLES`, `DREAM_FOREST_SHARED` and
 `DREAM_FOREST_REPETITIONS` select the table inputs. Repetition digests are
 15607463150113129652 (1,000), 9299781078226956658 (100) and
@@ -66,6 +69,9 @@ Environment variables `DREAM_FOREST_ROLES`, `DREAM_FOREST_SHARED` and
 The AMD RYZEN AI MAX+ 395 host pins measured work to CPU 8, with sibling 24.
 Root serializes measurement against builds and other timing; source work may
 continue. Extended host observations retain powersave governors throughout.
+The one-second observations are preserved at
+`campaign/extended-21/host-observations.jsonl`; load averages range from 0.46
+to 1.14. Per-record procstat also retains sibling 24 observations.
 CPU 8 reported frequencies range from 1,985,172 to 4,992,182 kHz; sibling 24
 reports 2,000,000 kHz. Endpoint activity over that observation series is 4.027%
 whole host, 87.381% CPU 8 (including measured work), and 0% sibling 24.
@@ -94,14 +100,17 @@ medians are 32.668 versus 27.834 ms; ranges are 32.386-33.288 versus
 27.561-28.067 ms. This agrees with the initial direction and instruction
 reduction. Shared 32/1,024-role controls have baseline CPU medians near
 1.85/1.91 ms. Their positive CPU ratios and almost unchanged instructions
-remain limitations; these short commands do not justify a blanket regression
+remain limitations. Each shared control has positive paired CPU deltas in
+11 of 21 pairs, rather than consistent per-pair regression. These short
+commands do not justify a blanket regression
 or noninferiority conclusion. The one-role A/A outlier also warns against
 interpreting small CPU changes as the accounting mechanism.
 
 ## Resource and ownership decision
 
 Two checked u64 totals add 16 inline bytes to every semantic workspace, with
-no new collection, allocation or retained owner. Report sums cover immutable
+no new collection, heap allocation by this mechanism, or retained owner.
+No allocation-call count was measured for this comparison. Report sums cover immutable
 schedule payload/allocation reports; vector/table capacities are still observed
 at each accounting boundary. Existing semantic work and budget charges remain
 unchanged. RSS is whole-process peak evidence and does not measure that inline
