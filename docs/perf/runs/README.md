@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Qualified Binary value preflight, 2026-10-21](point-binary-validation-2026-10-21.md)
+
 - [Native parent storage, 2026-10-21](native-parent-storage-2026-10-21.md)
 
 - [Collection lease census receipts, 2026-10-21](collection-lease-census-2026-10-21.md)

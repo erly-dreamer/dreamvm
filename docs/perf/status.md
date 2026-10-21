@@ -8,6 +8,12 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [qualified Binary value preflight](runs/point-binary-validation-2026-10-21.md)
+uses 22.5% to 91.6% less child CPU on the measured large-payload point-put and
+Hybrid detach/import commands. The small scalar point control costs 4.1% more
+CPU; small Hybrid controls cost about 0.5% to 0.6%. This accepts a private
+validation tradeoff without whole-runtime recovery or memory-saving claims.
+
 The [native parent-storage comparison](runs/native-parent-storage-2026-10-21.md)
 measures another 2.081% less child CPU and 2.633% fewer instructions beyond
 ready-callee admission on the recursive cross-module consumer. All seven
