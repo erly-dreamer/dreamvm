@@ -170,6 +170,7 @@ fn fresh_requested_bytes(plan: &B5LayoutPlan) -> usize {
 #[test]
 fn b5_boxed_extent_accounting_withdraws_before_contained_retirement() {
     let domain = Domain::new();
+    assert_eq!(size_of::<DraftRecordDropPanicPayload>(), 0);
     for hostile in [false, true] {
         let mut owner = RegionSetOwner::build(
             &domain.lease,
@@ -189,12 +190,8 @@ fn b5_boxed_extent_accounting_withdraws_before_contained_retirement() {
         let expected =
             size_of::<ResidentFunDescriptor>() + size_of::<ResidentNativeRecordDescriptor>();
         assert_eq!(physical_boxed_requested_bytes(&owner), expected);
-        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
         if hostile {
-            arm_draft_record_drop_panic(
-                DescriptorRecordKind::ResidentFun,
-                Arc::clone(&panic_payload_drops),
-            );
+            arm_draft_record_drop_panic(DescriptorRecordKind::ResidentFun);
         }
         let before = test_lifecycle();
         let core = owner.core.as_mut().unwrap();
@@ -209,7 +206,10 @@ fn b5_boxed_extent_accounting_withdraws_before_contained_retirement() {
             test_lifecycle().initialized_records_dropped - before.initialized_records_dropped,
             2
         );
-        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            test_lifecycle().hostile_panic_payload_drops - before.hostile_panic_payload_drops,
+            0
+        );
         owner.close();
     }
 }

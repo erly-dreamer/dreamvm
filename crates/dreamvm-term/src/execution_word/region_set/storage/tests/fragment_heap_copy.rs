@@ -5903,11 +5903,7 @@ fn draft_rollback_contains_real_descriptor_and_nested_fragment_panics() {
         .prepare_fragment_heap_copy_transit(&domain.lease, fragments.sealed_native_record_graph())
         .unwrap();
     let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
-    let nested_payload_drops = Arc::new(AtomicUsize::new(0));
-    arm_draft_record_drop_panic(
-        DescriptorRecordKind::ResidentNativeRecord,
-        Arc::clone(&nested_payload_drops),
-    );
+    arm_draft_record_drop_panic(DescriptorRecordKind::ResidentNativeRecord);
     let before = test_lifecycle();
     let failure = match owner.install_fragment_copy_with_fault(
         &domain.lease,
@@ -5924,7 +5920,10 @@ fn draft_rollback_contains_real_descriptor_and_nested_fragment_panics() {
     );
     assert_eq!(owner_projection_state(&failure.owner), projection);
     assert_eq!(failure.existing_roots.as_ptr(), roots_ptr);
-    assert_eq!(nested_payload_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        test_lifecycle().hostile_panic_payload_drops - before.hostile_panic_payload_drops,
+        0
+    );
     assert_eq!(
         fragments.fragment_domain.lifecycle_snapshot().retirements,
         retirements + 1

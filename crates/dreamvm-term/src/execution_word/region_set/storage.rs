@@ -9065,6 +9065,7 @@ struct TestLifecycleSnapshot {
     allocations: usize,
     deallocations: usize,
     initialized_records_dropped: usize,
+    hostile_panic_payload_drops: usize,
     close_terminalizations: usize,
     drop_terminalizations: usize,
     exhaustion_terminalizations: usize,
@@ -9087,6 +9088,7 @@ thread_local! {
             allocations: 0,
             deallocations: 0,
             initialized_records_dropped: 0,
+            hostile_panic_payload_drops: 0,
             close_terminalizations: 0,
             drop_terminalizations: 0,
             exhaustion_terminalizations: 0,
@@ -9101,7 +9103,7 @@ thread_local! {
             draft_descriptor_retirement_incidents: 0,
         }) };
     static DRAFT_RECORD_DROP_PANIC: std::cell::RefCell<
-        Option<(DescriptorRecordKind, Arc<AtomicUsize>)>
+        Option<DescriptorRecordKind>
     > = const { std::cell::RefCell::new(None) };
     static TERM_BUILDER_RESOURCE_RESERVE_FAULT: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
@@ -9124,9 +9126,9 @@ fn take_term_builder_resource_reserve_fault() -> bool {
 }
 
 #[cfg(test)]
-fn arm_draft_record_drop_panic(kind: DescriptorRecordKind, payload_drops: Arc<AtomicUsize>) {
+fn arm_draft_record_drop_panic(kind: DescriptorRecordKind) {
     DRAFT_RECORD_DROP_PANIC.with(|selected| {
-        let previous = selected.borrow_mut().replace((kind, payload_drops));
+        let previous = selected.borrow_mut().replace(kind);
         assert!(
             previous.is_none(),
             "the draft record panic hook is one-shot"
@@ -9135,14 +9137,12 @@ fn arm_draft_record_drop_panic(kind: DescriptorRecordKind, payload_drops: Arc<At
 }
 
 #[cfg(test)]
-struct DraftRecordDropPanicPayload {
-    drops: Arc<AtomicUsize>,
-}
+struct DraftRecordDropPanicPayload;
 
 #[cfg(test)]
 impl Drop for DraftRecordDropPanicPayload {
     fn drop(&mut self) {
-        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        update_test_lifecycle(|snapshot| snapshot.hostile_panic_payload_drops += 1);
         panic!("a draft-retirement panic payload must be forgotten");
     }
 }
@@ -20976,17 +20976,15 @@ fn drop_cold_record(record: ColdRecord) {
     #[cfg(test)]
     {
         update_test_lifecycle(|snapshot| snapshot.initialized_records_dropped += 1);
-        let payload_drops = DRAFT_RECORD_DROP_PANIC.with(|selected| {
+        let selected_kind = DRAFT_RECORD_DROP_PANIC.with(|selected| {
             let mut selected = selected.borrow_mut();
             match selected.as_ref() {
-                Some((selected_kind, _)) if *selected_kind == kind => {
-                    selected.take().map(|(_, drops)| drops)
-                }
+                Some(selected_kind) if *selected_kind == kind => selected.take(),
                 _ => None,
             }
         });
-        if let Some(drops) = payload_drops {
-            std::panic::panic_any(DraftRecordDropPanicPayload { drops });
+        if selected_kind.is_some() {
+            std::panic::panic_any(DraftRecordDropPanicPayload);
         }
     }
 }
