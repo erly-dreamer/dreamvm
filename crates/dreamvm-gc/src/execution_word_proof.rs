@@ -954,7 +954,7 @@ fn observation_overflow_invalidates_the_packet_before_backend_work() {
 #[test]
 fn malformed_and_wrong_class_attempts_have_exact_rejection_denominators() {
     let heap = tuple_block(7);
-    let malformed_execution = (2_u64 << 3) | ExecutionPrimaryTag::Special.bits();
+    let malformed_execution = (3_u64 << 3) | ExecutionPrimaryTag::Special.bits();
     let mut execution_observation = ExecutionWordObservation::default();
     assert_eq!(
         heap.project_raw_with_ticket(
@@ -963,7 +963,7 @@ fn malformed_and_wrong_class_attempts_have_exact_rejection_denominators() {
             &mut execution_observation,
         ),
         Err(SafeBackendError::Word(ExecutionWordError::UnknownSpecial(
-            2
+            3
         )))
     );
     assert_eq!(execution_observation.structural_decodes, 1);
