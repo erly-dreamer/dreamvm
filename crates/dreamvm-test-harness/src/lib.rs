@@ -817,7 +817,7 @@ fn bit_binary_term(bytes: Vec<u8>, bits: u8) -> Term {
 fn canonical_etf_map(
     mut pairs: Vec<(erly_etf::Term, erly_etf::Term)>,
 ) -> Vec<(erly_etf::Term, erly_etf::Term)> {
-    pairs.sort_by(|left, right| compare_etf_map_keys(&left.0, &right.0));
+    pairs.sort_by(|left, right| erly_etf::compare_terms_exact(&left.0, &right.0));
     pairs.dedup_by(|later, earlier| {
         if later.0 == earlier.0 {
             std::mem::swap(&mut later.1, &mut earlier.1);
@@ -827,54 +827,6 @@ fn canonical_etf_map(
         }
     });
     pairs
-}
-
-/// Resolve numeric ties in the portable standard-order comparison using the
-/// exact key order required by the notation. The notation
-/// parser emits only these ETF shapes, so identity and fun cases cannot occur.
-fn compare_etf_map_keys(left: &erly_etf::Term, right: &erly_etf::Term) -> std::cmp::Ordering {
-    use erly_etf::Term as E;
-    use std::cmp::Ordering;
-
-    let standard = erly_etf::compare_terms(left, right);
-    if standard != Ordering::Equal {
-        return standard;
-    }
-    match (left, right) {
-        (E::Float(_), E::SmallInteger(_) | E::Integer(_) | E::BigInt(_)) => Ordering::Greater,
-        (E::SmallInteger(_) | E::Integer(_) | E::BigInt(_), E::Float(_)) => Ordering::Less,
-        (E::Tuple(left), E::Tuple(right)) => left
-            .iter()
-            .zip(right)
-            .map(|(a, b)| compare_etf_map_keys(a, b))
-            .find(|order| *order != Ordering::Equal)
-            .unwrap_or(Ordering::Equal),
-        (
-            E::List {
-                elements: left,
-                tail: left_tail,
-            },
-            E::List {
-                elements: right,
-                tail: right_tail,
-            },
-        ) => left
-            .iter()
-            .zip(right)
-            .map(|(a, b)| compare_etf_map_keys(a, b))
-            .find(|order| *order != Ordering::Equal)
-            .unwrap_or_else(|| compare_etf_map_keys(left_tail, right_tail)),
-        (E::Map(left), E::Map(right)) => left
-            .iter()
-            .zip(right)
-            .map(|((left_key, left_value), (right_key, right_value))| {
-                compare_etf_map_keys(left_key, right_key)
-                    .then_with(|| compare_etf_map_keys(left_value, right_value))
-            })
-            .find(|order| *order != Ordering::Equal)
-            .unwrap_or(Ordering::Equal),
-        _ => Ordering::Equal,
-    }
 }
 
 /// Recursive-descent parser for DREAM term notation.
