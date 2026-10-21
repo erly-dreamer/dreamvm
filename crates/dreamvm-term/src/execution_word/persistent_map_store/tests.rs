@@ -5573,6 +5573,52 @@ fn persistent_binding_raw_store_children_keep_the_original_fragment_loci() {
 }
 
 #[test]
+fn persistent_literal_sources_distinguish_physical_heads_and_store_only_roles() {
+    let domains = TestDomains::new();
+    let store = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), small(2))],
+        )
+        .unwrap(),
+    );
+    let (physical, probe) = domains.opaque_store_map(Arc::clone(&store));
+    let nested =
+        PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(store));
+    let forest = PersistentSemanticForest::from_persistent_binding_roots(physical, nested).unwrap();
+    assert_eq!(forest.literal_sources.len(), 2);
+    assert!(matches!(
+        forest.literal_sources[0],
+        PersistentLiteralSource::Fragment {
+            owner: 0,
+            segment: 1
+        }
+    ));
+    assert!(matches!(
+        forest.literal_sources[1],
+        PersistentLiteralSource::Store { .. }
+    ));
+    assert!(matches!(
+        forest.literal_root_projection(0).unwrap(),
+        PersistentLiteralProjection::Fragment { .. }
+    ));
+    assert!(matches!(
+        forest.literal_root_projection(1).unwrap(),
+        PersistentLiteralProjection::Store { .. }
+    ));
+    let semantic = forest.root_value_at(0).unwrap();
+    let SemanticValue::Object(object) = semantic else {
+        panic!("physical map has a semantic object")
+    };
+    match forest.literal_object_field_projection(object, 0).unwrap() {
+        PersistentLiteralProjection::Inline(value) => assert_eq!(value.as_small(), Some(1)),
+        _ => panic!("the original Store Entry key remains its inline selection"),
+    }
+    drop(forest);
+    assert!(probe.upgrade().is_none());
+}
+
+#[test]
 fn persistent_semantic_forest_reuses_one_preparation_and_kernel_budget() {
     let domains = TestDomains::new();
     let resource_drops = Arc::new(AtomicUsize::new(0));
