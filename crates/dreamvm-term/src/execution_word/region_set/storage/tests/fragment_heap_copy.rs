@@ -3343,7 +3343,6 @@ fn native_record_exact_boxes_are_named_failure_atomic_sites() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     for fault in [
-        FragmentHeapCopyFaultPoint::BeforeNativeRecordFieldNamesBox,
         FragmentHeapCopyFaultPoint::BeforeNativeRecordSourceChildrenBox,
         FragmentHeapCopyFaultPoint::BeforeNativeRecordDestinationChildrenBox,
     ] {

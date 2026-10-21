@@ -2492,35 +2492,27 @@ impl TestDomains {
         let proof = execution_word_proof();
         let module = atom_registry::intern_atom(&Atom::known(module));
         let name = atom_registry::intern_atom(&Atom::known(name));
-        let mut words = vec![
-            proof
-                .fragment_header(
-                    ObjectKind::NativeRecord,
-                    u64::try_from(3 + fields.len() * 2).unwrap(),
+        let mut words = Vec::new();
+        let mut starts = Vec::new();
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(field, value)| {
+                (
+                    atom_registry::intern_atom(&Atom::known(field)).index(),
+                    proof.fragment_small(*value).unwrap(),
                 )
-                .unwrap(),
-            proof.fragment_atom(module.index()).unwrap(),
-            proof.fragment_atom(name.index()).unwrap(),
-            proof.fragment_bigint_limb(u64::from(is_exported)),
-        ];
-        words.extend(fields.iter().map(|(field, _)| {
-            proof
-                .fragment_atom(atom_registry::intern_atom(&Atom::known(field)).index())
-                .unwrap()
-        }));
-        words.extend(
-            fields
-                .iter()
-                .map(|(_, value)| proof.fragment_small(*value).unwrap()),
+            })
+            .collect();
+        proof.append_native_record_fixture(
+            SegmentId::new(1).unwrap(),
+            &mut words,
+            &mut starts,
+            module.index(),
+            name.index(),
+            is_exported,
+            &fields,
         );
-        self.root(
-            words,
-            vec![proof.fragment_object_start(
-                WordOffset::new(0).unwrap(),
-                FragmentObjectShape::NativeRecord,
-            )],
-            FragmentRootShape::Boxed,
-        )
+        self.root(words, starts, FragmentRootShape::Boxed)
     }
 
     fn native_record_dag(&self, shared: bool) -> (PersistentRoot, Weak<()>) {
@@ -2530,40 +2522,45 @@ impl TestDomains {
         let name = atom_registry::intern_atom(&Atom::known("record_dag_name"));
         let left = atom_registry::intern_atom(&Atom::known("left"));
         let right = atom_registry::intern_atom(&Atom::known("right"));
-        let second_cons = if shared { 8 } else { 10 };
-        let mut words = vec![
-            proof.fragment_header(ObjectKind::NativeRecord, 7).unwrap(),
-            proof.fragment_atom(module.index()).unwrap(),
-            proof.fragment_atom(name.index()).unwrap(),
-            proof.fragment_bigint_limb(1),
-            proof.fragment_atom(left.index()).unwrap(),
-            proof.fragment_atom(right.index()).unwrap(),
-            proof.fragment_local(
-                FragmentReferenceKind::Cons,
-                segment,
-                WordOffset::new(8).unwrap(),
-            ),
-            proof.fragment_local(
-                FragmentReferenceKind::Cons,
-                segment,
-                WordOffset::new(second_cons).unwrap(),
-            ),
-            proof.fragment_small(7).unwrap(),
-            proof.fragment_nil(),
-        ];
-        let mut starts = vec![
-            proof.fragment_object_start(
-                WordOffset::new(0).unwrap(),
-                FragmentObjectShape::NativeRecord,
-            ),
-            proof.fragment_object_start(WordOffset::new(8).unwrap(), FragmentObjectShape::Cons),
-        ];
+        let second_cons = if shared { 15 } else { 17 };
+        let mut words = Vec::new();
+        let mut starts = Vec::new();
+        proof.append_native_record_fixture(
+            segment,
+            &mut words,
+            &mut starts,
+            module.index(),
+            name.index(),
+            true,
+            &[
+                (
+                    left.index(),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Cons,
+                        segment,
+                        WordOffset::new(15).unwrap(),
+                    ),
+                ),
+                (
+                    right.index(),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Cons,
+                        segment,
+                        WordOffset::new(second_cons).unwrap(),
+                    ),
+                ),
+            ],
+        );
+        starts.push(
+            proof.fragment_object_start(WordOffset::new(15).unwrap(), FragmentObjectShape::Cons),
+        );
+        words.extend([proof.fragment_small(7).unwrap(), proof.fragment_nil()]);
         if !shared {
-            words.extend([proof.fragment_small(7).unwrap(), proof.fragment_nil()]);
             starts.push(
                 proof
-                    .fragment_object_start(WordOffset::new(10).unwrap(), FragmentObjectShape::Cons),
+                    .fragment_object_start(WordOffset::new(17).unwrap(), FragmentObjectShape::Cons),
             );
+            words.extend([proof.fragment_small(7).unwrap(), proof.fragment_nil()]);
         }
         self.root(words, starts, FragmentRootShape::Boxed)
     }
@@ -2574,34 +2571,33 @@ impl TestDomains {
         let module = atom_registry::intern_atom(&Atom::known("record_binary_module"));
         let name = atom_registry::intern_atom(&Atom::known("record_binary_name"));
         let field = atom_registry::intern_atom(&Atom::known("payload"));
-        self.root(
-            vec![
-                proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
-                proof.fragment_atom(module.index()).unwrap(),
-                proof.fragment_atom(name.index()).unwrap(),
-                proof.fragment_bigint_limb(0),
-                proof.fragment_atom(field.index()).unwrap(),
+        let mut words = Vec::new();
+        let mut starts = Vec::new();
+        proof.append_native_record_fixture(
+            segment,
+            &mut words,
+            &mut starts,
+            module.index(),
+            name.index(),
+            false,
+            &[(
+                field.index(),
                 proof.fragment_local(
                     FragmentReferenceKind::Boxed,
                     segment,
-                    WordOffset::new(6).unwrap(),
+                    WordOffset::new(12).unwrap(),
                 ),
-                proof.fragment_header(ObjectKind::Binary, 2).unwrap(),
-                proof.fragment_bigint_limb(BINARY_WINDOW_INLINE),
-                proof.fragment_bigint_limb(0),
-            ],
-            vec![
-                proof.fragment_object_start(
-                    WordOffset::new(0).unwrap(),
-                    FragmentObjectShape::NativeRecord,
-                ),
-                proof.fragment_object_start(
-                    WordOffset::new(6).unwrap(),
-                    FragmentObjectShape::Binary,
-                ),
-            ],
-            FragmentRootShape::Boxed,
-        )
+            )],
+        );
+        starts.push(
+            proof.fragment_object_start(WordOffset::new(12).unwrap(), FragmentObjectShape::Binary),
+        );
+        words.extend([
+            proof.fragment_header(ObjectKind::Binary, 2).unwrap(),
+            proof.fragment_bigint_limb(BINARY_WINDOW_INLINE),
+            proof.fragment_bigint_limb(0),
+        ]);
+        self.root(words, starts, FragmentRootShape::Boxed)
     }
 
     fn nested_native_record(&self) -> (PersistentRoot, Weak<()>) {
@@ -2613,37 +2609,34 @@ impl TestDomains {
         let inner_module = atom_registry::intern_atom(&Atom::known("inner_record_module"));
         let inner_name = atom_registry::intern_atom(&Atom::known("inner_record"));
         let value = atom_registry::intern_atom(&Atom::known("value"));
-        self.root(
-            vec![
-                proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
-                proof.fragment_atom(outer_module.index()).unwrap(),
-                proof.fragment_atom(outer_name.index()).unwrap(),
-                proof.fragment_bigint_limb(1),
-                proof.fragment_atom(child.index()).unwrap(),
+        let mut words = Vec::new();
+        let mut starts = Vec::new();
+        proof.append_native_record_fixture(
+            segment,
+            &mut words,
+            &mut starts,
+            outer_module.index(),
+            outer_name.index(),
+            true,
+            &[(
+                child.index(),
                 proof.fragment_local(
                     FragmentReferenceKind::Boxed,
                     segment,
-                    WordOffset::new(6).unwrap(),
+                    WordOffset::new(12).unwrap(),
                 ),
-                proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
-                proof.fragment_atom(inner_module.index()).unwrap(),
-                proof.fragment_atom(inner_name.index()).unwrap(),
-                proof.fragment_bigint_limb(0),
-                proof.fragment_atom(value.index()).unwrap(),
-                proof.fragment_small(9).unwrap(),
-            ],
-            vec![
-                proof.fragment_object_start(
-                    WordOffset::new(0).unwrap(),
-                    FragmentObjectShape::NativeRecord,
-                ),
-                proof.fragment_object_start(
-                    WordOffset::new(6).unwrap(),
-                    FragmentObjectShape::NativeRecord,
-                ),
-            ],
-            FragmentRootShape::Boxed,
-        )
+            )],
+        );
+        proof.append_native_record_fixture(
+            segment,
+            &mut words,
+            &mut starts,
+            inner_module.index(),
+            inner_name.index(),
+            false,
+            &[(value.index(), proof.fragment_small(9).unwrap())],
+        );
+        self.root(words, starts, FragmentRootShape::Boxed)
     }
 
     fn proper_list(&self, values: &[i64]) -> (PersistentRoot, Weak<()>) {

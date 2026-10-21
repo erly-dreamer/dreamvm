@@ -158,9 +158,6 @@ fn fresh_requested_bytes(plan: &B5LayoutPlan) -> usize {
             .iter()
             .map(|record| match record.kind {
                 DescriptorRecordKind::ResidentFun => size_of::<ResidentFunDescriptor>(),
-                DescriptorRecordKind::ResidentNativeRecord => {
-                    size_of::<ResidentNativeRecordDescriptor>()
-                }
                 DescriptorRecordKind::ResidentMagicRef => size_of::<ContainedMagicRefDescriptor>(),
                 _ => 0,
             })
@@ -187,8 +184,7 @@ fn b5_boxed_extent_accounting_withdraws_before_contained_retirement() {
             },
         )
         .unwrap();
-        let expected =
-            size_of::<ResidentFunDescriptor>() + size_of::<ResidentNativeRecordDescriptor>();
+        let expected = size_of::<ResidentFunDescriptor>();
         assert_eq!(physical_boxed_requested_bytes(&owner), expected);
         if hostile {
             arm_draft_record_drop_panic(DescriptorRecordKind::ResidentFun);
@@ -366,11 +362,7 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
             fun(&domain, Box::new([])),
             size_of::<ResidentFunDescriptor>(),
         ),
-        (
-            "native_record_c1",
-            native_record(2),
-            size_of::<ResidentNativeRecordDescriptor>(),
-        ),
+        ("native_record_c1", native_record(2), 0),
         (
             "magic_ref_c1",
             magic_reference_input(domain.vm.mint_ref_words(&[2]).unwrap(), payload),
@@ -465,8 +457,7 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     assert_eq!(plan.records.len(), 2);
     assert_eq!(
         owner.occupied_cold_record_words(),
-        (2 * size_of::<physical::ColdRecord>() + size_of::<ResidentNativeRecordDescriptor>())
-            .div_ceil(BEAM_WORD_BYTES)
+        (2 * size_of::<physical::ColdRecord>()).div_ceil(BEAM_WORD_BYTES)
     );
     for (index, plan_record) in plan.records.iter().enumerate() {
         let (_, qualified, record) = source.record_pointer(index).unwrap();

@@ -511,10 +511,7 @@ fn fitting_native_record_term_tail_preserves_roots_and_field_aliases() {
         .unwrap();
     let after = owner_projection_state(&owner);
     assert_eq!(after.base_address, before.base_address);
-    assert_eq!(
-        after.requested_bytes,
-        before.requested_bytes + size_of::<ResidentNativeRecordDescriptor>()
-    );
+    assert_eq!(after.requested_bytes, before.requested_bytes);
     assert_eq!(
         after.requested_bytes,
         super::b5_families::physical_requested_bytes(&owner)

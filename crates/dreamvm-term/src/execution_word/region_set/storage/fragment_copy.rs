@@ -4625,7 +4625,6 @@ pub(super) enum FragmentHeapCopyFaultPoint {
     BeforeBinaryInlineDataBox,
     AfterResourcePrepared,
     AfterMagicPrepared,
-    BeforeNativeRecordFieldNamesBox,
     BeforeNativeRecordSourceChildrenBox,
     BeforeNativeRecordDestinationChildrenBox,
     BeforeFlatMapSourceChildrenBox,

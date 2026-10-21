@@ -3675,32 +3675,6 @@ fn scan_all_fields(
             .field_start
             .checked_add(object.field_count)
             .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-        if object.shape == FragmentObjectShape::NativeRecord {
-            validate_native_record_definition(
-                &segment.words[object.field_start..field_end],
-                |word| {
-                    let DecodedFragmentStorageWord::Local(reference) = word.decode().ok()? else {
-                        return None;
-                    };
-                    let target = resolve_target(
-                        indexed_segments,
-                        start_lookup,
-                        objects,
-                        reference.segment().get(),
-                        reference.word_offset().get(),
-                        FragmentRootShape::Boxed,
-                    )?;
-                    let target = objects.get(target)?;
-                    if target.shape != FragmentObjectShape::Tuple {
-                        return None;
-                    }
-                    segments.get(target.segment_index)?.words.get(
-                        target.field_start..target.field_start.checked_add(target.field_count)?,
-                    )
-                },
-            )
-            .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
-        }
         let adjacency_start = adjacency.len();
         for word in &segment.words[object.field_start..field_end] {
             add(&mut report.published_words_scanned, 1)?;
@@ -3793,6 +3767,41 @@ fn scan_all_fields(
         }
         objects[object_index].adjacency_start = adjacency_start;
         objects[object_index].adjacency_len = adjacency.len() - adjacency_start;
+    }
+    // General term scanning diagnoses unknown atoms and invalid edges first.
+    // Only then qualify the private definition graph of each native instance.
+    for object in objects
+        .iter()
+        .copied()
+        .filter(|object| object.shape == FragmentObjectShape::NativeRecord)
+    {
+        let segment = &segments[object.segment_index];
+        let field_end = object
+            .field_start
+            .checked_add(object.field_count)
+            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+        validate_native_record_definition(&segment.words[object.field_start..field_end], |word| {
+            let DecodedFragmentStorageWord::Local(reference) = word.decode().ok()? else {
+                return None;
+            };
+            let target = resolve_target(
+                indexed_segments,
+                start_lookup,
+                objects,
+                reference.segment().get(),
+                reference.word_offset().get(),
+                FragmentRootShape::Boxed,
+            )?;
+            let target = objects.get(target)?;
+            if target.shape != FragmentObjectShape::Tuple {
+                return None;
+            }
+            segments
+                .get(target.segment_index)?
+                .words
+                .get(target.field_start..target.field_start.checked_add(target.field_count)?)
+        })
+        .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
     }
     Ok(())
 }
@@ -3917,6 +3926,87 @@ fn push_frame(
 }
 
 #[cfg(test)]
+impl ExecutionWordProof {
+    /// Append an actual native instance and its definition/order graph for
+    /// ownership and malformed-storage unit controls.
+    pub(in crate::execution_word) fn append_native_record_fixture(
+        &self,
+        segment: SegmentId,
+        words: &mut Vec<FragmentStorageWord>,
+        starts: &mut Vec<FragmentObjectStart>,
+        module: u32,
+        name: u32,
+        exported: bool,
+        fields: &[(u32, FragmentStorageWord)],
+    ) -> usize {
+        let start = words.len();
+        let order = start + fields.len() + 2;
+        let definition = order + fields.len() + 1;
+        let boxed = |offset| {
+            self.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(offset as u64).unwrap(),
+            )
+        };
+        let object = |offset, shape| {
+            self.fragment_object_start(WordOffset::new(offset as u64).unwrap(), shape)
+        };
+        let mut sorted: Vec<_> = (0..fields.len()).collect();
+        sorted.sort_unstable_by_key(|index| (fields[*index].0, *index));
+        let mut positions = vec![0; fields.len()];
+        for (physical, original) in sorted.iter().copied().enumerate() {
+            positions[original] = physical;
+        }
+        let atom = |index| atom_registry::resolve(index).unwrap().atom_index().atom();
+        let hash = crate::execution_word::native_record_definition_hash(
+            atom(module),
+            atom(name),
+            exported,
+            fields.len(),
+            fields.iter().map(|(index, _)| atom(*index)),
+        )
+        .unwrap();
+        starts.push(object(start, FragmentObjectShape::NativeRecord));
+        words.push(
+            self.fragment_header(ObjectKind::NativeRecord, (fields.len() + 1) as u64)
+                .unwrap(),
+        );
+        words.push(boxed(definition));
+        words.extend(sorted.iter().map(|index| fields[*index].1));
+        starts.push(object(order, FragmentObjectShape::Tuple));
+        words.push(
+            self.fragment_header(ObjectKind::Tuple, fields.len() as u64)
+                .unwrap(),
+        );
+        words.extend(
+            positions
+                .into_iter()
+                .map(|index| self.fragment_small(index as i64).unwrap()),
+        );
+        starts.push(object(definition, FragmentObjectShape::Tuple));
+        words.extend([
+            self.fragment_header(ObjectKind::Tuple, (fields.len() + 5) as u64)
+                .unwrap(),
+            boxed(order),
+            self.fragment_small(i64::from(hash)).unwrap(),
+            self.fragment_atom(module).unwrap(),
+            self.fragment_atom(name).unwrap(),
+            self.fragment_atom(
+                atom_registry::intern(if exported { "true" } else { "false" }).index(),
+            )
+            .unwrap(),
+        ]);
+        words.extend(
+            sorted
+                .iter()
+                .map(|index| self.fragment_atom(fields[*index].0).unwrap()),
+        );
+        start
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::{
         ExecutionPrimaryTag, ExecutionWord, HEADER_KIND_SHIFT, ObjectStorageWord, TAG_BITS,
@@ -3998,27 +4088,25 @@ mod tests {
 
     fn native_record_candidate(
         proof: &ExecutionWordProof,
-        payload: Vec<FragmentStorageWord>,
+        module: u32,
+        name: u32,
+        exported: bool,
+        fields: &[(u32, FragmentStorageWord)],
     ) -> FragmentStorageSealCandidate {
-        let mut words = Vec::with_capacity(payload.len() + 1);
-        words.push(
-            proof
-                .fragment_header(
-                    ObjectKind::NativeRecord,
-                    u64::try_from(payload.len()).unwrap(),
-                )
-                .unwrap(),
+        let mut words = Vec::new();
+        let mut starts = Vec::new();
+        proof.append_native_record_fixture(
+            sid(1),
+            &mut words,
+            &mut starts,
+            module,
+            name,
+            exported,
+            fields,
         );
-        words.extend(payload);
         candidate(
             proof,
-            vec![segment(
-                proof,
-                1,
-                words,
-                vec![object(proof, 0, FragmentObjectShape::NativeRecord)],
-                0,
-            )],
+            vec![segment(proof, 1, words, starts, 0)],
             vec![root(proof, 1, 0, FragmentRootShape::Boxed)],
         )
     }
@@ -4824,7 +4912,7 @@ mod tests {
     }
 
     #[test]
-    fn native_record_scanner_preserves_order_duplicates_and_only_value_fields() {
+    fn native_record_scanner_preserves_public_order_and_traces_definition() {
         let proof = super::super::execution_word_proof();
         let module = registered_atom("fragment_native_record_module");
         let name = registered_atom("fragment_native_record_name");
@@ -4832,20 +4920,18 @@ mod tests {
         let value_atom = registered_atom("fragment_native_record_value");
         let success = native_record_candidate(
             &proof,
-            vec![
-                proof.fragment_atom(module).unwrap(),
-                proof.fragment_atom(name).unwrap(),
-                proof.fragment_bigint_limb(1),
-                proof.fragment_atom(field).unwrap(),
-                proof.fragment_atom(field).unwrap(),
-                proof.fragment_small(41).unwrap(),
-                proof.fragment_atom(value_atom).unwrap(),
+            module,
+            name,
+            true,
+            &[
+                (field, proof.fragment_small(41).unwrap()),
+                (field, proof.fragment_atom(value_atom).unwrap()),
             ],
         )
         .seal()
         .unwrap();
-        assert_eq!(success.report().layout_edges_examined, 0);
-        assert_eq!(success.report().fields_decoded, 2);
+        assert_eq!(success.report().layout_edges_examined, 2);
+        assert_eq!(success.report().fields_decoded, 12);
         let (backing, roots) = success
             .into_parts()
             .0
@@ -4869,11 +4955,11 @@ mod tests {
         assert_eq!(projection.field_name(1).unwrap().index(), field);
         assert_eq!(projection.values.len(), 2);
         assert_eq!(
-            projection.values[0].decode().unwrap(),
+            projection.value(0).unwrap().decode().unwrap(),
             DecodedFragmentStorageWord::Small(41)
         );
         assert_eq!(
-            projection.values[1].decode().unwrap(),
+            projection.value(1).unwrap().decode().unwrap(),
             DecodedFragmentStorageWord::Atom(value_atom)
         );
     }
@@ -4884,27 +4970,26 @@ mod tests {
         let module = registered_atom("fragment_native_record_malformed_module");
         let name = registered_atom("fragment_native_record_malformed_name");
         let field = registered_atom("fragment_native_record_malformed_field");
-        let atom = |index| proof.fragment_atom(index).unwrap();
-        let scalar = |value| proof.fragment_bigint_limb(value);
-
-        for payload in [
-            vec![atom(module), atom(name)],
-            vec![atom(module), atom(name), scalar(0), atom(field)],
-            vec![atom(module), atom(name), scalar(2)],
-            vec![proof.fragment_small(1).unwrap(), atom(name), scalar(0)],
-            vec![atom(module), proof.fragment_nil(), scalar(0)],
-            vec![
-                atom(module),
-                atom(name),
-                scalar(0),
-                scalar(7),
-                proof.fragment_nil(),
-            ],
+        let invalid_flag = registered_atom("invalid_record_export_flag");
+        for (index, word) in [
+            (1, proof.fragment_nil()),
+            (6, proof.fragment_nil()),
+            (7, proof.fragment_small(-1).unwrap()),
+            (8, proof.fragment_small(1).unwrap()),
+            (9, proof.fragment_nil()),
+            (10, proof.fragment_atom(invalid_flag).unwrap()),
+            (11, proof.fragment_small(7).unwrap()),
+            (4, proof.fragment_small(1).unwrap()),
         ] {
-            assert_rejection(
-                native_record_candidate(&proof, payload),
-                StructuralFragmentSealRejection::MalformedWord,
+            let mut malformed = native_record_candidate(
+                &proof,
+                module,
+                name,
+                false,
+                &[(field, proof.fragment_nil())],
             );
+            malformed.segments[0].words[index] = word;
+            assert_rejection(malformed, StructuralFragmentSealRejection::MalformedWord);
         }
     }
 
@@ -5273,33 +5358,16 @@ mod tests {
         );
         assert_rejection(cons, rejection);
 
-        for payload in [
-            vec![
-                unknown,
-                proof.fragment_atom(name).unwrap(),
-                proof.fragment_bigint_limb(0),
-            ],
-            vec![
-                proof.fragment_atom(module).unwrap(),
-                unknown,
-                proof.fragment_bigint_limb(0),
-            ],
-            vec![
-                proof.fragment_atom(module).unwrap(),
-                proof.fragment_atom(name).unwrap(),
-                proof.fragment_bigint_limb(0),
-                unknown,
-                proof.fragment_nil(),
-            ],
-            vec![
-                proof.fragment_atom(module).unwrap(),
-                proof.fragment_atom(name).unwrap(),
-                proof.fragment_bigint_limb(0),
-                proof.fragment_atom(field).unwrap(),
-                unknown,
-            ],
-        ] {
-            assert_rejection(native_record_candidate(&proof, payload), rejection);
+        for index in [8, 9, 11, 2] {
+            let mut malformed = native_record_candidate(
+                &proof,
+                module,
+                name,
+                false,
+                &[(field, proof.fragment_nil())],
+            );
+            malformed.segments[0].words[index] = unknown;
+            assert_rejection(malformed, rejection);
         }
 
         let fun_candidate = |module_word, function_word| {
@@ -6268,46 +6336,48 @@ mod tests {
         let name = registered_atom("fragment_cycle_record_name");
         let field = registered_atom("fragment_cycle_record_field");
         let record = |segment_id: u32, target_segment: u32, target_offset: usize| {
-            segment(
-                &proof,
-                segment_id,
-                vec![
-                    proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
-                    proof.fragment_atom(module).unwrap(),
-                    proof.fragment_atom(name).unwrap(),
-                    proof.fragment_bigint_limb(0),
-                    proof.fragment_atom(field).unwrap(),
+            let mut words = Vec::new();
+            let mut starts = Vec::new();
+            proof.append_native_record_fixture(
+                sid(segment_id),
+                &mut words,
+                &mut starts,
+                module,
+                name,
+                false,
+                &[(
+                    field,
                     local(
                         &proof,
                         target_segment,
                         target_offset,
                         FragmentRootShape::Boxed,
                     ),
-                ],
-                vec![object(&proof, 0, FragmentObjectShape::NativeRecord)],
-                0,
-            )
+                )],
+            );
+            segment(&proof, segment_id, words, starts, 0)
         };
         let self_cycle = candidate(
             &proof,
             vec![record(1, 1, 0)],
             vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
         );
+        let mut same_words = Vec::new();
+        let mut same_starts = Vec::new();
+        for target in [12, 0] {
+            proof.append_native_record_fixture(
+                sid(1),
+                &mut same_words,
+                &mut same_starts,
+                module,
+                name,
+                false,
+                &[(field, local(&proof, 1, target, FragmentRootShape::Boxed))],
+            );
+        }
         let same_segment = candidate(
             &proof,
-            vec![segment(
-                &proof,
-                1,
-                [record(1, 1, 6).words, record(1, 1, 0).words]
-                    .into_iter()
-                    .flat_map(|words| words.into_iter())
-                    .collect(),
-                vec![
-                    object(&proof, 0, FragmentObjectShape::NativeRecord),
-                    object(&proof, 6, FragmentObjectShape::NativeRecord),
-                ],
-                0,
-            )],
+            vec![segment(&proof, 1, same_words, same_starts, 0)],
             vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
         );
         let cross_segment = candidate(
@@ -6320,22 +6390,23 @@ mod tests {
         }
 
         const OBJECTS: usize = 4_096;
-        let mut words = Vec::with_capacity(OBJECTS * 6);
-        let mut starts = Vec::with_capacity(OBJECTS);
+        let mut words = Vec::with_capacity(OBJECTS * 12);
+        let mut starts = Vec::with_capacity(OBJECTS * 3);
         for index in 0..OBJECTS {
-            starts.push(object(&proof, index * 6, FragmentObjectShape::NativeRecord));
-            words.extend([
-                proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
-                proof.fragment_atom(module).unwrap(),
-                proof.fragment_atom(name).unwrap(),
-                proof.fragment_bigint_limb(0),
-                proof.fragment_atom(field).unwrap(),
-                if index + 1 == OBJECTS {
-                    proof.fragment_nil()
-                } else {
-                    local(&proof, 1, (index + 1) * 6, FragmentRootShape::Boxed)
-                },
-            ]);
+            let child = if index + 1 == OBJECTS {
+                proof.fragment_nil()
+            } else {
+                local(&proof, 1, (index + 1) * 12, FragmentRootShape::Boxed)
+            };
+            proof.append_native_record_fixture(
+                sid(1),
+                &mut words,
+                &mut starts,
+                module,
+                name,
+                false,
+                &[(field, child)],
+            );
         }
         let sealed = candidate(
             &proof,
@@ -6344,8 +6415,11 @@ mod tests {
         )
         .seal()
         .unwrap();
-        assert_eq!(sealed.report().traversal_objects_entered, OBJECTS as u64);
-        assert_eq!(sealed.report().worklist_peak_len, OBJECTS as u64);
+        assert_eq!(
+            sealed.report().traversal_objects_entered,
+            (OBJECTS * 3) as u64
+        );
+        assert_eq!(sealed.report().worklist_peak_len, (OBJECTS + 2) as u64);
     }
 
     #[test]

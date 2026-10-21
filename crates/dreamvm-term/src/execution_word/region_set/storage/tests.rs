@@ -2228,44 +2228,40 @@ impl HamtFragmentDomain {
         let field_high = crate::atom_registry::intern("fragment_record_field_high").index();
         let value_atom = crate::atom_registry::intern("fragment_record_value_atom").index();
         assert!(field_low < field_high);
-        let first_words = vec![
-            proof.fragment_header(ObjectKind::NativeRecord, 9).unwrap(),
-            proof.fragment_atom(module).unwrap(),
-            proof.fragment_atom(name).unwrap(),
-            proof.fragment_bigint_limb(1),
-            proof.fragment_atom(field_high).unwrap(),
-            proof.fragment_atom(field_low).unwrap(),
-            proof.fragment_atom(field_high).unwrap(),
-            proof.fragment_local(
-                crate::execution_word::FragmentReferenceKind::Boxed,
-                second,
-                WordOffset::new(0).unwrap(),
-            ),
-            proof.fragment_small(42).unwrap(),
-            proof.fragment_local(
-                crate::execution_word::FragmentReferenceKind::Boxed,
-                second,
-                WordOffset::new(0).unwrap(),
-            ),
-            proof.fragment_header(ObjectKind::NativeRecord, 3).unwrap(),
-            proof.fragment_atom(module).unwrap(),
-            proof.fragment_atom(name).unwrap(),
-            proof.fragment_bigint_limb(0),
-        ];
+        let mut first_words = Vec::new();
+        let mut first_starts = Vec::new();
+        let child = proof.fragment_local(
+            crate::execution_word::FragmentReferenceKind::Boxed,
+            second,
+            WordOffset::new(0).unwrap(),
+        );
+        proof.append_native_record_fixture(
+            first,
+            &mut first_words,
+            &mut first_starts,
+            module,
+            name,
+            true,
+            &[
+                (field_high, child),
+                (field_low, proof.fragment_small(42).unwrap()),
+                (field_high, child),
+            ],
+        );
+        let empty = proof.append_native_record_fixture(
+            first,
+            &mut first_words,
+            &mut first_starts,
+            module,
+            name,
+            false,
+            &[],
+        );
         let first_structural = proof.structural_fragment_segment(
             first,
             WordCount::new(first_words.len() as u64).unwrap(),
             first_words,
-            vec![
-                proof.fragment_object_start(
-                    WordOffset::new(0).unwrap(),
-                    FragmentObjectShape::NativeRecord,
-                ),
-                proof.fragment_object_start(
-                    WordOffset::new(10).unwrap(),
-                    FragmentObjectShape::NativeRecord,
-                ),
-            ],
+            first_starts,
         );
         let second_words = vec![
             proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
@@ -2281,7 +2277,7 @@ impl HamtFragmentDomain {
                     .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
             ],
         );
-        let roots = [(first, 0), (first, 0), (first, 10), (second, 0)]
+        let roots = [(first, 0), (first, 0), (first, empty as u64), (second, 0)]
             .into_iter()
             .map(|(segment, offset)| {
                 proof.fragment_root_location(
@@ -2311,30 +2307,27 @@ impl HamtFragmentDomain {
         let module = crate::atom_registry::intern("fragment_chain_module").index();
         let name = crate::atom_registry::intern("fragment_chain_name").index();
         let field = crate::atom_registry::intern("fragment_chain_field").index();
-        let mut words = Vec::with_capacity(depth * 6);
-        let mut starts = Vec::with_capacity(depth);
+        let mut words = Vec::with_capacity(depth * 12);
+        let mut starts = Vec::with_capacity(depth * 3);
         for index in 0..depth {
-            let offset = index * 6;
-            starts.push(proof.fragment_object_start(
-                WordOffset::new(offset as u64).unwrap(),
-                FragmentObjectShape::NativeRecord,
-            ));
-            words.extend([
-                proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
-                proof.fragment_atom(module).unwrap(),
-                proof.fragment_atom(name).unwrap(),
-                proof.fragment_bigint_limb(0),
-                proof.fragment_atom(field).unwrap(),
-                if index + 1 == depth {
-                    proof.fragment_nil()
-                } else {
-                    proof.fragment_local(
-                        crate::execution_word::FragmentReferenceKind::Boxed,
-                        segment,
-                        WordOffset::new((offset + 6) as u64).unwrap(),
-                    )
-                },
-            ]);
+            let child = if index + 1 == depth {
+                proof.fragment_nil()
+            } else {
+                proof.fragment_local(
+                    crate::execution_word::FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(((index + 1) * 12) as u64).unwrap(),
+                )
+            };
+            proof.append_native_record_fixture(
+                segment,
+                &mut words,
+                &mut starts,
+                module,
+                name,
+                false,
+                &[(field, child)],
+            );
         }
         let structural = proof.structural_fragment_segment(
             segment,
@@ -3505,21 +3498,12 @@ fn flat_map(pair_count: usize) -> ResidentDescriptorInput {
     )
 }
 
+// Raw cold-record custody only. Semantic record tests construct real
+// definition graphs through the canonical builder or Fragment fixture helper.
 fn native_record(field_count: usize) -> ResidentDescriptorInput {
-    let field_names = (0..field_count)
-        .map(|index| atom(&format!("field_{index}")))
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
-    let children = vec![nil_word(); field_count].into_boxed_slice();
     ResidentDescriptorInput::NativeRecord(
-        ResidentNativeRecordDescriptor::new(
-            atom("module"),
-            atom("record"),
-            true,
-            field_names,
-            children,
-        )
-        .unwrap(),
+        ResidentNativeRecordDescriptor::new(vec![nil_word(); field_count + 1].into_boxed_slice())
+            .unwrap(),
     )
 }
 
@@ -4287,11 +4271,7 @@ enum DescriptorProjectionState {
     },
     NativeRecord {
         reference: DescriptorReference,
-        module: AtomIndex,
-        name: AtomIndex,
-        field_names: Box<[AtomIndex]>,
         children: Box<[ExecutionWord]>,
-        is_exported: bool,
     },
 }
 
@@ -4429,11 +4409,7 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
             ResidentDescriptorView::NativeRecord(descriptor) => {
                 DescriptorProjectionState::NativeRecord {
                     reference,
-                    module: descriptor.module.clone(),
-                    name: descriptor.name.clone(),
-                    field_names: descriptor.field_names.clone(),
                     children: descriptor.children.slots.clone(),
-                    is_exported: descriptor.is_exported,
                 }
             }
         });
