@@ -197,7 +197,7 @@ run(Gate) ->
         process_flag(trap_exit, true),
         Command = "sh -c 'while [ ! -f \"$1\" ]; do sleep 0.01; done; exec cat > /dev/null' sh " ++ shell_quote(Gate),
         P = open_port({spawn, Command}, [use_stdio,binary,out,{busy_limits_port,{1024,4096}}]),
-        flood(P,64),
+        flood(P,4),
         receive {'EXIT',Parent,busy_exit} -> ok
         after 5000 -> error(exit_not_received) end,
         Parent ! {done,self()}
@@ -219,7 +219,7 @@ run(Gate) ->
     io:format("trapped_exit -> ~w~n",[{Status,Result}]).
 flood(_,0) -> ok;
 flood(P,N) ->
-    M = {self(),{command,<<0:65536>>}},
+    M = {self(),{command,<<0:2097152>>}},
     M = P ! M,
     flood(P,N-1).
 discard() -> receive _ -> discard() end.

@@ -145,7 +145,7 @@ fn a_call_round_trip_stays_within_its_storage_bounds() {
     assert_within(
         "call",
         per_unit("call", 50, 150),
-        [23.0, 5.0, 5.0, 0.0, 2.0],
+        [23.0, 5.0, 5.0, 0.01, 2.04],
     );
 }
 

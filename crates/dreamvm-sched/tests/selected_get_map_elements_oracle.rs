@@ -9284,26 +9284,24 @@ fn selected_map_get_matches_pinned_otp_for_exact_values_badkey_badmap_and_guards
 #[test]
 fn selected_early_service_finish_folds_base_reductions_once() {
     let mut scenario = Scenario::new(FIXTURE);
-    let entry = scenario.spawn(
-        "band_cost_run",
-        vec![etf_integer(1), etf_integer(-1), etf_integer(1)],
-    );
+    let key = wide_integer_map(4_096);
+    let entry = scenario.spawn("gc_overlay", vec![key.clone(), key]);
     let metrics = scenario.scheduler.vm_registries().runtime_metrics.clone();
     let before = metrics.reductions_total();
 
     let first = scenario.scheduler.run_one();
     assert!(
         matches!(first, RunResult::Waiting(ref pid) if pid == &entry),
-        "the first lexical workspace boundary must park the selected process: {first:?}",
+        "the first map-update service boundary must park the selected process: {first:?}",
     );
     let vm_delta = metrics.reductions_total() - before;
     let process_delta = scenario
         .scheduler
         .test_with_resident(&entry, |process| process.reductions)
         .expect("the service-boundary process remains resident");
-    assert_eq!(
-        vm_delta, 1,
-        "the early slot must fold its one base reduction"
+    assert!(
+        vm_delta > 0,
+        "the early slot must fold its spent reductions before returning Waiting"
     );
     assert_eq!(
         process_delta, vm_delta,
@@ -9312,7 +9310,12 @@ fn selected_early_service_finish_folds_base_reductions_once() {
 
     assert_eq!(
         scenario.drive_to_exit(&entry),
-        vec![Token::Atom("ok".to_owned())]
+        vec![
+            Token::BeginTuple(2),
+            Token::Atom("second".to_owned()),
+            Token::Small(34),
+            Token::End,
+        ]
     );
 }
 

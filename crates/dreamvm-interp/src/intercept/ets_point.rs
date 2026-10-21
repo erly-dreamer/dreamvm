@@ -120,7 +120,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         loop {
-            if self.process.pending_ets_clear_retirement.is_some() {
+            if self.process.pending_ets_clear_retirement.is_some()
+                || self
+                    .process
+                    .resident_ets
+                    .as_ref()
+                    .is_some_and(|holder| holder.match_retirement.is_some())
+            {
                 return Some(Ok(DispatchStep::Yield {
                     resume_ip: self.process.ip,
                 }));

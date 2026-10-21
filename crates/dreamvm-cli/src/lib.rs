@@ -1891,6 +1891,11 @@ fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
         return exit;
     }
 
+    #[cfg(unix)]
+    if let Some(exit) = pipe_to::maybe_run_internal_supervisor() {
+        return exit;
+    }
+
     if let Some(argv0) = std::env::args().next() {
         let tool = argv0_basename(&argv0);
         if link_cmd::COMPAT_BASENAMES.contains(&tool) {

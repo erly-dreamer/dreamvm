@@ -123,14 +123,9 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "dreamvm-clusterlab-{tag}-{}-{stamp}",
-            std::process::id()
-        ));
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cl-{tag}-{:x}-{seq:x}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create cluster_lab temp dir");
         Self(dir)
     }

@@ -743,7 +743,7 @@ instruction_count = 7
 [[fixtures]]
 fixture = "guards"
 module = "guards"
-attributes = "l(t(a(vsn),l(i(C7D9920C9B19843DF491313B90EB2BDB))))"
+attributes = "l(t(a(vsn),l(i(801424E33C846512E8E5CDFE842CADE4))))"
 compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(33))))"
 literals = [
 ]
@@ -765,8 +765,18 @@ arity = 0
 
 [[fixtures.imports]]
 module = "erlang"
-name = "is_boolean"
-arity = 1
+name = "=:="
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "+"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "-"
+arity = 2
 
 [[fixtures.imports]]
 module = "erlang"
@@ -789,14 +799,24 @@ name = "get_module_info"
 arity = 2
 
 [[fixtures.locals]]
+name = "boolean_guard_repeat_loop"
+arity = 4
+entry = 52
+
+[[fixtures.locals]]
 name = "init_yregs_identity"
 arity = 1
-entry = 60
+entry = 69
 
 [[fixtures.exports]]
 name = "boolean_guard"
 arity = 1
 entry = 41
+
+[[fixtures.exports]]
+name = "boolean_guard_repeat"
+arity = 2
+entry = 50
 
 [[fixtures.exports]]
 name = "classify"
@@ -811,7 +831,7 @@ entry = 10
 [[fixtures.exports]]
 name = "init_yregs_probe"
 arity = 0
-entry = 58
+entry = 67
 
 [[fixtures.exports]]
 name = "is_atom_"
@@ -831,17 +851,17 @@ entry = 29
 [[fixtures.exports]]
 name = "is_boolean_false"
 arity = 0
-entry = 47
+entry = 48
 
 [[fixtures.exports]]
 name = "is_boolean_false_atom"
 arity = 0
-entry = 45
+entry = 46
 
 [[fixtures.exports]]
 name = "is_boolean_true"
 arity = 0
-entry = 43
+entry = 44
 
 [[fixtures.exports]]
 name = "is_float_false"
@@ -871,12 +891,12 @@ entry = 21
 [[fixtures.exports]]
 name = "is_map_false"
 arity = 0
-entry = 51
+entry = 60
 
 [[fixtures.exports]]
 name = "is_map_true"
 arity = 0
-entry = 49
+entry = 58
 
 [[fixtures.exports]]
 name = "is_number_false"
@@ -901,7 +921,7 @@ entry = 33
 [[fixtures.exports]]
 name = "is_port_false"
 arity = 0
-entry = 53
+entry = 62
 
 [[fixtures.exports]]
 name = "is_reference_false"
@@ -926,22 +946,22 @@ entry = 25
 [[fixtures.exports]]
 name = "module_info"
 arity = 0
-entry = 64
+entry = 73
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 1
-entry = 66
+entry = 75
 
 [[fixtures.exports]]
 name = "swap_probe"
 arity = 0
-entry = 62
+entry = 71
 
 [[fixtures.exports]]
 name = "tagged_tuple"
 arity = 1
-entry = 55
+entry = 64
 
 [[fixtures.functions]]
 name = "is_int"
@@ -1055,87 +1075,100 @@ instruction_count = 6
 name = "boolean_guard"
 arity = 1
 entry = 41
-instruction_count = 6
+instruction_count = 10
 
 [[fixtures.functions]]
 name = "is_boolean_true"
 arity = 0
-entry = 43
-instruction_count = 6
+entry = 44
+instruction_count = 10
 
 [[fixtures.functions]]
 name = "is_boolean_false_atom"
 arity = 0
-entry = 45
-instruction_count = 6
+entry = 46
+instruction_count = 10
 
 [[fixtures.functions]]
 name = "is_boolean_false"
 arity = 0
-entry = 47
-instruction_count = 6
+entry = 48
+instruction_count = 10
+
+[[fixtures.functions]]
+name = "boolean_guard_repeat"
+arity = 2
+entry = 50
+instruction_count = 11
+
+[[fixtures.functions]]
+name = "boolean_guard_repeat_loop"
+arity = 4
+entry = 52
+instruction_count = 33
 
 [[fixtures.functions]]
 name = "is_map_true"
 arity = 0
-entry = 49
+entry = 58
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "is_map_false"
 arity = 0
-entry = 51
+entry = 60
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "is_port_false"
 arity = 0
-entry = 53
+entry = 62
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "tagged_tuple"
 arity = 1
-entry = 55
+entry = 64
 instruction_count = 10
 
 [[fixtures.functions]]
 name = "init_yregs_probe"
 arity = 0
-entry = 58
+entry = 67
 instruction_count = 16
 
 [[fixtures.functions]]
 name = "init_yregs_identity"
 arity = 1
-entry = 60
+entry = 69
 instruction_count = 5
 
 [[fixtures.functions]]
 name = "swap_probe"
 arity = 0
-entry = 62
+entry = 71
 instruction_count = 17
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 0
-entry = 64
+entry = 73
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 1
-entry = 66
+entry = 75
 instruction_count = 7
 
 # OTP 29 native records: local functions, a literal table, and a Recs chunk.
 [[fixtures]]
 fixture = "native_records"
 module = "native_records"
-attributes = "l(t(a(vsn),l(i(A6D5210739FAE832FD459EC1852E4787))))"
+attributes = "l(t(a(vsn),l(i(32275E5186AEB7E7A8C520491BC6120))))"
 compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(33))))"
 literals = [
+  "t(a(f17_literal),l(i(11),t(a(nested),i(1D))))",
   "t(a(not_a),a(record))",
   "t(a(selected_record))",
   "t(a(a),a(b),a(c))",
@@ -1145,6 +1178,16 @@ literals = [
   "t(a(tag),i(1))",
   "m(a(k)=>a(v))",
 ]
+
+[[fixtures.imports]]
+module = "erlang"
+name = "-"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "+"
+arity = 2
 
 [[fixtures.imports]]
 module = "erlang"
@@ -1204,22 +1247,27 @@ arity = 1
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^0/1-0-"
 arity = 1
-entry = 91
+entry = 109
 
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^1/1-1-"
 arity = 1
-entry = 87
+entry = 105
 
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^2/1-2-"
 arity = 1
-entry = 82
+entry = 100
 
 [[fixtures.locals]]
 name = "capture_is_record_size"
 arity = 1
-entry = 30
+entry = 48
+
+[[fixtures.locals]]
+name = "create_fixed"
+arity = 2
+entry = 27
 
 [[fixtures.locals]]
 name = "id"
@@ -1229,17 +1277,32 @@ entry = 2
 [[fixtures.locals]]
 name = "nm"
 arity = 1
-entry = 18
+entry = 36
 
 [[fixtures.locals]]
 name = "pick"
 arity = 1
-entry = 34
+entry = 52
+
+[[fixtures.locals]]
+name = "update_literal_fixed"
+arity = 3
+entry = 21
+
+[[fixtures.locals]]
+name = "update_register_fixed"
+arity = 3
+entry = 15
 
 [[fixtures.exports]]
 name = "accessible"
 arity = 1
-entry = 41
+entry = 59
+
+[[fixtures.exports]]
+name = "create_fixed"
+arity = 1
+entry = 25
 
 [[fixtures.exports]]
 name = "defaults"
@@ -1249,62 +1312,62 @@ entry = 7
 [[fixtures.exports]]
 name = "err_badfield_create"
 arity = 0
-entry = 53
+entry = 71
 
 [[fixtures.exports]]
 name = "err_badfield_read"
 arity = 0
-entry = 62
+entry = 80
 
 [[fixtures.exports]]
 name = "err_badfield_update"
 arity = 1
-entry = 57
+entry = 75
 
 [[fixtures.exports]]
 name = "err_badrecord_read"
 arity = 1
-entry = 66
+entry = 84
 
 [[fixtures.exports]]
 name = "err_badrecord_update"
 arity = 1
-entry = 70
+entry = 88
 
 [[fixtures.exports]]
 name = "err_novalue"
 arity = 0
-entry = 49
+entry = 67
 
 [[fixtures.exports]]
 name = "ext_mk_get"
 arity = 2
-entry = 39
+entry = 57
 
 [[fixtures.exports]]
 name = "gc_stress"
 arity = 1
-entry = 76
+entry = 94
 
 [[fixtures.exports]]
 name = "is_record_small_boundaries"
 arity = 0
-entry = 28
+entry = 46
 
 [[fixtures.exports]]
 name = "isrec1"
 arity = 1
-entry = 22
+entry = 40
 
 [[fixtures.exports]]
 name = "isrec2"
 arity = 2
-entry = 24
+entry = 42
 
 [[fixtures.exports]]
 name = "isrec3"
 arity = 3
-entry = 26
+entry = 44
 
 [[fixtures.exports]]
 name = "mk_get"
@@ -1314,22 +1377,32 @@ entry = 4
 [[fixtures.exports]]
 name = "module_info"
 arity = 0
-entry = 78
+entry = 96
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 1
-entry = 80
+entry = 98
 
 [[fixtures.exports]]
 name = "rname"
 arity = 1
-entry = 13
+entry = 31
 
 [[fixtures.exports]]
 name = "update"
 arity = 2
 entry = 10
+
+[[fixtures.exports]]
+name = "update_literal_fixed"
+arity = 1
+entry = 19
+
+[[fixtures.exports]]
+name = "update_register_fixed"
+arity = 1
+entry = 13
 
 [[fixtures.functions]]
 name = "id"
@@ -1356,135 +1429,171 @@ entry = 10
 instruction_count = 14
 
 [[fixtures.functions]]
-name = "rname"
+name = "update_register_fixed"
 arity = 1
 entry = 13
+instruction_count = 10
+
+[[fixtures.functions]]
+name = "update_register_fixed"
+arity = 3
+entry = 15
+instruction_count = 19
+
+[[fixtures.functions]]
+name = "update_literal_fixed"
+arity = 1
+entry = 19
+instruction_count = 10
+
+[[fixtures.functions]]
+name = "update_literal_fixed"
+arity = 3
+entry = 21
+instruction_count = 18
+
+[[fixtures.functions]]
+name = "create_fixed"
+arity = 1
+entry = 25
+instruction_count = 8
+
+[[fixtures.functions]]
+name = "create_fixed"
+arity = 2
+entry = 27
+instruction_count = 18
+
+[[fixtures.functions]]
+name = "rname"
+arity = 1
+entry = 31
 instruction_count = 16
 
 [[fixtures.functions]]
 name = "nm"
 arity = 1
-entry = 18
+entry = 36
 instruction_count = 14
 
 [[fixtures.functions]]
 name = "isrec1"
 arity = 1
-entry = 22
+entry = 40
 instruction_count = 9
 
 [[fixtures.functions]]
 name = "isrec2"
 arity = 2
-entry = 24
+entry = 42
 instruction_count = 12
 
 [[fixtures.functions]]
 name = "isrec3"
 arity = 3
-entry = 26
+entry = 44
 instruction_count = 16
 
 [[fixtures.functions]]
 name = "is_record_small_boundaries"
 arity = 0
-entry = 28
+entry = 46
 instruction_count = 28
 
 [[fixtures.functions]]
 name = "capture_is_record_size"
 arity = 1
-entry = 30
+entry = 48
 instruction_count = 47
 
 [[fixtures.functions]]
 name = "pick"
 arity = 1
-entry = 34
+entry = 52
 instruction_count = 16
 
 [[fixtures.functions]]
 name = "ext_mk_get"
 arity = 2
-entry = 39
+entry = 57
 instruction_count = 19
 
 [[fixtures.functions]]
 name = "accessible"
 arity = 1
-entry = 41
+entry = 59
 instruction_count = 43
 
 [[fixtures.functions]]
 name = "err_novalue"
 arity = 0
-entry = 49
+entry = 67
 instruction_count = 23
 
 [[fixtures.functions]]
 name = "err_badfield_create"
 arity = 0
-entry = 53
+entry = 71
 instruction_count = 23
 
 [[fixtures.functions]]
 name = "err_badfield_update"
 arity = 1
-entry = 57
+entry = 75
 instruction_count = 29
 
 [[fixtures.functions]]
 name = "err_badfield_read"
 arity = 0
-entry = 62
+entry = 80
 instruction_count = 23
 
 [[fixtures.functions]]
 name = "err_badrecord_read"
 arity = 1
-entry = 66
+entry = 84
 instruction_count = 24
 
 [[fixtures.functions]]
 name = "err_badrecord_update"
 arity = 1
-entry = 70
+entry = 88
 instruction_count = 33
 
 [[fixtures.functions]]
 name = "gc_stress"
 arity = 1
-entry = 76
+entry = 94
 instruction_count = 33
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 0
-entry = 78
+entry = 96
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 1
-entry = 80
+entry = 98
 instruction_count = 7
 
 [[fixtures.functions]]
 name = "-gc_stress/1-lc$^2/1-2-"
 arity = 1
-entry = 82
+entry = 100
 instruction_count = 25
 
 [[fixtures.functions]]
 name = "-gc_stress/1-lc$^1/1-1-"
 arity = 1
-entry = 87
+entry = 105
 instruction_count = 21
 
 [[fixtures.functions]]
 name = "-gc_stress/1-lc$^0/1-0-"
 arity = 1
-entry = 91
+entry = 109
 instruction_count = 22
 
 # A compiler-emitted -on_load entry.

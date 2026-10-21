@@ -6263,6 +6263,11 @@ impl Scheduler {
 
                     {
                         self.drain_pending_resident_services();
+                        // A parked system-task completion inside `drain_pending_resident_services`
+                        // appends its reply signal (e.g. `SystemTaskReply`) to the requester.
+                        // Drain those signal wakeups before Store dequeue so high-priority
+                        // requesters are on the run queue before the target gets another slot.
+                        self.drain_resident_signal_wakeups();
                         // A selected resident service can complete a self-introspection
                         // reply after both earlier trap polls in this slot. Settle that
                         // completion before Store dequeue, while the direct process-BIF
@@ -7932,7 +7937,9 @@ impl Scheduler {
                                         uncharged_yielded_slices = 0;
                                     } else {
                                         uncharged_yielded_slices += 1;
-                                        if uncharged_yielded_slices > 1 {
+                                        if uncharged_yielded_slices > 1
+                                            || surrender_slot_per_yielded_slice()
+                                        {
                                             task.interp.charge_resident_yielding_reductions(1);
                                         }
                                     }

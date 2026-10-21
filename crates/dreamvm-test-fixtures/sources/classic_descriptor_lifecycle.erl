@@ -65,13 +65,14 @@ owned(Pending) ->
         true -> receive {inet_async,W,Ref,Value} -> Value after 3000 -> missing end;
         false -> prim_inet:recv(W,0,3000)
     end,
+    {ok,Old}=prim_inet:fdopen(tcp,inet,stream,F1),
+    ok=prim_inet:setopts(Old,[{mode,binary},{active,false}]),
+    OldRead=prim_inet:recv(Old,0,3000),
     %% Restore the selected ordinal before close, so OTP can withdraw its
     %% original subscription. FDOPEN still leaves it prebound, not owned.
     [1]=port_control(W,16#03f1a30d,<<1,1,F1:32,1:32>>),
     ok=prim_inet:close(W),
-    {ok,Old}=prim_inet:fdopen(tcp,inet,stream,F1),
-    ok=prim_inet:setopts(Old,[{mode,binary},{active,false}]),
-    OldRead=prim_inet:recv(Old,0,3000),
+    ok=gen_tcp:send(A1,<<"still-open">>), {ok,<<"still-open">>}=prim_inet:recv(Old,0,3000),
     ok=gen_tcp:send(C2,<<"donor-stays">>), {ok,<<"donor-stays">>}=gen_tcp:recv(A2,0,3000),
     io:format("OWNED_~p=~0p~n",[Pending,{Read,Names,OldRead,prim_inet:getfd(C2) =:= {ok,F2}}]),
     prim_inet:close(Old),gen_tcp:close(A1),gen_tcp:close(L1),clean(L2,C2,A2).

@@ -17,6 +17,54 @@ fn after_vm_banner(bytes: &[u8]) -> &[u8] {
         .expect("version output contains a VM banner followed by a blank line")
 }
 
+/// Run a child command with a live stdin pipe held open until the child exits.
+///
+/// `Command::output()` attaches `stdin` to `/dev/null`. For C BEAM's
+/// `ct_run -help` (`erl ... -s ct_run script_start -s erlang halt`), an
+/// immediate EOF on `stdin` causes `user_drv`/`group` to terminate the VM as
+/// soon as `shell:server(true)` wakes on `{progress, started}`, which can cut
+/// off `ct_run:script_usage()` mid-way through its four `io:format` calls.
+#[cfg(unix)]
+fn output_with_open_stdin(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let _stdin = child.stdin.take();
+    child.wait_with_output()
+}
+
+/// Strip C BEAM's non-deterministic Eshell startup/EOF lines from `ct_run -help`.
+///
+/// In OTP's `init.erl`, `eval_script` signals `{progress, started}` before
+/// `start_em` runs `-s ct_run script_start -s erlang halt`. On C BEAM,
+/// `shell:server(true)` races `ct_run:script_start()` on non-TTY stdin and
+/// frequently interleaves its Eshell banner, `(ct@<host>)1> ` prompt, and EOF
+/// termination notice around Common Test's `io:format("\n\nUsage:...")` output.
+#[cfg(unix)]
+fn strip_ct_run_eshell_race(bytes: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    for mut line in text.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("(ct@")
+            && let Some((_, after_prompt)) = rest.split_once(")1> ")
+        {
+            line = after_prompt;
+        }
+        if line.is_empty()
+            || line.starts_with("Eshell V")
+            || line.starts_with("*** Terminating erlang (ct@")
+        {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out.into_bytes()
+}
+
 /// The stable part of launcher help: command shape plus option names and their
 /// documented value slots. Descriptive prose is deliberately excluded so a
 /// wording change upstream does not force DREAM to copy it.
@@ -705,9 +753,16 @@ fn compatibility_launchers_match_the_pinned_tools() {
     );
 
     for (tool, upstream_arg) in [("ct_run", "-help"), ("typer", "--help")] {
-        let expected = std::process::Command::new(otp_root.join("bin").join(tool))
-            .arg(upstream_arg)
-            .output()
+        let ct_epmd = (tool == "ct_run").then(|| {
+            dreamvm_test_toolchain::SpawnedEpmd::start(&otp_root, reserve_port())
+                .expect("start private epmd for pinned ct_run -help")
+        });
+        let mut expected_cmd = std::process::Command::new(otp_root.join("bin").join(tool));
+        expected_cmd.arg(upstream_arg);
+        if let Some(ref epmd_guard) = ct_epmd {
+            expected_cmd.env("ERL_EPMD_PORT", epmd_guard.port().to_string());
+        }
+        let expected = output_with_open_stdin(&mut expected_cmd)
             .unwrap_or_else(|e| panic!("run pinned {tool} {upstream_arg}: {e}"));
         let actual = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"))
             .args([tool, "--help"])
@@ -726,7 +781,9 @@ fn compatibility_launchers_match_the_pinned_tools() {
         assert_eq!(
             launcher_flag_names(&String::from_utf8_lossy(actual_body)),
             launcher_flag_names(&String::from_utf8_lossy(expected_body)),
-            "namespaced {tool} flag inventory"
+            "namespaced {tool} flag inventory (expected stdout={}, stderr={})",
+            String::from_utf8_lossy(&expected.stdout),
+            String::from_utf8_lossy(&expected.stderr),
         );
     }
 
@@ -873,14 +930,25 @@ fn compatibility_launchers_match_the_pinned_tools() {
         "missing pinned launcher: {}",
         upstream.display()
     );
-    let expected = std::process::Command::new(&upstream)
+    let expected_ct_epmd = dreamvm_test_toolchain::SpawnedEpmd::start(&otp_root, reserve_port())
+        .expect("start private epmd for pinned ct_run -help");
+    let expected = output_with_open_stdin(
+        std::process::Command::new(&upstream)
+            .arg("-help")
+            .current_dir(ct_workdir.path())
+            .env("ERL_EPMD_PORT", expected_ct_epmd.port().to_string()),
+    )
+    .expect("run pinned ct_run -help");
+    drop(expected_ct_epmd);
+    let actual_ct_epmd = dreamvm_test_toolchain::SpawnedEpmd::start(&otp_root, reserve_port())
+        .expect("start private epmd for DREAM ct_run -help");
+    let mut actual_command = dream_path_command("ct_run", &path);
+    actual_command
         .arg("-help")
         .current_dir(ct_workdir.path())
-        .output()
-        .expect("run pinned ct_run -help");
-    let mut actual_command = dream_path_command("ct_run", &path);
-    actual_command.arg("-help").current_dir(ct_workdir.path());
+        .env("ERL_EPMD_PORT", actual_ct_epmd.port().to_string());
     let actual = actual_command.output().expect("run DREAM ct_run -help");
+    drop(actual_ct_epmd);
     assert_eq!(
         actual.status.code(),
         expected.status.code(),
@@ -888,7 +956,7 @@ fn compatibility_launchers_match_the_pinned_tools() {
     );
     assert_eq!(
         after_vm_banner(&actual.stdout),
-        after_vm_banner(&expected.stdout),
+        strip_ct_run_eshell_race(after_vm_banner(&expected.stdout)).as_slice(),
         "ct_run stdout after VM banner"
     );
     assert_eq!(actual.stderr, expected.stderr, "ct_run stderr");
