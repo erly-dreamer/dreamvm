@@ -25,7 +25,7 @@ the scheduler; destination construction and publication happen there.
   type. The crate re-exports `#[derive(Request)]`.
 - `Dest` names pids, local or node-qualified names, process aliases,
   `global`, and `via` destinations. Complex names hold move-only
-  `SelectedEncodeRecipe` values until the runtime resolves them.
+  `EncodeRecipe` values until the runtime resolves them.
 - `DownObject` preserves whether a monitor targeted a pid or a registered
   `{Name, Node}` pair. `ProcessMonitor` wraps a monitor ref without granting
   authority to demonitor another process's monitor.
@@ -132,7 +132,7 @@ A malformed call or a payload that does not decode as `T` stays foreign.
 No reply capability is exposed for a partially decoded envelope. Replies
 retain the complete tag, including the multi-call tail, while `ReplyTarget`
 selects the caller pid or alias for routing. Runtime adapters use the hidden
-`runtime` functions to form a destination-owned `SelectedEncodeRecipe` or a
+`runtime` functions to form a destination-owned `EncodeRecipe` or a
 `SelectedNodeSource`; they validate VM scope before accepting a
 process-home capability. The source remains move-only across ordered ingress,
 capacity retry, preparation failure, and retirement.

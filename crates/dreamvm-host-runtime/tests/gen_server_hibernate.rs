@@ -35,7 +35,7 @@ use dreamvm_host_runtime::{
     TypedCallReply, TypedGenServer, TypedHibernate, spawn_hibernating_gen_server,
 };
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, OwnedTerm, SelectedEncodeContext};
+use dreamvm_nif::{Decode, Encode, EncodeContext, OwnedTerm};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{BuiltTerm, Pid as DreamPid, Ref as DreamRef, RegionSetTermBuildRejection};
@@ -281,11 +281,11 @@ struct BumpAndHibernate {
 struct RawBump;
 
 impl Encode for RawBump {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        atom("bump").encode_selected(context)
+        atom("bump").encode(context)
     }
 }
 

@@ -407,10 +407,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         call: &ResidentProcessBifCall,
     ) -> Result<(bool, usize), (ResidentStatelessBifFailure, usize)> {
         use dreamvm_bif_traits::{
-            NifLoadTermDocumentCapacityRequest as Capacity,
-            NifLoadTermDocumentProgress as Progress,
-            NifLoadTermDocumentRejection as DocumentRejection,
-            NifLoadTermDocumentSessionRejection as Rejection,
+            TermDocumentCapacityRequest as Capacity, TermDocumentProgress as Progress,
+            TermDocumentRejection as DocumentRejection, TermDocumentSessionRejection as Rejection,
         };
         let holder = self
             .resident_rustler_call_mut(call)
@@ -790,7 +788,7 @@ fn seal_rustler_terminal(
     outcome: &dreamvm_bif_traits::NifCallOutcome,
     module: &'static str,
     function: &'static str,
-) -> Result<(dreamvm_nif::SelectedEncodeRecipe, bool, u8), ResidentStatelessBifFailure> {
+) -> Result<(dreamvm_nif::EncodeRecipe, bool, u8), ResidentStatelessBifFailure> {
     match rustler_terminal_recipe(arguments, outcome, module, function) {
         Err(RustlerTerminalFailure::Capacity) => rustler_terminal_recipe(
             arguments,
@@ -813,11 +811,11 @@ fn rustler_terminal_recipe(
     outcome: &dreamvm_bif_traits::NifCallOutcome,
     module: &'static str,
     function: &'static str,
-) -> Result<(dreamvm_nif::SelectedEncodeRecipe, bool, u8), RustlerTerminalFailure> {
+) -> Result<(dreamvm_nif::EncodeRecipe, bool, u8), RustlerTerminalFailure> {
     use dreamvm_bif_traits::{NifCallOutcome as Outcome, NifCallTermDocument as Document};
     let (recipe, raises, reason_code) = match outcome {
         Outcome::Return(document) => (
-            dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(document),
+            dreamvm_nif::EncodeRecipe::try_from_borrowed(document),
             false,
             0,
         ),
@@ -855,7 +853,7 @@ fn rustler_terminal_recipe(
             )));
             let document = std::sync::Arc::new(Document::Tuple(roles));
             (
-                dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&document),
+                dreamvm_nif::EncodeRecipe::try_from_borrowed(&document),
                 true,
                 code,
             )
@@ -865,18 +863,18 @@ fn rustler_terminal_recipe(
         let (owned, rejection, incident) = failure.into_parts();
         drop(owned);
         let failure = match (incident.is_none(), rejection) {
-            (true, Some(dreamvm_nif::SelectedEncodeRejection::Storage)) => {
+            (true, Some(dreamvm_nif::EncodeRejection::Storage)) => {
                 RustlerTerminalFailure::Allocation
             }
             (
                 true,
-                Some(dreamvm_nif::SelectedEncodeRejection::Plan(
+                Some(dreamvm_nif::EncodeRejection::Plan(
                     dreamvm_term::RegionSetTermBuildRejection::Allocation,
                 )),
             ) => RustlerTerminalFailure::Allocation,
             (
                 true,
-                Some(dreamvm_nif::SelectedEncodeRejection::Plan(
+                Some(dreamvm_nif::EncodeRejection::Plan(
                     dreamvm_term::RegionSetTermBuildRejection::Capacity,
                 )),
             ) => RustlerTerminalFailure::Capacity,

@@ -52,8 +52,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             caller: caller.clone(),
             reply_alias: reply_alias.clone(),
         };
-        let envelope = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&envelope_source)
-        {
+        let envelope = match dreamvm_nif::EncodeRecipe::try_from_borrowed(&envelope_source) {
             Ok(envelope) => envelope,
             Err(failure) => {
                 let (roles, _rejection, incident) = failure.into_parts();

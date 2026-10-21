@@ -4,8 +4,8 @@ use core::convert::Infallible;
 
 use dreamvm_gc::ProcessHeap;
 use dreamvm_nif::{
-    Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
-    SelectedEncodeRecipe,
+    Decode, Encode, EncodeRecipe, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
+    OwnedDecodeSession,
 };
 use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry};
 
@@ -18,7 +18,7 @@ fn tagged_unit_struct_decodes_with_its_unit_constructor() {
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_owner, lease) = runtime.claim_term_domain_owner().expect("one test owner");
     let recipe =
-        SelectedEncodeRecipe::try_from_owned(Get).unwrap_or_else(|_| panic!("unit struct encodes"));
+        EncodeRecipe::try_from_owned(Get).unwrap_or_else(|_| panic!("unit struct encodes"));
     let (roles, plan) = recipe.into_parts();
     assert!(roles.is_empty());
     let (source, incident) = ProcessHeap::build_off_vm_owned_plan(&lease, plan, |atom| {

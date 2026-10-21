@@ -51,21 +51,21 @@ pub(super) struct ProcessCallArguments<D, R> {
 }
 
 impl<D: Encode, R: Encode> Encode for ProcessCallArguments<D, R> {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         self.destination
-            .selected_owned_role_count()
-            .saturating_add(self.request.selected_owned_role_count())
+            .owned_role_count()
+            .saturating_add(self.request.owned_role_count())
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        let destination = self.destination.encode_selected(context)?;
-        let request = self.request.encode_selected(context)?;
+        let destination = self.destination.encode(context)?;
+        let request = self.request.encode(context)?;
         let timeout = match u64::try_from(self.timeout_millis) {
             Ok(millis) => context.unsigned(millis)?,
-            Err(_) => self.timeout_millis.encode_selected(context)?,
+            Err(_) => self.timeout_millis.encode(context)?,
         };
         let nil = context.nil()?;
         let tail = context.cons(timeout, nil)?;
@@ -119,7 +119,7 @@ pub(crate) fn prepare_original_process_arguments<
     mailbox: Option<&NativeMailbox>,
     pid: &DreamPid,
     source: A,
-) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_messaging::ProcessApplyError> {
+) -> Result<dreamvm_nif::EncodeRecipeTransfer, dreamvm_messaging::ProcessApplyError> {
     use dreamvm_messaging::ProcessApplyError as Failure;
     let Some(mailbox) = mailbox.filter(|mailbox| mailbox.ensure_live().is_ok()) else {
         let retired = std::panic::catch_unwind(AssertUnwindSafe(|| source.retire()));
@@ -246,7 +246,7 @@ pub(crate) fn process_import_target(
 
 pub(crate) fn process_import_arguments(
     registration: &dreamvm_nif::imports::BeamImportRegistration,
-    recipe: dreamvm_nif::SelectedEncodeRecipeTransfer,
+    recipe: dreamvm_nif::EncodeRecipeTransfer,
 ) -> dreamvm_node_substrate::ProcessApplyArguments {
     dreamvm_node_substrate::ProcessApplyArguments::Prepared {
         arity: registration.arity as usize,
@@ -261,7 +261,7 @@ pub(crate) fn process_call_arguments<D: Encode + Send + 'static, R: Encode + Sen
 ) -> dreamvm_node_substrate::ProcessApplyArguments {
     dreamvm_node_substrate::ProcessApplyArguments::Encoded {
         arity: 3,
-        source: dreamvm_nif::SelectedEncodeSource::from_owned(ProcessCallArguments {
+        source: dreamvm_nif::EncodeSource::from_owned(ProcessCallArguments {
             destination,
             request,
             timeout_millis: timeout.as_millis(),

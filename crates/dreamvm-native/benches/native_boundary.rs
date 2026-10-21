@@ -145,15 +145,15 @@ impl Shape {
 
 fn encode_owned<T: Encode + Send + 'static>(value: T) -> OwnedTerm {
     use core::convert::Infallible;
-    use dreamvm_nif::SelectedEncodeRecipe;
+    use dreamvm_nif::EncodeRecipe;
     use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry};
 
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_owner, lease) = runtime
         .claim_term_domain_owner()
         .expect("benchmark codec owner");
-    let recipe = SelectedEncodeRecipe::try_from_owned(value)
-        .unwrap_or_else(|_| panic!("benchmark value encodes"));
+    let recipe =
+        EncodeRecipe::try_from_owned(value).unwrap_or_else(|_| panic!("benchmark value encodes"));
     let (roles, plan) = recipe.into_parts();
     assert!(
         roles.is_empty(),
@@ -203,21 +203,21 @@ impl Decode for DrainInput {
     type State = ();
 
     fn begin_decode(
-        _: &dreamvm_native::codec::SelectedTermDocument,
-        _: dreamvm_native::codec::SelectedNodeId,
+        _: &dreamvm_native::codec::TermDocument,
+        _: dreamvm_native::codec::NodeId,
     ) -> Result<Self::State, dreamvm_native::codec::ConvError> {
         Ok(())
     }
 
     fn resume_decode(
         _: &mut Self::State,
-        _: &dreamvm_native::codec::SelectedTermDocument,
+        _: &dreamvm_native::codec::TermDocument,
         budget: usize,
-    ) -> dreamvm_native::codec::SelectedDecodeProgress<Self> {
+    ) -> dreamvm_native::codec::DecodeProgress<Self> {
         if budget == 0 {
-            dreamvm_native::codec::SelectedDecodeProgress::Pending { work_charged: 0 }
+            dreamvm_native::codec::DecodeProgress::Pending { work_charged: 0 }
         } else {
-            dreamvm_native::codec::SelectedDecodeProgress::Ready {
+            dreamvm_native::codec::DecodeProgress::Ready {
                 value: Self,
                 work_charged: 1,
             }
@@ -446,7 +446,7 @@ fn retained_template<T: Encode + Send + 'static>(node: &Node, value: T) -> Owned
     node.eval_selected_sources_blocking(
         "erlang",
         "hd",
-        vec![dreamvm_nif::SelectedEncodeSource::from_owned(vec![value])],
+        vec![dreamvm_nif::EncodeSource::from_owned(vec![value])],
         CALL_TIMEOUT,
     )
     .expect("the target VM publishes the retained template owner")

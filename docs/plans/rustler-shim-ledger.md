@@ -147,7 +147,7 @@ types and trait operations travel with traits, so every public `Term`
 constructor and every `EnvOps` operation is technically nameable through this
 ABI; only a DREAM-created dispatch call supplies real runtime authority. The
 `NifExternalTermDecoder`,
-`NifReferenceMint`, and `NifLoadProcessEnv` trait names are likewise reachable
+`NifReferenceMint`, and `NifCallProcessEnv` trait names are likewise reachable
 only through the doc-hidden generated ABI because `init!` callback function
 pointers must name them. Application code can name or implement those traits,
 but it cannot install or obtain DREAM's real capability; only runtime dispatch
@@ -567,7 +567,7 @@ TermBuilder)` pushes into a sink, `Decode`/`DecodeRef` pull from a `TermRef`,
 and `dreamvm_term::Term` is owned and lifetime-free
 (`crates/dreamvm-nif/src/traits.rs`).
 
-The current codec prepares `SelectedEncodeRecipe` values with canonical owned
+The current codec prepares `EncodeRecipe` values with canonical owned
 roles and a destination plan; decoding borrows an explicitly qualified source.
 The old owning `dreamvm_term::Term` and `DecodeRef` APIs are retired. The
 current API contract is recorded in [dreamvm-nif](../crates/dreamvm-nif.md).

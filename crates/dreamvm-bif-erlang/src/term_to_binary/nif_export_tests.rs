@@ -3,7 +3,7 @@
 
 use super::decode_nif_external_term_selected;
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_traits::{ExportLookup, FunKind, NifCallTermDocument, NifLoadTermNodeKind};
+use dreamvm_bif_traits::{ExportLookup, FunKind, NifCallTermDocument, TermNodeKind};
 use dreamvm_term::VmIdentityDomain;
 use erly_symbols::Atom;
 use std::sync::{Arc, Mutex};
@@ -57,7 +57,7 @@ fn assert_export(value: &Arc<NifCallTermDocument>, module: &str, function: &str,
     let NifCallTermDocument::Bounded { document, node } = value.as_ref() else {
         panic!("ETF decoding retains a bounded document")
     };
-    let Some(NifLoadTermNodeKind::Fun(header)) = document.kind(*node) else {
+    let Some(TermNodeKind::Fun(header)) = document.kind(*node) else {
         panic!("EXPORT_EXT retains a fun header")
     };
     assert_eq!(header.kind, FunKind::External);

@@ -12,7 +12,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn prepare_emulator_report_message(
         &self,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        recipe: dreamvm_nif::EncodeRecipe,
     ) -> Result<dreamvm_process::ResidentStagedMessage, ()> {
         prepare_emulator_report_message(self.context.state, recipe)
     }

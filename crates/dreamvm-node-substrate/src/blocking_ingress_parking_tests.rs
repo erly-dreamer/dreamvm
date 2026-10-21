@@ -247,9 +247,9 @@ fn poisoned_gate_preserves_recovery_and_close_wake() {
 
 struct SourceDrop(Arc<std::sync::atomic::AtomicUsize>);
 impl dreamvm_nif::Encode for SourceDrop {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        _context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        _context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         panic!("waiting or refusing ingress must not encode the retained source")
     }

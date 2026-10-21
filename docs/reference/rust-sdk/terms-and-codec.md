@@ -218,9 +218,9 @@ Consume a retained value through `ProcessHandle::send_owned` or
 submitted owner; a successful send transfers it into queued work. Keep a clone
 only when the application needs another owner.
 
-For a manual codec, `Encode::encode_selected` stages values through
-`SelectedEncodeContext` and returns `BuiltTerm`. `Decode` advances through a
-`SelectedTermDocument` under the runtime's work budget. Derives and native API
+For a manual codec, `Encode::encode` stages values through
+`EncodeContext` and returns `BuiltTerm`. `Decode` advances through a
+`TermDocument` under the runtime's work budget. Derives and native API
 verbs normally handle these mechanisms for application code.
 
 Dynamic atoms use `Node::intern_atom`, and fresh references use

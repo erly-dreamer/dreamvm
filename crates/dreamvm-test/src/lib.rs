@@ -162,10 +162,10 @@ pub use dreamvm_host_runtime::VmConfig;
 pub use dreamvm_host_runtime::{Node, ProcessHandle};
 /// Associate a typed request with the reply its server returns.
 pub use dreamvm_messaging::traits::Request;
+/// The selected destination-neutral encode recipe.
+pub use dreamvm_nif::EncodeRecipe;
 /// Process-independent value returned by selected VM calls.
 pub use dreamvm_nif::OwnedTerm;
-/// The selected destination-neutral encode recipe.
-pub use dreamvm_nif::SelectedEncodeRecipe;
 /// Codec traits used by the test facade.
 pub use dreamvm_nif::{ConvError, Decode, Encode};
 

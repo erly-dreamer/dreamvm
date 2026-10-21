@@ -310,13 +310,10 @@ macro_rules! impl_base_integer {
                         crate::SelectedCallTerm::Integer(value) => value.$to().ok_or(Error::BadArg),
                         crate::SelectedCallTerm::Bounded { document, node } => {
                             match document.kind(*node) {
-                                Some(dreamvm_bif_traits::NifLoadTermNodeKind::Small(value)) => {
+                                Some(dreamvm_bif_traits::TermNodeKind::Small(value)) => {
                                     <$ty>::try_from(*value).map_err(|_| Error::BadArg)
                                 }
-                                Some(dreamvm_bif_traits::NifLoadTermNodeKind::BigInt {
-                                    sign,
-                                    limbs,
-                                }) => {
+                                Some(dreamvm_bif_traits::TermNodeKind::BigInt { sign, limbs }) => {
                                     let limbs = document.limbs(*limbs).ok_or(Error::BadArg)?;
                                     let value = dreamvm_bif_traits::bigint_from_limbs(*sign, limbs);
                                     value.$to().ok_or(Error::BadArg)
@@ -384,7 +381,7 @@ impl<'a> Decoder<'a> for f64 {
             match selected.as_ref() {
                 crate::SelectedCallTerm::Float(bits) => Ok(f64::from_bits(*bits)),
                 crate::SelectedCallTerm::Bounded { document, node } => match document.kind(*node) {
-                    Some(dreamvm_bif_traits::NifLoadTermNodeKind::Float(bits)) => {
+                    Some(dreamvm_bif_traits::TermNodeKind::Float(bits)) => {
                         Ok(f64::from_bits(*bits))
                     }
                     _ => selected

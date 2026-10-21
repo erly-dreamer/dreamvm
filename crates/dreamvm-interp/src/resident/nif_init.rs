@@ -66,7 +66,7 @@ pub(crate) enum ResidentNifInitStage {
     BuildingDocument(OwnedTermDocumentSession),
     CallbackReady {
         source: OwnedTerm,
-        document: NifLoadTermDocument,
+        document: TermDocument,
     },
     CallbackComplete {
         source: OwnedTerm,
@@ -119,7 +119,7 @@ pub struct ResidentNifInitCallback {
     /// Detached load-info owner kept alive through callback completion.
     pub source: OwnedTerm,
     /// Canonical source-free load-info document passed to the callback.
-    pub document: NifLoadTermDocument,
+    pub document: TermDocument,
     /// BEAM module named by the exact code-server attempt.
     pub module: &'static str,
     /// Linked Rust crate that owns the exact native inventory.
@@ -1089,7 +1089,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         request: &ResidentNifInitRequest,
         source: OwnedTerm,
-        document: NifLoadTermDocument,
+        document: TermDocument,
     ) -> Result<(), ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self

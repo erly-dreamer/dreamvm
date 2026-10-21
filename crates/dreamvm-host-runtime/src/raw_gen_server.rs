@@ -1760,7 +1760,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for Context<'_> {
         &mut self,
         registration: &dreamvm_nif::imports::BeamImportRegistration,
         arguments: A,
-    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
+    ) -> Result<dreamvm_nif::EncodeRecipeTransfer, dreamvm_nif::ImportError> {
         crate::process_tier::prepare_original_process_arguments(
             self.host_op_tx,
             self.mailbox,

@@ -23,9 +23,9 @@ struct Borrowed<'a> {
     drops: Arc<AtomicUsize>,
 }
 impl Encode for Borrowed<'_> {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        _: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        _: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         panic!("native-only call admission must not encode its source")
     }

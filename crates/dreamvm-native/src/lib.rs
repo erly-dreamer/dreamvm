@@ -287,26 +287,24 @@ pub mod codec {
     //! conversion failure. Most protocol types should derive [`Encode`] and
     //! [`Decode`]. The selected codec installs values through a destination
     //! owned recipe and decodes from an exact owned result.
-    //! For arguments with different Rust types, [`SelectedEncodeSource`]
+    //! For arguments with different Rust types, [`EncodeSource`]
     //! retains each value until the receiving VM builds it. Use
     //! [`OwnedDecodeSession`] to decode an open [`OwnedTerm`] reply in bounded
     //! slices, handling [`OwnedDecodeProgress`] and its capacity requests.
     //! A manual [`Encode`] implementation stages its value through
-    //! [`SelectedEncodeContext`] and returns a [`BuiltTerm`] or a typed
+    //! [`EncodeContext`] and returns a [`BuiltTerm`] or a typed
     //! [`RegionSetTermBuildRejection`]. The context keeps destination ownership
     //! inside the runtime.
     //! A manual [`Decode`] implementation advances through a
-    //! [`SelectedTermDocument`] using its [`SelectedNodeId`] and reports
-    //! [`SelectedDecodeProgress`] under the runtime's work budget.
+    //! [`TermDocument`] using its [`NodeId`] and reports
+    //! [`DecodeProgress`] under the runtime's work budget.
     //!
     pub use dreamvm_nif::selected_traits::{Decode, Encode};
     pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
+    pub use dreamvm_nif::{DecodeProgress, EncodeContext, NodeId, TermDocument};
     pub use dreamvm_nif::{
-        OwnedDecodeCapacityFailure, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
-        OwnedDecodeRejection, OwnedDecodeSession, SelectedEncodeSource,
-    };
-    pub use dreamvm_nif::{
-        SelectedDecodeProgress, SelectedEncodeContext, SelectedNodeId, SelectedTermDocument,
+        EncodeSource, OwnedDecodeCapacityFailure, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
+        OwnedDecodeRejection, OwnedDecodeSession,
     };
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
     pub use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};

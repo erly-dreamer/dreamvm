@@ -88,7 +88,7 @@ qualifies the exact source carrier and window under the current lease.
   preserve the observed VM atom indices and arrange document children in field
   definition order, including nested records; portable hashing uses the same
   indices to recover OTP's value order.
-- `NifLoadProcessEnv` lends native callbacks optional process identity, atom
+- `NifCallProcessEnv` lends native callbacks optional process identity, atom
   admission, source-free ETF decoding, and document sends without exposing a
   resident word or process table. Module initialization stages its sends until
   admission commits; ordinary normal and dirty callbacks settle sends before

@@ -213,12 +213,12 @@ mod imported_gc {
 
 struct BorrowedNumbers<'a>(&'a std::rc::Rc<Vec<u64>>);
 impl dreamvm_nif::Encode for BorrowedNumbers<'_> {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
     {
-        dreamvm_nif::Encode::encode_selected(self.0.as_ref(), context)
+        dreamvm_nif::Encode::encode(self.0.as_ref(), context)
     }
 }
 

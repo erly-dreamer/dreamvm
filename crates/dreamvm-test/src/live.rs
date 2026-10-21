@@ -629,9 +629,7 @@ impl crate::source::TermCall for LiveCall<'_> {
         // retains the distinct syntax or exact owned role required by OTP.
         let args = args
             .into_iter()
-            .map(|arg| {
-                dreamvm_nif::SelectedEncodeSource::from_owned(crate::source::SourceEncode(arg))
-            })
+            .map(|arg| dreamvm_nif::EncodeSource::from_owned(crate::source::SourceEncode(arg)))
             .collect::<Vec<_>>();
         self.vm
             .node()

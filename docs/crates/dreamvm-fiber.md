@@ -88,7 +88,7 @@ In the ordinary runtime, a resumed message is one canonical
 `OwnedTerm`. The fiber advances one bounded messaging decode session and yields
 `Desire::DecodeYield` between work slices without rereading or rebuilding the
 source. Outgoing send, call, timer, eval, import, and exit desires retain only
-same-thread `SelectedEncodeRecipe` values. The scheduler installs those recipes
+same-thread `EncodeRecipe` values. The scheduler installs those recipes
 under the sender's exact term scope and routes the resulting owner through the
 common transaction. Eval and import returns arrive as `OwnedTerm`; raises keep
 their typed class plus owned reason and stacktrace. No selected desire or

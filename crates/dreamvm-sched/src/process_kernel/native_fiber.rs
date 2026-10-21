@@ -771,7 +771,7 @@ pub(crate) enum NativeFiberPark {
     #[cfg(not(feature = "beam"))]
     MultiCallStart {
         servers: Vec<dreamvm_messaging::Dest>,
-        request: dreamvm_nif::SelectedEncodeRecipe,
+        request: dreamvm_nif::EncodeRecipe,
         deadline: Option<u64>,
     },
     #[cfg(not(feature = "beam"))]
@@ -826,7 +826,7 @@ impl Drop for SelectedNativeMatchedMessage {
 
 #[cfg(not(feature = "beam"))]
 pub(crate) enum SelectedNativeMultiCallRequest {
-    Recipe(dreamvm_nif::SelectedEncodeRecipe),
+    Recipe(dreamvm_nif::EncodeRecipe),
     Build {
         owned: Vec<OwnedTerm>,
         plan: PreparedTermBuildPlan,
@@ -982,7 +982,7 @@ impl Drop for PendingNativeFiberSend {
 
 #[cfg(not(feature = "beam"))]
 pub(crate) enum PendingNativeFiberSendSource {
-    Recipe(dreamvm_nif::SelectedEncodeRecipe),
+    Recipe(dreamvm_nif::EncodeRecipe),
     Build {
         owned: Vec<OwnedTerm>,
         plan: PreparedTermBuildPlan,
@@ -1001,7 +1001,7 @@ pub(crate) enum NativeFiberRelationshipEffect {
 #[cfg(not(feature = "beam"))]
 pub(crate) enum PendingNativeGenCallSource {
     Empty,
-    Request(dreamvm_nif::SelectedEncodeRecipe),
+    Request(dreamvm_nif::EncodeRecipe),
     RequestBuild {
         owned: Vec<OwnedTerm>,
         plan: PreparedTermBuildPlan,
@@ -1238,7 +1238,7 @@ impl NativeFiberPark {
                 deadline,
             } => {
                 let _: &Vec<dreamvm_messaging::Dest> = servers;
-                let _: &dreamvm_nif::SelectedEncodeRecipe = request;
+                let _: &dreamvm_nif::EncodeRecipe = request;
                 let _: &Option<u64> = deadline;
             }
             #[cfg(not(feature = "beam"))]
@@ -2562,7 +2562,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingNativeResidentSendSource, PendingResidentFiberTimerArm,
             PendingResidentFiberTimerSource,
         };
-        use dreamvm_nif::{SelectedEncodeRecipe, SelectedEncodeRejection};
+        use dreamvm_nif::{EncodeRecipe, EncodeRejection};
 
         fn retire_contained<T>(source: T) {
             if let Err(incident) =
@@ -2574,7 +2574,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let (destination, deadline, timer_ref, kind, source) = pending.into_parts();
         if let PendingResidentFiberTimerSource::Wrap(payload) = source {
-            let encoded = SelectedEncodeRecipe::try_from_owned((
+            let encoded = EncodeRecipe::try_from_owned((
                 erly_symbols::Atom::known("timeout"),
                 &timer_ref,
                 payload,
@@ -2592,13 +2592,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ),
                 ),
                 Err(failure) => {
-                    let dreamvm_nif::SelectedEncodeFailure {
+                    let dreamvm_nif::EncodeFailure {
                         source: (_, _, payload),
                         owned_roles,
                         rejection,
                     } = failure;
                     retire_contained(owned_roles);
-                    if matches!(rejection, SelectedEncodeRejection::Storage) {
+                    if matches!(rejection, EncodeRejection::Storage) {
                         RunningResidentFiberTimerSettlement::Retry(
                             PendingResidentFiberTimerArm::from_parts(
                                 destination,
@@ -2838,7 +2838,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         };
 
-        let encoded = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&(
+        let encoded = dreamvm_nif::EncodeRecipe::try_from_borrowed(&(
             erly_symbols::Atom::known("$gen_call"),
             (&self.process().pid, &reply_ref),
             &source,
@@ -2857,7 +2857,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
                 if rejection.is_some_and(|rejection| {
-                    matches!(rejection, dreamvm_nif::SelectedEncodeRejection::Storage)
+                    matches!(rejection, dreamvm_nif::EncodeRejection::Storage)
                 }) && !had_incident
                     && !had_retirement_incident
                 {
@@ -2893,7 +2893,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         target: crate::task::PendingResidentFiberGenCallTarget,
         reply_ref: DreamRef,
         deadline_abs: Option<u64>,
-        envelope: dreamvm_nif::SelectedEncodeRecipe,
+        envelope: dreamvm_nif::EncodeRecipe,
     ) -> RunningResidentFiberGenCallSettlement {
         use crate::task::{
             PendingNativeFiberSendContinuation, PendingResidentFiberGenCall,
@@ -3071,7 +3071,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         target: crate::task::PendingResidentFiberGenCallTarget,
         reply_ref: DreamRef,
         deadline_abs: Option<u64>,
-        envelope: dreamvm_nif::SelectedEncodeRecipe,
+        envelope: dreamvm_nif::EncodeRecipe,
     ) -> RunningResidentFiberGenCallSettlement {
         use crate::task::{
             PendingNativeFiberSendContinuation, PendingResidentFiberGenCall,
@@ -3471,7 +3471,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let Some(PendingNativeResidentSendSource::Owned(request)) = scatter.request.as_ref() else {
             unreachable!("one multi-call request is canonical before envelope preparation")
         };
-        let envelope = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&(
+        let envelope = match dreamvm_nif::EncodeRecipe::try_from_borrowed(&(
             erly_symbols::Atom::known("$gen_call"),
             (&self.process().pid, &reply_ref),
             request,
@@ -3486,9 +3486,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some(incident) = retirement {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-                if rejection.is_some_and(|reason| {
-                    matches!(reason, dreamvm_nif::SelectedEncodeRejection::Storage)
-                }) {
+                if rejection
+                    .is_some_and(|reason| matches!(reason, dreamvm_nif::EncodeRejection::Storage))
+                {
                     return RunningResidentFiberMultiCallSettlement::Retry(
                         PendingResidentFiberMultiCall::Scatter(scatter),
                     );
@@ -6463,7 +6463,7 @@ impl ProcessKernel {
         now: u64,
         dest: dreamvm_messaging::Dest,
         when: TimerDeadline,
-        message: dreamvm_nif::SelectedEncodeRecipe,
+        message: dreamvm_nif::EncodeRecipe,
         wrapped: bool,
     ) -> NativeFiberPark {
         use dreamvm_messaging::Dest;
@@ -6672,11 +6672,11 @@ impl ProcessKernel {
             PendingNativeResidentSendSource, PendingResidentFiberTimerArm,
             PendingResidentFiberTimerSource,
         };
-        use dreamvm_nif::{SelectedEncodeRecipe, SelectedEncodeRejection};
+        use dreamvm_nif::{EncodeRecipe, EncodeRejection};
 
         let (destination, deadline, timer_ref, kind, source) = pending.into_parts();
         if let PendingResidentFiberTimerSource::Wrap(payload) = source {
-            let encoded = SelectedEncodeRecipe::try_from_owned((
+            let encoded = EncodeRecipe::try_from_owned((
                 erly_symbols::Atom::known("timeout"),
                 &timer_ref,
                 payload,
@@ -6686,7 +6686,7 @@ impl ProcessKernel {
                     PendingNativeResidentSendSource::Encode(recipe),
                 ),
                 Err(failure) => {
-                    let dreamvm_nif::SelectedEncodeFailure {
+                    let dreamvm_nif::EncodeFailure {
                         source: (_, _, payload),
                         owned_roles,
                         rejection,
@@ -6696,7 +6696,7 @@ impl ProcessKernel {
                     if let Some(incident) = incident {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
-                    if matches!(rejection, SelectedEncodeRejection::Storage) && !retirement_failed {
+                    if matches!(rejection, EncodeRejection::Storage) && !retirement_failed {
                         PendingResidentFiberTimerSource::Wrap(payload)
                     } else {
                         if let Some(incident) = retire_selected_send_values(payload) {
@@ -6834,7 +6834,7 @@ impl ProcessKernel {
         &mut self,
         caller: &DreamPid,
         server: dreamvm_messaging::Dest,
-        request: dreamvm_nif::SelectedEncodeRecipe,
+        request: dreamvm_nif::EncodeRecipe,
         deadline_ms: Option<u64>,
     ) -> NativeFiberPark {
         use dreamvm_messaging::Dest;
@@ -6887,7 +6887,7 @@ impl ProcessKernel {
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {
         use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
-        use dreamvm_nif::SelectedEncodeRejection;
+        use dreamvm_nif::EncodeRejection;
 
         if pending
             .deadline
@@ -6950,7 +6950,7 @@ impl ProcessKernel {
                     }
                 }
                 PendingNativeGenCallSource::RequestOwned(request) => {
-                    let encoded = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&(
+                    let encoded = dreamvm_nif::EncodeRecipe::try_from_borrowed(&(
                         erly_symbols::Atom::known("$gen_call"),
                         (caller, &pending.reply_ref),
                         &request,
@@ -6971,7 +6971,7 @@ impl ProcessKernel {
                         Err(failure) => {
                             let (roles, rejection, incident) = failure.into_parts();
                             let retirement = retire_selected_send_values(roles);
-                            let retry = matches!(rejection, Some(SelectedEncodeRejection::Storage))
+                            let retry = matches!(rejection, Some(EncodeRejection::Storage))
                                 && incident.is_none()
                                 && retirement.is_none();
                             if let Some(incident) = incident {
@@ -7370,7 +7370,7 @@ impl ProcessKernel {
         &mut self,
         _caller: &DreamPid,
         servers: Vec<dreamvm_messaging::Dest>,
-        request: dreamvm_nif::SelectedEncodeRecipe,
+        request: dreamvm_nif::EncodeRecipe,
         deadline_ms: Option<u64>,
     ) -> NativeFiberPark {
         NativeFiberPark::MultiCallStart {
@@ -7385,7 +7385,7 @@ impl ProcessKernel {
         &mut self,
         caller: &DreamPid,
         servers: Vec<dreamvm_messaging::Dest>,
-        request: dreamvm_nif::SelectedEncodeRecipe,
+        request: dreamvm_nif::EncodeRecipe,
         deadline: Option<u64>,
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {

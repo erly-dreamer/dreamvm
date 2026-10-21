@@ -5,13 +5,13 @@
 use std::collections::HashSet;
 
 use dreamvm_host_runtime::NodeDest;
-use dreamvm_nif::SelectedSemanticTermDocument;
+use dreamvm_nif::SemanticTermDocument;
 use erly_symbols::Atom;
 
 #[test]
 fn atom_names_are_source_free_value_keys() {
     let name = Atom::known("selected_registry_name");
-    let document = SelectedSemanticTermDocument::from(name.clone());
+    let document = SemanticTermDocument::from(name.clone());
     let global = NodeDest::global(document.clone());
     let via = NodeDest::via(Atom::known("selected_registry"), document);
 

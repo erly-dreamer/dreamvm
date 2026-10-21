@@ -1,8 +1,5 @@
 use super::*;
-use dreamvm_nif::{
-    ConvError, Decode, OwnedDecodeRejection, SelectedDecodeProgress, SelectedNodeId,
-    SelectedTermDocument,
-};
+use dreamvm_nif::{ConvError, Decode, DecodeProgress, NodeId, OwnedDecodeRejection, TermDocument};
 use dreamvm_resources::Resource;
 use std::{
     convert::Infallible,
@@ -45,14 +42,10 @@ impl Decode for Decoded {
         Resource::<Tracked>::decode_owned_root(source)
             .map(|result| result.map(|resource| Self { resource }))
     }
-    fn begin_decode(_: &SelectedTermDocument, _: SelectedNodeId) -> Result<Infallible, ConvError> {
+    fn begin_decode(_: &TermDocument, _: NodeId) -> Result<Infallible, ConvError> {
         Err(ConvError::wrong_type("resource", "other"))
     }
-    fn resume_decode(
-        state: &mut Infallible,
-        _: &SelectedTermDocument,
-        _: usize,
-    ) -> SelectedDecodeProgress<Self> {
+    fn resume_decode(state: &mut Infallible, _: &TermDocument, _: usize) -> DecodeProgress<Self> {
         match *state {}
     }
 }
@@ -62,14 +55,10 @@ impl Decode for StorageRefusal {
     fn decode_owned_root(_: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
         Some(Err(OwnedDecodeRejection::Storage))
     }
-    fn begin_decode(_: &SelectedTermDocument, _: SelectedNodeId) -> Result<Infallible, ConvError> {
+    fn begin_decode(_: &TermDocument, _: NodeId) -> Result<Infallible, ConvError> {
         Err(ConvError::wrong_type("resource", "other"))
     }
-    fn resume_decode(
-        state: &mut Infallible,
-        _: &SelectedTermDocument,
-        _: usize,
-    ) -> SelectedDecodeProgress<Self> {
+    fn resume_decode(state: &mut Infallible, _: &TermDocument, _: usize) -> DecodeProgress<Self> {
         match *state {}
     }
 }
@@ -105,7 +94,7 @@ fn original_source(drops: &Arc<Drops>) -> OwnedTerm {
         .eval_selected_sources_blocking(
             "erlang",
             "hd",
-            vec![dreamvm_nif::SelectedEncodeSource::from_owned(vec![
+            vec![dreamvm_nif::EncodeSource::from_owned(vec![
                 Resource::new_unregistered(Tracked(Arc::clone(drops))),
             ])],
             Duration::from_secs(5),

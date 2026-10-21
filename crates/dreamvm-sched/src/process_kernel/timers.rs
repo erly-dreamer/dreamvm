@@ -16,7 +16,7 @@ pub(crate) fn build_selected_timer_payload(
         // OTP erl_hl_timer.c seals {timeout, Ref, Msg} before creating
         // the timer. The detached source retains the exact application
         // graph; this private same-VM build cannot move resident roots.
-        let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
+        let recipe = match dreamvm_nif::EncodeRecipe::try_from_owned((
             erly_symbols::Atom::known("timeout"),
             timer_ref,
             payload,
@@ -620,7 +620,7 @@ impl ProcessKernel {
         let payload = if wrapped {
             // OTP erl_hl_timer.c publishes {timeout, Ref, Msg}. Native
             // receive-timeout arbitration consumes this same envelope.
-            let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
+            let recipe = match dreamvm_nif::EncodeRecipe::try_from_owned((
                 erly_symbols::Atom::known("timeout"),
                 &timer_ref,
                 payload,

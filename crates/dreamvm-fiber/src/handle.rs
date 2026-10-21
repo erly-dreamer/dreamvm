@@ -49,8 +49,8 @@ use dreamvm_nif::imports::{
 };
 
 use dreamvm_nif::{
-    BeamException, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
-    OwnedDecodeRejection, OwnedDecodeSession, OwnedTerm, SelectedEncodeRecipe,
+    BeamException, Decode, Encode, EncodeRecipe, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
+    OwnedDecodeRejection, OwnedDecodeSession, OwnedTerm,
 };
 
 use dreamvm_term::{Pid, Ref, VmIdentityDomain};
@@ -783,7 +783,7 @@ impl<'y> Fiber<'y> {
     fn resolve_send_destination(
         &mut self,
         module: Atom,
-        name: SelectedEncodeRecipe,
+        name: EncodeRecipe,
     ) -> Result<Dest, ProcessEffectError> {
         self.resolve_name_owned(module, name)
             .map(Dest::Pid)
@@ -854,8 +854,8 @@ impl<'y> Fiber<'y> {
     fn prepare_encode_recipe<T: Encode>(
         &self,
         value: T,
-    ) -> Result<SelectedEncodeRecipe, ProcessEffectError> {
-        SelectedEncodeRecipe::try_from_owned_in(value, self.identity_domain()).map_err(|failure| {
+    ) -> Result<EncodeRecipe, ProcessEffectError> {
+        EncodeRecipe::try_from_owned_in(value, self.identity_domain()).map_err(|failure| {
             retire_contained(failure);
             ProcessEffectError::EncodingUnavailable
         })
@@ -1181,19 +1181,15 @@ impl<'y> Fiber<'y> {
     fn resolved_gen_call_owned(
         &mut self,
         module: erly_symbols::Atom,
-        name: SelectedEncodeRecipe,
-        req: SelectedEncodeRecipe,
+        name: EncodeRecipe,
+        req: EncodeRecipe,
         timeout: Timeout,
     ) -> Result<OwnedTerm, CallError> {
         let target = self.resolve_name_owned(module, name)?;
         self.gen_call_owned(Dest::Pid(target), req, timeout)
     }
 
-    fn resolve_name_owned(
-        &mut self,
-        module: Atom,
-        name: SelectedEncodeRecipe,
-    ) -> Result<Pid, CallError> {
+    fn resolve_name_owned(&mut self, module: Atom, name: EncodeRecipe) -> Result<Pid, CallError> {
         let result = match self.park(Desire::ResolveName { module, name })? {
             Resume::ApplyResult(result) => result.map_err(CallError::Resolve)?,
             Resume::CallUnroutable => return Err(CallError::Unroutable(UnroutableDest)),
@@ -1211,7 +1207,7 @@ impl<'y> Fiber<'y> {
     fn gen_call_owned(
         &mut self,
         server: Dest,
-        req: SelectedEncodeRecipe,
+        req: EncodeRecipe,
         timeout: Timeout,
     ) -> Result<OwnedTerm, CallError> {
         match self.park(Desire::GenCall {
@@ -1559,7 +1555,7 @@ impl<'y> Fiber<'y> {
         &mut self,
         module: &str,
         function: &str,
-        args: Vec<SelectedEncodeRecipe>,
+        args: Vec<EncodeRecipe>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
         let (module, function) = eval_mfa_atoms(module, function)?;
@@ -1570,7 +1566,7 @@ impl<'y> Fiber<'y> {
         &mut self,
         module: Atom,
         function: Atom,
-        args: Vec<SelectedEncodeRecipe>,
+        args: Vec<EncodeRecipe>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
         match self.park(Desire::Eval {
@@ -1634,7 +1630,7 @@ impl FiberImportHost for Fiber<'_> {
     fn invoke_import_fiber(
         &mut self,
         reg: &BeamImportRegistration,
-        args: Vec<SelectedEncodeRecipe>,
+        args: Vec<EncodeRecipe>,
         timeout: Duration,
     ) -> Result<OwnedTerm, ImportError> {
         self.eval_raw_owned(reg.module, reg.function, args, timeout)
@@ -1697,7 +1693,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for Fiber<'_> {
         &mut self,
         registration: &BeamImportRegistration,
         arguments: A,
-    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, ImportError> {
+    ) -> Result<dreamvm_nif::EncodeRecipeTransfer, ImportError> {
         use dreamvm_nif::imports::ProcessImportPreparationError as Failure;
         let failure = match dreamvm_nif::imports::prepare_process_import_arguments(
             arguments,
@@ -1725,7 +1721,7 @@ impl dreamvm_nif::imports::FiberProcessImportHost for Fiber<'_> {
     fn invoke_process_import(
         &mut self,
         registration: &BeamImportRegistration,
-        arguments: dreamvm_nif::SelectedEncodeRecipeTransfer,
+        arguments: dreamvm_nif::EncodeRecipeTransfer,
     ) -> Result<OwnedTerm, ImportError> {
         self.apply_arguments(
             ProcessApplyTarget::Mfa {
@@ -1759,9 +1755,9 @@ mod selected_tests {
     struct RejectingRequest;
 
     impl Encode for RejectingRequest {
-        fn encode_selected<'build>(
+        fn encode<'build>(
             &self,
-            _context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+            _context: &mut dreamvm_nif::EncodeContext<'build, '_>,
         ) -> Result<
             dreamvm_nif::__private::BuiltTerm<'build>,
             dreamvm_nif::__private::RegionSetTermBuildRejection,

@@ -1,15 +1,8 @@
 use super::*;
 use std::hint::black_box;
 
-fn assert_small(
-    document: &dreamvm_bif_traits::NifLoadTermDocument,
-    node: NifLoadTermNodeId,
-    expected: i64,
-) {
-    assert_eq!(
-        document.kind(node),
-        Some(&NifLoadTermNodeKind::Small(expected))
-    );
+fn assert_small(document: &dreamvm_bif_traits::TermDocument, node: TermNodeId, expected: i64) {
+    assert_eq!(document.kind(node), Some(&TermNodeKind::Small(expected)));
 }
 
 #[test]
@@ -106,7 +99,7 @@ fn selected_nif_decode() {
                 for _ in 0..width {
                     assert!(matches!(
                         document.kind(child),
-                        Some(NifLoadTermNodeKind::Tuple { arity: 1 })
+                        Some(TermNodeKind::Tuple { arity: 1 })
                     ));
                     child = document.first_child(child).unwrap();
                 }
@@ -116,7 +109,7 @@ fn selected_nif_decode() {
                 let NifCallTermDocument::Bounded { document, node } = document.as_ref() else {
                     panic!("expected a selected document");
                 };
-                assert_eq!(document.kind(*node), Some(&NifLoadTermNodeKind::Small(7)));
+                assert_eq!(document.kind(*node), Some(&TermNodeKind::Small(7)));
             }
         }
     }

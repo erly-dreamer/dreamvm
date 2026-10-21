@@ -385,11 +385,11 @@ struct PanicAfterEncoding {
     drops: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Encode for PanicAfterEncoding {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        Inspect { values: vec![42] }.encode_selected(context)
+        Inspect { values: vec![42] }.encode(context)
     }
 }
 impl Request for PanicAfterEncoding {
@@ -639,12 +639,12 @@ struct BorrowedInspect<'a> {
     local: std::rc::Rc<()>,
 }
 impl Encode for BorrowedInspect<'_> {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         assert_eq!(std::rc::Rc::strong_count(&self.local), 1);
-        (atom("inspect"), self.values).encode_selected(context)
+        (atom("inspect"), self.values).encode(context)
     }
 }
 impl Request for BorrowedInspect<'_> {
@@ -1131,9 +1131,9 @@ struct ScopeSource<'a> {
     incident_drops: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Encode for ScopeSource<'_> {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         assert_eq!(std::thread::current().id(), self.thread);
         assert_eq!(std::rc::Rc::strong_count(&self.local), 1);
@@ -1142,7 +1142,7 @@ impl Encode for ScopeSource<'_> {
                 std::panic::panic_any(ScopeSourceIncident(self.incident_drops.clone()))
             }
             ScopeSourceFault::Capacity => Err(dreamvm_term::RegionSetTermBuildRejection::Capacity),
-            ScopeSourceFault::Drop => (atom("inspect"), self.values).encode_selected(context),
+            ScopeSourceFault::Drop => (atom("inspect"), self.values).encode(context),
         }
     }
 }
@@ -1244,11 +1244,11 @@ struct ScopeDestination {
     incidents: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Encode for ScopeDestination {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.pid.encode_selected(context)
+        self.pid.encode(context)
     }
 }
 impl Drop for ScopeDestination {
@@ -1379,13 +1379,13 @@ struct ScopePreparedRequest<'a> {
     drops: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Encode for ScopePreparedRequest<'_> {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         assert_eq!(self.thread, std::thread::current().id());
         assert_eq!(std::rc::Rc::strong_count(&self.local), 1);
-        (atom("inspect"), self.values).encode_selected(context)
+        (atom("inspect"), self.values).encode(context)
     }
 }
 impl Request for ScopePreparedRequest<'_> {
@@ -1634,14 +1634,14 @@ struct InitRoleRequest {
     ),
 }
 impl Encode for InitRoleRequest {
-    fn selected_owned_role_count(&self) -> usize {
-        self.roles.selected_owned_role_count()
+    fn owned_role_count(&self) -> usize {
+        self.roles.owned_role_count()
     }
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        (atom("inspect"), &self.roles).encode_selected(context)
+        (atom("inspect"), &self.roles).encode(context)
     }
 }
 impl Request for InitRoleRequest {

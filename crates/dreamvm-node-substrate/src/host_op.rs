@@ -3898,9 +3898,9 @@ mod tests {
     struct PanicOnDrop;
 
     impl dreamvm_nif::Encode for PanicOnDrop {
-        fn encode_selected<'build>(
+        fn encode<'build>(
             &self,
-            context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+            context: &mut dreamvm_nif::EncodeContext<'build, '_>,
         ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
         {
             context.atom(erly_symbols::Atom::known("init_failed"))
@@ -3922,9 +3922,9 @@ mod tests {
 
         struct CancelledEncoder(Arc<AtomicUsize>);
         impl dreamvm_nif::Encode for CancelledEncoder {
-            fn encode_selected<'build>(
+            fn encode<'build>(
                 &self,
-                context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+                context: &mut dreamvm_nif::EncodeContext<'build, '_>,
             ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
             {
                 context.atom(erly_symbols::Atom::known("cancelled_request"))
@@ -3941,7 +3941,7 @@ mod tests {
                 ),
                 super::SelectedOffVmCallRecipeSealFailure,
             > {
-                match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
+                match dreamvm_nif::EncodeRecipe::try_from_borrowed_in(
                     self.as_ref(),
                     identity_domain,
                 ) {

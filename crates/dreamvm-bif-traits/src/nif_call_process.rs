@@ -13,7 +13,7 @@ use crate::{LocalPidDomain, NifCallTermDocument, NifResourceAtomAdmissionFailure
 /// remain staged until initialization commits. Ordinary callbacks settle each
 /// source-free send before returning its result to the callback body.
 #[doc(hidden)]
-pub trait NifLoadProcessEnv {
+pub trait NifCallProcessEnv {
     /// Mint one VM-local reference.
     fn make_ref(&mut self) -> Ref;
     /// Decode one external term into an immutable source document.
@@ -79,7 +79,7 @@ impl<'env> ProcessIndependentNifEnv<'env> {
     }
 }
 
-impl NifLoadProcessEnv for ProcessIndependentNifEnv<'_> {
+impl NifCallProcessEnv for ProcessIndependentNifEnv<'_> {
     fn make_ref(&mut self) -> Ref {
         self.environment.make_ref()
     }

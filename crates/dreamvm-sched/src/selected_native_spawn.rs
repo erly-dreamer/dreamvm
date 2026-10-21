@@ -211,10 +211,7 @@ pub(crate) fn prepare_native_spawn_output<'source>(
     ready_failure: Option<&crate::ChildReadyError>,
     request: &'source dreamvm_process::SelectedNativeSpawnRequest,
     arity: usize,
-) -> Result<
-    dreamvm_nif::SelectedEncodeRecipe,
-    dreamvm_nif::SelectedEncodeFailure<NativeSpawnOutput<'source>>,
-> {
+) -> Result<dreamvm_nif::EncodeRecipe, dreamvm_nif::EncodeFailure<NativeSpawnOutput<'source>>> {
     use crate::SelectedNativeChildFailure as ChildFailure;
     let output = if let Some(error) = ready_failure {
         native_ready_failure_output(error)
@@ -263,7 +260,7 @@ pub(crate) fn prepare_native_spawn_output<'source>(
             }
         }
     };
-    dreamvm_nif::SelectedEncodeRecipe::try_from_owned(output)
+    dreamvm_nif::EncodeRecipe::try_from_owned(output)
 }
 
 fn native_factory_panic_message(incident: &(dyn std::any::Any + Send)) -> String {
@@ -326,15 +323,15 @@ pub(crate) enum NativeSpawnOutput<'source> {
     },
 }
 impl dreamvm_nif::Encode for NativeSpawnOutput<'_> {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         usize::from(matches!(
             self,
             Self::FailureReason(_) | Self::UnknownType { .. }
         ))
     }
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         if let Self::UnknownType {
             type_name,
@@ -352,7 +349,7 @@ impl dreamvm_nif::Encode for NativeSpawnOutput<'_> {
                 types = context.cons(name, types)?;
             }
             let reason = context.tuple(&[tag, ty, types])?;
-            let argument = arguments.encode_selected(context)?;
+            let argument = arguments.encode(context)?;
             let mut args = context.nil()?;
             if *arity == 3 {
                 let name = context.atom((*name).clone())?;
@@ -372,9 +369,9 @@ impl dreamvm_nif::Encode for NativeSpawnOutput<'_> {
             },
         ))?;
         let value = match self {
-            Self::Success(pid) => pid.encode_selected(context)?,
+            Self::Success(pid) => pid.encode(context)?,
             Self::FailureAtom(reason) => context.atom(erly_symbols::Atom::known(reason))?,
-            Self::FailureReason(reason) => reason.encode_selected(context)?,
+            Self::FailureReason(reason) => reason.encode(context)?,
             Self::FailureText(message) => context.binary(message.as_bytes().to_vec())?,
             Self::PanicReason(message) => {
                 let tag = context.atom(erly_symbols::Atom::known("rust_panic"))?;
@@ -383,13 +380,13 @@ impl dreamvm_nif::Encode for NativeSpawnOutput<'_> {
             }
             Self::AlreadyStartedPort(port) => {
                 let tag = context.atom(erly_symbols::Atom::known("already_started"))?;
-                let port = port.encode_selected(context)?;
+                let port = port.encode(context)?;
                 context.tuple(&[tag, port])?
             }
             Self::UnknownType { .. } => unreachable!("unknown exception encoded above"),
             Self::AlreadyStarted(pid) => {
                 let tag = context.atom(erly_symbols::Atom::known("already_started"))?;
-                let pid = pid.encode_selected(context)?;
+                let pid = pid.encode(context)?;
                 context.tuple(&[tag, pid])?
             }
         };

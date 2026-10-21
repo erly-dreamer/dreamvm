@@ -2,7 +2,7 @@
 //! BEAM and native-only scheduler builds.
 
 pub(crate) enum PendingNativeResidentSendSource {
-    Encode(dreamvm_nif::SelectedEncodeRecipe),
+    Encode(dreamvm_nif::EncodeRecipe),
     Build {
         owned: Vec<dreamvm_term::OwnedTerm>,
         plan: dreamvm_term::PreparedTermBuildPlan,
@@ -41,7 +41,7 @@ impl PendingResidentFiberTimerArm {
         deadline: u64,
         timer_ref: dreamvm_term::Ref,
         kind: dreamvm_timer::DeliveryKind,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        recipe: dreamvm_nif::EncodeRecipe,
     ) -> Self {
         debug_assert!(matches!(
             kind,
@@ -108,7 +108,7 @@ impl Drop for PendingResidentFiberTimerArm {
 }
 #[cfg(feature = "beam")]
 pub(crate) enum PendingNativeResidentSendSourceFlight {
-    Encode(dreamvm_nif::SelectedEncodeRecipeTransfer),
+    Encode(dreamvm_nif::EncodeRecipeTransfer),
     Build {
         owned: Vec<dreamvm_term::OwnedTerm>,
         plan: dreamvm_term::PreparedTermBuildPlanTransfer,

@@ -102,8 +102,12 @@ The named modules below remain the complete facade.
 | `Bytes` | `dreamvm-nif` |
 | `ConvError` | `dreamvm-nif` |
 | `Decode` | `dreamvm-nif` |
+| `DecodeProgress` | `dreamvm-nif` |
 | `Encode` | `dreamvm-nif` |
+| `EncodeContext` | `dreamvm-nif` |
+| `EncodeSource` | `dreamvm-nif` |
 | `ExceptionClass` | `dreamvm-nif` |
+| `NodeId` | `dreamvm-nif` |
 | `OwnedDecodeCapacityFailure` | `dreamvm-nif` |
 | `OwnedDecodeCapacityRequest` | `dreamvm-nif` |
 | `OwnedDecodeProgress` | `dreamvm-nif` |
@@ -111,11 +115,7 @@ The named modules below remain the complete facade.
 | `OwnedDecodeSession` | `dreamvm-nif` |
 | `OwnedTerm` | `dreamvm-nif` |
 | `RegionSetTermBuildRejection` | `dreamvm-term` |
-| `SelectedDecodeProgress` | `dreamvm-nif` |
-| `SelectedEncodeContext` | `dreamvm-nif` |
-| `SelectedEncodeSource` | `dreamvm-nif` |
-| `SelectedNodeId` | `dreamvm-nif` |
-| `SelectedTermDocument` | `dreamvm-nif` |
+| `TermDocument` | `dreamvm-nif` |
 
 ### `dreamvm_native::messaging` (tier `experimental`, 14 items)
 

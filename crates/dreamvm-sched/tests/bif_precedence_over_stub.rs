@@ -169,24 +169,20 @@ fn build_bif_table_with_stub() -> BifTable {
 /// The `d1c_stub` module atom as a spawn argument. Passing the module as a
 /// runtime value is what keeps erlc from constant-folding the dynamic
 /// dispatch shapes back into direct `call_ext` (see the module doc).
-fn stub_module_atom() -> dreamvm_nif::SelectedEncodeSource {
-    dreamvm_nif::SelectedEncodeSource::from_owned(Atom::known("d1c_stub"))
+fn stub_module_atom() -> dreamvm_nif::EncodeSource {
+    dreamvm_nif::EncodeSource::from_owned(Atom::known("d1c_stub"))
 }
 
 /// `[N]` as a spawn argument, the runtime args list for `erlang:apply/3`.
-fn int_list(n: i64) -> dreamvm_nif::SelectedEncodeSource {
-    dreamvm_nif::SelectedEncodeSource::from_owned(vec![n])
+fn int_list(n: i64) -> dreamvm_nif::EncodeSource {
+    dreamvm_nif::EncodeSource::from_owned(vec![n])
 }
 
 /// Build a scheduler with the BIF stub registered, register the caller
 /// module, place `d1c_stub.beam` on the code path (NOT preloaded so the
 /// auto-load hook fires), spawn `caller:run(Args...)`, return the
 /// scheduler + entry pid.
-fn setup(
-    dir: &Path,
-    caller_name: &str,
-    args: Vec<dreamvm_nif::SelectedEncodeSource>,
-) -> (Scheduler, Pid) {
+fn setup(dir: &Path, caller_name: &str, args: Vec<dreamvm_nif::EncodeSource>) -> (Scheduler, Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), build_bif_table_with_stub())
         .expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
@@ -303,7 +299,7 @@ fn host_eval(sched: &mut Scheduler, function: &str, args: Vec<i64>) -> SelectedE
             "d1c_stub".parse::<Atom>().expect("module atom"),
             function.parse::<Atom>().expect("function atom"),
             args.into_iter()
-                .map(dreamvm_nif::SelectedEncodeSource::from_owned)
+                .map(dreamvm_nif::EncodeSource::from_owned)
                 .collect(),
         )
         .expect("eval queued");
@@ -411,7 +407,7 @@ fn call_ext_prefers_native_bif_over_stub_body() {
     let (mut sched, entry) = setup(
         &dir,
         "d1c_callext",
-        vec![dreamvm_nif::SelectedEncodeSource::from_owned(1_i64)],
+        vec![dreamvm_nif::EncodeSource::from_owned(1_i64)],
     );
     expect_native_wins(drive(&mut sched, &entry), "CallExt");
     let _ = std::fs::remove_dir_all(&dir);
@@ -439,7 +435,7 @@ fn call_ext_only_prefers_native_bif_over_stub_body() {
     let (mut sched, entry) = setup(
         &dir,
         "d1c_calltail",
-        vec![dreamvm_nif::SelectedEncodeSource::from_owned(1_i64)],
+        vec![dreamvm_nif::EncodeSource::from_owned(1_i64)],
     );
     expect_native_wins(drive(&mut sched, &entry), "CallExtOnly");
     let _ = std::fs::remove_dir_all(&dir);
@@ -474,7 +470,7 @@ fn apply_prefers_native_bif_over_stub_body() {
         "d1c_apply",
         vec![
             stub_module_atom(),
-            dreamvm_nif::SelectedEncodeSource::from_owned(1_i64),
+            dreamvm_nif::EncodeSource::from_owned(1_i64),
         ],
     );
     expect_native_wins(drive(&mut sched, &entry), "Apply");
@@ -508,7 +504,7 @@ fn apply_last_prefers_native_bif_over_stub_body() {
         "d1c_applylast",
         vec![
             stub_module_atom(),
-            dreamvm_nif::SelectedEncodeSource::from_owned(1_i64),
+            dreamvm_nif::EncodeSource::from_owned(1_i64),
         ],
     );
     expect_native_wins(drive(&mut sched, &entry), "ApplyLast");
@@ -545,7 +541,7 @@ fn call_fun_external_prefers_native_bif_over_stub_body() {
         "d1c_callfun",
         vec![
             stub_module_atom(),
-            dreamvm_nif::SelectedEncodeSource::from_owned(1_i64),
+            dreamvm_nif::EncodeSource::from_owned(1_i64),
         ],
     );
     expect_native_wins(drive(&mut sched, &entry), "CallFun (external)");
@@ -582,7 +578,7 @@ fn apply_fun_external_prefers_native_bif_over_stub_body() {
     let (mut sched, entry) = setup(
         &dir,
         "d1c_applyfun",
-        vec![dreamvm_nif::SelectedEncodeSource::from_owned(1_i64)],
+        vec![dreamvm_nif::EncodeSource::from_owned(1_i64)],
     );
     expect_native_wins(drive(&mut sched, &entry), "lists:map (external fun)");
     let _ = std::fs::remove_dir_all(&dir);

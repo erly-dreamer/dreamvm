@@ -6726,7 +6726,7 @@ pub(crate) enum ResidentNifInitStageOwnerFlight {
     BuildingDocument(OwnedTermDocumentSession),
     CallbackReady {
         source: OwnedTerm,
-        document: NifLoadTermDocument,
+        document: TermDocument,
     },
     CallbackComplete {
         source: OwnedTerm,

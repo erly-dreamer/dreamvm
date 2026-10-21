@@ -24,9 +24,9 @@ use dreamvm_host_runtime::{
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{
-    Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
-    OwnedTermDocumentCapacityRequest, SelectedEncodeContext, SelectedEncodeSource,
-    SelectedSemanticTermDocumentProgress, SelectedSemanticTermDocumentSession,
+    Decode, Encode, EncodeContext, EncodeSource, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
+    OwnedDecodeSession, OwnedTerm, OwnedTermDocumentCapacityRequest, SemanticTermDocumentProgress,
+    SemanticTermDocumentSession,
 };
 use dreamvm_sched::Scheduler;
 use dreamvm_term::AtomIndex;
@@ -69,22 +69,22 @@ fn via_dest(node: &Node, module: &str, target: &dreamvm_term::Pid) -> NodeDest {
         .eval_selected_sources_blocking(
             module,
             "name",
-            vec![SelectedEncodeSource::from_owned(target.clone())],
+            vec![EncodeSource::from_owned(target.clone())],
             std::time::Duration::from_secs(5),
         )
         .expect("the BEAM registry fixture constructs its exact tuple name");
-    let mut session = SelectedSemanticTermDocumentSession::new(name);
+    let mut session = SemanticTermDocumentSession::new(name);
     loop {
         session = match session.resume() {
-            SelectedSemanticTermDocumentProgress::Pending { session, .. } => session,
-            SelectedSemanticTermDocumentProgress::NeedCapacity {
+            SemanticTermDocumentProgress::Pending { session, .. } => session,
+            SemanticTermDocumentProgress::NeedCapacity {
                 session,
                 request: OwnedTermDocumentCapacityRequest::CursorWork(required),
                 ..
             } => session
                 .reserve_cursor_capacity(required)
                 .unwrap_or_else(|_| panic!("reserve exact resolver-name cursor")),
-            SelectedSemanticTermDocumentProgress::Ready {
+            SemanticTermDocumentProgress::Ready {
                 source, document, ..
             } => {
                 source
@@ -92,10 +92,10 @@ fn via_dest(node: &Node, module: &str, target: &dreamvm_term::Pid) -> NodeDest {
                     .expect("retire projected resolver-name source");
                 return NodeDest::via(atom(module), document);
             }
-            SelectedSemanticTermDocumentProgress::Failed { rejection, .. } => {
+            SemanticTermDocumentProgress::Failed { rejection, .. } => {
                 panic!("project exact resolver name: {rejection:?}");
             }
-            SelectedSemanticTermDocumentProgress::NeedCapacity { request, .. } => {
+            SemanticTermDocumentProgress::NeedCapacity { request, .. } => {
                 panic!("unexpected resolver-name capacity request: {request:?}");
             }
         };
@@ -299,12 +299,12 @@ struct CountedSumReq {
 }
 
 impl Encode for CountedSumReq {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         self.encodes.fetch_add(1, Ordering::SeqCst);
-        (atom("sum_req"), self.a, self.b).encode_selected(context)
+        (atom("sum_req"), self.a, self.b).encode(context)
     }
 }
 

@@ -928,7 +928,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for AsyncCtx {
         &mut self,
         registration: &dreamvm_nif::imports::BeamImportRegistration,
         arguments: A,
-    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
+    ) -> Result<dreamvm_nif::EncodeRecipeTransfer, dreamvm_nif::ImportError> {
         prepare_original_process_arguments(
             &self.host_op_tx,
             Some(&self.mailbox),
@@ -943,7 +943,7 @@ impl dreamvm_nif::imports::AsyncProcessImportHost for AsyncCtx {
     async fn invoke_process_import(
         &mut self,
         registration: &'static dreamvm_nif::imports::BeamImportRegistration,
-        arguments: dreamvm_nif::SelectedEncodeRecipeTransfer,
+        arguments: dreamvm_nif::EncodeRecipeTransfer,
     ) -> Result<OwnedTerm, dreamvm_nif::ImportError> {
         self.apply_arguments(
             process_import_target(registration),

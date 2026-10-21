@@ -26,7 +26,7 @@ use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, GenServer};
 use dreamvm_host_runtime::{ProcessHandle, ProcessSpec, SchedulerRuntime, spawn_gen_server};
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::{Delivery, Request};
-use dreamvm_nif::{Decode, Encode, OwnedTerm, SelectedEncodeSource};
+use dreamvm_nif::{Decode, Encode, EncodeSource, OwnedTerm};
 use dreamvm_sched::Scheduler;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -106,8 +106,8 @@ fn enable_receive_trace(
             "trace_events",
             "enable_receive_trace",
             vec![
-                SelectedEncodeSource::from_owned(target.pid().clone()),
-                SelectedEncodeSource::from_owned(tracer.pid().clone()),
+                EncodeSource::from_owned(target.pid().clone()),
+                EncodeSource::from_owned(tracer.pid().clone()),
             ],
             Duration::from_secs(2),
         )
@@ -128,8 +128,8 @@ fn enable_send_trace(
             "trace_events",
             "enable_send_trace",
             vec![
-                SelectedEncodeSource::from_owned(target.pid().clone()),
-                SelectedEncodeSource::from_owned(tracer.pid().clone()),
+                EncodeSource::from_owned(target.pid().clone()),
+                EncodeSource::from_owned(tracer.pid().clone()),
             ],
             Duration::from_secs(2),
         )

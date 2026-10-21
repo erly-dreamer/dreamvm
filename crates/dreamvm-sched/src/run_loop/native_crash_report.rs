@@ -11,7 +11,7 @@ use std::{
 
 use dreamvm_nif::{
     ConvError, Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
-    SelectedDecodeProgress, SelectedNodeId, SelectedNodeKind, SelectedTermDocument,
+    DecodeProgress, NodeId, NodeKind, TermDocument,
 };
 use dreamvm_resources::{ResidentIntrospectReplyWait, ResidentIntrospectResult};
 use dreamvm_term::{
@@ -115,29 +115,29 @@ enum Link {
 }
 
 impl Decode for Link {
-    type State = (SelectedNodeId, bool);
+    type State = (NodeId, bool);
 
     fn begin_decode(
-        _: &SelectedTermDocument,
-        node: SelectedNodeId,
+        _: &TermDocument,
+        node: NodeId,
     ) -> Result<Self::State, ConvError> {
         Ok((node, false))
     }
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &SelectedTermDocument,
+        document: &TermDocument,
         work_budget: usize,
-    ) -> SelectedDecodeProgress<Self> {
+    ) -> DecodeProgress<Self> {
         if work_budget == 0 || state.1 {
-            return SelectedDecodeProgress::Pending { work_charged: 0 };
+            return DecodeProgress::Pending { work_charged: 0 };
         }
         state.1 = true;
         let value = match document.kind(state.0) {
-            Some(SelectedNodeKind::Pid(pid)) => Self::Process(pid.clone()),
-            Some(SelectedNodeKind::Port(_)) => Self::Port,
+            Some(NodeKind::Pid(pid)) => Self::Process(pid.clone()),
+            Some(NodeKind::Port(_)) => Self::Port,
             _ => {
-                return SelectedDecodeProgress::Failed {
+                return DecodeProgress::Failed {
                     error: ConvError::wrong_type(
                         "process or port link",
                         document.kind_name(state.0),
@@ -146,7 +146,7 @@ impl Decode for Link {
                 };
             }
         };
-        SelectedDecodeProgress::Ready {
+        DecodeProgress::Ready {
             value,
             work_charged: 1,
         }
@@ -188,18 +188,18 @@ enum RpcCheck {
 impl Decode for RpcCheck {
     type State = Option<Self>;
     fn begin_decode(
-        document: &SelectedTermDocument,
-        node: SelectedNodeId,
+        document: &TermDocument,
+        node: NodeId,
     ) -> Result<Self::State, ConvError> {
         let pair = matches!(
             document.kind(node),
-            Some(SelectedNodeKind::Tuple { arity: 2 })
+            Some(NodeKind::Tuple { arity: 2 })
         );
         let badrpc = pair && document
             .child_at(node, 0)
             .and_then(|child| document.kind(child))
             .is_some_and(
-                |kind| matches!(kind, SelectedNodeKind::Atom(atom) if atom.as_str() == "badrpc"),
+                |kind| matches!(kind, NodeKind::Atom(atom) if atom.as_str() == "badrpc"),
             );
         let value = if !badrpc {
             Self::Ordinary
@@ -207,7 +207,7 @@ impl Decode for RpcCheck {
             .child_at(node, 1)
             .and_then(|child| document.kind(child))
             .is_some_and(
-                |kind| matches!(kind, SelectedNodeKind::Atom(atom) if atom.as_str() == "nodedown"),
+                |kind| matches!(kind, NodeKind::Atom(atom) if atom.as_str() == "nodedown"),
             )
         {
             Self::NodeDown
@@ -218,13 +218,13 @@ impl Decode for RpcCheck {
     }
     fn resume_decode(
         state: &mut Self::State,
-        _: &SelectedTermDocument,
+        _: &TermDocument,
         work_budget: usize,
-    ) -> SelectedDecodeProgress<Self> {
+    ) -> DecodeProgress<Self> {
         if work_budget < 3 {
-            return SelectedDecodeProgress::Pending { work_charged: 0 };
+            return DecodeProgress::Pending { work_charged: 0 };
         }
-        SelectedDecodeProgress::Ready {
+        DecodeProgress::Ready {
             value: state.take().expect("one fixed RPC check"),
             work_charged: 3,
         }
@@ -842,7 +842,7 @@ impl crate::process_kernel::ProcessKernel {
             return (false, advanced);
         }
         pending.source.neighbours = std::mem::take(&mut pending.neighbours.reports);
-        let report = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned(pending.source) {
+        let report = match dreamvm_nif::EncodeRecipe::try_from_owned(pending.source) {
             Ok(recipe) => self
                 .prepare_stopped_emulator_report_message(recipe)
                 .ok()
@@ -976,7 +976,7 @@ impl crate::process_kernel::ProcessKernel {
             ),
             Query::Info | Query::Dictionary => {
                 let recipe =
-                    dreamvm_nif::SelectedEncodeRecipe::try_from_owned(QueryKeys(query)).ok()?;
+                    dreamvm_nif::EncodeRecipe::try_from_owned(QueryKeys(query)).ok()?;
                 let (owned, plan) = recipe.into_parts();
                 let source = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
                     self.state().term_domain_lease(),
@@ -1021,16 +1021,16 @@ struct RpcArguments {
 }
 
 impl dreamvm_nif::Encode for RpcArguments {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let item = match self.query {
             Query::Links => context.atom(Atom::known("links"))?,
             Query::TrapExit => context.atom(Atom::known("trap_exit"))?,
-            query => QueryKeys(query).encode_selected(context)?,
+            query => QueryKeys(query).encode(context)?,
         };
-        let target = self.target.encode_selected(context)?;
+        let target = self.target.encode(context)?;
         let nil = context.nil()?;
         let args = context.cons(item, nil)?;
         let args = context.cons(target, args)?;
@@ -1058,7 +1058,7 @@ impl super::Scheduler {
             },
             dreamvm_node_substrate::ProcessApplyArguments::Encoded {
                 arity: 4,
-                source: dreamvm_nif::SelectedEncodeSource::from_owned(RpcArguments {
+                source: dreamvm_nif::EncodeSource::from_owned(RpcArguments {
                     target,
                     query,
                 }),
@@ -1084,9 +1084,9 @@ impl super::Scheduler {
 struct QueryKeys(Query);
 
 impl dreamvm_nif::Encode for QueryKeys {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let keys: &[&str] = if matches!(self.0, Query::Info) {
             &INFO_KEYS

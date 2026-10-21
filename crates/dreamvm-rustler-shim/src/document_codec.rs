@@ -1,8 +1,8 @@
 //! Wire serialization and portable hashing of the retained call document.
 
 use dreamvm_bif_traits::{
-    FragmentBigIntSign, FunKind, NifCallTermDocument as Call, NifLoadTermDocument,
-    NifLoadTermNodeId, NifLoadTermNodeKind as Kind,
+    FragmentBigIntSign, FunKind, NifCallTermDocument as Call, TermDocument, TermNodeId,
+    TermNodeKind as Kind,
 };
 use erly_etf::{BitBinary, EtfFloat, Term as Wire};
 use num_traits::{Signed, ToPrimitive};
@@ -12,7 +12,7 @@ use crate::{Error, NifResult};
 #[derive(Clone, Copy)]
 enum Node<'a> {
     Call(&'a Call),
-    Bounded(&'a std::sync::Arc<NifLoadTermDocument>, NifLoadTermNodeId),
+    Bounded(&'a std::sync::Arc<TermDocument>, TermNodeId),
     Flat(&'a [std::sync::Arc<Call>], usize, &'a Call),
 }
 

@@ -457,7 +457,7 @@ pub(crate) trait SendCapability {
 
 pub(crate) struct SelectedProcessTimeslice<'capability> {
     pub(crate) capability: RefCell<&'capability mut dyn dreamvm_resources::NativeLoadTimeslice>,
-    pub(crate) process: RefCell<&'capability mut dyn dreamvm_bif_traits::NifLoadProcessEnv>,
+    pub(crate) process: RefCell<&'capability mut dyn dreamvm_bif_traits::NifCallProcessEnv>,
 }
 
 pub(crate) struct ResourceCallbackCapabilities<'capability> {

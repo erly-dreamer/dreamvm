@@ -1638,7 +1638,7 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
         .eval_selected_sources_blocking(
             "native_get_state_probe",
             "get_state",
-            vec![dreamvm_nif::SelectedEncodeSource::from_owned(process)],
+            vec![dreamvm_nif::EncodeSource::from_owned(process)],
             Duration::from_secs(2),
         )
         .expect("get_state succeeds");

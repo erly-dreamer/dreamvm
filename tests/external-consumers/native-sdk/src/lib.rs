@@ -14,8 +14,8 @@ use sdk::bif::{
     RegionSetListVisit, TermRefListItem, bif,
 };
 use sdk::codec::{
-    BeamException, BuiltTerm, ConvError, RegionSetTermBuildRejection, SelectedDecodeProgress,
-    SelectedEncodeContext, SelectedNodeId, SelectedTermDocument,
+    BeamException, BuiltTerm, ConvError, DecodeProgress, EncodeContext, NodeId,
+    RegionSetTermBuildRejection, TermDocument,
 };
 use sdk::embed::{
     AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamBootErrorNodeExt,
@@ -485,14 +485,14 @@ pub struct RawAdd {
 pub struct ManualPong(pub Pong);
 
 impl Encode for ManualPong {
-    fn selected_owned_role_count(&self) -> usize {
-        self.0.selected_owned_role_count()
+    fn owned_role_count(&self) -> usize {
+        self.0.owned_role_count()
     }
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.0.encode_selected(context)
+        self.0.encode(context)
     }
 }
 
@@ -513,14 +513,14 @@ pub struct DecodeAs<T, R> {
     reply: std::marker::PhantomData<fn() -> R>,
 }
 impl<T: Encode, R> Encode for DecodeAs<T, R> {
-    fn selected_owned_role_count(&self) -> usize {
-        self.value.selected_owned_role_count()
+    fn owned_role_count(&self) -> usize {
+        self.value.owned_role_count()
     }
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        RoundTrip { value: &self.value }.encode_selected(context)
+        RoundTrip { value: &self.value }.encode(context)
     }
 }
 impl<T: Encode, R: Encode + Decode> Request for DecodeAs<T, R> {
@@ -594,49 +594,44 @@ pub struct Envelope<T> {
 pub struct WireMarker<T>(std::marker::PhantomData<fn() -> T>);
 
 impl<T> Encode for WireMarker<T> {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        ().encode_selected(context)
+        ().encode(context)
     }
 }
 
 impl<T> Decode for WireMarker<T> {
     type State = <() as Decode>::State;
-    fn begin_decode(
-        document: &SelectedTermDocument,
-        node: SelectedNodeId,
-    ) -> Result<Self::State, ConvError> {
+    fn begin_decode(document: &TermDocument, node: NodeId) -> Result<Self::State, ConvError> {
         <()>::begin_decode(document, node)
     }
     fn resume_decode(
         state: &mut Self::State,
-        document: &SelectedTermDocument,
+        document: &TermDocument,
         work_budget: usize,
-    ) -> SelectedDecodeProgress<Self> {
+    ) -> DecodeProgress<Self> {
         match <()>::resume_decode(state, document, work_budget) {
-            SelectedDecodeProgress::Pending { work_charged } => {
-                SelectedDecodeProgress::Pending { work_charged }
-            }
-            SelectedDecodeProgress::NeedCapacity {
+            DecodeProgress::Pending { work_charged } => DecodeProgress::Pending { work_charged },
+            DecodeProgress::NeedCapacity {
                 work_charged,
                 additional,
-            } => SelectedDecodeProgress::NeedCapacity {
+            } => DecodeProgress::NeedCapacity {
                 work_charged,
                 additional,
             },
-            SelectedDecodeProgress::Ready {
+            DecodeProgress::Ready {
                 value: (),
                 work_charged,
-            } => SelectedDecodeProgress::Ready {
+            } => DecodeProgress::Ready {
                 value: Self(std::marker::PhantomData),
                 work_charged,
             },
-            SelectedDecodeProgress::Failed {
+            DecodeProgress::Failed {
                 error,
                 work_charged,
-            } => SelectedDecodeProgress::Failed {
+            } => DecodeProgress::Failed {
                 error,
                 work_charged,
             },
@@ -710,11 +705,11 @@ pub mod beam {
 pub struct BorrowedImportValue<'a>(pub &'a std::rc::Rc<i64>);
 
 impl Encode for BorrowedImportValue<'_> {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.0.as_ref().encode_selected(context)
+        self.0.as_ref().encode(context)
     }
 }
 
@@ -757,12 +752,12 @@ struct BorrowedServiceRequest<'a> {
     local: std::rc::Rc<()>,
 }
 impl Encode for BorrowedServiceRequest<'_> {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut sdk::codec::SelectedEncodeContext<'build, '_>,
+        context: &mut sdk::codec::EncodeContext<'build, '_>,
     ) -> Result<sdk::codec::BuiltTerm<'build>, sdk::codec::RegionSetTermBuildRejection> {
         assert_eq!(std::rc::Rc::strong_count(&self.local), 1);
-        (atom("inspect"), self.values).encode_selected(context)
+        (atom("inspect"), self.values).encode(context)
     }
 }
 impl Request for BorrowedServiceRequest<'_> {

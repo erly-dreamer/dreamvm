@@ -917,9 +917,9 @@ fn external_scope_native_only_retires_each_unavailable_call_source() {
         panic_drop: bool,
     }
     impl Encode for Source<'_> {
-        fn encode_selected<'build>(
+        fn encode<'build>(
             &self,
-            _: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+            _: &mut dreamvm_nif::EncodeContext<'build, '_>,
         ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
         {
             panic!("native-only unavailable calls never encode");

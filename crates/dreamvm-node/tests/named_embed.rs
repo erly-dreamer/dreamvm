@@ -707,7 +707,7 @@ mod foreign_crash_reports {
         let report = vm.node().eval_selected_sources_blocking(
             "convergence_hosted_application",
             function,
-            vec![dreamvm_nif::SelectedEncodeSource::from_owned(
+            vec![dreamvm_nif::EncodeSource::from_owned(
                 Atom::from_utf8(peer_name.as_bytes()).unwrap(),
             )],
             Duration::from_secs(20),

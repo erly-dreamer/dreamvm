@@ -6126,19 +6126,10 @@ fn encoded_apply_validates_proper_list_arity_in_original_heap() {
         )
         .unwrap();
     for (arity, source) in [
-        (
-            2,
-            dreamvm_nif::SelectedEncodeSource::from_owned(vec![11_i64]),
-        ),
-        (
-            1,
-            dreamvm_nif::SelectedEncodeSource::from_owned(vec![11_i64, 22]),
-        ),
-        (1, dreamvm_nif::SelectedEncodeSource::from_owned(11_i64)),
-        (
-            2,
-            dreamvm_nif::SelectedEncodeSource::from_owned((11_i64, 22_i64)),
-        ),
+        (2, dreamvm_nif::EncodeSource::from_owned(vec![11_i64])),
+        (1, dreamvm_nif::EncodeSource::from_owned(vec![11_i64, 22])),
+        (1, dreamvm_nif::EncodeSource::from_owned(11_i64)),
+        (2, dreamvm_nif::EncodeSource::from_owned((11_i64, 22_i64))),
     ] {
         assert!(matches!(
             kernel.prepare_process_encoded_apply_interp(&pid, arity, source, None),
@@ -6157,7 +6148,7 @@ fn encoded_apply_validates_proper_list_arity_in_original_heap() {
             .prepare_process_encoded_apply_interp(
                 &pid,
                 2,
-                dreamvm_nif::SelectedEncodeSource::from_owned(vec![11_i64, 22]),
+                dreamvm_nif::EncodeSource::from_owned(vec![11_i64, 22]),
                 bridge.clone(),
             )
             .unwrap();
@@ -6193,7 +6184,7 @@ fn encoded_apply_validates_proper_list_arity_in_original_heap() {
             .prepare_process_encoded_apply_interp(
                 &pid,
                 0,
-                dreamvm_nif::SelectedEncodeSource::from_owned(Vec::<i64>::new()),
+                dreamvm_nif::EncodeSource::from_owned(Vec::<i64>::new()),
                 None,
             )
             .is_ok()
@@ -6219,7 +6210,7 @@ fn prepared_apply_validates_original_heap_list_arity_and_retains_owner() {
         (0, vec![], true),
         (2, vec![11_i64, 22], true),
     ] {
-        let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
+        let recipe = dreamvm_nif::EncodeRecipe::try_from_borrowed_in(
             &values,
             kernel.state.identity_domain(),
         )
@@ -6236,7 +6227,7 @@ fn prepared_apply_validates_original_heap_list_arity_and_retains_owner() {
         }
         assert!(kernel.host_attachments.contains(&pid));
     }
-    let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
+    let recipe = dreamvm_nif::EncodeRecipe::try_from_borrowed_in(
         &(11_i64, 22_i64),
         kernel.state.identity_domain(),
     )
@@ -6269,12 +6260,12 @@ fn encoded_apply_retires_source_and_formed_recipe_independently() {
         drops: Arc<AtomicUsize>,
     }
     impl dreamvm_nif::Encode for Source {
-        fn encode_selected<'build>(
+        fn encode<'build>(
             &self,
-            context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+            context: &mut dreamvm_nif::EncodeContext<'build, '_>,
         ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
         {
-            dreamvm_nif::Encode::encode_selected(&self.resource, context)
+            dreamvm_nif::Encode::encode(&self.resource, context)
         }
     }
     impl Drop for Source {
@@ -6294,7 +6285,7 @@ fn encoded_apply_retires_source_and_formed_recipe_independently() {
     let source_drops = Arc::new(AtomicUsize::new(0));
     let resource_drops = Arc::new(AtomicUsize::new(0));
     let dropped_while_panicking = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let source = dreamvm_nif::SelectedEncodeSource::from_owned(Source {
+    let source = dreamvm_nif::EncodeSource::from_owned(Source {
         resource: dreamvm_nif::Resource::new_unregistered(FormedResource {
             drops: Arc::clone(&resource_drops),
             dropped_while_panicking: Arc::clone(&dropped_while_panicking),
@@ -10708,7 +10699,7 @@ fn local_name_on_node_call_resolves_in_the_native_process_kernel() {
         name,
         erly_symbols::NodeName::parse(kernel.local_node().as_str()).unwrap(),
     );
-    let request = dreamvm_nif::SelectedEncodeRecipe::try_from_owned(1_i64)
+    let request = dreamvm_nif::EncodeRecipe::try_from_owned(1_i64)
         .unwrap_or_else(|_| panic!("the call request encodes its scalar"));
     let park = kernel.start_fiber_gen_call(&caller, destination, request, None);
     assert!(
@@ -10730,7 +10721,7 @@ fn remote_name_on_node_is_unroutable_in_the_native_process_kernel() {
         erly_symbols::Atom::known("worker"),
         erly_symbols::NodeName::parse("peer@host").unwrap(),
     );
-    let request = dreamvm_nif::SelectedEncodeRecipe::try_from_owned(1_i64)
+    let request = dreamvm_nif::EncodeRecipe::try_from_owned(1_i64)
         .unwrap_or_else(|_| panic!("the call request encodes its scalar"));
     assert!(matches!(
         kernel.start_fiber_gen_call(&caller, destination, request, None),

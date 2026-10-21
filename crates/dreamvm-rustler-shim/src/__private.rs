@@ -30,7 +30,7 @@ pub mod bif_traits {
         ReductionChargeOwner, bif_cost_arg_len,
     };
     pub use dreamvm_bif_traits::{
-        NifCallTermDocument, NifLoadProcessEnv, NifLoadTermDocument, NifResourceCallbackEnv,
+        NifCallProcessEnv, NifCallTermDocument, NifResourceCallbackEnv, TermDocument,
     };
 
     /// Scheduler marker installed around Rustler-authored calls.
@@ -287,8 +287,8 @@ pub fn run_selected_init_callback(
     transaction: &mut dreamvm_resources::NativeResourceTransaction,
     resource_domain: &std::sync::Arc<dreamvm_resources::NativeResourceDomain>,
     timeslice: &mut dyn dreamvm_resources::NativeLoadTimeslice,
-    process: &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
-    load_info: dreamvm_bif_traits::NifLoadTermDocument,
+    process: &mut dyn dreamvm_bif_traits::NifCallProcessEnv,
+    load_info: dreamvm_bif_traits::TermDocument,
     callback: impl for<'call> FnOnce(super::Env<'call>, super::Term<'call>) -> bool,
 ) -> bool {
     let timeslice = super::SelectedProcessTimeslice {
@@ -401,7 +401,7 @@ pub fn stage_selected_nif_call<'call>(
 /// run once even when destination installation later needs capacity.
 #[doc(hidden)]
 pub fn with_selected_nif_call(
-    process: &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
+    process: &mut dyn dreamvm_bif_traits::NifCallProcessEnv,
     timeslice: &mut dyn dreamvm_resources::NativeLoadTimeslice,
     args: &[std::sync::Arc<super::SelectedCallTerm>],
     body: impl for<'call> FnOnce(super::Env<'call>, &[super::Term<'call>]) -> NifReturned<'call>,

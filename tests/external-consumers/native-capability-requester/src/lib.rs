@@ -1044,12 +1044,12 @@ mod tests {
     }
     struct FaultyImportSource(Arc<AtomicUsize>);
     impl Encode for FaultyImportSource {
-        fn encode_selected<'build>(
+        fn encode<'build>(
             &self,
-            context: &mut sdk::codec::SelectedEncodeContext<'build, '_>,
+            context: &mut sdk::codec::EncodeContext<'build, '_>,
         ) -> Result<sdk::codec::BuiltTerm<'build>, sdk::codec::RegionSetTermBuildRejection>
         {
-            Encode::encode_selected(&7_u64, context)
+            Encode::encode(&7_u64, context)
         }
     }
     impl Drop for FaultyImportSource {

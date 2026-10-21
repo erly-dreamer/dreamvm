@@ -312,9 +312,9 @@ reasons into the gather channel. Arrival order never changes input order, and
 neither terminal is cloned or reconstructed through the legacy term family.
 
 `NodeDest::global` and `NodeDest::via` accept a
-completed `SelectedSemanticTermDocument`; an `Atom` converts directly for the
+completed `SemanticTermDocument`; an `Atom` converts directly for the
 common registry-name case. An open-ended selected `OwnedTerm` must first pass
-through `SelectedSemanticTermDocumentSession`, whose bounded projection keeps
+through `SemanticTermDocumentSession`, whose bounded projection keeps
 the exact owner on pending, capacity, and failure outcomes. This deliberate
 pre-1.0 contract avoids a second raw or resident term
 authority.

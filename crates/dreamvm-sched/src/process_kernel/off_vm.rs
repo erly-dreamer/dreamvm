@@ -117,7 +117,7 @@ pub(crate) struct PendingSelectedOffVmEval {
     alias: DreamRef,
     module: erly_symbols::Atom,
     function: erly_symbols::Atom,
-    remaining: Vec<dreamvm_nif::SelectedEncodeSource>,
+    remaining: Vec<dreamvm_nif::EncodeSource>,
     current: Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>,
     arguments: Vec<OwnedTerm>,
     undef_stacktrace: Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>,
@@ -364,7 +364,7 @@ impl ProcessKernel {
         alias: DreamRef,
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
-        mut arguments: Vec<dreamvm_nif::SelectedEncodeSource>,
+        mut arguments: Vec<dreamvm_nif::EncodeSource>,
     ) {
         if alias.local_parts(self.state().identity_domain()).is_none()
             || self.pending_selected_off_vm_eval.is_some()
@@ -756,7 +756,7 @@ impl ProcessKernel {
                 };
                 // The first build has released its lease. Seal the enclosing
                 // result separately and retain the exact payload on refusal.
-                match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
+                match dreamvm_nif::EncodeRecipe::try_from_owned((
                     erly_symbols::Atom::known("timeout"),
                     timer_ref,
                     message,
@@ -771,7 +771,7 @@ impl ProcessKernel {
                         }
                     }
                     Err(failure) => {
-                        let dreamvm_nif::SelectedEncodeFailure {
+                        let dreamvm_nif::EncodeFailure {
                             source: (_, _, message),
                             owned_roles,
                             rejection,
@@ -783,8 +783,8 @@ impl ProcessKernel {
                         }
                         if matches!(
                             rejection,
-                            dreamvm_nif::SelectedEncodeRejection::Storage
-                                | dreamvm_nif::SelectedEncodeRejection::Plan(
+                            dreamvm_nif::EncodeRejection::Storage
+                                | dreamvm_nif::EncodeRejection::Plan(
                                     RegionSetTermBuildRejection::Allocation
                                         | RegionSetTermBuildRejection::Capacity
                                 )

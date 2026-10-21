@@ -9,9 +9,9 @@ struct Source {
     retired: Arc<Vec<AtomicUsize>>,
 }
 impl dreamvm_nif::Encode for Source {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        _: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        _: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         panic!("ingress transports the original source; this component does not run its encoder")
     }

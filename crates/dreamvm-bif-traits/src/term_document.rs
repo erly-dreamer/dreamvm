@@ -1,6 +1,6 @@
-//! Canonical source-free semantic terms for Rustler module-load callbacks.
+//! Canonical source-free semantic terms for NIF call documents.
 
-pub use dreamvm_term::{FragmentBigIntSign, FunKind, OwnedTermFunHeader as NifLoadFunHeader};
+pub use dreamvm_term::{FragmentBigIntSign, FunKind, OwnedTermFunHeader as TermFunHeader};
 use dreamvm_term::{MagicPayload, NativeResourceBinaryLease, Pid, Port, Ref, RetainedBinaryRange};
 use dreamvm_term::{
     OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
@@ -33,17 +33,17 @@ enum OpenFrameKind {
 
 #[derive(Debug)]
 struct OpenFrame {
-    node: NifLoadTermNodeId,
+    node: TermNodeId,
     kind: OpenFrameKind,
     observed_children: usize,
     scalar_start: usize,
 }
 
 #[derive(Debug, Default)]
-struct NifLoadTermDocumentBuilder {
-    nodes: Vec<NifLoadTermNode>,
+struct TermDocumentBuilder {
+    nodes: Vec<TermNode>,
     frames: Vec<OpenFrame>,
-    root: Option<NifLoadTermNodeId>,
+    root: Option<TermNodeId>,
     limbs: Vec<u64>,
     bytes: Vec<u8>,
     native_field_names: Vec<Atom>,
@@ -52,7 +52,7 @@ struct NifLoadTermDocumentBuilder {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct NativeRecordAtomIndices {
-    node: NifLoadTermNodeId,
+    node: TermNodeId,
     fields: Vec<u32>,
     values: Vec<u32>,
 }
@@ -60,8 +60,8 @@ struct NativeRecordAtomIndices {
 /// Structural failure while consuming one bounded semantic event stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
-pub enum NifLoadTermDocumentRejection {
-    /// An opaque native resource has no portable load-document representation.
+pub enum TermDocumentRejection {
+    /// An opaque native resource has no portable term-document representation.
     Resource,
     /// More than one top-level value was emitted.
     MultipleRoots,
@@ -75,41 +75,35 @@ pub enum NifLoadTermDocumentRejection {
     Storage,
 }
 
-impl NifLoadTermDocumentBuilder {
-    fn reserve_for_budget(
-        &mut self,
-        work_budget: usize,
-    ) -> Result<(), NifLoadTermDocumentRejection> {
+impl TermDocumentBuilder {
+    fn reserve_for_budget(&mut self, work_budget: usize) -> Result<(), TermDocumentRejection> {
         let byte_budget = work_budget
             .checked_mul(8)
-            .ok_or(NifLoadTermDocumentRejection::Storage)?;
+            .ok_or(TermDocumentRejection::Storage)?;
         self.nodes
             .try_reserve(work_budget)
-            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+            .map_err(|_| TermDocumentRejection::Storage)?;
         self.frames
             .try_reserve(work_budget)
-            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+            .map_err(|_| TermDocumentRejection::Storage)?;
         self.limbs
             .try_reserve(work_budget)
-            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+            .map_err(|_| TermDocumentRejection::Storage)?;
         self.bytes
             .try_reserve(byte_budget)
-            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+            .map_err(|_| TermDocumentRejection::Storage)?;
         self.native_field_names
             .try_reserve(work_budget)
-            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+            .map_err(|_| TermDocumentRejection::Storage)?;
         self.native_record_atom_indices
             .try_reserve(work_budget)
-            .map_err(|_| NifLoadTermDocumentRejection::Storage)
+            .map_err(|_| TermDocumentRejection::Storage)
     }
 
-    fn push_node(
-        &mut self,
-        kind: NifLoadTermNodeKind,
-    ) -> Result<NifLoadTermNodeId, NifLoadTermDocumentRejection> {
+    fn push_node(&mut self, kind: TermNodeKind) -> Result<TermNodeId, TermDocumentRejection> {
         let parent = self.frames.last().map(|frame| frame.node);
-        let node = NifLoadTermNodeId(self.nodes.len());
-        self.nodes.push(NifLoadTermNode {
+        let node = TermNodeId(self.nodes.len());
+        self.nodes.push(TermNode {
             kind,
             parent,
             first_child: None,
@@ -129,16 +123,16 @@ impl NifLoadTermDocumentBuilder {
                 .expect("a parent node has one open frame")
                 .observed_children += 1;
         } else if self.root.replace(node).is_some() {
-            return Err(NifLoadTermDocumentRejection::MultipleRoots);
+            return Err(TermDocumentRejection::MultipleRoots);
         }
         Ok(node)
     }
 
     fn begin(
         &mut self,
-        kind: NifLoadTermNodeKind,
+        kind: TermNodeKind,
         frame: OpenFrameKind,
-    ) -> Result<(), NifLoadTermDocumentRejection> {
+    ) -> Result<(), TermDocumentRejection> {
         let node = self.push_node(kind)?;
         let scalar_start = match frame {
             OpenFrameKind::BigInt { .. } => self.limbs.len(),
@@ -155,16 +149,16 @@ impl NifLoadTermDocumentBuilder {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<NifLoadTermDocument, NifLoadTermDocumentRejection> {
+    fn finish(mut self) -> Result<TermDocument, TermDocumentRejection> {
         if !self.frames.is_empty() {
-            return Err(NifLoadTermDocumentRejection::Unbalanced);
+            return Err(TermDocumentRejection::Unbalanced);
         }
-        let root = self.root.ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+        let root = self.root.ok_or(TermDocumentRejection::Unbalanced)?;
         self.nodes.shrink_to_fit();
         self.limbs.shrink_to_fit();
         self.bytes.shrink_to_fit();
         self.native_field_names.shrink_to_fit();
-        let mut document = NifLoadTermDocument::from_bounded_visit(NifLoadTermDocumentParts {
+        let mut document = TermDocument::from_bounded_visit(TermDocumentParts {
             nodes: self.nodes,
             root,
             limbs: self.limbs,
@@ -176,41 +170,41 @@ impl NifLoadTermDocumentBuilder {
     }
 }
 
-impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
-    type Error = NifLoadTermDocumentRejection;
+impl OwnedTermBoundedVisitor for TermDocumentBuilder {
+    type Error = TermDocumentRejection;
 
     fn wants_retained_binary(&self) -> bool {
         true
     }
 
     fn retain_binary(&mut self, range: RetainedBinaryRange) -> Result<bool, Self::Error> {
-        self.push_node(NifLoadTermNodeKind::RetainedBinary(range))?;
+        self.push_node(TermNodeKind::RetainedBinary(range))?;
         Ok(true)
     }
 
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
         match event {
             OwnedTermBoundedVisitEvent::Resource => {
-                return Err(NifLoadTermDocumentRejection::Resource);
+                return Err(TermDocumentRejection::Resource);
             }
             OwnedTermBoundedVisitEvent::Small(value) => {
-                self.push_node(NifLoadTermNodeKind::Small(value))?;
+                self.push_node(TermNodeKind::Small(value))?;
             }
             OwnedTermBoundedVisitEvent::Atom(atom) => {
-                self.push_node(NifLoadTermNodeKind::Atom(atom))?;
+                self.push_node(TermNodeKind::Atom(atom))?;
             }
             OwnedTermBoundedVisitEvent::Nil => {
-                self.push_node(NifLoadTermNodeKind::Nil)?;
+                self.push_node(TermNodeKind::Nil)?;
             }
             OwnedTermBoundedVisitEvent::Float(value) => {
-                self.push_node(NifLoadTermNodeKind::Float(value.to_bits()))?;
+                self.push_node(TermNodeKind::Float(value.to_bits()))?;
             }
             OwnedTermBoundedVisitEvent::BeginBigInt { sign, limb_count } => {
                 let start = self.limbs.len();
                 self.begin(
-                    NifLoadTermNodeKind::BigInt {
+                    TermNodeKind::BigInt {
                         sign,
-                        limbs: NifLoadTermRange::new(start, start),
+                        limbs: TermRange::new(start, start),
                     },
                     OpenFrameKind::BigInt {
                         expected_limbs: limb_count,
@@ -219,45 +213,41 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
             }
             OwnedTermBoundedVisitEvent::BigIntLimb(limb) => {
                 let Some(frame) = self.frames.last() else {
-                    return Err(NifLoadTermDocumentRejection::Unbalanced);
+                    return Err(TermDocumentRejection::Unbalanced);
                 };
                 if !matches!(frame.kind, OpenFrameKind::BigInt { .. }) {
-                    return Err(NifLoadTermDocumentRejection::Unbalanced);
+                    return Err(TermDocumentRejection::Unbalanced);
                 }
                 self.limbs.push(limb);
             }
             OwnedTermBoundedVisitEvent::EndBigInt => {
-                let frame = self
-                    .frames
-                    .pop()
-                    .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                let frame = self.frames.pop().ok_or(TermDocumentRejection::Unbalanced)?;
                 let OpenFrameKind::BigInt { expected_limbs } = frame.kind else {
-                    return Err(NifLoadTermDocumentRejection::Unbalanced);
+                    return Err(TermDocumentRejection::Unbalanced);
                 };
                 let end = self.limbs.len();
                 if end.saturating_sub(frame.scalar_start) != expected_limbs {
-                    return Err(NifLoadTermDocumentRejection::ChildArity);
+                    return Err(TermDocumentRejection::ChildArity);
                 }
-                let NifLoadTermNodeKind::BigInt { limbs, .. } = &mut self.nodes[frame.node.0].kind
-                else {
-                    return Err(NifLoadTermDocumentRejection::Unbalanced);
+                let TermNodeKind::BigInt { limbs, .. } = &mut self.nodes[frame.node.0].kind else {
+                    return Err(TermDocumentRejection::Unbalanced);
                 };
-                *limbs = NifLoadTermRange::new(frame.scalar_start, end);
+                *limbs = TermRange::new(frame.scalar_start, end);
             }
             OwnedTermBoundedVisitEvent::Reference(value) => {
-                self.push_node(NifLoadTermNodeKind::Reference(value))?;
+                self.push_node(TermNodeKind::Reference(value))?;
             }
             OwnedTermBoundedVisitEvent::Port(value) => {
-                self.push_node(NifLoadTermNodeKind::Port(value))?;
+                self.push_node(TermNodeKind::Port(value))?;
             }
             OwnedTermBoundedVisitEvent::Pid(value) => {
-                self.push_node(NifLoadTermNodeKind::Pid(value))?;
+                self.push_node(TermNodeKind::Pid(value))?;
             }
             OwnedTermBoundedVisitEvent::BeginBinary { bit_len, .. } => {
                 let start = self.bytes.len();
                 self.begin(
-                    NifLoadTermNodeKind::Binary {
-                        bytes: NifLoadTermRange::new(start, start),
+                    TermNodeKind::Binary {
+                        bytes: TermRange::new(start, start),
                         bit_len,
                     },
                     OpenFrameKind::Binary { bit_len },
@@ -265,59 +255,55 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
             }
             OwnedTermBoundedVisitEvent::BinaryChunk { bits, width } => {
                 let Some(frame) = self.frames.last() else {
-                    return Err(NifLoadTermDocumentRejection::Unbalanced);
+                    return Err(TermDocumentRejection::Unbalanced);
                 };
                 if !matches!(frame.kind, OpenFrameKind::Binary { .. }) || width == 0 || width > 64 {
-                    return Err(NifLoadTermDocumentRejection::Unbalanced);
+                    return Err(TermDocumentRejection::Unbalanced);
                 }
                 let byte_count = usize::from(width).div_ceil(8);
                 self.bytes
                     .extend_from_slice(&bits.to_be_bytes()[..byte_count]);
             }
             OwnedTermBoundedVisitEvent::EndBinary => {
-                let frame = self
-                    .frames
-                    .pop()
-                    .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                let frame = self.frames.pop().ok_or(TermDocumentRejection::Unbalanced)?;
                 let OpenFrameKind::Binary { bit_len } = frame.kind else {
-                    return Err(NifLoadTermDocumentRejection::Unbalanced);
+                    return Err(TermDocumentRejection::Unbalanced);
                 };
                 let byte_count = usize::try_from(bit_len.div_ceil(8))
-                    .map_err(|_| NifLoadTermDocumentRejection::BinaryLength)?;
+                    .map_err(|_| TermDocumentRejection::BinaryLength)?;
                 let end = self.bytes.len();
                 if end.saturating_sub(frame.scalar_start) != byte_count {
-                    return Err(NifLoadTermDocumentRejection::BinaryLength);
+                    return Err(TermDocumentRejection::BinaryLength);
                 }
-                let NifLoadTermNodeKind::Binary { bytes, .. } = &mut self.nodes[frame.node.0].kind
-                else {
-                    return Err(NifLoadTermDocumentRejection::Unbalanced);
+                let TermNodeKind::Binary { bytes, .. } = &mut self.nodes[frame.node.0].kind else {
+                    return Err(TermDocumentRejection::Unbalanced);
                 };
-                *bytes = NifLoadTermRange::new(frame.scalar_start, end);
+                *bytes = TermRange::new(frame.scalar_start, end);
             }
             OwnedTermBoundedVisitEvent::BeginTuple { arity } => self.begin(
-                NifLoadTermNodeKind::Tuple { arity },
+                TermNodeKind::Tuple { arity },
                 OpenFrameKind::Compound {
                     expected_children: arity,
                 },
             )?,
             OwnedTermBoundedVisitEvent::BeginCons => self.begin(
-                NifLoadTermNodeKind::Cons,
+                TermNodeKind::Cons,
                 OpenFrameKind::Compound {
                     expected_children: 2,
                 },
             )?,
             OwnedTermBoundedVisitEvent::BeginMap { pair_count } => self.begin(
-                NifLoadTermNodeKind::Map { pair_count },
+                TermNodeKind::Map { pair_count },
                 OpenFrameKind::Compound {
                     expected_children: pair_count
                         .checked_mul(2)
-                        .ok_or(NifLoadTermDocumentRejection::ChildArity)?,
+                        .ok_or(TermDocumentRejection::ChildArity)?,
                 },
             )?,
             OwnedTermBoundedVisitEvent::BeginFun(header) => {
                 let expected_children = header.env_len;
                 self.begin(
-                    NifLoadTermNodeKind::Fun(header),
+                    TermNodeKind::Fun(header),
                     OpenFrameKind::Compound { expected_children },
                 )?;
             }
@@ -332,16 +318,16 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                 let mut values = Vec::new();
                 fields
                     .try_reserve_exact(field_count)
-                    .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+                    .map_err(|_| TermDocumentRejection::Storage)?;
                 values
                     .try_reserve_exact(field_count)
-                    .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+                    .map_err(|_| TermDocumentRejection::Storage)?;
                 self.begin(
-                    NifLoadTermNodeKind::NativeRecord {
+                    TermNodeKind::NativeRecord {
                         module,
                         name,
                         is_exported,
-                        field_names: NifLoadTermRange::new(start, start),
+                        field_names: TermRange::new(start, start),
                     },
                     OpenFrameKind::NativeRecord {
                         expected_field_names: field_count,
@@ -353,7 +339,7 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                         node: self
                             .frames
                             .last()
-                            .ok_or(NifLoadTermDocumentRejection::Unbalanced)?
+                            .ok_or(TermDocumentRejection::Unbalanced)?
                             .node,
                         fields,
                         values,
@@ -364,10 +350,10 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                 atom_table_index,
             } => {
                 let Some(frame) = self.frames.last() else {
-                    return Err(NifLoadTermDocumentRejection::Unbalanced);
+                    return Err(TermDocumentRejection::Unbalanced);
                 };
                 if !matches!(frame.kind, OpenFrameKind::NativeRecord { .. }) {
-                    return Err(NifLoadTermDocumentRejection::Unbalanced);
+                    return Err(TermDocumentRejection::Unbalanced);
                 }
                 self.native_field_names.push(atom);
                 let indices = self
@@ -375,9 +361,9 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                     .iter_mut()
                     .rev()
                     .find(|indices| indices.node == frame.node)
-                    .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                    .ok_or(TermDocumentRejection::Unbalanced)?;
                 if indices.fields.len() == indices.fields.capacity() {
-                    return Err(NifLoadTermDocumentRejection::ChildArity);
+                    return Err(TermDocumentRejection::ChildArity);
                 }
                 indices.fields.push(atom_table_index);
             }
@@ -385,23 +371,20 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                 let frame = self
                     .frames
                     .last()
-                    .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                    .ok_or(TermDocumentRejection::Unbalanced)?;
                 let indices = self
                     .native_record_atom_indices
                     .iter_mut()
                     .rev()
                     .find(|indices| indices.node == frame.node)
-                    .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                    .ok_or(TermDocumentRejection::Unbalanced)?;
                 if indices.values.len() == indices.values.capacity() {
-                    return Err(NifLoadTermDocumentRejection::ChildArity);
+                    return Err(TermDocumentRejection::ChildArity);
                 }
                 indices.values.push(atom_table_index);
             }
             OwnedTermBoundedVisitEvent::End => {
-                let frame = self
-                    .frames
-                    .pop()
-                    .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                let frame = self.frames.pop().ok_or(TermDocumentRejection::Unbalanced)?;
                 let expected_children = match frame.kind {
                     OpenFrameKind::Compound { expected_children } => expected_children,
                     OpenFrameKind::NativeRecord {
@@ -411,12 +394,12 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                         let end = frame
                             .scalar_start
                             .checked_add(expected_field_names)
-                            .ok_or(NifLoadTermDocumentRejection::Storage)?;
+                            .ok_or(TermDocumentRejection::Storage)?;
                         let indices = self
                             .native_record_atom_indices
                             .iter_mut()
                             .find(|indices| indices.node == frame.node)
-                            .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                            .ok_or(TermDocumentRejection::Unbalanced)?;
                         // Ordinary cursors emit definition-order children
                         // without value announcements. Their field indices
                         // already describe those children exactly.
@@ -427,7 +410,7 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                             || indices.fields.len() != expected_field_names
                             || indices.values.len() != expected_children
                         {
-                            return Err(NifLoadTermDocumentRejection::ChildArity);
+                            return Err(TermDocumentRejection::ChildArity);
                         }
                         // The source visitor emits values by VM atom index.
                         // Canonical document children follow field definition
@@ -436,24 +419,24 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                         let mut ordered = Vec::new();
                         emitted
                             .try_reserve_exact(expected_children)
-                            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+                            .map_err(|_| TermDocumentRejection::Storage)?;
                         ordered
                             .try_reserve_exact(expected_children)
-                            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+                            .map_err(|_| TermDocumentRejection::Storage)?;
                         let mut child = self.nodes[frame.node.0].first_child;
                         while let Some(node) = child {
                             emitted.push(node);
                             child = self.nodes[node.0].next_sibling;
                         }
                         if emitted.len() != expected_children {
-                            return Err(NifLoadTermDocumentRejection::ChildArity);
+                            return Err(TermDocumentRejection::ChildArity);
                         }
                         for field in &indices.fields {
                             let ordinal = indices
                                 .values
                                 .iter()
                                 .position(|value| value == field)
-                                .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                                .ok_or(TermDocumentRejection::Unbalanced)?;
                             ordered.push(emitted[ordinal]);
                         }
                         for (ordinal, node) in ordered.iter().enumerate() {
@@ -462,20 +445,20 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                         self.nodes[frame.node.0].first_child = ordered.first().copied();
                         self.nodes[frame.node.0].last_child = ordered.last().copied();
                         indices.values.copy_from_slice(&indices.fields);
-                        let NifLoadTermNodeKind::NativeRecord { field_names, .. } =
+                        let TermNodeKind::NativeRecord { field_names, .. } =
                             &mut self.nodes[frame.node.0].kind
                         else {
-                            return Err(NifLoadTermDocumentRejection::Unbalanced);
+                            return Err(TermDocumentRejection::Unbalanced);
                         };
-                        *field_names = NifLoadTermRange::new(frame.scalar_start, end);
+                        *field_names = TermRange::new(frame.scalar_start, end);
                         expected_children
                     }
                     OpenFrameKind::BigInt { .. } | OpenFrameKind::Binary { .. } => {
-                        return Err(NifLoadTermDocumentRejection::Unbalanced);
+                        return Err(TermDocumentRejection::Unbalanced);
                     }
                 };
                 if frame.observed_children != expected_children {
-                    return Err(NifLoadTermDocumentRejection::ChildArity);
+                    return Err(TermDocumentRejection::ChildArity);
                 }
             }
         }
@@ -483,20 +466,23 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
     }
 }
 
-/// One stable node identity in a [`NifLoadTermDocument`].
+/// One stable node identity in a [`TermDocument`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NifLoadTermNodeId(pub usize);
+pub struct TermNodeId(pub usize);
+
+/// Synonym for [`TermNodeId`].
+pub type TermNodeIndex = TermNodeId;
 
 /// One checked half-open range into document-owned scalar storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NifLoadTermRange {
+pub struct TermRange {
     /// Inclusive start index.
     pub start: usize,
     /// Exclusive end index.
     pub end: usize,
 }
 
-impl NifLoadTermRange {
+impl TermRange {
     /// Construct one half-open range.
     #[must_use]
     pub const fn new(start: usize, end: usize) -> Self {
@@ -510,7 +496,7 @@ impl NifLoadTermRange {
 
 /// Scalar or compound family retained in a source-free semantic document.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NifLoadTermNodeKind {
+pub enum TermNodeKind {
     /// Canonical signed i60 integer.
     Small(i64),
     /// Canonical atom identity.
@@ -524,7 +510,7 @@ pub enum NifLoadTermNodeKind {
         /// Magnitude sign.
         sign: FragmentBigIntSign,
         /// Range in the document's limb storage.
-        limbs: NifLoadTermRange,
+        limbs: TermRange,
     },
     /// Exact reference identity.
     Reference(Ref),
@@ -535,7 +521,7 @@ pub enum NifLoadTermNodeKind {
     /// Canonical binary or partial bitstring.
     Binary {
         /// Range in the document's byte storage.
-        bytes: NifLoadTermRange,
+        bytes: TermRange,
         /// Exact significant-bit count.
         bit_len: u64,
     },
@@ -557,7 +543,7 @@ pub enum NifLoadTermNodeKind {
         pair_count: usize,
     },
     /// Fun with environment children.
-    Fun(NifLoadFunHeader),
+    Fun(TermFunHeader),
     /// Native record with definition-order field children.
     NativeRecord {
         /// Defining module.
@@ -567,32 +553,32 @@ pub enum NifLoadTermNodeKind {
         /// Whether the record is exported.
         is_exported: bool,
         /// Range in the document's definition-order field-name storage.
-        field_names: NifLoadTermRange,
+        field_names: TermRange,
     },
 }
 
 /// One node and its source-free wire-order links.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NifLoadTermNode {
+pub struct TermNode {
     /// Semantic family and scalar metadata.
-    pub kind: NifLoadTermNodeKind,
+    pub kind: TermNodeKind,
     /// Enclosing compound, when present.
-    pub parent: Option<NifLoadTermNodeId>,
+    pub parent: Option<TermNodeId>,
     /// First direct child in wire order.
-    pub first_child: Option<NifLoadTermNodeId>,
+    pub first_child: Option<TermNodeId>,
     /// Last direct child in wire order.
-    pub last_child: Option<NifLoadTermNodeId>,
+    pub last_child: Option<TermNodeId>,
     /// Next child of the same parent.
-    pub next_sibling: Option<NifLoadTermNodeId>,
+    pub next_sibling: Option<TermNodeId>,
 }
 
 /// Complete output of one validated bounded semantic visit.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NifLoadTermDocumentParts {
+pub struct TermDocumentParts {
     /// Dense preorder node storage.
-    pub nodes: Vec<NifLoadTermNode>,
+    pub nodes: Vec<TermNode>,
     /// Sole graph root.
-    pub root: NifLoadTermNodeId,
+    pub root: TermNodeId,
     /// Shared bignum limb storage.
     pub limbs: Vec<u64>,
     /// Shared binary byte storage.
@@ -601,7 +587,7 @@ pub struct NifLoadTermDocumentParts {
     pub native_field_names: Vec<Atom>,
 }
 
-/// Immutable, source-free load-info graph for one Rustler init callback.
+/// Immutable, source-free semantic term graph for one NIF call.
 ///
 /// The document contains semantic identities and host storage only. It owns no
 /// process word, RegionSet, Fragment, Store, module owner, or callback borrow.
@@ -610,16 +596,16 @@ pub struct NifLoadTermDocumentParts {
 /// beyond a debug assertion on the root: a caller assembling parts by hand
 /// owns their validity, and [`Self::scalar`] covers the one-node case.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NifLoadTermDocument {
-    nodes: Vec<NifLoadTermNode>,
-    root: NifLoadTermNodeId,
+pub struct TermDocument {
+    nodes: Vec<TermNode>,
+    root: TermNodeId,
     limbs: Vec<u64>,
     bytes: Vec<u8>,
     native_field_names: Vec<Atom>,
     native_record_atom_indices: Vec<NativeRecordAtomIndices>,
 }
 
-/// One source-free semantic term rooted in a Rustler call arena.
+/// One source-free semantic term rooted in a NIF call arena.
 ///
 /// A selected call never materializes an owning DREAM term. Instead every
 /// call-scoped handle names one immutable node in this host-only graph. A node
@@ -672,9 +658,9 @@ pub enum NifCallTermDocument {
     /// Validated root in the canonical bounded semantic document.
     Bounded {
         /// Immutable semantic document.
-        document: Arc<NifLoadTermDocument>,
+        document: Arc<TermDocument>,
         /// Exact node in `document`.
-        node: NifLoadTermNodeId,
+        node: TermNodeId,
     },
 }
 
@@ -835,8 +821,8 @@ impl NifCallTermDocument {
         match self.normalized() {
             Self::Integer(value) => Some(value.clone()),
             Self::Bounded { document, node } => match document.kind(*node)? {
-                NifLoadTermNodeKind::Small(value) => Some(BigInt::from(*value)),
-                NifLoadTermNodeKind::BigInt { sign, limbs } => {
+                TermNodeKind::Small(value) => Some(BigInt::from(*value)),
+                TermNodeKind::BigInt { sign, limbs } => {
                     Some(bigint_from_limbs(*sign, document.limbs(*limbs)?))
                 }
                 _ => None,
@@ -851,7 +837,7 @@ impl NifCallTermDocument {
         match self.normalized() {
             Self::Atom(atom) => Some(atom),
             Self::Bounded { document, node } => match document.kind(*node)? {
-                NifLoadTermNodeKind::Atom(atom) => Some(atom),
+                TermNodeKind::Atom(atom) => Some(atom),
                 _ => None,
             },
             _ => None,
@@ -866,10 +852,10 @@ impl NifCallTermDocument {
             Self::NativeResourceBinary(lease) => Some(lease.as_slice()),
             Self::RetainedBinary(range) if range.bit_len().is_multiple_of(8) => Some(range.bytes()),
             Self::Bounded { document, node } => match document.kind(*node)? {
-                NifLoadTermNodeKind::Binary { bytes, bit_len } if bit_len.is_multiple_of(8) => {
+                TermNodeKind::Binary { bytes, bit_len } if bit_len.is_multiple_of(8) => {
                     document.bytes(*bytes)
                 }
-                NifLoadTermNodeKind::RetainedBinary(range) if range.bit_len().is_multiple_of(8) => {
+                TermNodeKind::RetainedBinary(range) if range.bit_len().is_multiple_of(8) => {
                     Some(range.bytes())
                 }
                 _ => None,
@@ -888,7 +874,7 @@ impl NifCallTermDocument {
             Self::NativeResourceBinary(lease) => Some(lease),
             Self::RetainedBinary(range) => range.native_resource_lease(),
             Self::Bounded { document, node } => match document.kind(*node)? {
-                NifLoadTermNodeKind::RetainedBinary(range) => range.native_resource_lease(),
+                TermNodeKind::RetainedBinary(range) => range.native_resource_lease(),
                 _ => None,
             },
             _ => None,
@@ -901,7 +887,7 @@ impl NifCallTermDocument {
         match self.normalized() {
             Self::Pid(pid) => Some(pid),
             Self::Bounded { document, node } => match document.kind(*node)? {
-                NifLoadTermNodeKind::Pid(pid) => Some(pid),
+                TermNodeKind::Pid(pid) => Some(pid),
                 _ => None,
             },
             _ => None,
@@ -915,7 +901,7 @@ impl NifCallTermDocument {
             Self::Reference(reference) => Some(reference),
             Self::MagicReference { identity, .. } => Some(identity),
             Self::Bounded { document, node } => match document.kind(*node)? {
-                NifLoadTermNodeKind::Reference(reference) => Some(reference),
+                TermNodeKind::Reference(reference) => Some(reference),
                 _ => None,
             },
             _ => None,
@@ -928,7 +914,7 @@ impl NifCallTermDocument {
         match self.normalized() {
             Self::Tuple(fields) => Some(fields.len()),
             Self::Bounded { document, node } => match document.kind(*node)? {
-                NifLoadTermNodeKind::Tuple { arity } => Some(*arity),
+                TermNodeKind::Tuple { arity } => Some(*arity),
                 _ => None,
             },
             _ => None,
@@ -941,7 +927,7 @@ impl NifCallTermDocument {
         match self.normalized() {
             Self::Tuple(fields) => fields.get(index).cloned(),
             Self::Bounded { document, node }
-                if matches!(document.kind(*node)?, NifLoadTermNodeKind::Tuple { .. }) =>
+                if matches!(document.kind(*node)?, TermNodeKind::Tuple { .. }) =>
             {
                 Some(Arc::new(Self::Bounded {
                     document: Arc::clone(document),
@@ -975,7 +961,7 @@ impl NifCallTermDocument {
                 Some((head, tail))
             }
             Self::Bounded { document, node }
-                if matches!(document.kind(*node)?, NifLoadTermNodeKind::Cons) =>
+                if matches!(document.kind(*node)?, TermNodeKind::Cons) =>
             {
                 let child = |index| {
                     Some(Arc::new(Self::Bounded {
@@ -1046,8 +1032,8 @@ impl NifCallTermDocument {
 enum NifCallMapPairs<'a> {
     Constructed(std::slice::Iter<'a, (Arc<NifCallTermDocument>, Arc<NifCallTermDocument>)>),
     Bounded {
-        document: &'a Arc<NifLoadTermDocument>,
-        next: Option<NifLoadTermNodeId>,
+        document: &'a Arc<TermDocument>,
+        next: Option<TermNodeId>,
         remaining: usize,
     },
 }
@@ -1125,7 +1111,7 @@ pub fn bigint_from_limbs(sign: FragmentBigIntSign, limbs: &[u64]) -> BigInt {
 pub enum NifCallDocumentView<'a> {
     Call(&'a NifCallTermDocument),
     FlatList(&'a [Arc<NifCallTermDocument>], &'a NifCallTermDocument),
-    Bounded(&'a NifLoadTermDocument, NifLoadTermNodeId),
+    Bounded(&'a TermDocument, TermNodeId),
 }
 
 pub(crate) type NifCallSemanticRef<'a> = NifCallDocumentView<'a>;
@@ -1135,7 +1121,7 @@ enum NifCallSemanticKind<'a> {
     Float(u64),
     Atom(&'a Atom),
     Reference(&'a Ref),
-    Fun(&'a NifLoadFunHeader),
+    Fun(&'a TermFunHeader),
     Port(&'a Port),
     Pid(&'a Pid),
     Tuple(usize),
@@ -1191,7 +1177,7 @@ impl<'a> NifCallDocumentView<'a> {
         }
     }
 
-    pub fn bounded(self) -> Option<(&'a NifLoadTermDocument, NifLoadTermNodeId)> {
+    pub fn bounded(self) -> Option<(&'a TermDocument, TermNodeId)> {
         match self {
             Self::Call(NifCallTermDocument::Bounded { document, node }) => Some((document, *node)),
             Self::Bounded(document, node) => Some((document, node)),
@@ -1220,11 +1206,11 @@ impl<'a> NifCallDocumentView<'a> {
         }
         let (document, node) = self.bounded()?;
         match document.kind(node)? {
-            NifLoadTermNodeKind::Tuple { arity } => Some(*arity),
-            NifLoadTermNodeKind::Cons => Some(2),
-            NifLoadTermNodeKind::Map { pair_count } => pair_count.checked_mul(2),
-            NifLoadTermNodeKind::Fun(header) => Some(header.env_len),
-            NifLoadTermNodeKind::NativeRecord { field_names, .. } => {
+            TermNodeKind::Tuple { arity } => Some(*arity),
+            TermNodeKind::Cons => Some(2),
+            TermNodeKind::Map { pair_count } => pair_count.checked_mul(2),
+            TermNodeKind::Fun(header) => Some(header.env_len),
+            TermNodeKind::NativeRecord { field_names, .. } => {
                 Some(document.native_field_names(*field_names)?.len())
             }
             _ => None,
@@ -1285,13 +1271,13 @@ impl<'a> NifCallDocumentView<'a> {
                 .kind(node)
                 .expect("a bounded callback node belongs to its validated document")
             {
-                NifLoadTermNodeKind::Small(value) => {
+                TermNodeKind::Small(value) => {
                     NifCallSemanticKind::Integer(Cow::Owned(BigInt::from(*value)))
                 }
-                NifLoadTermNodeKind::Atom(atom) => NifCallSemanticKind::Atom(atom),
-                NifLoadTermNodeKind::Nil => NifCallSemanticKind::Nil,
-                NifLoadTermNodeKind::Float(bits) => NifCallSemanticKind::Float(*bits),
-                NifLoadTermNodeKind::BigInt { sign, limbs } => {
+                TermNodeKind::Atom(atom) => NifCallSemanticKind::Atom(atom),
+                TermNodeKind::Nil => NifCallSemanticKind::Nil,
+                TermNodeKind::Float(bits) => NifCallSemanticKind::Float(*bits),
+                TermNodeKind::BigInt { sign, limbs } => {
                     NifCallSemanticKind::Integer(Cow::Owned(bigint_from_limbs(
                         *sign,
                         document
@@ -1299,26 +1285,24 @@ impl<'a> NifCallDocumentView<'a> {
                             .expect("a validated bignum range belongs to its document"),
                     )))
                 }
-                NifLoadTermNodeKind::Reference(reference) => {
-                    NifCallSemanticKind::Reference(reference)
-                }
-                NifLoadTermNodeKind::Port(port) => NifCallSemanticKind::Port(port),
-                NifLoadTermNodeKind::Pid(pid) => NifCallSemanticKind::Pid(pid),
-                NifLoadTermNodeKind::Binary { bytes, bit_len } => NifCallSemanticKind::Binary {
+                TermNodeKind::Reference(reference) => NifCallSemanticKind::Reference(reference),
+                TermNodeKind::Port(port) => NifCallSemanticKind::Port(port),
+                TermNodeKind::Pid(pid) => NifCallSemanticKind::Pid(pid),
+                TermNodeKind::Binary { bytes, bit_len } => NifCallSemanticKind::Binary {
                     bytes: document
                         .bytes(*bytes)
                         .expect("a validated binary range belongs to its document"),
                     bit_len: *bit_len,
                 },
-                NifLoadTermNodeKind::RetainedBinary(range) => NifCallSemanticKind::Binary {
+                TermNodeKind::RetainedBinary(range) => NifCallSemanticKind::Binary {
                     bytes: range.bytes(),
                     bit_len: range.bit_len(),
                 },
-                NifLoadTermNodeKind::Tuple { arity } => NifCallSemanticKind::Tuple(*arity),
-                NifLoadTermNodeKind::Cons => NifCallSemanticKind::Cons,
-                NifLoadTermNodeKind::Map { pair_count } => NifCallSemanticKind::Map(*pair_count),
-                NifLoadTermNodeKind::Fun(header) => NifCallSemanticKind::Fun(header),
-                NifLoadTermNodeKind::NativeRecord {
+                TermNodeKind::Tuple { arity } => NifCallSemanticKind::Tuple(*arity),
+                TermNodeKind::Cons => NifCallSemanticKind::Cons,
+                TermNodeKind::Map { pair_count } => NifCallSemanticKind::Map(*pair_count),
+                TermNodeKind::Fun(header) => NifCallSemanticKind::Fun(header),
+                TermNodeKind::NativeRecord {
                     module,
                     name,
                     is_exported,
@@ -1383,8 +1367,8 @@ impl<'a> NifCallDocumentView<'a> {
 // Constructed documents retain their existing indexed child projection.
 enum NifCallChildCursor<'a> {
     Bounded {
-        document: &'a NifLoadTermDocument,
-        next: Option<NifLoadTermNodeId>,
+        document: &'a TermDocument,
+        next: Option<TermNodeId>,
         remaining: usize,
     },
     Indexed {
@@ -1910,7 +1894,7 @@ impl Hash for NifCallTermDocument {
     }
 }
 
-impl NifLoadTermDocument {
+impl TermDocument {
     /// Seal the output of one complete bounded semantic visit.
     ///
     /// This constructor performs no second graph walk. Its caller must be the
@@ -1919,7 +1903,7 @@ impl NifLoadTermDocument {
     /// charged.
     #[doc(hidden)]
     #[must_use]
-    pub fn from_bounded_visit(parts: NifLoadTermDocumentParts) -> Self {
+    pub fn from_bounded_visit(parts: TermDocumentParts) -> Self {
         debug_assert!(parts.root.0 < parts.nodes.len());
         Self {
             nodes: parts.nodes,
@@ -1934,16 +1918,16 @@ impl NifLoadTermDocument {
     /// Build the document of one childless node, such as a small integer, atom,
     /// or nil.
     #[must_use]
-    pub fn scalar(kind: NifLoadTermNodeKind) -> Self {
-        Self::from_bounded_visit(NifLoadTermDocumentParts {
-            nodes: vec![NifLoadTermNode {
+    pub fn scalar(kind: TermNodeKind) -> Self {
+        Self::from_bounded_visit(TermDocumentParts {
+            nodes: vec![TermNode {
                 kind,
                 parent: None,
                 first_child: None,
                 last_child: None,
                 next_sibling: None,
             }],
-            root: NifLoadTermNodeId(0),
+            root: TermNodeId(0),
             limbs: Vec::new(),
             bytes: Vec::new(),
             native_field_names: Vec::new(),
@@ -1952,22 +1936,22 @@ impl NifLoadTermDocument {
 
     /// Root of the projected value.
     #[must_use]
-    pub const fn root(&self) -> NifLoadTermNodeId {
+    pub const fn root(&self) -> TermNodeId {
         self.root
     }
 
     /// Semantic family at `node`.
     #[must_use]
-    pub fn kind(&self, node: NifLoadTermNodeId) -> Option<&NifLoadTermNodeKind> {
+    pub fn kind(&self, node: TermNodeId) -> Option<&TermNodeKind> {
         self.nodes.get(node.0).map(|node| &node.kind)
     }
 
     /// Borrow the exact MSB-first bytes and significant bit count of a binary.
     #[must_use]
-    pub fn binary_parts(&self, node: NifLoadTermNodeId) -> Option<(&[u8], u64)> {
+    pub fn binary_parts(&self, node: TermNodeId) -> Option<(&[u8], u64)> {
         match self.kind(node)? {
-            NifLoadTermNodeKind::Binary { bytes, bit_len } => Some((self.bytes(*bytes)?, *bit_len)),
-            NifLoadTermNodeKind::RetainedBinary(range) => Some((range.bytes(), range.bit_len())),
+            TermNodeKind::Binary { bytes, bit_len } => Some((self.bytes(*bytes)?, *bit_len)),
+            TermNodeKind::RetainedBinary(range) => Some((range.bytes(), range.bit_len())),
             _ => None,
         }
     }
@@ -1977,7 +1961,7 @@ impl NifLoadTermDocument {
     /// Documents constructed without a VM record observation have no indices.
     #[doc(hidden)]
     #[must_use]
-    pub fn native_record_atom_indices(&self, node: NifLoadTermNodeId) -> Option<(&[u32], &[u32])> {
+    pub fn native_record_atom_indices(&self, node: TermNodeId) -> Option<(&[u32], &[u32])> {
         let indices = self
             .native_record_atom_indices
             .iter()
@@ -1999,15 +1983,15 @@ impl NifLoadTermDocument {
     #[doc(hidden)]
     pub fn attach_native_record_atom_indices(
         &mut self,
-        node: NifLoadTermNodeId,
+        node: TermNodeId,
         fields: Vec<u32>,
-    ) -> Result<(), NifLoadTermDocumentRejection> {
-        let Some(NifLoadTermNodeKind::NativeRecord { field_names, .. }) = self.kind(node) else {
-            return Err(NifLoadTermDocumentRejection::Unbalanced);
+    ) -> Result<(), TermDocumentRejection> {
+        let Some(TermNodeKind::NativeRecord { field_names, .. }) = self.kind(node) else {
+            return Err(TermDocumentRejection::Unbalanced);
         };
         let names = self
             .native_field_names(*field_names)
-            .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+            .ok_or(TermDocumentRejection::Unbalanced)?;
         let mut child_count = 0;
         self.for_each_child(node, |_| child_count += 1);
         if names.len() != fields.len()
@@ -2021,16 +2005,16 @@ impl NifLoadTermDocument {
                 .enumerate()
                 .any(|(ordinal, index)| fields[..ordinal].contains(index))
         {
-            return Err(NifLoadTermDocumentRejection::ChildArity);
+            return Err(TermDocumentRejection::ChildArity);
         }
         let mut values = Vec::new();
         values
             .try_reserve_exact(fields.len())
-            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+            .map_err(|_| TermDocumentRejection::Storage)?;
         values.extend_from_slice(&fields);
         self.native_record_atom_indices
             .try_reserve(1)
-            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+            .map_err(|_| TermDocumentRejection::Storage)?;
         self.native_record_atom_indices
             .push(NativeRecordAtomIndices {
                 node,
@@ -2041,11 +2025,7 @@ impl NifLoadTermDocument {
     }
 
     /// Visit direct children in wire order without allocating.
-    pub fn for_each_child(
-        &self,
-        node: NifLoadTermNodeId,
-        mut visit: impl FnMut(NifLoadTermNodeId),
-    ) {
+    pub fn for_each_child(&self, node: TermNodeId, mut visit: impl FnMut(TermNodeId)) {
         let mut child = self.nodes.get(node.0).and_then(|node| node.first_child);
         while let Some(current) = child {
             visit(current);
@@ -2055,19 +2035,19 @@ impl NifLoadTermDocument {
 
     /// Borrow the exact bignum limbs retained for `range`.
     #[must_use]
-    pub fn limbs(&self, range: NifLoadTermRange) -> Option<&[u64]> {
+    pub fn limbs(&self, range: TermRange) -> Option<&[u64]> {
         self.limbs.get(range.into_range())
     }
 
     /// Borrow the exact binary bytes retained for `range`.
     #[must_use]
-    pub fn bytes(&self, range: NifLoadTermRange) -> Option<&[u8]> {
+    pub fn bytes(&self, range: TermRange) -> Option<&[u8]> {
         self.bytes.get(range.into_range())
     }
 
     /// Borrow definition-order native-record field names.
     #[must_use]
-    pub fn native_field_names(&self, range: NifLoadTermRange) -> Option<&[Atom]> {
+    pub fn native_field_names(&self, range: TermRange) -> Option<&[Atom]> {
         self.native_field_names.get(range.into_range())
     }
 
@@ -2076,7 +2056,7 @@ impl NifLoadTermDocument {
     /// Bounded decoders charge one work unit when advancing this link. Invalid
     /// node IDs return `None`; no node storage or resident authority is lent.
     #[must_use]
-    pub fn first_child(&self, node: NifLoadTermNodeId) -> Option<NifLoadTermNodeId> {
+    pub fn first_child(&self, node: TermNodeId) -> Option<TermNodeId> {
         self.nodes.get(node.0)?.first_child
     }
 
@@ -2085,13 +2065,13 @@ impl NifLoadTermDocument {
     /// The caller retains this exact immutable document and charges one work
     /// unit per link advancement rather than rescanning child ordinals.
     #[must_use]
-    pub fn next_sibling(&self, node: NifLoadTermNodeId) -> Option<NifLoadTermNodeId> {
+    pub fn next_sibling(&self, node: TermNodeId) -> Option<TermNodeId> {
         self.nodes.get(node.0)?.next_sibling
     }
 
     /// Return one direct child by wire-order ordinal.
     #[must_use]
-    pub fn child_at(&self, node: NifLoadTermNodeId, index: usize) -> Option<NifLoadTermNodeId> {
+    pub fn child_at(&self, node: TermNodeId, index: usize) -> Option<TermNodeId> {
         let mut child = self.nodes.get(node.0)?.first_child;
         for _ in 0..index {
             child = self.nodes.get(child?.0)?.next_sibling;
@@ -2101,18 +2081,18 @@ impl NifLoadTermDocument {
 
     /// Exact pair count for one map node.
     #[must_use]
-    pub fn map_pair_count(&self, node: NifLoadTermNodeId) -> Option<usize> {
+    pub fn map_pair_count(&self, node: TermNodeId) -> Option<usize> {
         match self.kind(node)? {
-            NifLoadTermNodeKind::Map { pair_count } => Some(*pair_count),
+            TermNodeKind::Map { pair_count } => Some(*pair_count),
             _ => None,
         }
     }
 
     /// Canonical atom name at one node.
     #[must_use]
-    pub fn atom_name(&self, node: NifLoadTermNodeId) -> Option<&str> {
+    pub fn atom_name(&self, node: TermNodeId) -> Option<&str> {
         match self.kind(node)? {
-            NifLoadTermNodeKind::Atom(atom) => Some(atom.as_str()),
+            TermNodeKind::Atom(atom) => Some(atom.as_str()),
             _ => None,
         }
     }
@@ -2120,23 +2100,21 @@ impl NifLoadTermDocument {
     /// Semantic family name used by typed conversion errors.
     #[doc(hidden)]
     #[must_use]
-    pub fn kind_name(&self, node: NifLoadTermNodeId) -> &'static str {
+    pub fn kind_name(&self, node: TermNodeId) -> &'static str {
         match self.kind(node) {
-            Some(NifLoadTermNodeKind::Small(_) | NifLoadTermNodeKind::BigInt { .. }) => "integer",
-            Some(NifLoadTermNodeKind::Atom(_)) => "atom",
-            Some(NifLoadTermNodeKind::Nil) => "nil",
-            Some(NifLoadTermNodeKind::Float(_)) => "float",
-            Some(NifLoadTermNodeKind::Reference(_)) => "reference",
-            Some(NifLoadTermNodeKind::Port(_)) => "port",
-            Some(NifLoadTermNodeKind::Pid(_)) => "pid",
-            Some(NifLoadTermNodeKind::Binary { .. } | NifLoadTermNodeKind::RetainedBinary(_)) => {
-                "binary"
-            }
-            Some(NifLoadTermNodeKind::Tuple { .. }) => "tuple",
-            Some(NifLoadTermNodeKind::Cons) => "cons",
-            Some(NifLoadTermNodeKind::Map { .. }) => "map",
-            Some(NifLoadTermNodeKind::Fun(_)) => "fun",
-            Some(NifLoadTermNodeKind::NativeRecord { .. }) => "native record",
+            Some(TermNodeKind::Small(_) | TermNodeKind::BigInt { .. }) => "integer",
+            Some(TermNodeKind::Atom(_)) => "atom",
+            Some(TermNodeKind::Nil) => "nil",
+            Some(TermNodeKind::Float(_)) => "float",
+            Some(TermNodeKind::Reference(_)) => "reference",
+            Some(TermNodeKind::Port(_)) => "port",
+            Some(TermNodeKind::Pid(_)) => "pid",
+            Some(TermNodeKind::Binary { .. } | TermNodeKind::RetainedBinary(_)) => "binary",
+            Some(TermNodeKind::Tuple { .. }) => "tuple",
+            Some(TermNodeKind::Cons) => "cons",
+            Some(TermNodeKind::Map { .. }) => "map",
+            Some(TermNodeKind::Fun(_)) => "fun",
+            Some(TermNodeKind::NativeRecord { .. }) => "native record",
             None => "invalid node",
         }
     }
@@ -2145,11 +2123,11 @@ impl NifLoadTermDocument {
 /// Structural or source-projection failure from a bounded document session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
-pub enum NifLoadTermDocumentSessionRejection {
+pub enum TermDocumentSessionRejection {
     /// The caller supplied no work budget.
     EmptyWorkBudget,
     /// The destination semantic document rejected the event stream.
-    Document(NifLoadTermDocumentRejection),
+    Document(TermDocumentRejection),
     /// Host-only traversal or semantic output storage was unavailable.
     Storage,
     /// The immutable source failed its sealed projection contract.
@@ -2167,7 +2145,7 @@ pub enum NifLoadTermDocumentSessionRejection {
 /// Capacity required before a bounded document session can continue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
-pub enum NifLoadTermDocumentCapacityRequest {
+pub enum TermDocumentCapacityRequest {
     /// The source cursor needs this total opaque traversal-stack capacity.
     CursorWork(usize),
     /// Destination semantic storage must reserve for this work slice.
@@ -2177,20 +2155,20 @@ pub enum NifLoadTermDocumentCapacityRequest {
 /// Progress from one bounded source-free semantic document build.
 #[must_use = "a semantic document build must be resumed or settled"]
 #[doc(hidden)]
-pub enum NifLoadTermDocumentProgress {
+pub enum TermDocumentProgress {
     /// More source projection work remains.
     Pending {
         /// Move-only continuation.
-        session: NifLoadTermDocumentSession,
+        session: TermDocumentSession,
         /// Work charged by this slice.
         work_charged: usize,
     },
     /// Host-only traversal or document storage must grow before retry.
     NeedCapacity {
         /// Move-only continuation.
-        session: NifLoadTermDocumentSession,
+        session: TermDocumentSession,
         /// Exact capacity request.
-        request: NifLoadTermDocumentCapacityRequest,
+        request: TermDocumentCapacityRequest,
         /// Work charged before the request.
         work_charged: usize,
     },
@@ -2199,7 +2177,7 @@ pub enum NifLoadTermDocumentProgress {
         /// Exact retained source.
         source: OwnedTerm,
         /// Canonical source-free semantic carrier.
-        document: NifLoadTermDocument,
+        document: TermDocument,
         /// Work charged by this slice.
         work_charged: usize,
     },
@@ -2208,7 +2186,7 @@ pub enum NifLoadTermDocumentProgress {
         /// Exact retained source.
         source: OwnedTerm,
         /// Typed rejection.
-        rejection: NifLoadTermDocumentSessionRejection,
+        rejection: TermDocumentSessionRejection,
         /// Work charged before rejection.
         work_charged: usize,
     },
@@ -2217,17 +2195,17 @@ pub enum NifLoadTermDocumentProgress {
 /// Move-only bounded construction of the canonical source-free document.
 #[must_use = "a semantic document session must resume, finish, or recover its source"]
 #[doc(hidden)]
-pub struct NifLoadTermDocumentSession {
+pub struct TermDocumentSession {
     cursor: OwnedTermVisitCursor,
-    document: NifLoadTermDocumentBuilder,
+    document: TermDocumentBuilder,
 }
 
-impl NifLoadTermDocumentSession {
+impl TermDocumentSession {
     /// Retain `source` without reading it or allocating traversal storage.
     pub fn new(source: OwnedTerm) -> Self {
         Self {
             cursor: OwnedTermVisitCursor::new(source),
-            document: NifLoadTermDocumentBuilder::default(),
+            document: TermDocumentBuilder::default(),
         }
     }
 
@@ -2254,10 +2232,10 @@ impl NifLoadTermDocumentSession {
     pub fn reserve_cursor_capacity(
         mut self,
         required: usize,
-    ) -> Result<Self, NifLoadTermDocumentCapacityFailure> {
+    ) -> Result<Self, TermDocumentCapacityFailure> {
         match self.cursor.reserve_work_capacity(required) {
             Ok(()) => Ok(self),
-            Err(rejection) => Err(NifLoadTermDocumentCapacityFailure {
+            Err(rejection) => Err(TermDocumentCapacityFailure {
                 session: self,
                 rejection,
             }),
@@ -2265,17 +2243,17 @@ impl NifLoadTermDocumentSession {
     }
 
     /// Advance source projection under one positive work budget.
-    pub fn resume(mut self, work_budget: usize) -> NifLoadTermDocumentProgress {
+    pub fn resume(mut self, work_budget: usize) -> TermDocumentProgress {
         if self.document.reserve_for_budget(work_budget).is_err() {
-            return NifLoadTermDocumentProgress::NeedCapacity {
+            return TermDocumentProgress::NeedCapacity {
                 session: self,
-                request: NifLoadTermDocumentCapacityRequest::DocumentWork(work_budget),
+                request: TermDocumentCapacityRequest::DocumentWork(work_budget),
                 work_charged: 0,
             };
         }
         match self.cursor.resume(&mut self.document, work_budget) {
             Ok(OwnedTermVisitCursorProgress::Pending { work_charged }) => {
-                NifLoadTermDocumentProgress::Pending {
+                TermDocumentProgress::Pending {
                     session: self,
                     work_charged,
                 }
@@ -2283,22 +2261,22 @@ impl NifLoadTermDocumentSession {
             Ok(OwnedTermVisitCursorProgress::NeedCapacity {
                 work_charged,
                 required,
-            }) => NifLoadTermDocumentProgress::NeedCapacity {
+            }) => TermDocumentProgress::NeedCapacity {
                 session: self,
-                request: NifLoadTermDocumentCapacityRequest::CursorWork(required),
+                request: TermDocumentCapacityRequest::CursorWork(required),
                 work_charged,
             },
             Ok(OwnedTermVisitCursorProgress::Ready { work_charged }) => {
                 let source = self.cursor.into_source();
                 match self.document.finish() {
-                    Ok(document) => NifLoadTermDocumentProgress::Ready {
+                    Ok(document) => TermDocumentProgress::Ready {
                         source,
                         document,
                         work_charged,
                     },
-                    Err(rejection) => NifLoadTermDocumentProgress::Failed {
+                    Err(rejection) => TermDocumentProgress::Failed {
                         source,
-                        rejection: NifLoadTermDocumentSessionRejection::Document(rejection),
+                        rejection: TermDocumentSessionRejection::Document(rejection),
                         work_charged,
                     },
                 }
@@ -2306,31 +2284,29 @@ impl NifLoadTermDocumentSession {
             Err(failure) => {
                 let rejection = match failure.rejection {
                     OwnedTermVisitCursorRejection::EmptyWorkBudget => {
-                        NifLoadTermDocumentSessionRejection::EmptyWorkBudget
+                        TermDocumentSessionRejection::EmptyWorkBudget
                     }
                     OwnedTermVisitCursorRejection::Visitor(rejection) => {
-                        NifLoadTermDocumentSessionRejection::Document(rejection)
+                        TermDocumentSessionRejection::Document(rejection)
                     }
-                    OwnedTermVisitCursorRejection::Storage => {
-                        NifLoadTermDocumentSessionRejection::Storage
-                    }
+                    OwnedTermVisitCursorRejection::Storage => TermDocumentSessionRejection::Storage,
                     OwnedTermVisitCursorRejection::Projection => {
-                        NifLoadTermDocumentSessionRejection::Projection
+                        TermDocumentSessionRejection::Projection
                     }
                     OwnedTermVisitCursorRejection::Resource => {
-                        NifLoadTermDocumentSessionRejection::Resource
+                        TermDocumentSessionRejection::Resource
                     }
                     OwnedTermVisitCursorRejection::PrivateTerm => {
-                        NifLoadTermDocumentSessionRejection::PrivateTerm
+                        TermDocumentSessionRejection::PrivateTerm
                     }
                     OwnedTermVisitCursorRejection::MagicReferenceSave(_) => {
-                        NifLoadTermDocumentSessionRejection::MagicReference
+                        TermDocumentSessionRejection::MagicReference
                     }
                     OwnedTermVisitCursorRejection::Terminal => {
-                        NifLoadTermDocumentSessionRejection::Terminal
+                        TermDocumentSessionRejection::Terminal
                     }
                 };
-                NifLoadTermDocumentProgress::Failed {
+                TermDocumentProgress::Failed {
                     source: self.cursor.into_source(),
                     rejection,
                     work_charged: failure.work_charged,
@@ -2342,9 +2318,9 @@ impl NifLoadTermDocumentSession {
 
 /// Failed capacity growth retaining the exact document session.
 #[doc(hidden)]
-pub struct NifLoadTermDocumentCapacityFailure {
+pub struct TermDocumentCapacityFailure {
     /// Move-only continuation.
-    pub session: NifLoadTermDocumentSession,
+    pub session: TermDocumentSession,
     /// Exact cursor rejection.
     pub rejection: OwnedTermVisitCursorCapacityRejection,
 }
@@ -2362,19 +2338,14 @@ mod call_document_tests {
         hasher.finish()
     }
 
-    fn bounded_root(
-        nodes: Vec<NifLoadTermNode>,
-        native_field_names: Vec<Atom>,
-    ) -> NifCallTermDocument {
-        let document = Arc::new(NifLoadTermDocument::from_bounded_visit(
-            NifLoadTermDocumentParts {
-                nodes,
-                root: NifLoadTermNodeId(0),
-                limbs: Vec::new(),
-                bytes: Vec::new(),
-                native_field_names,
-            },
-        ));
+    fn bounded_root(nodes: Vec<TermNode>, native_field_names: Vec<Atom>) -> NifCallTermDocument {
+        let document = Arc::new(TermDocument::from_bounded_visit(TermDocumentParts {
+            nodes,
+            root: TermNodeId(0),
+            limbs: Vec::new(),
+            bytes: Vec::new(),
+            native_field_names,
+        }));
         NifCallTermDocument::Bounded {
             node: document.root(),
             document,
@@ -2425,31 +2396,31 @@ mod call_document_tests {
     fn bounded_map(entries: &[(&str, i64)]) -> NifCallTermDocument {
         let last = entries.len().checked_mul(2).expect("small test map");
         let mut nodes = Vec::with_capacity(last.saturating_add(1));
-        nodes.push(NifLoadTermNode {
-            kind: NifLoadTermNodeKind::Map {
+        nodes.push(TermNode {
+            kind: TermNodeKind::Map {
                 pair_count: entries.len(),
             },
             parent: None,
-            first_child: (last != 0).then_some(NifLoadTermNodeId(1)),
-            last_child: (last != 0).then_some(NifLoadTermNodeId(last)),
+            first_child: (last != 0).then_some(TermNodeId(1)),
+            last_child: (last != 0).then_some(TermNodeId(last)),
             next_sibling: None,
         });
         for (index, (key, value)) in entries.iter().enumerate() {
             let key_index = 1 + index * 2;
             let value_index = key_index + 1;
-            nodes.push(NifLoadTermNode {
-                kind: NifLoadTermNodeKind::Atom(Atom::known(key)),
-                parent: Some(NifLoadTermNodeId(0)),
+            nodes.push(TermNode {
+                kind: TermNodeKind::Atom(Atom::known(key)),
+                parent: Some(TermNodeId(0)),
                 first_child: None,
                 last_child: None,
-                next_sibling: Some(NifLoadTermNodeId(value_index)),
+                next_sibling: Some(TermNodeId(value_index)),
             });
-            nodes.push(NifLoadTermNode {
-                kind: NifLoadTermNodeKind::Small(*value),
-                parent: Some(NifLoadTermNodeId(0)),
+            nodes.push(TermNode {
+                kind: TermNodeKind::Small(*value),
+                parent: Some(TermNodeId(0)),
                 first_child: None,
                 last_child: None,
-                next_sibling: (value_index < last).then_some(NifLoadTermNodeId(value_index + 1)),
+                next_sibling: (value_index < last).then_some(TermNodeId(value_index + 1)),
             });
         }
         bounded_root(nodes, Vec::new())
@@ -2457,22 +2428,22 @@ mod call_document_tests {
 
     fn bounded_tuple(values: &[i64]) -> NifCallTermDocument {
         let mut nodes = Vec::with_capacity(values.len() + 1);
-        nodes.push(NifLoadTermNode {
-            kind: NifLoadTermNodeKind::Tuple {
+        nodes.push(TermNode {
+            kind: TermNodeKind::Tuple {
                 arity: values.len(),
             },
             parent: None,
-            first_child: (!values.is_empty()).then_some(NifLoadTermNodeId(1)),
-            last_child: (!values.is_empty()).then_some(NifLoadTermNodeId(values.len())),
+            first_child: (!values.is_empty()).then_some(TermNodeId(1)),
+            last_child: (!values.is_empty()).then_some(TermNodeId(values.len())),
             next_sibling: None,
         });
         for (index, value) in values.iter().enumerate() {
-            nodes.push(NifLoadTermNode {
-                kind: NifLoadTermNodeKind::Small(*value),
-                parent: Some(NifLoadTermNodeId(0)),
+            nodes.push(TermNode {
+                kind: TermNodeKind::Small(*value),
+                parent: Some(TermNodeId(0)),
                 first_child: None,
                 last_child: None,
-                next_sibling: (index + 1 < values.len()).then_some(NifLoadTermNodeId(index + 2)),
+                next_sibling: (index + 1 < values.len()).then_some(TermNodeId(index + 2)),
             });
         }
         bounded_root(nodes, Vec::new())
@@ -2481,21 +2452,21 @@ mod call_document_tests {
     fn bounded_native_record(value: i64) -> NifCallTermDocument {
         bounded_root(
             vec![
-                NifLoadTermNode {
-                    kind: NifLoadTermNodeKind::NativeRecord {
+                TermNode {
+                    kind: TermNodeKind::NativeRecord {
                         module: Atom::known("callback_record_module"),
                         name: Atom::known("callback_record"),
                         is_exported: true,
-                        field_names: NifLoadTermRange::new(0, 1),
+                        field_names: TermRange::new(0, 1),
                     },
                     parent: None,
-                    first_child: Some(NifLoadTermNodeId(1)),
-                    last_child: Some(NifLoadTermNodeId(1)),
+                    first_child: Some(TermNodeId(1)),
+                    last_child: Some(TermNodeId(1)),
                     next_sibling: None,
                 },
-                NifLoadTermNode {
-                    kind: NifLoadTermNodeKind::Small(value),
-                    parent: Some(NifLoadTermNodeId(0)),
+                TermNode {
+                    kind: TermNodeKind::Small(value),
+                    parent: Some(TermNodeId(0)),
                     first_child: None,
                     last_child: None,
                     next_sibling: None,
@@ -2507,40 +2478,38 @@ mod call_document_tests {
 
     #[test]
     fn constructed_and_decoded_documents_share_semantic_equality_order_and_hash() {
-        let bounded = Arc::new(NifLoadTermDocument::from_bounded_visit(
-            NifLoadTermDocumentParts {
-                nodes: vec![
-                    NifLoadTermNode {
-                        kind: NifLoadTermNodeKind::Tuple { arity: 2 },
-                        parent: None,
-                        first_child: Some(NifLoadTermNodeId(1)),
-                        last_child: Some(NifLoadTermNodeId(2)),
-                        next_sibling: None,
+        let bounded = Arc::new(TermDocument::from_bounded_visit(TermDocumentParts {
+            nodes: vec![
+                TermNode {
+                    kind: TermNodeKind::Tuple { arity: 2 },
+                    parent: None,
+                    first_child: Some(TermNodeId(1)),
+                    last_child: Some(TermNodeId(2)),
+                    next_sibling: None,
+                },
+                TermNode {
+                    kind: TermNodeKind::Small(7),
+                    parent: Some(TermNodeId(0)),
+                    first_child: None,
+                    last_child: None,
+                    next_sibling: Some(TermNodeId(2)),
+                },
+                TermNode {
+                    kind: TermNodeKind::Binary {
+                        bytes: TermRange::new(0, 3),
+                        bit_len: 24,
                     },
-                    NifLoadTermNode {
-                        kind: NifLoadTermNodeKind::Small(7),
-                        parent: Some(NifLoadTermNodeId(0)),
-                        first_child: None,
-                        last_child: None,
-                        next_sibling: Some(NifLoadTermNodeId(2)),
-                    },
-                    NifLoadTermNode {
-                        kind: NifLoadTermNodeKind::Binary {
-                            bytes: NifLoadTermRange::new(0, 3),
-                            bit_len: 24,
-                        },
-                        parent: Some(NifLoadTermNodeId(0)),
-                        first_child: None,
-                        last_child: None,
-                        next_sibling: None,
-                    },
-                ],
-                root: NifLoadTermNodeId(0),
-                limbs: Vec::new(),
-                bytes: b"etf".to_vec(),
-                native_field_names: Vec::new(),
-            },
-        ));
+                    parent: Some(TermNodeId(0)),
+                    first_child: None,
+                    last_child: None,
+                    next_sibling: None,
+                },
+            ],
+            root: TermNodeId(0),
+            limbs: Vec::new(),
+            bytes: b"etf".to_vec(),
+            native_field_names: Vec::new(),
+        }));
         let decoded = NifCallTermDocument::Bounded {
             node: bounded.root(),
             document: bounded,
@@ -2569,23 +2538,23 @@ mod call_document_tests {
         let cons = NifCallTermDocument::cons(Arc::clone(&head), Arc::clone(&tail));
         let bounded_cons = bounded_root(
             vec![
-                NifLoadTermNode {
-                    kind: NifLoadTermNodeKind::Cons,
+                TermNode {
+                    kind: TermNodeKind::Cons,
                     parent: None,
-                    first_child: Some(NifLoadTermNodeId(1)),
-                    last_child: Some(NifLoadTermNodeId(2)),
+                    first_child: Some(TermNodeId(1)),
+                    last_child: Some(TermNodeId(2)),
                     next_sibling: None,
                 },
-                NifLoadTermNode {
-                    kind: NifLoadTermNodeKind::Small(7),
-                    parent: Some(NifLoadTermNodeId(0)),
+                TermNode {
+                    kind: TermNodeKind::Small(7),
+                    parent: Some(TermNodeId(0)),
                     first_child: None,
                     last_child: None,
-                    next_sibling: Some(NifLoadTermNodeId(2)),
+                    next_sibling: Some(TermNodeId(2)),
                 },
-                NifLoadTermNode {
-                    kind: NifLoadTermNodeKind::Nil,
-                    parent: Some(NifLoadTermNodeId(0)),
+                TermNode {
+                    kind: TermNodeKind::Nil,
+                    parent: Some(TermNodeId(0)),
                     first_child: None,
                     last_child: None,
                     next_sibling: None,
@@ -2896,15 +2865,15 @@ mod call_document_tests {
         let depth = 512;
         let mut nodes = Vec::with_capacity(depth + 1);
         for index in 0..=depth {
-            nodes.push(NifLoadTermNode {
+            nodes.push(TermNode {
                 kind: if index == depth {
-                    NifLoadTermNodeKind::Small(17)
+                    TermNodeKind::Small(17)
                 } else {
-                    NifLoadTermNodeKind::Tuple { arity: 1 }
+                    TermNodeKind::Tuple { arity: 1 }
                 },
-                parent: index.checked_sub(1).map(NifLoadTermNodeId),
-                first_child: (index < depth).then_some(NifLoadTermNodeId(index + 1)),
-                last_child: (index < depth).then_some(NifLoadTermNodeId(index + 1)),
+                parent: index.checked_sub(1).map(TermNodeId),
+                first_child: (index < depth).then_some(TermNodeId(index + 1)),
+                last_child: (index < depth).then_some(TermNodeId(index + 1)),
                 next_sibling: None,
             });
         }
@@ -2954,7 +2923,7 @@ mod call_document_tests {
 
     #[test]
     fn local_fun_semantics_ignore_representation_only_header_fields() {
-        let header = NifLoadFunHeader {
+        let header = TermFunHeader {
             kind: FunKind::Local,
             module: Atom::known("callback_fun"),
             function: Atom::known("first_name"),
@@ -2975,8 +2944,8 @@ mod call_document_tests {
         alternate.new_uniq = Some([31; 16]);
 
         let first = bounded_root(
-            vec![NifLoadTermNode {
-                kind: NifLoadTermNodeKind::Fun(header),
+            vec![TermNode {
+                kind: TermNodeKind::Fun(header),
                 parent: None,
                 first_child: None,
                 last_child: None,
@@ -2985,8 +2954,8 @@ mod call_document_tests {
             Vec::new(),
         );
         let second = bounded_root(
-            vec![NifLoadTermNode {
-                kind: NifLoadTermNodeKind::Fun(alternate),
+            vec![TermNode {
+                kind: TermNodeKind::Fun(alternate),
                 parent: None,
                 first_child: None,
                 last_child: None,
@@ -3014,7 +2983,7 @@ mod call_document_tests {
         assert!(tuple < first);
         assert!(first < map);
 
-        let mut builder = NifLoadTermDocumentBuilder::default();
+        let mut builder = TermDocumentBuilder::default();
         builder.reserve_for_budget(32).unwrap();
         for event in [
             OwnedTermBoundedVisitEvent::BeginNativeRecord {
@@ -3059,8 +3028,7 @@ mod call_document_tests {
         }
         let document = builder.finish().unwrap();
         let root = document.root();
-        let NifLoadTermNodeKind::NativeRecord { field_names, .. } = document.kind(root).unwrap()
-        else {
+        let TermNodeKind::NativeRecord { field_names, .. } = document.kind(root).unwrap() else {
             panic!("outer native record");
         };
         assert_eq!(
@@ -3074,17 +3042,17 @@ mod call_document_tests {
         let inner = document.child_at(root, 0).unwrap();
         assert!(matches!(
             document.kind(inner),
-            Some(NifLoadTermNodeKind::NativeRecord { .. })
+            Some(TermNodeKind::NativeRecord { .. })
         ));
         assert_eq!(
             document.kind(document.child_at(root, 1).unwrap()),
-            Some(&NifLoadTermNodeKind::Small(30))
+            Some(&TermNodeKind::Small(30))
         );
         assert_eq!(
             document.kind(document.child_at(inner, 0).unwrap()),
-            Some(&NifLoadTermNodeKind::Small(40))
+            Some(&TermNodeKind::Small(40))
         );
-        let mut builder = NifLoadTermDocumentBuilder::default();
+        let mut builder = TermDocumentBuilder::default();
         builder.reserve_for_budget(16).unwrap();
         for event in [
             OwnedTermBoundedVisitEvent::BeginNativeRecord {
@@ -3115,11 +3083,11 @@ mod call_document_tests {
         );
         assert_eq!(
             document.kind(document.child_at(root, 0).unwrap()),
-            Some(&NifLoadTermNodeKind::Small(90))
+            Some(&TermNodeKind::Small(90))
         );
         assert_eq!(
             document.kind(document.child_at(root, 1).unwrap()),
-            Some(&NifLoadTermNodeKind::Small(30))
+            Some(&TermNodeKind::Small(30))
         );
     }
 }

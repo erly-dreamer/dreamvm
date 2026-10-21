@@ -114,13 +114,13 @@ struct SelectedDeviceApplyMessage<'a> {
 }
 
 impl dreamvm_nif::Encode for SelectedDeviceApplyMessage<'_> {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         1
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let tag = context.atom(Atom::known("$file_io_apply_result"))?;
         let token = context.signed(self.token as i64)?;
@@ -147,13 +147,13 @@ struct SelectedOffVmEvalUndefStack<'a> {
 }
 
 impl dreamvm_nif::Encode for SelectedOffVmEvalUndefStack<'_> {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         self.arguments.len()
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let mut args = context.nil()?;
         for argument in self.arguments.iter().rev() {
@@ -9264,7 +9264,7 @@ impl Scheduler {
         &mut self,
         request: crate::process_kernel::PreparedSelectedOffVmEval,
     ) {
-        let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(
+        let recipe = match dreamvm_nif::EncodeRecipe::try_from_borrowed(
             &SelectedOffVmEvalUndefStack {
                 module: &request.module,
                 function: &request.function,
@@ -10789,7 +10789,7 @@ impl Scheduler {
         else {
             unreachable!("only a ready device apply route reaches publication")
         };
-        let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(
+        let recipe = match dreamvm_nif::EncodeRecipe::try_from_borrowed(
             &SelectedDeviceApplyMessage {
                 token: *token,
                 outcome,
@@ -10802,8 +10802,8 @@ impl Scheduler {
                     && rejection.is_some_and(|rejection| {
                         matches!(
                             rejection,
-                            dreamvm_nif::SelectedEncodeRejection::Storage
-                                | dreamvm_nif::SelectedEncodeRejection::Plan(
+                            dreamvm_nif::EncodeRejection::Storage
+                                | dreamvm_nif::EncodeRejection::Plan(
                                     RegionSetTermBuildRejection::Allocation
                                 )
                         )
@@ -11145,7 +11145,7 @@ impl Scheduler {
     ) {
         // OTP error_handler:raise_undef_exception/3 retains the requested MFA
         // and original arguments in the first frame, even without an export.
-        let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(
+        let recipe = match dreamvm_nif::EncodeRecipe::try_from_borrowed(
             &SelectedOffVmEvalUndefStack {
                 module: &request.module,
                 function: &request.function,
@@ -14289,14 +14289,14 @@ impl Scheduler {
                 self.io.pending_trace_delivered_completion = Some(completion);
             }
             SelectedTraceDeliveredMarkerState::Source { route, source } => {
-                match dreamvm_nif::SelectedEncodeRecipe::try_from_owned(source) {
+                match dreamvm_nif::EncodeRecipe::try_from_owned(source) {
                     Ok(recipe) => {
                         let (owned, plan) = recipe.into_parts();
                         completion.state =
                             Some(SelectedTraceDeliveredMarkerState::Build { route, owned, plan });
                     }
                     Err(failure) => {
-                        let dreamvm_nif::SelectedEncodeFailure {
+                        let dreamvm_nif::EncodeFailure {
                             source,
                             owned_roles,
                             rejection: _,
@@ -14486,7 +14486,7 @@ impl Scheduler {
                         return;
                     }
                 };
-                match dreamvm_nif::SelectedEncodeRecipe::try_from_owned(source) {
+                match dreamvm_nif::EncodeRecipe::try_from_owned(source) {
                     Ok(recipe) => {
                         let (owned, plan) = recipe.into_parts();
                         pending.state = Some(PendingSelectedOsSignalState::Build {
@@ -14497,7 +14497,7 @@ impl Scheduler {
                         });
                     }
                     Err(failure) => {
-                        let dreamvm_nif::SelectedEncodeFailure {
+                        let dreamvm_nif::EncodeFailure {
                             source,
                             owned_roles,
                             rejection: _,
@@ -16857,14 +16857,14 @@ impl Scheduler {
         pid: &DreamPid,
         destination: dreamvm_messaging::Dest,
         when: TimerDeadline,
-        message: dreamvm_nif::SelectedEncodeRecipe,
+        message: dreamvm_nif::EncodeRecipe,
         wrapped: bool,
     ) -> bool {
         use crate::task::{PendingResidentFiberTimerArm, PendingResidentMaterialization};
 
         fn retire_rejected(
             destination: dreamvm_messaging::Dest,
-            message: dreamvm_nif::SelectedEncodeRecipe,
+            message: dreamvm_nif::EncodeRecipe,
         ) {
             fn retire_one<T>(source: T) {
                 if let Err(incident) =
@@ -16942,7 +16942,7 @@ impl Scheduler {
         &mut self,
         pid: &DreamPid,
         server: dreamvm_messaging::Dest,
-        req: dreamvm_nif::SelectedEncodeRecipe,
+        req: dreamvm_nif::EncodeRecipe,
         deadline_ms: Option<u64>,
     ) {
         use crate::task::{
@@ -17035,7 +17035,7 @@ impl Scheduler {
         &mut self,
         pid: &DreamPid,
         servers: Vec<dreamvm_messaging::Dest>,
-        req: dreamvm_nif::SelectedEncodeRecipe,
+        req: dreamvm_nif::EncodeRecipe,
         deadline_ms: Option<u64>,
     ) {
         let deadline_abs = super::absolute_deadline(dreamvm_timer::now_ms(), deadline_ms);
@@ -17995,9 +17995,9 @@ mod selected_apply_route_fail_close_tests {
     struct DropEncode(Arc<AtomicUsize>);
 
     impl dreamvm_nif::Encode for DropEncode {
-        fn encode_selected<'build>(
+        fn encode<'build>(
             &self,
-            context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+            context: &mut dreamvm_nif::EncodeContext<'build, '_>,
         ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
             context.signed(17)
         }
@@ -19676,7 +19676,7 @@ mod selected_apply_route_fail_close_tests {
             alias.clone(),
             Atom::known("erlang"),
             Atom::known("identity"),
-            vec![dreamvm_nif::SelectedEncodeSource::from_owned(DropEncode(
+            vec![dreamvm_nif::EncodeSource::from_owned(DropEncode(
                 Arc::clone(&drops),
             ))],
         );

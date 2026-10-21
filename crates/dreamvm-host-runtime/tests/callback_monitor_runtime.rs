@@ -16,9 +16,8 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_messaging::{ProcessEffectError, ProcessMonitor, Request};
 use dreamvm_nif::{
-    ConvError, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
-    OwnedDecodeRejection, OwnedDecodeSession, OwnedTerm, SelectedDecodeProgress,
-    SelectedEncodeContext, SelectedNodeId, SelectedTermDocument,
+    ConvError, Decode, DecodeProgress, Encode, EncodeContext, NodeId, OwnedDecodeCapacityRequest,
+    OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession, OwnedTerm, TermDocument,
 };
 use dreamvm_term::{
     OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermRolePath, OwnedTermVisitCursor,
@@ -411,14 +410,14 @@ fn decode_snapshot_option<T: Decode>(source: OwnedTerm) -> Result<Option<T>, Own
 }
 
 impl Encode for MonitorSnapshotReceipt {
-    fn selected_owned_role_count(&self) -> usize {
-        self.0.selected_owned_role_count()
+    fn owned_role_count(&self) -> usize {
+        self.0.owned_role_count()
     }
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.0.encode_selected(context)
+        self.0.encode(context)
     }
 }
 
@@ -450,10 +449,7 @@ impl Decode for MonitorSnapshotReceipt {
             }))
         })())
     }
-    fn begin_decode(
-        _document: &SelectedTermDocument,
-        _node: SelectedNodeId,
-    ) -> Result<Self::State, ConvError> {
+    fn begin_decode(_document: &TermDocument, _node: NodeId) -> Result<Self::State, ConvError> {
         Err(ConvError::wrong_type(
             "owned monitor snapshot",
             "source-free document",
@@ -461,9 +457,9 @@ impl Decode for MonitorSnapshotReceipt {
     }
     fn resume_decode(
         state: &mut Self::State,
-        _document: &SelectedTermDocument,
+        _document: &TermDocument,
         _work_budget: usize,
-    ) -> SelectedDecodeProgress<Self> {
+    ) -> DecodeProgress<Self> {
         match *state {}
     }
 }

@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use crate::{BeamException, ConvError, ExceptionClass, OwnedTerm};
 use crate::{
-    Decode, OwnedDecodeSession, SelectedDecodeProgress, SelectedEncodeRecipe, SelectedEncodeSource,
-    SelectedNodeId, SelectedNodeKind, SelectedTermDocument,
+    Decode, DecodeProgress, EncodeRecipe, EncodeSource, NodeId, NodeKind, OwnedDecodeSession,
+    TermDocument,
 };
 
 /// Why a typed import did not produce its value.
@@ -169,7 +169,7 @@ pub trait ProcessImportArguments: crate::Encode {
 #[doc(hidden)]
 pub fn retire_process_import_value<T>(value: T) {
     if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
-        crate::selected::contain_selected_encode_panic(incident);
+        crate::encode::contain_selected_encode_panic(incident);
     }
 }
 
@@ -196,18 +196,18 @@ pub enum ProcessImportPreparationError {
 pub fn prepare_process_import_arguments<A: ProcessImportArguments>(
     source: A,
     domain: Option<&dreamvm_term::VmIdentityDomain>,
-) -> Result<crate::SelectedEncodeRecipeTransfer, ProcessImportPreparationError> {
+) -> Result<crate::EncodeRecipeTransfer, ProcessImportPreparationError> {
     use ProcessImportPreparationError as Failure;
     let (recipe, roles, rejection, mut incident) = match domain {
         Some(domain) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::SelectedEncodeRecipe::try_from_borrowed_in(&source, domain)
+            crate::EncodeRecipe::try_from_borrowed_in(&source, domain)
         })) {
             Ok(Ok(recipe)) => (Some(recipe), Vec::new(), None, None),
             Ok(Err(failure)) => {
                 let (roles, rejection, incident) = failure.into_parts();
                 let rejection = rejection.map(|failure| match failure {
-                    crate::SelectedEncodeRejection::Storage
-                    | crate::SelectedEncodeRejection::Plan(
+                    crate::EncodeRejection::Storage
+                    | crate::EncodeRejection::Plan(
                         dreamvm_term::RegionSetTermBuildRejection::Allocation
                         | dreamvm_term::RegionSetTermBuildRejection::Capacity,
                     ) => Failure::Resources,
@@ -253,11 +253,11 @@ pub fn prepare_process_import_arguments<A: ProcessImportArguments>(
 
 /// Exact prepared import custody before its execution future is polled.
 #[doc(hidden)]
-pub struct PreparedProcessImport(Option<crate::SelectedEncodeRecipeTransfer>);
+pub struct PreparedProcessImport(Option<crate::EncodeRecipeTransfer>);
 
 impl PreparedProcessImport {
     /// Retain the original recipe without granting an execution scope.
-    pub fn new(recipe: crate::SelectedEncodeRecipeTransfer) -> Self {
+    pub fn new(recipe: crate::EncodeRecipeTransfer) -> Self {
         Self(Some(recipe))
     }
 
@@ -266,7 +266,7 @@ impl PreparedProcessImport {
     /// # Panics
     ///
     /// Panics if the internal move-only recipe custody is missing.
-    pub fn into_recipe(mut self) -> crate::SelectedEncodeRecipeTransfer {
+    pub fn into_recipe(mut self) -> crate::EncodeRecipeTransfer {
         self.0.take().expect("one original prepared process import")
     }
 }
@@ -299,7 +299,7 @@ impl<T> ProcessImport<T> {
     #[doc(hidden)]
     pub fn new(
         registration: &'static BeamImportRegistration,
-        arguments: crate::SelectedEncodeRecipeTransfer,
+        arguments: crate::EncodeRecipeTransfer,
     ) -> Self {
         Self {
             registration,
@@ -310,12 +310,7 @@ impl<T> ProcessImport<T> {
 
     /// Transfer the exact original recipe into its existing Apply action.
     #[doc(hidden)]
-    pub fn into_parts(
-        self,
-    ) -> (
-        &'static BeamImportRegistration,
-        crate::SelectedEncodeRecipeTransfer,
-    ) {
+    pub fn into_parts(self) -> (&'static BeamImportRegistration, crate::EncodeRecipeTransfer) {
         (self.registration, self.arguments.into_recipe())
     }
 }
@@ -328,7 +323,7 @@ pub trait PrepareProcessImportHost {
         &mut self,
         reg: &BeamImportRegistration,
         arguments: A,
-    ) -> Result<crate::SelectedEncodeRecipeTransfer, ImportError>;
+    ) -> Result<crate::EncodeRecipeTransfer, ImportError>;
 }
 
 /// Exclusive asynchronous process endpoint used by generated process imports.
@@ -338,7 +333,7 @@ pub trait AsyncProcessImportHost: PrepareProcessImportHost + Send {
     fn invoke_process_import(
         &mut self,
         reg: &'static BeamImportRegistration,
-        arguments: crate::SelectedEncodeRecipeTransfer,
+        arguments: crate::EncodeRecipeTransfer,
     ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_;
 }
 
@@ -349,7 +344,7 @@ pub trait BlockingProcessImportHost: PrepareProcessImportHost {
     fn invoke_process_import(
         &mut self,
         reg: &BeamImportRegistration,
-        arguments: crate::SelectedEncodeRecipeTransfer,
+        arguments: crate::EncodeRecipeTransfer,
     ) -> Result<OwnedTerm, ImportError>;
 }
 
@@ -360,7 +355,7 @@ pub trait FiberProcessImportHost: PrepareProcessImportHost {
     fn invoke_process_import(
         &mut self,
         reg: &BeamImportRegistration,
-        arguments: crate::SelectedEncodeRecipeTransfer,
+        arguments: crate::EncodeRecipeTransfer,
     ) -> Result<OwnedTerm, ImportError>;
 }
 
@@ -380,7 +375,7 @@ pub trait BlockingImportHost {
     fn invoke_import(
         &self,
         reg: &BeamImportRegistration,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         timeout: Duration,
     ) -> Result<OwnedTerm, ImportError>;
 }
@@ -392,7 +387,7 @@ pub trait AsyncImportHost {
     fn invoke_import_async(
         &self,
         reg: &'static BeamImportRegistration,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         timeout: Duration,
     ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_;
 }
@@ -405,7 +400,7 @@ pub trait FiberImportHost {
     fn invoke_import_fiber(
         &mut self,
         reg: &BeamImportRegistration,
-        args: Vec<SelectedEncodeRecipe>,
+        args: Vec<EncodeRecipe>,
         timeout: Duration,
     ) -> Result<OwnedTerm, ImportError>;
 }
@@ -415,7 +410,7 @@ pub trait FiberImportHost {
 pub fn invoke_and_decode<T: Decode, H: BlockingImportHost>(
     host: &H,
     reg: &BeamImportRegistration,
-    args: Vec<SelectedEncodeSource>,
+    args: Vec<EncodeSource>,
     timeout: Duration,
 ) -> Result<T, ImportError> {
     let outcome = host.invoke_import(reg, args, timeout)?;
@@ -427,7 +422,7 @@ pub fn invoke_and_decode<T: Decode, H: BlockingImportHost>(
 pub async fn invoke_and_decode_async<T: Decode, H: AsyncImportHost>(
     host: &H,
     reg: &'static BeamImportRegistration,
-    args: Vec<SelectedEncodeSource>,
+    args: Vec<EncodeSource>,
     timeout: Duration,
 ) -> Result<T, ImportError> {
     let outcome = host.invoke_import_async(reg, args, timeout).await?;
@@ -439,7 +434,7 @@ pub async fn invoke_and_decode_async<T: Decode, H: AsyncImportHost>(
 pub fn invoke_and_decode_fiber<T: Decode, H: FiberImportHost>(
     host: &mut H,
     reg: &BeamImportRegistration,
-    args: Vec<SelectedEncodeRecipe>,
+    args: Vec<EncodeRecipe>,
     timeout: Duration,
 ) -> Result<T, ImportError> {
     let outcome = host.invoke_import_fiber(reg, args, timeout)?;
@@ -462,50 +457,44 @@ fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, ImportError> {
     }
 }
 
-struct SelectedIsUndef(bool);
+struct IsUndef(bool);
 
-impl Decode for SelectedIsUndef {
+impl Decode for IsUndef {
     type State = Option<bool>;
 
-    fn begin_decode(
-        document: &SelectedTermDocument,
-        root: SelectedNodeId,
-    ) -> Result<Self::State, ConvError> {
+    fn begin_decode(document: &TermDocument, root: NodeId) -> Result<Self::State, ConvError> {
         Ok(Some(matches!(
             document.kind(root),
-            Some(SelectedNodeKind::Atom(atom)) if atom.as_str() == "undef"
+            Some(NodeKind::Atom(atom)) if atom.as_str() == "undef"
         )))
     }
 
     fn resume_decode(
         state: &mut Self::State,
-        _document: &SelectedTermDocument,
+        _document: &TermDocument,
         work_budget: usize,
-    ) -> SelectedDecodeProgress<Self> {
+    ) -> DecodeProgress<Self> {
         if work_budget == 0 {
-            return SelectedDecodeProgress::Pending { work_charged: 0 };
+            return DecodeProgress::Pending { work_charged: 0 };
         }
-        SelectedDecodeProgress::Ready {
+        DecodeProgress::Ready {
             value: Self(state.take().unwrap_or(false)),
             work_charged: 1,
         }
     }
 }
 
-struct SelectedFirstFrame {
+struct FirstFrame {
     module: Option<erly_symbols::Atom>,
     function: Option<erly_symbols::Atom>,
     arity: Option<u32>,
 }
 
-impl Decode for SelectedFirstFrame {
+impl Decode for FirstFrame {
     type State = Option<Self>;
 
-    fn begin_decode(
-        document: &SelectedTermDocument,
-        root: SelectedNodeId,
-    ) -> Result<Self::State, ConvError> {
-        let frame = if matches!(document.kind(root), Some(SelectedNodeKind::Cons)) {
+    fn begin_decode(document: &TermDocument, root: NodeId) -> Result<Self::State, ConvError> {
+        let frame = if matches!(document.kind(root), Some(NodeKind::Cons)) {
             document.child_at(root, 0)
         } else {
             None
@@ -513,24 +502,24 @@ impl Decode for SelectedFirstFrame {
         let tuple = frame.filter(|frame| {
             matches!(
                 document.kind(*frame),
-                Some(SelectedNodeKind::Tuple { arity }) if *arity >= 3
+                Some(NodeKind::Tuple { arity }) if *arity >= 3
             )
         });
         let module = tuple
             .and_then(|tuple| document.child_at(tuple, 0))
             .and_then(|node| match document.kind(node) {
-                Some(SelectedNodeKind::Atom(atom)) => Some(atom.clone()),
+                Some(NodeKind::Atom(atom)) => Some(atom.clone()),
                 _ => None,
             });
         let function = tuple
             .and_then(|tuple| document.child_at(tuple, 1))
             .and_then(|node| match document.kind(node) {
-                Some(SelectedNodeKind::Atom(atom)) => Some(atom.clone()),
+                Some(NodeKind::Atom(atom)) => Some(atom.clone()),
                 _ => None,
             });
         let arity = tuple
             .and_then(|tuple| document.child_at(tuple, 2))
-            .and_then(|node| selected_frame_arity(document, node));
+            .and_then(|node| frame_arity(document, node));
         Ok(Some(Self {
             module,
             function,
@@ -540,13 +529,13 @@ impl Decode for SelectedFirstFrame {
 
     fn resume_decode(
         state: &mut Self::State,
-        _document: &SelectedTermDocument,
+        _document: &TermDocument,
         work_budget: usize,
-    ) -> SelectedDecodeProgress<Self> {
+    ) -> DecodeProgress<Self> {
         if work_budget == 0 {
-            return SelectedDecodeProgress::Pending { work_charged: 0 };
+            return DecodeProgress::Pending { work_charged: 0 };
         }
-        SelectedDecodeProgress::Ready {
+        DecodeProgress::Ready {
             value: state.take().unwrap_or(Self {
                 module: None,
                 function: None,
@@ -557,16 +546,16 @@ impl Decode for SelectedFirstFrame {
     }
 }
 
-fn selected_frame_arity(document: &SelectedTermDocument, root: SelectedNodeId) -> Option<u32> {
-    if let Some(SelectedNodeKind::Small(value)) = document.kind(root) {
+fn frame_arity(document: &TermDocument, root: NodeId) -> Option<u32> {
+    if let Some(NodeKind::Small(value)) = document.kind(root) {
         return u32::try_from(*value).ok();
     }
     let mut count = 0_u32;
     let mut cursor = root;
     loop {
         match document.kind(cursor) {
-            Some(SelectedNodeKind::Nil) => return Some(count),
-            Some(SelectedNodeKind::Cons) => {
+            Some(NodeKind::Nil) => return Some(count),
+            Some(NodeKind::Cons) => {
                 count = count.checked_add(1)?;
                 cursor = document.child_at(cursor, 1)?;
             }
@@ -575,7 +564,7 @@ fn selected_frame_arity(document: &SelectedTermDocument, root: SelectedNodeId) -
     }
 }
 
-fn decode_selected_shape<T: Decode>(source: OwnedTerm) -> (OwnedTerm, Option<T>) {
+fn decode_shape<T: Decode>(source: OwnedTerm) -> (OwnedTerm, Option<T>) {
     match OwnedDecodeSession::<T>::drive(source, 256) {
         Ok((source, value)) => (source, Some(value)),
         Err((source, _)) => (source, None),
@@ -590,8 +579,8 @@ pub fn raised_import_error(exception: BeamException, reg: &BeamImportRegistratio
         reason,
         stacktrace,
     } = exception;
-    let (reason, is_undef) = decode_selected_shape::<SelectedIsUndef>(reason);
-    let (stacktrace, frame) = decode_selected_shape::<SelectedFirstFrame>(stacktrace);
+    let (reason, is_undef) = decode_shape::<IsUndef>(reason);
+    let (stacktrace, frame) = decode_shape::<FirstFrame>(stacktrace);
     let names_target = class == ExceptionClass::Error
         && is_undef.is_some_and(|value| value.0)
         && frame.is_some_and(|frame| {

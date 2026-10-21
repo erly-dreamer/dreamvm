@@ -1,6 +1,6 @@
 //! Destination forms used by native sends and calls.
 
-use dreamvm_nif::{Encode, SelectedEncodeFailure, SelectedEncodeRecipe};
+use dreamvm_nif::{Encode, EncodeFailure, EncodeRecipe};
 use dreamvm_term::Pid;
 use erly_symbols::{Atom, NodeName};
 
@@ -24,10 +24,10 @@ pub enum Dest {
     /// A name registered on a specific node (`{Name, Node}`).
     NameOnNode(Atom, NodeName),
     /// A `global`-registered name. A global name may be any BEAM value.
-    Global(SelectedEncodeRecipe),
+    Global(EncodeRecipe),
     /// A `{via, Module, Name}` destination: `Module:whereis_name(Name)`
     /// resolves it. `Name` may be any BEAM value.
-    Via(Atom, SelectedEncodeRecipe),
+    Via(Atom, EncodeRecipe),
 }
 
 /// Convert a value into a [`Dest`]. Implemented for the unambiguous shapes
@@ -98,8 +98,8 @@ impl Dest {
     ///
     /// Returns an encoding or recipe-preparation refusal with the original
     /// name and any already-created owned roles retained in the failure.
-    pub fn global<T: Encode>(name: T) -> Result<Self, SelectedEncodeFailure<T>> {
-        SelectedEncodeRecipe::try_from_owned(name).map(Self::Global)
+    pub fn global<T: Encode>(name: T) -> Result<Self, EncodeFailure<T>> {
+        EncodeRecipe::try_from_owned(name).map(Self::Global)
     }
 
     /// Prepare a `via` registry name for destination-owned building.
@@ -111,8 +111,8 @@ impl Dest {
     ///
     /// Returns an encoding or recipe-preparation refusal with the original
     /// name and any already-created owned roles retained in the failure.
-    pub fn via<T: Encode>(module: Atom, name: T) -> Result<Self, SelectedEncodeFailure<T>> {
-        SelectedEncodeRecipe::try_from_owned(name).map(|name| Self::Via(module, name))
+    pub fn via<T: Encode>(module: Atom, name: T) -> Result<Self, EncodeFailure<T>> {
+        EncodeRecipe::try_from_owned(name).map(|name| Self::Via(module, name))
     }
 }
 
@@ -122,8 +122,8 @@ enum DestTransfer {
     Alias(dreamvm_term::Ref),
     Name(Atom),
     NameOnNode(Atom, NodeName),
-    Global(dreamvm_nif::SelectedEncodeRecipeTransfer),
-    Via(Atom, dreamvm_nif::SelectedEncodeRecipeTransfer),
+    Global(dreamvm_nif::EncodeRecipeTransfer),
+    Via(Atom, dreamvm_nif::EncodeRecipeTransfer),
 }
 impl Dest {
     fn into_transfer(self) -> DestTransfer {

@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_messaging::ReplyScope;
 
-use dreamvm_nif::SelectedEncodeSource;
+use dreamvm_nif::EncodeSource;
 use dreamvm_process::CompletionSender;
 
 use dreamvm_term::{
@@ -55,7 +55,7 @@ use crate::{HostOp, OffVmCallSource, SendDest};
 pub type EvalPending = Arc<Mutex<HashMap<Ref, CompletionSender>>>;
 
 /// Send-safe typed argument sources carried by one selected off-VM eval.
-pub type EvalArgs = Vec<SelectedEncodeSource>;
+pub type EvalArgs = Vec<EncodeSource>;
 
 /// The live, VM-local node name observed by off-VM handles.
 ///

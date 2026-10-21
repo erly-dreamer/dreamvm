@@ -2350,7 +2350,7 @@ impl ProcessKernel {
         &mut self,
         caller: DreamPid,
         target: DreamPid,
-        source: dreamvm_nif::SelectedEncodeSource,
+        source: dreamvm_nif::EncodeSource,
         reply: std::sync::mpsc::Sender<bool>,
     ) -> bool {
         let local = self.services.identity_domain();

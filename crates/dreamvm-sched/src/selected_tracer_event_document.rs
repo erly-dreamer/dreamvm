@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use dreamvm_bif_traits::{
-    NifCallTermDocument as Document, NifLoadTermDocument, NifLoadTermDocumentCapacityRequest,
-    NifLoadTermDocumentParts, NifLoadTermDocumentProgress, NifLoadTermDocumentSession,
-    NifLoadTermNode, NifLoadTermNodeId, NifLoadTermNodeKind,
+    NifCallTermDocument as Document, TermDocument, TermDocumentCapacityRequest, TermDocumentParts,
+    TermDocumentProgress, TermDocumentSession, TermNode, TermNodeId, TermNodeKind,
 };
 use dreamvm_process::inbox::{
     ResidentRelationshipTraceTarget, ResidentSendTraceOperation, ResidentSendTraceTarget,
@@ -33,7 +32,7 @@ pub(crate) enum SelectedTracerEventDocumentProgress {
 )]
 enum Plan {
     Ready(Doc),
-    Owned(Option<NifLoadTermDocumentSession>, Option<Doc>),
+    Owned(Option<TermDocumentSession>, Option<Doc>),
     Tuple(Vec<Plan>),
     List(Vec<Plan>),
     Map(Vec<(Plan, Plan)>),
@@ -41,7 +40,7 @@ enum Plan {
 
 impl Plan {
     fn owned(source: &OwnedTerm) -> Self {
-        Self::Owned(Some(NifLoadTermDocumentSession::new(source.clone())), None)
+        Self::Owned(Some(TermDocumentSession::new(source.clone())), None)
     }
 
     fn advance(
@@ -58,7 +57,7 @@ impl Plan {
                     .take()
                     .expect("unfinished role retains its document session");
                 match active.resume(*remaining) {
-                    NifLoadTermDocumentProgress::Pending {
+                    TermDocumentProgress::Pending {
                         session: active,
                         work_charged,
                     } => {
@@ -66,24 +65,24 @@ impl Plan {
                         *session = Some(active);
                         Ok(false)
                     }
-                    NifLoadTermDocumentProgress::NeedCapacity {
+                    TermDocumentProgress::NeedCapacity {
                         session: active,
                         request,
                         work_charged,
                     } => {
                         *remaining -= work_charged;
                         *session = Some(match request {
-                            NifLoadTermDocumentCapacityRequest::CursorWork(required) => {
+                            TermDocumentCapacityRequest::CursorWork(required) => {
                                 match active.reserve_cursor_capacity(required) {
                                     Ok(active) => active,
                                     Err(failure) => failure.session,
                                 }
                             }
-                            NifLoadTermDocumentCapacityRequest::DocumentWork(_) => active,
+                            TermDocumentCapacityRequest::DocumentWork(_) => active,
                         });
                         Ok(false)
                     }
-                    NifLoadTermDocumentProgress::Ready {
+                    TermDocumentProgress::Ready {
                         source,
                         document,
                         work_charged,
@@ -99,8 +98,8 @@ impl Plan {
                         }));
                         Ok(true)
                     }
-                    NifLoadTermDocumentProgress::Failed { source, .. } => {
-                        *session = Some(NifLoadTermDocumentSession::new(source));
+                    TermDocumentProgress::Failed { source, .. } => {
+                        *session = Some(TermDocumentSession::new(source));
                         Err(SelectedTracerEventDocumentFailure::Projection)
                     }
                 }
@@ -183,22 +182,20 @@ fn mfa(module: &Atom, function: &Atom, last: Plan) -> Result<Plan, ()> {
 fn port(value: &dreamvm_term::Port) -> Result<Plan, ()> {
     let mut nodes = Vec::new();
     nodes.try_reserve_exact(1).map_err(|_| ())?;
-    nodes.push(NifLoadTermNode {
-        kind: NifLoadTermNodeKind::Port(value.clone()),
+    nodes.push(TermNode {
+        kind: TermNodeKind::Port(value.clone()),
         parent: None,
         first_child: None,
         last_child: None,
         next_sibling: None,
     });
-    let document = Arc::new(NifLoadTermDocument::from_bounded_visit(
-        NifLoadTermDocumentParts {
-            nodes,
-            root: NifLoadTermNodeId(0),
-            limbs: Vec::new(),
-            bytes: Vec::new(),
-            native_field_names: Vec::new(),
-        },
-    ));
+    let document = Arc::new(TermDocument::from_bounded_visit(TermDocumentParts {
+        nodes,
+        root: TermNodeId(0),
+        limbs: Vec::new(),
+        bytes: Vec::new(),
+        native_field_names: Vec::new(),
+    }));
     Ok(Plan::Ready(Arc::new(Document::Bounded {
         node: document.root(),
         document,

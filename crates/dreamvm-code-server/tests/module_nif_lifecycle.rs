@@ -42,8 +42,8 @@ fn callback_only(
     _transaction: &mut dreamvm_resources::NativeResourceTransaction,
     _resource_domain: &Arc<dreamvm_resources::NativeResourceDomain>,
     _timeslice: &mut dyn NativeLoadTimeslice,
-    _process: &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
-    _load_info: dreamvm_bif_traits::NifLoadTermDocument,
+    _process: &mut dyn dreamvm_bif_traits::NifCallProcessEnv,
+    _load_info: dreamvm_bif_traits::TermDocument,
 ) -> bool {
     true
 }

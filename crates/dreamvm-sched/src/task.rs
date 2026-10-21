@@ -259,7 +259,7 @@ pub(crate) enum PendingNativeBuildPurpose {
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
         deadline_ms: u64,
-        remaining: Vec<dreamvm_nif::SelectedEncodeRecipe>,
+        remaining: Vec<dreamvm_nif::EncodeRecipe>,
         arguments: Vec<dreamvm_term::OwnedTerm>,
     },
     ResolverName {
@@ -518,7 +518,7 @@ pub(crate) struct PendingResidentFiberEval {
     module: Option<erly_symbols::Atom>,
     function: Option<erly_symbols::Atom>,
     deadline_ms: u64,
-    remaining: Option<Vec<dreamvm_nif::SelectedEncodeRecipe>>,
+    remaining: Option<Vec<dreamvm_nif::EncodeRecipe>>,
     current: Option<PendingNativeResidentSendSource>,
     arguments: Option<Vec<dreamvm_term::OwnedTerm>>,
 }
@@ -528,8 +528,8 @@ impl PendingResidentFiberEval {
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
         deadline_ms: u64,
-        mut recipes: Vec<dreamvm_nif::SelectedEncodeRecipe>,
-    ) -> Result<Self, Vec<dreamvm_nif::SelectedEncodeRecipe>> {
+        mut recipes: Vec<dreamvm_nif::EncodeRecipe>,
+    ) -> Result<Self, Vec<dreamvm_nif::EncodeRecipe>> {
         let argument_count = recipes.len();
         let mut arguments = Vec::new();
         if arguments.try_reserve_exact(argument_count).is_err()
@@ -552,7 +552,7 @@ impl PendingResidentFiberEval {
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
         deadline_ms: u64,
-        remaining: Vec<dreamvm_nif::SelectedEncodeRecipe>,
+        remaining: Vec<dreamvm_nif::EncodeRecipe>,
         current: Option<PendingNativeResidentSendSource>,
         arguments: Vec<dreamvm_term::OwnedTerm>,
     ) -> Self {
@@ -572,7 +572,7 @@ impl PendingResidentFiberEval {
         erly_symbols::Atom,
         erly_symbols::Atom,
         u64,
-        Vec<dreamvm_nif::SelectedEncodeRecipe>,
+        Vec<dreamvm_nif::EncodeRecipe>,
         Option<PendingNativeResidentSendSource>,
         Vec<dreamvm_term::OwnedTerm>,
     ) {
@@ -622,7 +622,7 @@ pub(crate) struct PendingResidentFiberResolver {
 }
 
 impl PendingResidentFiberResolver {
-    pub(crate) fn new(module: erly_symbols::Atom, name: dreamvm_nif::SelectedEncodeRecipe) -> Self {
+    pub(crate) fn new(module: erly_symbols::Atom, name: dreamvm_nif::EncodeRecipe) -> Self {
         Self::from_parts(module, PendingNativeResidentSendSource::Encode(name))
     }
 
@@ -687,7 +687,7 @@ pub(crate) enum PendingResidentFiberExit {
 }
 
 impl PendingResidentFiberExit {
-    pub(crate) fn new(target: Pid, recipe: dreamvm_nif::SelectedEncodeRecipe) -> Self {
+    pub(crate) fn new(target: Pid, recipe: dreamvm_nif::EncodeRecipe) -> Self {
         Self::Unprepared {
             target,
             source: PendingNativeResidentSendSource::Encode(recipe),
@@ -1181,7 +1181,7 @@ impl Drop for PendingResidentFiberMultiCallRequest {
 impl PendingResidentFiberMultiCall {
     pub(crate) fn new(
         servers: Vec<dreamvm_messaging::Dest>,
-        request: dreamvm_nif::SelectedEncodeRecipe,
+        request: dreamvm_nif::EncodeRecipe,
         deadline_abs: Option<u64>,
     ) -> Self {
         Self::Unprepared(PendingResidentFiberMultiCallUnprepared::new(
@@ -1324,7 +1324,7 @@ pub(crate) enum PendingResidentFiberGenCallTarget {
 /// Source progression for one selected fiber gen-call envelope.
 pub(crate) enum PendingResidentFiberGenCallSource {
     Request(PendingNativeResidentSendSource),
-    Envelope(dreamvm_nif::SelectedEncodeRecipe),
+    Envelope(dreamvm_nif::EncodeRecipe),
 }
 
 /// Move-only pre-send gen-call transaction.
@@ -1342,7 +1342,7 @@ pub(crate) struct PendingResidentFiberGenCall {
 impl PendingResidentFiberGenCall {
     pub(crate) fn new(
         target: PendingResidentFiberGenCallTarget,
-        request: dreamvm_nif::SelectedEncodeRecipe,
+        request: dreamvm_nif::EncodeRecipe,
         reply_ref: dreamvm_term::Ref,
         deadline_abs: Option<u64>,
     ) -> Self {
@@ -1782,7 +1782,7 @@ impl PendingResidentSend {
     /// until the caller-owner send terminal commits or rejects it.
     pub(crate) fn rustler_nif(
         target: Pid,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        recipe: dreamvm_nif::EncodeRecipe,
         reply: std::sync::mpsc::Sender<bool>,
     ) -> Self {
         Self::NativeUnprepared {
@@ -1804,7 +1804,7 @@ impl PendingResidentSend {
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Result<Self, ResidentNifInitRequest> {
         let recipe =
-            match dreamvm_nif::SelectedEncodeSource::from_owned(source).seal_in(identity_domain) {
+            match dreamvm_nif::EncodeSource::from_owned(source).seal_in(identity_domain) {
                 Ok(recipe) => recipe,
                 Err(_) => return Err(request),
             };
@@ -1839,7 +1839,7 @@ impl PendingResidentSend {
 
     pub(crate) fn native(
         target: dreamvm_messaging::runtime::ReplyTarget,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        recipe: dreamvm_nif::EncodeRecipe,
     ) -> Self {
         Self::NativeUnprepared {
             target: target.into(),
@@ -1864,7 +1864,7 @@ impl PendingResidentSend {
 
     pub(crate) fn native_with_completion(
         target: Pid,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        recipe: dreamvm_nif::EncodeRecipe,
         completion: PendingNativeFiberSendContinuation,
     ) -> Self {
         Self::NativeUnprepared {
@@ -1877,7 +1877,7 @@ impl PendingResidentSend {
     pub(crate) fn mailbox_await(
         target: Pid,
         reply_ref: dreamvm_term::Ref,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        recipe: dreamvm_nif::EncodeRecipe,
         completion: PendingResidentMailboxAwaitStart,
         remote: bool,
         disconnected: bool,
@@ -1900,7 +1900,7 @@ impl PendingResidentSend {
     pub(crate) fn native_registered(
         name: erly_symbols::Atom,
         target: Pid,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        recipe: dreamvm_nif::EncodeRecipe,
     ) -> Self {
         Self::NativeUnprepared {
             target: PendingResidentSendTarget::Registered { name, target },
@@ -1914,7 +1914,7 @@ impl PendingResidentSend {
     pub(crate) fn native_remote_registered(
         name: erly_symbols::Atom,
         node: erly_symbols::NodeName,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        recipe: dreamvm_nif::EncodeRecipe,
     ) -> Self {
         Self::NativeUnprepared {
             target: PendingResidentSendTarget::RemoteRegistered {
@@ -1931,7 +1931,7 @@ impl PendingResidentSend {
 
     pub(crate) fn native_remote_pid_with_completion(
         target: Pid,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        recipe: dreamvm_nif::EncodeRecipe,
         completion: PendingNativeFiberSendContinuation,
     ) -> Self {
         let reply_ref = match &completion {
@@ -1954,7 +1954,7 @@ impl PendingResidentSend {
         name: dreamvm_term::AtomIndex,
         node: dreamvm_term::AtomIndex,
         reply_ref: dreamvm_term::Ref,
-        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        recipe: dreamvm_nif::EncodeRecipe,
         completion: PendingNativeFiberSendContinuation,
     ) -> Self {
         Self::NativeUnprepared {
@@ -5697,7 +5697,7 @@ pub(crate) enum PendingResidentMaterializationFlight {
 impl PendingResidentMaterialization {
     fn into_owner_transfer(
         self,
-        recipe_forward: Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>,
+        recipe_forward: Option<dreamvm_nif::EncodeRecipeCohortForward>,
         mut containment_forward: Option<crate::process_kernel::MaterializationContainmentForward>,
         mut destination_forward: Option<dreamvm_messaging::DestCohortForward>,
         mut stateless_bif_forward: Option<
@@ -5710,7 +5710,7 @@ impl PendingResidentMaterialization {
     ) -> (
         PendingResidentMaterializationFlight,
         Option<MailboxAwaitBoxInverse>,
-        Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
+        Option<dreamvm_nif::EncodeRecipeCohortInverse>,
         Option<crate::process_kernel::MaterializationContainmentInverse>,
         Option<dreamvm_messaging::DestCohortInverse>,
     ) {
@@ -5865,7 +5865,7 @@ impl PendingResidentMaterializationFlight {
     fn restore(
         self,
         mut mailbox: Option<MailboxAwaitBoxInverse>,
-        mut recipes: Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
+        mut recipes: Option<dreamvm_nif::EncodeRecipeCohortInverse>,
         mut containment_inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
         mut destination_inverse: Option<dreamvm_messaging::DestCohortInverse>,
         mut stateless_bif_inverse: Option<
@@ -6019,10 +6019,10 @@ pub(crate) struct ResidentMaterializationSeatForward {
     inverse_destinations: Vec<Option<dreamvm_messaging::DestCohortInverse>>,
     forward_containments: Vec<Option<crate::process_kernel::MaterializationContainmentForward>>,
     inverse_containments: Vec<Option<crate::process_kernel::MaterializationContainmentInverse>>,
-    forward_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>>,
+    forward_recipes: Vec<Option<dreamvm_nif::EncodeRecipeCohortForward>>,
     values: Vec<Option<PendingResidentMaterializationFlight>>,
     inverse_boxes: Vec<Option<MailboxAwaitBoxInverse>>,
-    inverse_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>>,
+    inverse_recipes: Vec<Option<dreamvm_nif::EncodeRecipeCohortInverse>>,
     stateless_bif: Option<dreamvm_interp::ResidentStatelessBifRequestTransferStorage>,
 }
 pub(crate) struct ResidentMaterializationSeatInverse {
@@ -6031,7 +6031,7 @@ pub(crate) struct ResidentMaterializationSeatInverse {
     inverse_containments: Vec<Option<crate::process_kernel::MaterializationContainmentInverse>>,
     values: Vec<Option<PendingResidentMaterialization>>,
     inverse_boxes: Vec<Option<MailboxAwaitBoxInverse>>,
-    inverse_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>>,
+    inverse_recipes: Vec<Option<dreamvm_nif::EncodeRecipeCohortInverse>>,
     stateless_bif: Option<dreamvm_interp::ResidentStatelessBifRequestRestoreStorage>,
 }
 impl ResidentMaterializationSeat {
@@ -7926,7 +7926,7 @@ impl PendingResidentFiberExitFlight {
 #[cfg(feature = "beam")]
 pub(crate) enum PendingResidentFiberGenCallSourceFlight {
     Request(PendingNativeResidentSendSourceFlight),
-    Envelope(dreamvm_nif::SelectedEncodeRecipeTransfer),
+    Envelope(dreamvm_nif::EncodeRecipeTransfer),
 }
 #[cfg(feature = "beam")]
 impl PendingResidentFiberGenCallSource {
@@ -8006,7 +8006,7 @@ pub(crate) enum PendingNativeBuildPurposeFlight {
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
         deadline_ms: u64,
-        remaining: dreamvm_nif::SelectedEncodeRecipeCohortTransfer,
+        remaining: dreamvm_nif::EncodeRecipeCohortTransfer,
         arguments: Vec<dreamvm_term::OwnedTerm>,
     },
     ResolverName {
@@ -8043,12 +8043,12 @@ pub(crate) enum PendingNativeBuildPurposeFlight {
 impl PendingNativeBuildPurpose {
     fn into_owner_transfer(
         self,
-        forward: Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>,
+        forward: Option<dreamvm_nif::EncodeRecipeCohortForward>,
         receive: &mut ReceiveRemovalCustodyInverse,
     ) -> (
         PendingNativeBuildPurposeFlight,
         Option<MailboxAwaitBoxInverse>,
-        Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
+        Option<dreamvm_nif::EncodeRecipeCohortInverse>,
     ) {
         let mut recipes = None;
         let mut forward = forward;
@@ -8166,7 +8166,7 @@ impl PendingNativeBuildPurposeFlight {
     fn restore(
         self,
         inverse: Option<MailboxAwaitBoxInverse>,
-        mut recipes: Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
+        mut recipes: Option<dreamvm_nif::EncodeRecipeCohortInverse>,
         receive: &mut ReceiveRemovalCustodyInverse,
     ) -> PendingNativeBuildPurpose {
         let restored = match self {
@@ -8279,7 +8279,7 @@ pub(crate) struct PendingResidentFiberEvalFlight {
     module: Option<erly_symbols::Atom>,
     function: Option<erly_symbols::Atom>,
     deadline_ms: u64,
-    remaining: Option<dreamvm_nif::SelectedEncodeRecipeCohortTransfer>,
+    remaining: Option<dreamvm_nif::EncodeRecipeCohortTransfer>,
     current: Option<PendingNativeResidentSendSourceFlight>,
     arguments: Option<Vec<dreamvm_term::OwnedTerm>>,
 }
@@ -8287,10 +8287,10 @@ pub(crate) struct PendingResidentFiberEvalFlight {
 impl PendingResidentFiberEval {
     fn into_owner_transfer(
         mut self,
-        forward: Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>,
+        forward: Option<dreamvm_nif::EncodeRecipeCohortForward>,
     ) -> (
         PendingResidentFiberEvalFlight,
-        Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
+        Option<dreamvm_nif::EncodeRecipeCohortInverse>,
     ) {
         let module = self.module.take();
         let function = self.function.take();
@@ -8324,7 +8324,7 @@ impl PendingResidentFiberEval {
 impl PendingResidentFiberEvalFlight {
     fn restore(
         mut self,
-        inverse: Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
+        inverse: Option<dreamvm_nif::EncodeRecipeCohortInverse>,
     ) -> PendingResidentFiberEval {
         let module = self.module.take();
         let function = self.function.take();
@@ -8541,12 +8541,12 @@ pub(crate) struct PendingNativeBuildRetirementFlight {
 impl PendingNativeBuildRetirement {
     fn into_owner_transfer(
         self,
-        forward: Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>,
+        forward: Option<dreamvm_nif::EncodeRecipeCohortForward>,
         receive: &mut ReceiveRemovalCustodyInverse,
     ) -> (
         PendingNativeBuildRetirementFlight,
         Option<MailboxAwaitBoxInverse>,
-        Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
+        Option<dreamvm_nif::EncodeRecipeCohortInverse>,
     ) {
         let Self { source, purpose } = self;
         let source = source.map(PendingNativeResidentSendSource::into_owner_transfer);
@@ -8563,7 +8563,7 @@ impl PendingNativeBuildRetirementFlight {
     fn restore(
         self,
         inverse: Option<MailboxAwaitBoxInverse>,
-        recipes: Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
+        recipes: Option<dreamvm_nif::EncodeRecipeCohortInverse>,
         receive: &mut ReceiveRemovalCustodyInverse,
     ) -> PendingNativeBuildRetirement {
         let Self { source, purpose } = self;
@@ -8768,7 +8768,7 @@ impl<P: SchedulingPolicy> Task<P> {
 impl PendingResidentMaterialization {
     fn prepare_recipe_forward(
         &self,
-    ) -> Result<Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>, TaskHolderRefusal> {
+    ) -> Result<Option<dreamvm_nif::EncodeRecipeCohortForward>, TaskHolderRefusal> {
         let recipes = match self {
             Self::FiberEval(value) => value.remaining.as_ref(),
             Self::FailedNativeBuild(value) => match &value.purpose {
@@ -8778,7 +8778,7 @@ impl PendingResidentMaterialization {
             _ => None,
         };
         recipes
-            .map(dreamvm_nif::SelectedEncodeRecipeCohortForward::prepare)
+            .map(dreamvm_nif::EncodeRecipeCohortForward::prepare)
             .transpose()
             .map_err(|_| TaskHolderRefusal::Allocation)
     }
@@ -8786,7 +8786,7 @@ impl PendingResidentMaterialization {
 impl PendingResidentMaterializationFlight {
     fn prepare_recipe_inverse(
         &self,
-    ) -> Result<Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>, TaskHolderRefusal> {
+    ) -> Result<Option<dreamvm_nif::EncodeRecipeCohortInverse>, TaskHolderRefusal> {
         let recipes = match self {
             Self::FiberEval(value) => value.remaining.as_ref(),
             Self::FailedNativeBuild(value) => match &value.purpose {
@@ -8796,7 +8796,7 @@ impl PendingResidentMaterializationFlight {
             _ => None,
         };
         recipes
-            .map(dreamvm_nif::SelectedEncodeRecipeCohortTransfer::prepare_restore)
+            .map(dreamvm_nif::EncodeRecipeCohortTransfer::prepare_restore)
             .transpose()
             .map_err(|_| TaskHolderRefusal::Allocation)
     }

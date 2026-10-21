@@ -323,7 +323,7 @@ waker only after both immediate capacity attempts fail.
 External eval and direct-call requests use a bounded Tokio channel. Awaiting
 methods apply backpressure; `try_*` methods report `EvalDispatchError::Full`.
 In the ordinary runtime, `HostOp::Eval` carries one
-`SelectedEncodeSource` per argument. Each source is `Send` and owns its exact
+`EncodeSource` per argument. Each source is `Send` and owns its exact
 Rust value; the scheduler creates a destination recipe only after the FIFO
 admits the request.
 The selected `HostOp::OffVmSendSource` carries one

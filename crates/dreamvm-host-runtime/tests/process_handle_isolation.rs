@@ -191,7 +191,7 @@ fn colliding_pids_never_cross_vm_process_handles() {
     assert_eq!(destinations.len(), 2);
 
     {
-        let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&process_a)
+        let recipe = dreamvm_nif::EncodeRecipe::try_from_borrowed(&process_a)
             .unwrap_or_else(|_| panic!("a process handle must encode through its pid"));
         let (roles, _plan) = recipe.into_parts();
         assert!(
@@ -511,7 +511,7 @@ fn dynamic_and_restart_factories_validate_each_fresh_process_spec() {
         .expect("spawn empty supervisor");
 
     {
-        let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&supervisor)
+        let recipe = dreamvm_nif::EncodeRecipe::try_from_borrowed(&supervisor)
             .unwrap_or_else(|_| panic!("a supervisor handle must delegate to its process pid"));
         let (roles, _plan) = recipe.into_parts();
         assert!(

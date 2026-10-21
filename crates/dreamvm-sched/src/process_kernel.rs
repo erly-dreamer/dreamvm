@@ -2700,7 +2700,7 @@ enum KernelShutdownAuthority {
 #[cfg(feature = "beam")]
 fn prepare_emulator_report_message(
     state: &ProcessState,
-    recipe: dreamvm_nif::SelectedEncodeRecipe,
+    recipe: dreamvm_nif::EncodeRecipe,
 ) -> Result<dreamvm_process::ResidentStagedMessage, ()> {
     let (owned, plan) = recipe.into_parts();
     let (payload, incident) = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(

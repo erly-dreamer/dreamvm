@@ -32,7 +32,7 @@ use dreamvm_interp::{
 };
 use dreamvm_ir::DreamModule;
 
-use dreamvm_nif::{CanonicalMapBuildBudget, Encode, SelectedEncodeContext, SelectedEncodeRecipe};
+use dreamvm_nif::{CanonicalMapBuildBudget, Encode, EncodeContext, EncodeRecipe};
 
 use dreamvm_process::Process;
 use dreamvm_process::{
@@ -1808,13 +1808,13 @@ struct SelectedEmulatorErrorReportEncode {
 }
 
 impl Encode for SelectedEmulatorErrorReportEncode {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         1
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         // Atom-key source work includes each key's bytes and visit. The
         // canonical builder seals comparison and ordering work before sorting:
@@ -2039,7 +2039,7 @@ impl SelectedNativeCrashReportEncode {
 }
 
 impl Encode for SelectedNativeCrashReportEncode {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         3 + self
             .neighbours
             .iter()
@@ -2056,9 +2056,9 @@ impl Encode for SelectedNativeCrashReportEncode {
             .sum::<usize>()
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let source = context.pid(self.source.clone())?;
         let gl = context.pid(self.group_leader.clone())?;
@@ -2209,7 +2209,7 @@ impl PendingEmulatorErrorReport {
             .group_leader
             .clone()
             .unwrap_or_else(|| process.pid.clone());
-        let recipe = match SelectedEncodeRecipe::try_from_owned(SelectedEmulatorErrorReportEncode {
+        let recipe = match EncodeRecipe::try_from_owned(SelectedEmulatorErrorReportEncode {
             source,
             group_leader,
             reason,
@@ -2232,7 +2232,7 @@ impl PendingEmulatorErrorReport {
     fn from_recipe(
         active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
         system_logger: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
-        recipe: SelectedEncodeRecipe,
+        recipe: EncodeRecipe,
     ) -> Result<Self, ()> {
         let message = active.prepare_emulator_report_message(recipe)?;
         Ok(Self {

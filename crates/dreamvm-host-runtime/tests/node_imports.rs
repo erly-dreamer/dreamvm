@@ -400,13 +400,13 @@ struct ImportArgument {
 }
 
 impl dreamvm_nif::Encode for ImportArgument {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
     {
         assert!(!self.panic_encode, "process import encoding incident");
-        dreamvm_nif::Encode::encode_selected(&self.value, context)
+        dreamvm_nif::Encode::encode(&self.value, context)
     }
 }
 

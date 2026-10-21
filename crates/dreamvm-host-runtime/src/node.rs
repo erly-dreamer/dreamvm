@@ -62,14 +62,11 @@ use dreamvm_nif::imports::{
 use dreamvm_nif::{BeamException, ConvError, Decode, Encode, OwnedTerm};
 
 use dreamvm_nif::{
-    OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession,
-    SelectedDecodeProgress, SelectedEncodeContext, SelectedNodeId, SelectedNodeKind,
-    SelectedTermDocument,
+    DecodeProgress, EncodeContext, NodeId, NodeKind, OwnedDecodeCapacityRequest,
+    OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession, TermDocument,
 };
 #[cfg(feature = "beam")]
-use dreamvm_nif::{
-    SelectedEncodeSource, SelectedSemanticTermDocument, SelectedSemanticTermDocumentSource,
-};
+use dreamvm_nif::{EncodeSource, SemanticTermDocument, SemanticTermDocumentSource};
 
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryHandle, SendDest};
 
@@ -828,11 +825,11 @@ impl std::fmt::Debug for SupervisorHandle {
 }
 
 impl Encode for SupervisorHandle {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.process.encode_selected(context)
+        self.process.encode(context)
     }
 }
 
@@ -1267,11 +1264,11 @@ impl std::hash::Hash for ProcessHandle {
 }
 
 impl Encode for ProcessHandle {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.identity.encode_selected(context)
+        self.identity.encode(context)
     }
 }
 
@@ -1281,7 +1278,7 @@ impl Encode for ProcessHandle {
 /// names retain their canonical [`Atom`]. BEAM-capable builds add named-node,
 /// `global`, and `via` constructors and matching inspection accessors. Default
 /// builds accept arbitrary [`Encode`] values for registry names. The selected
-/// migration build accepts a source-free `SelectedSemanticTermDocument`
+/// migration build accepts a source-free `SemanticTermDocument`
 /// instead, with [`Atom`] conversion as the common convenience. The
 /// representation is private so enabling an additive Cargo feature cannot
 /// invalidate an application's exhaustive match.
@@ -1313,10 +1310,10 @@ enum NodeDestRepr {
     NameOnNode(Atom, NodeName),
 
     #[cfg(feature = "beam")]
-    Global(SelectedSemanticTermDocument),
+    Global(SemanticTermDocument),
 
     #[cfg(feature = "beam")]
-    Via(Atom, SelectedSemanticTermDocument),
+    Via(Atom, SemanticTermDocument),
 }
 
 impl NodeDest {
@@ -1343,7 +1340,7 @@ impl NodeDest {
     /// selected semantic name.
     #[cfg(feature = "beam")]
     #[must_use]
-    pub fn global(name: impl Into<SelectedSemanticTermDocument>) -> Self {
+    pub fn global(name: impl Into<SemanticTermDocument>) -> Self {
         Self(NodeDestRepr::Global(name.into()))
     }
 
@@ -1351,7 +1348,7 @@ impl NodeDest {
     /// selected semantic name.
     #[cfg(feature = "beam")]
     #[must_use]
-    pub fn via(module: Atom, name: impl Into<SelectedSemanticTermDocument>) -> Self {
+    pub fn via(module: Atom, name: impl Into<SemanticTermDocument>) -> Self {
         Self(NodeDestRepr::Via(module, name.into()))
     }
 
@@ -1386,7 +1383,7 @@ impl NodeDest {
     /// Borrow the source-free name, when this is a selected `global` address.
     #[cfg(feature = "beam")]
     #[must_use]
-    pub fn as_global(&self) -> Option<&SelectedSemanticTermDocument> {
+    pub fn as_global(&self) -> Option<&SemanticTermDocument> {
         match &self.0 {
             NodeDestRepr::Global(name) => Some(name),
             _ => None,
@@ -1397,7 +1394,7 @@ impl NodeDest {
     /// selected `via` address.
     #[cfg(feature = "beam")]
     #[must_use]
-    pub fn as_via(&self) -> Option<(&Atom, &SelectedSemanticTermDocument)> {
+    pub fn as_via(&self) -> Option<(&Atom, &SemanticTermDocument)> {
         match &self.0 {
             NodeDestRepr::Via(module, name) => Some((module, name)),
             _ => None,
@@ -1933,10 +1930,7 @@ impl Node {
         args: Vec<OwnedTerm>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
-        let args = args
-            .into_iter()
-            .map(SelectedEncodeSource::from_owned)
-            .collect();
+        let args = args.into_iter().map(EncodeSource::from_owned).collect();
         self.eval_outcome(module, function, args, timeout).await
     }
 
@@ -1956,10 +1950,7 @@ impl Node {
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
         validate_mfa_arity(target, args.len())?;
-        let args = args
-            .into_iter()
-            .map(SelectedEncodeSource::from_owned)
-            .collect();
+        let args = args.into_iter().map(EncodeSource::from_owned).collect();
         self.eval_outcome_atoms(
             target.module.clone(),
             target.function.clone(),
@@ -1974,7 +1965,7 @@ impl Node {
         &self,
         module: &str,
         function: &str,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
         let (module, function) = eval_mfa_atoms(module, function)?;
@@ -1987,7 +1978,7 @@ impl Node {
         &self,
         module: Atom,
         function: Atom,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
         let deadline = AsyncDeadline::new(timeout);
@@ -2106,10 +2097,7 @@ impl Node {
     ) -> Result<OwnedTerm, EvalError> {
         crate::blocking::run(|| {
             let deadline = BlockingDeadline::new(timeout);
-            let args = args
-                .into_iter()
-                .map(SelectedEncodeSource::from_owned)
-                .collect();
+            let args = args.into_iter().map(EncodeSource::from_owned).collect();
             self.eval_blocking_owned_terms(module, function, args, deadline)
         })
     }
@@ -2132,7 +2120,7 @@ impl Node {
         &self,
         module: &str,
         function: &str,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
         crate::blocking::run(|| {
@@ -2158,10 +2146,7 @@ impl Node {
         crate::blocking::run(|| {
             validate_mfa_arity(target, args.len())?;
             let deadline = BlockingDeadline::new(timeout);
-            let args = args
-                .into_iter()
-                .map(SelectedEncodeSource::from_owned)
-                .collect();
+            let args = args.into_iter().map(EncodeSource::from_owned).collect();
             self.eval_blocking_owned_atoms(
                 target.module.clone(),
                 target.function.clone(),
@@ -2176,7 +2161,7 @@ impl Node {
         &self,
         module: &str,
         function: &str,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         deadline: BlockingDeadline,
     ) -> Result<OwnedTerm, EvalError> {
         let (module, function) = eval_mfa_atoms(module, function)?;
@@ -2188,7 +2173,7 @@ impl Node {
         &self,
         module: Atom,
         function: Atom,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         deadline: BlockingDeadline,
     ) -> Result<OwnedTerm, EvalError> {
         let alias = self.eval.mint_alias().map_err(|_| EvalError::VmStopped)?;
@@ -2226,7 +2211,7 @@ impl Node {
     async fn compile_eval(
         &self,
         stage: CompileStage,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         started: tokio::time::Instant,
         timeout: Duration,
     ) -> Result<OwnedTerm, CompileError> {
@@ -2272,7 +2257,7 @@ impl Node {
         let scanned = self
             .compile_eval(
                 CompileStage::Scan,
-                vec![SelectedEncodeSource::from_owned(chars)],
+                vec![EncodeSource::from_owned(chars)],
                 started,
                 timeout,
             )
@@ -2291,7 +2276,7 @@ impl Node {
             let parsed = self
                 .compile_eval(
                     CompileStage::Parse,
-                    vec![SelectedEncodeSource::from_owned(tokens)],
+                    vec![EncodeSource::from_owned(tokens)],
                     started,
                     timeout,
                 )
@@ -2308,8 +2293,8 @@ impl Node {
             .compile_eval(
                 CompileStage::Compile,
                 vec![
-                    SelectedEncodeSource::from_owned(forms),
-                    SelectedEncodeSource::from_owned(vec![
+                    EncodeSource::from_owned(forms),
+                    EncodeSource::from_owned(vec![
                         Atom::known("binary"),
                         Atom::known("return_errors"),
                     ]),
@@ -2323,8 +2308,8 @@ impl Node {
             .compile_eval(
                 CompileStage::Load,
                 vec![
-                    SelectedEncodeSource::from_owned(module),
-                    SelectedEncodeSource::from_owned(beam),
+                    EncodeSource::from_owned(module),
+                    EncodeSource::from_owned(beam),
                 ],
                 started,
                 timeout,
@@ -2348,7 +2333,7 @@ impl Node {
     ) -> Result<Atom, CompileError> {
         crate::blocking::run(|| {
             let deadline = BlockingDeadline::new(timeout);
-            let eval = |stage: CompileStage, args: Vec<SelectedEncodeSource>| {
+            let eval = |stage: CompileStage, args: Vec<EncodeSource>| {
                 let (module, function) = stage.mfa();
                 self.eval_blocking_owned_terms(module, function, args, deadline)
                     .map_err(|source| CompileError::Eval {
@@ -2358,10 +2343,7 @@ impl Node {
             };
 
             let chars = src.chars().map(|ch| ch as i64).collect::<Vec<_>>();
-            let scanned = eval(
-                CompileStage::Scan,
-                vec![SelectedEncodeSource::from_owned(chars)],
-            )?;
+            let scanned = eval(CompileStage::Scan, vec![EncodeSource::from_owned(chars)])?;
             let tokens = selected_compile_tagged_value(scanned, "ok", 1, CompileReplyKind::Scan)?;
             let form_tokens = selected_compile_form_tokens(tokens)?;
             let mut forms = Vec::new();
@@ -2372,10 +2354,7 @@ impl Node {
                     source: EvalError::EncodingUnavailable,
                 })?;
             for tokens in form_tokens {
-                let parsed = eval(
-                    CompileStage::Parse,
-                    vec![SelectedEncodeSource::from_owned(tokens)],
-                )?;
+                let parsed = eval(CompileStage::Parse, vec![EncodeSource::from_owned(tokens)])?;
                 forms.push(selected_compile_tagged_value(
                     parsed,
                     "ok",
@@ -2386,8 +2365,8 @@ impl Node {
             let compiled = eval(
                 CompileStage::Compile,
                 vec![
-                    SelectedEncodeSource::from_owned(forms),
-                    SelectedEncodeSource::from_owned(vec![
+                    EncodeSource::from_owned(forms),
+                    EncodeSource::from_owned(vec![
                         Atom::known("binary"),
                         Atom::known("return_errors"),
                     ]),
@@ -2397,8 +2376,8 @@ impl Node {
             let loaded = eval(
                 CompileStage::Load,
                 vec![
-                    SelectedEncodeSource::from_owned(module),
-                    SelectedEncodeSource::from_owned(beam),
+                    EncodeSource::from_owned(module),
+                    EncodeSource::from_owned(beam),
                 ],
             )?;
             selected_validate_loaded_module(loaded, &name)?;
@@ -3130,7 +3109,7 @@ impl Node {
     async fn resolve_whereis(
         &self,
         module: Atom,
-        name: SelectedSemanticTermDocument,
+        name: SemanticTermDocument,
         timeout: Duration,
     ) -> Result<SendDest, ResolveDestError> {
         let registry = module.clone();
@@ -3138,7 +3117,7 @@ impl Node {
             .eval_outcome_atoms(
                 module,
                 Atom::known("whereis_name"),
-                vec![SelectedEncodeSource::from_owned(name)],
+                vec![EncodeSource::from_owned(name)],
                 timeout,
             )
             .await
@@ -3161,7 +3140,7 @@ impl Node {
     fn resolve_whereis_blocking(
         &self,
         module: Atom,
-        name: SelectedSemanticTermDocument,
+        name: SemanticTermDocument,
         deadline: BlockingDeadline,
     ) -> Result<SendDest, ResolveDestError> {
         let registry = module.clone();
@@ -3169,7 +3148,7 @@ impl Node {
             .eval_blocking_owned_atoms(
                 module,
                 Atom::known("whereis_name"),
-                vec![SelectedEncodeSource::from_owned(name)],
+                vec![EncodeSource::from_owned(name)],
                 deadline,
             )
             .map_err(|source| {
@@ -4361,7 +4340,7 @@ fn selected_resolved_pid(
                 }));
             }
             OwnedDecodeProgress::Ready { source, value, .. } => {
-                if SelectedSemanticTermDocumentSource::from_owned(source)
+                if SemanticTermDocumentSource::from_owned(source)
                     .retire()
                     .is_err()
                 {
@@ -4662,25 +4641,25 @@ impl SelectedCallRequestFailure {
 struct SelectedCallRequest<T>(T);
 
 impl<T: Encode> Encode for SelectedCallRequest<T> {
-    fn selected_owned_role_count(&self) -> usize {
-        self.0.selected_owned_role_count()
+    fn owned_role_count(&self) -> usize {
+        self.0.owned_role_count()
     }
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.0.encode_selected(context)
+        self.0.encode(context)
     }
 }
 
 impl<T: Encode> Encode for SelectedGenCallEnvelope<T> {
-    fn selected_owned_role_count(&self) -> usize {
-        self.request.selected_owned_role_count()
+    fn owned_role_count(&self) -> usize {
+        self.request.owned_role_count()
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let call = context.atom(Atom::known("$gen_call"))?;
         let caller = context.pid(self.caller.clone())?;
@@ -4688,22 +4667,22 @@ impl<T: Encode> Encode for SelectedGenCallEnvelope<T> {
         let alias_tail = context.reference(self.alias.clone())?;
         let alias = context.cons(alias_head, alias_tail)?;
         let from = context.tuple(&[caller, alias])?;
-        let request = self.request.encode_selected(context)?;
+        let request = self.request.encode(context)?;
         context.tuple(&[call, from, request])
     }
 }
 
 impl<T: Encode> Encode for SelectedGenCastEnvelope<T> {
-    fn selected_owned_role_count(&self) -> usize {
-        self.request.selected_owned_role_count()
+    fn owned_role_count(&self) -> usize {
+        self.request.owned_role_count()
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let cast = context.atom(Atom::known("$gen_cast"))?;
-        let request = self.request.encode_selected(context)?;
+        let request = self.request.encode(context)?;
         context.tuple(&[cast, request])
     }
 }
@@ -4750,18 +4729,17 @@ fn seal_selected_call_recipe<T: Encode + SelectedOffVmCallRecipe>(
 ) -> Result<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan), SelectedOffVmCallRecipeSealFailure>
 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dreamvm_nif::SelectedEncodeRecipe::try_from_owned_in(source, identity_domain)
+        dreamvm_nif::EncodeRecipe::try_from_owned_in(source, identity_domain)
     }));
     match result {
         Ok(Ok(recipe)) => Ok(recipe.into_parts()),
         Ok(Err(failure)) => {
             retire_selected_call_recipe_value(failure.owned_roles);
             match failure.rejection {
-                dreamvm_nif::SelectedEncodeRejection::Storage => Err(
+                dreamvm_nif::EncodeRejection::Storage => Err(
                     SelectedOffVmCallRecipeSealFailure::Retry(Box::new(failure.source)),
                 ),
-                dreamvm_nif::SelectedEncodeRejection::RoleArity
-                | dreamvm_nif::SelectedEncodeRejection::Plan(_) => {
+                dreamvm_nif::EncodeRejection::RoleArity | dreamvm_nif::EncodeRejection::Plan(_) => {
                     retire_selected_call_recipe_value(failure.source);
                     Err(SelectedOffVmCallRecipeSealFailure::Fatal)
                 }
@@ -4881,14 +4859,8 @@ impl<T: Decode> Decode for SelectedCallReply<T> {
         T::decode_owned_root(&reply).map(|decoded| decoded.map(SelectedCallReply::Reply))
     }
 
-    fn begin_decode(
-        document: &SelectedTermDocument,
-        root: SelectedNodeId,
-    ) -> Result<Self::State, ConvError> {
-        if !matches!(
-            document.kind(root),
-            Some(SelectedNodeKind::Tuple { arity: 2 })
-        ) {
+    fn begin_decode(document: &TermDocument, root: NodeId) -> Result<Self::State, ConvError> {
+        if !matches!(document.kind(root), Some(NodeKind::Tuple { arity: 2 })) {
             return Ok(SelectedCallReplyDecodeState::Invalid);
         }
         let Some(reply) = document.child_at(root, 1) else {
@@ -4899,54 +4871,52 @@ impl<T: Decode> Decode for SelectedCallReply<T> {
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &SelectedTermDocument,
+        document: &TermDocument,
         work_budget: usize,
-    ) -> SelectedDecodeProgress<Self> {
+    ) -> DecodeProgress<Self> {
         if work_budget == 0 {
-            return SelectedDecodeProgress::Pending { work_charged: 0 };
+            return DecodeProgress::Pending { work_charged: 0 };
         }
         match state {
             SelectedCallReplyDecodeState::Invalid => {
                 *state = SelectedCallReplyDecodeState::Terminal;
-                SelectedDecodeProgress::Ready {
+                DecodeProgress::Ready {
                     value: SelectedCallReply::Invalid,
                     work_charged: 1,
                 }
             }
             SelectedCallReplyDecodeState::Reply(reply) => {
                 match T::resume_decode(reply, document, work_budget) {
-                    SelectedDecodeProgress::Ready {
+                    DecodeProgress::Ready {
                         value,
                         work_charged,
                     } => {
                         *state = SelectedCallReplyDecodeState::Terminal;
-                        SelectedDecodeProgress::Ready {
+                        DecodeProgress::Ready {
                             value: SelectedCallReply::Reply(value),
                             work_charged,
                         }
                     }
-                    SelectedDecodeProgress::Pending { work_charged } => {
-                        SelectedDecodeProgress::Pending { work_charged }
+                    DecodeProgress::Pending { work_charged } => {
+                        DecodeProgress::Pending { work_charged }
                     }
-                    SelectedDecodeProgress::NeedCapacity {
+                    DecodeProgress::NeedCapacity {
                         work_charged,
                         additional,
-                    } => SelectedDecodeProgress::NeedCapacity {
+                    } => DecodeProgress::NeedCapacity {
                         work_charged,
                         additional,
                     },
-                    SelectedDecodeProgress::Failed {
+                    DecodeProgress::Failed {
                         error,
                         work_charged,
-                    } => SelectedDecodeProgress::Failed {
+                    } => DecodeProgress::Failed {
                         error,
                         work_charged,
                     },
                 }
             }
-            SelectedCallReplyDecodeState::Terminal => {
-                SelectedDecodeProgress::Pending { work_charged: 0 }
-            }
+            SelectedCallReplyDecodeState::Terminal => DecodeProgress::Pending { work_charged: 0 },
         }
     }
 }
@@ -5084,7 +5054,7 @@ enum SelectedCompileRoot {
 
 #[cfg(feature = "beam")]
 struct SelectedCompileRootState {
-    root: SelectedNodeId,
+    root: NodeId,
     terminal: bool,
 }
 
@@ -5149,10 +5119,7 @@ impl Decode for SelectedCompileRoot {
         }
     }
 
-    fn begin_decode(
-        _document: &SelectedTermDocument,
-        root: SelectedNodeId,
-    ) -> Result<Self::State, ConvError> {
+    fn begin_decode(_document: &TermDocument, root: NodeId) -> Result<Self::State, ConvError> {
         Ok(SelectedCompileRootState {
             root,
             terminal: false,
@@ -5161,20 +5128,20 @@ impl Decode for SelectedCompileRoot {
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &SelectedTermDocument,
+        document: &TermDocument,
         work_budget: usize,
-    ) -> SelectedDecodeProgress<Self> {
+    ) -> DecodeProgress<Self> {
         if work_budget == 0 || state.terminal {
-            return SelectedDecodeProgress::Pending { work_charged: 0 };
+            return DecodeProgress::Pending { work_charged: 0 };
         }
         state.terminal = true;
         let value = match document.kind(state.root) {
-            Some(SelectedNodeKind::Tuple { arity }) => {
+            Some(NodeKind::Tuple { arity }) => {
                 let tag =
                     document
                         .child_at(state.root, 0)
                         .and_then(|child| match document.kind(child) {
-                            Some(SelectedNodeKind::Atom(tag)) => Some(tag.clone()),
+                            Some(NodeKind::Atom(tag)) => Some(tag.clone()),
                             _ => None,
                         });
                 match tag {
@@ -5182,11 +5149,11 @@ impl Decode for SelectedCompileRoot {
                     None => SelectedCompileRoot::UntaggedTuple,
                 }
             }
-            Some(SelectedNodeKind::Cons) => SelectedCompileRoot::Cons,
-            Some(SelectedNodeKind::Nil) => SelectedCompileRoot::Nil,
+            Some(NodeKind::Cons) => SelectedCompileRoot::Cons,
+            Some(NodeKind::Nil) => SelectedCompileRoot::Nil,
             _ => SelectedCompileRoot::Other,
         };
-        SelectedDecodeProgress::Ready {
+        DecodeProgress::Ready {
             value,
             work_charged: 1,
         }
@@ -5440,7 +5407,7 @@ impl BlockingImportHost for Node {
     fn invoke_import(
         &self,
         reg: &BeamImportRegistration,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         timeout: Duration,
     ) -> Result<OwnedTerm, ImportError> {
         crate::blocking::run(|| {
@@ -5456,7 +5423,7 @@ impl AsyncImportHost for Node {
     async fn invoke_import_async(
         &self,
         reg: &'static BeamImportRegistration,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         timeout: Duration,
     ) -> Result<OwnedTerm, ImportError> {
         self.eval_outcome(reg.module, reg.function, args, timeout)
@@ -5487,14 +5454,11 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
 }
 
 #[cfg(feature = "beam")]
-fn encode_args<A>(args: &[A]) -> Vec<SelectedEncodeSource>
+fn encode_args<A>(args: &[A]) -> Vec<EncodeSource>
 where
     A: Encode + Clone + Send + 'static,
 {
-    args.iter()
-        .cloned()
-        .map(SelectedEncodeSource::from_owned)
-        .collect()
+    args.iter().cloned().map(EncodeSource::from_owned).collect()
 }
 
 #[cfg(feature = "beam")]

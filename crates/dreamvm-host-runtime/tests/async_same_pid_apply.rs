@@ -154,7 +154,7 @@ fn async_apply_preserves_dictionary_group_leader_mailbox_and_parent_roots() {
 
 #[test]
 fn same_pid_apply_preserves_priority_mail_and_trace_takeover() {
-    use dreamvm_nif::SelectedEncodeSource;
+    use dreamvm_nif::EncodeSource;
     use erly_etf::Term;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -261,7 +261,7 @@ fn same_pid_apply_preserves_priority_mail_and_trace_takeover() {
         .eval_selected_sources_blocking(
             "convergence_apply_mailbox",
             "start_priority_trace_control",
-            vec![SelectedEncodeSource::from_owned(target.pid().clone())],
+            vec![EncodeSource::from_owned(target.pid().clone())],
             Duration::from_secs(5),
         )
         .unwrap();
@@ -523,7 +523,7 @@ fn vm_shutdown_retires_original_host_while_same_pid_apply_is_waiting() {
 
 #[test]
 fn beam_introspection_reads_dictionary_and_label_while_rust_owns_the_home() {
-    use dreamvm_nif::SelectedEncodeSource;
+    use dreamvm_nif::EncodeSource;
     let runtime = runtime();
     let node = runtime.node();
     let value = node
@@ -531,8 +531,8 @@ fn beam_introspection_reads_dictionary_and_label_while_rust_owns_the_home() {
             "lists",
             "seq",
             vec![
-                SelectedEncodeSource::from_owned(1_i64),
-                SelectedEncodeSource::from_owned(64_i64),
+                EncodeSource::from_owned(1_i64),
+                EncodeSource::from_owned(64_i64),
             ],
             Duration::from_secs(5),
         )
@@ -580,8 +580,8 @@ fn beam_introspection_reads_dictionary_and_label_while_rust_owns_the_home() {
             "erlang",
             "process_info",
             vec![
-                SelectedEncodeSource::from_owned(pid.clone()),
-                SelectedEncodeSource::from_owned((atom("dictionary"), atom("retained_key"))),
+                EncodeSource::from_owned(pid.clone()),
+                EncodeSource::from_owned((atom("dictionary"), atom("retained_key"))),
             ],
             Duration::from_secs(5),
         )
@@ -601,8 +601,8 @@ fn beam_introspection_reads_dictionary_and_label_while_rust_owns_the_home() {
             "erlang",
             "process_info",
             vec![
-                SelectedEncodeSource::from_owned(pid),
-                SelectedEncodeSource::from_owned(atom("label")),
+                EncodeSource::from_owned(pid),
+                EncodeSource::from_owned(atom("label")),
             ],
             Duration::from_secs(5),
         )

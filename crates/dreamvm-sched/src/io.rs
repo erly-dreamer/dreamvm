@@ -53,13 +53,13 @@ pub(crate) struct SelectedTraceDeliveredMessage {
 }
 
 impl dreamvm_nif::Encode for SelectedTraceDeliveredMessage {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         0
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let tag = context.atom(erly_symbols::Atom::known("trace_delivered"))?;
         let target = match &self.target {
@@ -211,13 +211,13 @@ pub(crate) struct SelectedOsSignalMessage {
 }
 
 impl dreamvm_nif::Encode for SelectedOsSignalMessage {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         0
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let notify = context.atom(erly_symbols::Atom::known("notify"))?;
         let signal = context.atom(self.signal.clone())?;

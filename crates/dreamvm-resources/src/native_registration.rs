@@ -117,7 +117,7 @@ pub trait NativeLoadTimeslice {
 /// Source-free Rustler callback invoked once by its admitted runtime purpose.
 #[doc(hidden)]
 pub type NativeNifCallCallback = fn(
-    &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
+    &mut dyn dreamvm_bif_traits::NifCallProcessEnv,
     &mut dyn NativeLoadTimeslice,
     &[Arc<dreamvm_bif_traits::NifCallTermDocument>],
 ) -> dreamvm_bif_traits::NifCallOutcome;

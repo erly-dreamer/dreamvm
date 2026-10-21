@@ -52,8 +52,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             RunningResidentNifInitPreparationFailure as PreparationFailure,
         };
         use dreamvm_bif_traits::{
-            NifLoadTermDocumentCapacityRequest as CapacityRequest,
-            NifLoadTermDocumentProgress as DocumentProgress,
+            TermDocumentCapacityRequest as CapacityRequest,
+            TermDocumentProgress as DocumentProgress,
         };
         use dreamvm_interp::{ResidentNifInitFailure as Failure, ResidentNifInitProgressStage};
 

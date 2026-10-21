@@ -4,9 +4,7 @@ use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use dreamvm_nif::__private::RegionSetTermBuildRejection;
-use dreamvm_nif::{
-    Encode, OwnedTerm, SelectedEncodeFailure, SelectedEncodeRecipe, SelectedEncodeRejection,
-};
+use dreamvm_nif::{Encode, EncodeFailure, EncodeRecipe, EncodeRejection, OwnedTerm};
 use dreamvm_term::{Pid, Ref, VmIdentityDomain};
 
 /// Opaque identity for the VM that produced a process-home reply capability.
@@ -117,8 +115,8 @@ impl<T: Encode + Send + 'static> PrepareSelectedNodeReply for TypedSelectedNodeR
             .as_ref()
             .expect("a selected node reply source prepares at most once");
         let recipe = match identity_domain {
-            Some(domain) => SelectedEncodeRecipe::try_from_borrowed_in(source, domain),
-            None => SelectedEncodeRecipe::try_from_borrowed(source),
+            Some(domain) => EncodeRecipe::try_from_borrowed_in(source, domain),
+            None => EncodeRecipe::try_from_borrowed(source),
         };
         match recipe {
             Ok(recipe) => {
@@ -168,11 +166,10 @@ impl<T: Encode + Send + 'static> PrepareSelectedNodeReply for TypedSelectedNodeR
 
 /// Only host storage pressure is transient. `Capacity` describes the value
 /// itself (a NaN float, an oversize fun or map), so retrying cannot succeed.
-fn selected_encode_rejection_is_retryable(rejection: &SelectedEncodeRejection) -> bool {
+fn selected_encode_rejection_is_retryable(rejection: &EncodeRejection) -> bool {
     matches!(
         rejection,
-        SelectedEncodeRejection::Storage
-            | SelectedEncodeRejection::Plan(RegionSetTermBuildRejection::Allocation)
+        EncodeRejection::Storage | EncodeRejection::Plan(RegionSetTermBuildRejection::Allocation)
     )
 }
 fn retire_one_contained<T>(value: T) -> Option<SelectedNodeReplyPanic> {
@@ -310,16 +307,16 @@ pub enum SelectedNodeReplyPreparation {
     /// The sole thread-bound build recipe is ready for resident settlement.
     Ready {
         /// Destination-owned reply envelope recipe.
-        recipe: SelectedEncodeRecipe,
+        recipe: EncodeRecipe,
         /// Source retirement observed a contained destructor incident.
         retirement_incident: bool,
     },
     /// Host-only storage can grow before retrying the same installed source.
-    Retry(SelectedEncodeRejection),
+    Retry(EncodeRejection),
     /// Semantic preparation or source retirement failed terminally.
     Fatal {
         /// Typed semantic rejection, absent when the encoder panicked.
-        rejection: Option<SelectedEncodeRejection>,
+        rejection: Option<EncodeRejection>,
         /// First retained panic payload, if any.
         incident: Option<SelectedNodeReplyPanic>,
     },
@@ -420,7 +417,7 @@ impl ReplyTo {
         self,
         scope: &ReplyScope,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedEncodeRecipe), SelectedReplyFailure<T>> {
+    ) -> Result<(ReplyTarget, EncodeRecipe), SelectedReplyFailure<T>> {
         if let Some(error) = self.scope_error(scope) {
             return Err(SelectedReplyFailure::Scope {
                 capability: self,
@@ -440,7 +437,7 @@ impl ReplyTo {
     pub fn into_unscoped_reply_recipe<T: Encode>(
         self,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedEncodeRecipe), SelectedReplyFailure<T>> {
+    ) -> Result<(ReplyTarget, EncodeRecipe), SelectedReplyFailure<T>> {
         if let Some(error) = self.unscoped_error() {
             return Err(SelectedReplyFailure::Scope {
                 capability: self,
@@ -499,9 +496,9 @@ impl ReplyTo {
     fn into_reply_parts<T: Encode>(
         self,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedEncodeRecipe), SelectedReplyFailure<T>> {
+    ) -> Result<(ReplyTarget, EncodeRecipe), SelectedReplyFailure<T>> {
         let target = ReplyTarget::select(self.alias, self.reply_ref, self.from_pid);
-        match SelectedEncodeRecipe::try_from_owned((self.reply_tag, value)) {
+        match EncodeRecipe::try_from_owned((self.reply_tag, value)) {
             Ok(recipe) => Ok((target, recipe)),
             Err(failure) => Err(SelectedReplyFailure::Encode { target, failure }),
         }
@@ -540,7 +537,7 @@ pub enum SelectedReplyFailure<T> {
         /// Exact already-selected target.
         target: ReplyTarget,
         /// Exact reply tuple source and any roles formed before refusal.
-        failure: SelectedEncodeFailure<(OwnedTerm, T)>,
+        failure: EncodeFailure<(OwnedTerm, T)>,
     },
 }
 
@@ -550,7 +547,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use dreamvm_nif::__private::{BuiltTerm, RegionSetTermBuildRejection};
-    use dreamvm_nif::SelectedEncodeContext;
+    use dreamvm_nif::EncodeContext;
     use erly_symbols::Atom;
 
     use super::*;
@@ -560,9 +557,9 @@ mod tests {
     }
 
     impl Encode for RetryEncode {
-        fn encode_selected<'build>(
+        fn encode<'build>(
             &self,
-            context: &mut SelectedEncodeContext<'build, '_>,
+            context: &mut EncodeContext<'build, '_>,
         ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
             if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(RegionSetTermBuildRejection::Allocation);
@@ -618,7 +615,7 @@ mod tests {
         assert_reply_tag(&failure.owned_roles[0]);
         let (recovered_tag, recovered_value) = failure.source;
         assert_reply_tag(&recovered_tag);
-        let retried = match SelectedEncodeRecipe::try_from_owned((recovered_tag, recovered_value)) {
+        let retried = match EncodeRecipe::try_from_owned((recovered_tag, recovered_value)) {
             Ok(recipe) => recipe,
             Err(_) => panic!("exact recovered reply source retries"),
         };
@@ -645,7 +642,7 @@ mod tests {
         assert!(matches!(target, ReplyTarget::Pid(_)));
         assert!(matches!(
             source.prepare(),
-            SelectedNodeReplyPreparation::Retry(SelectedEncodeRejection::Plan(
+            SelectedNodeReplyPreparation::Retry(EncodeRejection::Plan(
                 RegionSetTermBuildRejection::Allocation
             ))
         ));
@@ -674,9 +671,7 @@ mod tests {
         assert!(matches!(
             source.prepare(),
             SelectedNodeReplyPreparation::Fatal {
-                rejection: Some(SelectedEncodeRejection::Plan(
-                    RegionSetTermBuildRejection::Capacity
-                )),
+                rejection: Some(EncodeRejection::Plan(RegionSetTermBuildRejection::Capacity)),
                 ..
             }
         ));
@@ -687,9 +682,9 @@ mod tests {
     }
 
     impl Encode for PanicOnRetireEncode {
-        fn encode_selected<'build>(
+        fn encode<'build>(
             &self,
-            context: &mut SelectedEncodeContext<'build, '_>,
+            context: &mut EncodeContext<'build, '_>,
         ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
             context.signed(89)
         }
@@ -732,13 +727,13 @@ mod tests {
     }
 
     impl Encode for PanicWhileEncoding {
-        fn selected_owned_role_count(&self) -> usize {
+        fn owned_role_count(&self) -> usize {
             1
         }
 
-        fn encode_selected<'build>(
+        fn encode<'build>(
             &self,
-            context: &mut SelectedEncodeContext<'build, '_>,
+            context: &mut EncodeContext<'build, '_>,
         ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
             let _ = context.owned_role(OwnedTerm::portable_atom(Atom::known("fresh_role")))?;
             panic!("hostile selected reply encoder")

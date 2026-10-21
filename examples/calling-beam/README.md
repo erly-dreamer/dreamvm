@@ -11,7 +11,7 @@ It walks through four things in order:
 4. seeing what each kind of failure looks like as a typed Rust value.
 
 The `Enum.join/2` call combines a Rust list and a string separator using
-`SelectedEncodeSource` arguments. DREAM builds each argument in the receiving
+`EncodeSource` arguments. DREAM builds each argument in the receiving
 VM and returns an `OwnedTerm`; an `OwnedDecodeSession<String>` reads that reply
 in bounded slices without borrowing a process heap.
 

@@ -42,7 +42,7 @@ fn selected_named_enum_maps_retain_bounded_field_semantics() {
 
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_owner, lease) = runtime.claim_term_domain_owner().expect("one test owner");
-    let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
+    let recipe = dreamvm_nif::EncodeRecipe::try_from_owned((
         dreamvm_nif::__private::Atom::known("data"),
         NamedWirePayload {
             payload: 42,
@@ -116,7 +116,7 @@ fn named_variant_omits_a_none_field_and_round_trips() {
         retries: 3,
         note: None,
     };
-    let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_owned(original)
+    let recipe = dreamvm_nif::EncodeRecipe::try_from_owned(original)
         .unwrap_or_else(|_| panic!("named variant encodes"));
     let (roles, plan) = recipe.into_parts();
     assert!(roles.is_empty());

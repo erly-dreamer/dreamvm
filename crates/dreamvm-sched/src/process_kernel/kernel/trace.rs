@@ -3032,8 +3032,7 @@ impl ProcessKernel {
     > {
         use dreamvm_bif_traits::{
             NifCallOutcome, NifCallTermDocument as Document,
-            NifLoadTermDocumentCapacityRequest as Capacity,
-            NifLoadTermDocumentProgress as Progress,
+            TermDocumentCapacityRequest as Capacity, TermDocumentProgress as Progress,
         };
         use dreamvm_error::{SelectedTraceChangeOutcome as Outcome, YieldingTrace4Purpose};
         use dreamvm_trace::registry::SelectedTraceDestination as Destination;
@@ -3135,7 +3134,7 @@ impl ProcessKernel {
                 admission: selected,
                 state: enabled
                     .is_none()
-                    .then(|| dreamvm_bif_traits::NifLoadTermDocumentSession::new(state)),
+                    .then(|| dreamvm_bif_traits::TermDocumentSession::new(state)),
                 arguments: None,
                 result: None,
                 enabled,

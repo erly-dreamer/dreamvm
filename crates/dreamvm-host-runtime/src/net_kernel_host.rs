@@ -255,7 +255,7 @@ impl dreamvm_bif_erlang::lifecycle::NetKernelCallerApply for NetKernelMailboxCal
         Box::pin(async move {
             let arguments = dreamvm_node_substrate::ProcessApplyArguments::Encoded {
                 arity,
-                source: dreamvm_nif::SelectedEncodeSource::from_owned(
+                source: dreamvm_nif::EncodeSource::from_owned(
                     dreamvm_node_substrate::EtfArgsEncode(args),
                 ),
             };

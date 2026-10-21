@@ -4,15 +4,15 @@
 
 use core::convert::Infallible;
 use dreamvm_nif::{
-    Bytes, OwnedDecodeSession, OwnedTerm, OwnedTermDocumentCapacityRequest,
-    OwnedTermDocumentProgress, OwnedTermDocumentSession, SelectedEncodeRecipe, SelectedNodeKind,
+    Bytes, EncodeRecipe, NodeKind, OwnedDecodeSession, OwnedTerm, OwnedTermDocumentCapacityRequest,
+    OwnedTermDocumentProgress, OwnedTermDocumentSession,
 };
 use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry};
 
 fn owned_binary(bytes: Vec<u8>) -> OwnedTerm {
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_owner, lease) = runtime.claim_term_domain_owner().expect("one test owner");
-    let recipe = SelectedEncodeRecipe::try_from_owned(Bytes::from(bytes))
+    let recipe = EncodeRecipe::try_from_owned(Bytes::from(bytes))
         .unwrap_or_else(|failure| panic!("binary recipe: {:?}", failure.rejection));
     let (roles, plan) = recipe.into_parts();
     assert!(roles.is_empty());
@@ -25,7 +25,7 @@ fn owned_binary(bytes: Vec<u8>) -> OwnedTerm {
     source
 }
 
-fn document_root_kind(source: OwnedTerm) -> (OwnedTerm, SelectedNodeKind) {
+fn document_root_kind(source: OwnedTerm) -> (OwnedTerm, NodeKind) {
     let mut session = OwnedTermDocumentSession::new(source);
     loop {
         match session.resume(64) {
@@ -55,7 +55,7 @@ fn large_binary_is_retained_and_decodes_to_its_exact_bytes() {
     let expected: Vec<u8> = (0..=255).cycle().take(300).collect();
     let (source, kind) = document_root_kind(owned_binary(expected.clone()));
     assert!(
-        matches!(kind, SelectedNodeKind::RetainedBinary(_)),
+        matches!(kind, NodeKind::RetainedBinary(_)),
         "a fragment-backed binary keeps its source allocation: {kind:?}"
     );
 

@@ -16,14 +16,14 @@ to read a process heap outside its destination scope.
 
 ## Public API
 
-- `Encode` prepares a destination-neutral `SelectedEncodeRecipe` with exact
+- `Encode` prepares a destination-neutral `EncodeRecipe` with exact
   owned roles and one build plan. Fiber and external process-scope code may
   form a recipe directly and move its existing inert transfer into ingress.
   Owned off-thread calls can retain the exact `Send` Rust value in
-  `SelectedEncodeSource` until scheduler admission.
+  `EncodeSource` until scheduler admission.
 - `Decode` advances `OwnedDecodeSession<T>` under an explicit work budget.
   Pending, capacity, and failure outcomes retain the exact `OwnedTerm` source
-  or the session that owns it. `SelectedSemanticTermDocumentSession` produces
+  or the session that owns it. `SemanticTermDocumentSession` produces
   an immutable host document when an open-ended canonical value must be kept
   outside the VM.
 - Machine integer decoders accept canonical small and bounded bignum values
@@ -58,7 +58,7 @@ to read a process heap outside its destination scope.
 
 ## Ownership and safety
 
-`SelectedEncodeSource` owns one Rust value and has no destination-local plan.
+`EncodeSource` owns one Rust value and has no destination-local plan.
 The scheduler turns it into canonical roles only after bounded admission.
 Preparation failure returns the source and all roles already formed.
 The same-pid argument producer can prepare through a borrowed source seam,
@@ -69,7 +69,7 @@ Destination-aware sealing preserves local PID, reference, and port authority
 only in the receiving VM. Foreign typed identities become external canonical
 values retained by that VM. This conversion does not import foreign owned
 roots or reclassify an external value as local from matching node fields.
-`SelectedEncodeRecipe` is move-only; the destination owner installs it in one
+`EncodeRecipe` is move-only; the destination owner installs it in one
 term scope. Neither public path exposes an execution word, root identifier, or
 resident borrow. The Rustler call-document encoder installs constructed lists
 and maps through the same destination-owned cons and canonical-map builder as
@@ -84,7 +84,7 @@ when its visible payload is small or empty.
 
 `OwnedDecodeSession<T>` owns its source, visit cursor, and generated decoder
 state. Its bounded steps never invent a replacement owner on retry. A
-completed `SelectedSemanticTermDocument` contains only canonical identities
+completed `SemanticTermDocument` contains only canonical identities
 and immutable host storage, so it cannot grant a process-heap projection.
 Magic-reference recovery may publish a weak association after a completed
 source projection; it is not another value owner.

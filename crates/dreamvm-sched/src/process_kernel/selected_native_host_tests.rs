@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_fiber::{FiberBuild, FiberFuture, selected_normal_completion};
-use dreamvm_nif::{Encode, SelectedEncodeContext};
+use dreamvm_nif::{Encode, EncodeContext};
 use dreamvm_process::SpawnOpts;
 use dreamvm_term::{BuiltTerm, OwnedTermVisitEvent, OwnedTermVisitor, RegionSetTermBuildRejection};
 
@@ -45,9 +45,9 @@ struct RetryOnce {
 }
 
 impl Encode for RetryOnce {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err(RegionSetTermBuildRejection::Allocation);

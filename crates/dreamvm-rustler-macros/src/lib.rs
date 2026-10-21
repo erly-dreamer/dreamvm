@@ -468,7 +468,7 @@ fn lower_selected_semantic_call(
     Ok(quote! {
         #(#callback_attrs)*
         fn #callback(
-            process: &mut dyn ::rustler::__private::bif_traits::NifLoadProcessEnv,
+            process: &mut dyn ::rustler::__private::bif_traits::NifCallProcessEnv,
             timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
             arguments: &[::std::sync::Arc<::rustler::__private::bif_traits::NifCallTermDocument>],
         ) -> ::rustler::__private::SelectedNifCallOutcome {
@@ -770,8 +770,8 @@ pub fn init(input: TokenStream) -> TokenStream {
                     transaction: &mut ::rustler::__private::resources::NativeResourceTransaction,
                     resource_domain: &::std::sync::Arc<::rustler::__private::resources::NativeResourceDomain>,
                     timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
-                    process: &mut dyn ::rustler::__private::bif_traits::NifLoadProcessEnv,
-                    load_info: ::rustler::__private::bif_traits::NifLoadTermDocument,
+                    process: &mut dyn ::rustler::__private::bif_traits::NifCallProcessEnv,
+                    load_info: ::rustler::__private::bif_traits::TermDocument,
                 ) -> bool {
                     ::rustler::__private::run_selected_init_callback(
                         transaction,

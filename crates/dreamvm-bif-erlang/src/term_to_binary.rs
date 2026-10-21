@@ -17,9 +17,8 @@ use dreamvm_alloc::{AllocationCategory, with_current_category};
 use dreamvm_bif_traits::ExportLookup;
 
 use dreamvm_bif_traits::{
-    BifArgs, FragmentBigIntSign, FunKind, NativeCall, NifCallTermDocument, NifLoadFunHeader,
-    NifLoadTermDocument, NifLoadTermDocumentParts, NifLoadTermNode, NifLoadTermNodeId,
-    NifLoadTermNodeKind, NifLoadTermRange,
+    BifArgs, FragmentBigIntSign, FunKind, NativeCall, NifCallTermDocument, TermDocument,
+    TermDocumentParts, TermFunHeader, TermNode, TermNodeId, TermNodeKind, TermRange,
 };
 
 use dreamvm_error::{
@@ -2518,13 +2517,13 @@ pub fn bif_term_to_iovec_2_selected<'call>(
 // ---------------------------------------------------------------------------
 
 fn append_nif_call_document_node(
-    parts: &mut NifLoadTermDocumentParts,
-    kind: NifLoadTermNodeKind,
-    children: &[NifLoadTermNodeId],
-) -> Option<NifLoadTermNodeId> {
+    parts: &mut TermDocumentParts,
+    kind: TermNodeKind,
+    children: &[TermNodeId],
+) -> Option<TermNodeId> {
     parts.nodes.try_reserve(1).ok()?;
-    let node = NifLoadTermNodeId(parts.nodes.len());
-    parts.nodes.push(NifLoadTermNode {
+    let node = TermNodeId(parts.nodes.len());
+    parts.nodes.push(TermNode {
         kind,
         parent: None,
         first_child: children.first().copied(),
@@ -2539,11 +2538,11 @@ fn append_nif_call_document_node(
     Some(node)
 }
 
-fn extend_nif_call_document_bytes(storage: &mut Vec<u8>, bytes: &[u8]) -> Option<NifLoadTermRange> {
+fn extend_nif_call_document_bytes(storage: &mut Vec<u8>, bytes: &[u8]) -> Option<TermRange> {
     let start = storage.len();
     storage.try_reserve(bytes.len()).ok()?;
     storage.extend_from_slice(bytes);
-    Some(NifLoadTermRange::new(start, storage.len()))
+    Some(TermRange::new(start, storage.len()))
 }
 
 fn build_nif_call_document(
@@ -2552,19 +2551,19 @@ fn build_nif_call_document(
 ) -> Option<Arc<NifCallTermDocument>> {
     use dreamvm_etf::SelectedEtfTermBuildOp as Op;
     let mut native_record_atom_indices = Vec::new();
-    let mut parts = NifLoadTermDocumentParts {
+    let mut parts = TermDocumentParts {
         nodes: Vec::new(),
-        root: NifLoadTermNodeId(0),
+        root: TermNodeId(0),
         limbs: Vec::new(),
         bytes: Vec::new(),
         native_field_names: Vec::new(),
     };
-    let mut values: Vec<NifLoadTermNodeId> = Vec::new();
+    let mut values: Vec<TermNodeId> = Vec::new();
     for op in recipe.operations() {
         let mut children = 0;
         let kind = match op {
-            Op::Nil => NifLoadTermNodeKind::Nil,
-            Op::Small(value) => NifLoadTermNodeKind::Small(*value),
+            Op::Nil => TermNodeKind::Nil,
+            Op::Small(value) => TermNodeKind::Small(*value),
             Op::BigInt(sign, digits) => {
                 let sign = match sign {
                     erly_etf::Sign::Positive => num_bigint::Sign::Plus,
@@ -2572,41 +2571,41 @@ fn build_nif_call_document(
                 };
                 let value = num_bigint::BigInt::from_bytes_le(sign, digits);
                 if let Some(value) = value.to_i64() {
-                    NifLoadTermNodeKind::Small(value)
+                    TermNodeKind::Small(value)
                 } else {
                     let (sign, limbs) = value.to_u64_digits();
                     let start = parts.limbs.len();
                     parts.limbs.try_reserve(limbs.len()).ok()?;
                     parts.limbs.extend(limbs);
-                    NifLoadTermNodeKind::BigInt {
+                    TermNodeKind::BigInt {
                         sign: if sign == num_bigint::Sign::Minus {
                             FragmentBigIntSign::Negative
                         } else {
                             FragmentBigIntSign::Positive
                         },
-                        limbs: NifLoadTermRange::new(start, parts.limbs.len()),
+                        limbs: TermRange::new(start, parts.limbs.len()),
                     }
                 }
             }
-            Op::Float(value) => NifLoadTermNodeKind::Float(value.to_bits()),
-            Op::Atom(atom) => NifLoadTermNodeKind::Atom(atom.clone()),
-            Op::Binary(bytes) => NifLoadTermNodeKind::Binary {
+            Op::Float(value) => TermNodeKind::Float(value.to_bits()),
+            Op::Atom(atom) => TermNodeKind::Atom(atom.clone()),
+            Op::Binary(bytes) => TermNodeKind::Binary {
                 bytes: extend_nif_call_document_bytes(&mut parts.bytes, bytes)?,
                 bit_len: u64::try_from(bytes.len()).ok()?.checked_mul(8)?,
             },
-            Op::BitBinary(bytes, bit_len) => NifLoadTermNodeKind::Binary {
+            Op::BitBinary(bytes, bit_len) => TermNodeKind::Binary {
                 bytes: extend_nif_call_document_bytes(&mut parts.bytes, bytes)?,
                 bit_len: *bit_len,
             },
-            Op::Pid(pid) => NifLoadTermNodeKind::Pid(pid.clone()),
-            Op::Port(port) => NifLoadTermNodeKind::Port(port.clone()),
-            Op::Reference(reference) => NifLoadTermNodeKind::Reference(reference.clone()),
+            Op::Pid(pid) => TermNodeKind::Pid(pid.clone()),
+            Op::Port(port) => TermNodeKind::Port(port.clone()),
+            Op::Reference(reference) => TermNodeKind::Reference(reference.clone()),
             // NIF decoding deliberately resolves RecoverMagic to None. Do not
             // silently discard an allocation edge if that policy ever changes.
             Op::MagicReference(..) => return None,
             Op::Tuple(count) => {
                 children = *count;
-                NifLoadTermNodeKind::Tuple { arity: *count }
+                TermNodeKind::Tuple { arity: *count }
             }
             Op::List(count) => {
                 let start = values.len().checked_sub(count.checked_add(1)?)?;
@@ -2614,7 +2613,7 @@ fn build_nif_call_document(
                 for index in (start..values.len()).rev() {
                     tail = append_nif_call_document_node(
                         &mut parts,
-                        NifLoadTermNodeKind::Cons,
+                        TermNodeKind::Cons,
                         &[values[index], tail],
                     )?;
                 }
@@ -2625,7 +2624,7 @@ fn build_nif_call_document(
             }
             Op::Map(count) => {
                 children = count.checked_mul(2)?;
-                NifLoadTermNodeKind::Map { pair_count: *count }
+                TermNodeKind::Map { pair_count: *count }
             }
             Op::NativeRecord {
                 module,
@@ -2643,19 +2642,19 @@ fn build_nif_call_document(
                     indices.push(atom_table.existing(field.as_str())?.index());
                 }
                 native_record_atom_indices.try_reserve(1).ok()?;
-                native_record_atom_indices.push((NifLoadTermNodeId(parts.nodes.len()), indices));
-                NifLoadTermNodeKind::NativeRecord {
+                native_record_atom_indices.push((TermNodeId(parts.nodes.len()), indices));
+                TermNodeKind::NativeRecord {
                     module: module.clone(),
                     name: name.clone(),
                     is_exported: *is_exported,
-                    field_names: NifLoadTermRange::new(start, parts.native_field_names.len()),
+                    field_names: TermRange::new(start, parts.native_field_names.len()),
                 }
             }
             Op::ExternalFun {
                 module,
                 function,
                 arity,
-            } => NifLoadTermNodeKind::Fun(NifLoadFunHeader {
+            } => TermNodeKind::Fun(TermFunHeader {
                 kind: FunKind::External,
                 module: module.clone(),
                 function: function.clone(),
@@ -2679,7 +2678,7 @@ fn build_nif_call_document(
                 environment_count,
             } => {
                 children = *environment_count;
-                NifLoadTermNodeKind::Fun(NifLoadFunHeader {
+                TermNodeKind::Fun(TermFunHeader {
                     kind: FunKind::Local,
                     module: module.clone(),
                     function: module.clone(),
@@ -2726,16 +2725,10 @@ fn build_nif_call_document(
         return None;
     }
     for node in &mut parts.nodes {
-        node.parent = node.parent.map(|node| NifLoadTermNodeId(preorder[node.0]));
-        node.first_child = node
-            .first_child
-            .map(|node| NifLoadTermNodeId(preorder[node.0]));
-        node.last_child = node
-            .last_child
-            .map(|node| NifLoadTermNodeId(preorder[node.0]));
-        node.next_sibling = node
-            .next_sibling
-            .map(|node| NifLoadTermNodeId(preorder[node.0]));
+        node.parent = node.parent.map(|node| TermNodeId(preorder[node.0]));
+        node.first_child = node.first_child.map(|node| TermNodeId(preorder[node.0]));
+        node.last_child = node.last_child.map(|node| TermNodeId(preorder[node.0]));
+        node.next_sibling = node.next_sibling.map(|node| TermNodeId(preorder[node.0]));
     }
     for (node, _) in &mut native_record_atom_indices {
         node.0 = preorder[node.0];
@@ -2747,8 +2740,8 @@ fn build_nif_call_document(
             preorder.swap(index, destination);
         }
     }
-    parts.root = NifLoadTermNodeId(0);
-    let mut document = NifLoadTermDocument::from_bounded_visit(parts);
+    parts.root = TermNodeId(0);
+    let mut document = TermDocument::from_bounded_visit(parts);
     for (node, indices) in native_record_atom_indices {
         document
             .attach_native_record_atom_indices(node, indices)
@@ -3158,7 +3151,7 @@ mod selected_tests {
         let NifCallTermDocument::Bounded { document, node } = document.as_ref() else {
             panic!("ETF input produces a bounded callback document")
         };
-        let NifLoadTermNodeKind::Fun(header) = document.kind(*node).expect("fun root") else {
+        let TermNodeKind::Fun(header) = document.kind(*node).expect("fun root") else {
             panic!("NEW_FUN_EXT produces a fun node")
         };
         assert_eq!(header.creator.as_ref(), Some(&expected));
@@ -3194,8 +3187,7 @@ mod selected_tests {
         let NifCallTermDocument::Bounded { document, node } = wide_document.as_ref() else {
             panic!("ETF input produces a bounded callback document")
         };
-        let NifLoadTermNodeKind::Fun(header) = document.kind(*node).expect("wide-creator fun root")
-        else {
+        let TermNodeKind::Fun(header) = document.kind(*node).expect("wide-creator fun root") else {
             panic!("NEW_FUN_EXT produces a fun node")
         };
         assert_eq!(header.creator.as_ref(), Some(&expected));
@@ -3248,7 +3240,7 @@ mod selected_tests {
         );
         assert_eq!(
             document.kind(document.child_at(*node, 0).unwrap()),
-            Some(&NifLoadTermNodeKind::Small(7))
+            Some(&TermNodeKind::Small(7))
         );
         let inner = document.child_at(*node, 1).unwrap();
         let inner_index = atoms.existing("inner").unwrap().index();
@@ -3258,7 +3250,7 @@ mod selected_tests {
         );
         assert_eq!(
             document.kind(document.child_at(inner, 0).unwrap()),
-            Some(&NifLoadTermNodeKind::Small(11))
+            Some(&TermNodeKind::Small(11))
         );
     }
 }

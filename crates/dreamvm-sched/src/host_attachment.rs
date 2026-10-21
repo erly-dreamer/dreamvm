@@ -2376,13 +2376,13 @@ mod selected_tests {
             drops: Arc<AtomicUsize>,
         }
         impl dreamvm_nif::Encode for Source {
-            fn encode_selected<'build>(
+            fn encode<'build>(
                 &self,
-                context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+                context: &mut dreamvm_nif::EncodeContext<'build, '_>,
             ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
             {
                 self.encodes.fetch_add(1, Ordering::SeqCst);
-                dreamvm_nif::Encode::encode_selected(&17_u64, context)
+                dreamvm_nif::Encode::encode(&17_u64, context)
             }
         }
         impl Drop for Source {

@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_native::codec::{
-    OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, SelectedEncodeSource,
+    EncodeSource, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
 };
 use dreamvm_native::imports::{ImportError, beam_module};
 use dreamvm_native::prelude::*;
@@ -161,8 +161,8 @@ fn call_library_functions(node: &Node) -> Result<(), Error> {
         "Elixir.Enum",
         "join",
         vec![
-            SelectedEncodeSource::from_owned(vec![1_i64, 2, 3]),
-            SelectedEncodeSource::from_owned(String::from("-")),
+            EncodeSource::from_owned(vec![1_i64, 2, 3]),
+            EncodeSource::from_owned(String::from("-")),
         ],
         scaled(CALL_TIMEOUT),
     )?;
@@ -208,7 +208,7 @@ fn call_your_own_module(node: &Node) -> Result<Total, Error> {
     let _compiled = node.eval_selected_sources_blocking(
         "Elixir.Code",
         "compile_string",
-        vec![SelectedEncodeSource::from_owned(ORDERS_MODULE)],
+        vec![EncodeSource::from_owned(ORDERS_MODULE)],
         scaled(COMPILE_TIMEOUT),
     )?;
 

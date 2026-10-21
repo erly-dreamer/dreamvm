@@ -299,12 +299,12 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         arity: usize,
-        source: dreamvm_nif::SelectedEncodeSource,
+        source: dreamvm_nif::EncodeSource,
         bridge: Option<(erly_symbols::Atom, erly_symbols::Atom)>,
     ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ProcessApplyAdmissionFailure>
     {
         use ProcessApplyAdmissionFailure as Failure;
-        use dreamvm_nif::SelectedEncodeRejection as EncodeFailure;
+        use dreamvm_nif::EncodeRejection as EncodeFailure;
 
         // Borrow the source through encoding, keeping its destructor separate
         // from every formed owner and from the original resident lease.
@@ -362,7 +362,7 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         arity: usize,
-        recipe: dreamvm_nif::SelectedEncodeRecipeTransfer,
+        recipe: dreamvm_nif::EncodeRecipeTransfer,
         bridge: Option<(erly_symbols::Atom, erly_symbols::Atom)>,
     ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ProcessApplyAdmissionFailure>
     {

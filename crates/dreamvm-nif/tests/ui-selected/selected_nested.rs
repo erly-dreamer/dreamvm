@@ -1,4 +1,4 @@
-use dreamvm_nif::{Decode, Encode, SelectedEncodeRecipe};
+use dreamvm_nif::{Decode, Encode, EncodeRecipe};
 
 #[derive(Encode, Decode)]
 #[term(tuple)]
@@ -11,7 +11,7 @@ fn assert_decode<T: Decode>() {}
 
 fn main() {
     assert_decode::<Envelope>();
-    let recipe = SelectedEncodeRecipe::try_from_owned(Envelope {
+    let recipe = EncodeRecipe::try_from_owned(Envelope {
         sequence: 7,
         nested: vec![Some((11, true)), None],
     })

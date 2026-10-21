@@ -2,8 +2,8 @@
 
 use dreamvm_bif_traits::{KernelMask, Sig};
 use dreamvm_nif::{
-    Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
-    SelectedNodeId, SelectedNodeKind, SelectedTermDocument,
+    Decode, NodeId, NodeKind, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
+    OwnedTerm, TermDocument,
 };
 use dreamvm_term::{OwnedTermRolePath, OwnedTermRoleSelectionFailure, Pid, Ref};
 use erly_symbols::{Atom, NodeName};
@@ -1844,24 +1844,21 @@ impl<T: Decode> SelectedDeliverySession<T> {
                                 // announcement already validated by the root
                                 // cursor. A mismatch must not publish recovery
                                 // associations for an untouched foreign owner.
-                                use dreamvm_bif_traits::{
-                                    NifLoadTermDocumentParts, NifLoadTermNode,
-                                };
-                                let document = SelectedTermDocument::from_bounded_visit(
-                                    NifLoadTermDocumentParts {
-                                        nodes: vec![NifLoadTermNode {
-                                            kind: SelectedNodeKind::Reference(reference.clone()),
+                                use dreamvm_bif_traits::{TermDocumentParts, TermNode};
+                                let document =
+                                    TermDocument::from_bounded_visit(TermDocumentParts {
+                                        nodes: vec![TermNode {
+                                            kind: NodeKind::Reference(reference.clone()),
                                             parent: None,
                                             first_child: None,
                                             last_child: None,
                                             next_sibling: None,
                                         }],
-                                        root: SelectedNodeId(0),
+                                        root: NodeId(0),
                                         limbs: Vec::new(),
                                         bytes: Vec::new(),
                                         native_field_names: Vec::new(),
-                                    },
-                                );
+                                    });
                                 if T::begin_decode(&document, document.root()).is_err() {
                                     return Self::finish_source(
                                         source,

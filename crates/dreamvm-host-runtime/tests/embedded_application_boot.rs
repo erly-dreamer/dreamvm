@@ -351,7 +351,7 @@ fn compile_probe(vm: &Vm, module: &str, value: i64) {
         .eval_selected_sources_blocking(
             "Elixir.Code",
             "compile_string",
-            vec![dreamvm_nif::SelectedEncodeSource::from_owned(source)],
+            vec![dreamvm_nif::EncodeSource::from_owned(source)],
             EMBEDDED_COMPILE_TIMEOUT,
         )
         .expect("Code.compile_string/1 runs with the Elixir application started");
@@ -453,7 +453,7 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
         .eval_selected_sources_blocking(
             "dreamvm_shutdown_order_probe",
             "setup",
-            vec![dreamvm_nif::SelectedEncodeSource::from_owned(ordered_path)],
+            vec![dreamvm_nif::EncodeSource::from_owned(ordered_path)],
             Duration::from_secs(10),
         )
         .expect("both probe applications start");
@@ -481,7 +481,7 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
         .eval_selected_sources_blocking(
             "dreamvm_shutdown_order_probe",
             "setup_blocking",
-            vec![dreamvm_nif::SelectedEncodeSource::from_owned(bounded_path)],
+            vec![dreamvm_nif::EncodeSource::from_owned(bounded_path)],
             Duration::from_secs(10),
         )
         .expect("the blocking probe application starts");
@@ -523,7 +523,7 @@ fn otp_profile_init_stop_runs_ordered_callbacks_without_a_host_stop_request() {
         .eval_selected_sources_blocking(
             "dreamvm_shutdown_order_probe",
             "setup",
-            vec![dreamvm_nif::SelectedEncodeSource::from_owned(path)],
+            vec![dreamvm_nif::EncodeSource::from_owned(path)],
             Duration::from_secs(10),
         )
         .expect("both probe applications start");
@@ -533,7 +533,7 @@ fn otp_profile_init_stop_runs_ordered_callbacks_without_a_host_stop_request() {
     let requested = vm.node().eval_selected_sources_blocking(
         "init",
         "stop",
-        vec![dreamvm_nif::SelectedEncodeSource::from_owned(3_i64)],
+        vec![dreamvm_nif::EncodeSource::from_owned(3_i64)],
         Duration::from_secs(10),
     );
     let raised = match &requested {

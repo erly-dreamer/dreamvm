@@ -135,7 +135,7 @@ fn eval(sched: &mut Scheduler, function: &str, args: Vec<i64>) -> SelectedEvalCo
             atom("eval_probe"),
             atom(function),
             args.into_iter()
-                .map(dreamvm_nif::SelectedEncodeSource::from_owned)
+                .map(dreamvm_nif::EncodeSource::from_owned)
                 .collect(),
         )
         .expect("eval queued");
@@ -440,8 +440,8 @@ fn cancel_racing_ahead_of_the_eval_drain_drops_silently_on_stack() {
             atom("eval_probe"),
             atom("add"),
             vec![
-                dreamvm_nif::SelectedEncodeSource::from_owned(1_i64),
-                dreamvm_nif::SelectedEncodeSource::from_owned(2_i64),
+                dreamvm_nif::EncodeSource::from_owned(1_i64),
+                dreamvm_nif::EncodeSource::from_owned(2_i64),
             ],
         )
         .expect("eval queued");

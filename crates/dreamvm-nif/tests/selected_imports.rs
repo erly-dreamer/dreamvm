@@ -8,9 +8,7 @@ use std::time::Duration;
 use dreamvm_nif::imports::{
     AsyncImportHost, BeamImportRegistration, BlockingImportHost, FiberImportHost,
 };
-use dreamvm_nif::{
-    ImportError, OwnedTerm, SelectedEncodeRecipe, SelectedEncodeSource, beam_module,
-};
+use dreamvm_nif::{EncodeRecipe, EncodeSource, ImportError, OwnedTerm, beam_module};
 
 #[beam_module("selected_import_probe")]
 mod probe {
@@ -29,7 +27,7 @@ impl BlockingImportHost for SelectedHost {
     fn invoke_import(
         &self,
         registration: &BeamImportRegistration,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         _timeout: Duration,
     ) -> Result<OwnedTerm, ImportError> {
         assert_eq!(registration.function, "add");
@@ -41,7 +39,7 @@ impl AsyncImportHost for SelectedHost {
     fn invoke_import_async(
         &self,
         registration: &'static BeamImportRegistration,
-        args: Vec<SelectedEncodeSource>,
+        args: Vec<EncodeSource>,
         _timeout: Duration,
     ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_ {
         assert_eq!(registration.function, "add");
@@ -53,7 +51,7 @@ impl FiberImportHost for SelectedHost {
     fn invoke_import_fiber(
         &mut self,
         registration: &BeamImportRegistration,
-        args: Vec<SelectedEncodeRecipe>,
+        args: Vec<EncodeRecipe>,
         _timeout: Duration,
     ) -> Result<OwnedTerm, ImportError> {
         assert_eq!(registration.function, "add");

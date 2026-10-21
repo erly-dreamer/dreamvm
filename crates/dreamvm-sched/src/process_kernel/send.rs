@@ -122,9 +122,9 @@ pub(crate) fn selected_send_noconnect_short_circuit(
 
 #[cfg(feature = "beam")]
 impl dreamvm_nif::Encode for SelectedMailboxAwaitEnvelope {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let alias = context.atom(erly_symbols::Atom::known("alias"))?;
         let reference = context.reference(self.reply_alias.clone())?;

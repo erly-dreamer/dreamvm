@@ -50,8 +50,8 @@ loop, so the immediate current-code form is smaller:
 let source = node.eval_selected_sources_blocking(
     "Elixir.Enum", "join",
     vec![
-        SelectedEncodeSource::from_owned(vec![1_i64, 2, 3]),
-        SelectedEncodeSource::from_owned("-"),
+        EncodeSource::from_owned(vec![1_i64, 2, 3]),
+        EncodeSource::from_owned("-"),
     ],
     timeout,
 )?;
@@ -112,7 +112,7 @@ let job: Job = process.apply_typed_caught(&target, ()).await?;
 worker.send(job).await?; // Forward the payload and local handle together.
 ```
 
-[`Decode::decode_owned_root`](../../crates/dreamvm-nif/src/selected.rs) has a
+[`Decode::decode_owned_root`](../../crates/dreamvm-nif/src/traits.rs) has a
 top-level resource hook, but `Resource<T>::begin_decode` rejects source-free
 nodes. `OwnedTerm` implements `Encode`, not `Decode`. A derived envelope cannot
 currently decode an opaque payload or nested resource merely because the
@@ -160,7 +160,7 @@ from argument preparation and runtime admission.
 Use one shared structured BEAM-exception payload where possible, with distinct
 operational errors for eval, apply, import, and service calls. Include target,
 argument/result phase, and a bounded field/index path when relevant. Actual
-[`ConvError`](../../crates/dreamvm-nif/src/selected.rs) currently contains only
+[`ConvError`](../../crates/dreamvm-nif/src/types.rs) currently contains only
 private expected/observed strings; richer path/kind claims in public references
 are documentation drift, not existing functionality. Correct the references
 while adding the real contract. Keep class, reason, stacktrace, and retained

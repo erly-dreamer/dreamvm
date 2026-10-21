@@ -3226,12 +3226,12 @@ fn fiber_foreign_owned_resource_build_terminates_without_replay() {
         encodes: Arc<AtomicUsize>,
     }
     impl Encode for ForeignGraph {
-        fn selected_owned_role_count(&self) -> usize {
+        fn owned_role_count(&self) -> usize {
             1
         }
-        fn encode_selected<'build>(
+        fn encode<'build>(
             &self,
-            context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+            context: &mut dreamvm_nif::EncodeContext<'build, '_>,
         ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
         {
             self.encodes.fetch_add(1, Ordering::SeqCst);

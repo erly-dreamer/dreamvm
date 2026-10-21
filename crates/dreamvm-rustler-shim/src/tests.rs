@@ -57,7 +57,7 @@ enum TestNifFailure {
 
 struct TestCallProcess<'a>(&'a dyn ProcessCapability);
 
-impl dreamvm_bif_traits::NifLoadProcessEnv for TestCallProcess<'_> {
+impl dreamvm_bif_traits::NifCallProcessEnv for TestCallProcess<'_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.0.make_ref()
     }
@@ -1349,7 +1349,7 @@ impl<'decoder> TestInitProcess<'decoder> {
     }
 }
 
-impl dreamvm_bif_traits::NifLoadProcessEnv for TestInitProcess<'_> {
+impl dreamvm_bif_traits::NifCallProcessEnv for TestInitProcess<'_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.references.make_ref()
     }
@@ -1537,9 +1537,7 @@ fn init_callback_receives_load_info_registration_timeslice_and_process_env() {
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Small(42),
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Small(42)),
         |env, load_info| {
             assert!(thread::is_scheduler_thread());
             assert_eq!(
@@ -1584,9 +1582,8 @@ fn init_callback_receives_load_info_registration_timeslice_and_process_env() {
 
 #[test]
 fn selected_init_callback_receives_source_free_load_info() {
-    let document = dreamvm_bif_traits::NifLoadTermDocument::scalar(
-        dreamvm_bif_traits::NifLoadTermNodeKind::Small(42),
-    );
+    let document =
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Small(42));
     let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
     let mut timeslice = TestInitTimeslice::default();
     let mut external_term = TestExternalTermDecoder::default();
@@ -1707,9 +1704,7 @@ fn init_callback_panic_is_a_load_veto() {
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Nil
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
         |_env, _load_info| panic!("load callback panic"),
     ));
     assert!(!thread::is_scheduler_thread());
@@ -1726,9 +1721,7 @@ fn init_callback_ignores_a_discarded_badarg_when_it_accepts_the_load() {
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Nil
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
         |env, _load_info| {
             let _discarded = f32::NAN.encode(env);
             true
@@ -1775,9 +1768,7 @@ fn load_callback_resource_allocation_is_vetoed_without_leaking_attempt_state() {
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            dreamvm_bif_traits::NifLoadTermDocument::scalar(
-                dreamvm_bif_traits::NifLoadTermNodeKind::Nil,
-            ),
+            dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
             |env, _load_info| {
                 env.register::<InitAllocationProbe>().unwrap();
                 let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1828,9 +1819,7 @@ fn load_callback_resource_allocation_is_vetoed_without_leaking_attempt_state() {
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Nil
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
         |env, _load_info| {
             env.register::<InitAllocationProbe>().unwrap();
             true
@@ -1913,9 +1902,7 @@ fn initialization_env_accepts_same_vm_and_rejects_foreign_before_selector() {
             &outer_domain,
             &mut timeslice,
             &mut process,
-            dreamvm_bif_traits::NifLoadTermDocument::scalar(
-                dreamvm_bif_traits::NifLoadTermNodeKind::Nil,
-            ),
+            dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
             |env, _load_info| {
                 env.register::<InitBinaryProbe>().unwrap();
                 let binary = resource.make_binary(env, |resource| {
@@ -1974,9 +1961,7 @@ fn trusted_decoder_state_survives_explicit_init_veto_while_resources_stay_unpubl
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Nil
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
         |env, _load_info| {
             env.register::<InitResource>().unwrap();
             assert!(unsafe { env.binary_to_term_trusted(&bytes) }.is_some());
@@ -2014,9 +1999,7 @@ fn trusted_decoder_state_survives_panicking_init_veto_while_resources_stay_unpub
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Nil
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
         |env, _load_info| {
             env.register::<InitResource>().unwrap();
             assert!(unsafe { env.binary_to_term_trusted(&bytes) }.is_some());
@@ -2069,9 +2052,7 @@ fn process_bound_init_env_supports_atoms_pids_liveness_names_and_error_tuple() {
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Nil
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
         |env, _load_info| {
             let self_pid = env.pid();
             assert_eq!(self_pid.0, caller);
@@ -2127,9 +2108,7 @@ fn process_bound_init_env_supports_atom_bearing_serde() {
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Nil
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
         |env, _load_info| {
             let term = crate::serde::to_term(env, Some(17_u64)).unwrap();
             assert_eq!(
@@ -2184,9 +2163,7 @@ fn init_send_uses_exact_process_authority_and_rejects_foreign_pids_before_encodi
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Nil
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
         |env, _load_info| {
             let target = env
                 .whereis_pid(Atom::from_name("init_send_target").unwrap())
@@ -2224,9 +2201,7 @@ fn init_send_side_effect_survives_callback_veto_and_panic() {
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Nil
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
         |env, _load_info| {
             let caller = env.pid();
             env.send(&caller, "before-veto").unwrap();
@@ -2240,9 +2215,7 @@ fn init_send_side_effect_survives_callback_veto_and_panic() {
         &init_resource_domain(),
         &mut timeslice,
         &mut process,
-        dreamvm_bif_traits::NifLoadTermDocument::scalar(
-            dreamvm_bif_traits::NifLoadTermNodeKind::Nil
-        ),
+        dreamvm_bif_traits::TermDocument::scalar(dreamvm_bif_traits::TermNodeKind::Nil),
         |env, _load_info| {
             let caller = env.pid();
             env.send(&caller, "before-panic").unwrap();

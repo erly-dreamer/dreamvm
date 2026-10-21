@@ -147,7 +147,7 @@ pub mod traits {
 /// runtime adapters settle the exact tag and reply through their VM owner.
 #[doc(hidden)]
 pub mod runtime {
-    pub use dreamvm_nif::{Encode, SelectedEncodeRecipe};
+    pub use dreamvm_nif::{Encode, EncodeRecipe};
 
     pub use super::reply::ReplyTarget;
     use super::{
@@ -163,7 +163,7 @@ pub mod runtime {
     pub fn into_unscoped_reply_recipe<T: Encode>(
         reply_to: ReplyTo,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedEncodeRecipe), SelectedReplyFailure<T>> {
+    ) -> Result<(ReplyTarget, EncodeRecipe), SelectedReplyFailure<T>> {
         reply_to.into_unscoped_reply_recipe(value)
     }
 
@@ -193,7 +193,7 @@ pub mod runtime {
         reply_to: ReplyTo,
         scope: &ReplyScope,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedEncodeRecipe), SelectedReplyFailure<T>> {
+    ) -> Result<(ReplyTarget, EncodeRecipe), SelectedReplyFailure<T>> {
         reply_to.into_scoped_reply_parts(scope, value)
     }
 }

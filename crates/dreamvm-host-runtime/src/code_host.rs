@@ -21,7 +21,7 @@
 //! original caller.
 
 use dreamvm_code_server::{CodeServer, LoadedFilename};
-use dreamvm_nif::{Encode, SelectedEncodeContext};
+use dreamvm_nif::{Encode, EncodeContext};
 use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 use erly_etf::Term;
 use std::sync::{Arc, Mutex};
@@ -362,13 +362,13 @@ struct LiveLoadedReply {
 }
 
 impl Encode for LiveLoadedReply {
-    fn selected_owned_role_count(&self) -> usize {
-        self.modules.selected_owned_role_count().saturating_add(1)
+    fn owned_role_count(&self) -> usize {
+        self.modules.owned_role_count().saturating_add(1)
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let path = dreamvm_term::OwnedTermRolePath::root()
             .tuple_field(1)
@@ -395,7 +395,7 @@ impl Encode for LiveLoadedReply {
                 .pop()
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
         )?;
-        let modules = self.modules.encode_selected(context)?;
+        let modules = self.modules.encode(context)?;
         context.tuple(&[tag, modules])
     }
 }
@@ -403,15 +403,15 @@ impl Encode for LiveLoadedReply {
 struct LiveLoadedModules(Vec<(Atom, LoadedFilename)>);
 
 impl Encode for LiveLoadedModules {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         self.0
             .iter()
             .filter(|(_, name)| matches!(name, LoadedFilename::Term(_)))
             .count()
     }
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         // Stage in role order, then assemble the list in reverse without
         // reordering the source cohort's arbitrary owned filenames.
@@ -425,12 +425,12 @@ impl Encode for LiveLoadedModules {
                     let text = path.to_string_lossy();
                     let mut tail = context.nil()?;
                     for character in text.chars().rev() {
-                        let head = u32::from(character).encode_selected(context)?;
+                        let head = u32::from(character).encode(context)?;
                         tail = context.cons(head, tail)?;
                     }
                     tail
                 }
-                LoadedFilename::IntegerList(items) => items.encode_selected(context)?,
+                LoadedFilename::IntegerList(items) => items.encode(context)?,
                 LoadedFilename::Atom(name) => context.atom(
                     Atom::from_utf8(name.as_bytes())
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,

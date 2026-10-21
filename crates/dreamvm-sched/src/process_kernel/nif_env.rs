@@ -26,7 +26,7 @@ impl RustlerWorkerProcessEnv {
 }
 
 #[cfg(feature = "beam")]
-impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerWorkerProcessEnv {
+impl dreamvm_bif_traits::NifCallProcessEnv for RustlerWorkerProcessEnv {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.services.mint_ref()
     }
@@ -121,7 +121,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerWorkerProcessEnv {
         self.query(|reply| SubstrateQuery::RustlerNifSend {
             caller: self.caller.clone(),
             target: target.clone(),
-            msg: dreamvm_nif::SelectedEncodeSource::from_owned(source),
+            msg: dreamvm_nif::EncodeSource::from_owned(source),
             reply,
         })
         .unwrap_or(false)
@@ -180,7 +180,7 @@ impl ResidentNifInitProcessEnv<'_, '_> {
 }
 
 #[cfg(feature = "beam")]
-impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_> {
+impl dreamvm_bif_traits::NifCallProcessEnv for ResidentNifInitProcessEnv<'_, '_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.resident.services().mint_ref()
     }
@@ -322,7 +322,7 @@ impl dreamvm_resources::NativeLoadTimeslice for RustlerNormalTimeslice<'_, '_> {
 }
 
 #[cfg(feature = "beam")]
-impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerNormalProcessEnv<'_, '_, '_, '_> {
+impl dreamvm_bif_traits::NifCallProcessEnv for RustlerNormalProcessEnv<'_, '_, '_, '_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.base.make_ref()
     }
@@ -384,15 +384,15 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerNormalProcessEnv<'_, '_, '
         {
             return false;
         }
-        let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&source) {
+        let recipe = match dreamvm_nif::EncodeRecipe::try_from_borrowed(&source) {
             Ok(recipe) => recipe,
             Err(failure) => {
                 let (owned, rejection, incident) = failure.into_parts();
                 let resource = incident.is_none()
                     && matches!(
                         rejection,
-                        Some(dreamvm_nif::SelectedEncodeRejection::Storage)
-                            | Some(dreamvm_nif::SelectedEncodeRejection::Plan(
+                        Some(dreamvm_nif::EncodeRejection::Storage)
+                            | Some(dreamvm_nif::EncodeRejection::Plan(
                                 dreamvm_term::RegionSetTermBuildRejection::Allocation
                                     | dreamvm_term::RegionSetTermBuildRejection::Capacity
                             ))

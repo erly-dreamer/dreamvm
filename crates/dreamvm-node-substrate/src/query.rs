@@ -852,7 +852,7 @@ pub enum SubstrateQuery {
         target: DreamPid,
 
         /// Source-free selected call-arena root crossing from the dirty worker.
-        msg: dreamvm_nif::SelectedEncodeSource,
+        msg: dreamvm_nif::EncodeSource,
         /// `true` when delivery was admitted and committed.
         reply: Sender<bool>,
     },

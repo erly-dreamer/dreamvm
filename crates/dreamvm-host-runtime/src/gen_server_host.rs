@@ -703,23 +703,23 @@ struct NativeSysStatus {
 }
 
 impl dreamvm_nif::Encode for NativeSysStatus {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         self.metadata
             .dictionary_roles
             .iter()
-            .fold(self.state.selected_owned_role_count(), |count, role| {
-                count.saturating_add(role.selected_owned_role_count())
+            .fold(self.state.owned_role_count(), |count, role| {
+                count.saturating_add(role.owned_role_count())
             })
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let mut dictionary = context.nil()?;
         for pair in self.metadata.dictionary_roles.chunks_exact(2).rev() {
-            let key = pair[0].encode_selected(context)?;
-            let value = pair[1].encode_selected(context)?;
+            let key = pair[0].encode(context)?;
+            let value = pair[1].encode(context)?;
             let pair = context.tuple(&[key, value])?;
             dictionary = context.cons(pair, dictionary)?;
         }
@@ -728,23 +728,23 @@ impl dreamvm_nif::Encode for NativeSysStatus {
         } else {
             "running"
         })
-        .encode_selected(context)?;
+        .encode(context)?;
         let parent = match &self.metadata.parent {
-            Some(parent) => parent.encode_selected(context)?,
-            None => Atom::known("undefined").encode_selected(context)?,
+            Some(parent) => parent.encode(context)?,
+            None => Atom::known("undefined").encode(context)?,
         };
         let debug = context.nil()?;
-        let state = self.state.encode_selected(context)?;
+        let state = self.state.encode(context)?;
         let nil = context.nil()?;
         let body = context.cons(state, nil)?;
         let body = context.cons(debug, body)?;
         let body = context.cons(parent, body)?;
         let body = context.cons(sys_state, body)?;
         let body = context.cons(dictionary, body)?;
-        let status = Atom::known("status").encode_selected(context)?;
-        let pid = self.pid.encode_selected(context)?;
-        let module = Atom::known("module").encode_selected(context)?;
-        let descriptor = Atom::known("dreamvm_native_service").encode_selected(context)?;
+        let status = Atom::known("status").encode(context)?;
+        let pid = self.pid.encode(context)?;
+        let module = Atom::known("module").encode(context)?;
+        let descriptor = Atom::known("dreamvm_native_service").encode(context)?;
         let module = context.tuple(&[module, descriptor])?;
         context.tuple(&[status, pid, module, body])
     }

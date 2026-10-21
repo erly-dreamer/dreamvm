@@ -40,7 +40,7 @@ use dreamvm_host_runtime::{
     ShutdownOutcome, TypedAction, TypedCallReply, TypedGenServer, calls,
 };
 use dreamvm_messaging::{Delivery, NodeDownReason, NodeType, Request};
-use dreamvm_nif::{Decode, Encode, OwnedTerm as NifOwnedTerm, Resource, SelectedEncodeContext};
+use dreamvm_nif::{Decode, Encode, EncodeContext, OwnedTerm as NifOwnedTerm, Resource};
 use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 use erly_symbols::{Atom, NodeName};
 
@@ -498,14 +498,14 @@ enum NodeInfoValue {
 }
 
 impl Encode for NodeInfoValue {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         match self {
-            Self::Small(value) => value.encode_selected(context),
-            Self::Atom(value) => value.encode_selected(context),
-            Self::Resource(value) => value.encode_selected(context),
+            Self::Small(value) => value.encode(context),
+            Self::Atom(value) => value.encode(context),
+            Self::Resource(value) => value.encode(context),
         }
     }
 }

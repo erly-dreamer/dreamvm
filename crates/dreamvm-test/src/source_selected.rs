@@ -5,7 +5,7 @@
 //! constructs a legacy heap term.
 
 use dreamvm_etf::owned_to_etf;
-use dreamvm_nif::{Encode, OwnedTerm, SelectedEncodeContext};
+use dreamvm_nif::{Encode, EncodeContext, OwnedTerm};
 use dreamvm_term::{BuiltTerm, OwnedTermRolePath, RegionSetTermBuildRejection};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -52,28 +52,28 @@ impl SourceArg {
 pub(crate) struct SourceEncode(pub(crate) SourceArg);
 
 impl Encode for SourceEncode {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         match &self.0 {
             SourceArg::Portable(_) => 0,
-            SourceArg::Owned(value) => value.selected_owned_role_count(),
+            SourceArg::Owned(value) => value.owned_role_count(),
             SourceArg::Bindings(bindings) => bindings.iter().fold(0usize, |total, (_, value)| {
-                total.saturating_add(value.selected_owned_role_count())
+                total.saturating_add(value.owned_role_count())
             }),
         }
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         match &self.0 {
             SourceArg::Portable(value) => encode_portable(value, context),
-            SourceArg::Owned(value) => value.encode_selected(context),
+            SourceArg::Owned(value) => value.encode(context),
             SourceArg::Bindings(bindings) => {
                 let mut result = context.nil()?;
                 for (name, value) in bindings.iter().rev() {
                     let name = context.atom(Atom::known(name))?;
-                    let value = value.encode_selected(context)?;
+                    let value = value.encode(context)?;
                     let pair = context.tuple(&[name, value])?;
                     result = context.cons(pair, result)?;
                 }
@@ -85,7 +85,7 @@ impl Encode for SourceEncode {
 
 fn encode_portable<'build>(
     value: &EtfTerm,
-    context: &mut SelectedEncodeContext<'build, '_>,
+    context: &mut EncodeContext<'build, '_>,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     match value {
         EtfTerm::SmallInteger(n) => context.signed(i64::from(*n)),

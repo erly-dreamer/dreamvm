@@ -29,8 +29,8 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_messaging::Request;
 use dreamvm_nif::{
-    Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
-    SelectedEncodeContext,
+    Decode, Encode, EncodeContext, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
+    OwnedDecodeSession, OwnedTerm,
 };
 use dreamvm_node_substrate::SelectedNativeExitSource;
 use dreamvm_sched::Scheduler;
@@ -176,11 +176,11 @@ impl GenServer for RestartWorker {
 struct StopWorker;
 
 impl Encode for StopWorker {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        atom("stop").encode_selected(context)
+        atom("stop").encode(context)
     }
 }
 

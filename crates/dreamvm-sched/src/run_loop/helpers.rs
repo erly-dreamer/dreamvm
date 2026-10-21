@@ -5,7 +5,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::ActivatedExecutionModule;
 
-use dreamvm_nif::{Encode, SelectedEncodeContext};
+use dreamvm_nif::{Encode, EncodeContext};
 
 use dreamvm_term::Pid as DreamPid;
 use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
@@ -91,7 +91,7 @@ pub(super) enum SelectedSystemMonitorEvent {
 
 impl SelectedSystemMonitorEvent {
     fn encode_property<'build>(
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
         key: &'static str,
         value: BuiltTerm<'build>,
         tail: BuiltTerm<'build>,
@@ -102,7 +102,7 @@ impl SelectedSystemMonitorEvent {
     }
 
     fn encode_heap_properties<'build>(
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
         young_words: usize,
         old_words: usize,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
@@ -122,7 +122,7 @@ impl SelectedSystemMonitorEvent {
     }
 
     fn encode_mfa<'build>(
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
         mfa: &Option<SelectedSystemMonitorMfa>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let Some(mfa) = mfa else {
@@ -136,9 +136,9 @@ impl SelectedSystemMonitorEvent {
 }
 
 impl Encode for SelectedSystemMonitorEvent {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let monitor = context.atom(erly_symbols::Atom::known("monitor"))?;
         let (process, kind, properties) = match self {
@@ -287,13 +287,13 @@ pub(super) struct SelectedEtsOwnerTransferEvent {
 }
 
 impl Encode for SelectedEtsOwnerTransferEvent {
-    fn selected_owned_role_count(&self) -> usize {
+    fn owned_role_count(&self) -> usize {
         1
     }
 
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut SelectedEncodeContext<'build, '_>,
+        context: &mut EncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let tag = context.atom(erly_symbols::Atom::known("ETS-TRANSFER"))?;
         let handle = match &self.handle {
@@ -455,7 +455,7 @@ mod selected_ets_owner_transfer_tests {
             dreamvm_ets::ResidentEtsPublicHandle::Anonymous(_)
         ));
         let recipe =
-            dreamvm_nif::SelectedEncodeRecipe::try_from_owned(SelectedEtsOwnerTransferEvent {
+            dreamvm_nif::EncodeRecipe::try_from_owned(SelectedEtsOwnerTransferEvent {
                 handle,
                 previous_owner,
                 data,
@@ -506,7 +506,7 @@ mod selected_ets_owner_transfer_tests {
                 arity: 2,
             }),
         };
-        let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_owned(event)
+        let recipe = dreamvm_nif::EncodeRecipe::try_from_owned(event)
             .unwrap_or_else(|_| panic!("long_schedule event must encode"));
         let (roles, plan) = recipe.into_parts();
         let (owned, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(

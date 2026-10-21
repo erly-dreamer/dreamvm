@@ -53,7 +53,7 @@ pub struct EtfArgsEncode(pub Vec<erly_etf::Term>);
 
 fn encode_etf_term<'build>(
     term: &erly_etf::Term,
-    context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    context: &mut dreamvm_nif::EncodeContext<'build, '_>,
 ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
     match term {
         erly_etf::Term::SmallInteger(n) => context.unsigned(u64::from(*n)),
@@ -111,9 +111,9 @@ fn encode_etf_term<'build>(
 }
 
 impl dreamvm_nif::Encode for EtfArgsEncode {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let mut tail = context.nil()?;
         for term in self.0.iter().rev() {

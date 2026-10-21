@@ -1386,8 +1386,8 @@ impl Decode for NoMessage {
     type State = core::convert::Infallible;
 
     fn begin_decode(
-        document: &dreamvm_nif::SelectedTermDocument,
-        node: dreamvm_nif::SelectedNodeId,
+        document: &dreamvm_nif::TermDocument,
+        node: dreamvm_nif::NodeId,
     ) -> Result<Self::State, ConvError> {
         Err(ConvError::wrong_type(
             "no message",
@@ -1397,9 +1397,9 @@ impl Decode for NoMessage {
 
     fn resume_decode(
         state: &mut Self::State,
-        _document: &dreamvm_nif::SelectedTermDocument,
+        _document: &dreamvm_nif::TermDocument,
         _work_budget: usize,
-    ) -> dreamvm_nif::SelectedDecodeProgress<Self> {
+    ) -> dreamvm_nif::DecodeProgress<Self> {
         match *state {}
     }
 }
@@ -2738,7 +2738,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for ServiceInitContext {
         &mut self,
         registration: &dreamvm_nif::imports::BeamImportRegistration,
         arguments: A,
-    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
+    ) -> Result<dreamvm_nif::EncodeRecipeTransfer, dreamvm_nif::ImportError> {
         crate::process_tier::prepare_original_process_arguments(
             &self.router.host_op_tx,
             Some(&self.mailbox),
@@ -2753,7 +2753,7 @@ impl dreamvm_nif::imports::AsyncProcessImportHost for ServiceInitContext {
     async fn invoke_process_import(
         &mut self,
         registration: &'static dreamvm_nif::imports::BeamImportRegistration,
-        arguments: dreamvm_nif::SelectedEncodeRecipeTransfer,
+        arguments: dreamvm_nif::EncodeRecipeTransfer,
     ) -> Result<OwnedTerm, dreamvm_nif::ImportError> {
         self.mailbox
             .apply(
@@ -2773,7 +2773,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for ServiceContext<'_> {
         &mut self,
         registration: &dreamvm_nif::imports::BeamImportRegistration,
         arguments: A,
-    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
+    ) -> Result<dreamvm_nif::EncodeRecipeTransfer, dreamvm_nif::ImportError> {
         crate::process_tier::prepare_original_process_arguments(
             self.host_op_tx,
             self.mailbox,
@@ -2798,31 +2798,31 @@ mod selected_decode_tests {
         type State = Rc<Cell<u8>>;
 
         fn begin_decode(
-            _document: &dreamvm_nif::SelectedTermDocument,
-            _node: dreamvm_nif::SelectedNodeId,
+            _document: &dreamvm_nif::TermDocument,
+            _node: dreamvm_nif::NodeId,
         ) -> Result<Self::State, ConvError> {
             Ok(Rc::new(Cell::new(0)))
         }
 
         fn resume_decode(
             state: &mut Self::State,
-            _document: &dreamvm_nif::SelectedTermDocument,
+            _document: &dreamvm_nif::TermDocument,
             work_budget: usize,
-        ) -> dreamvm_nif::SelectedDecodeProgress<Self> {
+        ) -> dreamvm_nif::DecodeProgress<Self> {
             assert!(work_budget > 0, "the host always supplies positive work");
             match state.get() {
                 0 => {
                     state.set(1);
-                    dreamvm_nif::SelectedDecodeProgress::Pending { work_charged: 1 }
+                    dreamvm_nif::DecodeProgress::Pending { work_charged: 1 }
                 }
                 1 => {
                     state.set(2);
-                    dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
+                    dreamvm_nif::DecodeProgress::NeedCapacity {
                         work_charged: 1,
                         additional: 1,
                     }
                 }
-                _ => dreamvm_nif::SelectedDecodeProgress::Ready {
+                _ => dreamvm_nif::DecodeProgress::Ready {
                     value: Self(state.get()),
                     work_charged: 1,
                 },

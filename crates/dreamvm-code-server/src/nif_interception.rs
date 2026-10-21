@@ -394,8 +394,8 @@ pub type SelectedModuleNifLoadCallback = fn(
     &mut dreamvm_resources::NativeResourceTransaction,
     &std::sync::Arc<dreamvm_resources::NativeResourceDomain>,
     &mut dyn dreamvm_resources::NativeLoadTimeslice,
-    &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
-    dreamvm_bif_traits::NifLoadTermDocument,
+    &mut dyn dreamvm_bif_traits::NifCallProcessEnv,
+    dreamvm_bif_traits::TermDocument,
 ) -> bool;
 
 /// Source-free callback half of one generated Rustler module interception.

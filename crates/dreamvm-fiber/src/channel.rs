@@ -16,7 +16,7 @@ use dreamvm_messaging::{
 };
 use dreamvm_nif::ExceptionClass;
 
-use dreamvm_nif::SelectedEncodeRecipe;
+use dreamvm_nif::EncodeRecipe;
 
 use dreamvm_term::OwnedTerm;
 
@@ -223,7 +223,7 @@ pub enum Desire {
         function: Atom,
 
         /// Destination-owned argument recipes retained across the suspension.
-        args: Vec<SelectedEncodeRecipe>,
+        args: Vec<EncodeRecipe>,
         /// Relative deadline in monotonic milliseconds.
         deadline_ms: u64,
     },
@@ -237,7 +237,7 @@ pub enum Desire {
         dest: dreamvm_messaging::Dest,
 
         /// Destination-owned message recipe.
-        msg: SelectedEncodeRecipe,
+        msg: EncodeRecipe,
     },
     /// Establish a bidirectional link to a pid.
     Link {
@@ -256,7 +256,7 @@ pub enum Desire {
         target: Pid,
 
         /// Destination-owned exit-reason recipe.
-        reason: SelectedEncodeRecipe,
+        reason: EncodeRecipe,
     },
     /// Establish a process monitor under an already-minted ref.
     Monitor {
@@ -287,7 +287,7 @@ pub enum Desire {
         when: TimerDeadline,
 
         /// Destination-owned timer payload recipe.
-        msg: SelectedEncodeRecipe,
+        msg: EncodeRecipe,
         /// Whether to deliver `{timeout, Ref, Msg}` instead of bare `Msg`.
         wrapped: bool,
     },
@@ -310,7 +310,7 @@ pub enum Desire {
         server: dreamvm_messaging::Dest,
 
         /// Destination-owned request recipe.
-        req: SelectedEncodeRecipe,
+        req: EncodeRecipe,
         /// Relative reply timeout in monotonic ms, or `None` for `infinity`.
         deadline_ms: Option<u64>,
     },
@@ -321,7 +321,7 @@ pub enum Desire {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
         /// Destination-owned name recipe passed to `whereis_name/1`.
-        name: SelectedEncodeRecipe,
+        name: EncodeRecipe,
     },
     /// `multi_call`: scatter the same `req` to every server (each its own
     /// gen_call wire-out) and gather all replies scheduler-side under one shared
@@ -331,7 +331,7 @@ pub enum Desire {
         /// Canonical selected server destinations.
         servers: Vec<dreamvm_messaging::Dest>,
         /// Destination-owned request recipe shared by the scheduler transaction.
-        req: SelectedEncodeRecipe,
+        req: EncodeRecipe,
         /// Shared relative deadline in monotonic ms, or `None` for `infinity`.
         deadline_ms: Option<u64>,
     },

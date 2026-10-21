@@ -83,13 +83,12 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_term::BifResolver as _;
 
-use dreamvm_bif_traits::NifLoadTermDocumentSession as OwnedTermDocumentSession;
+use dreamvm_bif_traits::TermDocumentSession as OwnedTermDocumentSession;
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallBackend,
     NativeCallBackendRejection, NativeCallBrand, NativeOutcome as SelectedNativeOutcome,
-    NifLoadTermDocument, RegionTermRefPairVisitor, RegionTermRefVisitor, TermScope,
-    TermScopeBackend,
+    RegionTermRefPairVisitor, RegionTermRefVisitor, TermDocument, TermScope, TermScopeBackend,
 };
 
 use dreamvm_code_server::ActivatedModuleOperandRef;

@@ -22,14 +22,14 @@ pub enum ProcessApplyArguments {
         /// Expected proper-list length, checked before entering the callee.
         arity: usize,
         /// Original Rust value and its selected encoding implementation.
-        source: dreamvm_nif::SelectedEncodeSource,
+        source: dreamvm_nif::EncodeSource,
     },
     /// A caller-sealed recipe whose borrowed Rust source remains outside the VM.
     Prepared {
         /// Expected proper-list length, checked by the original heap installer.
         arity: usize,
         /// Inert custody of the exact owned roles and semantic recipe.
-        recipe: Box<dreamvm_nif::SelectedEncodeRecipeTransfer>,
+        recipe: Box<dreamvm_nif::EncodeRecipeTransfer>,
     },
 }
 

@@ -13,12 +13,12 @@ mod cost;
 mod declaration;
 mod introspection;
 mod kernel;
-mod nif_load_process;
-mod nif_load_term;
+mod nif_call_process;
 mod nif_resource_callback;
 #[doc(hidden)]
 pub mod scheduler_thread;
 mod selected;
+mod term_document;
 
 pub use cost::{
     BIF_COST_LIST_CELL_LIMIT, BifCostMetadata, BifCostPole, BifSchedule, BifVisibility,
@@ -28,15 +28,7 @@ pub use cost::{
 pub use declaration::BifDeclaration;
 pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
-pub use nif_load_process::{NifCallOutcome, NifLoadProcessEnv, ProcessIndependentNifEnv};
-#[doc(hidden)]
-pub use nif_load_term::{
-    FragmentBigIntSign, FunKind, NifCallDocumentView, NifCallFlatList, NifCallTermDocument,
-    NifLoadFunHeader, NifLoadTermDocument, NifLoadTermDocumentCapacityFailure,
-    NifLoadTermDocumentCapacityRequest, NifLoadTermDocumentParts, NifLoadTermDocumentProgress,
-    NifLoadTermDocumentRejection, NifLoadTermDocumentSession, NifLoadTermDocumentSessionRejection,
-    NifLoadTermNode, NifLoadTermNodeId, NifLoadTermNodeKind, NifLoadTermRange, bigint_from_limbs,
-};
+pub use nif_call_process::{NifCallOutcome, NifCallProcessEnv, ProcessIndependentNifEnv};
 pub use nif_resource_callback::{NifResourceAtomAdmissionFailure, NifResourceCallbackEnv};
 pub use selected::{
     BifArgAccessRejection, BifArgs, BifCostFn, BifCostModel, BifFn, BifRegistration, ExceptionSpec,
@@ -49,6 +41,13 @@ pub use selected::{
     RegisterCause, ResolvedBifCost, TermNumber, TermRef, TermRefListItem, TermRefWalkEvent,
     TermScope, TermScopeBackend, bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole,
     take_pending_badfield_record,
+};
+#[doc(hidden)]
+pub use term_document::{
+    FragmentBigIntSign, FunKind, NifCallDocumentView, NifCallFlatList, NifCallTermDocument,
+    TermDocument, TermDocumentCapacityFailure, TermDocumentCapacityRequest, TermDocumentParts,
+    TermDocumentProgress, TermDocumentRejection, TermDocumentSession, TermDocumentSessionRejection,
+    TermFunHeader, TermNode, TermNodeId, TermNodeIndex, TermNodeKind, TermRange, bigint_from_limbs,
 };
 
 /// Opaque VM-membership proof retained by Rustler `LocalPid`.

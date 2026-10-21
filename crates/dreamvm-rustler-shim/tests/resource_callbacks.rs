@@ -1099,7 +1099,7 @@ impl Default for TestLoadProcess {
     }
 }
 
-impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
+impl rustler::__private::bif_traits::NifCallProcessEnv for TestLoadProcess {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.identity_domain
             .mint_ref([1, 0, 0])
@@ -1164,32 +1164,32 @@ impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
     }
 }
 
-fn nil_load_info() -> dreamvm_bif_traits::NifLoadTermDocument {
+fn nil_load_info() -> dreamvm_bif_traits::TermDocument {
     use dreamvm_bif_traits::{
-        NifLoadTermDocumentCapacityRequest, NifLoadTermDocumentProgress, NifLoadTermDocumentSession,
+        TermDocumentCapacityRequest, TermDocumentProgress, TermDocumentSession,
     };
 
-    let mut session = NifLoadTermDocumentSession::new(dreamvm_term::OwnedTerm::portable_nil());
+    let mut session = TermDocumentSession::new(dreamvm_term::OwnedTerm::portable_nil());
     loop {
         match session.resume(8) {
-            NifLoadTermDocumentProgress::Pending {
+            TermDocumentProgress::Pending {
                 session: pending, ..
             } => session = pending,
-            NifLoadTermDocumentProgress::NeedCapacity {
+            TermDocumentProgress::NeedCapacity {
                 session: pending,
-                request: NifLoadTermDocumentCapacityRequest::CursorWork(required),
+                request: TermDocumentCapacityRequest::CursorWork(required),
                 ..
             } => {
                 session = pending
                     .reserve_cursor_capacity(required)
                     .unwrap_or_else(|_| panic!("nil document cursor capacity admission failed"));
             }
-            NifLoadTermDocumentProgress::NeedCapacity {
-                request: NifLoadTermDocumentCapacityRequest::DocumentWork(required),
+            TermDocumentProgress::NeedCapacity {
+                request: TermDocumentCapacityRequest::DocumentWork(required),
                 ..
             } => panic!("nil document storage admission failed for {required} work units"),
-            NifLoadTermDocumentProgress::Ready { document, .. } => return document,
-            NifLoadTermDocumentProgress::Failed { rejection, .. } => {
+            TermDocumentProgress::Ready { document, .. } => return document,
+            TermDocumentProgress::Failed { rejection, .. } => {
                 panic!("nil document rejected: {rejection:?}")
             }
         }

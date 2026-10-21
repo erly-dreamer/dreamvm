@@ -121,12 +121,12 @@ mod imported_exception {
 
 struct BorrowedImportNumbers<'a>(&'a std::rc::Rc<Vec<u64>>);
 impl Encode for BorrowedImportNumbers<'_> {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
     {
-        Encode::encode_selected(self.0.as_ref(), context)
+        Encode::encode(self.0.as_ref(), context)
     }
 }
 #[dreamvm_nif::beam_module("convergence_apply_pdict")]
@@ -1853,13 +1853,13 @@ struct FaultyImportArgument {
     panic_encode: bool,
 }
 impl Encode for FaultyImportArgument {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
     {
         assert!(!self.panic_encode, "service import encoding incident");
-        Encode::encode_selected(&7_u64, context)
+        Encode::encode(&7_u64, context)
     }
 }
 impl Drop for FaultyImportArgument {
@@ -2035,12 +2035,12 @@ impl Drop for RawImportState {
 }
 struct RawImportArgument;
 impl Encode for RawImportArgument {
-    fn encode_selected<'build>(
+    fn encode<'build>(
         &self,
-        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_nif::__private::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
     {
-        Encode::encode_selected(&7_u64, context)
+        Encode::encode(&7_u64, context)
     }
 }
 impl Drop for RawImportArgument {

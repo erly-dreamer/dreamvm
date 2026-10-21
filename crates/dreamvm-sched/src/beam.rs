@@ -305,7 +305,7 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
             Ok(Some(route)) => route,
             Ok(None) | Err(()) => return false,
         };
-        let recipe = match dreamvm_nif::SelectedEncodeSource::from_owned(msg)
+        let recipe = match dreamvm_nif::EncodeSource::from_owned(msg)
             .seal_in(self.kernel.state().identity_domain())
         {
             Ok(recipe) => recipe,
@@ -9533,15 +9533,15 @@ mod tests {
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Arc<dreamvm_bif_traits::NifCallTermDocument> {
         use dreamvm_bif_traits::{
-            NifLoadFunHeader, FunKind, NifLoadTermDocument, NifLoadTermDocumentParts,
-            NifLoadTermNode, NifLoadTermNodeId, NifLoadTermNodeKind,
+            TermFunHeader, FunKind, TermDocument, TermDocumentParts,
+            TermNode, TermNodeId, TermNodeKind,
         };
 
-        let document = Arc::new(NifLoadTermDocument::from_bounded_visit(
-            NifLoadTermDocumentParts {
+        let document = Arc::new(TermDocument::from_bounded_visit(
+            TermDocumentParts {
                 nodes: vec![
-                    NifLoadTermNode {
-                        kind: NifLoadTermNodeKind::Fun(NifLoadFunHeader {
+                    TermNode {
+                        kind: TermNodeKind::Fun(TermFunHeader {
                             kind: FunKind::Local,
                             module: erly_symbols::Atom::known("callback_fun"),
                             function: erly_symbols::Atom::known("callback_fun"),
@@ -9559,19 +9559,19 @@ mod tests {
                             env_len: 1,
                         }),
                         parent: None,
-                        first_child: Some(NifLoadTermNodeId(1)),
-                        last_child: Some(NifLoadTermNodeId(1)),
+                        first_child: Some(TermNodeId(1)),
+                        last_child: Some(TermNodeId(1)),
                         next_sibling: None,
                     },
-                    NifLoadTermNode {
-                        kind: NifLoadTermNodeKind::Small(7),
-                        parent: Some(NifLoadTermNodeId(0)),
+                    TermNode {
+                        kind: TermNodeKind::Small(7),
+                        parent: Some(TermNodeId(0)),
                         first_child: None,
                         last_child: None,
                         next_sibling: None,
                     },
                 ],
-                root: NifLoadTermNodeId(0),
+                root: TermNodeId(0),
                 limbs: Vec::new(),
                 bytes: Vec::new(),
                 native_field_names: Vec::new(),

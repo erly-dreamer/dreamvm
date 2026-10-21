@@ -110,7 +110,7 @@ pub struct SelectedTraceAssociationProbe {
     /// Exact loaded callback qualified under the transaction's shared permission.
     pub admission: Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
     /// Bounded immutable State projection, retained through storage refusal.
-    pub state: Option<dreamvm_bif_traits::NifLoadTermDocumentSession>,
+    pub state: Option<dreamvm_bif_traits::TermDocumentSession>,
     /// Complete [trace_status, State, Tracee] arguments admitted before invocation.
     pub arguments: Option<[Arc<dreamvm_bif_traits::NifCallTermDocument>; 3]>,
     /// Callback output remains owned until post-guard retirement.

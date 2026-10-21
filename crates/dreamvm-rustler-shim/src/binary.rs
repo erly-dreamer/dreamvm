@@ -236,9 +236,7 @@ impl<'a> Binary<'a> {
                     .map_err(|_| Error::RaiseAtom("system_limit"))?
             }
             SelectedCallTerm::Bounded { document, node } => match document.kind(*node) {
-                Some(dreamvm_bif_traits::NifLoadTermNodeKind::RetainedBinary(range)) => {
-                    range.clone()
-                }
+                Some(dreamvm_bif_traits::TermNodeKind::RetainedBinary(range)) => range.clone(),
                 _ => {
                     dreamvm_term::RetainedBinaryRange::try_from_shared_bytes(Arc::from(self.bytes))
                         .map_err(|_| Error::RaiseAtom("system_limit"))?
