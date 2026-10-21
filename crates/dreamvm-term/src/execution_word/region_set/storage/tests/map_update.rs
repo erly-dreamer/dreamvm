@@ -1493,7 +1493,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             .unwrap();
         let roots = vec![source, source, incoming_key, incoming_value].into_boxed_slice();
         let mut original_identity = owner.root_scan_identity(&domain.lease).unwrap();
-        let mut original_allocation = owner.live_base_and_layout().unwrap();
+        let mut original_allocation = super::b5_families::physical_identity(&owner);
         let commit = if insertion == 0 {
             let mut failure = match owner
                 .install_prepared_map_update_point_with_flat_promotion_fault(
@@ -1548,7 +1548,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                 original_identity
                     .same_publication(&owner.root_scan_identity(&domain.lease).unwrap(),)
             );
-            assert_eq!(owner.live_base_and_layout().unwrap(), original_allocation);
+            assert_eq!(super::b5_families::physical_identity(&owner), original_allocation);
             assert_eq!(
                 roots.as_ref(),
                 &[source, source, incoming_key, incoming_value]
@@ -1586,7 +1586,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                 40
             );
             original_identity = owner.root_scan_identity(&domain.lease).unwrap();
-            original_allocation = owner.live_base_and_layout().unwrap();
+            original_allocation = super::b5_families::physical_identity(&owner);
             let receipt = owner
                 .prepare_map_update_point_receipt(
                     &domain.lease,
@@ -1632,7 +1632,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                 original_identity
                     .same_publication(&owner.root_scan_identity(&domain.lease).unwrap(),)
             );
-            assert_eq!(owner.live_base_and_layout().unwrap(), original_allocation);
+            assert_eq!(super::b5_families::physical_identity(&owner), original_allocation);
             assert_eq!(rewritten_existing_roots[0], source);
             assert_eq!(rewritten_existing_roots[2], incoming_key);
             assert_eq!(rewritten_existing_roots[3], incoming_value);
@@ -1764,7 +1764,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
         )
         .unwrap();
     let original_identity = owner.root_scan_identity(&domain.lease).unwrap();
-    let original_allocation = owner.live_base_and_layout().unwrap();
+    let original_allocation = super::b5_families::physical_identity(&owner);
     let commit = owner
         .try_install_prepared_nonmoving_map_update_point(
             &domain.lease,
@@ -1777,7 +1777,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
         .unwrap()
         .unwrap_or_else(|_| panic!("the original collision owner fits promotion"));
     assert!(original_identity.same_publication(&owner.root_scan_identity(&domain.lease).unwrap(),));
-    assert_eq!(owner.live_base_and_layout().unwrap(), original_allocation);
+    assert_eq!(super::b5_families::physical_identity(&owner), original_allocation);
     let RegionSetMapUpdatePointCommit::Changed {
         rewritten_existing_roots,
         ..

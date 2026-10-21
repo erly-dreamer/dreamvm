@@ -131,22 +131,7 @@ fn active_writers_fixture(
                 source.start(DirectSpace::Young, index).unwrap(),
                 DirectStartShape::Boxed
             );
-            let byte_offset = source
-                .direct
-                .young_words_offset
-                .checked_add(index.checked_mul(size_of::<ObjectStorageWord>()).unwrap())
-                .unwrap();
-            // SAFETY: the selected boxed start and its in-allocation word
-            // address were checked against this live owner source.
-            let pointer = unsafe {
-                NonNull::new_unchecked(
-                    source
-                        .base
-                        .as_ptr()
-                        .add(byte_offset)
-                        .cast::<ObjectStorageWord>(),
-                )
-            };
+            let pointer = source.core.direct(DirectSpace::Young).pointer(index).unwrap();
             ExecutionWord::direct(pointer, DirectKind::Boxed).unwrap()
         })
         .collect::<Vec<_>>()
@@ -213,48 +198,48 @@ fn assert_fixture_map_projection(projection: RegionSetBoundedMapProjection) {
 }
 
 #[test]
-fn local_map_projection_skips_unrelated_malformed_cold_slot_but_standalone_does_not() {
+fn local_and_standalone_map_projection_refuse_malformed_cold_geometry() {
     let domain = Domain::new();
     let (mut owner, map) = bounded_map_fixture(&domain, 1);
-    let original_locator = owner.corrupt_descriptor_locator_for_test(0).unwrap();
+    let original_length = owner.corrupt_cold_length_for_test(0).unwrap();
 
     let local = owner.with_owner_term_read_loan(|loan| {
         loan.with_term_ref(map, |term| term.bounded_map_pairs(5, 2))
-            .unwrap()
     });
 
     let standalone = standalone_term(&owner, map).bounded_map_pairs(5, 2);
     owner
-        .restore_descriptor_locator_for_test(0, original_locator)
+        .restore_cold_length_for_test(0, original_length)
         .unwrap();
-    assert_fixture_map_projection(local.unwrap());
+    assert_eq!(local, Err(RegionSetTermRefRejection::Root(RegionRootValidationRejection::OwnerStorageMalformed)));
     assert_eq!(
         standalone,
         Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
     );
+    assert_fixture_map_projection(standalone_term(&owner, map).bounded_map_pairs(5, 2).unwrap());
     owner.close();
 }
 
 #[test]
-fn local_binary_size_reuses_source_and_standalone_retains_full_open_refusal() {
+fn local_and_standalone_binary_size_refuse_malformed_cold_geometry() {
     let domain = Domain::new();
     let (mut owner, roots) = active_writers_fixture(&domain, 1, 1);
     let binary = roots[0];
-    let original_locator = owner.corrupt_descriptor_locator_for_test(1).unwrap();
+    let original_length = owner.corrupt_cold_length_for_test(1).unwrap();
 
     let local = owner.with_owner_term_read_loan(|loan| {
         loan.with_term_ref(binary, |term| term.bitstring_referenced_byte_size())
-            .unwrap()
     });
     let standalone = standalone_term(&owner, binary).bitstring_referenced_byte_size();
     owner
-        .restore_descriptor_locator_for_test(1, original_locator)
+        .restore_cold_length_for_test(1, original_length)
         .unwrap();
-    assert_eq!(local, Ok(Some(ACTIVE_WRITER_CAPACITY as u64)));
+    assert_eq!(local, Err(RegionSetTermRefRejection::Root(RegionRootValidationRejection::OwnerStorageMalformed)));
     assert_eq!(
         standalone,
         Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
     );
+    assert_eq!(standalone_term(&owner, binary).bitstring_referenced_byte_size(), Ok(Some(ACTIVE_WRITER_CAPACITY as u64)));
     owner.close();
 }
 
@@ -262,12 +247,13 @@ fn local_binary_size_reuses_source_and_standalone_retains_full_open_refusal() {
 fn active_writer_pin_prevalidates_unrelated_cold_slots_before_mutation() {
     let domain = Domain::new();
     let (mut owner, _) = active_writers_fixture(&domain, 1, 1);
-    let original_locator = owner.corrupt_descriptor_locator_for_test(1).unwrap();
+    let original_length = owner.corrupt_cold_length_for_test(1).unwrap();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         owner.pin_active_writable_slots(&[0]);
     }));
     assert!(result.is_err());
+    owner.restore_cold_length_for_test(1, original_length).unwrap();
 
     let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
     let one_based_slot = NonZeroU32::new(1).unwrap();
@@ -283,9 +269,6 @@ fn active_writer_pin_prevalidates_unrelated_cold_slots_before_mutation() {
     assert!(descriptor.writable_active);
     assert_eq!(descriptor.writable_epoch, 1);
     drop(source);
-    owner
-        .restore_descriptor_locator_for_test(1, original_locator)
-        .unwrap();
     owner.close();
 }
 

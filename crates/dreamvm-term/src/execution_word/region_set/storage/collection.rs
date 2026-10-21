@@ -375,15 +375,7 @@ impl RegionSetOwner {
             .try_reserve_exact(source.descriptor.cold_len)
             .map_err(|_| B5BuildRejection::AllocationFailure)?;
         record_kinds.extend(source.record_kinds());
-        let reserve = B5LayoutPlan::resident_record_reserve(
-            replacement_descriptor,
-            source.unused_record_reserve()?,
-        )?;
-        let plan = B5LayoutPlan::prepare_descriptor_with_record_reserve(
-            Some(replacement_descriptor),
-            &record_kinds,
-            reserve,
-        )?;
+        let plan = B5LayoutPlan::prepare_descriptor(Some(replacement_descriptor), &record_kinds)?;
 
         let mut draft = begin_stopped_replacement(
             lease,
@@ -417,7 +409,7 @@ impl RegionSetOwner {
         let rewritten_roots = rewrite_stopped_roots(
             roots,
             &source,
-            draft.base(),
+            draft.core(),
             faults,
             &mut work,
         )?;
@@ -722,32 +714,7 @@ impl RegionSetOwner {
             collection.replacement_descriptor(&source, young_capacity_floor)?;
         let descriptor_for_layout = (replacement_descriptor != CanonicalDescriptor::default())
             .then_some(replacement_descriptor);
-        let empty_replacement = replacement_descriptor.young_len == 0
-            && replacement_descriptor.old_len == 0
-            && replacement_descriptor.cold_len == 0;
-        let reserve = if mode == B5CollectionMode::Hibernate
-            || descriptor_for_layout.is_none()
-            || (mode != B5CollectionMode::Preserve && empty_replacement)
-        {
-            0
-        } else if mode == B5CollectionMode::Full {
-            // Garbage removal does not admit new typed-record byte credits.
-            // Preserve the original unused tail without replenishing every
-            // newly vacant descriptor slot at the largest possible record
-            // size. A later byte-tail miss retains its original source and
-            // uses the existing complete-root build/growth transaction.
-            source.unused_record_reserve()?
-        } else {
-            B5LayoutPlan::resident_record_reserve(
-                replacement_descriptor,
-                source.unused_record_reserve()?,
-            )?
-        };
-        let plan = B5LayoutPlan::prepare_descriptor_with_record_reserve(
-            descriptor_for_layout,
-            &collection.cold.record_kinds,
-            reserve,
-        )?;
+        let plan = B5LayoutPlan::prepare_descriptor(descriptor_for_layout, &collection.cold.record_kinds)?;
 
         let mut draft = begin_stopped_replacement(
             lease,
@@ -778,7 +745,7 @@ impl RegionSetOwner {
         let rewritten_all_roots = rewrite_roots(
             traced_roots,
             &source,
-            draft.base(),
+            draft.core(),
             Some(&collection),
             faults,
             &mut work,

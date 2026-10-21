@@ -407,7 +407,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     );
     let roots = original_roots;
     let before = owner_projection_state(&owner);
-    let before_base = owner.live_base_and_layout().unwrap().0;
+    let before_base = super::b5_families::physical_identity(&owner);
     let before_bytes = owner.requested_bytes().unwrap();
     let source = owner
         .with_owner_term_ref(roots[0], |term| {
@@ -532,7 +532,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
         .install_prepared_term_build(&domain.lease, roots.clone(), base, make_plan())
         .unwrap();
     assert!(appended.rewritten_existing_roots.is_none());
-    assert_eq!(owner.live_base_and_layout().unwrap().0, before_base);
+    assert_eq!(super::b5_families::physical_identity(&owner), before_base);
     assert_eq!(owner.requested_bytes().unwrap(), before_bytes);
     assert!(owner.requested_bytes().unwrap() >= resident_bytes);
     assert_eq!(
@@ -1003,7 +1003,7 @@ fn active_writable_build_publishes_one_epoch_qualified_empty_lease() {
         let lease = window.lease.expect("the empty active value stays leased");
         let (_, plan, record) = source.record_pointer(lease.slot_index).unwrap();
         assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
-        let descriptor = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+        let descriptor = record.binary_lease();
         assert_eq!(descriptor.writable_epoch, 1);
         assert!(descriptor.writable_active);
         assert!(descriptor.owner.is_active_writable_storage());
@@ -1033,7 +1033,7 @@ fn active_writable_build_publishes_one_epoch_qualified_empty_lease() {
             assert_eq!(window.bit_len, 0);
             let lease = window.lease.unwrap();
             let (_, _, record) = source.record_pointer(lease.slot_index).unwrap();
-            let descriptor = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+            let descriptor = record.binary_lease();
             assert_eq!(descriptor.writable_epoch, 1);
             assert!(descriptor.writable_active);
             assert_eq!(descriptor.owner.accessible_bytes(), &[] as &[u8]);

@@ -1304,48 +1304,13 @@ impl RegionSetOwner {
             None
         };
         if let Some(append_store_words) = append_store_words {
-            let last_record = source
-                .record_pointer(source.descriptor.cold_len - 1)
-                .map_err(map_map_update_point_relocation_rejection)?
-                .1;
-            let record_end = last_record
-                .offset
-                .checked_add(last_record.kind.layout().size())
-                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
-            let record_layout = Layout::from_size_align(record_end, source.allocation.align())
-                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-            let (record_layout, result_offset) = record_layout
-                .extend(DescriptorRecordKind::HamtMap.layout())
-                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
             let result_plan = DescriptorRecordPlan {
-                kind: DescriptorRecordKind::HamtMap,
-                offset: result_offset,
+                kind: DescriptorRecordKind::HamtMap, index: new_result_index,
             };
-            let (record_layout, origin_plan) = if removing {
-                (record_layout, None)
-            } else {
-                let (next, offset) = record_layout
-                    .extend(DescriptorRecordKind::ResidentMapOrigin.layout())
-                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-                (
-                    next,
-                    Some(DescriptorRecordPlan {
-                        kind: DescriptorRecordKind::ResidentMapOrigin,
-                        offset,
-                    }),
-                )
-            };
-            if record_layout.pad_to_align().size() <= source.core.requested_bytes() {
-                for plan in [Some(result_plan), origin_plan].into_iter().flatten() {
-                    PackedDescriptorRecordLocator::new(plan.kind, plan.offset)
-                        .map_err(map_map_update_point_build_rejection)?;
-                    validate_record_extent(
-                        plan.offset,
-                        plan.kind.layout(),
-                        source.core.requested_bytes(),
-                    )
-                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-                }
+            let origin_plan = (!removing).then_some(DescriptorRecordPlan {
+                kind: DescriptorRecordKind::ResidentMapOrigin, index: new_result_index + 1,
+            });
+            {
                 let binary_vheap_words = if let Some(baseline) = baseline {
                     (
                         baseline
@@ -1411,12 +1376,6 @@ impl RegionSetOwner {
                 .checked_next_power_of_two()
                 .ok_or(RegionSetMapUpdatePointRejection::Allocation)?,
         );
-        let spare_records = cold_capacity
-            .checked_sub(new_cold_len)
-            .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
-        let record_reserve_bytes = spare_records
-            .checked_mul(size_of::<HamtDescriptor>().max(size_of::<ResidentMapOriginDescriptor>()))
-            .ok_or(RegionSetMapUpdatePointRejection::Allocation)?;
         let descriptor_layout = CanonicalDescriptor {
             young_len: source.descriptor.young_len,
             young_fragment_words: source.descriptor.young_fragment_words,
@@ -1441,11 +1400,7 @@ impl RegionSetOwner {
         if !removing {
             record_kinds.push(DescriptorRecordKind::ResidentMapOrigin);
         }
-        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
-            Some(descriptor_layout),
-            &record_kinds,
-            record_reserve_bytes,
-        )
+        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
         .map_err(map_map_update_point_build_rejection)?;
         let mut draft = begin_stopped_replacement(
             Some(lease),
@@ -1481,7 +1436,7 @@ impl RegionSetOwner {
         let mut rewritten_roots = rewrite_stopped_roots(
             existing_roots,
             &source,
-            draft.base(),
+            draft.core(),
             faults,
             &mut work,
         )
@@ -1695,33 +1650,10 @@ impl RegionSetOwner {
             && !faults.is_selected()
             && new_cold_len <= source.descriptor.cold_capacity
         {
-            let last = source
-                .record_pointer(source.descriptor.cold_len - 1)
-                .map_err(map_map_update_point_relocation_rejection)?
-                .1;
-            let record_end = last
-                .offset
-                .checked_add(last.kind.layout().size())
-                .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
-            let record_layout = Layout::from_size_align(record_end, source.allocation.align())
-                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-            let (record_layout, offset) = record_layout
-                .extend(DescriptorRecordKind::ResidentFlatMap.layout())
-                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-            if record_layout.pad_to_align().size() <= source.core.requested_bytes() {
+            {
                 let result_plan = DescriptorRecordPlan {
-                    kind: DescriptorRecordKind::ResidentFlatMap,
-                    offset,
+                    kind: DescriptorRecordKind::ResidentFlatMap, index: new_result_index,
                 };
-                let locator =
-                    PackedDescriptorRecordLocator::new(result_plan.kind, result_plan.offset)
-                        .map_err(map_map_update_point_build_rejection)?;
-                validate_record_extent(
-                    result_plan.offset,
-                    result_plan.kind.layout(),
-                    source.core.requested_bytes(),
-                )
-                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
                 let identity = self
                     .root_scan_identity(lease)
                     .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
@@ -1800,7 +1732,6 @@ impl RegionSetOwner {
                     )),
                     ColdDescriptorSlot {
                         generation: DescriptorSlotGeneration::INITIAL,
-                        locator,
                         age: HeapObjectAge::Fresh,
                         placement: HeapObjectPlacement::Heap,
                     },
@@ -1817,9 +1748,7 @@ impl RegionSetOwner {
                 return Ok(PreparedRegionSetMapUpdatePoint::FlatAppend {
                     tail: PreparedTermBuildTail {
                         placement: HeapObjectPlacement::Heap,
-                        base: source.core,
-                        allocation: source.allocation,
-                        direct: source.direct,
+                        publication: source.marker().pin_receipt(),
                         descriptor: source.descriptor,
                         young_end: source.descriptor.young_len,
                         cold_end: new_cold_len,
@@ -1861,16 +1790,7 @@ impl RegionSetOwner {
         }
         record_kinds.extend(source.record_kinds());
         record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
-        let reserve = source
-            .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
-            .map_err(map_map_update_point_relocation_rejection)?;
-        let reserve = B5LayoutPlan::resident_record_reserve(descriptor_layout, reserve)
-            .map_err(map_map_update_point_build_rejection)?;
-        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
-            Some(descriptor_layout),
-            &record_kinds,
-            reserve,
-        )
+        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
         .map_err(map_map_update_point_build_rejection)?;
         let mut draft = begin_stopped_replacement(
             Some(lease),
@@ -1906,7 +1826,7 @@ impl RegionSetOwner {
         let mut rewritten_roots = rewrite_stopped_roots(
             existing_roots,
             &source,
-            draft.base(),
+            draft.core(),
             faults,
             &mut work,
         )
@@ -1930,7 +1850,7 @@ impl RegionSetOwner {
         if !has_exact_capacity(&children, child_count) {
             return Err(RegionSetMapUpdatePointRejection::Allocation);
         }
-        let draft_base = draft.base();
+        let draft_base = draft.core();
         let rewrite_child = |source_index: usize,
                              work: &mut B5RelocationWork|
          -> Result<ExecutionWord, RegionSetMapUpdatePointRejection> {
@@ -2258,16 +2178,6 @@ impl RegionSetOwner {
                 .retained_words
                 == 0
         {
-            let last = source
-                .record_pointer(source.descriptor.cold_len - 1)
-                .map_err(map_map_update_point_relocation_rejection)?
-                .1;
-            let end = last
-                .offset
-                .checked_add(last.kind.layout().size())
-                .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
-            let mut layout = Layout::from_size_align(end, source.allocation.align())
-                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
             let mut plans = Vec::new();
             let record_count = replacement_pair_count
                 .checked_add(1)
@@ -2282,13 +2192,10 @@ impl RegionSetOwner {
                 DescriptorRecordKind::ResidentMapOrigin,
                 replacement_pair_count,
             )) {
-                let (next, offset) = layout
-                    .extend(kind.layout())
-                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-                layout = next;
-                plans.push(DescriptorRecordPlan { kind, offset });
+                let offset = source.descriptor.cold_len + plans.len();
+                plans.push(DescriptorRecordPlan { kind, index: offset});
             }
-            if layout.pad_to_align().size() <= source.core.requested_bytes() {
+            {
                 let identity = self
                     .root_scan_identity(lease)
                     .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
@@ -2343,14 +2250,6 @@ impl RegionSetOwner {
                 }
                 drop(admission);
                 for (ordinal, plan) in plans.into_iter().enumerate() {
-                    validate_record_extent(
-                        plan.offset,
-                        plan.kind.layout(),
-                        source.core.requested_bytes(),
-                    )
-                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-                    let locator = PackedDescriptorRecordLocator::new(plan.kind, plan.offset)
-                        .map_err(map_map_update_point_build_rejection)?;
                     let record = if ordinal == 0 {
                         None
                     } else {
@@ -2364,8 +2263,7 @@ impl RegionSetOwner {
                         record,
                         ColdDescriptorSlot {
                             generation: DescriptorSlotGeneration::INITIAL,
-                            locator,
-                            age: HeapObjectAge::Fresh,
+                                age: HeapObjectAge::Fresh,
                             placement: HeapObjectPlacement::Heap,
                         },
                     ));
@@ -2390,9 +2288,7 @@ impl RegionSetOwner {
                 return Ok(PreparedRegionSetMapUpdatePoint::FlatAppend {
                     tail: PreparedTermBuildTail {
                         placement: HeapObjectPlacement::Heap,
-                        base: source.core,
-                        allocation: source.allocation,
-                        direct: source.direct,
+                        publication: source.marker().pin_receipt(),
                         descriptor: source.descriptor,
                         young_end: source.descriptor.young_len,
                         cold_end: new_cold_len,
@@ -2438,16 +2334,7 @@ impl RegionSetOwner {
             DescriptorRecordKind::ResidentMapOrigin,
             replacement_pair_count,
         ));
-        let reserve = source
-            .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
-            .map_err(map_map_update_point_relocation_rejection)?;
-        let reserve = B5LayoutPlan::resident_record_reserve(descriptor_layout, reserve)
-            .map_err(map_map_update_point_build_rejection)?;
-        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
-            Some(descriptor_layout),
-            &record_kinds,
-            reserve,
-        )
+        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
         .map_err(map_map_update_point_build_rejection)?;
         let mut draft = begin_stopped_replacement(
             Some(lease),
@@ -2483,7 +2370,7 @@ impl RegionSetOwner {
         let mut rewritten_roots = rewrite_stopped_roots(
             existing_roots,
             &source,
-            draft.base(),
+            draft.core(),
             faults,
             &mut work,
         )
@@ -2524,7 +2411,7 @@ impl RegionSetOwner {
         )
         .map_err(map_map_update_point_relocation_rejection)?;
 
-        let draft_base = draft.base();
+        let draft_base = draft.core();
         let rewrite_child = |source_index: usize,
                              work: &mut B5RelocationWork|
          -> Result<ExecutionWord, RegionSetMapUpdatePointRejection> {

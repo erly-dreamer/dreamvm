@@ -3051,20 +3051,10 @@ impl RegionSetOwner {
         record_count: usize,
     ) -> Result<Option<BuildVec<DescriptorRecordPlan>>, FragmentHeapCopyRejection> {
         let descriptor = source.descriptor;
-        let occupied_end = if descriptor.cold_len == 0 {
-            source.direct.through_cold_slots.size()
-        } else {
-            let last = source
-                .record_pointer(descriptor.cold_len - 1)
-                .map_err(map_fragment_relocation_rejection)?
-                .1;
-            last.offset
-                .checked_add(last.kind.layout().size())
-                .ok_or(FragmentHeapCopyRejection::Capacity)?
-                .max(source.direct.through_cold_slots.size())
-        };
-        let mut layout = Layout::from_size_align(occupied_end, source.allocation.align())
-            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+        if descriptor.cold_len.checked_add(record_count)
+            .is_none_or(|end| end > descriptor.cold_capacity) {
+            return Ok(None);
+        }
         let mut record_plans = BuildVec::new_in(capture_allocator());
         record_plans
             .try_reserve_exact(record_count)
@@ -3083,22 +3073,11 @@ impl RegionSetOwner {
                 }
                 _ => return Err(FragmentHeapCopyRejection::InvalidReference),
             };
-            let (next, offset) = layout
-                .extend(kind.layout())
-                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-            layout = next;
-            record_plans.push(DescriptorRecordPlan { kind, offset });
+            let offset = descriptor.cold_len + record_plans.len();
+            record_plans.push(DescriptorRecordPlan { kind, index: offset});
         }
         if record_plans.len() != record_count {
             return Err(FragmentHeapCopyRejection::InvalidReference);
-        }
-        if record_count != 0
-            && (layout.pad_to_align().size() > source.core.requested_bytes()
-                || record_plans
-                    .iter()
-                    .any(|plan| source.allocation.align() < plan.kind.layout().align()))
-        {
-            return Ok(None);
         }
         Ok(Some(record_plans))
     }
@@ -3215,21 +3194,11 @@ impl RegionSetOwner {
                     }
                 };
                 let record_plan = record_plans[ordinal];
-                validate_record_extent(
-                    record_plan.offset,
-                    record_plan.kind.layout(),
-                    source.core.requested_bytes(),
-                )
-                .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
-                let locator =
-                    PackedDescriptorRecordLocator::new(record_plan.kind, record_plan.offset)
-                        .map_err(map_fragment_build_rejection)?;
                 records.push((
                     record_plan,
                     Some(PreparedTermBuildTailRecord::Resident(record)),
                     ColdDescriptorSlot {
                         generation: DescriptorSlotGeneration::INITIAL,
-                        locator,
                         age: HeapObjectAge::Fresh,
                         placement: HeapObjectPlacement::Heap,
                     },
@@ -3457,9 +3426,7 @@ impl RegionSetOwner {
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
         let tail = PreparedTermBuildTail {
             placement: HeapObjectPlacement::Heap,
-            base: source.core,
-            allocation: source.allocation,
-            direct: source.direct,
+            publication: source.marker().pin_receipt(),
             descriptor,
             young_end,
             cold_end: descriptor.cold_len,

@@ -899,13 +899,13 @@ fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() 
     let first = grown.roots[0];
     let unselected = grown.roots[1];
     let before = owner.root_scan_identity(&domain.lease).unwrap();
-    let allocation = owner.live_base_and_layout().unwrap();
+    let allocation = super::b5_families::physical_identity(&owner);
     let appended =
         match owner.try_install_prepared_term_tail_build(&domain.lease, &[first], plan, base) {
             Ok(Ok(commit)) => commit,
             _ => panic!("a long sealed cons result fits the original generic tail"),
         };
-    assert_eq!(owner.live_base_and_layout().unwrap(), allocation);
+    assert_eq!(super::b5_families::physical_identity(&owner), allocation);
     assert!(before.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
     assert!(appended.rewritten_existing_roots.is_none());
     owner.shallow_validate_root_word(&before, first).unwrap();
@@ -1604,20 +1604,19 @@ fn selected_fun_environment_projection_validates_only_the_selected_child() {
         panic!("the local fun must use a descriptor reference");
     };
     let slot = NonZeroU32::new(fun_reference.owner_slot()).unwrap();
-    let (_, kind, record) = owner.validated_descriptor_locus(slot).unwrap();
+    let (_, kind, _) = owner.validated_descriptor_locus(slot).unwrap();
     assert_eq!(kind, DescriptorRecordKind::ResidentFun);
-    // SAFETY: this test deliberately gives one selected descriptor child a
-    // well-formed external word whose slot is absent from this owner. The
-    // descriptor directory and owner allocation remain otherwise intact.
-    unsafe {
-        let descriptor = &mut *record.cast::<ResidentFunDescriptor>().as_ptr();
-        descriptor.children.slots[1] = ExecutionWord::external(
+    // The selected child names a well-formed external slot absent from this
+    // owner, while all physical geometry remains valid.
+    owner.overwrite_descriptor_child_for_test(
+        slot,
+        1,
+        ExecutionWord::external(
             crate::execution_word::ExternalKind::Boxed,
             crate::execution_word::MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
             0,
-        )
-        .unwrap();
-    }
+        ).unwrap(),
+    ).unwrap();
 
     assert!(
         owner

@@ -964,9 +964,7 @@ impl RegionSetOwner {
     ) -> RegionSetTermBuildCommit {
         let PreparedTermBuildTailStage {
             placement,
-            base,
-            allocation,
-            direct,
+            publication,
             descriptor,
             young_end,
             cold_end,
@@ -999,9 +997,7 @@ impl RegionSetOwner {
         }
         self.commit_prepared_term_tail(PreparedTermBuildTail {
             placement,
-            base,
-            allocation,
-            direct,
+            publication,
             descriptor,
             young_end,
             cold_end,
@@ -1097,43 +1093,6 @@ impl RegionSetOwner {
         if young_end > descriptor.young_capacity || cold_end > descriptor.cold_capacity {
             return Ok(None);
         }
-        let has_imported_records = imported.is_some_and(|(_, _, _, records)| !records.is_empty());
-        let record_end = if plan.cold_descriptors == 0 && !has_imported_records {
-            // Preserve the exact extent when neither side appends typed
-            // records. A header-only owner's virtual direct layout is larger
-            // than its allocation; no record pointer is needed for this tail.
-            source.core.requested_bytes()
-        } else {
-            let source_record_end = if source.descriptor.cold_len == 0 {
-                source.direct.through_cold_slots.size()
-            } else {
-                let last = source
-                    .record_pointer(source.descriptor.cold_len - 1)
-                    .map_err(map_term_build_relocation_rejection)?
-                    .1;
-                last.offset
-                    .checked_add(last.kind.layout().size())
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?
-                    .max(source.direct.through_cold_slots.size())
-            };
-            if let Some((_, _, _, imported_records)) = imported {
-                imported_records
-                    .last()
-                    .map(|record| {
-                        record
-                            .offset
-                            .checked_add(record.kind.layout().size())
-                            .ok_or(RegionSetTermBuildRejection::Capacity)
-                    })
-                    .transpose()?
-                    .unwrap_or(source_record_end)
-            } else {
-                source_record_end
-            }
-        };
-        let mut layout = Layout::from_size_align(record_end, source.allocation.align())
-            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        let initial_layout = layout;
         let mut record_count = 0;
         for node in &plan.nodes {
             let kind = match node {
@@ -1164,19 +1123,7 @@ impl RegionSetOwner {
                 } => None,
                 _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
             };
-            if let Some(kind) = kind {
-                if source.allocation.align() < kind.layout().align() {
-                    return Ok(None);
-                }
-                let (next, _) = layout
-                    .extend(kind.layout())
-                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-                layout = next;
-                record_count += 1;
-            }
-        }
-        if layout.pad_to_align().size() > source.core.requested_bytes() {
-            return Ok(None);
+            if kind.is_some() { record_count += 1; }
         }
         if record_count != plan.cold_descriptors || plan.direct_starts.len() != plan.direct_words {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -1227,7 +1174,7 @@ impl RegionSetOwner {
         // The complete layout fits before payload preparation starts. Rebuild
         // each checked coordinate directly in the final staged record instead
         // of allocating a second vector for the same kinds and offsets.
-        let mut record_layout = initial_layout;
+        let mut next_record_index = descriptor.cold_len;
         let mut work = B5RelocationWork::default();
         for (node_index, node) in plan.nodes.iter().enumerate() {
             let placement = plan
@@ -1740,21 +1687,10 @@ impl RegionSetOwner {
                 None => None,
             };
             if let Some(kind) = kind {
-                let (next, offset) = record_layout
-                    .extend(kind.layout())
-                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-                record_layout = next;
-                let typed_plan = DescriptorRecordPlan { kind, offset };
-                validate_record_extent(
-                    typed_plan.offset,
-                    typed_plan.kind.layout(),
-                    source.core.requested_bytes(),
-                )
-                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let typed_plan = DescriptorRecordPlan { kind, index: next_record_index };
+                next_record_index += 1;
                 let slot = ColdDescriptorSlot {
                     generation: DescriptorSlotGeneration::INITIAL,
-                    locator: PackedDescriptorRecordLocator::new(typed_plan.kind, typed_plan.offset)
-                        .map_err(map_term_build_build_rejection)?,
                     age: HeapObjectAge::Fresh,
                     placement: HeapObjectPlacement::Heap,
                 };
@@ -1767,7 +1703,7 @@ impl RegionSetOwner {
         }
         if words.len() != plan.direct_words
             || records.len() != plan.cold_descriptors
-            || record_layout != layout
+            || next_record_index != cold_end
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
@@ -1798,9 +1734,7 @@ impl RegionSetOwner {
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         Ok(Some(PreparedTermBuildTailStage {
             placement: HeapObjectPlacement::Heap,
-            base: source.core,
-            allocation: source.allocation,
-            direct: source.direct,
+            publication: source.marker().pin_receipt(),
             descriptor,
             young_end,
             cold_end,
@@ -2110,37 +2044,10 @@ impl RegionSetOwner {
             .checked_add(1)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let kind = DescriptorRecordKind::ResidentMatchContext;
-        if cold_end > descriptor.cold_capacity || source.allocation.align() < kind.layout().align()
-        {
-            return Ok(None);
-        }
-        let record_end = if descriptor.cold_len == 0 {
-            source.direct.through_cold_slots.size()
-        } else {
-            let last = source
-                .record_pointer(descriptor.cold_len - 1)
-                .map_err(map_term_build_relocation_rejection)?
-                .1;
-            last.offset
-                .checked_add(last.kind.layout().size())
-                .ok_or(RegionSetTermBuildRejection::Capacity)?
-                .max(source.direct.through_cold_slots.size())
-        };
-        let layout = Layout::from_size_align(record_end, source.allocation.align())
-            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        let (layout, offset) = layout
-            .extend(kind.layout())
-            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        if layout.pad_to_align().size() > source.core.requested_bytes() {
-            return Ok(None);
-        }
-        let record_plan = DescriptorRecordPlan { kind, offset };
-        validate_record_extent(offset, kind.layout(), source.core.requested_bytes())
-            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        if cold_end > descriptor.cold_capacity { return Ok(None); }
+        let record_plan = DescriptorRecordPlan { kind, index: descriptor.cold_len };
         let slot = ColdDescriptorSlot {
             generation: DescriptorSlotGeneration::INITIAL,
-            locator: PackedDescriptorRecordLocator::new(kind, offset)
-                .map_err(map_term_build_build_rejection)?,
             age: HeapObjectAge::Fresh,
             placement: HeapObjectPlacement::Heap,
         };
@@ -2188,9 +2095,7 @@ impl RegionSetOwner {
         Ok(Some((
             PreparedTermBuildTail {
                 placement: HeapObjectPlacement::Heap,
-                base: source.core,
-                allocation: source.allocation,
-                direct: source.direct,
+                publication: source.marker().pin_receipt(),
                 descriptor,
                 young_end: descriptor.young_len,
                 cold_end,

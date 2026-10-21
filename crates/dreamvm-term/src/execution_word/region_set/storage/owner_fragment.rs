@@ -1708,9 +1708,7 @@ impl RegionSetOwner {
         Ok((
             PreparedTermBuildTail {
                 placement: HeapObjectPlacement::Heap,
-                base: source.core,
-                allocation: source.allocation,
-                direct: source.direct,
+                publication: source.marker().pin_receipt(),
                 descriptor: source.descriptor,
                 young_end: next_direct,
                 cold_end: source.descriptor.cold_len,
@@ -2405,25 +2403,7 @@ impl RegionSetOwner {
         if record_kinds.len() != descriptor.cold_len {
             return Err(FragmentHeapCopyRejection::Destination);
         }
-        // Fitting replacements consume the existing typed-record reserve.
-        // Capacity growth or exhausted record bytes replenish vacant slots.
-        let reserve = source
-            .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
-            .map_err(map_fragment_relocation_rejection)?;
-        let reserve = if descriptor.young_capacity > source.descriptor.young_capacity
-            || descriptor.cold_capacity > source.descriptor.cold_capacity
-            || (reserve == 0 && next_descriptor > source.descriptor.cold_len)
-        {
-            B5LayoutPlan::resident_record_reserve(descriptor, reserve)
-                .map_err(map_fragment_build_rejection)?
-        } else {
-            reserve
-        };
-        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
-            Some(descriptor),
-            &record_kinds,
-            reserve,
-        )
+        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor), &record_kinds)
         .map_err(map_fragment_build_rejection)?;
         import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
         let output_root_count = match output_plan {
@@ -2472,34 +2452,9 @@ impl RegionSetOwner {
             if record.kind != DescriptorRecordKind::ResidentFlatMap {
                 return Err(FragmentHeapCopyRejection::Destination);
             }
-            // The canonical prefix was validated by LiveB5Source::open.
-            // Check its actual occupied extent as well as the destination
-            // allocation before assigning a previously vacant record tail.
-            let occupied_end = if source.descriptor.cold_len == 0 {
-                source.direct.through_cold_slots.size()
-            } else {
-                let last = source
-                    .record_pointer(source.descriptor.cold_len - 1)
-                    .map_err(map_fragment_relocation_rejection)?
-                    .1;
-                last.offset
-                    .checked_add(last.kind.layout().size())
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?
-                    .max(source.direct.through_cold_slots.size())
-            };
-            if record.offset >= occupied_end
-                && validate_record_extent(
-                    record.offset,
-                    record.kind.layout(),
-                    source.core.requested_bytes(),
-                )
-                .is_ok()
-                && source.allocation.align() >= record.kind.layout().align()
-            {
+            if record.index == source.descriptor.cold_len {
                 let slot = ColdDescriptorSlot {
                     generation: DescriptorSlotGeneration::INITIAL,
-                    locator: PackedDescriptorRecordLocator::new(record.kind, record.offset)
-                        .map_err(map_fragment_build_rejection)?,
                     age: HeapObjectAge::Fresh,
                     placement: HeapObjectPlacement::Heap,
                 };
@@ -2530,9 +2485,7 @@ impl RegionSetOwner {
                 copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
                 let tail = PreparedTermBuildTail {
                     placement: HeapObjectPlacement::Heap,
-                    base: source.core,
-                    allocation: source.allocation,
-                    direct: source.direct,
+                    publication: source.marker().pin_receipt(),
                     descriptor: source.descriptor,
                     young_end: source.descriptor.young_len,
                     cold_end: descriptor.cold_len,
@@ -2601,7 +2554,7 @@ impl RegionSetOwner {
         let rewritten_existing_roots = rewrite_stopped_roots(
             existing_roots,
             &source,
-            draft.base(),
+            draft.core(),
             &faults,
             &mut work,
         )
@@ -2670,7 +2623,7 @@ impl RegionSetOwner {
                                 .get(*root)
                                 .and_then(|object| plan.objects().get(*object))
                                 .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                            fragment_object_word(object, draft.base())
+                            fragment_object_word(object, draft.core())
                         }
                     }?;
                     literal_roots.push(word);
@@ -2715,13 +2668,13 @@ impl RegionSetOwner {
                         let header = ObjectStorageWord::header(ObjectKind::Tuple, 2)
                             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
                         let tuple_word = ExecutionWord::direct(
-                            destination_direct_pointer(draft.base(), DirectSpace::Young, tuple_index)
+                            destination_direct_pointer(draft.core(), DirectSpace::Young, tuple_index)
                             .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                             DirectKind::Boxed,
                         )
                         .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
                         let result_word = ExecutionWord::direct(
-                            destination_direct_pointer(draft.base(), DirectSpace::Young, cons_index)
+                            destination_direct_pointer(draft.core(), DirectSpace::Young, cons_index)
                             .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                             DirectKind::Cons,
                         )
@@ -2774,7 +2727,7 @@ impl RegionSetOwner {
                             persistent_map_pair_build_root_word(root, &plans, &draft)?;
                         let cons_index = fragment_direct_end;
                         let result_word = ExecutionWord::direct(
-                            destination_direct_pointer(draft.base(), DirectSpace::Young, cons_index)
+                            destination_direct_pointer(draft.core(), DirectSpace::Young, cons_index)
                             .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                             DirectKind::Cons,
                         )

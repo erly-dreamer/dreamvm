@@ -18,10 +18,10 @@ pub(super) fn fragment_heap_copy_installs_inline_binary_families_without_a_cold_
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
         let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        assert_eq!(owner.requested_bytes().unwrap(), size_of::<B5Header>());
+        assert_eq!(owner.requested_bytes().unwrap(), size_of::<RegionSetCore>());
         let source = LiveB5Source::open(&owner).unwrap();
-        assert_eq!(source.unused_record_reserve().unwrap(), 0);
-        assert_eq!(source.remaining_record_reserve_after(&[]).unwrap(), 0);
+        assert_eq!(source.core.cold.capacity(), 0);
+        assert_eq!(source.core.cold.len(), 0);
         drop(source);
         let fragment = fragments.sealed_inline_binary(kind, bit_len, &data);
         let transit = owner
@@ -5164,7 +5164,7 @@ fn fragment_heap_copy_capacity_miss_reserves_fitting_direct_tail() {
         Err(_) => panic!("the first tuple must install"),
     };
     let source = LiveB5Source::open(&first.owner).unwrap();
-    let base = source.base;
+    let base = super::b5_families::physical_identity(&first.owner);
     assert!(source.descriptor.young_capacity > source.descriptor.young_len);
     let (fragment, _) = fragments.sealed_tuple(&[88]);
     let transit = first
@@ -5180,7 +5180,7 @@ fn fragment_heap_copy_capacity_miss_reserves_fitting_direct_tail() {
             Ok(success) => success,
             Err(_) => panic!("the second tuple must fit the reserved tail"),
         };
-    assert_eq!(LiveB5Source::open(&second.owner).unwrap().base, base);
+    assert_eq!(super::b5_families::physical_identity(&second.owner), base);
     assert_eq!(second.existing_roots[0], retained);
     second.owner.close();
 }
@@ -5650,7 +5650,7 @@ fn fragment_heap_copy_preserves_inhabited_destination_and_root_cohort() {
     .unwrap();
     let source = LiveB5Source::open(&owner).unwrap();
     let before = source.descriptor;
-    let before_base = source.base;
+    let before_base = super::b5_families::physical_identity(&owner);
     let young = owner
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
         .unwrap();
@@ -5674,7 +5674,7 @@ fn fragment_heap_copy_preserves_inhabited_destination_and_root_cohort() {
     assert_eq!(success.existing_roots.len(), 3);
     // The ordinary same-VM tuple fits the already vacant tail. Publishing
     // it must preserve both the original backing and every retained root.
-    assert_eq!(after.base, before_base);
+    assert_eq!(super::b5_families::physical_identity(&success.owner), before_base);
     assert_eq!(success.existing_roots[0], young);
     assert_eq!(success.existing_roots[1], old);
     assert_eq!(success.existing_roots[2], cold);

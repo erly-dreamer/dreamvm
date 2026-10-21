@@ -270,6 +270,8 @@ impl RegionSetCore {
         let mut cold = ControlVec::new_in(allocator.clone());
         cold.try_reserve_exact(descriptor.cold_capacity)
             .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        #[cfg(test)]
+        update_test_lifecycle(|snapshot| snapshot.allocations += 1);
         ControlBox::try_new_in(
             Self {
                 marker,
@@ -353,5 +355,7 @@ impl RegionSetCore {
 impl Drop for RegionSetCore {
     fn drop(&mut self) {
         let _incident = self.retire_records();
+        #[cfg(test)]
+        update_test_lifecycle(|snapshot| snapshot.deallocations += 1);
     }
 }

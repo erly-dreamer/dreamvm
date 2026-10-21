@@ -3377,7 +3377,7 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
     let inline_before = owner_projection_state(&inline_owner);
     assert_eq!(
         inline_owner.requested_bytes().unwrap(),
-        size_of::<B5Header>()
+        size_of::<RegionSetCore>()
     );
     let prepared = prepare_module_literal_batch(&cohort, &[1, 2, 3], &domain.lease);
     let (prepared, failure) = inline_owner

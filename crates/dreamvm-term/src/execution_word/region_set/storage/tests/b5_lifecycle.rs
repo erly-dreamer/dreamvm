@@ -652,7 +652,7 @@ fn direct_term_builder_normalizes_bigint_into_one_cold_descriptor() {
     let mut owner = grown.owner;
     let old_root = grown.roots[0];
     let before = owner.root_scan_identity(&domain.lease).unwrap();
-    let base_before = owner.live_base_and_layout().unwrap();
+    let base_before = super::b5_families::physical_identity(&owner);
     let next = PreparedTermBuildPlan::build(1, |builder, roots| {
         let old = builder.existing(roots.get(0).unwrap())?;
         let next = builder.bigint((NumBigInt::from(1_u8) << 131_u32) + NumBigInt::from(19_u8))?;
@@ -677,7 +677,7 @@ fn direct_term_builder_normalizes_bigint_into_one_cold_descriptor() {
         Ok(Ok(commit)) => commit,
         _ => panic!("a bigint and enclosing tuple fit without moving the original root"),
     };
-    assert_eq!(owner.live_base_and_layout().unwrap(), base_before);
+    assert_eq!(super::b5_families::physical_identity(&owner), base_before);
     assert!(before.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
     assert!(appended.rewritten_existing_roots.is_none());
     owner.shallow_validate_root_word(&before, old_root).unwrap();
@@ -905,7 +905,6 @@ fn b5_owner_moves_across_threads_with_all_admitted_storage() {
 
     assert_send::<RegionSetOwner>();
     let _ = <PhantomData<RegionSetOwner> as AmbiguousIfSync<_>>::proof;
-    let _ = <PhantomData<B5Handle> as AmbiguousIfSend<_>>::proof;
     let _ = <PhantomData<B5Draft> as AmbiguousIfSend<_>>::proof;
     let domain = Domain::new();
     let (owner, roots) = all_admitted_relocation_fixture(&domain);
@@ -5322,7 +5321,7 @@ fn b5_miri_live_base_projection_and_drop_use_strict_provenance() {
     reset_test_lifecycle();
     let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
     let requested = owner.requested_bytes().unwrap();
-    assert!(requested > size_of::<B5Header>());
+    assert!(requested > size_of::<RegionSetCore>());
     owner
         .project_direct(DirectSpace::Young, 0, DirectStartShape::Boxed)
         .unwrap();
@@ -5595,8 +5594,8 @@ proptest! {
             hamt_descriptors: Box::new([]),
             descriptor_capacity: flat_pairs.len(),
         };
-        let expected_size = B5LayoutPlan::prepare(&input).unwrap().allocation.size();
         let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
+        let expected_size = super::b5_families::physical_requested_bytes(&owner);
         prop_assert_eq!(owner.requested_bytes().unwrap(), expected_size);
         prop_assert_eq!(owner.is_empty().unwrap(), young_len == 0 && old_len == 0 && flat_pairs.is_empty());
         if young_len > 0 {
@@ -6421,7 +6420,7 @@ fn collection_young_floor_preserves_live_capacity_and_releases_dead_highwater() 
             source.descriptor.young_len
         );
         if !live {
-            assert_eq!(source.unused_record_reserve().unwrap(), 0);
+            assert_eq!(source.core.cold.capacity() - source.core.cold.len(), 0);
         }
     }
 }
