@@ -210,3 +210,10 @@ The yielding ETF protocol retains native-record values by definition ordinal,
 not field name. The original destination validates the index and returns an
 ordinary root ID; source words remain with its existing root owner. Named
 language record access is separate from this enumeration contract.
+
+The yielding context's `reductions_remaining` projection reads the running
+owner's actual nonnegative call allowance without qualifying a term or taking
+a heap movement claim. It retains the scalar read's active-interval checks.
+Destinations without that running-owner boundary return a typed refusal. A
+consumer that privately slices one logical OTP invocation retains its receipt
+across slices rather than treating scheduler slot refills as new work budgets.

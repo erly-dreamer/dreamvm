@@ -4756,7 +4756,7 @@ struct SubtractSeed;
 
 impl YieldingBifSeed for SubtractSeed {
     fn root_seed_count(&self) -> usize {
-        4
+        5
     }
 
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
@@ -4765,6 +4765,7 @@ impl YieldingBifSeed for SubtractSeed {
             YieldingRootSeed::Argument(0),
             YieldingRootSeed::Argument(1),
             YieldingRootSeed::Nil,
+            YieldingRootSeed::Argument(0),
         ]
         .get(index)
         .copied()
@@ -4775,7 +4776,7 @@ impl YieldingBifSeed for SubtractSeed {
         roots: &[YieldingRootId],
         map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
     ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
-        let [original, left_cursor, right_cursor, result] = roots else {
+        let [original, left_cursor, right_cursor, result, suffix] = roots else {
             return Err(YieldingResumeFailure::InvalidRoot);
         };
         if !map_snapshots.is_empty() {
@@ -4786,22 +4787,29 @@ impl YieldingBifSeed for SubtractSeed {
             left_cursor: *left_cursor,
             right_cursor: *right_cursor,
             result: *result,
+            suffix: *suffix,
             left: Vec::new(),
             right: Vec::new(),
             scratch: Vec::new(),
             groups: Vec::new(),
-            phase: SubtractPhase::Left,
+            phase: SubtractPhase::Start,
             pending: [0; SUBTRACT_BUILD_CHUNK],
             pending_len: 0,
-            work_remainder: 0,
+            phase_work: 0,
+            allowance: None,
             reductions_pending: 0,
+            remaining: 0,
+            pending_right: None,
         }))
     }
 }
 
 #[derive(Clone, Copy)]
 enum SubtractPhase {
+    Start,
     Left,
+    SmallLeft { next: usize },
+    SmallRight { next: usize, candidate: usize },
     Right,
     Prepare,
     Sort {
@@ -4837,6 +4845,7 @@ struct SubtractContinuation {
     left_cursor: YieldingRootId,
     right_cursor: YieldingRootId,
     result: YieldingRootId,
+    suffix: YieldingRootId,
     left: Vec<Option<YieldingRootId>>,
     right: Vec<YieldingRootId>,
     scratch: Vec<YieldingRootId>,
@@ -4844,17 +4853,31 @@ struct SubtractContinuation {
     phase: SubtractPhase,
     pending: [usize; SUBTRACT_BUILD_CHUNK],
     pending_len: usize,
-    work_remainder: usize,
+    // One logical OTP invocation survives private work slices and slot refills.
+    allowance: Option<u32>,
+    phase_work: u64,
+    remaining: usize,
+    pending_right: Option<YieldingRootId>,
     reductions_pending: u32,
 }
 
 impl SubtractContinuation {
-    fn charge_work(&mut self) {
-        self.work_remainder += 1;
-        if self.work_remainder == 32 {
-            self.work_remainder = 0;
-            self.reductions_pending += 1;
+    // erl_bif_lists.c settles each phase separately, discarding its fraction.
+    fn settle(&mut self, divisor: u64) {
+        let allowance = self.allowance.expect("a logical invocation is active");
+        let debit = (self.phase_work / divisor).min(u64::from(allowance)) as u32;
+        self.reductions_pending += debit;
+        self.allowance = Some(allowance - debit);
+        self.phase_work = 0;
+    }
+
+    fn budget_exhausted(&mut self, divisor: u64) -> bool {
+        if self.phase_work < u64::from(self.allowance.expect("active invocation")) * divisor {
+            return false;
         }
+        self.settle(divisor);
+        self.allowance = None;
+        true
     }
 
     fn charged_step(&mut self, complete: bool) -> YieldingBifStep {
@@ -4866,43 +4889,37 @@ impl SubtractContinuation {
         }
     }
 
-    fn compare(
-        &mut self,
-        context: &mut YieldingResumeContext<'_>,
-        left: YieldingRootId,
-        right: YieldingRootId,
-    ) -> Result<Option<core::cmp::Ordering>, YieldingResumeFailure> {
-        use dreamvm_error::{
-            YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
-        };
-        match context.advance_semantic_pair(
-            left,
-            right,
-            YieldingSemanticPurpose::TotalOrder,
-            SUBTRACT_WORK_PER_SLICE as u32,
-        )? {
-            YieldingSemanticStep::Pending { reductions } => {
-                self.reductions_pending += reductions;
-                Ok(None)
-            }
-            YieldingSemanticStep::Ready {
-                result: YieldingSemanticResult::Ordering(order),
-                reductions,
-            } => {
-                self.reductions_pending += reductions;
-                Ok(Some(order))
-            }
-            _ => Err(YieldingResumeFailure::BackendInvariant),
-        }
-    }
-
     fn filter_next(&mut self, next: usize) {
         self.phase = SubtractPhase::Filter {
             next: next + 1,
             low: 0,
             high: self.groups.len(),
         };
-        self.charge_work();
+        self.phase_work += 1;
+    }
+
+    fn advance_suffix(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<(), YieldingResumeFailure> {
+        let YieldingListCell::Cons { head } = context.pop_list_root(self.suffix)? else {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        };
+        context.release_root(head)
+    }
+
+    fn finish_filter(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        next: usize,
+        divisor: u64,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.settle(divisor);
+        // The original LHS has already been validated. Reuse its exact suffix.
+        context.release_root(self.result)?;
+        self.result = self.suffix;
+        self.phase = SubtractPhase::Build { next };
+        Ok(())
     }
 
     fn flush(
@@ -4946,50 +4963,152 @@ impl SubtractContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.allowance.is_none() {
+            // The authored call already owns the light-BIF entry debit.
+            self.allowance = Some(context.reductions_remaining()?);
+        }
         for _ in 0..SUBTRACT_WORK_PER_SLICE {
             match self.phase {
+                SubtractPhase::Start => {
+                    let left = context.etf_term_class(self.left_cursor)?;
+                    let right = context.etf_term_class(self.right_cursor)?;
+                    self.phase = if matches!(left, LexicalTermClass::ListCell | LexicalTermClass::Nil)
+                        && matches!(right, LexicalTermClass::ListCell | LexicalTermClass::Nil)
+                    {
+                        SubtractPhase::Left
+                    } else {
+                        SubtractPhase::Badarg
+                    };
+                }
                 SubtractPhase::Left => {
-                    if matches!(
-                        context.etf_term_class(self.left_cursor)?,
-                        LexicalTermClass::ListCell
-                    ) {
-                        self.left
-                            .try_reserve(1)
-                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    let class = context.etf_term_class(self.left_cursor)?;
+                    if !matches!(class, LexicalTermClass::ListCell | LexicalTermClass::Nil) {
+                        // Length errors precede BUMP_REDS for this invocation.
+                        self.phase_work = 0;
+                        self.phase = SubtractPhase::Badarg;
+                        continue;
                     }
-                    match context.pop_list_root(self.left_cursor)? {
-                        YieldingListCell::Cons { head } => {
-                            self.left.push(Some(head));
-                            self.charge_work();
-                        }
-                        YieldingListCell::Nil => self.phase = SubtractPhase::Right,
-                        YieldingListCell::Improper => self.phase = SubtractPhase::Badarg,
+                    if matches!(class, LexicalTermClass::Nil) {
+                        self.settle(32);
+                        self.remaining = self.left.len();
+                        self.phase = if (1..=16).contains(&self.left.len())
+                            && matches!(context.etf_term_class(self.right_cursor)?, LexicalTermClass::ListCell)
+                        {
+                            SubtractPhase::SmallLeft { next: 0 }
+                        } else {
+                            SubtractPhase::Right
+                        };
+                        continue;
                     }
+                    if self.budget_exhausted(32) {
+                        return Ok(self.charged_step(false));
+                    }
+                    self.left.try_reserve(1).map_err(|_| YieldingResumeFailure::Allocation)?;
+                    let YieldingListCell::Cons { head } = context.pop_list_root(self.left_cursor)? else {
+                        return Err(YieldingResumeFailure::BackendInvariant);
+                    };
+                    self.left.push(Some(head));
+                    self.phase_work += 1;
                 }
                 SubtractPhase::Right => {
-                    if matches!(
-                        context.etf_term_class(self.right_cursor)?,
-                        LexicalTermClass::ListCell
-                    ) {
-                        self.right
-                            .try_reserve(1)
-                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    let class = context.etf_term_class(self.right_cursor)?;
+                    if !matches!(class, LexicalTermClass::ListCell | LexicalTermClass::Nil) {
+                        self.phase_work = 0;
+                        self.phase = SubtractPhase::Badarg;
+                        continue;
                     }
-                    match context.pop_list_root(self.right_cursor)? {
-                        YieldingListCell::Cons { head } => {
-                            self.right.push(head);
-                            self.charge_work();
-                        }
-                        YieldingListCell::Nil => {
-                            self.phase = if self.right.is_empty() || self.left.is_empty() {
-                                SubtractPhase::Return {
-                                    root: self.original,
-                                }
+                    if matches!(class, LexicalTermClass::Nil) {
+                        self.settle(32);
+                        self.remaining = self.right.len();
+                        self.phase = if self.right.is_empty() || self.left.is_empty() {
+                            SubtractPhase::Return { root: self.original }
+                        } else if self.right.len() <= 16 {
+                            SubtractPhase::SmallRight { next: 0, candidate: self.right.len() }
+                        } else {
+                            SubtractPhase::Prepare
+                        };
+                        continue;
+                    }
+                    if self.budget_exhausted(32) {
+                        return Ok(self.charged_step(false));
+                    }
+                    self.right.try_reserve(1).map_err(|_| YieldingResumeFailure::Allocation)?;
+                    let YieldingListCell::Cons { head } = context.pop_list_root(self.right_cursor)? else {
+                        return Err(YieldingResumeFailure::BackendInvariant);
+                    };
+                    self.right.push(head);
+                    self.phase_work += 1;
+                }
+                SubtractPhase::SmallLeft { next } => {
+                    if self.pending_right.is_none() {
+                        let class = context.etf_term_class(self.right_cursor)?;
+                        if !matches!(class, LexicalTermClass::ListCell) {
+                            self.settle(16);
+                            self.phase = if matches!(class, LexicalTermClass::Nil) {
+                                SubtractPhase::Build { next: self.left.len() }
                             } else {
-                                SubtractPhase::Prepare
+                                SubtractPhase::Badarg
                             };
+                            continue;
                         }
-                        YieldingListCell::Improper => self.phase = SubtractPhase::Badarg,
+                        if self.budget_exhausted(16) {
+                            return Ok(self.charged_step(false));
+                        }
+                        let YieldingListCell::Cons { head } = context.pop_list_root(self.right_cursor)? else {
+                            return Err(YieldingResumeFailure::BackendInvariant);
+                        };
+                        // Publish the popped head before any fallible comparison.
+                        self.pending_right = Some(head);
+                    }
+                    let right = self.pending_right.ok_or(YieldingResumeFailure::InvalidRoot)?;
+                    let mut found = false;
+                    if next < self.left.len() {
+                        if let Some(left) = self.left[next] {
+                            found = context.roots_total_cmp(left, right)? == core::cmp::Ordering::Equal;
+                            if found {
+                                context.release_root(left)?;
+                                self.left[next] = None;
+                                self.remaining -= 1;
+                            }
+                        }
+                    }
+                    if found || next == self.left.len() {
+                        context.release_root(right)?;
+                        self.pending_right = None;
+                        self.phase_work += self.remaining.max(1) as u64;
+                        self.phase = SubtractPhase::SmallLeft { next: 0 };
+                    } else {
+                        self.phase = SubtractPhase::SmallLeft { next: next + 1 };
+                    }
+                }
+                SubtractPhase::SmallRight { next, candidate } => {
+                    if next == self.left.len() {
+                        self.settle(16);
+                        self.phase = SubtractPhase::Build { next };
+                        continue;
+                    }
+                    if candidate == self.right.len() && self.budget_exhausted(16) {
+                        return Ok(self.charged_step(false));
+                    }
+                    let key = self.left[next].ok_or(YieldingResumeFailure::InvalidRoot)?;
+                    let found = candidate > 0 && context.roots_total_cmp(key, self.right[candidate - 1])?
+                        == core::cmp::Ordering::Equal;
+                    if found || candidate == 0 {
+                        self.advance_suffix(context)?;
+                        if found {
+                            context.release_root(key)?;
+                            self.left[next] = None;
+                            let removed = self.right.swap_remove(candidate - 1);
+                            context.release_root(removed)?;
+                            if self.right.is_empty() {
+                                self.finish_filter(context, next + 1, 16)?;
+                                continue;
+                            }
+                        }
+                        self.phase_work += self.right.len() as u64;
+                        self.phase = SubtractPhase::SmallRight { next: next + 1, candidate: self.right.len() };
+                    } else {
+                        self.phase = SubtractPhase::SmallRight { next, candidate: candidate - 1 };
                     }
                 }
                 SubtractPhase::Prepare => {
@@ -5048,11 +5167,7 @@ impl SubtractContinuation {
                     } else if right == end {
                         true
                     } else {
-                        let Some(order) =
-                            self.compare(context, self.right[left], self.right[right])?
-                        else {
-                            return Ok(self.charged_step(false));
-                        };
+                        let order = context.roots_total_cmp(self.right[left], self.right[right])?;
                         order != core::cmp::Ordering::Greater
                     };
                     let (left, right) = if take_left {
@@ -5068,10 +5183,10 @@ impl SubtractContinuation {
                         left,
                         right,
                     };
-                    self.charge_work();
                 }
                 SubtractPhase::Group { next } => {
                     if next == self.right.len() {
+                        self.settle(16);
                         self.phase = SubtractPhase::Filter {
                             next: 0,
                             low: 0,
@@ -5079,12 +5194,13 @@ impl SubtractContinuation {
                         };
                         continue;
                     }
+                    if self.budget_exhausted(16) {
+                        return Ok(self.charged_step(false));
+                    }
                     let key = self.right[next];
                     let duplicate = if let Some(group) = self.groups.last() {
                         let previous = group.key;
-                        let Some(order) = self.compare(context, previous, key)? else {
-                            return Ok(self.charged_step(false));
-                        };
+                        let order = context.roots_total_cmp(previous, key)?;
                         order == core::cmp::Ordering::Equal
                     } else {
                         false
@@ -5100,24 +5216,27 @@ impl SubtractContinuation {
                         self.groups.push(SubtractGroup { key, remaining: 1 });
                     }
                     self.phase = SubtractPhase::Group { next: next + 1 };
-                    self.charge_work();
+                    self.phase_work += 1;
                 }
                 SubtractPhase::Filter { next, low, high } => {
                     if next == self.left.len() {
+                        self.settle(8);
                         self.phase = SubtractPhase::Build {
                             next: self.left.len(),
                         };
                         continue;
                     }
+                    if low == 0 && high == self.groups.len() && self.budget_exhausted(8) {
+                        return Ok(self.charged_step(false));
+                    }
                     if low == high {
+                        self.advance_suffix(context)?;
                         self.filter_next(next);
                         continue;
                     }
                     let middle = low + (high - low) / 2;
                     let key = self.left[next].ok_or(YieldingResumeFailure::InvalidRoot)?;
-                    let Some(order) = self.compare(context, key, self.groups[middle].key)? else {
-                        return Ok(self.charged_step(false));
-                    };
+                    let order = context.roots_total_cmp(key, self.groups[middle].key)?;
                     match order {
                         core::cmp::Ordering::Less => {
                             self.phase = SubtractPhase::Filter {
@@ -5134,10 +5253,16 @@ impl SubtractContinuation {
                             };
                         }
                         core::cmp::Ordering::Equal => {
+                            self.advance_suffix(context)?;
                             if self.groups[middle].remaining != 0 {
                                 context.release_root(key)?;
                                 self.left[next] = None;
                                 self.groups[middle].remaining -= 1;
+                                self.remaining -= 1;
+                                if self.remaining == 0 {
+                                    self.finish_filter(context, next + 1, 8)?;
+                                    continue;
+                                }
                             }
                             self.filter_next(next);
                         }
@@ -5157,7 +5282,6 @@ impl SubtractContinuation {
                         self.pending_len += 1;
                     }
                     self.phase = SubtractPhase::Build { next };
-                    self.charge_work();
                 }
                 SubtractPhase::Return { root } => {
                     context.return_root(root)?;
@@ -5183,15 +5307,7 @@ impl YieldingBifContinuation for SubtractContinuation {
                 YieldingResumeFailure::Allocation
                 | YieldingResumeFailure::Build
                 | YieldingResumeFailure::RootInventory,
-            ) => {
-                let step = self.charged_step(false);
-                Ok(match step {
-                    YieldingBifStep::Yielded { reductions } => YieldingBifStep::Yielded {
-                        reductions: reductions.max(1),
-                    },
-                    _ => unreachable!("an incomplete subtraction always yields"),
-                })
-            }
+            ) => Ok(self.charged_step(false)),
             result => result,
         }
     }

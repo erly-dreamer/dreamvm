@@ -2977,16 +2977,33 @@ selected continuation currently charges the former copying rate; its yielding
 destination has no heap free-word query, so the allocation-path charge remains
 a correctness gap before this provider can be accepted as BEAM-compatible.
 
-Selected `erlang:'--'/2` and its `erlang:subtract/2` alias validate both
-proper list spines, retain each
-working value in the interpreter's root slab, and removes the first exact
-occurrence of each right-side value while preserving left-side order. Its
-bounded merge sort and binary search use the selected total term comparison,
-so integer and floating-point keys remain distinct. Grouped right-side counts
-avoid quadratic repeated list scans or vector removal on large operands.
-Deep comparisons yield through the retained semantic-pair authority for list
-BIFs. Bounded destination chunks install the result before source roots retire;
-allocation and terminal refusal retain the exact continuation without replay.
+Selected `erlang:'--'/2` and its `erlang:subtract/2` alias validate proper
+list spines and remove first exact occurrences while preserving left order.
+The thresholds and body bills follow OTP 29.0.5 `erl_bif_lists.c`: separate
+length phases charge 32 cells per reduction; a nonempty LHS of at most 16
+streams the RHS without a length pass, charging 16 surviving-element checks
+per reduction and validating the tail even after every removal succeeds.
+Larger LHS with RHS of at most 16 uses backward candidate search and
+swap-removal, charging the remaining RHS count per processed LHS cell at the
+same divisor. Larger operands use privately bounded merge sort, grouped
+multiplicities and binary search. Every raw RHS insertion, including a
+duplicate, counts toward the divisor of 16; the sweep charges eight processed
+cells per reduction. The last removal returns before adding a sweep check and
+reuses the validated original LHS suffix, building only the kept prefix.
+
+Exact comparison uses the synchronous retained-root authority; sorting,
+comparison depth and result construction add no traversal bill. One logical
+OTP invocation retains its actual initial allowance and phase count through
+private 128-work slices, collection refresh and allocation retries. Phase
+completion settles its floor and discards its fraction; a genuine budget
+exhaustion alone admits a fresh actual allowance. A malformed length tail
+discards that invocation's unsettled length work before raising `badarg`.
+The authored light-BIF call owns entry accounting. The existing allocation,
+build and root-inventory retry path yields without fabricating a public debit;
+the scheduler's private floor remains separate from OTP accounting. Popped
+heads remain rooted before fallible comparisons; result chunks publish before
+source roots retire. The separately registered `lists:subtract/2` provider is
+owned by `dreamvm-bif-lists` and does not use this continuation.
 
 The selected `erts_internal:list_to_integer/2` provider retains only its
 resident list cursor and base root. It implements OTP's private reply protocol:

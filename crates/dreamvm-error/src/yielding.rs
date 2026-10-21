@@ -885,9 +885,9 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
-    /// Read actual current fcalls for ETF encoding without projecting a term.
-    /// Option validation must precede source traversal and movement exclusion.
-    fn etf_encode_reductions_remaining(&self) -> Result<u32, YieldingResumeFailure> {
+    /// Read the current running reduction allowance without projecting a term.
+    /// Private scheduling slices do not define a new logical BIF invocation.
+    fn reductions_remaining(&self) -> Result<u32, YieldingResumeFailure> {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -1751,13 +1751,17 @@ impl<'resume> YieldingResumeContext<'resume> {
             .advance_portable_hash(source, algorithm, work_budget)
     }
 
-    /// Read the actual encode budget without qualifying or projecting a source.
+    /// Read the current running reduction allowance without projecting a source.
+    ///
+    /// A continuation that splits one logical invocation into private slices
+    /// must retain its allowance across those slices. Scheduler refills do not
+    /// authorize a fresh logical budget.
     ///
     /// # Errors
     /// Rejects a terminal context or a destination without this owner boundary.
-    pub fn etf_encode_reductions_remaining(&self) -> Result<u32, YieldingResumeFailure> {
+    pub fn reductions_remaining(&self) -> Result<u32, YieldingResumeFailure> {
         self.check_active()?;
-        self.destination.etf_encode_reductions_remaining()
+        self.destination.reductions_remaining()
     }
 
     /// Walk encoding under one qualified immutable loan and the actual call

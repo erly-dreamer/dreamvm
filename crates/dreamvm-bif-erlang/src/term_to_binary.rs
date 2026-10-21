@@ -2152,7 +2152,7 @@ impl SelectedEtfContinuation {
             // Reading fcalls does not inspect the source. OTP validates
             // all options before starting source sizing or disabling GC.
             *budget = Some(SelectedEtfEncodeBudget::new(
-                context.etf_encode_reductions_remaining()?,
+                context.reductions_remaining()?,
             ));
         }
         if self.options.is_some() {
