@@ -70,40 +70,302 @@ impl TaskTerminalCleanupSpare {
     }
 }
 
-pub(crate) struct PreparedResidentTerminalCleanup {
-    #[cfg(feature = "beam")]
-    pub(crate) classic_exit: PreparedClassicPortExitProgress,
-    pub(crate) trace_lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
-    record: Option<PreparedResidentTerminalRecord>,
-    halted_reason_retirement: Option<ExitReason>,
-    pub(crate) close_state: Option<PreparedSelectedResidentCloseState>,
-    owner_exit: Option<dreamvm_process::PreparedSelectedOwnerExit>,
-    live_panic_retirement: Option<LivePanicOwnerExitPayload>,
-    #[cfg(feature = "beam")]
-    nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirement>,
-    #[cfg(feature = "beam")]
-    birth_plan_retirement: Option<crate::resident_store::ColdPendingPlan>,
-    #[cfg(feature = "beam")]
-    ets_clear_retirement: Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
-    #[cfg(feature = "beam")]
-    ets_fixation_exit: Vec<PreparedEtsFixationExit>,
-    #[cfg(feature = "beam")]
-    trace_callback_retirement: Option<crate::task::ResidentMaterializationSeat>,
-    #[cfg(feature = "beam")]
-    pub(crate) active_completion: Option<crate::run_loop::PendingActiveBeamCompletion>,
-    #[cfg(feature = "beam")]
-    pub(crate) native_apply_ack: Option<dreamvm_node_substrate::ProcessApplyAck>,
-    #[cfg(feature = "beam")]
-    native_apply_incident: Option<crate::host_attachment::HostPanic>,
-    #[cfg(feature = "beam")]
-    pub(crate) active_reason_replacement: Option<OwnedTerm>,
-    #[cfg(feature = "beam")]
-    pub(crate) active_reason_retirement: Option<OwnedTerm>,
-    #[cfg(feature = "beam")]
-    pub(crate) active_status_replacement: Option<ExitStatusReason>,
-    #[cfg(feature = "beam")]
-    pub(crate) exit_traces: Vec<dreamvm_process::SelectedExitTraceRequest>,
+macro_rules! declare_terminal_cleanup {
+    (
+        common: {
+            $(
+                $(#[$c_meta:meta])*
+                $c_vis:vis $c_field:ident: $c_ty:ty = $c_init:expr;
+            )*
+        }
+        transferred: {
+            $(#[$nif_meta:meta])*
+            $nif_vis:vis $nif_init:ident: ($nif_res_ty:ty => $nif_flight_ty:ty);
+            $(#[$ets_meta:meta])*
+            $ets_vis:vis $ets_clear:ident: ($ets_res_ty:ty => $ets_flight_ty:ty);
+            $(#[$trace_meta:meta])*
+            $trace_vis:vis $trace_callback:ident: ($trace_res_ty:ty => $trace_flight_ty:ty);
+            $(#[$active_meta:meta])*
+            $active_vis:vis $active_completion:ident: ($active_res_ty:ty => $active_flight_ty:ty);
+        }
+    ) => {
+        pub(crate) struct PreparedResidentTerminalCleanup {
+            $(
+                $(#[$c_meta])*
+                $c_vis $c_field: $c_ty,
+            )*
+            $(#[$nif_meta])*
+            $nif_vis $nif_init: $nif_res_ty,
+            $(#[$ets_meta])*
+            $ets_vis $ets_clear: $ets_res_ty,
+            $(#[$trace_meta])*
+            $trace_vis $trace_callback: $trace_res_ty,
+            $(#[$active_meta])*
+            $active_vis $active_completion: $active_res_ty,
+        }
+
+        #[cfg(feature = "beam")]
+        pub(crate) struct PreparedTerminalCleanupFlight {
+            $(
+                $(#[$c_meta])*
+                $c_field: $c_ty,
+            )*
+            $(#[$nif_meta])*
+            $nif_init: $nif_flight_ty,
+            $(#[$ets_meta])*
+            $ets_clear: $ets_flight_ty,
+            $(#[$trace_meta])*
+            $trace_callback: $trace_flight_ty,
+            $(#[$active_meta])*
+            $active_completion: $active_flight_ty,
+        }
+
+        impl PreparedResidentTerminalCleanup {
+            fn empty() -> Self {
+                Self {
+                    $(
+                        $(#[$c_meta])*
+                        $c_field: $c_init,
+                    )*
+                    $(#[$nif_meta])*
+                    $nif_init: None,
+                    $(#[$ets_meta])*
+                    $ets_clear: None,
+                    $(#[$trace_meta])*
+                    $trace_callback: None,
+                    $(#[$active_meta])*
+                    $active_completion: None,
+                }
+            }
+        }
+
+        #[cfg(feature = "beam")]
+        impl PreparedResidentTerminalCleanup {
+            fn into_terminal_owner_transfer(
+                self,
+                storage: PreparedTerminalStateForward,
+                inverse: &mut PreparedTerminalStateInverse,
+            ) -> PreparedTerminalCleanupFlight {
+                let Self {
+                    $(
+                        $(#[$c_meta])*
+                        $c_field,
+                    )*
+                    $(#[$nif_meta])*
+                    $nif_init,
+                    $(#[$ets_meta])*
+                    $ets_clear,
+                    $(#[$trace_meta])*
+                    $trace_callback,
+                    $(#[$active_meta])*
+                    $active_completion,
+                } = self;
+                let PreparedTerminalStateForward {
+                    code,
+                    ets,
+                    materialization,
+                } = storage;
+                let $nif_init = match ($nif_init, code) {
+                    (Some(owner), Some(storage)) => {
+                        Some(owner.into_prepared_owner_transfer(storage))
+                    }
+                    (None, None) => None,
+                    _ => panic!("original code retirement and admitted forward must match"),
+                };
+                let $ets_clear = match ($ets_clear, ets) {
+                    (Some(owner), Some(storage)) => {
+                        Some(owner.into_prepared_owner_transfer(storage))
+                    }
+                    (None, None) => None,
+                    _ => panic!("original ETS retirement and admitted forward must match"),
+                };
+                let $trace_callback = match ($trace_callback, materialization) {
+                    (Some(owner), Some(storage)) => {
+                        let (flight, original_inverse) =
+                            owner.into_prepared_owner_transfer(storage);
+                        inverse.materialization = Some(original_inverse);
+                        Some(flight)
+                    }
+                    (None, None) => None,
+                    _ => panic!("original materialization and admitted forward must match"),
+                };
+                let $active_completion = $active_completion
+                    .map(crate::run_loop::PendingActiveBeamCompletion::into_owner_transfer);
+                PreparedTerminalCleanupFlight {
+                    $(
+                        $(#[$c_meta])*
+                        $c_field,
+                    )*
+                    $(#[$nif_meta])*
+                    $nif_init,
+                    $(#[$ets_meta])*
+                    $ets_clear,
+                    $(#[$trace_meta])*
+                    $trace_callback,
+                    $(#[$active_meta])*
+                    $active_completion,
+                }
+            }
+        }
+
+        #[cfg(feature = "beam")]
+        impl PreparedTerminalCleanupFlight {
+            fn into_terminal_owner_restore(
+                self,
+                storage: PreparedTerminalStateInverse,
+            ) -> PreparedResidentTerminalCleanup {
+                let Self {
+                    $(
+                        $(#[$c_meta])*
+                        $c_field,
+                    )*
+                    $(#[$nif_meta])*
+                    $nif_init,
+                    $(#[$ets_meta])*
+                    $ets_clear,
+                    $(#[$trace_meta])*
+                    $trace_callback,
+                    $(#[$active_meta])*
+                    $active_completion,
+                } = self;
+                let PreparedTerminalStateInverse {
+                    code,
+                    ets,
+                    materialization,
+                } = storage;
+                let $nif_init = match ($nif_init, code) {
+                    (Some(owner), Some(storage)) => {
+                        Some(owner.into_prepared_owner_restore(storage))
+                    }
+                    (None, None) => None,
+                    _ => panic!("original code retirement and admitted inverse must match"),
+                };
+                let $ets_clear = match ($ets_clear, ets) {
+                    (Some(owner), Some(storage)) => {
+                        Some(owner.into_prepared_owner_restore(storage))
+                    }
+                    (None, None) => None,
+                    _ => panic!("original ETS retirement and admitted inverse must match"),
+                };
+                let $trace_callback = match ($trace_callback, materialization) {
+                    (Some(owner), Some(storage)) => {
+                        Some(owner.into_prepared_owner_restore(storage))
+                    }
+                    (None, None) => None,
+                    _ => panic!("original materialization and admitted inverse must match"),
+                };
+                let $active_completion = $active_completion
+                    .map(crate::run_loop::PendingActiveBeamCompletionFlight::restore);
+                PreparedResidentTerminalCleanup {
+                    $(
+                        $(#[$c_meta])*
+                        $c_field,
+                    )*
+                    $(#[$nif_meta])*
+                    $nif_init,
+                    $(#[$ets_meta])*
+                    $ets_clear,
+                    $(#[$trace_meta])*
+                    $trace_callback,
+                    $(#[$active_meta])*
+                    $active_completion,
+                }
+            }
+        }
+
+        #[cfg(feature = "beam")]
+        impl PreparedResidentTerminalCleanup {
+            fn assert_detached_terminal_field_contract(&self) {
+                let Self {
+                    $(
+                        $(#[$c_meta])*
+                        $c_field,
+                    )*
+                    $(#[$nif_meta])*
+                    $nif_init,
+                    $(#[$ets_meta])*
+                    $ets_clear,
+                    $(#[$trace_meta])*
+                    $trace_callback,
+                    $(#[$active_meta])*
+                    $active_completion,
+                } = self;
+                $(
+                    $(#[$c_meta])*
+                    let _: &$c_ty = $c_field;
+                )*
+                $(#[$nif_meta])*
+                let _: &$nif_res_ty = $nif_init;
+                $(#[$ets_meta])*
+                let _: &$ets_res_ty = $ets_clear;
+                $(#[$trace_meta])*
+                let _: &$trace_res_ty = $trace_callback;
+                $(#[$active_meta])*
+                let _: &$active_res_ty = $active_completion;
+                let _: fn(&PreparedResidentTerminalRecord) =
+                    PreparedResidentTerminalRecord::assert_detached_terminal_field_contract;
+                let _: fn(&PreparedSelectedResidentCloseState) =
+                    PreparedSelectedResidentCloseState::assert_detached_terminal_field_contract;
+                // The Process retains live owner-exit reasons in its ordinary root
+                // inventory. These original cleanup fields own detached fanout values
+                // or cancellation-only lower retirement custody, not resumable roots.
+                // Code/ETS retirement owners expose no execution-word projection;
+                // active completion and exit traces own detached canonical values.
+            }
+        }
+    };
 }
+
+declare_terminal_cleanup!(
+    common: {
+        #[cfg(feature = "beam")]
+        pub(crate) classic_exit: PreparedClassicPortExitProgress = PreparedClassicPortExitProgress::default();
+        pub(crate) trace_lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit> = None;
+        record: Option<PreparedResidentTerminalRecord> = None;
+        halted_reason_retirement: Option<ExitReason> = None;
+        pub(crate) close_state: Option<PreparedSelectedResidentCloseState> = None;
+        owner_exit: Option<dreamvm_process::PreparedSelectedOwnerExit> = None;
+        live_panic_retirement: Option<LivePanicOwnerExitPayload> = None;
+        #[cfg(feature = "beam")]
+        birth_plan_retirement: Option<crate::resident_store::ColdPendingPlan> = None;
+        #[cfg(feature = "beam")]
+        ets_fixation_exit: Vec<PreparedEtsFixationExit> = Vec::new();
+        #[cfg(feature = "beam")]
+        pub(crate) native_apply_ack: Option<dreamvm_node_substrate::ProcessApplyAck> = None;
+        #[cfg(feature = "beam")]
+        native_apply_incident: Option<crate::host_attachment::HostPanic> = None;
+        #[cfg(feature = "beam")]
+        pub(crate) active_reason_replacement: Option<OwnedTerm> = None;
+        #[cfg(feature = "beam")]
+        pub(crate) active_reason_retirement: Option<OwnedTerm> = None;
+        #[cfg(feature = "beam")]
+        pub(crate) active_status_replacement: Option<ExitStatusReason> = None;
+        #[cfg(feature = "beam")]
+        pub(crate) exit_traces: Vec<dreamvm_process::SelectedExitTraceRequest> = Vec::new();
+    }
+    transferred: {
+        #[cfg(feature = "beam")]
+        nif_init_retirement: (
+            Option<dreamvm_interp::ResidentCodeMutationRetirement> =>
+            Option<dreamvm_interp::ResidentCodeMutationRetirementTransfer>
+        );
+        #[cfg(feature = "beam")]
+        ets_clear_retirement: (
+            Option<dreamvm_interp::ResidentEtsClearRetirementOwner> =>
+            Option<dreamvm_interp::ResidentEtsClearRetirementOwnerTransfer>
+        );
+        #[cfg(feature = "beam")]
+        trace_callback_retirement: (
+            Option<crate::task::ResidentMaterializationSeat> =>
+            Option<crate::task::ResidentMaterializationSeatFlight>
+        );
+        #[cfg(feature = "beam")]
+        pub(crate) active_completion: (
+            Option<crate::run_loop::PendingActiveBeamCompletion> =>
+            Option<crate::run_loop::PendingActiveBeamCompletionFlight>
+        );
+    }
+);
 
 #[cfg(all(test, feature = "beam"))]
 pub(crate) fn reject_next_terminal_cleanup_allocation_for_test() {
@@ -169,43 +431,6 @@ impl PreparedResidentTerminalCleanup {
         self.owner_exit
             .take()
             .expect("prepared close consumes its admitted owner exit once")
-    }
-
-    fn empty() -> Self {
-        Self {
-            #[cfg(feature = "beam")]
-            classic_exit: PreparedClassicPortExitProgress::default(),
-            trace_lifecycle: None,
-            record: None,
-            halted_reason_retirement: None,
-            close_state: None,
-            owner_exit: None,
-            live_panic_retirement: None,
-            #[cfg(feature = "beam")]
-            nif_init_retirement: None,
-            #[cfg(feature = "beam")]
-            birth_plan_retirement: None,
-            #[cfg(feature = "beam")]
-            ets_clear_retirement: None,
-            #[cfg(feature = "beam")]
-            ets_fixation_exit: Vec::new(),
-            #[cfg(feature = "beam")]
-            trace_callback_retirement: None,
-            #[cfg(feature = "beam")]
-            active_completion: None,
-            #[cfg(feature = "beam")]
-            native_apply_ack: None,
-            #[cfg(feature = "beam")]
-            native_apply_incident: None,
-            #[cfg(feature = "beam")]
-            active_reason_replacement: None,
-            #[cfg(feature = "beam")]
-            active_reason_retirement: None,
-            #[cfg(feature = "beam")]
-            active_status_replacement: None,
-            #[cfg(feature = "beam")]
-            exit_traces: Vec::new(),
-        }
     }
 }
 
@@ -3235,29 +3460,6 @@ pub(crate) struct PreparedSelectedResidentCloseState {
 }
 
 #[cfg(feature = "beam")]
-pub(crate) struct PreparedTerminalCleanupFlight {
-    classic_exit: PreparedClassicPortExitProgress,
-    trace_lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
-    record: Option<PreparedResidentTerminalRecord>,
-    halted_reason_retirement: Option<ExitReason>,
-    close_state: Option<PreparedSelectedResidentCloseState>,
-    owner_exit: Option<dreamvm_process::PreparedSelectedOwnerExit>,
-    live_panic_retirement: Option<LivePanicOwnerExitPayload>,
-    nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirementTransfer>,
-    birth_plan_retirement: Option<crate::resident_store::ColdPendingPlan>,
-    ets_clear_retirement: Option<dreamvm_interp::ResidentEtsClearRetirementOwnerTransfer>,
-    ets_fixation_exit: Vec<PreparedEtsFixationExit>,
-    trace_callback_retirement: Option<crate::task::ResidentMaterializationSeatFlight>,
-    active_completion: Option<crate::run_loop::PendingActiveBeamCompletionFlight>,
-    native_apply_ack: Option<dreamvm_node_substrate::ProcessApplyAck>,
-    native_apply_incident: Option<crate::host_attachment::HostPanic>,
-    active_reason_replacement: Option<OwnedTerm>,
-    active_reason_retirement: Option<OwnedTerm>,
-    active_status_replacement: Option<ExitStatusReason>,
-    exit_traces: Vec<dreamvm_process::SelectedExitTraceRequest>,
-}
-
-#[cfg(feature = "beam")]
 pub(crate) struct PreparedTerminalStateForward {
     code: Option<dreamvm_interp::ResidentCodeMutationRetirementForward>,
     ets: Option<dreamvm_interp::ResidentEtsClearRetirementOwnerForward>,
@@ -3383,84 +3585,6 @@ impl PreparedResidentTerminalCleanupOwner {
 }
 
 #[cfg(feature = "beam")]
-impl PreparedResidentTerminalCleanup {
-    fn into_terminal_owner_transfer(
-        self,
-        storage: PreparedTerminalStateForward,
-        inverse: &mut PreparedTerminalStateInverse,
-    ) -> PreparedTerminalCleanupFlight {
-        let Self {
-            classic_exit,
-            trace_lifecycle,
-            record,
-            halted_reason_retirement,
-            close_state,
-            owner_exit,
-            live_panic_retirement,
-            nif_init_retirement,
-            birth_plan_retirement,
-            ets_clear_retirement,
-            ets_fixation_exit,
-            trace_callback_retirement,
-            active_completion,
-            native_apply_ack,
-            native_apply_incident,
-            active_reason_replacement,
-            active_reason_retirement,
-            active_status_replacement,
-            exit_traces,
-        } = self;
-        let PreparedTerminalStateForward {
-            code,
-            ets,
-            materialization,
-        } = storage;
-        let nif_init_retirement = match (nif_init_retirement, code) {
-            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_transfer(storage)),
-            (None, None) => None,
-            _ => panic!("original code retirement and admitted forward must match"),
-        };
-        let ets_clear_retirement = match (ets_clear_retirement, ets) {
-            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_transfer(storage)),
-            (None, None) => None,
-            _ => panic!("original ETS retirement and admitted forward must match"),
-        };
-        let trace_callback_retirement = match (trace_callback_retirement, materialization) {
-            (Some(owner), Some(storage)) => {
-                let (flight, original_inverse) = owner.into_prepared_owner_transfer(storage);
-                inverse.materialization = Some(original_inverse);
-                Some(flight)
-            }
-            (None, None) => None,
-            _ => panic!("original materialization and admitted forward must match"),
-        };
-        let active_completion = active_completion
-            .map(crate::run_loop::PendingActiveBeamCompletion::into_owner_transfer);
-        PreparedTerminalCleanupFlight {
-            classic_exit,
-            trace_lifecycle,
-            record,
-            halted_reason_retirement,
-            close_state,
-            owner_exit,
-            live_panic_retirement,
-            nif_init_retirement,
-            birth_plan_retirement,
-            ets_clear_retirement,
-            ets_fixation_exit,
-            trace_callback_retirement,
-            active_completion,
-            native_apply_ack,
-            native_apply_incident,
-            active_reason_replacement,
-            active_reason_retirement,
-            active_status_replacement,
-            exit_traces,
-        }
-    }
-}
-
-#[cfg(feature = "beam")]
 impl PreparedTerminalCleanupFlight {
     fn prepare_terminal_owner_restore(
         &self,
@@ -3504,76 +3628,6 @@ impl PreparedTerminalCleanupFlight {
             owner.validate_containment_restore(scope, lease)?;
         }
         Ok(())
-    }
-
-    fn into_terminal_owner_restore(
-        self,
-        storage: PreparedTerminalStateInverse,
-    ) -> PreparedResidentTerminalCleanup {
-        let Self {
-            classic_exit,
-            trace_lifecycle,
-            record,
-            halted_reason_retirement,
-            close_state,
-            owner_exit,
-            live_panic_retirement,
-            nif_init_retirement,
-            birth_plan_retirement,
-            ets_clear_retirement,
-            ets_fixation_exit,
-            trace_callback_retirement,
-            active_completion,
-            native_apply_ack,
-            native_apply_incident,
-            active_reason_replacement,
-            active_reason_retirement,
-            active_status_replacement,
-            exit_traces,
-        } = self;
-        let PreparedTerminalStateInverse {
-            code,
-            ets,
-            materialization,
-        } = storage;
-        let nif_init_retirement = match (nif_init_retirement, code) {
-            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_restore(storage)),
-            (None, None) => None,
-            _ => panic!("original code retirement and admitted inverse must match"),
-        };
-        let ets_clear_retirement = match (ets_clear_retirement, ets) {
-            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_restore(storage)),
-            (None, None) => None,
-            _ => panic!("original ETS retirement and admitted inverse must match"),
-        };
-        let trace_callback_retirement = match (trace_callback_retirement, materialization) {
-            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_restore(storage)),
-            (None, None) => None,
-            _ => panic!("original materialization and admitted inverse must match"),
-        };
-        let active_completion =
-            active_completion.map(crate::run_loop::PendingActiveBeamCompletionFlight::restore);
-        PreparedResidentTerminalCleanup {
-            classic_exit,
-            trace_lifecycle,
-            record,
-            halted_reason_retirement,
-            close_state,
-            owner_exit,
-            live_panic_retirement,
-            nif_init_retirement,
-            birth_plan_retirement,
-            ets_clear_retirement,
-            ets_fixation_exit,
-            trace_callback_retirement,
-            active_completion,
-            native_apply_ack,
-            native_apply_incident,
-            active_reason_replacement,
-            active_reason_retirement,
-            active_status_replacement,
-            exit_traces,
-        }
     }
 }
 
@@ -4427,87 +4481,6 @@ impl PreparedResidentTerminalCleanupOwner {
         > = storage;
         let _: fn(&PreparedResidentTerminalCleanup) =
             PreparedResidentTerminalCleanup::assert_detached_terminal_field_contract;
-    }
-}
-
-#[cfg(feature = "beam")]
-impl PreparedResidentTerminalCleanup {
-    fn assert_detached_terminal_field_contract(&self) {
-        let Self {
-            #[cfg(feature = "beam")]
-            classic_exit,
-            trace_lifecycle,
-            record,
-            halted_reason_retirement,
-            close_state,
-            owner_exit,
-            live_panic_retirement,
-            #[cfg(feature = "beam")]
-            nif_init_retirement,
-            #[cfg(feature = "beam")]
-            birth_plan_retirement,
-            #[cfg(feature = "beam")]
-            ets_clear_retirement,
-            #[cfg(feature = "beam")]
-            ets_fixation_exit,
-            #[cfg(feature = "beam")]
-            trace_callback_retirement,
-            #[cfg(feature = "beam")]
-            active_completion,
-            #[cfg(feature = "beam")]
-            native_apply_ack,
-            #[cfg(feature = "beam")]
-            native_apply_incident,
-            #[cfg(feature = "beam")]
-            active_reason_replacement,
-            #[cfg(feature = "beam")]
-            active_reason_retirement,
-            #[cfg(feature = "beam")]
-            active_status_replacement,
-            #[cfg(feature = "beam")]
-            exit_traces,
-        } = self;
-        #[cfg(feature = "beam")]
-        let _: &PreparedClassicPortExitProgress = classic_exit;
-        let _: &Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit> = trace_lifecycle;
-        let _: &Option<PreparedResidentTerminalRecord> = record;
-        let _: &Option<ExitReason> = halted_reason_retirement;
-        let _: &Option<PreparedSelectedResidentCloseState> = close_state;
-        let _: &Option<dreamvm_process::PreparedSelectedOwnerExit> = owner_exit;
-        let _: &Option<LivePanicOwnerExitPayload> = live_panic_retirement;
-        #[cfg(feature = "beam")]
-        let _: &Option<dreamvm_interp::ResidentCodeMutationRetirement> = nif_init_retirement;
-        #[cfg(feature = "beam")]
-        let _: &Option<crate::resident_store::ColdPendingPlan> = birth_plan_retirement;
-        #[cfg(feature = "beam")]
-        let _: &Option<dreamvm_interp::ResidentEtsClearRetirementOwner> = ets_clear_retirement;
-        #[cfg(feature = "beam")]
-        let _: &Vec<PreparedEtsFixationExit> = ets_fixation_exit;
-        #[cfg(feature = "beam")]
-        let _: &Option<crate::task::ResidentMaterializationSeat> = trace_callback_retirement;
-        #[cfg(feature = "beam")]
-        let _: &Option<crate::run_loop::PendingActiveBeamCompletion> = active_completion;
-        #[cfg(feature = "beam")]
-        let _: &Option<dreamvm_node_substrate::ProcessApplyAck> = native_apply_ack;
-        #[cfg(feature = "beam")]
-        let _: &Option<crate::host_attachment::HostPanic> = native_apply_incident;
-        #[cfg(feature = "beam")]
-        let _: &Option<OwnedTerm> = active_reason_replacement;
-        #[cfg(feature = "beam")]
-        let _: &Option<OwnedTerm> = active_reason_retirement;
-        #[cfg(feature = "beam")]
-        let _: &Option<ExitStatusReason> = active_status_replacement;
-        #[cfg(feature = "beam")]
-        let _: &Vec<dreamvm_process::SelectedExitTraceRequest> = exit_traces;
-        let _: fn(&PreparedResidentTerminalRecord) =
-            PreparedResidentTerminalRecord::assert_detached_terminal_field_contract;
-        let _: fn(&PreparedSelectedResidentCloseState) =
-            PreparedSelectedResidentCloseState::assert_detached_terminal_field_contract;
-        // The Process retains live owner-exit reasons in its ordinary root
-        // inventory. These original cleanup fields own detached fanout values
-        // or cancellation-only lower retirement custody, not resumable roots.
-        // Code/ETS retirement owners expose no execution-word projection;
-        // active completion and exit traces own detached canonical values.
     }
 }
 

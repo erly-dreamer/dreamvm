@@ -23,7 +23,8 @@ use dreamvm_host_runtime::ServiceContext as SvcCtx;
 
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -42,16 +43,29 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use tokio::runtime::Runtime;
 
-/// Fires when the working set's cache is dropped. The ONLY honest way to ask
-/// "did hibernate really free it" -- a callback cannot be trusted to report on
-/// its own destruction.
-static CACHE_DROPS: AtomicUsize = AtomicUsize::new(0);
-/// Fires when a dormant state is rebuilt into a working one.
-static RESUMES: AtomicUsize = AtomicUsize::new(0);
+static NEXT_COUNTER_ID: AtomicI32 = AtomicI32::new(1);
+static COUNTER_REGISTRY: std::sync::Mutex<
+    Option<std::collections::HashMap<i32, (Arc<AtomicUsize>, Arc<AtomicUsize>)>>,
+> = std::sync::Mutex::new(None);
 
-fn exclusive_counters() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn register_counters(drops: Arc<AtomicUsize>, resumes: Arc<AtomicUsize>) -> EtfTerm {
+    let id = NEXT_COUNTER_ID.fetch_add(1, Ordering::SeqCst);
+    let mut guard = COUNTER_REGISTRY.lock().unwrap();
+    guard
+        .get_or_insert_with(std::collections::HashMap::new)
+        .insert(id, (drops, resumes));
+    EtfTerm::Integer(id)
+}
+
+fn take_counters(args: &EtfTerm) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let EtfTerm::Integer(id) = args else {
+        panic!("expected integer counter id in Cached init args, got {args:?}");
+    };
+    let mut guard = COUNTER_REGISTRY.lock().unwrap();
+    guard
+        .as_mut()
+        .and_then(|map| map.remove(id))
+        .expect("test counters must be registered before service init")
 }
 
 fn atom(s: &str) -> Atom {
@@ -74,19 +88,21 @@ fn runtime() -> Runtime {
 /// business holding. Its `Drop` is the test's instrument.
 struct Cache {
     _bytes: Vec<u8>,
+    drops: Arc<AtomicUsize>,
 }
 
 impl Cache {
-    fn build() -> Self {
+    fn build(drops: Arc<AtomicUsize>) -> Self {
         Self {
             _bytes: vec![7u8; 4 * 1024 * 1024],
+            drops,
         }
     }
 }
 
 impl Drop for Cache {
     fn drop(&mut self) {
-        CACHE_DROPS.fetch_add(1, Ordering::SeqCst);
+        self.drops.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -94,11 +110,15 @@ impl Drop for Cache {
 struct Working {
     count: i64,
     _cache: Cache,
+    drops: Arc<AtomicUsize>,
+    resumes: Arc<AtomicUsize>,
 }
 
 /// The dormant state keeps only the durable counter.
 struct Dormant {
     count: i64,
+    drops: Arc<AtomicUsize>,
+    resumes: Arc<AtomicUsize>,
 }
 
 struct Cached;
@@ -106,10 +126,13 @@ struct Cached;
 impl GenServer for Cached {
     type State = Working;
 
-    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        let (drops, resumes) = take_counters(&args);
         Ok(Working {
             count: 0,
-            _cache: Cache::build(),
+            _cache: Cache::build(drops.clone()),
+            drops,
+            resumes,
         })
     }
 
@@ -119,6 +142,8 @@ impl GenServer for Cached {
                 let next = Working {
                     count: state.count + 1,
                     _cache: state._cache,
+                    drops: state.drops,
+                    resumes: state.resumes,
                 };
                 call.reply(EtfTerm::Integer(next.count as i32), next)
             }
@@ -139,16 +164,22 @@ impl Hibernate for Cached {
     type Dormant = Dormant;
 
     /// Shed the cache; keep the count. Dropping `Working` here is what frees the
-    /// 4 MiB -- and what fires `CACHE_DROPS`.
+    /// 4 MiB -- and what fires `drops`.
     fn hibernate(state: Self::State) -> Self::Dormant {
-        Dormant { count: state.count }
+        Dormant {
+            count: state.count,
+            drops: state.drops,
+            resumes: state.resumes,
+        }
     }
 
     fn resume(dormant: Self::Dormant) -> Result<Self::State, EtfTerm> {
-        RESUMES.fetch_add(1, Ordering::SeqCst);
+        dormant.resumes.fetch_add(1, Ordering::SeqCst);
         Ok(Working {
             count: dormant.count,
-            _cache: Cache::build(),
+            _cache: Cache::build(dormant.drops.clone()),
+            drops: dormant.drops,
+            resumes: dormant.resumes,
         })
     }
 }
@@ -265,6 +296,8 @@ impl Request for RawBump {
 struct TypedCached {
     count: i64,
     _cache: Cache,
+    drops: Arc<AtomicUsize>,
+    resumes: Arc<AtomicUsize>,
 }
 
 impl TypedGenServer for TypedCached {
@@ -288,14 +321,20 @@ impl TypedHibernate for TypedCached {
     type Dormant = Dormant;
 
     fn hibernate(self) -> Self::Dormant {
-        Dormant { count: self.count }
+        Dormant {
+            count: self.count,
+            drops: self.drops,
+            resumes: self.resumes,
+        }
     }
 
     fn resume(dormant: Self::Dormant) -> Result<Self, OwnedTerm> {
-        RESUMES.fetch_add(1, Ordering::SeqCst);
+        dormant.resumes.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             count: dormant.count,
-            _cache: Cache::build(),
+            _cache: Cache::build(dormant.drops.clone()),
+            drops: dormant.drops,
+            resumes: dormant.resumes,
         })
     }
 }
@@ -342,9 +381,9 @@ fn idle_for(sched: &mut Scheduler, ms: u64) {
 /// An idle service releases its cache and retains durable state across resume.
 #[test]
 fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt_one() {
-    let _counters = exclusive_counters();
-    CACHE_DROPS.store(0, Ordering::SeqCst);
-    RESUMES.store(0, Ordering::SeqCst);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let args = register_counters(drops.clone(), resumes.clone());
 
     let rt = runtime();
     let mut sched =
@@ -352,7 +391,7 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
     let server = spawn_hibernating_gen_server::<Cached>(
         &mut sched,
         atom("cached_service"),
-        EtfTerm::Nil,
+        args,
         rt.handle(),
         HibernateAfter::After(Duration::from_millis(60)),
     )
@@ -361,7 +400,7 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
     // The first call uses the initial working state.
     assert_eq!(call_int(&mut sched, &server, "bump", 1), 1);
     assert_eq!(
-        CACHE_DROPS.load(Ordering::SeqCst),
+        drops.load(Ordering::SeqCst),
         0,
         "a busy service must not hibernate"
     );
@@ -370,12 +409,12 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
     idle_for(&mut sched, 400);
 
     assert_eq!(
-        CACHE_DROPS.load(Ordering::SeqCst),
+        drops.load(Ordering::SeqCst),
         1,
         "hibernation must drop the working cache"
     );
     assert_eq!(
-        RESUMES.load(Ordering::SeqCst),
+        resumes.load(Ordering::SeqCst),
         0,
         "nothing has woken it yet"
     );
@@ -387,7 +426,7 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
         "the dormant state must retain the count"
     );
     assert_eq!(
-        RESUMES.load(Ordering::SeqCst),
+        resumes.load(Ordering::SeqCst),
         1,
         "the wake must have rebuilt the working set exactly once"
     );
@@ -396,9 +435,9 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
 /// `HibernateAfter::Never` keeps the working state across idle periods.
 #[test]
 fn hibernate_after_never_means_never() {
-    let _counters = exclusive_counters();
-    CACHE_DROPS.store(0, Ordering::SeqCst);
-    RESUMES.store(0, Ordering::SeqCst);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let args = register_counters(drops.clone(), resumes.clone());
 
     let rt = runtime();
     let mut sched =
@@ -406,7 +445,7 @@ fn hibernate_after_never_means_never() {
     let server = spawn_hibernating_gen_server::<Cached>(
         &mut sched,
         atom("never_service"),
-        EtfTerm::Nil,
+        args,
         rt.handle(),
         HibernateAfter::Never,
     )
@@ -416,13 +455,13 @@ fn hibernate_after_never_means_never() {
     idle_for(&mut sched, 300);
 
     assert_eq!(
-        CACHE_DROPS.load(Ordering::SeqCst),
+        drops.load(Ordering::SeqCst),
         0,
         "HibernateAfter::Never must never hibernate, however long the service idles"
     );
     assert_eq!(call_int(&mut sched, &server, "bump", 2), 2);
     assert_eq!(
-        RESUMES.load(Ordering::SeqCst),
+        resumes.load(Ordering::SeqCst),
         0,
         "a service that never slept never resumes"
     );
@@ -433,23 +472,27 @@ fn hibernate_after_never_means_never() {
 /// deadline.
 #[test]
 fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
-    let _counters = exclusive_counters();
-    CACHE_DROPS.store(0, Ordering::SeqCst);
-    RESUMES.store(0, Ordering::SeqCst);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
 
     let sched =
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
-    let server = vm
-        .node()
-        .spawn_service_blocking(ServiceSpec::hibernating_typed(
-            || TypedCached {
-                count: 0,
-                _cache: Cache::build(),
-            },
-            HibernateAfter::Never,
-        ))
-        .expect("the typed hibernating service must start");
+    let server = {
+        let drops = drops.clone();
+        let resumes = resumes.clone();
+        vm.node()
+            .spawn_service_blocking(ServiceSpec::hibernating_typed(
+                move || TypedCached {
+                    count: 0,
+                    _cache: Cache::build(drops.clone()),
+                    drops: drops.clone(),
+                    resumes: resumes.clone(),
+                },
+                HibernateAfter::Never,
+            ))
+            .expect("the typed hibernating service must start")
+    };
 
     assert_eq!(
         server
@@ -462,11 +505,11 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
     );
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(
-        CACHE_DROPS.load(Ordering::SeqCst),
+        drops.load(Ordering::SeqCst),
         1,
         "the callback-requested action must release the working cache"
     );
-    assert_eq!(RESUMES.load(Ordering::SeqCst), 0);
+    assert_eq!(resumes.load(Ordering::SeqCst), 0);
 
     assert_eq!(
         server
@@ -478,12 +521,14 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
         5,
         "the next call must wake the service with its durable state intact"
     );
-    assert_eq!(RESUMES.load(Ordering::SeqCst), 1);
+    assert_eq!(resumes.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn named_hibernating_typed_service_is_reachable_through_the_registry() {
-    let _counters = exclusive_counters();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
+
     let sched =
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
@@ -491,9 +536,11 @@ fn named_hibernating_typed_service_is_reachable_through_the_registry() {
     vm.node()
         .spawn_service_blocking(
             ServiceSpec::hibernating_typed(
-                || TypedCached {
+                move || TypedCached {
                     count: 0,
-                    _cache: Cache::build(),
+                    _cache: Cache::build(drops.clone()),
+                    drops: drops.clone(),
+                    resumes: resumes.clone(),
                 },
                 HibernateAfter::Never,
             )
@@ -514,9 +561,9 @@ fn named_hibernating_typed_service_is_reachable_through_the_registry() {
 
 #[test]
 fn raw_hibernating_services_start_through_node() {
-    let _counters = exclusive_counters();
-    CACHE_DROPS.store(0, Ordering::SeqCst);
-    RESUMES.store(0, Ordering::SeqCst);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let args = register_counters(drops.clone(), resumes.clone());
 
     let sched =
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
@@ -524,7 +571,7 @@ fn raw_hibernating_services_start_through_node() {
     let anonymous = vm
         .node()
         .spawn_service_blocking(ServiceSpec::hibernating_gen_server::<Cached>(
-            EtfTerm::Nil,
+            args,
             HibernateAfter::After(Duration::from_millis(40)),
         ))
         .expect("start anonymous raw hibernating service");
@@ -536,18 +583,22 @@ fn raw_hibernating_services_start_through_node() {
         1
     );
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(CACHE_DROPS.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(
         anonymous
             .call_blocking(RawBump, Duration::from_secs(2))
             .expect("wake anonymous raw service"),
         2
     );
-    assert_eq!(RESUMES.load(Ordering::SeqCst), 1);
+    assert_eq!(resumes.load(Ordering::SeqCst), 1);
+
+    let named_drops = Arc::new(AtomicUsize::new(0));
+    let named_resumes = Arc::new(AtomicUsize::new(0));
+    let named_args = register_counters(named_drops.clone(), named_resumes.clone());
 
     vm.node()
         .spawn_service_blocking(
-            ServiceSpec::hibernating_gen_server::<Cached>(EtfTerm::Nil, HibernateAfter::Never)
+            ServiceSpec::hibernating_gen_server::<Cached>(named_args, HibernateAfter::Never)
                 .registered(atom("raw_cached_service")),
         )
         .expect("start named raw hibernating service");
