@@ -79,19 +79,34 @@ impl<'build> TermBuilder<'build> {
     pub(super) fn new(local_root_count: usize) -> Self {
         let allocator = capture_allocator();
         let values = BuildVec::new_in(allocator.clone());
-        #[cfg(feature = "map-census-scratch")]
-        let map_census = TermBuildMapCensusScratch::new_like(&values);
         Self {
             local_root_count,
             values,
             #[cfg(feature = "map-census-scratch")]
-            map_census,
+            map_census: None,
             nodes: BuildVec::new_in(allocator),
             root: None,
             cohort_outputs: None,
             _brand: PhantomData,
             _thread_bound: PhantomData,
         }
+    }
+
+    #[cfg(feature = "map-census-scratch")]
+    fn prepare_map_census_scratch(&mut self) -> Result<(), RegionSetTermBuildRejection> {
+        if self.map_census.is_none() {
+            #[cfg(test)]
+            if MAP_CENSUS_ALLOCATION_FAULT.with(|armed| armed.replace(false)) {
+                return Err(RegionSetTermBuildRejection::Allocation);
+            }
+            let scratch = ControlBox::try_new_in(
+                TermBuildMapCensusScratch::new_like(&self.values),
+                self.values.allocator().clone(),
+            )
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            self.map_census = Some(scratch);
+        }
+        Ok(())
     }
 
     fn push_value(
@@ -2029,11 +2044,20 @@ impl<'build> TermBuilder<'build> {
         if comparison_bound > budget.maximum_comparisons {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
+        #[cfg(feature = "map-census-scratch")]
+        {
+            if self.values.len().saturating_add(self.nodes.len()) > budget.maximum_semantic_work {
+                return Err(RegionSetTermBuildRejection::Capacity);
+            }
+            self.prepare_map_census_scratch()?;
+        }
         let source_work = canonical_map_semantic_source_work(
             &self.values,
             &self.nodes,
             #[cfg(feature = "map-census-scratch")]
-            &mut self.map_census,
+            self.map_census
+                .as_deref_mut()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             pairs.iter().map(|(key, _value)| key.value),
             budget.maximum_semantic_work,
         )?;
@@ -2730,7 +2754,7 @@ pub struct SelectedTermBuildSessionTransfer {
     values: BuildVec<TermBuildValue>,
     nodes: BuildVec<TermBuildNode>,
     #[cfg(feature = "map-census-scratch")]
-    map_census: TermBuildMapCensusScratch,
+    map_census: Option<ControlBox<TermBuildMapCensusScratch, OriginAllocator>>,
     root: Option<usize>,
     stack: BuildVec<BuiltTerm<'static>>,
     pending: Option<SelectedTermBuildPending>,
@@ -3055,6 +3079,11 @@ pub(super) enum SelectedTermBuildPending {
     },
 }
 
+#[cfg(all(test, feature = "map-census-scratch"))]
+thread_local! {
+    static MAP_CENSUS_ALLOCATION_FAULT: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Private marks survive sibling maps, but never enter a sealed plan.
 /// Dirty marks are cleared before reuse, including after a refused census.
 #[cfg(feature = "map-census-scratch")]
@@ -3148,11 +3177,12 @@ impl SelectedTermBuildMapCensus {
         start: usize,
         pairs: BuildVec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
         budget: CanonicalMapBuildBudget,
-        builder: &TermBuilder<'static>,
+        builder: &mut TermBuilder<'static>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
         if builder.values.len().saturating_add(builder.nodes.len()) > budget.maximum_semantic_work {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
+        builder.prepare_map_census_scratch()?;
         let mut stack = BuildVec::new_in(builder.values.allocator().clone());
         stack
             .try_reserve_exact(builder.values.len())
@@ -3196,6 +3226,8 @@ impl SelectedTermBuildMapCensus {
             if self.initialization_remaining != 0 {
                 if builder
                     .map_census
+                    .as_deref_mut()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
                     .initialize_one(builder.values.len(), builder.nodes.len())?
                 {
                     self.initialization_remaining -= 1;
@@ -3233,9 +3265,13 @@ impl SelectedTermBuildMapCensus {
             match self.stack.pop().expect("nonempty census stack") {
                 SelectedTermBuildCensusTask::Value(value) => {
                     let stamp = self.next_root;
+                    let scratch = builder
+                        .map_census
+                        .as_deref_mut()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                     if TermBuildMapCensusScratch::visit(
-                        &mut builder.map_census.seen_values,
-                        &mut builder.map_census.touched_values,
+                        &mut scratch.seen_values,
+                        &mut scratch.touched_values,
                         value,
                         stamp,
                     )? {
@@ -3254,9 +3290,13 @@ impl SelectedTermBuildMapCensus {
                             TermBuildValue::Atom(atom) => self.charge(atom.as_str().len())?,
                             TermBuildValue::Node(node_index) => {
                                 let node_index = *node_index;
+                                let scratch = builder
+                                    .map_census
+                                    .as_deref_mut()
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                                 if TermBuildMapCensusScratch::visit(
-                                    &mut builder.map_census.seen_nodes,
-                                    &mut builder.map_census.touched_nodes,
+                                    &mut scratch.seen_nodes,
+                                    &mut scratch.touched_nodes,
                                     node_index,
                                     stamp,
                                 )? {
@@ -3332,7 +3372,7 @@ impl SelectedTermBuildMapCensus {
         start: usize,
         pairs: BuildVec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
         budget: CanonicalMapBuildBudget,
-        builder: &TermBuilder<'static>,
+        builder: &mut TermBuilder<'static>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
         if builder.values.len().saturating_add(builder.nodes.len()) > budget.maximum_semantic_work {
             return Err(RegionSetTermBuildRejection::Capacity);
@@ -4341,7 +4381,7 @@ impl SelectedTermBuildSession {
         {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
-        let census = SelectedTermBuildMapCensus::new(start, pairs, map_budget, &self.builder)?;
+        let census = SelectedTermBuildMapCensus::new(start, pairs, map_budget, &mut self.builder)?;
         self.pending = Some(SelectedTermBuildPending::MapCensus(census));
         Ok(SelectedTermBuildProgress::Pending { work: work.max(1) })
     }
@@ -4591,7 +4631,7 @@ mod tests {
                     0,
                     pairs,
                     CanonicalMapBuildBudget::new(1, 1, 100, 4096),
-                    &builder,
+                    &mut builder,
                 )
                 .unwrap();
                 let mut receipts = Vec::new();
@@ -4631,7 +4671,9 @@ mod tests {
                 .is_ok()
         );
         #[cfg(feature = "map-census-scratch")]
-        assert_eq!(builder.map_census.touched_values.len(), 1);
+        assert_eq!(builder.map_census.as_ref().unwrap().touched_values.len(), 1);
+        let work = census_source_work(&mut builder, &[key.value]);
+        assert_eq!((work.total, work.largest_key), (1, 1));
     }
 
     fn map_census_consumer(
@@ -4687,7 +4729,7 @@ mod tests {
                         );
                         #[cfg(feature = "map-census-scratch")]
                         {
-                            let scratch = &builder.map_census;
+                            let scratch = builder.map_census.as_ref().unwrap();
                             scratch_peak = scratch_peak.max(
                                 (scratch.seen_values.capacity()
                                     + scratch.seen_nodes.capacity()
@@ -4722,14 +4764,15 @@ mod tests {
                         let progress = session.apply_bounded(step, slice).unwrap();
                         #[cfg(feature = "map-census-scratch")]
                         {
-                            let scratch = &session.builder.map_census;
-                            scratch_peak = scratch_peak.max(
-                                (scratch.seen_values.capacity()
-                                    + scratch.seen_nodes.capacity()
-                                    + scratch.touched_values.capacity()
-                                    + scratch.touched_nodes.capacity())
-                                    * size_of::<usize>(),
-                            );
+                            if let Some(scratch) = &session.builder.map_census {
+                                scratch_peak = scratch_peak.max(
+                                    (scratch.seen_values.capacity()
+                                        + scratch.seen_nodes.capacity()
+                                        + scratch.touched_values.capacity()
+                                        + scratch.touched_nodes.capacity())
+                                        * size_of::<usize>(),
+                                );
+                            }
                         }
                         #[cfg(not(feature = "map-census-scratch"))]
                         if let Some(SelectedTermBuildPending::MapCensus(census)) = &session.pending
@@ -4843,14 +4886,184 @@ mod tests {
                         .wrapping_add(9);
                 }
             }
-            digest = digest.wrapping_add(
-                plan.values.len().wrapping_mul(31)
-                    + plan.nodes.len().wrapping_mul(17)
-                    + plan.direct_words,
-            );
+            digest = digest.wrapping_add(plan.nodes.len().wrapping_mul(17) + plan.direct_words);
             drop(std::hint::black_box(plan));
         }
         (digest, logical_work, scratch_peak)
+    }
+
+    fn census_source_work(
+        builder: &mut TermBuilder<'_>,
+        roots: &[usize],
+    ) -> CanonicalMapSourceWork {
+        #[cfg(feature = "map-census-scratch")]
+        builder.prepare_map_census_scratch().unwrap();
+        canonical_map_semantic_source_work(
+            &builder.values,
+            &builder.nodes,
+            #[cfg(feature = "map-census-scratch")]
+            builder.map_census.as_deref_mut().unwrap(),
+            roots.iter().copied(),
+            usize::MAX,
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "map-census-scratch")]
+    #[test]
+    fn map_census_lazy_owner_refuses_without_changing_recipe() {
+        let mut builder = TermBuilder::new(0);
+        assert!(builder.map_census.is_none());
+        let key = builder.small(1).unwrap();
+        let value = builder.small(9).unwrap();
+        assert!(builder.map_census.is_none());
+        let geometry = (builder.values.len(), builder.nodes.len());
+        MAP_CENSUS_ALLOCATION_FAULT.with(|armed| armed.set(true));
+        assert!(matches!(
+            builder.canonical_map(
+                &[(key, value)],
+                CanonicalMapBuildBudget::new(1, 1, 100, 4096)
+            ),
+            Err(RegionSetTermBuildRejection::Allocation)
+        ));
+        assert!(builder.map_census.is_none());
+        assert_eq!((builder.values.len(), builder.nodes.len()), geometry);
+        builder
+            .canonical_map(
+                &[(key, value)],
+                CanonicalMapBuildBudget::new(1, 1, 100, 4096),
+            )
+            .unwrap();
+        let work = census_source_work(&mut builder, &[key.value]);
+        assert_eq!((work.total, work.largest_key), (1, 1));
+
+        let mut session = SelectedTermBuildSession::new().into_transfer().restore();
+        assert!(session.builder.map_census.is_none());
+        session
+            .apply_bounded(SelectedTermBuildStep::Small(1), 1)
+            .unwrap();
+        session
+            .apply_bounded(SelectedTermBuildStep::Small(9), 1)
+            .unwrap();
+        let mut retained = false;
+        loop {
+            let progress = session
+                .apply_bounded(
+                    SelectedTermBuildStep::Map {
+                        pair_count: 1,
+                        budget: CanonicalMapBuildBudget::new(1, 1, 100, 4096),
+                    },
+                    1,
+                )
+                .unwrap();
+            retained |= session.builder.map_census.is_some();
+            if matches!(progress, SelectedTermBuildProgress::Complete { .. }) {
+                break;
+            }
+            session = session.into_transfer().restore();
+        }
+        assert!(retained);
+        loop {
+            if let (Some(plan), _) = session.finish_bounded(1).unwrap() {
+                drop(plan);
+                assert!(session.builder.map_census.is_none());
+                break;
+            }
+            session = session.into_transfer().restore();
+        }
+    }
+
+    #[test]
+    fn map_census_counts_overlapping_roots_independently() {
+        let mut builder = TermBuilder::new(0);
+        let scalar = builder.small(1).unwrap();
+        let first = builder.tuple(&[scalar, scalar]).unwrap();
+        let second = builder.tuple(&[first, scalar]).unwrap();
+        for _ in 0..2 {
+            let work = census_source_work(&mut builder, &[first.value, second.value]);
+            assert_eq!((work.total, work.largest_key), (14, 9));
+        }
+        let mut pairs = BuildVec::new_in(capture_allocator());
+        pairs.push((first, scalar));
+        pairs.push((second, scalar));
+        let mut census = SelectedTermBuildMapCensus::new(
+            0,
+            pairs,
+            CanonicalMapBuildBudget::new(2, 100, 10000, 1 << 20),
+            &mut builder,
+        )
+        .unwrap();
+        loop {
+            if let (Some(work), _) = census.resume(&mut builder, 1).unwrap() {
+                assert_eq!((work.total, work.largest_key), (14, 9));
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn map_census_decoded_multiple_key_roots_keep_payloads() {
+        let mut session = SelectedTermBuildSession::new();
+        for key in [1, 2] {
+            session
+                .apply_bounded(SelectedTermBuildStep::Small(key), 1)
+                .unwrap();
+            loop {
+                if matches!(
+                    session
+                        .apply_bounded(SelectedTermBuildStep::Tuple(1), 1)
+                        .unwrap(),
+                    SelectedTermBuildProgress::Complete { .. }
+                ) {
+                    break;
+                }
+            }
+            session
+                .apply_bounded(SelectedTermBuildStep::Small(key + 10), 1)
+                .unwrap();
+        }
+        loop {
+            let progress = session
+                .apply_bounded(
+                    SelectedTermBuildStep::Map {
+                        pair_count: 2,
+                        budget: CanonicalMapBuildBudget::new(2, 100, 10000, 1 << 20),
+                    },
+                    1,
+                )
+                .unwrap();
+            if matches!(progress, SelectedTermBuildProgress::Complete { .. }) {
+                break;
+            }
+            session = session.into_transfer().restore();
+        }
+        let plan = session.finish().unwrap();
+        let TermBuildValue::Node(root) = plan.values[plan.root] else {
+            panic!("map root")
+        };
+        let TermBuildNode::FlatMap {
+            pair_count,
+            children,
+        } = &plan.nodes[root]
+        else {
+            panic!("map root")
+        };
+        assert_eq!(*pair_count, 2);
+        for (index, pair) in children.chunks_exact(2).enumerate() {
+            let TermBuildValue::Node(key) = plan.values[pair[0]] else {
+                panic!("tuple key")
+            };
+            let TermBuildNode::Tuple { fields } = &plan.nodes[key] else {
+                panic!("tuple key")
+            };
+            assert_eq!(fields.len(), 1);
+            assert!(
+                matches!(plan.values[fields[0]], TermBuildValue::Small(value) if value == index as i64 + 1)
+            );
+            assert!(
+                matches!(plan.values[pair[1]], TermBuildValue::Small(value) if value == index as i64 + 11)
+            );
+        }
     }
 
     #[test]
@@ -4869,6 +5082,8 @@ mod tests {
                 .canonical_map(&pairs, CanonicalMapBuildBudget::new(2, 100, 10000, 1 << 20))
                 .is_ok()
         );
+        let work = census_source_work(&mut builder, &[deep.value, second.value]);
+        assert_eq!((work.total, work.largest_key), (6, 5));
     }
 
     #[test]
@@ -4878,6 +5093,9 @@ mod tests {
         }
 
         for family in ["sibling", "deep", "empty", "nonmap"] {
+            let (sync, _, _) = map_census_consumer("sync", family, 3, 3, 1, 2, false);
+            let (decoded, _, _) = map_census_consumer("decoded", family, 3, 3, 1, 2, false);
+            assert_eq!(sync, decoded);
             let (ordinary, work, _) = map_census_consumer("decoded", family, 3, 3, 1, 2, false);
             let (transferred, transferred_work, _) =
                 map_census_consumer("decoded", family, 3, 3, 1, 2, true);
@@ -4921,8 +5139,16 @@ mod tests {
             "allocation_and_reallocation_calls={}",
             dreamvm_alloc::thread_allocations() - allocations_before
         );
-        eprintln!(
-            "map_census producer={producer} family={family} count={count} depth={depth} repetitions={repetitions} slice={slice} transfer={transfer} logical_work={logical_work} work_digest={digest}:{logical_work} census_mark_and_touched_capacity_peak_bytes={scratch_peak} builder_bytes={} partial_bytes={} pending_bytes={}",
+        #[cfg(feature = "map-census-scratch")]
+        let scratch_owner = if count != 0 && family != "nonmap" {
+            size_of::<TermBuildMapCensusScratch>()
+        } else {
+            0
+        };
+        #[cfg(not(feature = "map-census-scratch"))]
+        let scratch_owner = 0;
+        println!(
+            "map_census producer={producer} family={family} count={count} depth={depth} repetitions={repetitions} slice={slice} transfer={transfer} logical_work={logical_work} work_digest={digest}:{logical_work} census_mark_and_touched_capacity_peak_bytes={scratch_peak} census_scratch_owner_allocation_bytes={scratch_owner} builder_bytes={} partial_bytes={} pending_bytes={}",
             size_of::<TermBuilder<'static>>(),
             size_of::<SelectedTermBuildSessionTransfer>(),
             size_of::<SelectedTermBuildPending>(),
@@ -4947,12 +5173,12 @@ mod tests {
             estimate(usize::MAX - 1),
             Err(RegionSetTermBuildRejection::Capacity)
         );
-        let builder = TermBuilder::new(0);
+        let mut builder = TermBuilder::new(0);
         let mut census = SelectedTermBuildMapCensus::new(
             0,
             BuildVec::new_in(capture_allocator()),
             CanonicalMapBuildBudget::new(0, 0, usize::MAX, 0),
-            &builder,
+            &mut builder,
         )
         .unwrap();
         census.key_work = usize::MAX;

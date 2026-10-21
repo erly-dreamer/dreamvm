@@ -3863,7 +3863,7 @@ pub struct TermBuilder<'build> {
     values: BuildVec<TermBuildValue>,
     nodes: BuildVec<TermBuildNode>,
     #[cfg(feature = "map-census-scratch")]
-    map_census: term_build::TermBuildMapCensusScratch,
+    map_census: Option<ControlBox<term_build::TermBuildMapCensusScratch, OriginAllocator>>,
     root: Option<usize>,
     _brand: PhantomData<fn(&'build mut ()) -> &'build mut ()>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
