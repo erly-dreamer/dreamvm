@@ -43,7 +43,7 @@ use crate::atom_registry;
 use crate::otp_hamt::{
     BulkKeySemantics, Entry as OtpHamtEntry, InsertPolicy, KeySemantics, MapKeyHash64,
     MapKeyHasher64, OtpHamtAllocationIdentity, OtpHamtConsumingVisitor, OtpHamtCursor,
-    OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtMap, OtpHamtPhysicalEvent,
+    OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtHashNode, OtpHamtMap, OtpHamtPhysicalEvent,
     OtpHamtPreparedSelectedRemoval, OtpHamtQueryRoute, OtpHamtResumeError, PreplannedRow,
     ValueIdentity,
 };
@@ -2397,6 +2397,23 @@ pub(super) trait ExactMapKeySemanticSource {
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection>;
 
+    /// Borrow an original Store HAMT when this source has one for the map.
+    /// Other source adapters retain their existing flat semantic projection.
+    fn map_hash_node(
+        &self,
+        _object: Self::Object,
+    ) -> Result<Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>, PersistentMapRejection>
+    {
+        Ok(None)
+    }
+
+    fn map_hash_entry_value<'borrow>(
+        &'borrow self,
+        _root: &'borrow PersistentRoot,
+    ) -> Result<SemanticValue<'borrow, Self::Object>, PersistentMapRejection> {
+        Err(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
     fn object_field_magic_resource(
         &self,
         _object: Self::Object,
@@ -2441,6 +2458,21 @@ where
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         Source::object_field_value(self, object, index)
+    }
+
+    fn map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>, PersistentMapRejection>
+    {
+        Source::map_hash_node(self, object)
+    }
+
+    fn map_hash_entry_value<'borrow>(
+        &'borrow self,
+        root: &'borrow PersistentRoot,
+    ) -> Result<SemanticValue<'borrow, Self::Object>, PersistentMapRejection> {
+        Source::map_hash_entry_value(self, root)
     }
 
     fn object_field_magic_resource(
@@ -4163,10 +4195,10 @@ impl<'source> PreparedSemanticSource<'source> {
         })
     }
 
-    fn persistent_root_value(
-        &self,
-        root: &'source PersistentRoot,
-    ) -> Result<SemanticValue<'source, PreparedSemanticObject>, PersistentMapRejection> {
+    fn persistent_root_value<'borrow>(
+        &'borrow self,
+        root: &'borrow PersistentRoot,
+    ) -> Result<SemanticValue<'borrow, PreparedSemanticObject>, PersistentMapRejection> {
         match root.project()? {
             PersistentRootProjection::Inline(immediate) => Ok(immediate_value(immediate)),
             PersistentRootProjection::Fragment { resolved, .. } => {
@@ -4503,6 +4535,25 @@ impl<'source> ExactMapKeySemanticSource for PreparedSemanticSource<'source> {
         index: usize,
     ) -> Result<SemanticValue<'source, Self::Object>, PersistentMapRejection> {
         self.object_field_value_borrowed(object, index)
+    }
+
+    fn map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>, PersistentMapRejection>
+    {
+        Ok(self.borrowed_map_store(object)?.and_then(|store| {
+            (store.map.len() > 32)
+                .then(|| store.map.hash_root_node())
+                .flatten()
+        }))
+    }
+
+    fn map_hash_entry_value<'borrow>(
+        &'borrow self,
+        root: &'borrow PersistentRoot,
+    ) -> Result<SemanticValue<'borrow, Self::Object>, PersistentMapRejection> {
+        self.persistent_root_value(root)
     }
 }
 
@@ -17198,17 +17249,26 @@ impl PersistentMapStore {
         additional: impl Iterator<Item = MapKeyHash64>,
     ) -> Result<u64, PersistentMapRejection> {
         let mut routes = Vec::new();
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(self.map.len())
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "copied map key roots",
+            })?;
+        keys.extend(self.map.iter().map(|entry| entry.key()));
+        let mut workspace = PersistentSemanticWorkspace::default();
+        workspace.prepare_nested_maps(&keys, None)?;
         for entry in self.map.iter() {
             routes
                 .try_reserve(1)
                 .map_err(|_| PersistentMapRejection::Storage {
                     stage: "copied map routes",
                 })?;
-            let source = PersistentRootSemanticSource::new(entry.key())?;
+            let source = workspace.prepared_source(entry.key())?;
             let digest =
                 super::otp_internal_hash::otp_internal_hash_source(&source, source.root_value()?)?;
             routes.push(MapKeyHash64::from_raw(digest));
         }
+        workspace.finish_nested_operation()?;
         for route in additional {
             routes
                 .try_reserve(1)

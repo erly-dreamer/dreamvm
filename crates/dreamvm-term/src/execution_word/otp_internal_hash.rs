@@ -3,13 +3,19 @@
 //! Pinned OTP hashes map keys using `erts_map_hash(key)`, which forwards to
 //! `erts_internal_hash(key)`. Immediate terms take the fast path `ihash_mix64(tagged)`,
 //! while non-immediates traverse a streaming hash state (`alpha`, `beta`, `ticks`)
-//! with MurmurHash3-style mixing. The current semantic map branch always
-//! emits the flat-map tag, and external funs still use a Rust hash. These
-//! branches do not establish exact OTP map-key routes.
+//! with MurmurHash3-style mixing. Prepared Store sources borrow their actual
+//! large-map nodes; other semantic sources retain the flat-map projection,
+//! and external funs still use a Rust hash. This stream does not establish
+//! exact OTP map-key routes across all sources.
 
 use core::hash::{Hash, Hasher};
 use std::collections::HashSet;
 
+use crate::otp_hamt::{
+    Entry as OtpHamtEntry, OtpHamtHashChild, OtpHamtHashNode, OtpHamtHashNodeTag,
+};
+
+use super::fragment_lifecycle::PersistentRoot;
 use super::fragment_lifecycle::{
     JoinedFragmentExternalIdentityNumericRef, JoinedFragmentExternalIdentitySemantic,
 };
@@ -30,6 +36,9 @@ pub(crate) const IHASH_TYPE_STRING: u64 = 5;
 pub(crate) const IHASH_TYPE_TUPLE: u64 = 6;
 pub(crate) const IHASH_TYPE_RECORD: u64 = 7;
 pub(crate) const IHASH_TYPE_FLATMAP: u64 = 8;
+pub(crate) const IHASH_TYPE_HASHMAP_HEAD_ARRAY: u64 = 9;
+pub(crate) const IHASH_TYPE_HASHMAP_HEAD_BITMAP: u64 = 10;
+pub(crate) const IHASH_TYPE_HASHMAP_NODE: u64 = 11;
 pub(crate) const IHASH_TYPE_BINARY: u64 = 12;
 pub(crate) const IHASH_TYPE_LOCAL_FUN: u64 = 13;
 pub(crate) const IHASH_TYPE_EXTERNAL_FUN: u64 = 14;
@@ -420,6 +429,21 @@ enum OtpStackItem<'source, Object> {
     Value(SemanticValue<'source, Object>),
     CdrMarker,
     ExitObject(Object),
+    MapNode(OtpHamtHashNode<'source, PersistentRoot, PersistentRoot>),
+    MapCollisionEntry(&'source OtpHamtEntry<PersistentRoot, PersistentRoot>),
+}
+
+fn push_hash_task<'source, Object>(
+    stack: &mut Vec<OtpStackItem<'source, Object>>,
+    task: OtpStackItem<'source, Object>,
+) -> Result<(), PersistentMapRejection> {
+    stack
+        .try_reserve(1)
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "OTP internal hash task",
+        })?;
+    stack.push(task);
+    Ok(())
 }
 
 #[inline]
@@ -433,7 +457,7 @@ fn push_term_to_stack<'source, Source: ExactMapKeySemanticSource>(
         hasher.mix_immediate(word);
     } else {
         hasher.mix_alpha(IHASH_TYPE_ARRAY_ELEMENT);
-        stack.push(OtpStackItem::Value(term));
+        push_hash_task(stack, OtpStackItem::Value(term))?;
     }
     Ok(())
 }
@@ -450,10 +474,62 @@ fn is_cons_value<Source: ExactMapKeySemanticSource>(
     false
 }
 
-/// Compute the exact 64-bit OTP internal hash for any qualified semantic value graph.
-pub(super) fn otp_internal_hash_source<Source: ExactMapKeySemanticSource>(
-    source: &Source,
-    root: SemanticValue<'_, Source::Object>,
+fn scan_hamt_node<'source, Source: ExactMapKeySemanticSource>(
+    source: &'source Source,
+    hasher: &mut OtpInternalHasher,
+    stack: &mut Vec<OtpStackItem<'source, Source::Object>>,
+    node: OtpHamtHashNode<'source, PersistentRoot, PersistentRoot>,
+) -> Result<(), PersistentMapRejection> {
+    match node.tag() {
+        OtpHamtHashNodeTag::HeadArray16 { size } => {
+            hasher.mix_alpha(IHASH_TYPE_HASHMAP_HEAD_ARRAY);
+            hasher.mix_beta(size as u64);
+        }
+        OtpHamtHashNodeTag::HeadBitmap { size } => {
+            hasher.mix_alpha(IHASH_TYPE_HASHMAP_HEAD_BITMAP);
+            hasher.mix_beta(size as u64);
+        }
+        OtpHamtHashNodeTag::Bitmap => hasher.mix_alpha(IHASH_TYPE_HASHMAP_NODE),
+        OtpHamtHashNodeTag::Collision { len } => {
+            hasher.mix_alpha(IHASH_TYPE_TUPLE);
+            hasher.mix_beta(len as u64);
+        }
+    }
+    for index in 0..node.child_count() {
+        let child = node
+            .child(index)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        match (node.tag(), child) {
+            (OtpHamtHashNodeTag::Collision { .. }, OtpHamtHashChild::Entry(entry)) => {
+                if index + 1 < node.child_count() {
+                    hasher.mix_alpha(IHASH_TYPE_ARRAY_ELEMENT);
+                }
+                push_hash_task(stack, OtpStackItem::MapCollisionEntry(entry))?;
+            }
+            (_, OtpHamtHashChild::Entry(entry)) => {
+                push_term_to_stack::<Source>(
+                    hasher,
+                    stack,
+                    source.map_hash_entry_value(entry.value())?,
+                )?;
+                push_term_to_stack::<Source>(
+                    hasher,
+                    stack,
+                    source.map_hash_entry_value(entry.key())?,
+                )?;
+            }
+            (_, OtpHamtHashChild::Node(child)) => {
+                push_hash_task(stack, OtpStackItem::MapNode(child))?
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compute the OTP-shaped 64-bit stream for a qualified semantic value graph.
+pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSource>(
+    source: &'source Source,
+    root: SemanticValue<'source, Source::Object>,
 ) -> Result<u64, PersistentMapRejection> {
     match root {
         SemanticValue::Scalar(scalar) => otp_internal_hash_scalar(&scalar),
@@ -485,7 +561,7 @@ pub(super) fn otp_internal_hash_source<Source: ExactMapKeySemanticSource>(
                                 hasher.mix_alpha(IHASH_TYPE_TUPLE);
                                 hasher.mix_beta(arity as u64);
                                 if arity > 0 {
-                                    stack.push(OtpStackItem::ExitObject(object));
+                                    push_hash_task(&mut stack, OtpStackItem::ExitObject(object))?;
                                     for i in 0..arity - 1 {
                                         let elem = source.object_field_value(object, i)?;
                                         push_term_to_stack::<Source>(
@@ -575,7 +651,10 @@ pub(super) fn otp_internal_hash_source<Source: ExactMapKeySemanticSource>(
                                         continue;
                                     } else {
                                         let tail_is_cons = is_cons_value(source, &tail);
-                                        stack.push(OtpStackItem::ExitObject(object));
+                                        push_hash_task(
+                                            &mut stack,
+                                            OtpStackItem::ExitObject(object),
+                                        )?;
                                         for c in inner_cons {
                                             stack.push(OtpStackItem::ExitObject(c));
                                         }
@@ -596,30 +675,43 @@ pub(super) fn otp_internal_hash_source<Source: ExactMapKeySemanticSource>(
                                 continue;
                             }
                             SemanticObjectHeader::Map { pair_count, .. } => {
-                                hasher.mix_alpha(IHASH_TYPE_FLATMAP);
-                                hasher.mix_beta(pair_count as u64);
-                                if pair_count > 0 {
-                                    stack.push(OtpStackItem::ExitObject(object));
-                                    for i in 0..pair_count - 1 {
-                                        let val =
-                                            source.object_field_value(object, pair_count + i)?;
-                                        let key = source.object_field_value(object, i)?;
-                                        push_term_to_stack::<Source>(&mut hasher, &mut stack, val)?;
-                                        push_term_to_stack::<Source>(&mut hasher, &mut stack, key)?;
-                                    }
-                                    let last_val = source.object_field_value(
-                                        object,
-                                        pair_count + (pair_count - 1),
-                                    )?;
-                                    push_term_to_stack::<Source>(
-                                        &mut hasher,
-                                        &mut stack,
-                                        last_val,
-                                    )?;
-                                    curr = source.object_field_value(object, pair_count - 1)?;
-                                    continue;
+                                if let Some(node) = source.map_hash_node(object)? {
+                                    push_hash_task(&mut stack, OtpStackItem::ExitObject(object))?;
+                                    scan_hamt_node(source, &mut hasher, &mut stack, node)?;
                                 } else {
-                                    active.remove(&object);
+                                    hasher.mix_alpha(IHASH_TYPE_FLATMAP);
+                                    hasher.mix_beta(pair_count as u64);
+                                    if pair_count > 0 {
+                                        stack.push(OtpStackItem::ExitObject(object));
+                                        for i in 0..pair_count - 1 {
+                                            let val = source
+                                                .object_field_value(object, pair_count + i)?;
+                                            let key = source.object_field_value(object, i)?;
+                                            push_term_to_stack::<Source>(
+                                                &mut hasher,
+                                                &mut stack,
+                                                val,
+                                            )?;
+                                            push_term_to_stack::<Source>(
+                                                &mut hasher,
+                                                &mut stack,
+                                                key,
+                                            )?;
+                                        }
+                                        let last_val = source.object_field_value(
+                                            object,
+                                            pair_count + (pair_count - 1),
+                                        )?;
+                                        push_term_to_stack::<Source>(
+                                            &mut hasher,
+                                            &mut stack,
+                                            last_val,
+                                        )?;
+                                        curr = source.object_field_value(object, pair_count - 1)?;
+                                        continue;
+                                    } else {
+                                        active.remove(&object);
+                                    }
                                 }
                             }
                             SemanticObjectHeader::NativeRecord { field_count, .. } => {
@@ -692,6 +784,43 @@ pub(super) fn otp_internal_hash_source<Source: ExactMapKeySemanticSource>(
                         }
                         Some(OtpStackItem::ExitObject(obj)) => {
                             active.remove(&obj);
+                        }
+                        Some(OtpStackItem::MapNode(node)) => {
+                            scan_hamt_node(source, &mut hasher, &mut stack, node)?;
+                        }
+                        Some(OtpStackItem::MapCollisionEntry(entry)) => {
+                            let head = source.map_hash_entry_value(entry.key())?;
+                            let tail = source.map_hash_entry_value(entry.value())?;
+                            if let SemanticValue::Scalar(SemanticScalar::Small(value)) = &head
+                                && (0..=255).contains(&value.value())
+                            {
+                                hasher.mix_alpha_2f32(
+                                    (IHASH_TYPE_STRING | (1 << 8)) as u32,
+                                    value.value() as u32,
+                                );
+                                curr = tail;
+                                break;
+                            }
+                            if is_immediate_value(&head) {
+                                hasher.mix_alpha_2f32(
+                                    IHASH_TYPE_IMMEDIATE as u32,
+                                    IHASH_TYPE_CAR as u32,
+                                );
+                                hasher.mix_beta(otp_immediate_value_word(&head)?);
+                                if !is_cons_value(source, &tail) {
+                                    hasher.mix_alpha(IHASH_TYPE_CDR);
+                                }
+                                curr = tail;
+                                break;
+                            }
+                            let tail_is_cons = is_cons_value(source, &tail);
+                            push_hash_task(&mut stack, OtpStackItem::Value(tail))?;
+                            if !tail_is_cons {
+                                push_hash_task(&mut stack, OtpStackItem::CdrMarker)?;
+                            }
+                            hasher.mix_alpha(IHASH_TYPE_CAR);
+                            curr = head;
+                            break;
                         }
                         Some(OtpStackItem::CdrMarker) => {
                             hasher.mix_beta(IHASH_TYPE_CDR);

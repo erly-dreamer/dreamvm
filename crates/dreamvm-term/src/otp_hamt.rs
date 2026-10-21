@@ -1489,6 +1489,106 @@ pub(crate) struct OtpHamtMap<K, V> {
     len: usize,
 }
 
+/// Borrowed logical OTP map node. Collision ropes stay private and do not
+/// appear as hash-stream nodes.
+enum OtpHamtHashNodeKind<'a, K, V> {
+    HeadBitmap {
+        size: usize,
+        children: &'a [Child<K, V>],
+    },
+    HeadArray16 {
+        size: usize,
+        children: &'a [Child<K, V>],
+    },
+    Bitmap(&'a BitmapNode<K, V>),
+    Collision(&'a CollisionNode<K, V>),
+}
+
+pub(crate) struct OtpHamtHashNode<'a, K, V>(OtpHamtHashNodeKind<'a, K, V>);
+
+impl<K, V> Copy for OtpHamtHashNodeKind<'_, K, V> {}
+
+impl<K, V> Clone for OtpHamtHashNodeKind<'_, K, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, V> Copy for OtpHamtHashNode<'_, K, V> {}
+
+impl<K, V> Clone for OtpHamtHashNode<'_, K, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OtpHamtHashNodeTag {
+    HeadBitmap { size: usize },
+    HeadArray16 { size: usize },
+    Bitmap,
+    Collision { len: usize },
+}
+
+pub(crate) enum OtpHamtHashChild<'a, K, V> {
+    Entry(&'a Entry<K, V>),
+    Node(OtpHamtHashNode<'a, K, V>),
+}
+
+impl<K, V> Copy for OtpHamtHashChild<'_, K, V> {}
+
+impl<K, V> Clone for OtpHamtHashChild<'_, K, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, K, V> OtpHamtHashNode<'a, K, V> {
+    pub(crate) fn tag(self) -> OtpHamtHashNodeTag {
+        match self.0 {
+            OtpHamtHashNodeKind::HeadBitmap { size, .. } => OtpHamtHashNodeTag::HeadBitmap { size },
+            OtpHamtHashNodeKind::HeadArray16 { size, .. } => {
+                OtpHamtHashNodeTag::HeadArray16 { size }
+            }
+            OtpHamtHashNodeKind::Bitmap(_) => OtpHamtHashNodeTag::Bitmap,
+            OtpHamtHashNodeKind::Collision(node) => OtpHamtHashNodeTag::Collision {
+                len: node.entries.len(),
+            },
+        }
+    }
+
+    pub(crate) fn child_count(self) -> usize {
+        match self.0 {
+            OtpHamtHashNodeKind::HeadBitmap { children, .. }
+            | OtpHamtHashNodeKind::HeadArray16 { children, .. } => children.len(),
+            OtpHamtHashNodeKind::Bitmap(node) => node.children.len(),
+            OtpHamtHashNodeKind::Collision(node) => node.entries.len(),
+        }
+    }
+
+    pub(crate) fn child(self, index: usize) -> Option<OtpHamtHashChild<'a, K, V>> {
+        if let OtpHamtHashNodeKind::Collision(node) = self.0 {
+            return node
+                .entries
+                .get(index)
+                .map(|entry| OtpHamtHashChild::Entry(entry));
+        }
+        let children = match self.0 {
+            OtpHamtHashNodeKind::HeadBitmap { children, .. }
+            | OtpHamtHashNodeKind::HeadArray16 { children, .. } => children,
+            OtpHamtHashNodeKind::Bitmap(node) => &node.children,
+            OtpHamtHashNodeKind::Collision(_) => unreachable!(),
+        };
+        children.get(index).map(|child| match child {
+            Child::Entry(entry) => OtpHamtHashChild::Entry(entry),
+            Child::Node(node) => OtpHamtHashChild::Node(Self(OtpHamtHashNodeKind::Bitmap(node))),
+            Child::Collision(node) => {
+                OtpHamtHashChild::Node(Self(OtpHamtHashNodeKind::Collision(node)))
+            }
+        })
+    }
+}
+
 /// Shared-allocation memo for one topology-preserving HAMT rewrite cohort.
 ///
 /// The destination owner supplies one memo for every simultaneously reachable
@@ -1532,6 +1632,21 @@ impl<K, V> Default for OtpHamtMap<K, V> {
 }
 
 impl<K, V> OtpHamtMap<K, V> {
+    /// Borrow the original logical node tree for OTP internal hashing.
+    pub(crate) fn hash_root_node(&self) -> Option<OtpHamtHashNode<'_, K, V>> {
+        self.root.as_deref().map(|head| {
+            OtpHamtHashNode(match head {
+                HeadNode::Bitmap(node) => OtpHamtHashNodeKind::HeadBitmap {
+                    size: self.len,
+                    children: &node.children,
+                },
+                HeadNode::Array16(children) => OtpHamtHashNodeKind::HeadArray16 {
+                    size: self.len,
+                    children,
+                },
+            })
+        })
+    }
     pub(crate) const fn new() -> Self {
         Self { root: None, len: 0 }
     }
