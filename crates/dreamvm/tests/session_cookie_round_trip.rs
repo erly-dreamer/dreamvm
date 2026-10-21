@@ -422,7 +422,6 @@ fn session_cookie_round_trip_returns_200() {
         .recv_timeout(Duration::from_secs(90))
         .unwrap_or_else(|e| {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            drop(drive_handle);
             panic!("the scheduler owner failed to report boot completion within 90s: {e}");
         })
         .unwrap_or_else(|error| panic!("{error}"));
