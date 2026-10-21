@@ -3520,6 +3520,7 @@ pub(super) fn is_immediate_execution_word(word: ExecutionWord) -> bool {
         word.decode(),
         Ok(DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil)
     )
 }

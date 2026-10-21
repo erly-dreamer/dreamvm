@@ -1117,6 +1117,7 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
     }
 
     fn tuple_arity(&self, word: ExecutionWord) -> Result<usize, ()> {
+        if word == ExecutionWord::empty_tuple() { return Ok(0); }
         let (space, start) = self.tuple_coordinate(word)?;
         let header = match self
             .word_at(space, start)?
@@ -2888,6 +2889,7 @@ impl RegionSetRootAdmissionView<'_> {
         match decoded {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
             | DecodedExecutionWord::NonValue => Ok(RegionRootLocus::Immediate),
             DecodedExecutionWord::Direct(reference) => {
@@ -3336,6 +3338,7 @@ enum TermBuildValue {
     Small(i64),
     Atom(Atom),
     Nil,
+    EmptyTuple,
     Node(usize),
 }
 
@@ -8453,6 +8456,7 @@ impl<'owner> LiveB5Source<'owner> {
             }
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
             | DecodedExecutionWord::NonValue => word,
         };
@@ -8531,6 +8535,7 @@ impl<'owner> LiveB5Source<'owner> {
             }
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
             | DecodedExecutionWord::NonValue => Ok(word),
         }
@@ -17995,6 +18000,7 @@ fn fragment_term_word(
         DecodedFragmentStorageWord::Atom(index) => {
             ExecutionWord::atom(index).map_err(|_| FragmentHeapCopyRejection::InvalidReference)
         }
+        DecodedFragmentStorageWord::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
         DecodedFragmentStorageWord::Nil => Ok(ExecutionWord::nil()),
         DecodedFragmentStorageWord::Header(_) => Err(FragmentHeapCopyRejection::NonTermField),
         DecodedFragmentStorageWord::Local(reference) => {
@@ -18696,6 +18702,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
         {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
             | DecodedExecutionWord::NonValue => {}
             DecodedExecutionWord::External(reference) => {
@@ -20138,6 +20145,7 @@ fn seal_region_set_detach_source(
             }
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {
                 return Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
                     TermFamily::Immediate,
@@ -20361,6 +20369,7 @@ fn extend_b5_reachability(
         {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
             | DecodedExecutionWord::NonValue => {}
             DecodedExecutionWord::Direct(reference) => {

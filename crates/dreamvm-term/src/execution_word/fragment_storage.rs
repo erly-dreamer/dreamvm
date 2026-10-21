@@ -241,6 +241,8 @@ pub enum DecodedFragmentStorageWord {
     Atom(u32),
     /// Empty list.
     Nil,
+    /// Canonical zero-word tuple.
+    EmptyTuple,
     /// Reference to an object in the same Fragment backing.
     Local(FragmentReference),
     /// Canonical `object-header-v1` header.
@@ -314,6 +316,10 @@ impl FragmentStorageWord {
         Self::from_bits(ExecutionWord::nil().raw())
     }
 
+    const fn empty_tuple() -> Self {
+        Self::from_bits(ExecutionWord::empty_tuple().raw())
+    }
+
     const fn local(
         kind: FragmentReferenceKind,
         segment: SegmentId,
@@ -339,6 +345,7 @@ impl FragmentStorageWord {
         match word.decode()? {
             DecodedExecutionWord::Small(value) => Self::small(value),
             DecodedExecutionWord::Atom(index) => Self::atom(index),
+            DecodedExecutionWord::EmptyTuple => Ok(Self::empty_tuple()),
             DecodedExecutionWord::Nil => Ok(Self::nil()),
             DecodedExecutionWord::NonValue => {
                 Err(FragmentStorageWordError::InternalNonValueForbidden)
@@ -428,6 +435,8 @@ impl FragmentStorageWord {
             tag if tag == ExecutionPrimaryTag::Special.bits() => {
                 if raw == Self::nil().raw() {
                     Ok(DecodedFragmentStorageWord::Nil)
+                } else if raw == Self::empty_tuple().raw() {
+                    Ok(DecodedFragmentStorageWord::EmptyTuple)
                 } else if raw >> TAG_BITS == SPECIAL_NON_VALUE {
                     Err(FragmentStorageWordError::InternalNonValueForbidden)
                 } else {
@@ -818,6 +827,7 @@ mod tests {
                     decoded,
                     DecodedFragmentStorageWord::Small(_)
                         | DecodedFragmentStorageWord::Atom(_)
+                        | DecodedFragmentStorageWord::EmptyTuple
                         | DecodedFragmentStorageWord::Nil
                         | DecodedFragmentStorageWord::Local(_)
                         | DecodedFragmentStorageWord::Header(_)

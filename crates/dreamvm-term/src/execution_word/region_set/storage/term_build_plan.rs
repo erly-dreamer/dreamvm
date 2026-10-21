@@ -492,6 +492,7 @@ impl TermBuildSemanticSource<'_> {
             Some(TermBuildValue::Atom(atom)) => {
                 Ok(SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str())))
             }
+            Some(TermBuildValue::EmptyTuple) => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
             Some(TermBuildValue::Nil) => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             Some(TermBuildValue::Node(node)) => self.node_value(*node),
             Some(TermBuildValue::ExistingRoot(_)) | None => {
@@ -1562,6 +1563,7 @@ impl PreparedTermBuildPlan {
                 ExecutionWord::atom(resolved.index())
                     .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?
             }
+            TermBuildValue::EmptyTuple => ExecutionWord::empty_tuple(),
             TermBuildValue::Nil => ExecutionWord::nil(),
             TermBuildValue::ExistingRoot(_) | TermBuildValue::Node(_) => return Ok(None),
         };
@@ -2198,6 +2200,7 @@ impl PreparedTermBuildPlan {
                 }
                 TermBuildValue::Small(value) => TermBuildValue::Small(*value),
                 TermBuildValue::Atom(atom) => TermBuildValue::Atom(atom.clone()),
+                TermBuildValue::EmptyTuple => TermBuildValue::EmptyTuple,
                 TermBuildValue::Nil => TermBuildValue::Nil,
             };
             let index = builder.values.len();
@@ -2228,6 +2231,7 @@ impl PreparedTermBuildPlan {
                 TermBuildValue::ExistingRoot(ordinal) => TermBuildValue::ExistingRoot(*ordinal),
                 TermBuildValue::Small(value) => TermBuildValue::Small(*value),
                 TermBuildValue::Atom(atom) => TermBuildValue::Atom(atom.clone()),
+                TermBuildValue::EmptyTuple => TermBuildValue::EmptyTuple,
                 TermBuildValue::Nil => TermBuildValue::Nil,
                 TermBuildValue::Node(ordinal) => TermBuildValue::Node(*ordinal),
             });
@@ -2338,6 +2342,7 @@ impl PreparedTermBuildPlan {
                             .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?;
                         PreparedTermBuildValue::Inline(word)
                     }
+                    TermBuildValue::EmptyTuple => PreparedTermBuildValue::Inline(ExecutionWord::empty_tuple()),
                     TermBuildValue::Nil => PreparedTermBuildValue::Inline(ExecutionWord::nil()),
                     TermBuildValue::Node(node) => PreparedTermBuildValue::Node(*node),
                 };
@@ -2414,6 +2419,7 @@ impl PreparedTermBuildPlan {
                 }
                 _ => continue,
             };
+            if rows.is_empty() { continue; }
             rows.sort_unstable_by_key(|row| match values[row.name] {
                 PreparedTermBuildValue::Inline(word) => (word.raw(), row.original),
                 _ => unreachable!("record field atoms resolve to inline atom words"),

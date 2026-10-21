@@ -241,6 +241,7 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
                 }
                 DecodedFragmentStorageWord::Small(_)
                 | DecodedFragmentStorageWord::Atom(_)
+                | DecodedFragmentStorageWord::EmptyTuple
                 | DecodedFragmentStorageWord::Nil => {}
                 DecodedFragmentStorageWord::Header(_) => {
                     return Err(PersistentMapRejection::InvalidFragmentWord);

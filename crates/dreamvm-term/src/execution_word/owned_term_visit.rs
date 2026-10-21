@@ -781,6 +781,7 @@ fn node_from_word<VisitorError>(
                 .clone();
             Ok(PortableNode::Inline(PortableImmediate::atom(atom)))
         }
+        DecodedFragmentStorageWord::EmptyTuple => Ok(PortableNode::Inline(PortableImmediate::empty_tuple())),
         DecodedFragmentStorageWord::Nil => Ok(PortableNode::Inline(PortableImmediate::nil())),
         DecodedFragmentStorageWord::Local(reference) => {
             let resolved = backing.resolve_reference(reference).map_err(projection)?;

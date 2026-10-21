@@ -923,6 +923,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => Ok(1),
             DecodedExecutionWord::NonValue => {
                 Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
@@ -3224,6 +3225,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             }
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => return Ok(None),
         };
 
@@ -3869,6 +3871,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 {
                     DecodedExecutionWord::Small(_)
                     | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::EmptyTuple
                     | DecodedExecutionWord::Nil => {}
                     DecodedExecutionWord::NonValue => {
                         return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);

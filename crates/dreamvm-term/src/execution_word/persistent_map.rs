@@ -70,6 +70,7 @@ impl std::error::Error for PortableImmediateRejection {}
 enum PortableImmediateRepr {
     Small(i64),
     Atom(Atom),
+    EmptyTuple,
     Nil,
 }
 
@@ -77,7 +78,7 @@ enum PortableImmediateRepr {
 ///
 /// Small integers are limited to the canonical signed 60-bit execution-word
 /// range. Atoms retain their canonical `erly-symbols` identity rather than a
-/// VM-local packed registry index. Nil is the only special value. Boxed terms,
+/// VM-local packed registry index. Empty tuples and nil are canonical leaves. Boxed terms,
 /// compounds, and the interpreter non-value have no constructor.
 #[doc(hidden)]
 #[derive(Clone, PartialEq, Eq)]
@@ -108,6 +109,14 @@ impl PortableImmediate {
         }
     }
 
+    /// Construct the canonical zero-word empty tuple.
+    #[must_use]
+    pub const fn empty_tuple() -> Self { Self { repr: PortableImmediateRepr::EmptyTuple } }
+
+    /// Whether this is the canonical empty tuple.
+    #[must_use]
+    pub const fn is_empty_tuple(&self) -> bool { matches!(self.repr, PortableImmediateRepr::EmptyTuple) }
+
     /// Construct the canonical nil root.
     #[must_use]
     pub const fn nil() -> Self {
@@ -121,7 +130,7 @@ impl PortableImmediate {
     pub const fn as_small(&self) -> Option<i64> {
         match self.repr {
             PortableImmediateRepr::Small(value) => Some(value),
-            PortableImmediateRepr::Atom(_) | PortableImmediateRepr::Nil => None,
+            PortableImmediateRepr::Atom(_) | PortableImmediateRepr::Nil | PortableImmediateRepr::EmptyTuple => None,
         }
     }
 
@@ -130,7 +139,7 @@ impl PortableImmediate {
     pub const fn as_atom(&self) -> Option<&Atom> {
         match &self.repr {
             PortableImmediateRepr::Atom(atom) => Some(atom),
-            PortableImmediateRepr::Small(_) | PortableImmediateRepr::Nil => None,
+            PortableImmediateRepr::Small(_) | PortableImmediateRepr::Nil | PortableImmediateRepr::EmptyTuple => None,
         }
     }
 
@@ -152,6 +161,7 @@ impl fmt::Debug for PortableImmediate {
                 .debug_tuple("PortableImmediate::Atom")
                 .field(atom)
                 .finish(),
+            PortableImmediateRepr::EmptyTuple => formatter.write_str("PortableImmediate::EmptyTuple"),
             PortableImmediateRepr::Nil => formatter.write_str("PortableImmediate::Nil"),
         }
     }

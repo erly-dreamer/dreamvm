@@ -44,6 +44,7 @@ impl RegionSetOwner {
         match decoded {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
             | DecodedExecutionWord::NonValue => Ok(RegionRootLocus::Immediate),
             DecodedExecutionWord::Direct(reference) => {
@@ -184,6 +185,7 @@ impl RegionSetOwner {
             DecodedExecutionWord::NonValue => Err(RegionSetTermRefRejection::NonValue),
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {
                 let source =
                     geometry.and_then(|geometry| LiveB5Source::from_geometry(self, geometry).ok());
@@ -316,6 +318,7 @@ impl RegionSetOwner {
             }
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {}
         }
         Ok(read(RegionSetTermRef {
@@ -408,6 +411,7 @@ impl RegionSetOwner {
                 }
                 DecodedExecutionWord::Small(_)
                 | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::EmptyTuple
                 | DecodedExecutionWord::Nil => {}
             }
         }
@@ -628,6 +632,7 @@ impl RegionSetOwner {
         {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => Ok(()),
             DecodedExecutionWord::NonValue => {
                 Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
@@ -688,6 +693,7 @@ impl RegionSetOwner {
         match decoded {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => return Ok(false),
             DecodedExecutionWord::NonValue => {
                 return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
@@ -738,6 +744,7 @@ impl RegionSetOwner {
         {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {}
             DecodedExecutionWord::NonValue => {
                 return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
@@ -780,6 +787,7 @@ impl RegionSetOwner {
             match decoded {
                 DecodedExecutionWord::Small(_)
                 | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::EmptyTuple
                 | DecodedExecutionWord::Nil => Ok(()),
                 DecodedExecutionWord::NonValue => {
                     Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
@@ -850,6 +858,7 @@ impl RegionSetOwner {
             match decoded {
                 DecodedExecutionWord::Small(_)
                 | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::EmptyTuple
                 | DecodedExecutionWord::Nil => Ok(()),
                 DecodedExecutionWord::NonValue => {
                     Err(RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)
@@ -1139,6 +1148,7 @@ impl RegionSetOwner {
         match decoded {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {}
             DecodedExecutionWord::NonValue => return Err(RegionSetTermRefRejection::NonValue),
             DecodedExecutionWord::Direct(reference) => {

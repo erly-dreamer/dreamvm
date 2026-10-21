@@ -1631,6 +1631,7 @@ pub(super) enum SemanticScalar<'source> {
     CanonicalIdentity(SemanticCanonicalIdentity),
     Resource(SemanticResourceIdentity<'source>),
     Binary(SemanticBinary<'source>),
+    EmptyTuple,
     Nil,
 }
 
@@ -1684,7 +1685,7 @@ pub(super) fn semantic_scalar_flat_copy_words(
         }
     };
     Ok(match scalar {
-        SemanticScalar::Small(_) | SemanticScalar::Atom(_) | SemanticScalar::Nil => 0,
+        SemanticScalar::Small(_) | SemanticScalar::Atom(_) | SemanticScalar::EmptyTuple | SemanticScalar::Nil => 0,
         SemanticScalar::BigInt(value) => u64::try_from(value.limb_count())
             .ok()
             .and_then(|words| words.checked_add(1))
@@ -2491,6 +2492,8 @@ fn immediate_value<Object>(immediate: &PortableImmediate) -> SemanticValue<'_, O
         ))
     } else if let Some(atom) = immediate.as_atom() {
         SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str()))
+    } else if immediate.is_empty_tuple() {
+        SemanticValue::Scalar(SemanticScalar::EmptyTuple)
     } else {
         debug_assert!(immediate.is_nil());
         SemanticValue::Scalar(SemanticScalar::Nil)
@@ -2871,6 +2874,7 @@ impl CanonicalFragmentMapSchedule {
                         }
                         DecodedFragmentStorageWord::Small(_)
                         | DecodedFragmentStorageWord::Atom(_)
+                        | DecodedFragmentStorageWord::EmptyTuple
                         | DecodedFragmentStorageWord::Nil => {}
                         DecodedFragmentStorageWord::Header(_) => {
                             return Err(PersistentMapRejection::InvalidFragmentWord);
@@ -3446,6 +3450,7 @@ where
             DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
                 .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
+            DecodedFragmentStorageWord::EmptyTuple => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
             DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             DecodedFragmentStorageWord::Local(reference) => self.object_value(
                 self.owner
@@ -4117,6 +4122,7 @@ impl<'source> PreparedSemanticSource<'source> {
             DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
                 .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
+            DecodedFragmentStorageWord::EmptyTuple => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
             DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             DecodedFragmentStorageWord::Local(reference) => self.fragment_object_value(
                 owner,
@@ -4774,6 +4780,7 @@ impl<'root> PersistentRootSemanticSource<'root> {
             DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
                 .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
+            DecodedFragmentStorageWord::EmptyTuple => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
             DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             DecodedFragmentStorageWord::Local(reference) => {
                 self.fragment_value(backing.resolve_reference(reference)?)
@@ -4859,6 +4866,7 @@ fn scalar_equal(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> bool {
         (SemanticScalar::Binary(left), SemanticScalar::Binary(right)) => {
             compare_binary_bits(*left, *right) == Ordering::Equal
         }
+        (SemanticScalar::EmptyTuple, SemanticScalar::EmptyTuple) => true,
         (SemanticScalar::Nil, SemanticScalar::Nil) => true,
         _ => false,
     }
@@ -5207,6 +5215,10 @@ pub(super) fn hash_scalar(
                     .checked_add(u64::from(width))
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
             }
+        }
+        SemanticScalar::EmptyTuple => {
+            5_u8.hash(&mut hasher);
+            0_usize.hash(&mut hasher);
         }
         SemanticScalar::Nil => 4_u8.hash(&mut hasher),
     }
@@ -5707,6 +5719,7 @@ pub(in crate::execution_word) fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
         SemanticScalar::ExternalIdentity(identity) => identity_rank(identity.kind()),
         SemanticScalar::CanonicalIdentity(identity) => identity.rank(),
         SemanticScalar::Resource(_) => 3,
+        SemanticScalar::EmptyTuple => 7,
         SemanticScalar::Nil => 10,
         SemanticScalar::Binary(_) => 12,
     }
@@ -5808,6 +5821,7 @@ pub(in crate::execution_word) fn compare_scalars(
         (SemanticScalar::Binary(left), SemanticScalar::Binary(right)) => {
             compare_binary_bits(*left, *right)
         }
+        (SemanticScalar::EmptyTuple, SemanticScalar::EmptyTuple) => Ordering::Equal,
         (SemanticScalar::Nil, SemanticScalar::Nil) => Ordering::Equal,
         _ => Ordering::Equal,
     }
@@ -16458,6 +16472,7 @@ fn build_unreported_canonical_fragment_map_schedule(
                     }
                     DecodedFragmentStorageWord::Small(_)
                     | DecodedFragmentStorageWord::Atom(_)
+                    | DecodedFragmentStorageWord::EmptyTuple
                     | DecodedFragmentStorageWord::Nil => {}
                     DecodedFragmentStorageWord::Header(_) => {
                         return Err(PersistentMapRejection::InvalidFragmentWord);

@@ -1772,6 +1772,7 @@ impl RegionSetOwner {
                     .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                 DecodedExecutionWord::Small(_)
                 | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::EmptyTuple
                 | DecodedExecutionWord::Nil
                 | DecodedExecutionWord::NonValue => {}
             }

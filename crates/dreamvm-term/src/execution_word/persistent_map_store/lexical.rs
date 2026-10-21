@@ -1229,6 +1229,7 @@ pub(in crate::execution_word) fn socket_persistent_field_with_plan<'root>(
                 DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
                     .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
                     .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
+                DecodedFragmentStorageWord::EmptyTuple => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
                 DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
                 DecodedFragmentStorageWord::Local(reference) => {
                     socket_persistent_fragment_value(root, backing.resolve_reference(reference)?)

@@ -117,6 +117,7 @@ fn ordinal(
     {
         DecodedExecutionWord::Small(_)
         | DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::EmptyTuple
         | DecodedExecutionWord::Nil => return Ok(None),
         DecodedExecutionWord::NonValue => {
             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);

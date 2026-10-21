@@ -5667,6 +5667,7 @@ fn fragment_heap_copy_result_grows_collects_and_closes() {
             }
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {}
             DecodedExecutionWord::NonValue => panic!("a copied root cannot be nonvalue"),
         }

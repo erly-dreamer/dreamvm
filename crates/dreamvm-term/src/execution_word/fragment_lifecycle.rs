@@ -4222,6 +4222,11 @@ impl OwnedTerm {
         }
     }
 
+    /// Retain the canonical zero-word empty tuple.
+    pub fn portable_empty_tuple() -> Self {
+        Self { storage: OwnedTermStorage::Inline(PortableImmediate::empty_tuple()) }
+    }
+
     /// Retain canonical nil.
     pub fn portable_nil() -> Self {
         Self {

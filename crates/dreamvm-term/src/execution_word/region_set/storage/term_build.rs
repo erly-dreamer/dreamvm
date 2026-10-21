@@ -1502,6 +1502,9 @@ impl<'build> TermBuilder<'build> {
         values: BuildVec<usize>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let field_count = values.len();
+        if field_count == 0 {
+            return self.push_value(TermBuildValue::EmptyTuple);
+        }
         let values = finish_exact_build_box(values, field_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes

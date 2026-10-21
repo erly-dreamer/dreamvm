@@ -119,6 +119,7 @@ fn traverse(
                 {
                     DecodedExecutionWord::Small(_)
                     | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::EmptyTuple
                     | DecodedExecutionWord::Nil
                     | DecodedExecutionWord::NonValue => continue,
                     DecodedExecutionWord::Direct(reference) => {
@@ -516,6 +517,7 @@ fn traverse(
                                 }
                                 DecodedFragmentStorageWord::Small(_)
                                 | DecodedFragmentStorageWord::Atom(_)
+                                | DecodedFragmentStorageWord::EmptyTuple
                                 | DecodedFragmentStorageWord::Nil => {}
                                 DecodedFragmentStorageWord::Header(_) => {
                                     return Err(
@@ -550,6 +552,7 @@ fn traverse(
                                 }
                                 DecodedFragmentStorageWord::Small(_)
                                 | DecodedFragmentStorageWord::Atom(_)
+                                | DecodedFragmentStorageWord::EmptyTuple
                                 | DecodedFragmentStorageWord::Nil => {}
                                 DecodedFragmentStorageWord::Header(_) => {
                                     return Err(

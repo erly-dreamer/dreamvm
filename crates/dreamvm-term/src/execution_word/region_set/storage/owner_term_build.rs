@@ -817,6 +817,7 @@ impl RegionSetOwner {
                 Ok(
                     DecodedExecutionWord::Small(_)
                     | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::EmptyTuple
                     | DecodedExecutionWord::Nil,
                 ) => heads.push(head),
                 Ok(DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)) => break,
@@ -2032,6 +2033,7 @@ impl RegionSetOwner {
                     value,
                     TermBuildValue::ExistingRoot(0)
                         | TermBuildValue::Small(_)
+                        | TermBuildValue::EmptyTuple
                         | TermBuildValue::Nil
                         | TermBuildValue::Node(0)
                 )
@@ -2090,6 +2092,7 @@ impl RegionSetOwner {
                 Some(TermBuildValue::Small(value)) => self
                     .small_word(*value)
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                Some(TermBuildValue::EmptyTuple) => ExecutionWord::empty_tuple(),
                 Some(TermBuildValue::Nil) => ExecutionWord::nil(),
                 Some(TermBuildValue::Node(0)) => context_word,
                 _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),

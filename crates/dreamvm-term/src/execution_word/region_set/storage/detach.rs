@@ -296,6 +296,7 @@ pub(super) fn encode_detached_execution_word(
     {
         DecodedExecutionWord::Small(_)
         | DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::EmptyTuple
         | DecodedExecutionWord::Nil
         | DecodedExecutionWord::NonValue => FragmentStorageWord::from_region_set_immediate(word)
             .map_err(RegionSetFragmentDetachRejection::Word),
@@ -568,6 +569,7 @@ pub(super) fn refresh_detach_traversal_after_collection(
             }
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
             | DecodedExecutionWord::NonValue => {
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
@@ -617,6 +619,7 @@ fn persistent_root_from_detach_word(
                 PersistentRoot::inline(PortableImmediate::atom(entry.atom_index().atom().clone()))
             })
             .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
+        DecodedExecutionWord::EmptyTuple => Ok(PersistentRoot::inline(PortableImmediate::empty_tuple())),
         DecodedExecutionWord::Nil => Ok(PersistentRoot::inline(PortableImmediate::nil())),
         DecodedExecutionWord::NonValue => {
             Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)

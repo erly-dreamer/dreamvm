@@ -138,6 +138,7 @@ fn push_module_literal_local_children(
             ),
             DecodedFragmentStorageWord::Small(_)
             | DecodedFragmentStorageWord::Atom(_)
+            | DecodedFragmentStorageWord::EmptyTuple
             | DecodedFragmentStorageWord::Nil => {}
             DecodedFragmentStorageWord::Header(_) => {
                 return Err(FragmentHeapCopyRejection::NonTermField);
@@ -170,6 +171,7 @@ fn module_literal_persistent_root(
                 atom.atom_index().atom().clone(),
             )))
         }
+        DecodedFragmentStorageWord::EmptyTuple => Ok(PersistentRoot::inline(PortableImmediate::empty_tuple())),
         DecodedFragmentStorageWord::Nil => Ok(PersistentRoot::inline(PortableImmediate::nil())),
         DecodedFragmentStorageWord::Local(reference) => {
             let child = source
@@ -3029,6 +3031,7 @@ impl FragmentCopyPlan {
                     }
                     DecodedFragmentStorageWord::Small(_)
                     | DecodedFragmentStorageWord::Atom(_)
+                    | DecodedFragmentStorageWord::EmptyTuple
                     | DecodedFragmentStorageWord::Nil => {}
                     DecodedFragmentStorageWord::Header(_) => {
                         return Err(FragmentHeapCopyRejection::NonTermField);
@@ -3073,6 +3076,7 @@ impl FragmentCopyPlan {
                     }
                     DecodedFragmentStorageWord::Small(_)
                     | DecodedFragmentStorageWord::Atom(_)
+                    | DecodedFragmentStorageWord::EmptyTuple
                     | DecodedFragmentStorageWord::Nil => {}
                     DecodedFragmentStorageWord::Header(_) => {
                         return Err(FragmentHeapCopyRejection::NonTermField);
@@ -3513,6 +3517,7 @@ impl FragmentCopyPlan {
             DecodedFragmentStorageWord::Header(_) => Err(FragmentHeapCopyRejection::NonTermField),
             DecodedFragmentStorageWord::Small(_)
             | DecodedFragmentStorageWord::Atom(_)
+            | DecodedFragmentStorageWord::EmptyTuple
             | DecodedFragmentStorageWord::Nil => Ok(None),
         }
     }

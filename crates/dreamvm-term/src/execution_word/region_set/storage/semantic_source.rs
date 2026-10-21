@@ -92,6 +92,7 @@ pub(super) fn qualified_immediate_term_class(
     let Ok(
         decoded @ (DecodedExecutionWord::Small(_)
         | DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::EmptyTuple
         | DecodedExecutionWord::Nil
         | DecodedExecutionWord::NonValue),
     ) = word.decode()
@@ -115,6 +116,7 @@ pub(super) fn qualified_decoded_immediate_term_class(
         decoded,
         DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
             | DecodedExecutionWord::NonValue
     ) {
@@ -371,6 +373,7 @@ impl<'source> LiveRegionSemanticSource<'source> {
                     .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?
                     .name(),
             ))),
+            DecodedExecutionWord::EmptyTuple => Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple)),
             DecodedExecutionWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
             DecodedExecutionWord::NonValue => Err(PersistentMapRejection::InvalidFragmentWord),
             DecodedExecutionWord::Direct(reference) => {

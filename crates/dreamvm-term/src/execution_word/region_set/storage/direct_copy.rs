@@ -83,6 +83,7 @@ fn graph_value(
     let value = match word.decode().map_err(|_| invalid())? {
         DecodedExecutionWord::Small(_)
         | DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::EmptyTuple
         | DecodedExecutionWord::Nil => PreparedTermBuildValue::Inline(word),
         DecodedExecutionWord::NonValue => return Err(invalid()),
         DecodedExecutionWord::Direct(reference) => {
@@ -210,6 +211,7 @@ fn expand_message_graph(
         let node = match word.decode().map_err(|_| invalid())? {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {
                 values[slot] = PreparedTermBuildValue::Inline(word);
                 continue;
@@ -483,6 +485,7 @@ impl RegionSetOwner {
                         field.decode(),
                         Ok(DecodedExecutionWord::Small(_)
                             | DecodedExecutionWord::Atom(_)
+                            | DecodedExecutionWord::EmptyTuple
                             | DecodedExecutionWord::Nil)
                     ) {
                         scalar = false;

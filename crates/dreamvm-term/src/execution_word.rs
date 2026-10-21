@@ -267,6 +267,7 @@ pub(super) const BINARY_WINDOW_ACTIVE_WRITABLE: u64 = 0x4249_4e41_5259_0004;
 
 const SPECIAL_NIL: u64 = 0;
 const SPECIAL_NON_VALUE: u64 = 1;
+const SPECIAL_EMPTY_TUPLE: u64 = 2;
 
 const ATOM_INDEX_BITS: u32 = 24;
 const MAX_ATOM_INDEX: u32 = (1_u32 << ATOM_INDEX_BITS) - 1;
@@ -471,6 +472,8 @@ pub enum DecodedExecutionWord {
     External(ExternalReference),
     /// Empty list.
     Nil,
+    /// Canonical zero-word tuple.
+    EmptyTuple,
     /// Interpreter-private non-value sentinel.
     NonValue,
 }
@@ -533,6 +536,11 @@ impl ExecutionWord {
     #[must_use]
     const fn nil() -> Self {
         Self::from_bits((SPECIAL_NIL << TAG_BITS) | ExecutionPrimaryTag::Special.bits())
+    }
+
+    /// Encode the canonical zero-word tuple.
+    const fn empty_tuple() -> Self {
+        Self::from_bits((SPECIAL_EMPTY_TUPLE << TAG_BITS) | ExecutionPrimaryTag::Special.bits())
     }
 
     /// Encode the interpreter-private non-value sentinel.
@@ -651,7 +659,7 @@ impl ExecutionWord {
                 self.raw >> TAG_BITS <= MAX_ATOM_INDEX as u64
             }
             tag if tag == ExecutionPrimaryTag::Special.bits() => {
-                self.raw == SelfWord::NIL || self.raw == SelfWord::NON_VALUE
+                self.raw == SelfWord::NIL || self.raw == SelfWord::NON_VALUE || self.raw == SelfWord::EMPTY_TUPLE
             }
             _ => false,
         }
@@ -934,6 +942,7 @@ fn decode_execution_word(raw: u64) -> Result<DecodedExecutionWord, ExecutionWord
         tag if tag == ExecutionPrimaryTag::Special.bits() => match raw {
             value if value == SelfWord::NIL => Ok(DecodedExecutionWord::Nil),
             value if value == SelfWord::NON_VALUE => Ok(DecodedExecutionWord::NonValue),
+            value if value == SelfWord::EMPTY_TUPLE => Ok(DecodedExecutionWord::EmptyTuple),
             _ => Err(ExecutionWordError::UnknownSpecial(raw >> TAG_BITS)),
         },
         tag if tag == ExecutionPrimaryTag::HeapControl.bits() => {
@@ -948,6 +957,7 @@ struct SelfWord;
 impl SelfWord {
     const NIL: u64 = ExecutionWord::nil().raw();
     const NON_VALUE: u64 = ExecutionWord::non_value().raw();
+    const EMPTY_TUPLE: u64 = ExecutionWord::empty_tuple().raw();
 }
 
 /// Exact `object-header-v1` kind for one flat object.
