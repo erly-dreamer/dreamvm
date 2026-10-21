@@ -1517,8 +1517,14 @@ generated native statepoint must provide its own execution boundary.
 
 Each VM owns a `CodeLoadEpoch`. Export-call caches compare the epoch and table
 snapshot before reuse. Writers publish the new table before bumping the epoch;
-readers use the matching acquire ordering. Code deletion and purge also consult
-live frames across processes before removing an old generation.
+readers use the matching acquire ordering. Interpreted-module breakpoint
+publication uses that same callable-policy authority. Install and clear update
+the installed VM's registry and fast count, then advance its original epoch
+while holding the registry write lock. Native entry checks for active
+breakpoints after its epoch snapshot; later policy changes invalidate prepared
+machine calls through their existing guards. Independent VMs retain independent
+registries and epochs. Code deletion and purge also consult live frames across
+processes before removing an old generation.
 
 ### Callable-generation execution leases
 
