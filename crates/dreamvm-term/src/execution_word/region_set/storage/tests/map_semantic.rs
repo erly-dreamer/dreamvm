@@ -6885,83 +6885,159 @@ fn hybrid_detach_selects_each_inventoried_head_when_base_versions_share_overlay(
     owner.close();
 }
 
-fn run_fragment_head_memo_case(heads: usize, shared: bool, nested: bool, repetitions: usize, refuse_first: bool) -> (u64, usize) {
+fn run_fragment_head_memo_case(
+    heads: usize,
+    shared: bool,
+    nested: bool,
+    repetitions: usize,
+    refuse_first: bool,
+) -> (u64, usize) {
     assert!(heads > 0 && repetitions > 0);
     let domain = Domain::new();
-    let child = Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(
-        domain.vm.clone(), vec![(persistent_small(7), persistent_small(70))],
-    ).unwrap());
+    let child = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![(persistent_small(7), persistent_small(70))],
+        )
+        .unwrap(),
+    );
     let mut sender = if nested {
-        let hash = child.map_update_hash_for_test(&PersistentRoot::from_nested_store_edge(
-            PersistentNestedStoreEdge::from_shared(Arc::clone(&child)),
-        )).unwrap();
+        let hash = child
+            .map_update_hash_for_test(&PersistentRoot::from_nested_store_edge(
+                PersistentNestedStoreEdge::from_shared(Arc::clone(&child)),
+            ))
+            .unwrap();
         let empty = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
-        let mut hamts = (0..heads).map(|index| hamt_descriptor_for_store(&child, heads + index)).collect::<Vec<_>>();
-        hamts.extend((0..heads).map(|index| hybrid_hamt_descriptor_for_store_origin_hash(
-            Arc::clone(&empty), heads * 2 + index, index + 1, hash,
-        )));
-        RegionSetOwner::build(&domain.lease, FreshB5Input {
-            young: FreshDirectInput::empty(), old: FreshDirectInput::empty(),
-            resident_descriptors: (0..heads).map(|index| Some(ResidentDescriptorInput::MapOrigin(
-                ResidentMapOriginDescriptor::new([external_word(heads + index + 1); 2]),
-            ))).collect::<Vec<_>>().into_boxed_slice(),
-            hamt_descriptors: hamts.into_boxed_slice(), descriptor_capacity: heads * 3,
-        }).unwrap()
+        let mut hamts = (0..heads)
+            .map(|index| hamt_descriptor_for_store(&child, heads + index))
+            .collect::<Vec<_>>();
+        hamts.extend((0..heads).map(|index| {
+            hybrid_hamt_descriptor_for_store_origin_hash(
+                Arc::clone(&empty),
+                heads * 2 + index,
+                u32::try_from(index + 1).unwrap(),
+                hash,
+            )
+        }));
+        RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: (0..heads)
+                    .map(|index| {
+                        Some(ResidentDescriptorInput::MapOrigin(
+                            ResidentMapOriginDescriptor::new([external_word(u32::try_from(heads + index + 1).unwrap()); 2]),
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                hamt_descriptors: hamts.into_boxed_slice(),
+                descriptor_capacity: heads * 3,
+            },
+        )
+        .unwrap()
     } else {
         RegionSetOwner::build(&domain.lease, hamt_only_input(&child, heads, heads)).unwrap()
     };
-    let roots = (0..heads).flat_map(|index| {
-        let index = if shared { 0 } else { index };
-        if nested {
-            [external_word(heads * 2 + index + 1), external_word(heads + index + 1)]
-        } else { [external_word(index + 1); 2] }
-    }).collect::<Vec<_>>();
+    let roots = (0..heads)
+        .flat_map(|index| {
+            let index = if shared { 0 } else { index };
+            if nested {
+                [
+                    external_word(u32::try_from(heads * 2 + index + 1).unwrap()),
+                    external_word(u32::try_from(heads + index + 1).unwrap()),
+                ]
+            } else {
+                [external_word(u32::try_from(index + 1).unwrap()); 2]
+            }
+        })
+        .collect::<Vec<_>>();
     let mut digest = 0u64;
     let before = test_lifecycle();
     for repetition in 0..repetitions {
-        let mut session = sender.start_fragment_root_batch_detach(&domain.lease, roots.clone()).unwrap();
+        let mut session = sender
+            .start_fragment_root_batch_detach(&domain.lease, roots.clone())
+            .unwrap();
         finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
-        let detached = sender.finish_fragment_root_batch_detach(&domain.lease, session).unwrap();
+        let detached = sender
+            .finish_fragment_root_batch_detach(&domain.lease, session)
+            .unwrap();
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let detached = if refuse_first && repetition == 0 {
             let receiver_before = owner_projection_state(&receiver);
             let sender_before = owner_projection_state(&sender);
-            let failure = receiver.install_fragment_root_batch_with_fault(
-                &domain.lease, Box::new([]), detached.fragment, roots.len(),
-                RegionSetFragmentInstallVHeapBase::default(), FragmentHeapCopyFaultPoint::AfterPlanning,
-            ).unwrap_err();
+            let failure = receiver
+                .install_fragment_root_batch_with_fault(
+                    &domain.lease,
+                    Box::new([]),
+                    detached.fragment,
+                    roots.len(),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    FragmentHeapCopyFaultPoint::AfterPlanning,
+                )
+                .unwrap_err();
             assert!(!failure.retirement_incident);
             assert_eq!(owner_projection_state(&receiver), receiver_before);
             assert_eq!(owner_projection_state(&sender), sender_before);
-            let mut retry = sender.start_fragment_root_batch_detach(&domain.lease, roots.clone()).unwrap();
+            let mut retry = sender
+                .start_fragment_root_batch_detach(&domain.lease, roots.clone())
+                .unwrap();
             finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut retry);
-            sender.finish_fragment_root_batch_detach(&domain.lease, retry).unwrap()
-        } else { detached };
-        let installed = receiver.install_fragment_root_batch(
-            &domain.lease, Box::new([]), detached.fragment, roots.len(),
-            RegionSetFragmentInstallVHeapBase::default(),
-        ).unwrap();
+            sender
+                .finish_fragment_root_batch_detach(&domain.lease, retry)
+                .unwrap()
+        } else {
+            detached
+        };
+        let installed = receiver
+            .install_fragment_root_batch(
+                &domain.lease,
+                Box::new([]),
+                detached.fragment,
+                roots.len(),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
         let mut seen = std::collections::HashSet::new();
         for pair in installed.exported_roots.chunks_exact(2) {
             let child_word = pair[1];
             if nested {
-                let ResidentDescriptorView::FlatMap(parent) = receiver.project_descriptor(
-                    root_descriptor_reference(&receiver, pair[0]),
-                ).unwrap() else { panic!("the copied parent is FlatMap"); };
+                let ResidentDescriptorView::FlatMap(parent) = receiver
+                    .project_descriptor(root_descriptor_reference(&receiver, pair[0]))
+                    .unwrap()
+                else {
+                    panic!("the copied parent is FlatMap");
+                };
                 assert_eq!(parent.children.slots.as_ref(), [child_word; 2]);
-            } else { assert_eq!(pair[0], child_word); }
-            if !shared { assert!(seen.insert(child_word), "independent heads stay distinct"); }
-            else { assert_eq!(child_word, installed.exported_roots[1]); }
-            let ResidentDescriptorView::FlatMap(map) = receiver.project_descriptor(
-                root_descriptor_reference(&receiver, child_word),
-            ).unwrap() else { panic!("the copied child is FlatMap"); };
-            assert_eq!(map.children.slots.as_ref(), [ExecutionWord::small(7).unwrap(), ExecutionWord::small(70).unwrap()]);
+            } else {
+                assert_eq!(pair[0], child_word);
+            }
+            if !shared {
+                assert!(seen.insert(child_word.raw()), "independent heads stay distinct");
+            } else {
+                assert_eq!(child_word, installed.exported_roots[1]);
+            }
+            let ResidentDescriptorView::FlatMap(map) = receiver
+                .project_descriptor(root_descriptor_reference(&receiver, child_word))
+                .unwrap()
+            else {
+                panic!("the copied child is FlatMap");
+            };
+            assert_eq!(
+                map.children.slots.as_ref(),
+                [
+                    ExecutionWord::small(7).unwrap(),
+                    ExecutionWord::small(70).unwrap()
+                ]
+            );
             digest = digest.wrapping_add(77);
         }
         receiver.close();
     }
     sender.close();
-    let comparisons = test_lifecycle().fragment_nested_memo_comparisons - before.fragment_nested_memo_comparisons;
+    let comparisons =
+        test_lifecycle().fragment_nested_memo_comparisons - before.fragment_nested_memo_comparisons;
     assert_eq!(digest, 77 * heads as u64 * repetitions as u64);
     (digest, comparisons)
 }
@@ -6973,15 +7049,28 @@ fn fragment_head_memo_preserves_independent_and_repeated_heads() {
             for nested in [false, true] {
                 let (_, comparisons) = run_fragment_head_memo_case(heads, shared, nested, 1, false);
                 #[cfg(feature = "test-observability")]
-                eprintln!("head_memo_work heads={heads} shared={shared} nested={nested} comparisons={comparisons}");
-                #[cfg(all(not(feature = "fragment-head-memo-index"), feature = "test-observability"))]
+                eprintln!(
+                    "head_memo_work heads={heads} shared={shared} nested={nested} comparisons={comparisons}"
+                );
+                #[cfg(all(
+                    not(feature = "fragment-head-memo-index"),
+                    feature = "test-observability"
+                ))]
                 if !shared && heads >= 32 {
-                    assert!(comparisons >= heads * (heads - 1) / 2,
-                        "the linear control exposes repeated misses across independent heads");
+                    assert!(
+                        comparisons >= heads * (heads - 1) / 2,
+                        "the linear control exposes repeated misses across independent heads"
+                    );
                 }
                 #[cfg(all(feature = "fragment-head-memo-index", feature = "test-observability"))]
-                assert!(comparisons <= heads * 32, "actual memo key comparisons stay linear: {heads}/{comparisons}");
-                #[cfg(not(all(feature = "fragment-head-memo-index", feature = "test-observability")))]
+                assert!(
+                    comparisons <= heads * 32,
+                    "actual memo key comparisons stay linear: {heads}/{comparisons}"
+                );
+                #[cfg(not(all(
+                    feature = "fragment-head-memo-index",
+                    feature = "test-observability"
+                )))]
                 let _ = comparisons;
             }
         }
@@ -6990,14 +7079,39 @@ fn fragment_head_memo_preserves_independent_and_repeated_heads() {
 
 fn run_fragment_head_memo_bindings(heads: usize, repetitions: usize) -> u64 {
     let domain = Domain::new();
-    let child = Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(
-        domain.vm.clone(), vec![(persistent_small(7), persistent_small(70))],
-    ).unwrap());
-    let outer = Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), vec![(
-        persistent_small(1), PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(child)),
-    )]).unwrap());
-    let fragment = seal_nested_store_owned_fragment(&domain.lease, &PersistentNestedStoreEdge::from_shared(outer)).unwrap().0.into_shared().unwrap();
-    let root = fragment.publish_roots().unwrap().into_roots().pop().unwrap();
+    let child = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![(persistent_small(7), persistent_small(70))],
+        )
+        .unwrap(),
+    );
+    let outer = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![(
+                persistent_small(1),
+                PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(
+                    child,
+                )),
+            )],
+        )
+        .unwrap(),
+    );
+    let fragment = seal_nested_store_owned_fragment(
+        &domain.lease,
+        &PersistentNestedStoreEdge::from_shared(outer),
+    )
+    .unwrap()
+    .0
+    .into_shared()
+    .unwrap();
+    let root = fragment
+        .publish_roots()
+        .unwrap()
+        .into_roots()
+        .pop()
+        .unwrap();
     let mut digest = 0;
     for _ in 0..repetitions {
         let mut values = Vec::new();
@@ -7011,25 +7125,50 @@ fn run_fragment_head_memo_bindings(heads: usize, repetitions: usize) -> u64 {
         let unbound = PersistentRoot::from_owned_semantic_fragment(root.clone());
         values.push(unbound.clone().into_persistent_term_owned().ok().unwrap());
         values.push(unbound.into_persistent_term_owned().ok().unwrap());
-        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(values,
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            values,
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-        ).unwrap();
+        )
+        .unwrap();
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let installed = receiver.install_prepared_same_vm_owned_term_import_batch(
-            &domain.lease, Box::new([]), prepared, RegionSetFragmentInstallVHeapBase::default(),
-        ).unwrap();
+        let installed = receiver
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
         let mut children = std::collections::HashSet::new();
         for pair in installed.exported_roots.chunks_exact(2) {
-            assert_eq!(pair[0], pair[1], "one retained binding reuses its original source");
-            let ResidentDescriptorView::FlatMap(parent) = receiver.project_descriptor(
-                root_descriptor_reference(&receiver, pair[0]),
-            ).unwrap() else { panic!("the copied outer map is FlatMap"); };
+            assert_eq!(
+                pair[0], pair[1],
+                "one retained binding reuses its original source"
+            );
+            let ResidentDescriptorView::FlatMap(parent) = receiver
+                .project_descriptor(root_descriptor_reference(&receiver, pair[0]))
+                .unwrap()
+            else {
+                panic!("the copied outer map is FlatMap");
+            };
             let child = parent.children.slots[1];
-            assert!(children.insert(child), "distinct binding Arcs cannot merge nested maps");
-            let ResidentDescriptorView::FlatMap(map) = receiver.project_descriptor(
-                root_descriptor_reference(&receiver, child),
-            ).unwrap() else { panic!("the copied child is FlatMap"); };
-            assert_eq!(map.children.slots.as_ref(), [ExecutionWord::small(7).unwrap(), ExecutionWord::small(70).unwrap()]);
+            assert!(
+                children.insert(child.raw()),
+                "distinct binding Arcs cannot merge nested maps"
+            );
+            let ResidentDescriptorView::FlatMap(map) = receiver
+                .project_descriptor(root_descriptor_reference(&receiver, child))
+                .unwrap()
+            else {
+                panic!("the copied child is FlatMap");
+            };
+            assert_eq!(
+                map.children.slots.as_ref(),
+                [
+                    ExecutionWord::small(7).unwrap(),
+                    ExecutionWord::small(70).unwrap()
+                ]
+            );
             digest += 77;
         }
         receiver.close();
@@ -7045,21 +7184,32 @@ fn fragment_head_memo_refusal_keeps_original_owners_and_retries() {
 
 #[test]
 fn fragment_head_memo_qualifies_exact_retained_bindings() {
-    for heads in [1, 32] { run_fragment_head_memo_bindings(heads, 1); }
+    for heads in [1, 32] {
+        run_fragment_head_memo_bindings(heads, 1);
+    }
 }
 
 #[test]
 #[ignore = "matched whole detach/import workload for external fixed-counter runs"]
 fn measure_fragment_head_memo() {
-    let parameter = |name: &str, default: usize| std::env::var(name).ok()
-        .map(|value| value.parse::<usize>().unwrap()).unwrap_or(default);
+    let parameter = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.parse::<usize>().unwrap())
+            .unwrap_or(default)
+    };
     let heads = parameter("DREAMVM_HEAD_MEMO_HEADS", 1024);
     let repetitions = parameter("DREAMVM_HEAD_MEMO_REPS", 10);
     let shared = parameter("DREAMVM_HEAD_MEMO_SHARED", 0) != 0;
     let nested = parameter("DREAMVM_HEAD_MEMO_NESTED", 0) != 0;
     let bindings = parameter("DREAMVM_HEAD_MEMO_BINDINGS", 0) != 0;
-    let digest = if bindings { run_fragment_head_memo_bindings(heads, repetitions) }
-        else { run_fragment_head_memo_case(heads, shared, nested, repetitions, false).0 };
+    let digest = if bindings {
+        run_fragment_head_memo_bindings(heads, repetitions)
+    } else {
+        run_fragment_head_memo_case(heads, shared, nested, repetitions, false).0
+    };
     std::hint::black_box(digest);
-    println!("heads={heads} repetitions={repetitions} shared={shared} nested={nested} bindings={bindings} digest={digest}");
+    println!(
+        "heads={heads} repetitions={repetitions} shared={shared} nested={nested} bindings={bindings} digest={digest}"
+    );
 }
