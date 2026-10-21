@@ -1581,6 +1581,10 @@ fn execute(
         return Ok(NativeExit::Declined);
     };
     let capacity = scratch.capacity;
+    #[cfg(test)]
+    observation::record_opaque_alias(module.metadata.source_identity, loan.test_native_integer_child_alias());
+    #[cfg(test)]
+    observation::record_opaque_return(loan.test_native_integer_return_alias());
     let (entry_reductions, observed_epoch, resume, parent_count) = if private_resume {
         let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
         let parent_count = usize::try_from(scratch.metadata[3]).map_err(|_| ())?;
@@ -2324,6 +2328,10 @@ pub(super) mod observation {
         pub scoped_entries: u64,
         pub quiet_refills: u64,
         pub quiet_refill_parent_records: u64,
+        pub opaque_alias_observations: u64,
+        pub opaque_aliases_valid: bool,
+        pub opaque_root_relocated: bool,
+        pub opaque_return_alias: Option<bool>,
         pub exits: [u64; 5],
         pub prepared_entries: u64,
         pub prepared_effects: u64,
@@ -2339,11 +2347,12 @@ pub(super) mod observation {
         capacity: usize,
         term_head: Option<(usize, u32)>,
         prepared_head: Option<(usize, u32)>,
+        opaque_identity: Option<u64>,
         counts: Counts,
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
+            source:None,capacity:256,term_head:None,prepared_head:None,opaque_identity:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -2352,6 +2361,7 @@ pub(super) mod observation {
             capacity,
             term_head: None,
             prepared_head: None,
+            opaque_identity: None,
             counts: Counts {
                 calls: 0,
                 term_calls: 0,
@@ -2361,6 +2371,10 @@ pub(super) mod observation {
                 scoped_entries: 0,
                 quiet_refills: 0,
                 quiet_refill_parent_records: 0,
+                opaque_alias_observations: 0,
+                opaque_aliases_valid: true,
+                opaque_root_relocated: false,
+                opaque_return_alias: None,
                 exits: [0; 5],
                 prepared_entries: 0,
                 prepared_effects: 0,
@@ -2372,6 +2386,33 @@ pub(super) mod observation {
             },
         });
     }
+    pub(super) fn record_opaque_alias(source: BeamSourceIdentity, evidence: Option<(bool, u64)>) {
+        let mut watch = WATCH.get();
+        if !matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source) {
+            return;
+        }
+        let Some((aliased, identity)) = evidence else { return; };
+        watch.counts.opaque_alias_observations += 1;
+        watch.counts.opaque_aliases_valid &= aliased;
+        if let Some(original) = watch.opaque_identity {
+            watch.counts.opaque_root_relocated |= original != identity;
+        } else {
+            watch.opaque_identity = Some(identity);
+        }
+        WATCH.set(watch);
+    }
+
+    pub(super) fn record_opaque_return(evidence: Option<bool>) {
+        let mut watch = WATCH.get();
+        if watch.counts.opaque_alias_observations == 0 { return; }
+        if let Some(aliased) = evidence {
+            watch.counts.opaque_return_alias = Some(
+                watch.counts.opaque_return_alias.unwrap_or(true) && aliased,
+            );
+            WATCH.set(watch);
+        }
+    }
+
     pub(in crate::native_code_service) fn begin_term(
         source: RawBeamSha256,
         entry_ip: usize,

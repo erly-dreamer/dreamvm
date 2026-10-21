@@ -4122,6 +4122,38 @@ impl NativeLocalCallLoan<'_, '_> {
     ) -> (usize, usize, usize, Option<ExecutionWord>) {
         self.process.test_retained_native_integer_banks()
     }
+    /// Compare actual retained caller and active child roles inside the process.
+    /// Only equality and an identity digest leave the original bank authority.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_native_integer_child_alias(&self) -> Option<(bool, u64)> {
+        use std::hash::{Hash, Hasher};
+        let state = self.process.native_local_call.active.as_ref()?;
+        let child = self.process.native_local_call.bank.as_ref()?;
+        if !child.frozen || state.parents == 0 { return None; }
+        let caller = self.process.call_stack.iter().rev().find_map(|frame| {
+            frame.native_caller.as_ref()?.frozen_bank().map(|(bank, _)| bank)
+        })?;
+        let original = caller.y.iter().enumerate()
+            .find(|(index, _)| caller.live_y & (1 << index) != 0)?.1;
+        let aliased = child.parents[..state.parents].iter().all(|parent| parent.y0 == *original)
+            && child.y.iter().enumerate().filter(|(index, _)| child.live_y & (1 << index) != 0)
+                .all(|(_, word)| word == original);
+        let mut identity = std::collections::hash_map::DefaultHasher::new();
+        dreamvm_term::execution_word_proof().execution_bits(*original).hash(&mut identity);
+        Some((aliased, identity.finish()))
+    }
+    /// Compare the actual returned X0 with the restored caller's held root.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_native_integer_return_alias(&self) -> Option<bool> {
+        let state = self.process.native_local_call.active.as_ref()?;
+        let bank = self.process.native_local_call.bank.as_ref()?;
+        if !state.returned_x_clobber || bank.live_x & 1 == 0 { return None; }
+        let held = bank.y.iter().enumerate()
+            .find(|(index, _)| bank.live_y & (1 << index) != 0)?.1;
+        Some(bank.x[0] == *held)
+    }
     /// Current original slot budget, including the accepted call debit.
     pub fn reductions(&self) -> i32 {
         self.process.fcalls

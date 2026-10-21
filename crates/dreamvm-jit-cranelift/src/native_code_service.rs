@@ -7631,8 +7631,8 @@ mod tests {
                 {
                     if native && machine_child {
                         let (banks, parents, _, actual_root) = scheduler.test_retained_native_integer_banks(&pid).unwrap();
-                        assert_eq!(banks, 2, "actual retained caller and stopped child banks");
-                        assert!(parents > 0 && actual_root.is_some(), "opaque root in the actual native bank");
+                        assert_eq!((banks, parents), (1, 0), "actual acyclic caller attachment");
+                        assert!(actual_root.is_some(), "opaque root in the actual caller bank");
                     }
                     if action == RetainedCallerAction::MinorGc {
                         assert!(scheduler.test_request_minor_gc(&pid, &pid, 97104));
@@ -7779,6 +7779,11 @@ mod tests {
             let execution = native.nested_execution.expect("actual closed child observations");
             assert!(execution.resumes > 0, "fresh child entry after the real slot end: {execution:?}");
             assert_eq!(execution.exits[0], 1, "one actual child Return: {execution:?}");
+            assert!(execution.opaque_alias_observations >= 2, "actual caller and child bank reads: {execution:?}");
+            assert!(execution.opaque_aliases_valid && execution.opaque_root_relocated,
+                "same original object in caller and child roles before and after moving GC: {execution:?}");
+            assert_eq!(execution.opaque_return_alias, Some(true),
+                "actual returned caller X0 aliases its held T: {execution:?}");
             assert!(native.collections > 0 && control.collections > 0);
             if action == RetainedCallerAction::MinorGc {
                 assert!(native.collection_ends.iter().any(|collection| collection.minor_passes > 0));
