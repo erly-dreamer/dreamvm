@@ -84,10 +84,11 @@ use collection::{
 };
 use detach::{
     advance_detach_hybrid_materializer, detach_direct_plan, detach_hybrid_generation,
-    detach_region_set_root_batch, detach_vec_payload_bytes, encode_detached_execution_word,
-    encode_detached_execution_word_with_occurrence, next_detach_manifest_id,
-    prepare_detach_hybrid_materializer, refresh_detach_traversal_after_collection,
-    reserve_detach_vec, trace_region_set_detach_cohort, validate_detach_binary_lease_key,
+    detach_literal_descriptor_plan, detach_region_set_root_batch, detach_vec_payload_bytes,
+    encode_detached_execution_word, encode_detached_execution_word_with_occurrence,
+    next_detach_manifest_id, prepare_detach_hybrid_materializer,
+    refresh_detach_traversal_after_collection, reserve_detach_vec, trace_region_set_detach_cohort,
+    validate_detach_binary_lease_key,
 };
 #[cfg(test)]
 use lexical_semantic::validate_lexical_hash_object_arity;
@@ -236,9 +237,10 @@ use super::super::portable_hash_stream::PortableHashVisitor;
 use super::super::structural_fragment::RegionSetDetachStructuralFault;
 use super::super::structural_fragment::{
     FRAGMENT_EXTERNAL_IDENTITY_MARKER, FRAGMENT_FUN_METADATA_WORDS, FragmentBigIntSign,
-    FragmentObjectShape, FragmentObjectStart, FragmentProjectionRejection, FragmentRootLocation,
-    FragmentRootShape, FragmentStorageSealCandidate, ResolvedFragmentRoot,
-    StructuralFragmentSealRejection, StructuralFragmentSealReport, StructuralFragmentSegment,
+    FragmentNumericProjection, FragmentObjectShape, FragmentObjectStart,
+    FragmentProjectionRejection, FragmentRootLocation, FragmentRootShape,
+    FragmentStorageSealCandidate, ResolvedFragmentRoot, StructuralFragmentSealRejection,
+    StructuralFragmentSealReport, StructuralFragmentSegment,
 };
 #[cfg(test)]
 use super::super::term_domain::FragmentHeapCopyBindingRejection;
@@ -18662,6 +18664,7 @@ struct RegionSetDetachNode {
     coordinate: RegionSetDetachCoordinate,
     shape: FragmentObjectShape,
     source_span: usize,
+    field_count: usize,
     fragment_span: usize,
     offset: WordOffset,
     binary: Option<RegionSetDetachBinaryMode>,
@@ -18887,26 +18890,25 @@ struct RegionSetDetachDirectPlan {
     binary_window: Option<ValidatedBinaryWindow>,
 }
 
-struct RegionSetDetachDescriptorPlan<'owner> {
+struct RegionSetDetachDescriptorPlan {
     shape: FragmentObjectShape,
     fragment_span: usize,
     manifest: Option<RegionSetDetachManifestMode>,
-    children: &'owner [ExecutionWord],
+    field_count: usize,
 }
 
-fn detach_descriptor_plan<'source, 'owner>(
-    source: &'source LiveB5Source<'owner>,
+fn detach_descriptor_plan(
+    source: &LiveB5Source<'_>,
     slot_index: usize,
     slot_generation: DescriptorSlotGeneration,
     manifest_lease_count: &mut usize,
-) -> Result<RegionSetDetachDescriptorPlan<'source>, RegionSetFragmentDetachRejection> {
+) -> Result<RegionSetDetachDescriptorPlan, RegionSetFragmentDetachRejection> {
     let (slot, plan, record) = source
         .record_pointer(slot_index)
         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
     if slot.generation != slot_generation {
         return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
     }
-    let none = &[];
     match plan.kind {
         DescriptorRecordKind::ResidentBigInt => {
             // SAFETY: the qualified slot and exact record kind select one
@@ -18923,7 +18925,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                     .checked_add(2)
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
                 manifest: None,
-                children: none,
+                field_count: 0,
             })
         }
         DescriptorRecordKind::ResidentFloat => {
@@ -18937,7 +18939,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                 shape: FragmentObjectShape::Float,
                 fragment_span: 2,
                 manifest: None,
-                children: none,
+                field_count: 0,
             })
         }
         DescriptorRecordKind::ResidentRef => {
@@ -18967,7 +18969,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                         manifest_id: next_detach_manifest_id(manifest_lease_count)?,
                     })
                 },
-                children: none,
+                field_count: 0,
             })
         }
         DescriptorRecordKind::ResidentPort => {
@@ -18988,7 +18990,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                         manifest_id: next_detach_manifest_id(manifest_lease_count)?,
                     })
                 },
-                children: none,
+                field_count: 0,
             })
         }
         DescriptorRecordKind::ResidentPid => {
@@ -19009,7 +19011,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                         manifest_id: next_detach_manifest_id(manifest_lease_count)?,
                     })
                 },
-                children: none,
+                field_count: 0,
             })
         }
         DescriptorRecordKind::ResidentMagicRef => {
@@ -19025,7 +19027,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                 manifest: Some(RegionSetDetachManifestMode::Magic {
                     manifest_id: next_detach_manifest_id(manifest_lease_count)?,
                 }),
-                children: none,
+                field_count: 0,
             })
         }
         DescriptorRecordKind::ResidentResource => Ok(RegionSetDetachDescriptorPlan {
@@ -19034,7 +19036,7 @@ fn detach_descriptor_plan<'source, 'owner>(
             manifest: Some(RegionSetDetachManifestMode::Resource {
                 manifest_id: next_detach_manifest_id(manifest_lease_count)?,
             }),
-            children: none,
+            field_count: 0,
         }),
         DescriptorRecordKind::ResidentFun => {
             // SAFETY: the qualified slot and exact record kind select one
@@ -19051,7 +19053,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                     .checked_add(FRAGMENT_FUN_METADATA_WORDS + 1)
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
                 manifest: None,
-                children: &descriptor.children.slots,
+                field_count: descriptor.children.len(),
             })
         }
         DescriptorRecordKind::ResidentFlatMap => {
@@ -19069,7 +19071,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                     .checked_add(1)
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
                 manifest: None,
-                children: &descriptor.children.slots,
+                field_count: descriptor.children.len(),
             })
         }
         DescriptorRecordKind::ResidentNativeRecord => {
@@ -19087,7 +19089,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                     .checked_add(1)
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
                 manifest: None,
-                children: &descriptor.children.slots,
+                field_count: descriptor.children.len(),
             })
         }
         DescriptorRecordKind::HamtMap => {
@@ -19103,7 +19105,7 @@ fn detach_descriptor_plan<'source, 'owner>(
                 manifest: Some(RegionSetDetachManifestMode::PersistentMap {
                     manifest_id: next_detach_manifest_id(manifest_lease_count)?,
                 }),
-                children: none,
+                field_count: 0,
             })
         }
         DescriptorRecordKind::ResidentMapOrigin | DescriptorRecordKind::ResidentLiteralArea => {
@@ -19181,12 +19183,16 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                     }
                     continue;
                 }
-                let descriptor = detach_descriptor_plan(
-                    source,
-                    slot_index,
-                    slot.generation,
-                    &mut manifest_lease_count,
-                )?;
+                let descriptor = if record_plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+                    detach_literal_descriptor_plan(source, reference)?
+                } else {
+                    detach_descriptor_plan(
+                        source,
+                        slot_index,
+                        slot.generation,
+                        &mut manifest_lease_count,
+                    )?
+                };
                 reserve_detach_vec(
                     &mut nodes,
                     1,
@@ -19253,7 +19259,15 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                     word,
                     coordinate,
                     shape: descriptor.shape,
-                    source_span: 0,
+                    source_span: if matches!(
+                        descriptor.shape,
+                        FragmentObjectShape::Cons | FragmentObjectShape::Tuple
+                    ) {
+                        descriptor.fragment_span
+                    } else {
+                        0
+                    },
+                    field_count: descriptor.field_count,
                     fragment_span: descriptor.fragment_span,
                     offset,
                     binary: None,
@@ -19278,7 +19292,8 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                     .checked_add(descriptor.fragment_span)
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
 
-                for (child_index, child) in descriptor.children.iter().copied().enumerate().rev() {
+                for child_index in (0..nodes[ordinal].field_count).rev() {
+                    let (child, child_location) = nodes[ordinal].field_word(source, child_index)?;
                     // Fully decoded immediate leaves need no traversal seat. Keep
                     // malformed and owning words on the original LIFO path.
                     if is_immediate_execution_word(child) {
@@ -19290,15 +19305,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                         faults,
                         RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
                     )?;
-                    work.push((
-                        child,
-                        RelocationWordLocation::DescriptorChild {
-                            one_based_slot: NonZeroU32::new(reference.owner_slot())
-                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
-                            index: child_index,
-                        },
-                        Some(ordinal),
-                    ));
+                    work.push((child, child_location, Some(ordinal)));
                 }
                 if hybrid {
                     // SAFETY: `hybrid` was derived from this exact initialized
@@ -19417,6 +19424,11 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                     coordinate,
                     shape: direct.shape,
                     source_span: direct.source_span,
+                    field_count: match direct.shape {
+                        FragmentObjectShape::Cons => 2,
+                        FragmentObjectShape::Tuple => direct.source_span - 1,
+                        _ => 0,
+                    },
                     fragment_span: direct.fragment_span,
                     offset,
                     binary,
@@ -19732,56 +19744,26 @@ fn seal_region_set_detach_source(
             node.shape,
         ));
         match node.shape {
-            FragmentObjectShape::Cons => {
-                let (space, start) = node.direct_coordinate()?;
-                for (field, field_index) in (start..start + node.source_span).enumerate() {
-                    let stored = source
-                        .word(space, field_index)
-                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-                        .decode_execution()
-                        .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?;
-                    words.push(encode_detached_execution_word_with_occurrence(
-                        source,
-                        &nodes,
-                        &index,
-                        segment,
-                        stored,
-                        RelocationWordLocation::Direct {
-                            space,
-                            index: field_index,
-                        },
-                        literal_bindings
-                            .as_ref()
-                            .and_then(|bindings| bindings.child(node_ordinal, field)),
-                    )?);
+            FragmentObjectShape::Cons | FragmentObjectShape::Tuple => {
+                if node.shape == FragmentObjectShape::Tuple {
+                    words.push(
+                        FragmentStorageWord::from_region_set_header(
+                            ObjectKind::Tuple,
+                            u64::try_from(node.field_count)
+                                .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                        )
+                        .map_err(RegionSetFragmentDetachRejection::Word)?,
+                    );
                 }
-            }
-            FragmentObjectShape::Tuple => {
-                let (space, start) = node.direct_coordinate()?;
-                words.push(
-                    FragmentStorageWord::from_region_set_header(
-                        ObjectKind::Tuple,
-                        u64::try_from(node.source_span - 1)
-                            .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
-                    )
-                    .map_err(RegionSetFragmentDetachRejection::Word)?,
-                );
-                for (field, field_index) in (start + 1..start + node.source_span).enumerate() {
-                    let stored = source
-                        .word(space, field_index)
-                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-                        .decode_execution()
-                        .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?;
+                for field in 0..node.field_count {
+                    let (stored, location) = node.field_word(&source, field)?;
                     words.push(encode_detached_execution_word_with_occurrence(
                         source,
                         &nodes,
                         &index,
                         segment,
                         stored,
-                        RelocationWordLocation::Direct {
-                            space,
-                            index: field_index,
-                        },
+                        location,
                         literal_bindings
                             .as_ref()
                             .and_then(|bindings| bindings.child(node_ordinal, field)),
@@ -19905,6 +19887,63 @@ fn seal_region_set_detach_source(
                     return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
                 }
                 match (node.shape, plan.kind) {
+                    (
+                        FragmentObjectShape::Float | FragmentObjectShape::BigInt,
+                        DescriptorRecordKind::ResidentLiteralArea,
+                    ) => {
+                        let DecodedExecutionWord::External(reference) =
+                            node.word.decode().map_err(|error| {
+                                RegionSetFragmentDetachRejection::Word(error.into())
+                            })?
+                        else {
+                            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                        };
+                        let (edge, object) = source
+                            .literal_fragment_source(reference)
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let backing = edge
+                            .semantic_backing()
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        match backing
+                            .numeric_projection(object)
+                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                        {
+                            FragmentNumericProjection::FloatBits(bits) => {
+                                ExactFiniteFloat::from_bits(bits).map_err(|_| {
+                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant
+                                })?;
+                                words.push(
+                                    FragmentStorageWord::from_region_set_header(
+                                        ObjectKind::Float,
+                                        1,
+                                    )
+                                    .map_err(RegionSetFragmentDetachRejection::Word)?,
+                                );
+                                words.push(FragmentStorageWord::from_region_set_scalar(bits));
+                            }
+                            FragmentNumericProjection::BigInt { sign, limbs } => {
+                                words.push(
+                                    FragmentStorageWord::from_region_set_header(
+                                        ObjectKind::BigInt,
+                                        u64::try_from(
+                                            limbs.len().checked_add(1).ok_or(
+                                                RegionSetFragmentDetachRejection::Capacity,
+                                            )?,
+                                        )
+                                        .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                                    )
+                                    .map_err(RegionSetFragmentDetachRejection::Word)?,
+                                );
+                                words
+                                    .push(FragmentStorageWord::from_region_set_scalar(sign as u64));
+                                words.extend(
+                                    limbs
+                                        .iter()
+                                        .map(FragmentStorageWord::from_region_set_scalar),
+                                );
+                            }
+                        }
+                    }
                     (FragmentObjectShape::Float, DescriptorRecordKind::ResidentFloat) => {
                         // SAFETY: the exact checked descriptor kind selects
                         // one initialized finite Float descriptor.
@@ -20155,7 +20194,7 @@ fn seal_region_set_detach_source(
                         for (child_index, child) in
                             descriptor.children.slots.iter().copied().enumerate()
                         {
-                            words.push(encode_detached_execution_word(
+                            words.push(encode_detached_execution_word_with_occurrence(
                                 source,
                                 &nodes,
                                 &index,
@@ -20165,6 +20204,9 @@ fn seal_region_set_detach_source(
                                     one_based_slot,
                                     index: child_index,
                                 },
+                                literal_bindings
+                                    .as_ref()
+                                    .and_then(|bindings| bindings.child(node_ordinal, child_index)),
                             )?);
                         }
                     }
@@ -20238,7 +20280,7 @@ fn seal_region_set_detach_source(
                         for (child_index, child) in
                             descriptor.children.slots.iter().copied().enumerate()
                         {
-                            words.push(encode_detached_execution_word(
+                            words.push(encode_detached_execution_word_with_occurrence(
                                 source,
                                 &nodes,
                                 &index,
@@ -20248,6 +20290,9 @@ fn seal_region_set_detach_source(
                                     one_based_slot,
                                     index: child_index,
                                 },
+                                literal_bindings
+                                    .as_ref()
+                                    .and_then(|bindings| bindings.child(node_ordinal, child_index)),
                             )?);
                         }
                     }
@@ -20586,7 +20631,10 @@ fn seal_region_set_detach_source(
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                 (
                     RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference),
-                    FragmentRootShape::Boxed,
+                    match reference.kind() {
+                        ExternalKind::Boxed => FragmentRootShape::Boxed,
+                        ExternalKind::Cons => FragmentRootShape::Cons,
+                    },
                 )
             }
             DecodedExecutionWord::NonValue => {

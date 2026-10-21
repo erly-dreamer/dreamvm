@@ -192,20 +192,14 @@ pub(super) fn prepare(
     traversal: &mut RegionSetDetachTraversal,
     faults: RegionSetFragmentDetachFaultSelector,
 ) -> Result<Option<PersistentLiteralBindings>, RegionSetFragmentDetachRejection> {
-    if !traversal.copy_literals
-        || traversal.nodes.iter().any(|node| {
-            !super::super::super::persistent_map_store::persistent_literal_copy_shape_supported(
-                node.shape,
-                node.source_span.saturating_sub(1),
-            )
-        })
-        || !traversal.nodes.iter().any(|node| {
-            source
-                .literal_origins
-                .iter()
-                .any(|origin| origin.word == node.word)
-        })
-    {
+    if !traversal.copy_literals {
+        return Ok(None);
+    }
+    let mut has_literal = false;
+    for node in &traversal.nodes {
+        has_literal |= node.is_literal(source)?;
+    }
+    if !has_literal {
         return Ok(None);
     }
     let allocator = traversal.nodes.allocator().clone();
@@ -226,61 +220,19 @@ pub(super) fn prepare(
     )?;
     for node in &traversal.nodes {
         let start = original_children.len();
-        let fields = match node.shape {
-            FragmentObjectShape::Cons => node.source_span,
-            FragmentObjectShape::Tuple => node.source_span - 1,
-            FragmentObjectShape::FlatMap => {
-                let slot_index = match node.coordinate {
-                    RegionSetDetachCoordinate::Descriptor { slot_index, .. } => slot_index,
-                    RegionSetDetachCoordinate::Direct { .. } => {
-                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-                    }
-                };
-                source.flat_map_descriptor_children(slot_index)?.len()
-            }
-            _ => 0,
-        };
+        let fields = node.field_count;
         reserve_detach_vec(
             &mut original_children,
             fields,
             faults,
             RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
         )?;
-        if fields != 0 {
-            if node.shape == FragmentObjectShape::FlatMap {
-                let slot_index = match node.coordinate {
-                    RegionSetDetachCoordinate::Descriptor { slot_index, .. } => slot_index,
-                    RegionSetDetachCoordinate::Direct { .. } => {
-                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-                    }
-                };
-                for child in source
-                    .flat_map_descriptor_children(slot_index)?
-                    .iter()
-                    .copied()
-                {
-                    original_children.push(ordinal(source, &traversal.index, child)?);
-                }
-            } else {
-                let (space, index) = node.direct_coordinate()?;
-                let first = index + usize::from(node.shape == FragmentObjectShape::Tuple);
-                for field in first..first + fields {
-                    let word = source
-                        .word(space, field)
-                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-                        .decode_execution()
-                        .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?;
-                    original_children.push(ordinal(source, &traversal.index, word)?);
-                }
-            }
+        for field in 0..fields {
+            let (word, _) = node.field_word(source, field)?;
+            original_children.push(ordinal(source, &traversal.index, word)?);
         }
         ranges.push(start..original_children.len());
-        literals.push(
-            source
-                .literal_origins
-                .iter()
-                .any(|origin| origin.word == node.word),
-        );
+        literals.push(node.is_literal(source)?);
     }
 
     // Memoized flat extents reject compact DAG overflow before expanded arrays

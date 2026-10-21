@@ -3261,6 +3261,50 @@ fn b5_literal_source_cohort_preserves_original_projection_and_compacts_together(
         Some(Some(11))
     );
     assert_eq!(value.shared_copy_words().unwrap(), 0);
+    let before_detach = owner_projection_state(&owner);
+    for copy_literals in [false, true] {
+        let roots = [root, root];
+        let traversal = trace_region_set_detach_cohort(
+            &opened,
+            &roots,
+            RegionSetFragmentDetachFaultSelector::default(),
+            copy_literals,
+        )
+        .unwrap();
+        let detached = seal_region_set_detach_traversal(
+            &owner,
+            &domain.lease,
+            &roots,
+            traversal,
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            detached.report.copied_objects,
+            if copy_literals { 2 } else { 1 }
+        );
+        assert_eq!(
+            detached.report.segment_live_words,
+            if copy_literals { 6 } else { 3 }
+        );
+        assert_eq!(detached.report.manifest_leases, 0);
+        let terms = detached
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .collect::<Vec<_>>();
+        let first = terms[0].clone_persistent_root_for_semantics();
+        let second = terms[1].clone_persistent_root_for_semantics();
+        assert!(first.persistent_term_source().is_none());
+        assert!(second.persistent_term_source().is_none());
+        assert_eq!(
+            first.resolve_fragment().unwrap().unwrap()
+                == second.resolve_fragment().unwrap().unwrap(),
+            !copy_literals
+        );
+        assert_eq!(owner_projection_state(&owner), before_detach);
+    }
     assert_eq!(
         owner.requested_bytes().unwrap(),
         physical_requested_bytes(&owner)

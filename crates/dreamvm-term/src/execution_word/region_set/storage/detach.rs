@@ -18,6 +18,105 @@ impl RegionSetDetachManifestMode {
 }
 
 impl RegionSetDetachNode {
+    pub(super) fn is_literal(
+        &self,
+        source: &LiveB5Source<'_>,
+    ) -> Result<bool, RegionSetFragmentDetachRejection> {
+        if source
+            .literal_origins
+            .iter()
+            .any(|origin| origin.word == self.word)
+        {
+            return Ok(true);
+        }
+        let RegionSetDetachCoordinate::Descriptor {
+            slot_index,
+            slot_generation,
+            ..
+        } = self.coordinate
+        else {
+            return Ok(false);
+        };
+        let (slot, plan, _) = source
+            .record_pointer(slot_index)
+            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        if slot.generation != slot_generation {
+            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+        }
+        Ok(plan.kind == DescriptorRecordKind::ResidentLiteralArea)
+    }
+
+    /// Read one actual owning field without reconstructing an intermediate
+    /// heap or replacing original literal selections with scalar values.
+    pub(super) fn field_word(
+        &self,
+        source: &LiveB5Source<'_>,
+        field: usize,
+    ) -> Result<(ExecutionWord, RelocationWordLocation), RegionSetFragmentDetachRejection> {
+        let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+        if field >= self.field_count {
+            return Err(invalid());
+        }
+        match self.coordinate {
+            RegionSetDetachCoordinate::Direct { space, index } => {
+                let first = index
+                    .checked_add(usize::from(self.shape == FragmentObjectShape::Tuple))
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                let index = first
+                    .checked_add(field)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                let word = source
+                    .word(space, index)
+                    .map_err(|_| invalid())?
+                    .decode_execution()
+                    .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?;
+                Ok((word, RelocationWordLocation::Direct { space, index }))
+            }
+            RegionSetDetachCoordinate::Descriptor {
+                slot_index,
+                slot_generation,
+                ..
+            } => {
+                let (slot, plan, record) =
+                    source.record_pointer(slot_index).map_err(|_| invalid())?;
+                if slot.generation != slot_generation {
+                    return Err(invalid());
+                }
+                let location = RelocationWordLocation::DescriptorChild {
+                    one_based_slot: NonZeroU32::new(
+                        u32::try_from(slot_index + 1)
+                            .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                    )
+                    .ok_or_else(invalid)?,
+                    index: field,
+                };
+                let word = if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+                    let DecodedExecutionWord::External(reference) = self
+                        .word
+                        .decode()
+                        .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
+                    else {
+                        return Err(invalid());
+                    };
+                    source
+                        .literal_field_word(reference, field)
+                        .map_err(|_| invalid())?
+                } else {
+                    let children = match plan.kind {
+                        DescriptorRecordKind::ResidentFun => &record.fun().children.slots,
+                        DescriptorRecordKind::ResidentFlatMap => &record.flat_map().children.slots,
+                        DescriptorRecordKind::ResidentNativeRecord => {
+                            &record.native_record().children.slots
+                        }
+                        _ => return Err(invalid()),
+                    };
+                    *children.get(field).ok_or_else(invalid)?
+                };
+                Ok((word, location))
+            }
+        }
+    }
+
     pub(super) fn direct_coordinate(
         &self,
     ) -> Result<(DirectSpace, usize), RegionSetFragmentDetachRejection> {
@@ -324,7 +423,10 @@ pub(super) fn encode_detached_execution_word(
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
                 .offset;
             Ok(FragmentStorageWord::from_region_set_local(
-                FragmentReferenceKind::Boxed,
+                match reference.kind() {
+                    ExternalKind::Boxed => FragmentReferenceKind::Boxed,
+                    ExternalKind::Cons => FragmentReferenceKind::Cons,
+                },
                 segment,
                 offset,
             ))
@@ -413,6 +515,59 @@ pub(super) fn next_detach_manifest_id(
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
     *manifest_lease_count = next;
     Ok(id)
+}
+
+pub(super) fn detach_literal_descriptor_plan(
+    source: &LiveB5Source<'_>,
+    reference: ExternalReference,
+) -> Result<RegionSetDetachDescriptorPlan, RegionSetFragmentDetachRejection> {
+    let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+    let (edge, object) = source
+        .literal_fragment_source(reference)
+        .map_err(|_| invalid())?;
+    let backing = edge.semantic_backing().map_err(|_| invalid())?;
+    let (fragment_span, field_count) = match object.shape() {
+        FragmentObjectShape::Cons => (2, 2),
+        FragmentObjectShape::Tuple => {
+            let count = backing.object_fields(object).map_err(|_| invalid())?.len();
+            (
+                count
+                    .checked_add(1)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                count,
+            )
+        }
+        FragmentObjectShape::Float => {
+            let FragmentNumericProjection::FloatBits(bits) =
+                backing.numeric_projection(object).map_err(|_| invalid())?
+            else {
+                return Err(invalid());
+            };
+            ExactFiniteFloat::from_bits(bits).map_err(|_| invalid())?;
+            (2, 0)
+        }
+        FragmentObjectShape::BigInt => {
+            let FragmentNumericProjection::BigInt { limbs, .. } =
+                backing.numeric_projection(object).map_err(|_| invalid())?
+            else {
+                return Err(invalid());
+            };
+            (
+                limbs
+                    .len()
+                    .checked_add(2)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                0,
+            )
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(RegionSetDetachDescriptorPlan {
+        shape: object.shape(),
+        fragment_span,
+        manifest: None,
+        field_count,
+    })
 }
 
 pub(super) fn trace_region_set_detach_cohort(
