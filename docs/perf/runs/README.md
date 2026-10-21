@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Native parent storage, 2026-10-21](native-parent-storage-2026-10-21.md)
+
 - [Custody and Dispatcher effects, 2026-10-20](custody-and-dispatcher-effects-2026-10-20.md)
 
 - [Scoped published-source opening, 2026-10-20](local-published-opener-2026-10-20.md)

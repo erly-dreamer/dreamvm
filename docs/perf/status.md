@@ -8,6 +8,14 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The [native parent-storage comparison](runs/native-parent-storage-2026-10-21.md)
+measures another 2.081% less child CPU and 2.633% fewer instructions beyond
+ready-callee admission on the recursive cross-module consumer. All seven
+paired CPU samples improve. Quiet-refill and zero-capacity changes are
+measured together. Ordinary external-call instructions increase 1.203%;
+Fibonacci CPU remains within noise. This does not refresh historical recovery
+or establish footprint savings.
+
 The [ready native call comparison](runs/native-ready-calls-2026-10-20.md)
 uses 26.0% fewer instructions and 35.9% less child CPU on 5,000 alternating
 recursive descents of depth 16, including startup and teardown. RSS ranges
