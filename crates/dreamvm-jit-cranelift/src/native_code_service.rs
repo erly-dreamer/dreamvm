@@ -7793,6 +7793,9 @@ mod tests {
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../dreamvm-test-fixtures/fixtures");
         let eval = r#"code:add_patha("$FIXTURES"),
+            {module,jit_retained_recursive}=code:ensure_loaded(jit_retained_recursive),
+            {module,jit_retained_recursive_callee}=code:ensure_loaded(jit_retained_recursive_callee),
+            {module,jit_retained_external_target}=code:ensure_loaded(jit_retained_external_target),
             T={kept,{73},binary:copy(<<90>>,64)},
             T=jit_retained_recursive:hold(16,T),
             T=jit_retained_recursive:hold_native(16,T),
@@ -8067,6 +8070,9 @@ mod tests {
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../dreamvm-test-fixtures/fixtures");
         let eval = r#"code:add_patha("$FIXTURES"),
+            {module,jit_retained_recursive}=code:ensure_loaded(jit_retained_recursive),
+            {module,jit_retained_recursive_callee}=code:ensure_loaded(jit_retained_recursive_callee),
+            {module,jit_retained_external_target}=code:ensure_loaded(jit_retained_external_target),
             T={kept,{73},binary:copy(<<90>>,64)},
             Wait=fun W(_,0)->erlang:error(wait_timeout); W(P,N)->
                 case process_info(P,status) of {status,waiting}->ok;

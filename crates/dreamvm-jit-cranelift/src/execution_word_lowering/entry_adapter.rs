@@ -5,9 +5,10 @@
 
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::AtomicU64;
-use dreamvm_native_statepoint::{
-    INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS, NativeIntegerParentWord,
-};
+#[cfg(feature = "execution-word-jit")]
+use dreamvm_native_statepoint::NativeIntegerParentWord;
+use dreamvm_native_statepoint::{INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS};
+#[cfg(feature = "execution-word-jit")]
 use dreamvm_term::ExecutionWord;
 
 use cranelift_codegen::Context;

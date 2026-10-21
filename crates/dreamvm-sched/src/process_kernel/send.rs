@@ -745,7 +745,7 @@ fn try_dispatcher_relationship(
                     && !peer.trap_wants_mailbox
                     && matches!(
                         peer.status,
-                        ProcessStatus::Waiting | ProcessStatus::Runnable
+                        ProcessStatus::Created | ProcessStatus::Waiting | ProcessStatus::Runnable
                     )
                     && peer
                         .with_empty_owner_local_arrival_frontier(|_| Some(true))

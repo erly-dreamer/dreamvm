@@ -102,7 +102,7 @@ impl ProcessAdmission {
         Self::unpack(self.state.load(Ordering::Acquire)).0
     }
 
-    #[cfg(any(feature = "fault-inject", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn count(&self) -> u32 {
         Self::unpack(self.state.load(Ordering::Acquire)).1
     }

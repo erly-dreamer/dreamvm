@@ -614,11 +614,6 @@ impl PidDirectory {
         self.admission.limit()
     }
 
-    #[cfg(feature = "fault-inject")]
-    pub(crate) fn admitted_count(&self) -> u32 {
-        self.admission.count()
-    }
-
     /// Snapshot lifecycle counters and physical directory state after workers stop.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]

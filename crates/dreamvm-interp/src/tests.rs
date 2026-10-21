@@ -8818,31 +8818,39 @@ fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() 
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
             let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
             ctx.term_context = Some(&terms);
-            let mut dispatcher =
-                Dispatcher::new(&mut process, module.as_ref(), &bifs, Some(&mut ctx));
-            let image = dispatcher.cur_module.owner().dispatch_borrow();
-            let mut ip = dispatcher.process.ip;
-            let mut fcalls = dispatcher.process.fcalls;
-            loop {
-                match dispatcher.dispatch_instr(
-                    &image.instructions[ip],
-                    &image,
-                    fcalls,
-                    &mut ip,
-                    &mut fcalls,
-                ) {
-                    Ok(()) => {}
-                    Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
-                        request,
-                    })) => break request,
-                    Err(DispatchStop::Error(error)) => {
-                        panic!("unexpected original arithmetic dispatch: {error:?}")
-                    }
-                    Err(DispatchStop::Step(_)) => {
-                        panic!("arithmetic must request its original BIF before return")
+            let mut workspace = PreparedLexicalSemanticWorkspace::new();
+            workspace
+                .begin_instruction_barrier(0, PreparedLexicalSemanticPurpose::ExactEquality)
+                .unwrap();
+            let mut read_used = false;
+            let mut zero_charge = 0;
+            ctx.with_lexical_semantics(&mut workspace, &mut read_used, &mut zero_charge, |ctx| {
+                let mut dispatcher =
+                    Dispatcher::new(&mut process, module.as_ref(), &bifs, Some(ctx));
+                let image = dispatcher.cur_module.owner().dispatch_borrow();
+                let mut ip = dispatcher.process.ip;
+                let mut fcalls = dispatcher.process.fcalls;
+                loop {
+                    match dispatcher.dispatch_instr(
+                        &image.instructions[ip],
+                        &image,
+                        fcalls,
+                        &mut ip,
+                        &mut fcalls,
+                    ) {
+                        Ok(()) => {}
+                        Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
+                            request,
+                        })) => break request,
+                        Err(DispatchStop::Error(error)) => {
+                            panic!("unexpected original arithmetic dispatch: {error:?}")
+                        }
+                        Err(DispatchStop::Step(_)) => {
+                            panic!("arithmetic must request its original BIF before return")
+                        }
                     }
                 }
-            }
+            })
         });
         heap.with_term_scope(|mut scope| {
             let context = dreamvm_process::ProcessTermContext::new(&mut scope);

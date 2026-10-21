@@ -134,7 +134,7 @@ fn selected_linked_setup_retains_reply_until_backing_or_close() {
                 !scheduler
                     .io
                     .port_table
-                    .linked_setup_is_ready(&port, operation)
+                    .linked_setup_is_ready(&port, operation, &[])
                     .unwrap()
             );
             assert!(
@@ -167,7 +167,7 @@ fn selected_linked_setup_retains_reply_until_backing_or_close() {
                 scheduler
                     .io
                     .port_table
-                    .linked_setup_is_ready(&port, operation)
+                    .linked_setup_is_ready(&port, operation, &[])
                     .unwrap()
             );
             let Some(HostOp::SelectedPortHome(request)) =

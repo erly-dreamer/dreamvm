@@ -237,6 +237,10 @@ impl ProcessKernel {
     /// `ResidentOps` binding.
     pub(crate) fn contains_resident(&self, pid: &DreamPid) -> bool {
         matches!(self.residents.observe(pid), Ok(Some(_)))
+            || matches!(
+                self.residents.resident_has_pending_owner_exit(pid),
+                Ok(true)
+            )
     }
 
     pub(crate) fn matches_local_resident_observation(

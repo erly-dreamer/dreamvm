@@ -597,16 +597,25 @@ impl ClassicPortResource {
     #[doc(hidden)]
     #[must_use]
     pub fn matches_linked_setup(&self, operation: u32) -> bool {
-        matches!(
-            (operation, &self.resource),
-            (
-                0x03f1_a303 | 0x03f1_a30d | 0x03f1_a32a,
-                ClassicResource::Connected(_)
-            ) | (
+        match (operation, &self.resource) {
+            (0x03f1_a303 | 0x03f1_a30d | 0x03f1_a32a, ClassicResource::Connected(_))
+            | (
                 0x03f1_a306 | 0x03f1_a303 | 0x03f1_a30d | 0x03f1_a302,
-                ClassicResource::Datagram(_)
-            ) | (0x03f1_a31b, ClassicResource::Listener(_))
-        )
+                ClassicResource::Datagram(_),
+            )
+            | (0x03f1_a31b, ClassicResource::Listener(_)) => true,
+            (0x03f1_a31b, ClassicResource::Connected(resource)) => resource
+                .with_value(|state| {
+                    matches!(
+                        *state.inner().role.lock().expect("TCP role mutex poisoned"),
+                        crate::resource::TcpRole::Listening
+                            | crate::resource::TcpRole::Accepting
+                            | crate::resource::TcpRole::MultiAccepting
+                    )
+                })
+                .unwrap_or(false),
+            _ => false,
+        }
     }
 
     /// Keep the original TCP receive reply behind its first actual read attempt.

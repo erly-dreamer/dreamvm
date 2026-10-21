@@ -9285,7 +9285,8 @@ fn selected_map_get_matches_pinned_otp_for_exact_values_badkey_badmap_and_guards
 fn selected_early_service_finish_folds_base_reductions_once() {
     let mut scenario = Scenario::new(FIXTURE);
     let key = wide_integer_map(4_096);
-    let entry = scenario.spawn("gc_overlay", vec![key.clone(), key]);
+    let map = EtfTerm::Map(vec![(key.clone(), etf_atom("first"))]);
+    let entry = scenario.spawn("flat_gc_replace", vec![map, key]);
     let metrics = scenario.scheduler.vm_registries().runtime_metrics.clone();
     let before = metrics.reductions_total();
 
@@ -9313,7 +9314,7 @@ fn selected_early_service_finish_folds_base_reductions_once() {
         vec![
             Token::BeginTuple(2),
             Token::Atom("second".to_owned()),
-            Token::Small(34),
+            Token::Small(1),
             Token::End,
         ]
     );

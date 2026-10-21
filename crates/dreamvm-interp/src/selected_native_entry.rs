@@ -3602,6 +3602,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .external_spare
             .take()
             .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
+        attachment.bank = None;
         attachment.state = self.process.native_local_call.active.take();
         attachment.successor = action.target.map(|target| target.source());
         self.process.gates.note_native_state();

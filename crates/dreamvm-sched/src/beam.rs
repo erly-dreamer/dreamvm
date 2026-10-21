@@ -10826,7 +10826,9 @@ mod tests {
                         RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait => {}
                         other => panic!("cleanup incident must not execute add/2: {other:?}"),
                     }
-                    if !sched.kernel.resident_pids().contains(&pid) {
+                    if !sched.kernel.resident_pids().contains(&pid)
+                        && !sched.test_contains_resident(&pid)
+                    {
                         closed = true;
                         break;
                     }

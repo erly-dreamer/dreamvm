@@ -2681,6 +2681,7 @@ impl ProcessKernel {
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                         let plan = RootCountPlan::running(process, &task.interp,
                             x_extent, y_extent, task.parked_apply_task());
+                        task.interp.seed_activated_dispatch_module(&task.module);
                         let authority = task.interp.current_dispatch_literal_semantic_authority()?;
                         let mut task_roots = task.split_gc_roots();
                         let roots = RootScope::split_running(resident.process_mut(), &mut task_roots,
@@ -2967,6 +2968,7 @@ impl ProcessKernel {
                         pending.y_extent,
                         task.parked_apply_task(),
                     );
+                    task.interp.seed_activated_dispatch_module(&task.module);
                     let Some(authority) = task.interp.current_dispatch_literal_semantic_authority()
                     else {
                         pending.phase = Some(Phase::Admission(admission));
@@ -3172,6 +3174,7 @@ impl ProcessKernel {
                     pending.y_extent,
                     task.parked_apply_task(),
                 );
+                task.interp.seed_activated_dispatch_module(&task.module);
                 let Some(authority) = task.interp.current_dispatch_literal_semantic_authority()
                 else {
                     task.pending_post_dispatch_gc = Some(seat);

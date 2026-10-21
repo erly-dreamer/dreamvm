@@ -3102,15 +3102,25 @@ impl Inbox {
             return Err(());
         }
         self.debug_assert_signal_floor();
-        let index = (self.signal_floor..self.entries.len()).find(|&index| {
-            matches!(
-                self.entries[index],
-                InboxEntry::Signal(ref signal)
-                    if matches!(signal.as_ref(), Signal::ResidentSignalFold {
-                        generation: installed
-                    } if *installed == generation)
-            )
-        });
+        let mut first_signal = None;
+        let index =
+            (self.signal_floor..self.entries.len()).find(|&index| match &self.entries[index] {
+                InboxEntry::Signal(signal)
+                    if matches!(
+                        signal.as_ref(),
+                        Signal::ResidentSignalFold {
+                            generation: installed
+                        } if *installed == generation
+                    ) =>
+                {
+                    true
+                }
+                InboxEntry::Signal(_) => {
+                    first_signal.get_or_insert(index);
+                    false
+                }
+                InboxEntry::Message { .. } => false,
+            });
         let Some(index) = index else {
             return Err(());
         };
@@ -3156,10 +3166,12 @@ impl Inbox {
             message_counts: after_counts.0,
             deferred_message_count: snapshot.deferred_message_count,
             signal_count,
-            signal_floor: if priority {
+            signal_floor: if let Some(first) = first_signal {
+                first
+            } else if priority {
                 index.min(snapshot.entries_len.saturating_sub(1))
             } else {
-                snapshot.signal_floor.max(index).checked_add(1).ok_or(())?
+                index.checked_add(1).ok_or(())?
             },
             removals: if priority {
                 snapshot.removals.checked_add(1).ok_or(())?
@@ -3329,25 +3341,32 @@ impl Inbox {
         generation: core::num::NonZeroU64,
     ) -> bool {
         self.debug_assert_signal_floor();
-        let index = (self.signal_floor..self.entries.len()).find(|&index| {
-            matches!(
-                self.entries[index],
-                InboxEntry::Signal(ref signal)
+        let mut first_signal = None;
+        let index =
+            (self.signal_floor..self.entries.len()).find(|&index| match &self.entries[index] {
+                InboxEntry::Signal(signal)
                     if matches!(
                         signal.as_ref(),
                         Signal::ResidentSignalFold {
                             generation: installed
                         } if *installed == generation
-                    )
-            )
-        });
+                    ) =>
+                {
+                    true
+                }
+                InboxEntry::Signal(_) => {
+                    first_signal.get_or_insert(index);
+                    false
+                }
+                InboxEntry::Message { .. } => false,
+            });
         let Some(index) = index else {
             return false;
         };
         let removed = self.remove_entry(index);
         assert!(matches!(removed, InboxEntry::Signal(_)));
         self.signal_count -= 1;
-        self.signal_floor = self.signal_floor.min(index);
+        self.signal_floor = first_signal.unwrap_or(index);
         true
     }
 

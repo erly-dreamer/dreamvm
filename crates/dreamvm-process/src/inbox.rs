@@ -3207,12 +3207,19 @@ impl Inbox {
             return None;
         }
         self.debug_assert_signal_floor();
-        let i = (self.signal_floor..self.entries.len())
-            .find(|&i| matches!(&self.entries[i], InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced)))?;
-        // Everything before `i` is messages; the removal shifts nothing below
-        // it, so `i` is the new floor (remove_entry's `i < floor` adjust does
-        // not fire -- floor <= i).
-        self.signal_floor = self.signal_floor.min(i);
+        let mut first_signal = None;
+        let i = (self.signal_floor..self.entries.len()).find(|&i| match &self.entries[i] {
+            InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced) => true,
+            InboxEntry::Signal(_) => {
+                first_signal.get_or_insert(i);
+                false
+            }
+            InboxEntry::Message { .. } => false,
+        })?;
+        // Everything before `first_signal.unwrap_or(i)` is messages; the
+        // removal shifts nothing below `i`, so that prefix is the new floor
+        // (remove_entry's `i < floor` adjust does not fire -- floor <= i).
+        self.signal_floor = first_signal.unwrap_or(i);
         match self.remove_entry(i) {
             InboxEntry::Signal(sig) => {
                 self.signal_count -= 1;
@@ -3287,14 +3294,21 @@ impl Inbox {
             return None;
         }
         self.debug_assert_signal_floor();
-        let i = (self.signal_floor..self.entries.len())
-            .find(|&i| matches!(&self.entries[i], InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced)))?;
-        // `i` becomes the new floor: the prefix stays signal-free after the
-        // plain remove (which shifts only entries AFTER `i`). The in-place
-        // conversion that usually follows advances it one further past the
-        // message it inserts.
+        let mut first_signal = None;
+        let i = (self.signal_floor..self.entries.len()).find(|&i| match &self.entries[i] {
+            InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced) => true,
+            InboxEntry::Signal(_) => {
+                first_signal.get_or_insert(i);
+                false
+            }
+            InboxEntry::Message { .. } => false,
+        })?;
+        // `first_signal.unwrap_or(i)` becomes the new floor: the prefix stays
+        // signal-free after the plain remove (which shifts only entries AFTER
+        // `i`). The in-place conversion that usually follows advances it one
+        // further past the message it inserts when no earlier signal was skipped.
         // An earlier accepted data builder retains its physical position.
-        self.signal_floor = self.signal_floor.min(i);
+        self.signal_floor = first_signal.unwrap_or(i);
         match self.entries.remove(i).expect("index in-bounds") {
             InboxEntry::Signal(sig) => {
                 self.signal_count -= 1;
@@ -3408,9 +3422,19 @@ impl Inbox {
         if !self.next_signal_is_selected_trace_change(encode_fenced) {
             return None;
         }
-        let index = (self.signal_floor..self.entries.len())
-            .find(|&index| matches!(&self.entries[index], InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced)))?;
-        self.signal_floor = self.signal_floor.min(index);
+        let mut first_signal = None;
+        let index =
+            (self.signal_floor..self.entries.len()).find(|&index| match &self.entries[index] {
+                InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced) => {
+                    true
+                }
+                InboxEntry::Signal(_) => {
+                    first_signal.get_or_insert(index);
+                    false
+                }
+                InboxEntry::Message { .. } => false,
+            })?;
+        self.signal_floor = first_signal.unwrap_or(index);
         let InboxEntry::Signal(source) = self.entries.remove(index).expect("exact front arrival")
         else {
             unreachable!("qualified trace request is the original signal");

@@ -450,12 +450,17 @@ instruction_count = 7
 [[fixtures]]
 fixture = "compare"
 module = "compare"
-attributes = "l(t(a(vsn),l(i(673578883B03FBF579726FF93D4AE174))))"
+attributes = "l(t(a(vsn),l(i(F495B2855F7C55A01959EACF9CFFD9DB))))"
 compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(33))))"
 literals = [
   "m()",
   "m(i(0)=>a(zero),i(1)=>a(one),i(10)=>a(sixteen),i(11)=>a(seventeen),i(12)=>a(eighteen),i(13)=>a(nineteen),i(14)=>a(twenty),i(15)=>a(twenty_one),i(16)=>a(twenty_two),i(17)=>a(twenty_three),i(18)=>a(twenty_four),i(19)=>a(twenty_five),i(1A)=>a(twenty_six),i(1B)=>a(twenty_seven),i(1C)=>a(twenty_eight),i(1D)=>a(twenty_nine),i(1E)=>a(thirty),i(1F)=>a(thirty_one),i(2)=>a(two),i(20)=>a(thirty_two),i(3)=>a(three),i(4)=>a(four),i(5)=>a(five),i(6)=>a(six),i(7)=>a(seven),i(8)=>a(eight),i(9)=>a(nine),i(A)=>a(ten),i(B)=>a(eleven),i(C)=>a(twelve),i(D)=>a(thirteen),i(E)=>a(fourteen),i(F)=>a(fifteen))",
   "f(3FF0000000000000)",
+  "l(t(a(z),i(1)),t(a(a),i(2)))",
+  "m(a(is_exported)=>a(true))",
+  "l(t(a(a),i(2)),t(a(z),i(1)))",
+  "f(401C000000000000)",
+  "f(4020000000000000)",
 ]
 
 [[fixtures.imports]]
@@ -499,6 +504,26 @@ name = "min"
 arity = 2
 
 [[fixtures.imports]]
+module = "erts_internal"
+name = "cmp_term"
+arity = 2
+
+[[fixtures.imports]]
+module = "records"
+name = "create"
+arity = 4
+
+[[fixtures.imports]]
+module = "compare"
+name = "capture"
+arity = 1
+
+[[fixtures.imports]]
+module = "compare"
+name = "capture_tuple"
+arity = 1
+
+[[fixtures.imports]]
 module = "erlang"
 name = "get_module_info"
 arity = 1
@@ -507,6 +532,16 @@ arity = 1
 module = "erlang"
 name = "get_module_info"
 arity = 2
+
+[[fixtures.locals]]
+name = "-capture/1-fun-0-"
+arity = 1
+entry = 70
+
+[[fixtures.locals]]
+name = "-capture_tuple/1-fun-0-"
+arity = 1
+entry = 68
 
 [[fixtures.locals]]
 name = "hybrid"
@@ -524,6 +559,51 @@ arity = 3
 entry = 20
 
 [[fixtures.exports]]
+name = "capture"
+arity = 1
+entry = 50
+
+[[fixtures.exports]]
+name = "capture_distinct_identity"
+arity = 0
+entry = 62
+
+[[fixtures.exports]]
+name = "capture_numeric_equal"
+arity = 0
+entry = 56
+
+[[fixtures.exports]]
+name = "capture_numeric_exact"
+arity = 0
+entry = 58
+
+[[fixtures.exports]]
+name = "capture_same_identity"
+arity = 0
+entry = 54
+
+[[fixtures.exports]]
+name = "capture_tuple"
+arity = 1
+entry = 52
+
+[[fixtures.exports]]
+name = "capture_unequal"
+arity = 0
+entry = 60
+
+[[fixtures.exports]]
+name = "cmp_equal"
+arity = 2
+entry = 42
+
+[[fixtures.exports]]
+name = "cmp_less"
+arity = 2
+entry = 44
+
+[[fixtures.exports]]
 name = "eq"
 arity = 2
 entry = 2
@@ -539,11 +619,6 @@ arity = 2
 entry = 16
 
 [[fixtures.exports]]
-name = "gc_requester"
-arity = 0
-entry = 38
-
-[[fixtures.exports]]
 name = "ge"
 arity = 2
 entry = 12
@@ -552,6 +627,11 @@ entry = 12
 name = "gt"
 arity = 2
 entry = 8
+
+[[fixtures.exports]]
+name = "hybrid_key_order"
+arity = 0
+entry = 46
 
 [[fixtures.exports]]
 name = "le"
@@ -564,6 +644,11 @@ arity = 2
 entry = 6
 
 [[fixtures.exports]]
+name = "max_first"
+arity = 2
+entry = 40
+
+[[fixtures.exports]]
 name = "max_nested_hybrid_first"
 arity = 0
 entry = 34
@@ -572,6 +657,11 @@ entry = 34
 name = "max_numeric_first"
 arity = 0
 entry = 30
+
+[[fixtures.exports]]
+name = "min_first"
+arity = 2
+entry = 38
 
 [[fixtures.exports]]
 name = "min_nested_hybrid_first"
@@ -586,12 +676,12 @@ entry = 32
 [[fixtures.exports]]
 name = "module_info"
 arity = 0
-entry = 43
+entry = 64
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 1
-entry = 45
+entry = 66
 
 [[fixtures.exports]]
 name = "neq"
@@ -612,6 +702,11 @@ entry = 26
 name = "nested_hybrid_order"
 arity = 0
 entry = 28
+
+[[fixtures.exports]]
+name = "record_order"
+arity = 0
+entry = 48
 
 [[fixtures.functions]]
 name = "eq"
@@ -722,22 +817,106 @@ entry = 36
 instruction_count = 17
 
 [[fixtures.functions]]
-name = "gc_requester"
-arity = 0
+name = "min_first"
+arity = 2
 entry = 38
-instruction_count = 16
+instruction_count = 7
+
+[[fixtures.functions]]
+name = "max_first"
+arity = 2
+entry = 40
+instruction_count = 7
+
+[[fixtures.functions]]
+name = "cmp_equal"
+arity = 2
+entry = 42
+instruction_count = 9
+
+[[fixtures.functions]]
+name = "cmp_less"
+arity = 2
+entry = 44
+instruction_count = 9
+
+[[fixtures.functions]]
+name = "hybrid_key_order"
+arity = 0
+entry = 46
+instruction_count = 19
+
+[[fixtures.functions]]
+name = "record_order"
+arity = 0
+entry = 48
+instruction_count = 22
+
+[[fixtures.functions]]
+name = "capture"
+arity = 1
+entry = 50
+instruction_count = 7
+
+[[fixtures.functions]]
+name = "capture_tuple"
+arity = 1
+entry = 52
+instruction_count = 7
+
+[[fixtures.functions]]
+name = "capture_same_identity"
+arity = 0
+entry = 54
+instruction_count = 14
+
+[[fixtures.functions]]
+name = "capture_numeric_equal"
+arity = 0
+entry = 56
+instruction_count = 14
+
+[[fixtures.functions]]
+name = "capture_numeric_exact"
+arity = 0
+entry = 58
+instruction_count = 14
+
+[[fixtures.functions]]
+name = "capture_unequal"
+arity = 0
+entry = 60
+instruction_count = 14
+
+[[fixtures.functions]]
+name = "capture_distinct_identity"
+arity = 0
+entry = 62
+instruction_count = 14
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 0
-entry = 43
+entry = 64
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 1
-entry = 45
+entry = 66
 instruction_count = 7
+
+[[fixtures.functions]]
+name = "-capture_tuple/1-fun-0-"
+arity = 1
+entry = 68
+instruction_count = 7
+
+[[fixtures.functions]]
+name = "-capture/1-fun-0-"
+arity = 1
+entry = 70
+instruction_count = 5
 
 # Guard sequences and type tests.
 [[fixtures]]
@@ -1165,7 +1344,7 @@ instruction_count = 7
 [[fixtures]]
 fixture = "native_records"
 module = "native_records"
-attributes = "l(t(a(vsn),l(i(32275E5186AEB7E7A8C520491BC6120))))"
+attributes = "l(t(a(vsn),l(i(C1818FD185AF6110EBCC55A2E88C8141))))"
 compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(33))))"
 literals = [
   "t(a(f17_literal),l(i(11),t(a(nested),i(1D))))",
@@ -1174,6 +1353,11 @@ literals = [
   "t(a(a),a(b),a(c))",
   "t(a(native_records),a(pt3))",
   "t(a(native_records),a(mand))",
+  "b(836800)",
+  "t()",
+  "m()",
+  "t(a(one))",
+  "l(t(t(),t()),t(i(7),t()),t(t(),t(t())),t(t(t()),t()))",
   "l(a(x),a(y),a(z))",
   "t(a(tag),i(1))",
   "m(a(k)=>a(v))",
@@ -1226,12 +1410,92 @@ arity = 1
 
 [[fixtures.imports]]
 module = "erlang"
+name = "make_tuple"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "binary_to_term"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "tuple_size"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "=:="
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "<"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "=/="
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "phash2"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "term_to_binary"
+arity = 1
+
+[[fixtures.imports]]
+module = "erts_debug"
+name = "flat_size"
+arity = 1
+
+[[fixtures.imports]]
+module = "erts_debug"
+name = "same"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "self"
+arity = 0
+
+[[fixtures.imports]]
+module = "erlang"
+name = "spawn"
+arity = 3
+
+[[fixtures.imports]]
+module = "erlang"
 name = "get_module_info"
 arity = 1
 
 [[fixtures.imports]]
 module = "erlang"
 name = "get_module_info"
+arity = 2
+
+[[fixtures.imports]]
+module = "persistent_term"
+name = "erase"
+arity = 1
+
+[[fixtures.imports]]
+module = "persistent_term"
+name = "info"
+arity = 0
+
+[[fixtures.imports]]
+module = "erlang"
+name = "map_get"
+arity = 2
+
+[[fixtures.imports]]
+module = "persistent_term"
+name = "put"
 arity = 2
 
 [[fixtures.imports]]
@@ -1245,19 +1509,24 @@ name = "error"
 arity = 1
 
 [[fixtures.locals]]
+name = "-canonical_empty_tuple_pterm_info/1-lc$^0/1-0-"
+arity = 1
+entry = 114
+
+[[fixtures.locals]]
 name = "-gc_stress/1-lc$^0/1-0-"
 arity = 1
-entry = 109
+entry = 126
 
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^1/1-1-"
 arity = 1
-entry = 105
+entry = 122
 
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^2/1-2-"
 arity = 1
-entry = 100
+entry = 117
 
 [[fixtures.locals]]
 name = "capture_is_record_size"
@@ -1298,6 +1567,26 @@ entry = 15
 name = "accessible"
 arity = 1
 entry = 59
+
+[[fixtures.exports]]
+name = "canonical_empty_tuple_probe"
+arity = 1
+entry = 96
+
+[[fixtures.exports]]
+name = "canonical_empty_tuple_pterm_info"
+arity = 1
+entry = 108
+
+[[fixtures.exports]]
+name = "canonical_empty_tuple_receive"
+arity = 1
+entry = 103
+
+[[fixtures.exports]]
+name = "canonical_empty_tuple_receiver"
+arity = 1
+entry = 99
 
 [[fixtures.exports]]
 name = "create_fixed"
@@ -1377,12 +1666,12 @@ entry = 4
 [[fixtures.exports]]
 name = "module_info"
 arity = 0
-entry = 96
+entry = 110
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 1
-entry = 98
+entry = 112
 
 [[fixtures.exports]]
 name = "rname"
@@ -1567,33 +1856,63 @@ entry = 94
 instruction_count = 33
 
 [[fixtures.functions]]
+name = "canonical_empty_tuple_probe"
+arity = 1
+entry = 96
+instruction_count = 51
+
+[[fixtures.functions]]
+name = "canonical_empty_tuple_receiver"
+arity = 1
+entry = 99
+instruction_count = 30
+
+[[fixtures.functions]]
+name = "canonical_empty_tuple_receive"
+arity = 1
+entry = 103
+instruction_count = 36
+
+[[fixtures.functions]]
+name = "canonical_empty_tuple_pterm_info"
+arity = 1
+entry = 108
+instruction_count = 6
+
+[[fixtures.functions]]
 name = "module_info"
 arity = 0
-entry = 96
+entry = 110
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 1
-entry = 98
+entry = 112
 instruction_count = 7
+
+[[fixtures.functions]]
+name = "-canonical_empty_tuple_pterm_info/1-lc$^0/1-0-"
+arity = 1
+entry = 114
+instruction_count = 41
 
 [[fixtures.functions]]
 name = "-gc_stress/1-lc$^2/1-2-"
 arity = 1
-entry = 100
+entry = 117
 instruction_count = 25
 
 [[fixtures.functions]]
 name = "-gc_stress/1-lc$^1/1-1-"
 arity = 1
-entry = 105
+entry = 122
 instruction_count = 21
 
 [[fixtures.functions]]
 name = "-gc_stress/1-lc$^0/1-0-"
 arity = 1
-entry = 109
+entry = 126
 instruction_count = 22
 
 # A compiler-emitted -on_load entry.

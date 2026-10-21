@@ -128,6 +128,7 @@ fn resident_action_retry_retains_one_exact_front_until_next_run() {
     let proof = execution_word_proof();
     let observed = receiver
         .test_with_resident_mut_preserving_membership(&target, |process| {
+            process.inbox.reset_save();
             let mut word = proof.nil();
             let front_candidate = process
                 .inbox

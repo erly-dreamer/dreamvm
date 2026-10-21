@@ -1376,6 +1376,7 @@ impl Scheduler {
                 .with_resident(pid, |process| {
                     process.has_pending_selected_introspect_signal()
                         || process.has_pending_system_task_signal()
+                        || process.has_pending_owned_system_task_ids()
                 })
                 .unwrap_or(false)
         {
@@ -1838,6 +1839,16 @@ impl Scheduler {
     }
 
     fn service_selected_parked_system_tasks(&mut self, pid: &DreamPid) -> bool {
+        if self
+            .kernel
+            .with_resident(
+                pid,
+                dreamvm_process::Process::has_pending_owned_system_task_ids,
+            )
+            .unwrap_or(false)
+        {
+            return false;
+        }
         if self
             .kernel
             .with_beam_task(pid, |task| {
@@ -2581,6 +2592,7 @@ impl Scheduler {
                         process.has_pending_control_signals()
                     } else {
                         process.has_pending_signals()
+                            || process.has_pending_owned_system_task_ids()
                     }
                 })
                 .unwrap_or(false)

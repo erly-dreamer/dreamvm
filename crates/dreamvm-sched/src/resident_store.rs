@@ -1455,6 +1455,7 @@ struct ResidentSlot {
     membership: Membership,
     slot_generation: SlotGeneration,
     migration_arrival_pending: bool,
+    closing_parked: bool,
 }
 
 impl ResidentSlot {
@@ -1468,6 +1469,7 @@ impl ResidentSlot {
             membership: Membership::Vacant { free_next: next },
             slot_generation: SlotGeneration::INITIAL,
             migration_arrival_pending: false,
+            closing_parked: false,
         }
     }
 
@@ -1481,6 +1483,7 @@ impl ResidentSlot {
             membership,
             slot_generation,
             migration_arrival_pending,
+            closing_parked,
         } = self;
         let _: &ResidentKey = key;
         let _: &Option<DirectoryGeneration> = directory_generation;
@@ -1490,6 +1493,7 @@ impl ResidentSlot {
         let _: &Membership = membership;
         let _: &SlotGeneration = slot_generation;
         let _: &bool = migration_arrival_pending;
+        let _: &bool = closing_parked;
         let _: fn(&ResidentBody) = ResidentBody::assert_gc_field_contract;
         let _: fn(&Membership) = Membership::assert_gc_field_contract;
     }
@@ -4342,6 +4346,7 @@ impl ResidentStore {
         let slot = &mut self.arena[source.address.slot.index()];
         slot.directory_generation = None;
         slot.route_epoch = None;
+        slot.closing_parked = false;
         slot.membership = Membership::Vacant {
             free_next: self.free_head,
         };
@@ -5317,6 +5322,11 @@ impl ResidentStore {
                 Err(PidMigrationError::RoutesDisabled) => assert!(address.route.is_none()),
                 Err(error) => panic!("a seated generation retains its directory route: {error:?}"),
             }
+        } else if self.arena[address.slot.index()].closing_parked
+            && body.pending_owner_exit.is_none()
+            && body.deferred_owner_exit.is_none()
+        {
+            assert!(self.directory.directory_generation(pid).is_none());
         } else {
             let prepared = body
                 .pending_owner_exit
@@ -5475,25 +5485,46 @@ impl ResidentStore {
         }
 
         {
-            if let Some(body) = slot.body.as_ref()
-                && let Some(prepared) = body
+            if let Some(body) = slot.body.as_ref() {
+                if let Some(prepared) = body
                     .pending_owner_exit
                     .as_ref()
                     .and_then(
                         crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing,
                     )
                     .or(body.deferred_owner_exit.as_ref())
-            {
-                let closing = prepared.closing_resident();
-                if closing.address.slot != slot_id || closing.address.key != key {
-                    return Err(ResidentSeatError::StaleDirectory);
+                {
+                    let closing = prepared.closing_resident();
+                    if closing.address.slot != slot_id || closing.address.key != key {
+                        return Err(ResidentSeatError::StaleDirectory);
+                    }
+                    self.prevalidate_closing_installed(
+                        closing.address,
+                        closing,
+                        prepared.closing_owner_exit(),
+                    )?;
+                    return Ok(None);
                 }
-                self.prevalidate_closing_installed(
-                    closing.address,
-                    closing,
-                    prepared.closing_owner_exit(),
-                )?;
-                return Ok(None);
+                if slot.closing_parked {
+                    let directory = slot
+                        .directory_generation
+                        .ok_or(ResidentSeatError::StaleDirectory)?;
+                    if body.process.generation_claim().is_some()
+                        || self.pid_key(&body.process.pid) != Some(key)
+                        || self
+                            .directory
+                            .directory_generation(&body.process.pid)
+                            .is_some()
+                        || !body.execution.attachments_match(
+                            &self.identity_domain,
+                            &body.process.pid,
+                            directory,
+                        )
+                    {
+                        return Err(ResidentSeatError::StaleDirectory);
+                    }
+                    return Ok(None);
+                }
             }
         }
         self.current_address(slot_id).map(Some)
@@ -7331,6 +7362,25 @@ impl ResidentStore {
             )?;
             return Ok(true);
         }
+        if slot.closing_parked {
+            let directory = slot
+                .directory_generation
+                .ok_or(ResidentSeatError::StaleDirectory)?;
+            if body.process.generation_claim().is_some()
+                || self
+                    .directory
+                    .directory_generation(&body.process.pid)
+                    .is_some()
+                || !body.execution.attachments_match(
+                    &self.identity_domain,
+                    &body.process.pid,
+                    directory,
+                )
+            {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            return Ok(true);
+        }
         let address = match observed {
             Some(address) => address,
             None => {
@@ -7569,6 +7619,7 @@ impl ResidentStore {
         assert!(slot.body.is_none());
         slot.directory_generation = None;
         slot.route_epoch = None;
+        slot.closing_parked = false;
         slot.membership = Membership::Vacant {
             free_next: self.free_head,
         };
@@ -7891,6 +7942,7 @@ impl ResidentStore {
             .body
             .take()
             .expect("a prevalidated leasable resident owns its body");
+        self.arena[address.slot.index()].closing_parked = false;
         self.arena[address.slot.index()].membership = Membership::Leased { lease, origin };
         self.next_lease_generation = next;
         RunLease {
@@ -10940,7 +10992,9 @@ impl<'store> RunLease<'store> {
             "a prepared closing disposition retains its withdrawn body"
         );
         assert!(slot.body.is_none());
+        let slot_index = self.address.slot.index();
         self.finish_parked_unchecked();
+        self.store_mut().arena[slot_index].closing_parked = true;
     }
 
     fn finish_parked_unchecked(&mut self) {
@@ -11060,6 +11114,13 @@ impl<'store> RunLease<'store> {
     pub(crate) fn prevalidate_close(&self) -> Result<(), ResidentSeatError> {
         self.store()
             .prevalidate_extracted(self.address, self.body())?;
+        if !self.body().execution.attachments_match(
+            &self.store().identity_domain,
+            &self.body().process.pid,
+            self.address.directory,
+        ) {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
         let slot = self
             .store()
             .arena
@@ -11560,7 +11621,7 @@ impl ActiveBeamResidentScope<'_> {
             visit(Some(self.process));
             return;
         }
-        let Some(peer) = self.store.writable_address(pid).unwrap_or(None) else {
+        let Some(peer) = self.address_by_pid(pid).unwrap_or(None) else {
             visit(None);
             return;
         };
@@ -13499,9 +13560,10 @@ mod tests {
             membership: InitialMembership,
         ) -> (Pid, ResidentAddress) {
             let (pid, generation, body) = self.body(priority);
+            let route = self.table.pid_directory_handle().resolve_route(&pid).ok();
             let prepared = self
                 .store
-                .prepare_seat(&pid, generation, None, &body.process)
+                .prepare_seat(&pid, generation, route.as_ref(), &body.process)
                 .expect("the real directory observation is current");
             let address = match prepared.publish(body, membership) {
                 Ok(address) => address,
@@ -13519,9 +13581,10 @@ mod tests {
                     ..SpawnOpts::default()
                 },
             );
+            let route = self.table.pid_directory_handle().resolve_route(&pid).ok();
             let prepared = self
                 .store
-                .prepare_seat(&pid, generation, None, &body.process)
+                .prepare_seat(&pid, generation, route.as_ref(), &body.process)
                 .unwrap();
             assert!(prepared.publish(body, InitialMembership::Queued).is_ok());
             pid
@@ -13559,9 +13622,10 @@ mod tests {
             membership: InitialMembership,
         ) -> (Pid, ResidentAddress) {
             let (pid, generation, body) = self.body(priority);
+            let route = self.table.pid_directory_handle().resolve_route(&pid).ok();
             let prepared = self
                 .store
-                .prepare_seat(&pid, generation, None, &body.process)
+                .prepare_seat(&pid, generation, route.as_ref(), &body.process)
                 .expect("the fixture owns the exact published row");
             let address = prepared
                 .publish(body, membership)
@@ -13617,7 +13681,9 @@ mod tests {
     #[cfg(feature = "beam")]
     fn route_fixture_residents(fixture: &mut Fixture) -> Arc<PidDirectory> {
         let directory = fixture.table.pid_directory_handle();
-        directory.enable_inbox_routes();
+        fixture
+            .table
+            .install_inbox_directory(directory.enable_inbox_routes());
         let home = fixture.store.home();
         for (pid, generation) in fixture.store.stopped_resident_routes() {
             let mut seat = fixture
@@ -14748,7 +14814,10 @@ mod tests {
     // boxed selective-receive marker table (`Option<Box<RecvMarkerTable>>`,
     // OTP's `ErtsMsgQMarkers *`), which stays `None` until `recv_marker_reserve`
     // runs on a non-empty mailbox.
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1296;
+    //
+    // 1344 = 1296 + 48 (`Process` 824 -> 864 + alignment): `Process` added
+    // `heap_fragment_words` and `SystemTaskOwnerExitDecision` fields on `origin/main`.
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1344;
 
     /// Structural density of one current resident.
     ///
