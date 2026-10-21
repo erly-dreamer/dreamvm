@@ -1207,8 +1207,23 @@ impl ProcessKernel {
                 Err(ProcessRecoverableOwnedTermInstallFailure {
                     owned: retry_owned,
                     plan: retry_plan,
-                    failure: _,
+                    failure,
                 }) => {
+                    #[cfg(test)]
+                    {
+                        std::thread_local! {
+                            static REPORTED_PENDING_SPAWN_INSTALL_RETRY: std::cell::Cell<bool> = const {
+                                std::cell::Cell::new(false)
+                            };
+                        }
+                        if !REPORTED_PENDING_SPAWN_INSTALL_RETRY.replace(true) {
+                            eprintln!(
+                                "pending spawn argument install retry: pid={pid:?}, module={intent_module:?}, function={intent_function:?}, arity={expected_arity}, failure={failure:?}"
+                            );
+                        }
+                    }
+                    #[cfg(not(test))]
+                    let _ = failure;
                     owned = Some(retry_owned);
                     plan = Some(retry_plan);
                     return SelectedPendingBeamBuild::Retry;

@@ -9095,6 +9095,17 @@ fn map_fragment_install_rejection(
         | FragmentHeapCopyRejection::Word(_)
         | FragmentHeapCopyRejection::Projection(_)
         | FragmentHeapCopyRejection::MapSemantics(_) => {
+            #[cfg(any(test, feature = "test-observability"))]
+            {
+                std::thread_local! {
+                    static REPORTED_INVALID_FRAGMENT_SOURCE: std::cell::Cell<bool> = const {
+                        std::cell::Cell::new(false)
+                    };
+                }
+                if !REPORTED_INVALID_FRAGMENT_SOURCE.replace(true) {
+                    eprintln!("fragment install invalid source: {rejection:?}");
+                }
+            }
             RegionSetFragmentInstallRejection::InvalidSource
         }
     }
