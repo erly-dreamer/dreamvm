@@ -930,62 +930,8 @@ pub(super) fn projected_vm_args(
 /// `read_args_file`, whose file open uses that process working directory.
 /// An absolute path is used as-is.
 pub(super) fn read_vm_args(path: &Path) -> Result<erly_config::VmArgs, DaemonError> {
-    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    read_vm_args_recursive(path, &mut seen)
-}
-
-pub(super) fn read_vm_args_recursive(
-    path: &Path,
-    seen: &mut std::collections::HashSet<PathBuf>,
-) -> Result<erly_config::VmArgs, DaemonError> {
-    use erly_config::{VmArgs, VmFlag, parse_vm_args};
-
-    // Canonicalise so symlinks and `..` segments don't fool the cycle check.
-    let canonical = path
-        .canonicalize()
-        .map_err(|e| DaemonError::usage(format!("cannot resolve {}: {e}", path.display())))?;
-
-    if !seen.insert(canonical.clone()) {
-        return Err(DaemonError::usage(format!(
-            "-args_file cycle detected: {} is already in the include chain (canonical: {})",
-            path.display(),
-            canonical.display()
-        )));
-    }
-
-    let bytes = std::fs::read(path)
-        .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", path.display())))?;
-    let parsed = parse_vm_args(&bytes)
-        .map_err(|e| DaemonError::usage(format!("{}: {e}", path.display())))?;
-
-    // Splice in any nested -args_file directives at the point they appear.
-    let mut flags: Vec<VmFlag> = Vec::new();
-
-    for flag in parsed.flags {
-        if flag.name == "-args_file" {
-            // The first argument is the nested file path.
-            let nested_path_str = flag.args.first().ok_or_else(|| {
-                DaemonError::usage(format!(
-                    "{}: -args_file requires a path argument (line {})",
-                    path.display(),
-                    flag.line
-                ))
-            })?;
-            let nested_path = PathBuf::from(nested_path_str);
-
-            let nested = read_vm_args_recursive(&nested_path, seen)?;
-            flags.extend(nested.flags);
-        } else {
-            flags.push(flag);
-        }
-    }
-
-    // Remove the canonical path from `seen` after processing so it can be
-    // included again at a different point in the tree (OTP's behaviour;
-    // only *recursive* cycles are an error, not diamond-shaped includes).
-    seen.remove(&canonical);
-
-    Ok(VmArgs { flags })
+    let expanded = super::erlexec::read_erlexec_args_file(path)?;
+    Ok(erl_flags_to_vm_args(&expanded.before_extra))
 }
 
 /// Re-shape a flat argv flag stream (`["-name","n@h","-setcookie","c"]`) into

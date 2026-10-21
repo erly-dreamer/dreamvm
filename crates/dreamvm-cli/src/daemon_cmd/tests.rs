@@ -1018,17 +1018,32 @@ fn args_file_missing_nested_path_is_a_loud_error() {
 }
 
 #[test]
-fn args_file_missing_path_arg_is_a_loud_error() {
+fn read_vm_args_rejects_recursive_args_file_self_cycle() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path().join("root.args");
-    // -args_file with no argument is a usage error.
-    std::fs::write(&root, "-args_file\n").unwrap();
-    let err = read_vm_args(&root).unwrap_err();
+    let file = dir.path().join("self_cycle.args");
+    std::fs::write(
+        &file,
+        format!("-sname node\n-args_file {}\n", file.display()),
+    )
+    .unwrap();
+    let err = read_vm_args(&file).unwrap_err();
     assert!(
-        err.message.contains("-args_file requires"),
-        "expected usage error, got: {}",
+        err.message.contains("recursive -args_file include"),
+        "expected recursive -args_file include error message, got: {}",
         err.message
     );
+}
+
+#[test]
+fn read_vm_args_stops_before_extra() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("extra.args");
+    std::fs::write(&file, "-name node@host\n-extra -noshell\n").unwrap();
+    let parsed =
+        read_vm_args(&file).unwrap_or_else(|e| panic!("read_vm_args failed: {}", e.message));
+    let names: Vec<&str> = parsed.flags.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["-name"]);
+    assert_eq!(parsed.flags[0].args, ["node@host"]);
 }
 
 // -----------------------------------------------------------------------
@@ -1140,6 +1155,24 @@ fn erl_flags_args_file_missing_file_is_usage_error() {
     assert!(
         err.message.contains("cannot") || err.message.contains("No such"),
         "expected an IO error, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn expand_args_file_in_erl_flags_rejects_trailing_bare_args_file_in_included_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let included = dir.path().join("trailing_bare.args");
+    std::fs::write(&included, "-name child\n-args_file").unwrap();
+
+    let flags = vec![
+        "-args_file".to_string(),
+        included.to_string_lossy().into_owned(),
+    ];
+    let err = expand_args_file_in_erl_flags(flags).unwrap_err();
+    assert!(
+        err.message.contains("missing filename for -args_file"),
+        "expected missing filename error, got: {}",
         err.message
     );
 }

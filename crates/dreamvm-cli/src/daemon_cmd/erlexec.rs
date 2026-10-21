@@ -91,7 +91,6 @@ pub(super) fn massage_erlexec_args(
     let mut ordinary = Vec::new();
     let mut extra = Vec::new();
     let mut terminal_s = Vec::new();
-    let mut include_stack = std::collections::HashSet::new();
 
     for source in sources {
         let mut index = 0;
@@ -101,13 +100,9 @@ pub(super) fn massage_erlexec_args(
                     let filename = source.tokens.get(index + 1).ok_or_else(|| {
                         DaemonError::usage("-args_file requires a filename in the same flag source")
                     })?;
-                    expand_erlexec_args_file(
-                        Path::new(filename),
-                        &mut ordinary,
-                        &mut extra,
-                        &mut include_stack,
-                        0,
-                    )?;
+                    let expanded = read_erlexec_args_file(Path::new(filename))?;
+                    ordinary.extend(expanded.before_extra);
+                    extra.extend(expanded.extra);
                     index += 2;
                 }
                 "-extra" => {
@@ -157,16 +152,26 @@ pub(super) fn erlexec_environment_source(value: Option<String>) -> Option<Erlexe
     })
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(in crate::daemon_cmd) struct ExpandedArgsFile {
+    pub(in crate::daemon_cmd) before_extra: Vec<String>,
+    pub(in crate::daemon_cmd) extra: Vec<String>,
+}
+
+pub(in crate::daemon_cmd) fn read_erlexec_args_file(
+    path: &Path,
+) -> Result<ExpandedArgsFile, DaemonError> {
+    let mut visited = Vec::new();
+    expand_erlexec_args_file(path, &mut visited)
+}
+
 pub(super) const MAX_ERLEXEC_ARGS_FILE_DEPTH: usize = 128;
 
 pub(super) fn expand_erlexec_args_file(
     path: &Path,
-    ordinary: &mut Vec<String>,
-    extra: &mut Vec<String>,
-    include_stack: &mut std::collections::HashSet<PathBuf>,
-    depth: usize,
-) -> Result<(), DaemonError> {
-    if depth >= MAX_ERLEXEC_ARGS_FILE_DEPTH {
+    visited: &mut Vec<PathBuf>,
+) -> Result<ExpandedArgsFile, DaemonError> {
+    if visited.len() >= MAX_ERLEXEC_ARGS_FILE_DEPTH {
         return Err(DaemonError::usage(format!(
             "-args_file nesting exceeds {MAX_ERLEXEC_ARGS_FILE_DEPTH} files at {}",
             path.display()
@@ -175,12 +180,13 @@ pub(super) fn expand_erlexec_args_file(
     let canonical = path
         .canonicalize()
         .map_err(|error| DaemonError::usage(format!("cannot open {}: {error}", path.display())))?;
-    if !include_stack.insert(canonical.clone()) {
+    if visited.contains(&canonical) {
         return Err(DaemonError::usage(format!(
-            "-args_file cycle detected at {}",
+            "recursive -args_file include cycle detected at {}",
             path.display()
         )));
     }
+    visited.push(canonical);
 
     let bytes = std::fs::read(path)
         .map_err(|error| DaemonError::usage(format!("cannot read {}: {error}", path.display())))?;
@@ -191,47 +197,46 @@ pub(super) fn expand_erlexec_args_file(
             error.valid_up_to()
         ))
     })?;
-    let mut tokens = tokenize_erlexec_string(text, true);
-    if !tokens.iter().any(|token| token == "-extra") {
-        tokens.push("--".to_owned());
-    }
+    let tokens = tokenize_erlexec_string(text, true);
 
     let result = (|| {
+        let mut out = ExpandedArgsFile::default();
+        let mut saw_extra = false;
         let mut index = 0;
         while index < tokens.len() {
             match tokens[index].as_str() {
                 "-args_file" => {
                     let filename = tokens.get(index + 1).ok_or_else(|| {
                         DaemonError::usage(format!(
-                            "{}: -args_file requires a filename",
+                            "{}: missing filename for -args_file (-args_file requires a filename)",
                             path.display()
                         ))
                     })?;
                     // erlexec opens every nested filename relative to the
                     // launcher's current working directory, not its parent
                     // args file.
-                    expand_erlexec_args_file(
-                        Path::new(filename),
-                        ordinary,
-                        extra,
-                        include_stack,
-                        depth + 1,
-                    )?;
+                    let nested = expand_erlexec_args_file(Path::new(filename), visited)?;
+                    out.before_extra.extend(nested.before_extra);
+                    out.extra.extend(nested.extra);
                     index += 2;
                 }
                 "-extra" => {
-                    extra.extend(tokens[index + 1..].iter().cloned());
+                    saw_extra = true;
+                    out.extra.extend(tokens[index + 1..].iter().cloned());
                     break;
                 }
                 _ => {
-                    ordinary.push(tokens[index].clone());
+                    out.before_extra.push(tokens[index].clone());
                     index += 1;
                 }
             }
         }
-        Ok(())
+        if !tokens.is_empty() && !saw_extra {
+            out.before_extra.push("--".to_string());
+        }
+        Ok(out)
     })();
-    include_stack.remove(&canonical);
+    visited.pop();
     result
 }
 
@@ -331,26 +336,34 @@ pub(super) fn expand_args_file_in_erl_flags(
     tokens: Vec<String>,
 ) -> Result<Vec<String>, DaemonError> {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut extra: Vec<String> = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
-        if tokens[i] == "-args_file" {
-            // Consume the path argument.
+        if tokens[i] == "-extra" {
+            extra.extend(tokens[i + 1..].iter().cloned());
+            break;
+        } else if tokens[i] == "-args_file" {
             i += 1;
             let path_str = tokens.get(i).ok_or_else(|| {
                 DaemonError::usage("-args_file on the command line requires a path argument")
             })?;
             i += 1;
-            // Use the existing recursive reader (cycle detection, nested chaining).
-            let parsed = read_vm_args(Path::new(path_str.as_str()))?;
-            // Convert each VmFlag back to tokens: name, then each arg value.
-            for flag in &parsed.flags {
-                out.push(flag.name.clone());
-                out.extend(flag.args.iter().cloned());
-            }
+            let expanded = read_erlexec_args_file(Path::new(path_str))?;
+            out.extend(
+                expanded
+                    .before_extra
+                    .into_iter()
+                    .filter(|token| token != "--"),
+            );
+            extra.extend(expanded.extra);
         } else {
             out.push(tokens[i].clone());
             i += 1;
         }
+    }
+    if !extra.is_empty() {
+        out.push("-extra".to_string());
+        out.extend(extra);
     }
     Ok(out)
 }
