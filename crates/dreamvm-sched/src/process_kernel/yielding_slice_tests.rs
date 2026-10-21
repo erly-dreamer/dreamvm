@@ -567,11 +567,22 @@ fn check_printer_root_order(refuse_order_once: bool) {
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn real_map_construction_root_order_survives_collection_and_refusal() {
+fn real_map_construction_root_order_survives_live_collection() {
+    check_map_construction_root_order(false);
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn real_map_construction_root_order_allocation_is_terminal() {
+    check_map_construction_root_order(true);
+}
+
+#[cfg(feature = "test-observability")]
+fn check_map_construction_root_order(refuse_order_once: bool) {
     use erly_etf::Term;
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
-        .spawn(|| {
+        .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -646,7 +657,11 @@ fn real_map_construction_root_order_survives_collection_and_refusal() {
             let mut collected_while_live = false;
             let mut gc_reply = false;
             let mut result = None;
-            while result.is_none() || !gc_reply || scheduler.kernel.has_beam_tasks() {
+            let mut terminal_failure = false;
+            while (result.is_none() && !terminal_failure)
+                || !gc_reply
+                || scheduler.kernel.has_beam_tasks()
+            {
                 assert!(
                     Instant::now() < deadline,
                     "constructor root-order collection deadline"
@@ -659,7 +674,9 @@ fn real_map_construction_root_order_survives_collection_and_refusal() {
                             && scheduler.kernel.test_has_resident_yielding_bif(&caller)
                         {
                             gc_before = Some(scheduler.vm_registries().gc_accounting.totals().0);
-                            PROBE.with(|probe| probe.borrow_mut().root_refuse_order_once = true);
+                            PROBE.with(|probe| {
+                                probe.borrow_mut().root_refuse_order_once = refuse_order_once
+                            });
                             assert!(
                                 scheduler
                                     .kernel
@@ -686,10 +703,25 @@ fn real_map_construction_root_order_survives_collection_and_refusal() {
                         }
                     }
                     crate::RunResult::Exception(pid, failure) => {
-                        if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = failure {
+                        if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                            failure
+                        {
                             let (class, _, reason, stacktrace) = exception.into_parts();
-                            panic!("constructor fixture {pid:?}: {class:?}, reason={:?}, stacktrace={:?}",
-                                dreamvm_etf::owned_to_etf(reason), dreamvm_etf::owned_to_etf(stacktrace));
+                            assert!(
+                                refuse_order_once,
+                                "unexpected constructor exception {class:?}: {:?}, {:?}",
+                                dreamvm_etf::owned_to_etf(reason.clone()),
+                                dreamvm_etf::owned_to_etf(stacktrace)
+                            );
+                            assert_eq!(pid, caller);
+                            assert!(!terminal_failure);
+                            assert_eq!(
+                                dreamvm_etf::owned_to_etf(reason).unwrap(),
+                                Term::Atom(erly_symbols::Atom::known("system_limit"))
+                            );
+                            terminal_failure = true;
+                            assert!(!scheduler.kernel.test_has_resident_yielding_bif(&caller));
+                            continue;
                         }
                         panic!("constructor fixture {pid:?}: {failure:?}")
                     }
@@ -711,15 +743,28 @@ fn real_map_construction_root_order_survives_collection_and_refusal() {
             }
             scheduler.test_surrender_slot_per_yielded_slice(false);
             assert!(gc_before.is_some());
-            assert!(collected_while_live);
+            if !refuse_order_once {
+                assert!(collected_while_live);
+            }
+            assert_eq!(terminal_failure, refuse_order_once);
+            assert!(!scheduler.kernel.test_has_resident_yielding_bif(&caller));
+            assert!(!scheduler.kernel.has_beam_tasks());
             assert!(gc_reply);
-            assert_eq!(result, Some(Term::Atom(erly_symbols::Atom::known("true"))));
+            assert_eq!(
+                result,
+                if refuse_order_once {
+                    None
+                } else {
+                    Some(Term::Atom(erly_symbols::Atom::known("true")))
+                }
+            );
             PROBE.with(|probe| {
                 let probe = probe.borrow();
                 assert!(probe.root_order_calls > 1000);
+                assert_eq!(probe.root_semantic_calls, 0);
                 assert!(
                     !probe.root_refuse_order_once,
-                    "the actual comparator retry consumed the refusal"
+                    "the actual comparator consumed the terminal refusal"
                 );
             });
         })

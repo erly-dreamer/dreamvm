@@ -4,7 +4,7 @@
 %% the OTP maps.beam user-module body via the erts_internal:map_next/3 iterator
 %% protocol) alongside the native ones (intersect_with/3, merge_with/3,
 %% update_with/3,4, keys/values/to_list, iterator/2). Each probe returns a
-%% term whose shape is pinned against OTP 29.0.1 by the Rust harness in
+%% term whose shape is pinned against OTP 29.0.5 by the Rust harness in
 %% crates/dreamvm-bif-maps/tests/maps_advanced_diff.rs.
 %%
 %% Map-valued results are normalised with lists:sort(maps:to_list(M)) so the
