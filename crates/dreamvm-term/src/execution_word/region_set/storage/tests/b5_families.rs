@@ -2753,10 +2753,15 @@ mod collection_lease_resources {
     static ALLOCATOR: dreamvm_alloc::Allocator<std::alloc::System> =
         dreamvm_alloc::Allocator::system();
 
+    type PhaseObservation = (
+        VmAccounting,
+        Option<(CollectionAllocationSnapshot, AllocationSnapshot)>,
+    );
+
     // Fixed phase storage, following the existing collection observer. The
     // callback only reads the original accounting authority and stores scalars.
     thread_local! {
-        static PHASE: RefCell<Option<(VmAccounting, Option<(CollectionAllocationSnapshot, AllocationSnapshot)>)>> =
+        static PHASE: RefCell<Option<PhaseObservation>> =
             const { RefCell::new(None) };
     }
 

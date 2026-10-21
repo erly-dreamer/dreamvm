@@ -986,7 +986,7 @@ fn trace_b5_reachability_inner(
             &mut cursor,
             &mut origin_allocations,
             traversal_bound,
-            lease_totals.as_deref_mut(),
+            lease_totals,
         )?;
     }
     Ok(reachability)
