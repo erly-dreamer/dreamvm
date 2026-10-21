@@ -22,6 +22,15 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: Vec<ExecutionWord>,
     ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
+        self.start_fragment_root_batch_detach_for_purpose(lease, roots, false)
+    }
+
+    fn start_fragment_root_batch_detach_for_purpose(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: Vec<ExecutionWord>,
+        copy_literals: bool,
+    ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
         if roots.is_empty() {
             return Err(RegionSetFragmentDetachRejection::ZeroRoots);
         }
@@ -41,6 +50,7 @@ impl RegionSetOwner {
             &source,
             &roots,
             RegionSetFragmentDetachFaultSelector::default(),
+            copy_literals,
         )?;
         let hybrid = prepare_detach_hybrid_materializer(&traversal)?;
         // Discovery already owns this exact node cohort. Reserve only its
@@ -77,9 +87,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: Vec<ExecutionWord>,
     ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
-        let mut session = self.start_fragment_root_batch_detach(lease, roots)?;
-        session.traversal.copy_literals = true;
-        Ok(session)
+        self.start_fragment_root_batch_detach_for_purpose(lease, roots, true)
     }
 
     /// Advance at most one charged unit of a suspended Fragment detach.

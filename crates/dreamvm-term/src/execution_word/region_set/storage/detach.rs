@@ -313,10 +313,11 @@ pub(super) fn encode_detached_execution_word(
                 .record_pointer(slot_index)
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             let ordinal = *index
-                .get(&RegionSetDetachCoordinate::Descriptor {
+                .get(&RegionSetDetachCoordinate::descriptor(
                     slot_index,
-                    slot_generation: slot.generation,
-                })
+                    slot.generation,
+                    reference,
+                ))
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             let offset = nodes
                 .get(ordinal)
@@ -418,12 +419,14 @@ pub(super) fn trace_region_set_detach_cohort(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
     faults: RegionSetFragmentDetachFaultSelector,
+    copy_literals: bool,
 ) -> Result<RegionSetDetachTraversal, RegionSetFragmentDetachRejection> {
     trace_region_set_detach_cohort_with_hybrid_replacements(
         capture_allocator(),
         source,
         roots,
         faults,
+        copy_literals,
         None,
     )
 }
@@ -543,10 +546,7 @@ pub(super) fn refresh_detach_traversal_after_collection(
                 let (slot, _, _) = source
                     .record_pointer(slot_index)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                RegionSetDetachCoordinate::Descriptor {
-                    slot_index,
-                    slot_generation: slot.generation,
-                }
+                RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference)
             }
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
@@ -629,10 +629,7 @@ fn persistent_root_from_detach_word(
                     let (slot, _, _) = source
                         .record_pointer(slot_index)
                         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                    RegionSetDetachCoordinate::Descriptor {
-                        slot_index,
-                        slot_generation: slot.generation,
-                    }
+                    RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference)
                 }
                 _ => unreachable!("the compound arm was selected above"),
             };
@@ -669,14 +666,14 @@ fn persistent_root_from_detach_word(
                 }
                 return Ok(root);
             }
-            let mut traversal = trace_region_set_detach_cohort_with_hybrid_replacements(
+            let traversal = trace_region_set_detach_cohort_with_hybrid_replacements(
                 original_traversal.index.allocator().clone(),
                 &source,
                 &[word],
                 RegionSetFragmentDetachFaultSelector::default(),
+                original_traversal.copy_literals,
                 Some((original_traversal, replacements)),
             )?;
-            traversal.copy_literals = original_traversal.copy_literals;
             let commit = seal_region_set_detach_traversal(
                 owner,
                 lease,
@@ -843,14 +840,14 @@ pub(super) fn advance_detach_hybrid_materializer(
         if hybrid.cursor == hybrid.order.len() {
             let source = LiveB5Source::open_region_set_detach(owner)
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let mut replaced = trace_region_set_detach_cohort_with_hybrid_replacements(
+            let replaced = trace_region_set_detach_cohort_with_hybrid_replacements(
                 traversal.nodes.allocator().clone(),
                 &source,
                 roots,
                 RegionSetFragmentDetachFaultSelector::default(),
+                traversal.copy_literals,
                 Some((traversal, &hybrid.replacements)),
             )?;
-            replaced.copy_literals = traversal.copy_literals;
             cancellation_maps
                 .try_reserve(
                     replaced
@@ -1106,7 +1103,7 @@ pub(super) fn detach_region_set_root_batch(
 ) -> Result<RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection> {
     let source = LiveB5Source::open_region_set_detach(owner)
         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-    let traversal = trace_region_set_detach_cohort(&source, roots, faults)?;
+    let traversal = trace_region_set_detach_cohort(&source, roots, faults, false)?;
     if traversal.hybrid_nodes.is_empty() {
         return seal_region_set_detach_traversal(owner, lease, roots, traversal, faults);
     }

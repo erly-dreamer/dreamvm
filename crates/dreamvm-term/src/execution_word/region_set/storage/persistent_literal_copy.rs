@@ -136,10 +136,7 @@ fn ordinal(
             let (slot, _, _) = source
                 .record_pointer(slot_index)
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            RegionSetDetachCoordinate::Descriptor {
-                slot_index,
-                slot_generation: slot.generation,
-            }
+            RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference)
         }
     };
     index

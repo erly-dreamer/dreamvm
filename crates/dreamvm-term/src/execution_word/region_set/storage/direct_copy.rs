@@ -106,10 +106,11 @@ fn graph_value(
             PreparedTermBuildValue::Node(
                 *traversal
                     .index
-                    .get(&RegionSetDetachCoordinate::Descriptor {
+                    .get(&RegionSetDetachCoordinate::descriptor(
                         slot_index,
-                        slot_generation: slot.generation,
-                    })
+                        slot.generation,
+                        reference,
+                    ))
                     .ok_or_else(invalid)?,
             )
         }
@@ -664,6 +665,7 @@ impl RegionSetOwner {
             &source,
             roots,
             RegionSetFragmentDetachFaultSelector::default(),
+            false,
         ) {
             Ok(traversal) => traversal,
             Err(RegionSetFragmentDetachRejection::UnsupportedFamily(_)) => {
@@ -727,10 +729,11 @@ impl RegionSetOwner {
                                 .ok()?;
                             let slot_index = usize::try_from(reference.owner_slot() - 1).ok()?;
                             let (slot, _, _) = source.record_pointer(slot_index).ok()?;
-                            RegionSetDetachCoordinate::Descriptor {
+                            RegionSetDetachCoordinate::descriptor(
                                 slot_index,
-                                slot_generation: slot.generation,
-                            }
+                                slot.generation,
+                                reference,
+                            )
                         }
                         _ => return None,
                     };

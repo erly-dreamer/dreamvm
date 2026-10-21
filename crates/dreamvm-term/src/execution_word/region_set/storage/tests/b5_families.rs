@@ -118,6 +118,7 @@ fn physical_boxed_requested_bytes(owner: &RegionSetOwner) -> usize {
             physical::ColdRecord::Fun(record) => size_of_val(&**record),
 
             physical::ColdRecord::MagicRef(record) => size_of_val(&**record),
+            physical::ColdRecord::LiteralArea(record) => size_of_val(&**record),
             _ => 0,
         })
         .sum();
@@ -3180,4 +3181,129 @@ pub(super) mod collection_lease_resources {
             during.total.max(returned.total)
         );
     }
+}
+
+#[test]
+fn b5_literal_source_cohort_preserves_original_projection_and_compacts_together() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (key, key_probe) = fragments.tuple_root(&[7]);
+    let (value, value_probe) = fragments.tuple_root(&[9, 11]);
+    let forest = Arc::new(
+        PersistentSemanticForest::from_persistent_binding_roots(key.clone(), value.clone())
+            .unwrap(),
+    );
+    let binding = PersistentRoot::from_persistent_term_value(
+        value.fragment_root().unwrap().clone(),
+        std::num::NonZeroUsize::new(8),
+        Some(Arc::clone(&forest)),
+    );
+    let source = Arc::clone(binding.persistent_term_source().unwrap());
+    let count = NonZeroU32::new(u32::try_from(forest.literal_sources.len()).unwrap()).unwrap();
+    assert_eq!(count.get(), 2);
+    let mut descriptors = vec![Some(float(3.5))];
+    for selection in &forest.literal_sources {
+        descriptors.push(Some(ResidentDescriptorInput::LiteralArea(
+            ResidentLiteralAreaDescriptor {
+                source: Arc::clone(&source),
+                selection: *selection,
+                first_slot: NonZeroU32::new(2).unwrap(),
+                slot_count: count,
+            },
+        )));
+    }
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: descriptors.into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 3,
+        },
+    )
+    .unwrap();
+    drop(binding);
+    drop(key);
+    drop(value);
+    drop(forest);
+    let opened = LiveB5Source::open(&owner).unwrap();
+    let literal = opened.core.cold[2].record.literal_area();
+    let root = opened
+        .literal_projection_word(
+            literal,
+            source
+                .literal_forest
+                .as_ref()
+                .unwrap()
+                .literal_root_projection(1)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(root, external_word(3));
+    let value = RegionSetTermRef {
+        owner: &owner,
+        word: root,
+        source: Some(&opened),
+        _thread_bound: PhantomData,
+    };
+    assert_eq!(value.tuple_arity().unwrap(), Some(2));
+    assert_eq!(
+        value
+            .with_tuple_element(0, |child| child.as_small())
+            .unwrap(),
+        Some(Some(9))
+    );
+    assert_eq!(
+        value
+            .with_tuple_element(1, |child| child.as_small())
+            .unwrap(),
+        Some(Some(11))
+    );
+    assert_eq!(value.shared_copy_words().unwrap(), 0);
+    assert_eq!(
+        owner.requested_bytes().unwrap(),
+        physical_requested_bytes(&owner)
+    );
+    let collected = owner.collect_stopped(Box::new([root])).ok().unwrap();
+    assert_eq!(collected.report.reachable_descriptors, 2);
+    assert_eq!(collected.roots.as_ref(), &[external_word(2)]);
+    let opened = LiveB5Source::open(&collected.owner).unwrap();
+    for index in 0..2 {
+        let literal = opened.core.cold[index].record.literal_area();
+        assert_eq!(literal.first_slot.get(), 1);
+        assert_eq!(literal.slot_count.get(), 2);
+        assert!(Arc::ptr_eq(&literal.source, &source));
+    }
+    assert_eq!(
+        collected.owner.requested_bytes().unwrap(),
+        physical_requested_bytes(&collected.owner)
+    );
+    collected.owner.close();
+    assert!(key_probe.upgrade().is_some());
+    assert!(value_probe.upgrade().is_some());
+    drop(source);
+    assert!(key_probe.upgrade().is_none());
+    assert!(value_probe.upgrade().is_none());
+}
+
+#[test]
+fn b5_detach_coordinates_keep_source_offsets_and_shapes_distinct() {
+    let coordinate = |offset, kind| {
+        let word = ExecutionWord::external(kind, 3, offset).unwrap();
+        let DecodedExecutionWord::External(reference) = word.decode().unwrap() else {
+            panic!("external constructor yields an external word");
+        };
+        RegionSetDetachCoordinate::descriptor(2, DescriptorSlotGeneration::INITIAL, reference)
+    };
+    let first = coordinate(4, ExternalKind::Boxed);
+    let second = coordinate(8, ExternalKind::Boxed);
+    let cons = coordinate(4, ExternalKind::Cons);
+    let mut ordinals = std::collections::HashMap::new();
+    assert_eq!(ordinals.insert(first, 0), None);
+    assert_eq!(ordinals.insert(second, 1), None);
+    assert_eq!(ordinals.insert(cons, 2), None);
+    assert_eq!(ordinals.get(&coordinate(4, ExternalKind::Boxed)), Some(&0));
+    assert_eq!(ordinals.get(&coordinate(8, ExternalKind::Boxed)), Some(&1));
+    assert_eq!(ordinals.get(&coordinate(4, ExternalKind::Cons)), Some(&2));
 }

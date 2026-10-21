@@ -5548,7 +5548,7 @@ enum RegionSetTermWalkFrame {
     },
     Leave {
         edge: RegionSetTermWalkEdge,
-        identity: (DirectSpace, usize),
+        identity: RegionSetDetachCoordinate,
     },
 }
 
@@ -8134,6 +8134,44 @@ impl<'owner> LiveB5Source<'owner> {
             }
         }
         Ok(consume(slot, plan, record))
+    }
+
+    fn literal_field_word(
+        &self,
+        reference: ExternalReference,
+        index: usize,
+    ) -> Result<ExecutionWord, PersistentMapRejection> {
+        self.with_validated_external(
+            reference,
+            RelocationWordLocation::Root(0),
+            |_, plan, record| {
+                if plan.kind != DescriptorRecordKind::ResidentLiteralArea {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let descriptor = record.literal_area();
+                let forest = descriptor
+                    .source
+                    .literal_forest
+                    .as_deref()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let value = forest.literal_source_value(
+                    descriptor.selection,
+                    reference.word_offset(),
+                    match reference.kind() {
+                        ExternalKind::Boxed => FragmentRootShape::Boxed,
+                        ExternalKind::Cons => FragmentRootShape::Cons,
+                    },
+                )?;
+                let SemanticValue::Object(object) = value else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                self.literal_projection_word(
+                    descriptor,
+                    forest.literal_object_field_projection(object, index)?,
+                )
+            },
+        )
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
     }
 
     /// Translate a retained original selection into this receiver's actual
@@ -18493,7 +18531,7 @@ fn rewrite_descriptor_children(
         .map_err(|_| B5RelocationRejection::DescriptorAllocationFailure { one_based_slot })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegionSetDetachCoordinate {
     Direct {
         space: DirectSpace,
@@ -18502,7 +18540,52 @@ enum RegionSetDetachCoordinate {
     Descriptor {
         slot_index: usize,
         slot_generation: DescriptorSlotGeneration,
+        word_offset: u64,
+        shape: FragmentRootShape,
     },
+}
+
+impl std::hash::Hash for RegionSetDetachCoordinate {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        match self {
+            Self::Direct { space, index } => {
+                0_u8.hash(state);
+                space.hash(state);
+                index.hash(state);
+            }
+            Self::Descriptor {
+                slot_index,
+                slot_generation,
+                word_offset,
+                shape,
+            } => {
+                1_u8.hash(state);
+                slot_index.hash(state);
+                slot_generation.hash(state);
+                word_offset.hash(state);
+                (*shape as u8).hash(state);
+            }
+        }
+    }
+}
+
+impl RegionSetDetachCoordinate {
+    fn descriptor(
+        slot_index: usize,
+        slot_generation: DescriptorSlotGeneration,
+        reference: ExternalReference,
+    ) -> Self {
+        Self::Descriptor {
+            slot_index,
+            slot_generation,
+            word_offset: reference.word_offset(),
+            shape: match reference.kind() {
+                ExternalKind::Boxed => FragmentRootShape::Boxed,
+                ExternalKind::Cons => FragmentRootShape::Cons,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -19007,6 +19090,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
     faults: RegionSetFragmentDetachFaultSelector,
+    copy_literals: bool,
     hybrid_replacements: Option<(
         &RegionSetDetachTraversal,
         &[RegionSetDetachHybridReplacement],
@@ -19051,10 +19135,8 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                 let (slot, record_plan, record) = source
                     .record_pointer(slot_index)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                let coordinate = RegionSetDetachCoordinate::Descriptor {
-                    slot_index,
-                    slot_generation: slot.generation,
-                };
+                let coordinate =
+                    RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference);
                 if let Some(ordinal) = index.get(&coordinate).copied() {
                     if let Some(parent) = parent {
                         edges[parent]
@@ -19418,7 +19500,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
         }
     }
     Ok(RegionSetDetachTraversal {
-        copy_literals: false,
+        copy_literals,
         nodes,
         index,
         binary_carriers,
@@ -19778,6 +19860,7 @@ fn seal_region_set_detach_source(
                 let RegionSetDetachCoordinate::Descriptor {
                     slot_index,
                     slot_generation,
+                    ..
                 } = node.coordinate
                 else {
                     return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
@@ -20244,6 +20327,7 @@ fn seal_region_set_detach_source(
                 let RegionSetDetachCoordinate::Descriptor {
                     slot_index,
                     slot_generation,
+                    ..
                 } = node.coordinate
                 else {
                     return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
@@ -20468,10 +20552,7 @@ fn seal_region_set_detach_source(
                     .record_pointer(slot_index)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                 (
-                    RegionSetDetachCoordinate::Descriptor {
-                        slot_index,
-                        slot_generation: slot.generation,
-                    },
+                    RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference),
                     FragmentRootShape::Boxed,
                 )
             }
