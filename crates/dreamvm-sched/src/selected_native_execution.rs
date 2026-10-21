@@ -430,6 +430,25 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
             .map_err(SelectedNativeLoanRefusal::Entry)
     }
 
+    /// Commit an actual entered child after every machine and bank loan ends.
+    #[cfg(feature = "integer-machine-child-jit")]
+    #[doc(hidden)]
+    pub fn commit_entered_native_machine_child(
+        &mut self,
+        caller: &dreamvm_interp::NativeLocalCallEntryRequest,
+        child: &dreamvm_interp::NativeLocalCallEntryRequest,
+        site: dreamvm_interp::NativeMachineChildSite,
+        packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
+        stopped: dreamvm_interp::NativeIntegerBankResume,
+        status: u32,
+    ) -> Result<(), SelectedNativeLoanRefusal> {
+        let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &mut self.source else {
+            return Err(SelectedNativeLoanRefusal::NotBeam);
+        };
+        dispatcher.commit_entered_native_machine_child(caller, child, site, packet, stopped, status)
+            .map_err(SelectedNativeLoanRefusal::Entry)
+    }
+
     /// Qualify a ready callee against the original Dispatcher call source.
     #[doc(hidden)]
     pub fn prepare_ready_native_external_call(

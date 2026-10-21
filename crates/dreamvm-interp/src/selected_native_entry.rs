@@ -376,6 +376,8 @@ impl NativeMachineChildSite {
     pub fn observed_epoch(&self) -> u64 {
         self.commit.observed
     }
+    /// Exact already-admitted child entry for an unchanged fresh refusal.
+    pub fn child_entry_source(&self) -> InstructionSource { self.commit.source }
     /// Original selected instruction charge, paid by generated admission once.
     pub fn debit(&self) -> u32 {
         self.debit
@@ -2974,6 +2976,116 @@ impl Dispatcher<'_, '_> {
         Ok(())
     }
 
+    /// Transfer one already-entered machine child without resolving or charging.
+    /// Invalid entered state is a protocol incident, never an unpaid fallback.
+    #[cfg(feature = "integer-machine-child-jit")]
+    #[doc(hidden)]
+    pub fn commit_entered_native_machine_child(
+        &mut self,
+        caller: &NativeLocalCallEntryRequest,
+        child: &NativeLocalCallEntryRequest,
+        site: NativeMachineChildSite,
+        child_packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
+        stopped: NativeIntegerBankResume,
+        status: u32,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        let (_, child_capacity) = site.capacity.ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let state = self.process.native_local_call.active.as_ref().ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if state.generation != caller.generation || site.caller_generation != caller.generation
+            || !Arc::ptr_eq(&state.owner.0, &caller.owner.0)
+            || !Arc::ptr_eq(&caller.owner.0, &self.cur_module.owner().record)
+            || state.source != site.successor || state.resume != site.successor.offset.index() as u64 + 1
+            || self.process.native_local_call.pending_external.is_some()
+            || self.process.native_local_call.next.unwrap_or(core::num::NonZeroU64::MIN) != child.generation
+            || stopped.reductions != self.process.fcalls || stopped.observed_epoch != site.commit.observed
+            || child_packet.has_external_calls() || !(1..=4).contains(&status)
+        { return Err(NativeLocalCallEntryRefusal::Publication); }
+        let parent_count = state.parents;
+        let missing_y = parent_count.checked_add(usize::from(state.frame_words)).ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let top = self.process.y_stack.len().checked_add(missing_y).ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let needed_calls = self.process.call_stack.len().checked_add(self.process.native_local_call.retained_call_frames)
+            .and_then(|count| count.checked_add(parent_count)).and_then(|count| count.checked_add(1))
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if top > self.process.y_stack.capacity() || needed_calls > self.process.call_stack.capacity()
+            || stopped.parent_count > child_capacity
+            || self.process.native_local_call.bank.as_ref().is_none_or(|bank| !bank.frozen)
+            || self.process.native_local_call.external_spare.as_ref().and_then(|attachment| attachment.bank.as_ref())
+                .is_none_or(|bank| bank.parents.len() != child_capacity || bank.frozen != (status != 4))
+        { return Err(NativeLocalCallEntryRefusal::Publication); }
+        let child_site = if status == 4 {
+            if stopped.source != site.commit.source || stopped.frame_words != 0 || stopped.parent_count != 0 {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            None
+        } else {
+            Some(child_packet.verify_current_frame(stopped.source, INTEGER_RUNNING_X_WORDS, INTEGER_CURRENT_Y_WORDS)
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?)
+        };
+        let child_words = self.process.stack_words.checked_add(stopped.parent_count.checked_mul(2).ok_or(NativeLocalCallEntryRefusal::Publication)?)
+            .and_then(|words| words.checked_add(usize::from(stopped.frame_words)))
+            .and_then(|words| words.checked_add(usize::from(child_site.is_some_and(|site| site.frame_open()))))
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let mut attachment = self.process.native_local_call.external_spare.take().expect("entered child storage is preadmitted");
+        let child_bank = attachment.bank.take().expect("actual stopped child bank");
+        let mut parent_bank = self.process.native_local_call.bank.replace(child_bank).expect("actual frozen caller bank");
+        parent_bank.x.fill(self.process.nil_word);
+        parent_bank.live_x = 0;
+        attachment.continuation_live_y = parent_bank.live_y;
+        attachment.bank = Some(parent_bank);
+        attachment.state = self.process.native_local_call.active.take();
+        attachment.successor = Some(site.successor);
+        attachment.y_hole_start = self.process.y_stack.len();
+        self.process.y_stack.resize(top, self.process.nil_word);
+        self.process.y_top = top;
+        self.process.native_local_call.retained_call_frames += parent_count;
+        let target = ExecutionModuleOwner { record: Arc::clone(&child.owner.0) };
+        let caller_owner = self.cur_module.replace(target);
+        // Use the ordinary push helper so frame-derived purge and trace counters
+        // remain owned by the original ReturnFrame lifecycle.
+        self.process.push_return_frame(ReturnFrame {
+            return_ip: site.successor.offset.index(),
+            return_module: Some(caller_owner),
+            caller_y_top: self.process.y_top,
+            caller_stack_words: self.process.stack_words,
+            return_trace: None,
+            resident_ets_fold: None,
+            retained_y_ceiling: 0,
+            debugger_saved_x: None,
+            native_caller: Some(attachment),
+        });
+        self.process.ip = child.entry_ip;
+        self.slot_steps = child.slot_steps;
+        self.process.gates.clear_paid_call_source();
+        self.commit_native_local_call_entry(child, site.commit);
+        if status == 4 {
+            // The child's public entry refused before changing its bank. Its
+            // CallExt is already paid; ordinary bytecode starts at that child.
+            let bank = self.process.native_local_call.bank.as_mut().expect("actual refused child bank");
+            self.process.x_regs.fill(self.process.nil_word);
+            self.process.x_regs[..child.arity as usize].copy_from_slice(&bank.x[..child.arity as usize]);
+            bank.x.fill(self.process.nil_word);
+            bank.y.fill(dreamvm_term::execution_word_proof().non_value());
+            bank.live_x = 0;
+            bank.live_y = 0;
+            bank.frozen = false;
+            self.process.native_local_call.active = None;
+            self.process.record_gc_live(child.arity);
+        } else {
+            let child_site = child_site.expect("stopped child source is certified");
+            let state = self.process.native_local_call.active.as_mut().expect("entered child owns active state");
+            state.capacity = child_capacity;
+            state.parents = stopped.parent_count;
+            state.frame_words = stopped.frame_words;
+            state.source = stopped.source;
+            state.resume = stopped.source.offset.index() as u64 + 1;
+            state.paid = child_site.debit().paid_reductions();
+            self.process.ip = stopped.source.offset.index();
+            self.process.stack_words = child_words;
+        }
+        self.process.gates.note_native_state();
+        Ok(())
+    }
+
     /// Qualify only an existing retained call and a warm ready integer target.
     /// No cold request, debit, frame or active entry is published here.
     #[doc(hidden)]
@@ -4381,6 +4493,92 @@ impl NativeLocalCallLoan<'_, '_> {
     ) -> R {
         let heap = self.heap.observation();
         run(self.process, heap)
+    }
+
+    /// Validate an actual stopped child and retain the caller at its successor.
+    /// The generated entered receipt is consumed outside this lexical loan.
+    #[cfg(feature = "integer-machine-child-jit")]
+    #[doc(hidden)]
+    pub fn freeze_entered_native_machine_caller(
+        &mut self,
+        site: &NativeMachineChildSite,
+        caller_packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
+        mut caller_frame: NativeIntegerFrame,
+        child: &NativeLocalCallEntryRequest,
+        child_packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
+        stopped: NativeIntegerBankResume,
+        status: u32,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        let (_, child_capacity) = site.capacity.ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let action = caller_packet.external_call(site.source).ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if self.request.generation != site.caller_generation
+            || caller_frame.source != site.source || caller_frame.resume != site.source.offset.index() as u64 + 1
+            || action.target.map(|target| target.source()) != Some(site.successor)
+            || !matches!(action.kind, dreamvm_ir::ControlFlowEdgeKind::CallReturn { .. })
+            || stopped.observed_epoch != site.commit.observed || stopped.reductions != caller_frame.reductions
+            || stopped.source.function.module != child.owner.module().semantic_identity()
+            || stopped.parent_count > child_capacity || !(1..=4).contains(&status)
+            || child_packet.has_external_calls()
+        { return Err(NativeLocalCallEntryRefusal::Publication); }
+        let mut live_x = 0u8;
+        let mut live_y = 0u8;
+        if status == 4 {
+            if stopped.source != site.commit.source || stopped.parent_count != 0 || stopped.frame_words != 0 {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            live_x = (1u8 << child.arity) - 1;
+        } else {
+            let current = child_packet.verify_current_frame(stopped.source, INTEGER_RUNNING_X_WORDS, INTEGER_CURRENT_Y_WORDS)
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            if current.frame_words() != stopped.frame_words { return Err(NativeLocalCallEntryRefusal::Publication); }
+            for root in current.roots() {
+                match root.location {
+                    StatepointLocation::RunningXBank { index } if usize::from(index) < INTEGER_RUNNING_X_WORDS => live_x |= 1 << index,
+                    StatepointLocation::ActivationWordSpill { word, .. } if (word as usize) < INTEGER_CURRENT_Y_WORDS => live_y |= 1 << word,
+                    _ => return Err(NativeLocalCallEntryRefusal::Publication),
+                }
+            }
+        }
+        let bank = self.process.native_local_call.external_spare.as_ref().and_then(|attachment| attachment.bank.as_ref())
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if bank.parents.len() != child_capacity { return Err(NativeLocalCallEntryRefusal::Publication); }
+        child_packet.verify_parent_records(&bank.parents, u32::try_from(stopped.parent_count).map_err(|_| NativeLocalCallEntryRefusal::Publication)?, u32::try_from(child_capacity).map_err(|_| NativeLocalCallEntryRefusal::Publication)?)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let (x, y) = (bank.x, bank.y);
+        for (index, word) in x.into_iter().enumerate() {
+            if live_x & (1 << index) != 0 {
+                let slot = native_integer_slot(word)?;
+                if slot == NativeIntegerSlot::NonValue { return Err(NativeLocalCallEntryRefusal::Publication); }
+                self.word(slot)?;
+            }
+        }
+        for (index, word) in y.into_iter().enumerate() {
+            if live_y & (1 << index) != 0 {
+                let slot = native_integer_slot(word)?;
+                if slot == NativeIntegerSlot::NonValue { return Err(NativeLocalCallEntryRefusal::Publication); }
+                self.word(slot)?;
+            }
+        }
+        for index in 0..stopped.parent_count {
+            let word = self.process.native_local_call.external_spare.as_ref().and_then(|attachment| attachment.bank.as_ref()).unwrap().parents[index].y0;
+            let slot = native_integer_slot(word)?;
+            if slot == NativeIntegerSlot::NonValue { return Err(NativeLocalCallEntryRefusal::Publication); }
+            self.word(slot)?;
+        }
+        let bank = self.process.native_local_call.external_spare.as_mut().and_then(|attachment| attachment.bank.as_mut()).unwrap();
+        for (index, word) in bank.x.iter_mut().enumerate() { if live_x & (1 << index) == 0 { *word = self.process.nil_word; } }
+        for (index, word) in bank.y.iter_mut().enumerate() { if live_y & (1 << index) == 0 { *word = self.heap.non_value(); } }
+        bank.live_x = live_x;
+        bank.live_y = live_y;
+        bank.frozen = status != 4;
+        let successor = caller_packet.verify_current_frame(site.successor, INTEGER_RUNNING_X_WORDS, INTEGER_CURRENT_Y_WORDS)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        caller_frame.source = site.successor;
+        caller_frame.resume = site.successor.offset.index() as u64 + 1;
+        caller_frame.frame_words = successor.frame_words();
+        self.freeze_integer_bank_before_instruction(caller_packet, caller_frame, successor)?;
+        self.published = true;
+        Ok(())
     }
 
     /// Transfer a sealed before-instruction frame from canonical native
