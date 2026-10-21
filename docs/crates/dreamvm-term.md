@@ -1010,6 +1010,15 @@ node ordinals while collection refreshes their words and coordinates; nested
 materialization and final sealing select each head's own replacement through
 that inventory. Repeated roots of one head still name one inventoried node.
 
+Inventoried detached map heads each own a fresh immutable Store wrapper. The
+wrapper preserves physical order lineage and shares the immutable kernel.
+Only their checked Fragment manifest carriers certify that head identity;
+ordinary Store owners and generic nested wrappers do not. Receiver discovery
+joins those certified heads with its existing nested-map memo under the same
+persistent-source binding. Resident literal reuse remains canonical. A later
+literal match redirects an earlier graft, flattens planned aliases, and prunes
+obsolete bodies and prepared payload owners before layout and publication.
+
 ## Public surface
 
 The bounded detached visitor can optionally retain canonical node sources for

@@ -660,7 +660,11 @@ fn persistent_root_from_detach_word(
             }
             if let Some(descriptor) = owner.map_update_hamt_descriptor(word) {
                 let store = match &descriptor.semantic {
-                    HamtSemanticAuthority::Detached { .. } => Arc::clone(&descriptor.store),
+                    HamtSemanticAuthority::Detached { .. } => Arc::clone(
+                        original_traversal.nodes.get(node_ordinal)
+                            .and_then(|node| node.persistent_map.as_ref())
+                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
+                    ),
                     HamtSemanticAuthority::Hybrid { .. } => {
                         Arc::clone(
                             &replacements

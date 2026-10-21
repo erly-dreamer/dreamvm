@@ -17234,6 +17234,22 @@ impl PersistentMapStore {
         Self::new_hamt_dynamic(vm)
     }
 
+    /// Mint one detach-head wrapper without changing its representation order.
+    pub(super) fn clone_for_detach_head(&self) -> Result<Self, PersistentMapRejection> {
+        let order_lineage = match &self.order_lineage {
+            PersistentMapOrderLineage::HamtDynamic => PersistentMapOrderLineage::HamtDynamic,
+            PersistentMapOrderLineage::Flat(order) => {
+                let mut copied = Vec::new();
+                copied.try_reserve_exact(order.len()).map_err(|_| PersistentMapRejection::Storage {
+                    stage: "detached map head order",
+                })?;
+                copied.extend_from_slice(order);
+                PersistentMapOrderLineage::Flat(copied)
+            }
+        };
+        Ok(Self { vm: self.vm.clone(), map: self.map.clone(), order_lineage })
+    }
+
     pub(super) fn persistent_term_clone_version(&self) -> Self {
         debug_assert!(matches!(
             self.order_lineage,

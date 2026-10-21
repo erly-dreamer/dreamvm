@@ -20395,8 +20395,17 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                         (HamtSemanticAuthority::Hybrid { .. }, None) => {
                             (true, Some(Arc::clone(&descriptor.store)))
                         }
-                        (HamtSemanticAuthority::Detached { .. }, _) => {
-                            (false, Some(Arc::clone(&descriptor.store)))
+                        (HamtSemanticAuthority::Detached { .. }, Some((inventory, _))) => {
+                            let original_node = inventory.index.get(&coordinate)
+                                .and_then(|ordinal| inventory.nodes.get(*ordinal))
+                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                            (false, Some(Arc::clone(original_node.persistent_map.as_ref()
+                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?)))
+                        }
+                        (HamtSemanticAuthority::Detached { .. }, None) => {
+                            let head = descriptor.store.clone_for_detach_head()
+                                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+                            (false, Some(Arc::new(head)))
                         }
                     }
                 } else {
@@ -21578,7 +21587,7 @@ fn seal_region_set_detach_traversal(
                     (
                         RegionSetDetachManifestMode::PersistentMap { .. },
                         DescriptorRecordKind::HamtMap,
-                    ) => RegionSetDetachBinaryManifestEntry::persistent_map(
+                    ) => RegionSetDetachBinaryManifestEntry::detached_map_head(
                         Arc::clone(
                             node.persistent_map
                                 .as_ref()

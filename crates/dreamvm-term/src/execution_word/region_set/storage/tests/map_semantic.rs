@@ -2198,6 +2198,14 @@ fn bounded_fragment_detach_rejects_an_active_hybrid_cycle_without_mutation() {
 
 #[test]
 fn bounded_fragment_detach_materializes_nested_shared_hybrid_dag_once() {
+    for child_first in [false, true] {
+        for collect in [false, true] {
+            check_nested_shared_hybrid_detach(child_first, collect);
+        }
+    }
+}
+
+fn check_nested_shared_hybrid_detach(child_first: bool, collect: bool) {
     let domain = Domain::new();
     let child_base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
     let child_hash = child_base
@@ -2230,13 +2238,20 @@ fn bounded_fragment_detach_materializes_nested_shared_hybrid_dag_once() {
         },
     )
     .unwrap();
-    let roots = vec![external_word(4), external_word(3)];
+    let (roots, parent_index, child_index) = if child_first {
+        (vec![external_word(3), external_word(4)], 1, 0)
+    } else {
+        (vec![external_word(4), external_word(3)], 0, 1)
+    };
     let root_count = roots.len();
     let mut session = owner
         .start_fragment_root_batch_detach(&domain.lease, roots)
         .unwrap();
     assert_eq!(session.traversal.hybrid_nodes.len(), 2);
     assert_eq!(session.hybrid.order.len(), 2);
+    if collect {
+        compact_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
+    }
     finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
     assert_eq!(session.hybrid.replacements.len(), 2);
     assert_eq!(
@@ -2277,7 +2292,7 @@ fn bounded_fragment_detach_materializes_nested_shared_hybrid_dag_once() {
     let ResidentDescriptorView::FlatMap(parent) = receiver
         .project_descriptor(root_descriptor_reference(
             &receiver,
-            installed.exported_roots[0],
+            installed.exported_roots[parent_index],
         ))
         .unwrap()
     else {
@@ -2286,13 +2301,13 @@ fn bounded_fragment_detach_materializes_nested_shared_hybrid_dag_once() {
     assert_eq!(parent.pair_count, 1);
     assert_eq!(
         parent.children.slots.as_ref(),
-        [installed.exported_roots[1], installed.exported_roots[1],],
+        [installed.exported_roots[child_index], installed.exported_roots[child_index],],
         "both roles and the explicit child export share the same resident word"
     );
     let ResidentDescriptorView::FlatMap(child) = receiver
         .project_descriptor(root_descriptor_reference(
             &receiver,
-            installed.exported_roots[1],
+            installed.exported_roots[child_index],
         ))
         .unwrap()
     else {
@@ -2308,6 +2323,132 @@ fn bounded_fragment_detach_materializes_nested_shared_hybrid_dag_once() {
     );
     receiver.close();
     owner.close();
+}
+
+#[test]
+fn detached_head_reuses_resident_literal_after_graft_discovery() {
+    for child_first in [false, true] {
+        let domain = Domain::new();
+        let literal = EtfTerm::Map((0..33).map(|key| (
+            EtfTerm::SmallInteger(key),
+            EtfTerm::Tuple(vec![EtfTerm::Binary(vec![key; 128])]),
+        )).collect());
+        let cohort = domain.lease.activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)], module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        ).unwrap();
+        let empty = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
+        let mut sender = RegionSetOwner::build(&domain.lease, hamt_only_input(&empty, 1, 1)).unwrap();
+        let imported = sender.install_prepared_same_vm_module_literal_batch(
+            &domain.lease, Box::new([external_word(1)]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        ).unwrap();
+        let parent = imported.rewritten_existing_roots.as_ref().unwrap()[0];
+        let child = imported.exported_roots[0];
+        let hash = sender.with_owner_term_ref(child, |term| term.exact_hash().unwrap()).unwrap();
+        let receipt = sender.prepare_map_update_point_receipt(
+            &domain.lease, 81, 0, parent, 1, child, 1, child, hash,
+            PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+        ).unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots, result_root_ordinal, ..
+        } = sender.install_prepared_map_update_point(
+            &domain.lease, 81, Box::new([parent, child]), receipt,
+        ).unwrap() else { panic!("the absent compound key publishes a Hybrid parent"); };
+        let parent = roots[result_root_ordinal];
+        let child = roots[1];
+        // Hide the certified child below a declared tuple export. Root-only
+        // pre-seeding cannot discover it before the parent's nested graft.
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let child = builder.existing(roots.get(0).unwrap())?;
+            let shell = builder.tuple(&[child])?;
+            builder.select_result(shell)
+        }).unwrap().prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([1])).unwrap(),
+        ).unwrap();
+        let shell = sender.install_prepared_term_build(
+            &domain.lease, Box::new([parent, child]),
+            RegionSetFragmentInstallVHeapBase::default(), plan,
+        ).unwrap();
+        let parent = shell.rewritten_existing_roots.as_ref().unwrap()[0];
+        let (roots, parent_index, shell_index) = if child_first {
+            (vec![shell.exported_root, parent], 1, 0)
+        } else { (vec![parent, shell.exported_root], 0, 1) };
+        let mut session = sender.start_fragment_root_batch_detach(&domain.lease, roots).unwrap();
+        finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
+        let detached = sender.finish_fragment_root_batch_detach(&domain.lease, session).unwrap();
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let resident = receiver.install_prepared_same_vm_module_literal_batch(
+            &domain.lease, Box::new([]), prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        ).unwrap().exported_roots[0];
+        let before = owner_projection_state(&receiver);
+        let installed = receiver.install_fragment_root_batch(
+            &domain.lease, Box::new([resident]), detached.fragment, 2,
+            RegionSetFragmentInstallVHeapBase::default(),
+        ).unwrap();
+        let resident = installed.rewritten_existing_roots[0];
+        let ResidentDescriptorView::FlatMap(parent) = receiver.project_descriptor(
+            root_descriptor_reference(&receiver, installed.exported_roots[parent_index]),
+        ).unwrap() else { panic!("the copied one-pair parent is FlatMap"); };
+        assert_eq!(parent.children.slots.as_ref(), [resident, resident]);
+        let shell_child = receiver.with_term_ref(
+            &domain.lease, installed.exported_roots[shell_index],
+            |term| term.tuple_element_word(0).unwrap().unwrap(),
+        ).unwrap();
+        assert_eq!(shell_child, resident, "literal reuse wins in both discovery orders");
+        let after = owner_projection_state(&receiver);
+        assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 1,
+            "obsolete graft bodies do not publish extra descriptors or binary leases");
+        receiver.close();
+        sender.close();
+    }
+}
+
+#[test]
+fn detached_distinct_heads_sharing_store_keep_exact_identity() {
+    let domain = Domain::new();
+    let store = Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(
+        domain.vm.clone(), vec![(persistent_small(7), persistent_small(70))],
+    ).unwrap());
+    let mut sender = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 2, 2)).unwrap();
+    let mut session = sender.start_fragment_root_batch_detach(
+        &domain.lease, vec![external_word(1), external_word(2), external_word(1)],
+    ).unwrap();
+    compact_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
+    finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
+    let refreshed_roots = session.roots.to_vec();
+    let detached = sender.finish_fragment_root_batch_detach(&domain.lease, session).unwrap();
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let before = owner_projection_state(&receiver);
+    assert!(receiver.install_fragment_root_batch_with_fault(
+        &domain.lease, Box::new([]), detached.fragment, 3,
+        RegionSetFragmentInstallVHeapBase::default(), FragmentHeapCopyFaultPoint::AfterPlanning,
+    ).is_err());
+    assert_eq!(owner_projection_state(&receiver), before,
+        "refused qualified-head preparation leaves the published receiver unchanged");
+    let mut session = sender.start_fragment_root_batch_detach(&domain.lease, refreshed_roots).unwrap();
+    finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
+    let detached = sender.finish_fragment_root_batch_detach(&domain.lease, session).unwrap();
+    let installed = receiver.install_fragment_root_batch(
+        &domain.lease, Box::new([]), detached.fragment, 3,
+        RegionSetFragmentInstallVHeapBase::default(),
+    ).unwrap();
+    assert_ne!(installed.exported_roots[0], installed.exported_roots[1],
+        "distinct inventoried heads remain distinct even when their backing Store is shared");
+    assert_eq!(installed.exported_roots[0], installed.exported_roots[2],
+        "a repeated original head retains its boxed identity");
+    for word in installed.exported_roots.iter().copied() {
+        let ResidentDescriptorView::FlatMap(map) = receiver.project_descriptor(
+            root_descriptor_reference(&receiver, word),
+        ).unwrap() else { panic!("the one-pair copy is FlatMap"); };
+        assert_eq!(map.children.slots.as_ref(),
+            [ExecutionWord::small(7).unwrap(), ExecutionWord::small(70).unwrap()]);
+    }
+    receiver.close();
+    sender.close();
 }
 
 #[test]
