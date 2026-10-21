@@ -4765,7 +4765,7 @@ mod tests {
             // Resolve this actual source once through ordinary execution. The
             // future-site capability requires its existing no-BIF classification.
             let warm_entry = scheduler
-                .prepare_selected_direct_entry(function, &[Term::SmallInteger(0)])
+                .prepare_selected_direct_entry(function.clone(), &[Term::SmallInteger(0)])
                 .unwrap();
             let warm_pid = scheduler
                 .try_spawn_activated_boot_driver(Arc::clone(&activated), warm_entry)
