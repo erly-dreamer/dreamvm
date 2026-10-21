@@ -2100,6 +2100,14 @@ impl Drop for FinalInsertGuard {
     }
 }
 
+#[cfg(feature = "execution-word-jit")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntegerEntryPurpose {
+    Nomination,
+    #[cfg(feature = "integer-machine-child-jit")]
+    MachineChild,
+}
+
 struct ProductionBuildRequest {
     source: RawBeamSha256,
     head: Option<(usize, u32)>,
@@ -2287,6 +2295,19 @@ impl NativeCodeService {
         bifs: &BifTable,
         declaration: VmNativeTextPrebuildDeclaration,
     ) -> NativeTextRequest {
+        self.request_integer_head_for(module, entry_ip, arity, bifs, declaration, IntegerEntryPurpose::Nomination)
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn request_integer_head_for(
+        &self,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+        declaration: VmNativeTextPrebuildDeclaration,
+        purpose: IntegerEntryPurpose,
+    ) -> NativeTextRequest {
         let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
             return self.inner.reject_invalid_source();
         };
@@ -2325,7 +2346,7 @@ impl NativeCodeService {
             }
             Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
         };
-        if prepared
+        if purpose == IntegerEntryPurpose::Nomination && prepared
             .statepoints()
             .execution()
             .iter()
@@ -2934,7 +2955,7 @@ impl NativeCodeService {
             return false;
         };
         let state = lock(&self.inner.state);
-        self.integer_entry_ready_locked(&state, module, source, entry_ip, arity)
+        self.integer_entry_ready_locked(&state, module, source, entry_ip, arity, IntegerEntryPurpose::Nomination)
     }
 
     #[cfg(feature = "execution-word-jit")]
@@ -2973,7 +2994,20 @@ impl NativeCodeService {
         ) {
             return false;
         }
-        self.integer_entry_ready_locked(&state, module, source, entry_ip, arity)
+        self.integer_entry_ready_locked(&state, module, source, entry_ip, arity, IntegerEntryPurpose::Nomination)
+    }
+
+    #[cfg(feature = "integer-machine-child-jit")]
+    fn machine_child_integer_entry_ready(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else { return false; };
+        let state = lock(&self.inner.state);
+        self.integer_entry_ready_locked(&state, module, source, entry_ip, arity, IntegerEntryPurpose::MachineChild)
     }
 
     #[cfg(feature = "execution-word-jit")]
@@ -2984,6 +3018,7 @@ impl NativeCodeService {
         source: RawBeamSha256,
         entry_ip: usize,
         arity: u32,
+        purpose: IntegerEntryPurpose,
     ) -> bool {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
@@ -3021,7 +3056,7 @@ impl NativeCodeService {
             // Short scalar leaves cost less in ordinary dispatch than their
             // current native admission and binding boundary. Recursive bodies
             // and loops keep their existing nomination.
-            if integer_member_is_short_scalar_leaf(module, member) {
+            if purpose == IntegerEntryPurpose::Nomination && integer_member_is_short_scalar_leaf(module, member) {
                 return false;
             }
         }
@@ -3055,7 +3090,7 @@ impl NativeCodeService {
         }) {
             return IntegerEntryProbe::DeclinedForGeneration;
         }
-        if self.integer_entry_ready_locked(&state, module, source, entry_ip, arity) {
+        if self.integer_entry_ready_locked(&state, module, source, entry_ip, arity, IntegerEntryPurpose::Nomination) {
             return IntegerEntryProbe::Ready;
         }
         if self.observe_cold_product_entry_locked(

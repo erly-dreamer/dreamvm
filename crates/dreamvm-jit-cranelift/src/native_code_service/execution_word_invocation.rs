@@ -504,6 +504,80 @@ impl Drop for Continuation {
     }
 }
 
+// This owner exists only within one resume_in_scope machine loan. It is never
+// a continuation field or a process frame until the entered receipt transfers it.
+#[cfg(feature = "integer-machine-child-jit")]
+struct PreparedMachineChild {
+    site: dreamvm_interp::NativeMachineChildSite,
+    continuation: Box<Continuation>,
+}
+#[cfg(feature = "integer-machine-child-jit")]
+impl PreparedMachineChild {
+    fn prepare(
+        scope: &mut SelectedNativeRunScope<'_, '_, '_>,
+        service: &Weak<NativeCodeService>,
+        caller: &NativeLocalCallEntryRequest,
+        caller_binding: &CodeBindingLease,
+        parent_capacity: usize,
+    ) -> Option<Self> {
+        if !caller_binding.matches_activation(caller.callable()) {
+            return None;
+        }
+        let packet = caller_binding.binding.artifact.as_ref()?.integer_packet()?;
+        let mut sources = packet.sites().iter().filter_map(|site| {
+            packet.external_call(site.source()).map(|_| site.source())
+        });
+        let source = sources.next()?;
+        if sources.next().is_some() {
+            return None;
+        }
+        let (request, mut site) = scope.prepare_native_machine_child(caller, packet, source)?;
+        let owner = service.upgrade()?;
+        let binding = scope.with_native_binding(|server, _| {
+            // Readiness alone is not permission: this same original service
+            // must still be Open when it issues the exact generation binding.
+            if !owner.machine_child_integer_entry_ready(request.callable(), request.entry_ip(), request.arity()) {
+                return None;
+            }
+            owner.bind_callable_product_head(
+                server,
+                request.callable(),
+                Some((request.entry_ip(), request.arity())),
+                Some(dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20),
+            ).ok()
+        })??;
+        drop(owner);
+        if !binding.matches_activation(request.callable()) {
+            return None;
+        }
+        let child_packet = binding.binding.artifact.as_ref()?.integer_packet()?;
+        if child_packet.has_external_calls() {
+            return None;
+        }
+        let head = request.callable().module().module().function_at_ip(request.entry_ip())?;
+        if head.arity != request.arity()
+            || !child_packet.execution().iter().any(|member| member.source.entry == head.entry)
+        {
+            return None;
+        }
+        let scratch = Scratch::new(&binding)?;
+        scope.admit_native_machine_child(&mut site, parent_capacity, scratch.capacity).ok()?;
+        Some(Self {
+            site,
+            continuation: Box::new(Continuation {
+                service: service.clone(),
+                request,
+                binding,
+                #[cfg(test)]
+                deep_entered: false,
+                scratch: Some(scratch),
+                external: None,
+                scalar_calls: None,
+            }),
+        })
+    }
+}
+
 // Data projections of current exported arithmetic leaves, never callable owners.
 // Epoch checks before each use preserve current-MFA and code/trace invalidation.
 struct ScalarCalls {
