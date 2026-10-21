@@ -2679,6 +2679,11 @@ impl ProcessImpl {
     }
 
     /// Compare two retained roots under BEAM's exact total term order.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid root identities or malformed owner projections. Local
+    /// comparison scratch refusal retains the typed allocation rejection.
     #[doc(hidden)]
     pub fn resident_yielding_roots_total_cmp(
         &mut self,
@@ -2696,7 +2701,12 @@ impl ProcessImpl {
         scope
             .with_term_ref_pair(left, right, |left, right| left.total_cmp(&right))
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .map_err(|failure| match failure {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                    dreamvm_error::YieldingResumeFailure::Allocation
+                }
+                _ => dreamvm_error::YieldingResumeFailure::Projection,
+            })
     }
 
     /// Fast path for immediate scalar comparisons and hashes in yielding operations.

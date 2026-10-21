@@ -3090,11 +3090,14 @@ leave delimiters open. Native DREAM resources use the additive stable
 Unicode-codepoint helper, and approximate character-cap tests are removed.
 Pinned OTP's printer BIF bodies do not bump reductions for formatting. The
 ordinary call entry is their only public charge, including invalid precision;
-rooted map snapshot, exact-key sort, result chunks, and the display host effect
-retain bounded physical progress without billing that private work.
-Map associations are VM-local physical diagnostics. Small-map observations
-sort atom keys by raw runtime index, using the selected exact comparator for
-other keys. Large maps retain the sole Store's physical association order.
+rooted map snapshot, outer sort steps, result chunks, and the display host
+effect retain their private progress without billing that work. Each exact-key
+comparison completes synchronously under the same immutable canonical term
+loan as comparison BIFs; it has no inner comparison yield or traversal debit.
+Map associations are VM-local physical diagnostics. Representation snapshots
+feed the small-map sort, which keeps atom keys in raw runtime-index order and
+uses the canonical exact comparator for other keys. Large maps retain their
+current representation's physical association order.
 The reverse snapshot accumulates a forward physical walk, and the small
 sort keeps bounded pair and key roots rather than another map owner. OTP's
 `erl_printf_term.c` traverses its flat keys or HAMT nodes directly;

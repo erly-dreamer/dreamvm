@@ -59,8 +59,8 @@ fn pinned_oracle() -> Term {
     let eval = format!(
         "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
          Rows=[{{Label,R,G}} || {{Label,{{R,G,_}}}} <- {FIXTURE}:oracle()], \
-         {{SortR,SortG,_}}={FIXTURE}:sort_worker_receipt(), \
-         Result={{Rows,{FIXTURE}:printer_strings(),{{SortR,SortG}}}}, \
+         SortReceipt={FIXTURE}:sort_worker_receipt(), \
+         Result={{Rows,{FIXTURE}:printer_strings(),SortReceipt}}, \
          ok=file:write_file(\"{}\",term_to_binary(Result)), halt().",
         fixture.display(),
         result_path.display(),
@@ -153,8 +153,7 @@ fn real_printer_receipts_match_pinned_otp_without_gc() {
     };
     assert_eq!(sort_receipt.len(), 3);
     assert_eq!(
-        Term::Tuple(sort_receipt[..2].to_vec()),
-        reference_parts[2],
+        sort_result, reference_parts[2],
         "retained sort keeps the exact pinned public receipt"
     );
     assert_eq!(sort_receipt[0], Term::SmallInteger(1));
@@ -169,4 +168,45 @@ fn real_printer_returns_complete_pinned_otp_byte_charlists() {
     };
     assert_eq!(parts.len(), 3);
     assert_eq!(run_dream("printer_strings"), parts[1]);
+}
+
+#[test]
+fn real_printer_large_map_preserves_all_associations() {
+    let mut harness = Harness::new();
+    harness.load_fixture("otp/erts_internal").unwrap();
+    let pairs: Vec<_> = (1..=40)
+        .map(|value| (Term::SmallInteger(value), Term::SmallInteger(value)))
+        .collect();
+    let value = harness
+        .run_scheduled_etf(
+            "erts_internal",
+            "term_to_string",
+            &[Term::Map(pairs), atom("undefined")],
+        )
+        .result
+        .unwrap();
+    let value = dreamvm_etf::owned_to_etf(value).unwrap();
+    let Term::List { elements, tail } = value else {
+        panic!("printer must return a byte charlist")
+    };
+    assert_eq!(*tail, Term::Nil);
+    let bytes: Vec<_> = elements
+        .into_iter()
+        .map(|value| match value {
+            Term::SmallInteger(byte) => byte,
+            _ => panic!("printer charlist must contain bytes"),
+        })
+        .collect();
+    let text = String::from_utf8(bytes).unwrap();
+    let associations = text.strip_prefix("#{").unwrap().strip_suffix('}').unwrap();
+    let mut actual = std::collections::BTreeMap::new();
+    for association in associations.split(',') {
+        let (key, value) = association.split_once("=>").unwrap();
+        assert!(
+            actual
+                .insert(key.parse::<u8>().unwrap(), value.parse::<u8>().unwrap())
+                .is_none()
+        );
+    }
+    assert_eq!(actual, (1..=40).map(|value| (value, value)).collect());
 }

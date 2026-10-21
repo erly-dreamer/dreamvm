@@ -19,10 +19,56 @@ struct Probe {
     /// `fcalls` at the start of each resumed slice.
     fcalls_at_resume: Vec<i32>,
     public_reductions_at_resume: Vec<u64>,
+    printer_pid: Option<DreamPid>,
+    printer_order_calls: usize,
+    printer_semantic_calls: usize,
+    printer_snapshots: usize,
+    printer_ordered_snapshots: usize,
+    printer_refuse_order_once: bool,
 }
 
 thread_local! {
     static PROBE: RefCell<Probe> = RefCell::new(Probe::default());
+}
+
+pub(super) fn observe_printer_order(
+    destination: &RunningYieldingResumeDestination<'_, '_>,
+) -> Result<(), YieldingResumeFailure> {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.printer_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.printer_order_calls += 1;
+            if core::mem::take(&mut probe.printer_refuse_order_once) {
+                return Err(YieldingResumeFailure::Allocation);
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn observe_printer_semantic_pair(
+    destination: &RunningYieldingResumeDestination<'_, '_>,
+) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.printer_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.printer_semantic_calls += 1;
+        }
+    });
+}
+
+pub(super) fn observe_printer_snapshot(
+    destination: &RunningYieldingResumeDestination<'_, '_>,
+    order: dreamvm_error::YieldingMapSnapshotOrder,
+) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.printer_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.printer_snapshots += 1;
+            probe.printer_ordered_snapshots +=
+                usize::from(order != dreamvm_error::YieldingMapSnapshotOrder::Representation);
+        }
+    });
 }
 
 pub(super) fn targets_map_from_list(
@@ -369,11 +415,20 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn real_printer_sort_slices_keep_one_public_entry_receipt() {
+fn real_printer_root_order_keeps_one_public_entry_receipt() {
+    check_printer_root_order(false);
+}
+
+#[test]
+fn real_printer_root_order_retries_allocation_without_changing_output() {
+    check_printer_root_order(true);
+}
+
+fn check_printer_root_order(refuse_order_once: bool) {
     use erly_etf::Term;
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
-        .spawn(|| {
+        .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -415,6 +470,11 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
                     ..SpawnOpts::default()
                 },
             );
+            PROBE.with(|probe| {
+                let mut probe = probe.borrow_mut();
+                probe.printer_pid = Some(caller.clone());
+                probe.printer_refuse_order_once = refuse_order_once;
+            });
             let collections_before = scheduler.kernel.gc_accounting.totals().0;
             scheduler.test_surrender_slot_per_yielded_slice(true);
             let mut printer_slices = 0;
@@ -439,10 +499,8 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
                         })
                         .unwrap_or(false);
                     if at_printer {
-                        // The fixture has only two associations and a short
-                        // result. Repeated slices inside this retained BIF
-                        // come from the deep exact-key sort, not setup or
-                        // result-charlist chunking.
+                        // Result publication may yield, but the deep-key order
+                        // now completes under one immutable term loan.
                         printer_slices += 1;
                         let public = scheduler
                             .test_with_resident(&caller, |process| process.reductions)
@@ -474,18 +532,33 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
                 "printer sort must not collect during the measured call"
             );
             assert!(
-                printer_slices >= 2,
-                "deep sort must resume inside the printer BIF"
+                printer_slices > 0,
+                "result publication retains its rooted slice"
             );
-            assert!(
-                matches!(
-                    result,
-                    Term::Tuple(ref receipt)
-                        if receipt.len() == 3
-                            && receipt[0] == Term::SmallInteger(1)
-                            && receipt[1] == Term::Atom(erly_symbols::Atom::known("true"))
-                ),
-                "pinned OTP prints with one entry receipt and no collection: {result:?}"
+            PROBE.with(|probe| {
+                let probe = probe.borrow();
+                assert_eq!(
+                    probe.printer_order_calls,
+                    1 + usize::from(refuse_order_once)
+                );
+                assert_eq!(probe.printer_semantic_calls, 0);
+                assert_eq!(probe.printer_snapshots, 1);
+                assert_eq!(probe.printer_ordered_snapshots, 0);
+                assert!(!probe.printer_refuse_order_once);
+            });
+            // Pinned OTP 29.0.5 sort_worker_receipt: the complete result
+            // summary checks the precision-limited diagnostic bytes as well.
+            assert_eq!(
+                result,
+                Term::Tuple(vec![
+                    Term::SmallInteger(1),
+                    Term::Atom(erly_symbols::Atom::known("true")),
+                    Term::Tuple(vec![
+                        Term::Atom(erly_symbols::Atom::known("list")),
+                        Term::SmallInteger(7),
+                        Term::Integer(51_893_993),
+                    ]),
+                ])
             );
         })
         .unwrap()

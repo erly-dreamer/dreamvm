@@ -1863,6 +1863,18 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .resident_yielding_roots_equal(self.heap_scope, left, right, relation)
     }
 
+    fn roots_total_cmp(
+        &mut self,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+    ) -> Result<core::cmp::Ordering, dreamvm_error::YieldingResumeFailure> {
+        #[cfg(all(test, feature = "beam"))]
+        yielding_slice_tests::observe_printer_order(self)?;
+        self.task
+            .interp
+            .resident_yielding_roots_total_cmp(self.heap_scope, left, right)
+    }
+
     fn advance_semantic_pair(
         &mut self,
         left: dreamvm_error::YieldingRootId,
@@ -1870,6 +1882,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         purpose: dreamvm_error::YieldingSemanticPurpose,
         work_budget: u32,
     ) -> Result<dreamvm_error::YieldingSemanticStep, dreamvm_error::YieldingResumeFailure> {
+        #[cfg(all(test, feature = "beam"))]
+        yielding_slice_tests::observe_printer_semantic_pair(self);
         let heap_scope = &mut *self.heap_scope;
         if let Some(step) = self
             .task
@@ -2960,6 +2974,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         order: dreamvm_error::YieldingMapSnapshotOrder,
     ) -> Result<Option<dreamvm_error::YieldingMapSnapshotId>, dreamvm_error::YieldingResumeFailure>
     {
+        #[cfg(all(test, feature = "beam"))]
+        yielding_slice_tests::observe_printer_snapshot(self, order);
         self.task.interp.open_resident_yielding_map_snapshot(
             self.heap_scope,
             map,

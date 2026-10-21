@@ -839,6 +839,16 @@ pub trait YieldingResumeDestination {
         relation: YieldingEquality,
     ) -> Result<bool, YieldingResumeFailure>;
 
+    /// Compare retained roots synchronously under exact BEAM term order.
+    fn roots_total_cmp(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+    ) -> Result<core::cmp::Ordering, YieldingResumeFailure> {
+        let _ = (left, right);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Advance one source-free, GC-refreshable semantic comparison.
     fn advance_semantic_pair(
         &mut self,
@@ -1666,6 +1676,26 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<bool, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.roots_equal(left, right, relation)
+    }
+
+    /// Compare retained roots synchronously under exact BEAM term order.
+    ///
+    /// Comparison completes inside the current immutable owner borrow. It may
+    /// reserve local scratch, but retains no comparison state or child roots
+    /// and reports no traversal reduction charge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, either
+    /// root is invalid, scratch allocation fails, or the destination cannot
+    /// provide the comparison.
+    pub fn roots_total_cmp(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+    ) -> Result<core::cmp::Ordering, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.roots_total_cmp(left, right)
     }
 
     /// Advance one bounded semantic comparison over two retained roots.
@@ -3376,7 +3406,11 @@ mod selected_yielding_resume_tests {
                 .try_replace_root_with_plan(valid, &[valid], plan())
                 .unwrap()
         );
-        assert_eq!(context.small_integer(valid).unwrap(), Some(7));
+        assert_eq!(
+            context.roots_total_cmp(valid, valid),
+            Err(YieldingResumeFailure::BackendInvariant),
+            "unsupported ordering still ends the checked-build interval",
+        );
         assert!(
             context
                 .try_replace_root_with_plan(valid, &[valid], plan())

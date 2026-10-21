@@ -119,7 +119,11 @@ resident transfer, the destination scheduler opens a fresh context under the
 canonical RunLease; the prior context and its lexical views do not move.
 The continuation operates through one nonescaping
 `YieldingResumeContext`. Projection, comparison, retained-root builds,
-returns, and raises are purpose-bound operations on that context. A CPU-only
+returns, and raises are purpose-bound operations on that context. Exact root
+ordering completes synchronously through the original immutable owner loan;
+local scratch refusal stays typed and no comparison state or child roots are
+retained. The independent bounded semantic-pair operation keeps its existing
+map/list and hash consumers. A CPU-only
 yield stays runnable; a completed projection may transfer host-owned work to
 one cancellable asynchronous trap.
 Capacity-checked root builds pass the same sealed plan to the destination for

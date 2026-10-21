@@ -9,8 +9,7 @@ use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
     YieldingEtfAdmission, YieldingEtfIdentity, YieldingListCell, YieldingMapSnapshotDirection,
     YieldingMapSnapshotId, YieldingMapSnapshotRole, YieldingMapSnapshotStep, YieldingResumeContext,
-    YieldingResumeFailure, YieldingRootId, YieldingRootSeed, YieldingSemanticPurpose,
-    YieldingSemanticResult, YieldingSemanticStep,
+    YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 use dreamvm_term::{FunKind, LexicalTermClass, OwnedTermNativeRecordHeader, RegionSetNumber};
 use erly_symbols::Atom;
@@ -279,7 +278,7 @@ struct MapAssociation {
 }
 
 // Small-map sorting retains only observations of the existing owner's roots.
-// Large maps preserve the sole Store's VM-local physical traversal.
+// Large maps preserve the current representation's VM-local physical traversal.
 struct MapWork {
     source: Option<YieldingRootId>,
     snapshot: Option<YieldingMapSnapshotId>,
@@ -858,7 +857,7 @@ impl Printer {
                                 source,
                                 YieldingMapSnapshotDirection::Reverse,
                                 YieldingMapSnapshotRole::Association,
-                                dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
+                                dreamvm_error::YieldingMapSnapshotOrder::Representation,
                             )?
                             .ok_or(YieldingResumeFailure::Projection)?;
                         map.snapshot = Some(snapshot);
@@ -949,19 +948,7 @@ impl Printer {
                                         .index(),
                                 )
                         }
-                        _ => match context.advance_semantic_pair(
-                            left,
-                            right,
-                            YieldingSemanticPurpose::TotalOrder,
-                            32,
-                        )? {
-                            YieldingSemanticStep::Pending { .. } => return Ok(false),
-                            YieldingSemanticStep::Ready {
-                                result: YieldingSemanticResult::Ordering(order),
-                                ..
-                            } => order,
-                            _ => return Err(YieldingResumeFailure::BackendInvariant),
-                        },
+                        _ => context.roots_total_cmp(left, right)?,
                     };
                     if order == std::cmp::Ordering::Less {
                         map.pairs.swap(map.inner, map.inner - 1);
