@@ -763,16 +763,27 @@ pub(super) mod head_memo_resources {
     }
 }
 
-// Only owning libtests retain the old linear baseline for the matched
-// experiment. The selected production path has one allocator-accounted table.
+// Bound the linear prefix before promoting to one allocator-accounted index.
+// Owning libtests retain the unbounded linear control for matched comparison.
+type NestedMapCopyEntry = (
+    NestedMapCopyKey,
+    (PersistentNestedStoreEdge, PreparedCopiedMapField),
+);
+
+#[cfg(any(not(test), feature = "fragment-head-memo-index"))]
+const NESTED_MAP_COPY_LINEAR_CAP: usize = 64;
+
+#[cfg(any(not(test), feature = "fragment-head-memo-index"))]
+enum NestedMapCopyEntries {
+    Linear(PlanVec<NestedMapCopyEntry>),
+    Indexed(PlanMap<NestedMapCopyKey, (PersistentNestedStoreEdge, PreparedCopiedMapField)>),
+}
+
 struct NestedMapCopyMemo {
     #[cfg(all(test, not(feature = "fragment-head-memo-index")))]
-    entries: PlanVec<(
-        NestedMapCopyKey,
-        (PersistentNestedStoreEdge, PreparedCopiedMapField),
-    )>,
+    entries: PlanVec<NestedMapCopyEntry>,
     #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
-    entries: PlanMap<NestedMapCopyKey, (PersistentNestedStoreEdge, PreparedCopiedMapField)>,
+    entries: NestedMapCopyEntries,
 }
 
 impl NestedMapCopyMemo {
@@ -793,7 +804,7 @@ impl NestedMapCopyMemo {
             #[cfg(all(test, not(feature = "fragment-head-memo-index")))]
             entries: PlanVec::new_in(allocator.clone()),
             #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
-            entries: plan_map(allocator),
+            entries: NestedMapCopyEntries::Linear(PlanVec::new_in(allocator.clone())),
         }
     }
 
@@ -807,7 +818,15 @@ impl NestedMapCopyMemo {
         }
         #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
         {
-            self.entries.get(&key).map(|(_, field)| *field)
+            match &self.entries {
+                NestedMapCopyEntries::Linear(entries) => entries
+                    .iter()
+                    .find(|(candidate, _)| *candidate == key)
+                    .map(|(_, (_, field))| *field),
+                NestedMapCopyEntries::Indexed(entries) => {
+                    entries.get(&key).map(|(_, field)| *field)
+                }
+            }
         }
     }
 
@@ -820,13 +839,43 @@ impl NestedMapCopyMemo {
     ) -> Result<(), FragmentHeapCopyRejection> {
         #[cfg(all(test, feature = "collection-lease-observation"))]
         let calls_before = dreamvm_alloc::thread_allocations();
-        self.entries
-            .try_reserve(1)
-            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         #[cfg(all(test, not(feature = "fragment-head-memo-index")))]
-        self.entries.push((key, (edge, field)));
+        {
+            self.entries
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            self.entries.push((key, (edge, field)));
+        }
         #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
-        self.entries.insert(key, (edge, field));
+        {
+            if let NestedMapCopyEntries::Linear(entries) = &mut self.entries
+                && entries.len() == NESTED_MAP_COPY_LINEAR_CAP
+            {
+                let mut indexed = plan_map(entries.allocator());
+                // Reserve the complete destination before moving any owner.
+                indexed
+                    .try_reserve(entries.len() + 1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for (key, value) in entries.drain(..) {
+                    indexed.insert(key, value);
+                }
+                self.entries = NestedMapCopyEntries::Indexed(indexed);
+            }
+            match &mut self.entries {
+                NestedMapCopyEntries::Linear(entries) => {
+                    entries
+                        .try_reserve(1)
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    entries.push((key, (edge, field)));
+                }
+                NestedMapCopyEntries::Indexed(entries) => {
+                    entries
+                        .try_reserve(1)
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    entries.insert(key, (edge, field));
+                }
+            }
+        }
         #[cfg(all(test, feature = "collection-lease-observation"))]
         head_memo_resources::inserted(dreamvm_alloc::thread_allocations() - calls_before);
         Ok(())

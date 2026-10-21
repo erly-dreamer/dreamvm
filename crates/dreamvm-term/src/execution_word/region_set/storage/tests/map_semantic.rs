@@ -7069,8 +7069,8 @@ fn fragment_head_memo_preserves_independent_and_repeated_heads() {
                 }
                 #[cfg(all(feature = "fragment-head-memo-index", feature = "test-observability"))]
                 assert!(
-                    comparisons <= heads * 32,
-                    "actual memo key comparisons stay linear: {heads}/{comparisons}"
+                    comparisons <= 64 * 64 + heads * 32,
+                    "memo comparisons have a bounded prefix and linear tail: {heads}/{comparisons}"
                 );
                 #[cfg(not(all(
                     feature = "fragment-head-memo-index",
