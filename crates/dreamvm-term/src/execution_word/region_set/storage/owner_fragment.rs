@@ -2404,7 +2404,7 @@ impl RegionSetOwner {
             return Err(FragmentHeapCopyRejection::Destination);
         }
         let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor), &record_kinds)
-        .map_err(map_fragment_build_rejection)?;
+            .map_err(map_fragment_build_rejection)?;
         import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
         let output_root_count = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => exported_root_count,
@@ -2551,14 +2551,9 @@ impl RegionSetOwner {
             DirectRelocationTail::PreserveCapacity,
         )
         .map_err(map_fragment_relocation_rejection)?;
-        let rewritten_existing_roots = rewrite_stopped_roots(
-            existing_roots,
-            &source,
-            draft.core(),
-            &faults,
-            &mut work,
-        )
-        .map_err(map_fragment_relocation_rejection)?;
+        let rewritten_existing_roots =
+            rewrite_stopped_roots(existing_roots, &source, draft.core(), &faults, &mut work)
+                .map_err(map_fragment_relocation_rejection)?;
         initialize_relocated_descriptors(&mut draft, &source, None, &faults, &mut work)
             .map_err(map_fragment_relocation_rejection)?;
 
@@ -2657,10 +2652,8 @@ impl RegionSetOwner {
                     .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
                 match &plan.role {
                     PersistentMapSnapshotBuildRole::Association { key, value } => {
-                        let key =
-                            persistent_map_pair_build_root_word(key, &plans, &draft)?;
-                        let value =
-                            persistent_map_pair_build_root_word(value, &plans, &draft)?;
+                        let key = persistent_map_pair_build_root_word(key, &plans, &draft)?;
+                        let value = persistent_map_pair_build_root_word(value, &plans, &draft)?;
                         let tuple_index = fragment_direct_end;
                         let cons_index = tuple_index
                             .checked_add(3)
@@ -2668,13 +2661,21 @@ impl RegionSetOwner {
                         let header = ObjectStorageWord::header(ObjectKind::Tuple, 2)
                             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
                         let tuple_word = ExecutionWord::direct(
-                            destination_direct_pointer(draft.core(), DirectSpace::Young, tuple_index)
+                            destination_direct_pointer(
+                                draft.core(),
+                                DirectSpace::Young,
+                                tuple_index,
+                            )
                             .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                             DirectKind::Boxed,
                         )
                         .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
                         let result_word = ExecutionWord::direct(
-                            destination_direct_pointer(draft.core(), DirectSpace::Young, cons_index)
+                            destination_direct_pointer(
+                                draft.core(),
+                                DirectSpace::Young,
+                                cons_index,
+                            )
                             .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                             DirectKind::Cons,
                         )
@@ -2723,11 +2724,14 @@ impl RegionSetOwner {
                         ]
                     }
                     PersistentMapSnapshotBuildRole::Root(root) => {
-                        let root =
-                            persistent_map_pair_build_root_word(root, &plans, &draft)?;
+                        let root = persistent_map_pair_build_root_word(root, &plans, &draft)?;
                         let cons_index = fragment_direct_end;
                         let result_word = ExecutionWord::direct(
-                            destination_direct_pointer(draft.core(), DirectSpace::Young, cons_index)
+                            destination_direct_pointer(
+                                draft.core(),
+                                DirectSpace::Young,
+                                cons_index,
+                            )
                             .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                             DirectKind::Cons,
                         )
@@ -2832,12 +2836,7 @@ impl RegionSetOwner {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. }
         ) {
             for plan in &plans {
-                append_fragment_copy_roots(
-                    plan,
-                    &draft,
-                    &mut exported_roots,
-                    copy_faults,
-                )?;
+                append_fragment_copy_roots(plan, &draft, &mut exported_roots, copy_faults)?;
             }
         }
         let exported_roots = finish_exact_box(exported_roots, output_root_count)

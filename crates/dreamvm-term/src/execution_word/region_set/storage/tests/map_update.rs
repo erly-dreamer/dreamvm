@@ -1548,7 +1548,10 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                 original_identity
                     .same_publication(&owner.root_scan_identity(&domain.lease).unwrap(),)
             );
-            assert_eq!(super::b5_families::physical_identity(&owner), original_allocation);
+            assert_eq!(
+                super::b5_families::physical_identity(&owner),
+                original_allocation
+            );
             assert_eq!(
                 roots.as_ref(),
                 &[source, source, incoming_key, incoming_value]
@@ -1568,7 +1571,9 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                     },
                     RelocationFaultSelector::default(),
                 )
-                .unwrap_or_else(|failure| panic!("promotion reserve growth: {:?}", failure.rejection));
+                .unwrap_or_else(|failure| {
+                    panic!("promotion reserve growth: {:?}", failure.rejection)
+                });
             owner = grown.owner;
             let roots = grown.roots;
             source = roots[0];
@@ -1620,7 +1625,10 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                 original_identity
                     .same_publication(&owner.root_scan_identity(&domain.lease).unwrap(),)
             );
-            assert_eq!(super::b5_families::physical_identity(&owner), original_allocation);
+            assert_eq!(
+                super::b5_families::physical_identity(&owner),
+                original_allocation
+            );
             assert_eq!(rewritten_existing_roots[0], source);
             assert_eq!(rewritten_existing_roots[2], incoming_key);
             assert_eq!(rewritten_existing_roots[3], incoming_value);
@@ -1765,7 +1773,10 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
         .unwrap()
         .unwrap_or_else(|_| panic!("the original collision owner fits promotion"));
     assert!(original_identity.same_publication(&owner.root_scan_identity(&domain.lease).unwrap(),));
-    assert_eq!(super::b5_families::physical_identity(&owner), original_allocation);
+    assert_eq!(
+        super::b5_families::physical_identity(&owner),
+        original_allocation
+    );
     let RegionSetMapUpdatePointCommit::Changed {
         rewritten_existing_roots,
         ..

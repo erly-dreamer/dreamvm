@@ -2300,6 +2300,9 @@ impl FragmentCopyPlan {
                             .checked_add(planning_allocation(map.children.slots.len()))
                             .ok_or(FragmentHeapCopyRejection::Capacity)?;
                     }
+                    PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Hamt(_)) => {
+                        unreachable!("fragment HAMT inputs retain their separate preparation path")
+                    }
                     PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::MapOrigin(_)) => {
                         unreachable!("private resident map origins never enter fragment copying")
                     }

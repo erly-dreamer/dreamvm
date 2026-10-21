@@ -153,9 +153,6 @@ impl ColdRecord {
             _ => panic!("a qualified record retains its NativeRecord kind"),
         }
     }
-
-
-
 }
 
 pub(super) struct ColdSlot {
@@ -205,10 +202,7 @@ impl DirectBuffer {
             .ok_or(B5ProjectionRejection::IndexOutOfBounds)
     }
 
-    pub(super) fn start(
-        &self,
-        index: usize,
-    ) -> Result<DirectStartMetadata, B5ProjectionRejection> {
+    pub(super) fn start(&self, index: usize) -> Result<DirectStartMetadata, B5ProjectionRejection> {
         if index >= self.words.len() {
             return Err(B5ProjectionRejection::IndexOutOfBounds);
         }

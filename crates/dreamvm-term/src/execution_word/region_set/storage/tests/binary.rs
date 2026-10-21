@@ -323,10 +323,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     owner = single.owner;
     assert_eq!(owner.requested_bytes().unwrap(), resident_bytes);
     let after_single_reserve = super::b5_families::remaining_cold_slots(&owner);
-    assert_eq!(
-        before_import_reserve - after_single_reserve,
-        1
-    );
+    assert_eq!(before_import_reserve - after_single_reserve, 1);
     assert_eq!(
         single.replacement_young_binary_words,
         base.young_binary_words
@@ -359,8 +356,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     owner = batch.owner;
     assert_eq!(owner.requested_bytes().unwrap(), resident_bytes);
     assert_eq!(
-        after_single_reserve
-            - super::b5_families::remaining_cold_slots(&owner),
+        after_single_reserve - super::b5_families::remaining_cold_slots(&owner),
         2
     );
     assert_eq!(

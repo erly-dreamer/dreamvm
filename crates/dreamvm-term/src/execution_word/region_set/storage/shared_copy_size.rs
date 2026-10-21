@@ -337,8 +337,7 @@ fn traverse(
                                 }
                             }
                             DescriptorRecordKind::ResidentFun => {
-                                let desc =
-                                    record.fun();
+                                let desc = record.fun();
                                 if desc.kind == FunKind::External {
                                     continue;
                                 }

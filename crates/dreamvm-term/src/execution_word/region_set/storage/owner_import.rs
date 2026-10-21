@@ -2947,7 +2947,7 @@ impl RegionSetOwner {
             }
             drop(admission);
             let pointer = destination_direct_pointer(source.core, DirectSpace::Young, tuple_start)
-            .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
+                .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
             let exported_root = ExecutionWord::direct(pointer, DirectKind::Boxed)
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             let literal_origins = source.prepare_selected_literal_origin_append(
@@ -3051,8 +3051,11 @@ impl RegionSetOwner {
         record_count: usize,
     ) -> Result<Option<BuildVec<DescriptorRecordPlan>>, FragmentHeapCopyRejection> {
         let descriptor = source.descriptor;
-        if descriptor.cold_len.checked_add(record_count)
-            .is_none_or(|end| end > descriptor.cold_capacity) {
+        if descriptor
+            .cold_len
+            .checked_add(record_count)
+            .is_none_or(|end| end > descriptor.cold_capacity)
+        {
             return Ok(None);
         }
         let mut record_plans = BuildVec::new_in(capture_allocator());
@@ -3074,7 +3077,10 @@ impl RegionSetOwner {
                 _ => return Err(FragmentHeapCopyRejection::InvalidReference),
             };
             let offset = descriptor.cold_len + record_plans.len();
-            record_plans.push(DescriptorRecordPlan { kind, index: offset});
+            record_plans.push(DescriptorRecordPlan {
+                kind,
+                index: offset,
+            });
         }
         if record_plans.len() != record_count {
             return Err(FragmentHeapCopyRejection::InvalidReference);
@@ -3131,12 +3137,9 @@ impl RegionSetOwner {
                                     field,
                                     source.core,
                                 )?,
-                                None => fragment_term_word(
-                                    fragment,
-                                    copy_plan,
-                                    field,
-                                    source.core,
-                                )?,
+                                None => {
+                                    fragment_term_word(fragment, copy_plan, field, source.core)?
+                                }
                             });
                             copy_faults.check(
                                 FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {

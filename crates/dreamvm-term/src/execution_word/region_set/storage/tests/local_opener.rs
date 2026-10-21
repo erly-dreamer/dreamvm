@@ -131,7 +131,11 @@ fn active_writers_fixture(
                 source.start(DirectSpace::Young, index).unwrap(),
                 DirectStartShape::Boxed
             );
-            let pointer = source.core.direct(DirectSpace::Young).pointer(index).unwrap();
+            let pointer = source
+                .core
+                .direct(DirectSpace::Young)
+                .pointer(index)
+                .unwrap();
             ExecutionWord::direct(pointer, DirectKind::Boxed).unwrap()
         })
         .collect::<Vec<_>>()
@@ -217,12 +221,21 @@ fn local_and_standalone_map_projection_refuse_malformed_cold_geometry() {
     owner
         .restore_cold_length_for_test(0, original_length)
         .unwrap();
-    assert_eq!(local, Err(RegionSetTermRefRejection::Root(RegionRootValidationRejection::OwnerStorageMalformed)));
+    assert_eq!(
+        local,
+        Err(RegionSetTermRefRejection::Root(
+            RegionRootValidationRejection::OwnerStorageMalformed
+        ))
+    );
     assert_eq!(
         standalone,
         Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
     );
-    assert_fixture_map_projection(standalone_term(&owner, map).bounded_map_pairs(5, 2).unwrap());
+    assert_fixture_map_projection(
+        standalone_term(&owner, map)
+            .bounded_map_pairs(5, 2)
+            .unwrap(),
+    );
     owner.close();
 }
 
@@ -246,12 +259,20 @@ fn local_and_standalone_binary_size_refuse_malformed_cold_geometry() {
     owner
         .restore_cold_length_for_test(1, original_length)
         .unwrap();
-    assert_eq!(local, Err(RegionSetTermRefRejection::Root(RegionRootValidationRejection::OwnerStorageMalformed)));
+    assert_eq!(
+        local,
+        Err(RegionSetTermRefRejection::Root(
+            RegionRootValidationRejection::OwnerStorageMalformed
+        ))
+    );
     assert_eq!(
         standalone,
         Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
     );
-    assert_eq!(standalone_term(&owner, binary).bitstring_referenced_byte_size(), Ok(Some(ACTIVE_WRITER_CAPACITY as u64)));
+    assert_eq!(
+        standalone_term(&owner, binary).bitstring_referenced_byte_size(),
+        Ok(Some(ACTIVE_WRITER_CAPACITY as u64))
+    );
     owner.close();
 }
 
@@ -265,7 +286,9 @@ fn active_writer_pin_prevalidates_unrelated_cold_slots_before_mutation() {
         owner.pin_active_writable_slots(&[0]);
     }));
     assert!(result.is_err());
-    owner.restore_cold_length_for_test(1, original_length).unwrap();
+    owner
+        .restore_cold_length_for_test(1, original_length)
+        .unwrap();
 
     let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
     let one_based_slot = NonZeroU32::new(1).unwrap();

@@ -5,6 +5,7 @@
 use super::*;
 
 impl RegionSetOwner {
+    #[cfg(test)]
     pub(super) fn build(
         lease: &SchedulerTermLease,
         input: FreshB5Input,
@@ -21,6 +22,7 @@ impl RegionSetOwner {
         Self::build_inner(lease, input, FaultSelector::selected(fault))
     }
 
+    #[cfg(test)]
     fn build_inner(
         lease: &SchedulerTermLease,
         input: FreshB5Input,
@@ -306,7 +308,9 @@ impl RegionSetOwner {
             "the prepared retirement plan names the replaced publication"
         );
         let replacement = candidate.core.take().expect(message);
-        let mut previous = self.core.replace(replacement)
+        let mut previous = self
+            .core
+            .replace(replacement)
             .expect("the original core stays installed until publication");
         #[cfg(feature = "test-observability")]
         if let Some(kind) = crate::collection_allocation_observation::active_kind() {
@@ -406,20 +410,9 @@ impl RegionSetOwner {
             DirectRelocationTail::PreserveCapacity,
         )?;
 
-        let rewritten_roots = rewrite_stopped_roots(
-            roots,
-            &source,
-            draft.core(),
-            faults,
-            &mut work,
-        )?;
-        initialize_relocated_descriptors(
-            &mut draft,
-            &source,
-            None,
-            faults,
-            &mut work,
-        )?;
+        let rewritten_roots =
+            rewrite_stopped_roots(roots, &source, draft.core(), faults, &mut work)?;
+        initialize_relocated_descriptors(&mut draft, &source, None, faults, &mut work)?;
 
         draft.validate_before_publication(Some(replacement_descriptor))?;
         faults.check(RelocationFaultPoint::BeforeSwap)?;
@@ -714,7 +707,8 @@ impl RegionSetOwner {
             collection.replacement_descriptor(&source, young_capacity_floor)?;
         let descriptor_for_layout = (replacement_descriptor != CanonicalDescriptor::default())
             .then_some(replacement_descriptor);
-        let plan = B5LayoutPlan::prepare_descriptor(descriptor_for_layout, &collection.cold.record_kinds)?;
+        let plan =
+            B5LayoutPlan::prepare_descriptor(descriptor_for_layout, &collection.cold.record_kinds)?;
 
         let mut draft = begin_stopped_replacement(
             lease,

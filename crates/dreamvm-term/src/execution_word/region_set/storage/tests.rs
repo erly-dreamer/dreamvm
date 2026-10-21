@@ -2529,8 +2529,14 @@ fn assert_fragment_reserved_geometry(owner: &RegionSetOwner, young_capacity: usi
     let core = source.core;
     assert_eq!(core.young.words.len(), descriptor.young_capacity);
     assert_eq!(core.old.words.len(), descriptor.old_capacity);
-    assert_eq!(core.young.starts.len(), descriptor.young_capacity.div_ceil(STARTS_PER_BYTE));
-    assert_eq!(core.old.starts.len(), descriptor.old_capacity.div_ceil(STARTS_PER_BYTE));
+    assert_eq!(
+        core.young.starts.len(),
+        descriptor.young_capacity.div_ceil(STARTS_PER_BYTE)
+    );
+    assert_eq!(
+        core.old.starts.len(),
+        descriptor.old_capacity.div_ceil(STARTS_PER_BYTE)
+    );
     assert_eq!(core.cold.len(), descriptor.cold_len);
     assert!(core.cold.capacity() >= descriptor.cold_capacity);
     let expected_bytes = b5_families::physical_requested_bytes(owner);
@@ -4529,7 +4535,10 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
         let before = exhausted
             .root_scan_identity(&exhausted_domain.lease)
             .unwrap();
-        let allocation = (b5_families::physical_identity(&exhausted), exhausted.requested_bytes().unwrap());
+        let allocation = (
+            b5_families::physical_identity(&exhausted),
+            exhausted.requested_bytes().unwrap(),
+        );
         let value = ExecutionWord::small(next_value).unwrap();
         let receipt = exhausted
             .prepare_map_update_point_receipt(
@@ -4578,7 +4587,13 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
                 before.same_publication(&after),
                 "the next Flat update must fit"
             );
-            assert_eq!((b5_families::physical_identity(&exhausted), exhausted.requested_bytes().unwrap()), allocation);
+            assert_eq!(
+                (
+                    b5_families::physical_identity(&exhausted),
+                    exhausted.requested_bytes().unwrap()
+                ),
+                allocation
+            );
             assert_eq!(roots[0], aliases[0]);
             assert_eq!(roots[1], aliases[1]);
         }
@@ -4652,7 +4667,10 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
     owner = grown.owner;
     let source = grown.roots[0];
     let original_identity = owner.owner_identity().unwrap();
-    let original_allocation = (b5_families::physical_identity(&owner), owner.requested_bytes().unwrap());
+    let original_allocation = (
+        b5_families::physical_identity(&owner),
+        owner.requested_bytes().unwrap(),
+    );
     let baseline = RegionSetFragmentInstallVHeapBase {
         young_binary_words: 41,
         old_binary_words: 43,
@@ -4754,7 +4772,13 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
     };
     assert_eq!(result_root_ordinal, 1);
     assert_eq!(owner.owner_identity().unwrap(), original_identity);
-    assert_eq!((b5_families::physical_identity(&owner), owner.requested_bytes().unwrap()), original_allocation);
+    assert_eq!(
+        (
+            b5_families::physical_identity(&owner),
+            owner.requested_bytes().unwrap()
+        ),
+        original_allocation
+    );
     assert_eq!(replaced_roots[0], source);
     assert_eq!(
         (replacement_young_binary_words, replacement_old_binary_words),
@@ -4822,7 +4846,13 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
     };
     assert_eq!(result_root_ordinal, 1);
     assert_eq!(owner.owner_identity().unwrap(), original_identity);
-    assert_eq!((b5_families::physical_identity(&owner), owner.requested_bytes().unwrap()), original_allocation);
+    assert_eq!(
+        (
+            b5_families::physical_identity(&owner),
+            owner.requested_bytes().unwrap()
+        ),
+        original_allocation
+    );
     assert_eq!(inserted_roots[0], source);
     let (_, inserted) = owner
         .map_update_flat_descriptor(inserted_roots[1])

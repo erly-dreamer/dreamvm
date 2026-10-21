@@ -65,8 +65,8 @@ mod owner_map_point;
 mod owner_map_semantic;
 mod owner_read;
 mod owner_term_build;
-mod portable_hash;
 mod physical;
+mod portable_hash;
 use physical::{ColdRecord, RegionSetCore};
 mod segment;
 mod semantic_pair;
@@ -522,6 +522,7 @@ struct ResidentMagicRefDescriptor {
 }
 
 impl ResidentMagicRefDescriptor {
+    #[cfg(test)]
     fn validate_lease(
         &self,
         lease: &SchedulerTermLease,
@@ -1797,6 +1798,7 @@ enum HeapObjectAge {
 }
 
 impl HeapObjectAge {
+    #[cfg(test)]
     fn from_binary_generation(generation: BinaryLeaseGeneration) -> Self {
         match generation {
             BinaryLeaseGeneration::Young => Self::Fresh,
@@ -6685,12 +6687,14 @@ impl DirectStartMetadata {
     }
 }
 
+#[cfg(test)]
 struct FreshDirectInput {
     words: Box<[ObjectStorageWord]>,
     starts: Box<[DirectStartShape]>,
     capacity: usize,
 }
 
+#[cfg(test)]
 impl FreshDirectInput {
     fn empty() -> Self {
         Self {
@@ -6709,6 +6713,7 @@ impl FreshDirectInput {
     }
 }
 
+#[cfg(test)]
 struct FreshB5Input {
     young: FreshDirectInput,
     old: FreshDirectInput,
@@ -6723,6 +6728,7 @@ struct FreshB5Input {
 /// owners therefore retain their distinct access and auto-trait laws through
 /// the complete fallible build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 enum FreshDescriptorInputIndex {
     Resident(usize),
     Hamt(usize),
@@ -6733,11 +6739,13 @@ enum FreshDescriptorInputIndex {
 /// The inventory is sorted by `slot_index`; all other positions are occupied
 /// by the resident inventory in its existing order. This preserves arbitrary
 /// physical record order without putting either owner form in an owning enum.
+#[cfg(test)]
 struct FreshHamtDescriptorInput {
     slot_index: usize,
     descriptor: Option<HamtDescriptor>,
 }
 
+#[cfg(test)]
 impl FreshB5Input {
     fn empty() -> Self {
         Self {
@@ -6872,6 +6880,7 @@ struct B5LayoutPlan {
 }
 
 impl B5LayoutPlan {
+    #[cfg(test)]
     fn prepare(input: &FreshB5Input) -> Result<Self, B5BuildRejection> {
         validate_direct_input(&input.young, DirectSpace::Young)?;
         validate_direct_input(&input.old, DirectSpace::Old)?;
@@ -6940,7 +6949,8 @@ impl B5LayoutPlan {
             return Err(B5BuildRejection::MissingDescriptorInput);
         }
         let mut records = Vec::new();
-        records.try_reserve_exact(kinds.len())
+        records
+            .try_reserve_exact(kinds.len())
             .map_err(|_| B5BuildRejection::AllocationFailure)?;
         for (index, &kind) in kinds.iter().enumerate() {
             records.push(DescriptorRecordPlan { kind, index });
@@ -6951,7 +6961,6 @@ impl B5LayoutPlan {
                 .map_err(|_| B5BuildRejection::AllocationFailure)?,
         })
     }
-
 }
 
 struct LiveB5Source<'owner> {
@@ -6974,7 +6983,9 @@ impl<'owner> LiveB5Source<'owner> {
     }
 
     fn geometry(&self) -> SegmentGeometry {
-        SegmentGeometry { descriptor: self.descriptor }
+        SegmentGeometry {
+            descriptor: self.descriptor,
+        }
     }
 
     fn from_geometry(
@@ -7417,13 +7428,7 @@ impl<'owner> LiveB5Source<'owner> {
         let mut origins = self
             .prepare_literal_origin_relocation(self.core, None)
             .map_err(map_fragment_relocation_rejection)?;
-        Self::append_prepared_literal_origins(
-            &mut origins,
-            lease,
-            fragments,
-            plans,
-            self.core,
-        )?;
+        Self::append_prepared_literal_origins(&mut origins, lease, fragments, plans, self.core)?;
         Ok(Some(origins))
     }
 
@@ -7483,12 +7488,7 @@ impl<'owner> LiveB5Source<'owner> {
                     &mut work,
                 )?
             } else {
-                self.rewrite_execution_word(
-                    entry.word,
-                    location,
-                    destination_base,
-                    &mut work,
-                )?
+                self.rewrite_execution_word(entry.word, location, destination_base, &mut work)?
             };
             origins.push(ResidentLiteralOrigin {
                 origin: entry.origin.clone(),
@@ -7543,8 +7543,7 @@ impl<'owner> LiveB5Source<'owner> {
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the exact live slot and record kind select this
                 // initialized lease for the immutable source loan.
-                let descriptor =
-                    record.binary_lease();
+                let descriptor = record.binary_lease();
                 descriptor.validate_process_ownership()?;
                 ImplicitOldColdRoot::BinaryLease(ValidatedBinaryLease {
                     root_identity: descriptor.owner.root_identity(),
@@ -7635,7 +7634,10 @@ impl<'owner> LiveB5Source<'owner> {
         if index >= self.descriptor.cold_len {
             return Err(B5ProjectionRejection::SlotOutOfBounds.into());
         }
-        let record = self.core.cold.get(index)
+        let record = self
+            .core
+            .cold
+            .get(index)
             .ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
         let kind = record.record.kind();
         let slot = ColdDescriptorSlot {
@@ -8271,8 +8273,7 @@ impl<'owner> LiveB5Source<'owner> {
         let rewritten = match decoded {
             DecodedExecutionWord::Direct(reference) => {
                 let (space, index, kind) = self.direct_coordinate(reference, location)?;
-                let pointer =
-                    destination_direct_pointer(destination_base, space, index)?;
+                let pointer = destination_direct_pointer(destination_base, space, index)?;
                 work.direct_references_rewritten = work
                     .direct_references_rewritten
                     .checked_add(1)
@@ -8323,7 +8324,11 @@ impl<'owner> LiveB5Source<'owner> {
                             source_index,
                         },
                     )?;
-                let pointer = destination_direct_pointer(destination_base, direct.destination_space, destination_index)?;
+                let pointer = destination_direct_pointer(
+                    destination_base,
+                    direct.destination_space,
+                    destination_index,
+                )?;
                 work.direct_references_rewritten = work
                     .direct_references_rewritten
                     .checked_add(1)
@@ -8379,6 +8384,7 @@ fn destination_direct_pointer(
     destination.direct(space).pointer(index)
 }
 
+#[cfg(test)]
 fn validate_direct_input(
     input: &FreshDirectInput,
     space: DirectSpace,
@@ -8635,7 +8641,6 @@ enum B5BuildRejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum B5ProjectionRejection {
     Closed,
-    EmptyOwner,
     InvalidCanonicalDescriptor,
     AllocationExtentMismatch,
     IndexOutOfBounds,
@@ -8828,9 +8833,7 @@ fn map_root_storage_rejection(rejection: B5RelocationRejection) -> RegionRootVal
         B5RelocationRejection::ExternalShapeMismatch { .. } => {
             RegionRootValidationRejection::ExternalShapeMismatch
         }
-        B5RelocationRejection::Source(
-            B5ProjectionRejection::DescriptorPayload(_),
-        )
+        B5RelocationRejection::Source(B5ProjectionRejection::DescriptorPayload(_))
         | B5RelocationRejection::BinaryLeaseEscaped { .. }
         | B5RelocationRejection::PrivateDescriptorEscaped { .. } => {
             RegionRootValidationRejection::ExternalMalformedObject
@@ -9027,11 +9030,13 @@ enum BuildFaultPoint {
 }
 
 #[derive(Default)]
+#[cfg(test)]
 struct FaultSelector {
     #[cfg(test)]
     selected: Option<BuildFaultPoint>,
 }
 
+#[cfg(test)]
 impl FaultSelector {
     #[cfg(test)]
     const fn selected(point: BuildFaultPoint) -> Self {
@@ -9201,14 +9206,12 @@ struct QualifiedBinaryMatchSource<'loan, 'owner> {
 
 enum PreparedTermTailStarts<'plan> {
     Borrowed(&'plan [DirectStartShape]),
-    Tuple(usize),
 }
 
 impl PreparedTermTailStarts<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Borrowed(starts) => starts.len(),
-            Self::Tuple(words) => *words,
         }
     }
     fn is_empty(&self) -> bool {
@@ -9217,8 +9220,6 @@ impl PreparedTermTailStarts<'_> {
     fn at(&self, index: usize) -> DirectStartShape {
         match self {
             Self::Borrowed(starts) => starts[index],
-            Self::Tuple(_) if index == 0 => DirectStartShape::Boxed,
-            Self::Tuple(_) => DirectStartShape::Interior,
         }
     }
 }
@@ -9259,15 +9260,23 @@ impl B5Draft {
         allocator: OriginAllocator,
     ) -> Result<Self, B5BuildRejection> {
         let core = RegionSetCore::prepare(marker, plan.descriptor.unwrap_or_default(), allocator)?;
-        Ok(Self { core: Some(core), plan, new_object_placement: HeapObjectPlacement::Heap })
+        Ok(Self {
+            core: Some(core),
+            plan,
+            new_object_placement: HeapObjectPlacement::Heap,
+        })
     }
 
     fn core(&self) -> &RegionSetCore {
-        self.core.as_deref().expect("a private draft retains its core")
+        self.core
+            .as_deref()
+            .expect("a private draft retains its core")
     }
 
     fn core_mut(&mut self) -> &mut RegionSetCore {
-        self.core.as_deref_mut().expect("a private draft retains its core")
+        self.core
+            .as_deref_mut()
+            .expect("a private draft retains its core")
     }
 
     fn validate_before_publication(
@@ -9275,7 +9284,8 @@ impl B5Draft {
         expected_descriptor: Option<CanonicalDescriptor>,
     ) -> Result<(), B5BuildRejection> {
         let core = self.core();
-        core.validate_geometry().map_err(|_| B5BuildRejection::InvalidAllocationLayout)?;
+        core.validate_geometry()
+            .map_err(|_| B5BuildRejection::InvalidAllocationLayout)?;
         if core.descriptor != expected_descriptor.unwrap_or_default()
             || core.cold.len() != self.plan.records.len()
         {
@@ -9290,7 +9300,9 @@ impl B5Draft {
     }
 
     fn publish(mut self) -> RegionSetOwner {
-        RegionSetOwner { core: self.core.take() }
+        RegionSetOwner {
+            core: self.core.take(),
+        }
     }
 }
 
@@ -9300,7 +9312,9 @@ impl Drop for B5Draft {
             let _incident = core.retire_records();
             #[cfg(test)]
             if _incident.is_some() {
-                update_test_lifecycle(|snapshot| snapshot.draft_descriptor_retirement_incidents += 1);
+                update_test_lifecycle(|snapshot| {
+                    snapshot.draft_descriptor_retirement_incidents += 1
+                });
             }
         }
     }
@@ -9502,7 +9516,11 @@ impl RegionSetOwner {
     fn occupied_cold_record_words_in(&self, geometry: Option<&SegmentGeometry>) -> usize {
         let source = LiveB5Source::open_detach_in(self, geometry)
             .expect("a published RegionSet retains checked physical storage");
-        let bytes = source.core.cold.len().checked_mul(size_of::<ColdRecord>())
+        let bytes = source
+            .core
+            .cold
+            .len()
+            .checked_mul(size_of::<ColdRecord>())
             .expect("occupied cold payload bytes fit the original vector allocation");
         bytes.div_ceil(size_of::<ExecutionWord>())
     }
@@ -10058,18 +10076,24 @@ impl RegionSetOwner {
     ) -> u64 {
         let result_header = ObjectStorageWord::header(alias.kind, 6)
             .expect("the fixed active writable window header remains representable");
-        let core = self.core.as_mut().expect("a stopped writer retains its original core");
+        let core = self
+            .core
+            .as_mut()
+            .expect("a stopped writer retains its original core");
         let slot = &mut core.cold[alias.source_slot_index];
         assert_eq!(slot.generation, alias.source_slot_generation);
         let descriptor = slot.record.binary_lease_mut();
         assert!(descriptor.admits_writer_epoch(alias.source_epoch));
         assert!(prepared_growth.is_some() || descriptor.owner.active_writable_is_uniquely_owned());
-        let copied_bits = descriptor.owner.append_active_writable(
-            &tail.bytes, tail.bit_len, prepared_growth,
-        ).expect("all fallible append storage was prepared before publication");
+        let copied_bits = descriptor
+            .owner
+            .append_active_writable(&tail.bytes, tail.bit_len, prepared_growth)
+            .expect("all fallible append storage was prepared before publication");
         descriptor.writable_epoch = alias.result_epoch;
         descriptor.writable_active = true;
-        descriptor.validate().expect("the committed writable descriptor remains coherent");
+        descriptor
+            .validate()
+            .expect("the committed writable descriptor remains coherent");
         core.young.words[result_index] = result_header;
         core.young.words[result_index + 2] = ObjectStorageWord::from_raw(alias.result_bit_len);
         core.young.words[result_index + 4] = ObjectStorageWord::from_raw(alias.result_epoch);
@@ -10296,8 +10320,7 @@ impl RegionSetOwner {
                 if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
                     None
                 } else {
-                    let descriptor =
-                        record.binary_lease();
+                    let descriptor = record.binary_lease();
                     if descriptor.admits_writer_epoch(source_epoch)
                         && descriptor.owner.accessible_bit_len() == Some(window.bit_len)
                     {
@@ -10370,8 +10393,7 @@ impl RegionSetOwner {
                         ),
                     ));
                 }
-                let descriptor =
-                    record.binary_lease();
+                let descriptor = record.binary_lease();
                 BinaryOwnerLease::try_seed_active_writable(
                     descriptor.owner.accessible_bytes(),
                     bit_start,
@@ -10691,8 +10713,9 @@ impl RegionSetOwner {
             if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
                 return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
             }
-            let pointer = destination_direct_pointer(source.core, DirectSpace::Young, descriptor.young_len)
-            .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
+            let pointer =
+                destination_direct_pointer(source.core, DirectSpace::Young, descriptor.young_len)
+                    .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
             let exported_root = ExecutionWord::direct(pointer, DirectKind::Boxed)
                 .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
             let slot = source_lease
@@ -10716,12 +10739,7 @@ impl RegionSetOwner {
                 ObjectStorageWord::execution(lease_word),
                 ObjectStorageWord::from_raw(source_lease.slot_generation.get()),
             ]);
-            Ok(Some((
-                descriptor,
-                young_end,
-                words,
-                exported_root,
-            )))
+            Ok(Some((descriptor, young_end, words, exported_root)))
         })();
         let fitting = match fitting {
             Ok(fitting) => fitting,
@@ -10769,8 +10787,12 @@ impl RegionSetOwner {
             };
             drop(source);
             self.commit_prepared_term_tail(prepared_tail);
-            let copied_bits =
-                self.commit_active_writable_alias(descriptor.young_len, alias, &tail, prepared_growth);
+            let copied_bits = self.commit_active_writable_alias(
+                descriptor.young_len,
+                alias,
+                &tail,
+                prepared_growth,
+            );
             return Ok(Ok(RegionSetWritableAppendCommit {
                 rewritten_existing_roots: None,
                 exported_root,
@@ -11031,9 +11053,12 @@ impl RegionSetOwner {
         let slot_index = lease.slot_index;
         let bit_len = window.bit_len;
         drop(source);
-        let slot = self.core.as_mut()
+        let slot = self
+            .core
+            .as_mut()
             .ok_or(RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?
-            .cold.get_mut(slot_index)
+            .cold
+            .get_mut(slot_index)
             .ok_or(RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?;
         let descriptor = slot.record.binary_lease_mut();
         if !descriptor.admits_writer_epoch(epoch) {
@@ -11077,14 +11102,18 @@ impl RegionSetOwner {
         // publishing the live extent last makes both fields visible together.
         core.young.words[descriptor.young_len] = ObjectStorageWord::execution(head);
         core.young.words[descriptor.young_len + 1] = ObjectStorageWord::execution(tail);
-        core.young.set_start(
-            descriptor.young_len,
-            DirectStartMetadata::heap(DirectStartShape::Cons),
-        ).expect("the admitted cons start remains in the original buffer");
-        core.young.set_start(
-            descriptor.young_len + 1,
-            DirectStartMetadata::heap(DirectStartShape::Interior),
-        ).expect("the admitted cons tail remains in the original buffer");
+        core.young
+            .set_start(
+                descriptor.young_len,
+                DirectStartMetadata::heap(DirectStartShape::Cons),
+            )
+            .expect("the admitted cons start remains in the original buffer");
+        core.young
+            .set_start(
+                descriptor.young_len + 1,
+                DirectStartMetadata::heap(DirectStartShape::Interior),
+            )
+            .expect("the admitted cons tail remains in the original buffer");
         core.descriptor = published;
         Some((result, published))
     }
@@ -11195,10 +11224,15 @@ impl RegionSetOwner {
     }
 
     fn graft_unread_descriptor_field(&mut self, index: usize, child: usize, copied: ExecutionWord) {
-        let core = self.core.as_mut()
+        let core = self
+            .core
+            .as_mut()
             .expect("completed Preserve append retains its original core");
-        let record = &mut core.cold.get_mut(index)
-            .expect("prevalidated field retains its descriptor ordinal").record;
+        let record = &mut core
+            .cold
+            .get_mut(index)
+            .expect("prevalidated field retains its descriptor ordinal")
+            .record;
         match record.kind() {
             DescriptorRecordKind::ResidentFlatMap => {
                 record.flat_map_mut().children.slots[child] = copied;
@@ -11226,7 +11260,9 @@ impl RegionSetOwner {
         index: usize,
         copied: ExecutionWord,
     ) {
-        let core = self.core.as_mut()
+        let core = self
+            .core
+            .as_mut()
             .expect("the completed append retains its original core");
         let live_len = match space {
             DirectSpace::Young => core.descriptor.young_len,
@@ -11244,7 +11280,9 @@ impl RegionSetOwner {
         if additional == 0 {
             return Ok(());
         }
-        let origins = &mut self.core.as_mut()
+        let origins = &mut self
+            .core
+            .as_mut()
             .ok_or(FragmentHeapCopyRejection::Destination)?
             .literal_origins;
         if additional > origins.capacity() - origins.len() {
@@ -11288,22 +11326,34 @@ impl RegionSetOwner {
             assert_eq!(cold_end, descriptor.cold_len);
             return;
         }
-        let core = self.core.as_mut().expect("a prepared tail retains its original core");
-        assert!(core.marker.same_domain(&publication)
-            && core.marker.generation() == publication.generation()
-            && core.marker.epoch() == publication.epoch());
+        let core = self
+            .core
+            .as_mut()
+            .expect("a prepared tail retains its original core");
+        assert!(
+            core.marker.same_domain(&publication)
+                && core.marker.generation() == publication.generation()
+                && core.marker.epoch() == publication.epoch()
+        );
         assert_eq!(core.descriptor, descriptor);
-        core.validate_geometry().expect("a prepared tail retains its admitted buffers");
+        core.validate_geometry()
+            .expect("a prepared tail retains its admitted buffers");
         assert!(young_end <= descriptor.young_capacity && cold_end <= descriptor.cold_capacity);
         assert_eq!(words.as_ref().len(), young_end - descriptor.young_len);
         assert_eq!(starts.len(), words.as_ref().len());
         assert_eq!(records.len(), cold_end - descriptor.cold_len);
         let young_fragment_words = descriptor.young_fragment_words
-            + if placement == HeapObjectPlacement::Fragment { young_end - descriptor.young_len } else { 0 };
+            + if placement == HeapObjectPlacement::Fragment {
+                young_end - descriptor.young_len
+            } else {
+                0
+            };
         for (ordinal, (plan, record, mut slot)) in records.into_iter().enumerate() {
             assert_eq!(slot.age, HeapObjectAge::Fresh);
             slot.placement = placement;
-            let record = match record.expect("every prepared tail record is filled before publication") {
+            let record = match record
+                .expect("every prepared tail record is filled before publication")
+            {
                 PreparedTermBuildTailRecord::Resident(record) => record,
                 PreparedTermBuildTailRecord::Hamt(record) => ResidentDescriptorInput::Hamt(record),
             };
@@ -11311,17 +11361,27 @@ impl RegionSetOwner {
                 .expect("the prepared record retains its checked slot and kind");
             write_initialized_descriptor_slot_at(core, descriptor.cold_len + ordinal, slot);
         }
-        if let Some(origins) = literal_origins { core.literal_origins = origins; }
+        if let Some(origins) = literal_origins {
+            core.literal_origins = origins;
+        }
         assert!(append.len() <= core.literal_origins.capacity() - core.literal_origins.len());
-        for (index, entry) in append { core.literal_origins.insert(index, entry); }
+        for (index, entry) in append {
+            core.literal_origins.insert(index, entry);
+        }
         core.young.words[descriptor.young_len..young_end].copy_from_slice(words.as_ref());
         for offset in 0..starts.len() {
-            core.young.set_start(descriptor.young_len + offset,
-                DirectStartMetadata::allocated(starts.at(offset), placement))
+            core.young
+                .set_start(
+                    descriptor.young_len + offset,
+                    DirectStartMetadata::allocated(starts.at(offset), placement),
+                )
                 .expect("the prepared tail retains its admitted start range");
         }
         core.descriptor = CanonicalDescriptor {
-            young_len: young_end, young_fragment_words, cold_len: cold_end, ..descriptor
+            young_len: young_end,
+            young_fragment_words,
+            cold_len: cold_end,
+            ..descriptor
         };
     }
 
@@ -11343,9 +11403,15 @@ impl RegionSetOwner {
             // first pin mutates a descriptor.
         }
 
-        let core = self.core.as_mut().expect("a validated detach source remains available");
+        let core = self
+            .core
+            .as_mut()
+            .expect("a validated detach source remains available");
         for &slot_index in slots {
-            core.cold[slot_index].record.binary_lease_mut().pin_after_detach();
+            core.cold[slot_index]
+                .record
+                .binary_lease_mut()
+                .pin_after_detach();
         }
     }
 
@@ -11357,12 +11423,9 @@ impl RegionSetOwner {
             .map_err(RegionSetOwnerBuildRejection::TermDomain)?;
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.allocation_attempts += 1);
-        let core = RegionSetCore::prepare(
-            marker,
-            CanonicalDescriptor::default(),
-            capture_allocator(),
-        )
-        .map_err(map_empty_build_rejection)?;
+        let core =
+            RegionSetCore::prepare(marker, CanonicalDescriptor::default(), capture_allocator())
+                .map_err(map_empty_build_rejection)?;
         Ok(Self { core: Some(core) })
     }
 
@@ -11416,17 +11479,27 @@ impl RegionSetOwner {
         origin_plan: Option<DescriptorRecordPlan>,
         new_cold_len: usize,
     ) {
-        let core = self.core.as_mut().expect("a stopped map append retains its original core");
+        let core = self
+            .core
+            .as_mut()
+            .expect("a stopped map append retains its original core");
         let descriptor = core.descriptor;
         assert_eq!(result_plan.kind, DescriptorRecordKind::HamtMap);
         assert_eq!(origin.is_some(), origin_plan.is_some());
-        assert_eq!(new_cold_len, descriptor.cold_len + 1 + usize::from(origin.is_some()));
+        assert_eq!(
+            new_cold_len,
+            descriptor.cold_len + 1 + usize::from(origin.is_some())
+        );
         assert!(new_cold_len <= descriptor.cold_capacity);
         write_hamt_descriptor_record(core, result_plan, result)
             .expect("the prepared HAMT retains its checked slot and kind");
         if let (Some(origin), Some(plan)) = (origin, origin_plan) {
-            write_resident_descriptor_record_at(core, plan, ResidentDescriptorInput::MapOrigin(origin))
-                .expect("the prepared origin retains its checked slot and kind");
+            write_resident_descriptor_record_at(
+                core,
+                plan,
+                ResidentDescriptorInput::MapOrigin(origin),
+            )
+            .expect("the prepared origin retains its checked slot and kind");
         }
         core.descriptor.cold_len = new_cold_len;
     }
@@ -11526,7 +11599,9 @@ impl RegionSetOwner {
         &self,
         identity: &RegionRootScanIdentity,
     ) -> Result<(), RegionRootValidationRejection> {
-        let marker = &self.core.as_ref()
+        let marker = &self
+            .core
+            .as_ref()
             .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?
             .marker;
         if !marker.same_domain(&identity.stamp) {
@@ -11644,6 +11719,7 @@ impl RegionSetOwner {
     }
 
     /// Initialize a checked fresh layout after its input domains are validated.
+    #[cfg(test)]
     fn build_fresh_with_plan(
         lease: &SchedulerTermLease,
         mut input: FreshB5Input,
@@ -11668,27 +11744,47 @@ impl RegionSetOwner {
                 faults.check(BuildFaultPoint::AfterDescriptor)?;
             }
         }
-        initialize_direct_words(&mut draft, DirectSpace::Young, &input.young.words,
-            input.young.capacity(), &faults)?;
+        initialize_direct_words(
+            &mut draft,
+            DirectSpace::Young,
+            &input.young.words,
+            input.young.capacity(),
+            &faults,
+        )?;
         initialize_start_bytes(&mut draft, DirectSpace::Young, &input.young.starts, &faults)?;
-        initialize_direct_words(&mut draft, DirectSpace::Old, &input.old.words,
-            input.old.capacity(), &faults)?;
+        initialize_direct_words(
+            &mut draft,
+            DirectSpace::Old,
+            &input.old.words,
+            input.old.capacity(),
+            &faults,
+        )?;
         initialize_start_bytes(&mut draft, DirectSpace::Old, &input.old.starts, &faults)?;
         for index in 0..draft.plan.records.len() {
-            let input_index = input.descriptor_input_index(index)
+            let input_index = input
+                .descriptor_input_index(index)
                 .ok_or(B5BuildRejection::MissingDescriptorInput)?;
             let record = match input_index {
-                FreshDescriptorInputIndex::Resident(input_index) => input.resident_descriptors[input_index]
-                    .take().ok_or(B5BuildRejection::MissingDescriptorInput)?,
+                FreshDescriptorInputIndex::Resident(input_index) => input.resident_descriptors
+                    [input_index]
+                    .take()
+                    .ok_or(B5BuildRejection::MissingDescriptorInput)?,
                 FreshDescriptorInputIndex::Hamt(input_index) => ResidentDescriptorInput::Hamt(
-                    input.hamt_descriptors[input_index].descriptor.take()
+                    input.hamt_descriptors[input_index]
+                        .descriptor
+                        .take()
                         .ok_or(B5BuildRejection::MissingHamtDescriptor {
                             slot_index: input.hamt_descriptors[input_index].slot_index,
-                        })?),
+                        })?,
+                ),
             };
             let age = match &record {
-                ResidentDescriptorInput::BinaryLease(record) => HeapObjectAge::from_binary_generation(record.generation),
-                ResidentDescriptorInput::Hamt(record) => HeapObjectAge::from_binary_generation(record.generation),
+                ResidentDescriptorInput::BinaryLease(record) => {
+                    HeapObjectAge::from_binary_generation(record.generation)
+                }
+                ResidentDescriptorInput::Hamt(record) => {
+                    HeapObjectAge::from_binary_generation(record.generation)
+                }
                 _ => HeapObjectAge::Fresh,
             };
             write_resident_descriptor_record(&mut draft, index, record)?;
@@ -11846,7 +11942,7 @@ impl RegionSetOwner {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }
         let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor), &record_kinds)
-        .map_err(map_term_build_build_rejection)?;
+            .map_err(map_term_build_build_rejection)?;
         let faults = RelocationFaultSelector::default();
         let mut draft = begin_stopped_replacement(
             Some(lease),
@@ -11880,22 +11976,11 @@ impl RegionSetOwner {
             DirectRelocationTail::PreserveCapacity,
         )
         .map_err(map_term_build_relocation_rejection)?;
-        let rewritten_existing_roots = rewrite_stopped_roots(
-            existing_roots,
-            &source,
-            draft.core(),
-            &faults,
-            &mut work,
-        )
-        .map_err(map_term_build_relocation_rejection)?;
-        initialize_relocated_descriptors(
-            &mut draft,
-            &source,
-            None,
-            &faults,
-            &mut work,
-        )
-        .map_err(map_term_build_relocation_rejection)?;
+        let rewritten_existing_roots =
+            rewrite_stopped_roots(existing_roots, &source, draft.core(), &faults, &mut work)
+                .map_err(map_term_build_relocation_rejection)?;
+        initialize_relocated_descriptors(&mut draft, &source, None, &faults, &mut work)
+            .map_err(map_term_build_relocation_rejection)?;
 
         if let Some(alias) = plan.active_writable_alias.as_ref() {
             let source_word = existing_roots
@@ -12593,9 +12678,8 @@ impl RegionSetOwner {
                 .young_len
                 .checked_add(alias.direct_offset)
                 .ok_or(RegionSetTermBuildRejection::Capacity)?;
-            let pointer =
-                destination_direct_pointer(draft.core(), DirectSpace::Young, index)
-                    .map_err(|rejection| {
+            let pointer = destination_direct_pointer(draft.core(), DirectSpace::Young, index)
+                .map_err(|rejection| {
                     map_term_build_relocation_rejection(B5RelocationRejection::from(rejection))
                 })?;
             ExecutionWord::direct(pointer, DirectKind::Boxed)
@@ -12712,10 +12796,15 @@ impl RegionSetOwner {
             DirectSpace::Young => core.descriptor.young_len,
             DirectSpace::Old => core.descriptor.old_len,
         };
-        if index >= len { return Err(B5ProjectionRejection::IndexOutOfBounds); }
+        if index >= len {
+            return Err(B5ProjectionRejection::IndexOutOfBounds);
+        }
         let observed_shape = core.direct(space).start(index)?.shape;
         if observed_shape != expected_shape {
-            return Err(B5ProjectionRejection::NotExactStart { expected: expected_shape, observed: observed_shape });
+            return Err(B5ProjectionRejection::NotExactStart {
+                expected: expected_shape,
+                observed: observed_shape,
+            });
         }
         let word = core.direct(space).word(index)?;
         #[cfg(test)]
@@ -12864,15 +12953,13 @@ impl RegionSetOwner {
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the qualified slot kind and checked record extent
                 // select one concrete ordinary lease.
-                let descriptor =
-                    record.binary_lease();
+                let descriptor = record.binary_lease();
                 descriptor.validate_process_ownership()?;
                 Ok(ResidentDescriptorView::BinaryLease(descriptor))
             }
             DescriptorRecordKind::ResidentMatchContext => {
                 // SAFETY: same qualified concrete-record premise.
-                let descriptor =
-                    record.match_context();
+                let descriptor = record.match_context();
                 descriptor
                     .validate_cursor()
                     .map_err(DescriptorPayloadRejection::MatchContext)?;
@@ -12881,8 +12968,7 @@ impl RegionSetOwner {
             DescriptorRecordKind::ResidentNativeRecord => {
                 // SAFETY: the qualified slot kind, exact checked record start,
                 // alignment, and complete extent select this concrete type.
-                let descriptor =
-                    record.native_record();
+                let descriptor = record.native_record();
                 descriptor.validate()?;
                 Ok(ResidentDescriptorView::NativeRecord(descriptor))
             }
@@ -13025,7 +13111,8 @@ impl RegionSetOwner {
         &self,
         one_based_slot: NonZeroU32,
         source: Option<&LiveB5Source<'_>>,
-    ) -> Result<(ColdDescriptorSlot, DescriptorRecordKind, &ColdRecord), B5ProjectionRejection> {
+    ) -> Result<(ColdDescriptorSlot, DescriptorRecordKind, &ColdRecord), B5ProjectionRejection>
+    {
         let core = self.live_header()?;
         if source.is_some_and(|source| !core::ptr::eq(source.core, core)) {
             return Err(B5ProjectionRejection::AllocationExtentMismatch);
@@ -13036,12 +13123,16 @@ impl RegionSetOwner {
     fn validated_descriptor_locus(
         &self,
         one_based_slot: NonZeroU32,
-    ) -> Result<(ColdDescriptorSlot, DescriptorRecordKind, &ColdRecord), B5ProjectionRejection> {
+    ) -> Result<(ColdDescriptorSlot, DescriptorRecordKind, &ColdRecord), B5ProjectionRejection>
+    {
         let core = self.live_header()?;
         core.validate_geometry()?;
         let index = usize::try_from(one_based_slot.get() - 1)
             .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
-        let record = core.cold.get(index).ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
+        let record = core
+            .cold
+            .get(index)
+            .ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
         let kind = record.record.kind();
         let slot = ColdDescriptorSlot {
             generation: record.generation,
@@ -13089,7 +13180,9 @@ impl RegionSetOwner {
 
     #[cfg(test)]
     fn live_core_mut(&mut self) -> Result<&mut RegionSetCore, B5ProjectionRejection> {
-        self.core.as_deref_mut().ok_or(B5ProjectionRejection::Closed)
+        self.core
+            .as_deref_mut()
+            .ok_or(B5ProjectionRejection::Closed)
     }
 
     fn owner_identity(
@@ -13105,11 +13198,17 @@ impl RegionSetOwner {
 
     #[cfg(test)]
     fn direct_execution_word_for_test(
-        &self, space: DirectSpace, index: usize, kind: DirectKind,
+        &self,
+        space: DirectSpace,
+        index: usize,
+        kind: DirectKind,
     ) -> Result<ExecutionWord, B5RelocationRejection> {
         let source = LiveB5Source::open(self)?;
         let location = RelocationWordLocation::Direct { space, index };
-        let expected = match kind { DirectKind::Boxed => DirectStartShape::Boxed, DirectKind::Cons => DirectStartShape::Cons };
+        let expected = match kind {
+            DirectKind::Boxed => DirectStartShape::Boxed,
+            DirectKind::Cons => DirectStartShape::Cons,
+        };
         if source.start(space, index)? != expected {
             return Err(B5RelocationRejection::DirectShapeMismatch { location });
         }
@@ -13119,23 +13218,38 @@ impl RegionSetOwner {
 
     #[cfg(test)]
     fn direct_address_word_for_test(
-        &self, space: DirectSpace, index: usize, kind: DirectKind,
+        &self,
+        space: DirectSpace,
+        index: usize,
+        kind: DirectKind,
     ) -> Result<ExecutionWord, B5RelocationRejection> {
         let core = self.live_header()?;
-        ExecutionWord::direct(core.direct(space).pointer(index)?, kind)
-            .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
-                location: RelocationWordLocation::Direct { space, index }, error,
-            })
+        ExecutionWord::direct(core.direct(space).pointer(index)?, kind).map_err(|error| {
+            B5RelocationRejection::InvalidExecutionWord {
+                location: RelocationWordLocation::Direct { space, index },
+                error,
+            }
+        })
     }
 
     #[cfg(test)]
     fn overwrite_direct_execution_for_test(
-        &mut self, space: DirectSpace, index: usize, word: ExecutionWord,
+        &mut self,
+        space: DirectSpace,
+        index: usize,
+        word: ExecutionWord,
     ) -> Result<(), B5RelocationRejection> {
         let core = self.live_core_mut()?;
         let observed = core.direct(space).start(index)?.shape;
-        if !matches!(observed, DirectStartShape::Cons | DirectStartShape::Interior) {
-            return Err(B5RelocationRejection::InvalidDirectStart { space, index, observed });
+        if !matches!(
+            observed,
+            DirectStartShape::Cons | DirectStartShape::Interior
+        ) {
+            return Err(B5RelocationRejection::InvalidDirectStart {
+                space,
+                index,
+                observed,
+            });
         }
         core.direct_mut(space).words[index] = ObjectStorageWord::execution(word);
         Ok(())
@@ -13143,7 +13257,10 @@ impl RegionSetOwner {
 
     #[cfg(test)]
     fn overwrite_descriptor_child_for_test(
-        &mut self, one_based_slot: NonZeroU32, index: usize, word: ExecutionWord,
+        &mut self,
+        one_based_slot: NonZeroU32,
+        index: usize,
+        word: ExecutionWord,
     ) -> Result<(), B5ProjectionRejection> {
         self.validated_descriptor_locus(one_based_slot)?;
         let record = &mut self.live_core_mut()?.cold[one_based_slot.get() as usize - 1].record;
@@ -13151,23 +13268,33 @@ impl RegionSetOwner {
             DescriptorRecordKind::ResidentFlatMap => &mut record.flat_map_mut().children.slots,
             DescriptorRecordKind::ResidentMapOrigin => &mut record.map_origin_mut().children,
             DescriptorRecordKind::ResidentFun => &mut record.fun_mut().children.slots,
-            DescriptorRecordKind::ResidentNativeRecord => &mut record.native_record_mut().children.slots,
+            DescriptorRecordKind::ResidentNativeRecord => {
+                &mut record.native_record_mut().children.slots
+            }
             DescriptorRecordKind::ResidentMatchContext if index == 0 => {
                 record.match_context_mut().source = word;
                 return Ok(());
             }
             _ => return Err(B5ProjectionRejection::IndexOutOfBounds),
         };
-        *children.get_mut(index).ok_or(B5ProjectionRejection::IndexOutOfBounds)? = word;
+        *children
+            .get_mut(index)
+            .ok_or(B5ProjectionRejection::IndexOutOfBounds)? = word;
         Ok(())
     }
 
     #[cfg(test)]
     fn overwrite_direct_tail_for_test(
-        &mut self, space: DirectSpace, index: usize, word: ObjectStorageWord,
+        &mut self,
+        space: DirectSpace,
+        index: usize,
+        word: ObjectStorageWord,
     ) -> Result<(), B5RelocationRejection> {
         let core = self.live_core_mut()?;
-        let len = match space { DirectSpace::Young => core.descriptor.young_len, DirectSpace::Old => core.descriptor.old_len };
+        let len = match space {
+            DirectSpace::Young => core.descriptor.young_len,
+            DirectSpace::Old => core.descriptor.old_len,
+        };
         if index < len || index >= core.direct(space).words.len() {
             return Err(B5ProjectionRejection::IndexOutOfBounds.into());
         }
@@ -13177,30 +13304,46 @@ impl RegionSetOwner {
 
     #[cfg(test)]
     fn corrupt_flat_map_payload_for_test(
-        &mut self, one_based_slot: NonZeroU32,
+        &mut self,
+        one_based_slot: NonZeroU32,
     ) -> Result<(), B5ProjectionRejection> {
         let (_, kind, _) = self.validated_descriptor_locus(one_based_slot)?;
         if kind != DescriptorRecordKind::ResidentFlatMap {
             return Err(B5ProjectionRejection::RecordKindMismatch {
-                expected: DescriptorRecordKind::ResidentFlatMap, observed: kind,
+                expected: DescriptorRecordKind::ResidentFlatMap,
+                observed: kind,
             });
         }
-        self.live_core_mut()?.cold[one_based_slot.get() as usize - 1].record.flat_map_mut().pair_count = usize::MAX;
+        self.live_core_mut()?.cold[one_based_slot.get() as usize - 1]
+            .record
+            .flat_map_mut()
+            .pair_count = usize::MAX;
         Ok(())
     }
 
     #[cfg(test)]
-    fn corrupt_cold_length_for_test(&mut self, index: usize) -> Result<usize, B5RelocationRejection> {
+    fn corrupt_cold_length_for_test(
+        &mut self,
+        index: usize,
+    ) -> Result<usize, B5RelocationRejection> {
         let core = self.live_core_mut()?;
         core.validate_geometry()?;
-        if index >= core.cold.len() { return Err(B5ProjectionRejection::SlotOutOfBounds.into()); }
+        if index >= core.cold.len() {
+            return Err(B5ProjectionRejection::SlotOutOfBounds.into());
+        }
         let original = core.descriptor.cold_len;
-        core.descriptor.cold_len = original.checked_sub(1).ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
+        core.descriptor.cold_len = original
+            .checked_sub(1)
+            .ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
         Ok(original)
     }
 
     #[cfg(test)]
-    fn restore_cold_length_for_test(&mut self, index: usize, original: usize) -> Result<(), B5RelocationRejection> {
+    fn restore_cold_length_for_test(
+        &mut self,
+        index: usize,
+        original: usize,
+    ) -> Result<(), B5RelocationRejection> {
         let core = self.live_core_mut()?;
         if index >= core.cold.len() || original != core.cold.len() {
             return Err(B5ProjectionRejection::SlotOutOfBounds.into());
@@ -13209,7 +13352,6 @@ impl RegionSetOwner {
         core.validate_geometry()?;
         Ok(())
     }
-
 }
 
 fn map_empty_build_rejection(rejection: B5BuildRejection) -> RegionSetOwnerBuildRejection {
@@ -13231,8 +13373,9 @@ fn map_empty_build_rejection(rejection: B5BuildRejection) -> RegionSetOwnerBuild
         | B5BuildRejection::HamtDescriptorSlotsNotStrictlyIncreasing { .. }
         | B5BuildRejection::MissingHamtDescriptor { .. }
         | B5BuildRejection::MissingDescriptorInput
-        | B5BuildRejection::InvalidAllocationLayout
- => RegionSetOwnerBuildRejection::EmptyLayoutInvariant,
+        | B5BuildRejection::InvalidAllocationLayout => {
+            RegionSetOwnerBuildRejection::EmptyLayoutInvariant
+        }
         #[cfg(test)]
         B5BuildRejection::Injected(_) => RegionSetOwnerBuildRejection::EmptyLayoutInvariant,
     }
@@ -13260,7 +13403,8 @@ fn begin_stopped_replacement(
         None => source.marker().next_for_stopped_relocation_for_test(),
         #[cfg(not(test))]
         None => unreachable!("production replacement retains one scheduler lease"),
-    }.map_err(B5BuildRejection::TermDomain)?;
+    }
+    .map_err(B5BuildRejection::TermDomain)?;
     #[cfg(test)]
     update_test_lifecycle(|snapshot| snapshot.allocation_attempts += 1);
     let mut draft = B5Draft::new(plan, marker, source.core.young.words.allocator().clone())?;
@@ -13268,8 +13412,13 @@ fn begin_stopped_replacement(
     if let Some((fragments, plans)) = imports {
         let lease = lease.expect("literal registration retains its qualified destination lease");
         LiveB5Source::append_prepared_literal_origins(
-            &mut literal_origins, lease, fragments, plans, draft.core(),
-        ).map_err(|rejection| match rejection {
+            &mut literal_origins,
+            lease,
+            fragments,
+            plans,
+            draft.core(),
+        )
+        .map_err(|rejection| match rejection {
             FragmentHeapCopyRejection::Allocation => B5BuildRejection::AllocationFailure,
             _ => B5BuildRejection::InvalidAllocationLayout,
         })?;
@@ -14063,12 +14212,8 @@ fn initialize_relocated_direct_space(
                             location,
                             error,
                         })?;
-                    let rewritten = source.rewrite_execution_word(
-                        execution,
-                        location,
-                        draft.core(),
-                        work,
-                    )?;
+                    let rewritten =
+                        source.rewrite_execution_word(execution, location, draft.core(), work)?;
                     write_relocated_direct_word(
                         draft,
                         space,
@@ -14406,7 +14551,11 @@ fn write_relocated_direct_word(
     word: ObjectStorageWord,
     faults: &RelocationFaultSelector,
 ) -> Result<(), B5RelocationRejection> {
-    let slot = draft.core_mut().direct_mut(space).words.get_mut(index)
+    let slot = draft
+        .core_mut()
+        .direct_mut(space)
+        .words
+        .get_mut(index)
         .ok_or(B5ProjectionRejection::IndexOutOfBounds)?;
     *slot = word;
     faults.check(match space {
@@ -14451,7 +14600,11 @@ fn write_relocated_start_byte(
     byte_index: usize,
     packed: u8,
 ) -> Result<(), B5RelocationRejection> {
-    let slot = draft.core_mut().direct_mut(space).starts.get_mut(byte_index)
+    let slot = draft
+        .core_mut()
+        .direct_mut(space)
+        .starts
+        .get_mut(byte_index)
         .ok_or(B5ProjectionRejection::IndexOutOfBounds)?;
     *slot = packed;
     Ok(())
@@ -14464,14 +14617,7 @@ fn rewrite_stopped_roots(
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<Box<[ExecutionWord]>, B5RelocationRejection> {
-    rewrite_roots(
-        roots,
-        source,
-        destination_base,
-        None,
-        faults,
-        work,
-    )
+    rewrite_roots(roots, source, destination_base, None, faults, work)
 }
 
 #[allow(
@@ -14497,12 +14643,7 @@ fn rewrite_roots(
     for (index, word) in roots.iter().copied().enumerate() {
         let location = RelocationWordLocation::Root(index);
         rewritten.push(match collection {
-            None => source.rewrite_execution_word(
-                word,
-                location,
-                destination_base,
-                work,
-            )?,
+            None => source.rewrite_execution_word(word, location, destination_base, work)?,
             Some(collection) => source.rewrite_collected_execution_word(
                 word,
                 location,
@@ -14608,8 +14749,7 @@ fn initialize_relocated_descriptors(
             DescriptorRecordKind::ResidentBigInt => {
                 // SAFETY: the validated source plan selects this complete
                 // concrete record for the duration of the source borrow.
-                let source_descriptor =
-                    source_record.big_int();
+                let source_descriptor = source_record.big_int();
                 source_descriptor
                     .validate()
                     .map_err(DescriptorPayloadRejection::BigInt)?;
@@ -14634,8 +14774,7 @@ fn initialize_relocated_descriptors(
             }
             DescriptorRecordKind::ResidentFloat => {
                 // SAFETY: same validated concrete-record premise.
-                let source_descriptor =
-                    source_record.float();
+                let source_descriptor = source_record.float();
                 source_descriptor
                     .validate()
                     .map_err(DescriptorPayloadRejection::Float)?;
@@ -14644,8 +14783,7 @@ fn initialize_relocated_descriptors(
             DescriptorRecordKind::ResidentRef => {
                 // SAFETY: same validated concrete-record premise. Cloning the
                 // exact identity retains its VM or external-incarnation lease.
-                let source_descriptor =
-                    source_record.reference();
+                let source_descriptor = source_record.reference();
                 ResidentDescriptorInput::Ref(ResidentRefDescriptor {
                     identity: source_descriptor.identity.clone(),
                 })
@@ -14654,8 +14792,7 @@ fn initialize_relocated_descriptors(
                 // SAFETY: same validated concrete-record premise. Cloning
                 // retains the exact Ref provenance and opaque payload shell,
                 // including its optional save hook, without invoking it.
-                let source_descriptor =
-                    source_record.magic_ref();
+                let source_descriptor = source_record.magic_ref();
                 source_descriptor
                     .validate_marker(source.marker())
                     .map_err(DescriptorPayloadRejection::MagicRef)?;
@@ -14668,8 +14805,7 @@ fn initialize_relocated_descriptors(
                 // SAFETY: same validated concrete-record premise. The copied
                 // record remains value-only; its ordered children are the only
                 // rewritten execution edges.
-                let source_descriptor =
-                    source_record.fun();
+                let source_descriptor = source_record.fun();
                 source_descriptor.validate_marker(source.marker())?;
                 let children = rewrite_descriptor_children(
                     &source_descriptor.children.slots,
@@ -14696,8 +14832,7 @@ fn initialize_relocated_descriptors(
             }
             DescriptorRecordKind::ResidentPort => {
                 // SAFETY: same validated concrete-record premise.
-                let source_descriptor =
-                    source_record.port();
+                let source_descriptor = source_record.port();
                 ResidentDescriptorInput::Port(ResidentPortDescriptor {
                     identity: source_descriptor.identity.clone(),
                 })
@@ -14706,16 +14841,14 @@ fn initialize_relocated_descriptors(
                 // SAFETY: same validated concrete-record premise. Cloning the
                 // exact ResourceRef retains the same Arc allocation identity
                 // and explicit-close state without invoking close.
-                let source_descriptor =
-                    source_record.resource();
+                let source_descriptor = source_record.resource();
                 ResidentDescriptorInput::Resource(ContainedResourceDescriptor::new(
                     source_descriptor.resource.clone(),
                 ))
             }
             DescriptorRecordKind::ResidentPid => {
                 // SAFETY: same validated concrete-record premise.
-                let source_descriptor =
-                    source_record.pid();
+                let source_descriptor = source_record.pid();
                 ResidentDescriptorInput::Pid(ResidentPidDescriptor {
                     identity: source_descriptor.identity.clone(),
                 })
@@ -14723,8 +14856,7 @@ fn initialize_relocated_descriptors(
             DescriptorRecordKind::ResidentFlatMap => {
                 // SAFETY: the validated source plan selects this complete
                 // concrete record for the duration of the source borrow.
-                let source_descriptor =
-                    source_record.flat_map();
+                let source_descriptor = source_record.flat_map();
                 source_descriptor.validate()?;
                 let children = rewrite_descriptor_children(
                     &source_descriptor.children.slots,
@@ -14747,8 +14879,7 @@ fn initialize_relocated_descriptors(
             DescriptorRecordKind::ResidentMapOrigin => {
                 // SAFETY: the validated source plan selects this private
                 // process-local origin record for the source borrow.
-                let source_descriptor =
-                    source_record.map_origin();
+                let source_descriptor = source_record.map_origin();
                 let mut children = source_descriptor.children;
                 for (index, word) in children.iter_mut().enumerate() {
                     let location = RelocationWordLocation::DescriptorChild {
@@ -14763,12 +14894,9 @@ fn initialize_relocated_descriptors(
                             collection,
                             work,
                         )?,
-                        None => source.rewrite_execution_word(
-                            *word,
-                            location,
-                            draft.core(),
-                            work,
-                        )?,
+                        None => {
+                            source.rewrite_execution_word(*word, location, draft.core(), work)?
+                        }
                     };
                     work.interior_words_rewritten = work
                         .interior_words_rewritten
@@ -15009,7 +15137,10 @@ fn initialize_relocated_descriptor_slot(
     destination_plan: DescriptorRecordPlan,
     faults: &RelocationFaultSelector,
 ) -> Result<(), B5RelocationRejection> {
-    let slot = draft.core_mut().cold.get_mut(index)
+    let slot = draft
+        .core_mut()
+        .cold
+        .get_mut(index)
         .ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
     if slot.record.kind() != destination_plan.kind || destination_plan.index != index {
         return Err(B5BuildRejection::MissingDescriptorInput.into());
@@ -15026,7 +15157,9 @@ fn write_initialized_descriptor_slot_at(
     index: usize,
     metadata: ColdDescriptorSlot,
 ) {
-    let slot = core.cold.get_mut(index)
+    let slot = core
+        .cold
+        .get_mut(index)
         .expect("a prepared slot retains its installed typed payload");
     slot.generation = metadata.generation;
     slot.age = metadata.age;
@@ -15077,9 +15210,7 @@ fn initialize_fragment_hamt_descriptor(
         .get(index)
         .copied()
         .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-    if record_plan.kind != DescriptorRecordKind::HamtMap
-        || index != draft.core().cold.len()
-    {
+    if record_plan.kind != DescriptorRecordKind::HamtMap || index != draft.core().cold.len() {
         return Err(FragmentHeapCopyRejection::InvalidReference);
     }
     // the complete descriptor layout fixes this slot as HamtMap, the
@@ -15576,10 +15707,13 @@ fn resolve_term_build_value(
                     let index = first_direct_index
                         .checked_add(offset)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let pointer = destination_direct_pointer(destination_base, DirectSpace::Young, index)
-                    .map_err(|rejection| {
-                        map_term_build_relocation_rejection(B5RelocationRejection::from(rejection))
-                    })?;
+                    let pointer =
+                        destination_direct_pointer(destination_base, DirectSpace::Young, index)
+                            .map_err(|rejection| {
+                                map_term_build_relocation_rejection(B5RelocationRejection::from(
+                                    rejection,
+                                ))
+                            })?;
                     ExecutionWord::direct(pointer, kind)
                         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)
                 }
@@ -15596,10 +15730,13 @@ fn resolve_term_build_value(
                     let index = first_direct_index
                         .checked_add(offset)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let pointer = destination_direct_pointer(destination_base, DirectSpace::Young, index)
-                    .map_err(|rejection| {
-                        map_term_build_relocation_rejection(B5RelocationRejection::from(rejection))
-                    })?;
+                    let pointer =
+                        destination_direct_pointer(destination_base, DirectSpace::Young, index)
+                            .map_err(|rejection| {
+                                map_term_build_relocation_rejection(B5RelocationRejection::from(
+                                    rejection,
+                                ))
+                            })?;
                     ExecutionWord::direct(pointer, DirectKind::Boxed)
                         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)
                 }
@@ -16123,7 +16260,10 @@ fn initialized_draft_native_record(
         .ok()
         .and_then(|slot| slot.checked_sub(1))
         .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-    let record = draft.core().cold.get(index)
+    let record = draft
+        .core()
+        .cold
+        .get(index)
         .filter(|slot| slot.record.kind() == DescriptorRecordKind::ResidentNativeRecord)
         .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
     let descriptor = record.record.native_record();
@@ -16382,7 +16522,9 @@ fn initialized_draft_direct_coordinate(
     let address = usize::try_from(reference.address())
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
     for space in [DirectSpace::Young, DirectSpace::Old] {
-        let Some(delta) = draft.core().direct(space).byte_offset(address) else { continue };
+        let Some(delta) = draft.core().direct(space).byte_offset(address) else {
+            continue;
+        };
         if !delta.is_multiple_of(size_of::<ObjectStorageWord>()) {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }
@@ -16398,9 +16540,15 @@ fn read_initialized_draft_direct_word(
     space: DirectSpace,
     index: usize,
 ) -> Result<ObjectStorageWord, RegionSetTermBuildRejection> {
-    let word = draft.core().direct(space).word(index)
+    let word = draft
+        .core()
+        .direct(space)
+        .word(index)
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-    if matches!(word.decode_control(), Ok(ObjectStorageControl::Uninitialized)) {
+    if matches!(
+        word.decode_control(),
+        Ok(ObjectStorageControl::Uninitialized)
+    ) {
         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
     }
     Ok(word)
@@ -16457,12 +16605,10 @@ fn initialize_term_build_tuple_update(
             observed: None,
         });
     }
-    let (source_space, source_index) =
-        initialized_draft_direct_coordinate(draft, reference)?;
-    let header =
-        read_initialized_draft_direct_word(draft, source_space, source_index)?
-            .decode_control()
-            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    let (source_space, source_index) = initialized_draft_direct_coordinate(draft, reference)?;
+    let header = read_initialized_draft_direct_word(draft, source_space, source_index)?
+        .decode_control()
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
     let ObjectStorageControl::Header(header) = header else {
         return Err(RegionSetTermBuildRejection::TupleUpdateSource {
             expected: fields.len(),
@@ -17411,10 +17557,8 @@ fn initialize_fragment_copy_objects(
                             return Err(FragmentHeapCopyRejection::InvalidReference);
                         }
                         for (index, field) in map.fields.iter().copied().enumerate() {
-                            map.destination_children.push(copied_map_field_word(
-                                field,
-                                draft.core(),
-                            )?);
+                            map.destination_children
+                                .push(copied_map_field_word(field, draft.core())?);
                             copy_faults.check(
                                 FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {
                                     map: imported_ordinal,
@@ -17449,12 +17593,7 @@ fn initialize_fragment_copy_objects(
                                     field,
                                     draft.core(),
                                 )?,
-                                None => fragment_term_word(
-                                    fragment,
-                                    plan,
-                                    field,
-                                    draft.core(),
-                                )?,
+                                None => fragment_term_word(fragment, plan, field, draft.core())?,
                             });
                             copy_faults.check(
                                 FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {
@@ -17718,11 +17857,7 @@ fn fragment_object_word(
     object: &PlannedFragmentObject,
     destination_base: &RegionSetCore,
 ) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
-    fragment_placed_word(
-        object.reused,
-        object.placement,
-        destination_base,
-    )
+    fragment_placed_word(object.reused, object.placement, destination_base)
 }
 
 fn fragment_placed_word(
@@ -17733,9 +17868,8 @@ fn fragment_placed_word(
     if let Some(coordinate) = reused {
         return match coordinate {
             LiteralResidentCoordinate::Direct { space, index, kind } => {
-                let pointer =
-                    destination_direct_pointer(destination_base, space, index)
-                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                let pointer = destination_direct_pointer(destination_base, space, index)
+                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
                 ExecutionWord::direct(pointer, kind)
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
             }
@@ -17748,7 +17882,7 @@ fn fragment_placed_word(
     match placement {
         FragmentCopyPlacement::Direct { index, kind } => {
             let pointer = destination_direct_pointer(destination_base, DirectSpace::Young, index)
-            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
             ExecutionWord::direct(pointer, kind)
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
         }
@@ -17836,12 +17970,7 @@ fn rewrite_descriptor_children(
                 collection,
                 work,
             )?,
-            None => source.rewrite_execution_word(
-                word,
-                location,
-                destination_base,
-                work,
-            )?,
+            None => source.rewrite_execution_word(word, location, destination_base, work)?,
         });
         work.interior_words_rewritten = work
             .interior_words_rewritten
@@ -19069,8 +19198,7 @@ fn seal_region_set_detach_traversal(
                     (FragmentObjectShape::Float, DescriptorRecordKind::ResidentFloat) => {
                         // SAFETY: the exact checked descriptor kind selects
                         // one initialized finite Float descriptor.
-                        let descriptor =
-                            record.float();
+                        let descriptor = record.float();
                         descriptor
                             .validate()
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
@@ -19083,8 +19211,7 @@ fn seal_region_set_detach_traversal(
                     (FragmentObjectShape::BigInt, DescriptorRecordKind::ResidentBigInt) => {
                         // SAFETY: the exact checked descriptor kind selects
                         // one initialized normalized BigInt descriptor.
-                        let descriptor =
-                            record.big_int();
+                        let descriptor = record.big_int();
                         descriptor
                             .validate()
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
@@ -19117,8 +19244,7 @@ fn seal_region_set_detach_traversal(
                     (FragmentObjectShape::Ref, DescriptorRecordKind::ResidentRef) => {
                         // SAFETY: the exact checked descriptor kind selects
                         // one initialized ordinary Ref descriptor.
-                        let descriptor =
-                            record.reference();
+                        let descriptor = record.reference();
                         match node.manifest {
                             Some(RegionSetDetachManifestMode::ExternalRef { manifest_id }) => {
                                 words.push(
@@ -19156,8 +19282,7 @@ fn seal_region_set_detach_traversal(
                     (FragmentObjectShape::Port, DescriptorRecordKind::ResidentPort) => {
                         // SAFETY: the exact checked descriptor kind selects
                         // one initialized Port descriptor.
-                        let descriptor =
-                            record.port();
+                        let descriptor = record.port();
                         match node.manifest {
                             Some(RegionSetDetachManifestMode::ExternalPort { manifest_id }) => {
                                 words.push(
@@ -19196,8 +19321,7 @@ fn seal_region_set_detach_traversal(
                     (FragmentObjectShape::Pid, DescriptorRecordKind::ResidentPid) => {
                         // SAFETY: the exact checked descriptor kind selects
                         // one initialized Pid descriptor.
-                        let descriptor =
-                            record.pid();
+                        let descriptor = record.pid();
                         match node.manifest {
                             Some(RegionSetDetachManifestMode::ExternalPid { manifest_id }) => {
                                 words.push(
@@ -19233,8 +19357,7 @@ fn seal_region_set_detach_traversal(
                     (FragmentObjectShape::Fun, DescriptorRecordKind::ResidentFun) => {
                         // SAFETY: the exact checked descriptor kind selects
                         // one initialized dormant Fun descriptor.
-                        let descriptor =
-                            record.fun();
+                        let descriptor = record.fun();
                         descriptor
                             .validate_marker(source.marker())
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
@@ -19338,8 +19461,7 @@ fn seal_region_set_detach_traversal(
                     (FragmentObjectShape::FlatMap, DescriptorRecordKind::ResidentFlatMap) => {
                         // SAFETY: the exact checked descriptor kind selects
                         // one initialized FlatMap descriptor.
-                        let descriptor =
-                            record.flat_map();
+                        let descriptor = record.flat_map();
                         descriptor
                             .validate()
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
@@ -19383,8 +19505,7 @@ fn seal_region_set_detach_traversal(
                     ) => {
                         // SAFETY: the exact checked descriptor kind selects
                         // one initialized NativeRecord descriptor.
-                        let descriptor =
-                            record.native_record();
+                        let descriptor = record.native_record();
                         descriptor
                             .validate()
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
@@ -19531,8 +19652,7 @@ fn seal_region_set_detach_traversal(
                 }
                 // SAFETY: the exact checked descriptor kind and immutable
                 // slot locator select one initialized BinaryLease record.
-                let descriptor =
-                    record.binary_lease();
+                let descriptor = record.binary_lease();
                 descriptor
                     .validate()
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
@@ -19588,8 +19708,7 @@ fn seal_region_set_detach_traversal(
                         DescriptorRecordKind::ResidentRef,
                     ) => {
                         // SAFETY: the exact checked kind selects one Ref.
-                        let descriptor =
-                            record.reference();
+                        let descriptor = record.reference();
                         RegionSetDetachBinaryManifestEntry::external_ref(
                             descriptor.identity.clone(),
                             segment,
@@ -19605,8 +19724,7 @@ fn seal_region_set_detach_traversal(
                         DescriptorRecordKind::ResidentPort,
                     ) => {
                         // SAFETY: the exact checked kind selects one Port.
-                        let descriptor =
-                            record.port();
+                        let descriptor = record.port();
                         RegionSetDetachBinaryManifestEntry::external_port(
                             descriptor.identity.clone(),
                             segment,
@@ -19622,8 +19740,7 @@ fn seal_region_set_detach_traversal(
                         DescriptorRecordKind::ResidentPid,
                     ) => {
                         // SAFETY: the exact checked kind selects one Pid.
-                        let descriptor =
-                            record.pid();
+                        let descriptor = record.pid();
                         RegionSetDetachBinaryManifestEntry::external_pid(
                             descriptor.identity.clone(),
                             segment,
@@ -19639,8 +19756,7 @@ fn seal_region_set_detach_traversal(
                         DescriptorRecordKind::ResidentResource,
                     ) => {
                         // SAFETY: the exact checked kind selects one Resource.
-                        let descriptor =
-                            record.resource();
+                        let descriptor = record.resource();
                         RegionSetDetachBinaryManifestEntry::resource(
                             descriptor.resource.clone(),
                             segment,
@@ -19656,8 +19772,7 @@ fn seal_region_set_detach_traversal(
                         DescriptorRecordKind::ResidentMagicRef,
                     ) => {
                         // SAFETY: the exact checked kind selects one MagicRef.
-                        let descriptor =
-                            record.magic_ref();
+                        let descriptor = record.magic_ref();
                         RegionSetDetachBinaryManifestEntry::magic(
                             descriptor.identity.clone(),
                             descriptor.payload.clone(),
@@ -20217,15 +20332,15 @@ fn extend_b5_reachability(
                     DescriptorRecordKind::ResidentBigInt => {
                         // SAFETY: checked record kind and extent select this
                         // complete initialized payload.
-                        let integer =
-                            record.big_int();
+                        let integer = record.big_int();
                         integer
                             .validate()
                             .map_err(DescriptorPayloadRejection::BigInt)?;
                     }
                     DescriptorRecordKind::ResidentFloat => {
                         // SAFETY: same checked concrete-record premise.
-                        record.float()
+                        record
+                            .float()
                             .validate()
                             .map_err(DescriptorPayloadRejection::Float)?;
                     }
@@ -20236,15 +20351,15 @@ fn extend_b5_reachability(
                     DescriptorRecordKind::ResidentMagicRef => {
                         // SAFETY: checked record kind and extent select this
                         // complete payload-bearing reference owner.
-                        record.magic_ref()
+                        record
+                            .magic_ref()
                             .validate_marker(source.marker())
                             .map_err(DescriptorPayloadRejection::MagicRef)?;
                     }
                     DescriptorRecordKind::ResidentFun => {
                         // SAFETY: checked record kind and extent select this
                         // complete value-only fun and its ordered children.
-                        let descriptor =
-                            record.fun();
+                        let descriptor = record.fun();
                         descriptor.validate_marker(source.marker())?;
                         for (child_index, child) in
                             descriptor.children.slots.iter().copied().enumerate()
@@ -20264,8 +20379,7 @@ fn extend_b5_reachability(
                     }
                     DescriptorRecordKind::ResidentFlatMap => {
                         // SAFETY: same checked concrete-record premise.
-                        let descriptor =
-                            record.flat_map();
+                        let descriptor = record.flat_map();
                         descriptor.validate()?;
                         for (child_index, child) in
                             descriptor.children.slots.iter().copied().enumerate()
@@ -20399,8 +20513,7 @@ fn extend_b5_reachability(
                     }
                     DescriptorRecordKind::ResidentMatchContext => {
                         // SAFETY: same checked concrete-record premise.
-                        let descriptor =
-                            record.match_context();
+                        let descriptor = record.match_context();
                         let source_location = RelocationWordLocation::DescriptorChild {
                             one_based_slot,
                             index: 0,
@@ -20414,8 +20527,7 @@ fn extend_b5_reachability(
                     }
                     DescriptorRecordKind::ResidentNativeRecord => {
                         // SAFETY: same checked concrete-record premise.
-                        let descriptor =
-                            record.native_record();
+                        let descriptor = record.native_record();
                         descriptor.validate()?;
                         for (child_index, child) in
                             descriptor.children.slots.iter().copied().enumerate()
@@ -20471,7 +20583,8 @@ fn reachable_cold_heap_words(
                     )
                 }
                 DescriptorRecordKind::ResidentFloat => {
-                    record.float()
+                    record
+                        .float()
                         .validate()
                         .map_err(DescriptorPayloadRejection::Float)?;
                     Some(FLOAT_HEAP_WORDS)
@@ -20498,8 +20611,7 @@ fn reachable_cold_heap_words(
                     )
                 }
                 DescriptorRecordKind::ResidentFlatMap => {
-                    let descriptor =
-                        record.flat_map();
+                    let descriptor = record.flat_map();
                     descriptor.validate()?;
                     Some(if descriptor.pair_count == 0 {
                         3
@@ -20510,8 +20622,7 @@ fn reachable_cold_heap_words(
                 DescriptorRecordKind::ResidentBinaryLease => {
                     // SAFETY: the qualified slot kind and checked record extent
                     // select the original concrete lease in this source loan.
-                    let descriptor =
-                        record.binary_lease();
+                    let descriptor = record.binary_lease();
                     descriptor.validate_process_ownership()?;
                     (!descriptor.borrowed_immutable).then_some(3)
                 }
@@ -20550,14 +20661,16 @@ fn b5_trace_traversal_bound(
         let children = match plan.kind {
             DescriptorRecordKind::ResidentBigInt => {
                 // SAFETY: checked concrete-record premise.
-                record.big_int()
+                record
+                    .big_int()
                     .validate()
                     .map_err(DescriptorPayloadRejection::BigInt)?;
                 0
             }
             DescriptorRecordKind::ResidentFloat => {
                 // SAFETY: checked concrete-record premise.
-                record.float()
+                record
+                    .float()
                     .validate()
                     .map_err(DescriptorPayloadRejection::Float)?;
                 0
@@ -20568,7 +20681,8 @@ fn b5_trace_traversal_bound(
             | DescriptorRecordKind::ResidentPid => 0,
             DescriptorRecordKind::ResidentMagicRef => {
                 // SAFETY: checked concrete-record premise.
-                record.magic_ref()
+                record
+                    .magic_ref()
                     .validate_marker(source.marker())
                     .map_err(DescriptorPayloadRejection::MagicRef)?;
                 0
@@ -20604,21 +20718,20 @@ fn b5_trace_traversal_bound(
             }
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: checked concrete-record premise.
-                record.binary_lease()
-                    .validate_process_ownership()?;
+                record.binary_lease().validate_process_ownership()?;
                 0
             }
             DescriptorRecordKind::ResidentMatchContext => {
                 // SAFETY: checked concrete-record premise.
-                record.match_context()
+                record
+                    .match_context()
                     .validate_cursor()
                     .map_err(DescriptorPayloadRejection::MatchContext)?;
                 1
             }
             DescriptorRecordKind::ResidentNativeRecord => {
                 // SAFETY: checked concrete-record premise.
-                let descriptor =
-                    record.native_record();
+                let descriptor = record.native_record();
                 descriptor.validate()?;
                 descriptor.children.len()
             }
@@ -20735,6 +20848,7 @@ fn fold_binary_lease_charge(
     Ok(())
 }
 
+#[cfg(test)]
 fn initialize_direct_words(
     draft: &mut B5Draft,
     space: DirectSpace,
@@ -20746,7 +20860,9 @@ fn initialize_direct_words(
         return Err(B5BuildRejection::InvalidAllocationLayout);
     }
     for index in 0..capacity {
-        draft.core_mut().direct_mut(space).words[index] = words.get(index).copied()
+        draft.core_mut().direct_mut(space).words[index] = words
+            .get(index)
+            .copied()
             .unwrap_or_else(ObjectStorageWord::uninitialized);
         #[cfg(test)]
         faults.check(match space {
@@ -20777,6 +20893,7 @@ fn pack_start_byte<E>(
     Ok(packed)
 }
 
+#[cfg(test)]
 fn initialize_start_bytes(
     draft: &mut B5Draft,
     space: DirectSpace,
@@ -20787,8 +20904,14 @@ fn initialize_start_bytes(
     let byte_len = draft.core().direct(space).starts.len();
     for byte_index in 0..byte_len {
         let packed = pack_start_byte(byte_index, |index| {
-            Ok::<_, B5BuildRejection>((index < capacity).then(|| DirectStartMetadata::heap(
-                starts.get(index).copied().unwrap_or(DirectStartShape::Vacant))))
+            Ok::<_, B5BuildRejection>((index < capacity).then(|| {
+                DirectStartMetadata::heap(
+                    starts
+                        .get(index)
+                        .copied()
+                        .unwrap_or(DirectStartShape::Vacant),
+                )
+            }))
         })?;
         draft.core_mut().direct_mut(space).starts[byte_index] = packed;
         #[cfg(test)]
@@ -20807,7 +20930,10 @@ fn write_resident_descriptor_record(
     index: usize,
     record: ResidentDescriptorInput,
 ) -> Result<DescriptorRecordPlan, B5BuildRejection> {
-    let plan = *draft.plan.records.get(index)
+    let plan = *draft
+        .plan
+        .records
+        .get(index)
         .ok_or(B5BuildRejection::MissingDescriptorInput)?;
     write_resident_descriptor_record_at(draft.core_mut(), plan, record)?;
     Ok(plan)
@@ -20818,7 +20944,8 @@ fn write_resident_descriptor_record_at(
     plan: DescriptorRecordPlan,
     record: ResidentDescriptorInput,
 ) -> Result<(), B5BuildRejection> {
-    if plan.kind != record.kind() || plan.index != core.cold.len()
+    if plan.kind != record.kind()
+        || plan.index != core.cold.len()
         || core.cold.len() >= core.descriptor.cold_capacity
     {
         return Err(B5BuildRejection::MissingDescriptorInput);
@@ -20854,7 +20981,9 @@ fn drop_cold_record(record: ResidentDescriptorInput) {
         let payload_drops = DRAFT_RECORD_DROP_PANIC.with(|selected| {
             let mut selected = selected.borrow_mut();
             match selected.as_ref() {
-                Some((kind, _)) if *kind == kind => selected.take().map(|(_, drops)| drops),
+                Some((selected_kind, _)) if *selected_kind == kind => {
+                    selected.take().map(|(_, drops)| drops)
+                }
                 _ => None,
             }
         });

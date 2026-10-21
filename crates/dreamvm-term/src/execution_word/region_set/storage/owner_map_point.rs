@@ -1305,10 +1305,12 @@ impl RegionSetOwner {
         };
         if let Some(append_store_words) = append_store_words {
             let result_plan = DescriptorRecordPlan {
-                kind: DescriptorRecordKind::HamtMap, index: new_result_index,
+                kind: DescriptorRecordKind::HamtMap,
+                index: new_result_index,
             };
             let origin_plan = (!removing).then_some(DescriptorRecordPlan {
-                kind: DescriptorRecordKind::ResidentMapOrigin, index: new_result_index + 1,
+                kind: DescriptorRecordKind::ResidentMapOrigin,
+                index: new_result_index + 1,
             });
             {
                 let binary_vheap_words = if let Some(baseline) = baseline {
@@ -1401,7 +1403,7 @@ impl RegionSetOwner {
             record_kinds.push(DescriptorRecordKind::ResidentMapOrigin);
         }
         let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
-        .map_err(map_map_update_point_build_rejection)?;
+            .map_err(map_map_update_point_build_rejection)?;
         let mut draft = begin_stopped_replacement(
             Some(lease),
             &source,
@@ -1433,14 +1435,9 @@ impl RegionSetOwner {
             DirectRelocationTail::PreserveCapacity,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
-        let mut rewritten_roots = rewrite_stopped_roots(
-            existing_roots,
-            &source,
-            draft.core(),
-            faults,
-            &mut work,
-        )
-        .map_err(map_map_update_point_relocation_rejection)?;
+        let mut rewritten_roots =
+            rewrite_stopped_roots(existing_roots, &source, draft.core(), faults, &mut work)
+                .map_err(map_map_update_point_relocation_rejection)?;
         let replacement = HamtDescriptor::relocated(
             replacement_store,
             HamtSemanticAuthority::Hybrid {
@@ -1449,14 +1446,8 @@ impl RegionSetOwner {
             replacement_overlay,
             BinaryLeaseGeneration::Young,
         );
-        initialize_relocated_descriptors(
-            &mut draft,
-            &source,
-            None,
-            faults,
-            &mut work,
-        )
-        .map_err(map_map_update_point_relocation_rejection)?;
+        initialize_relocated_descriptors(&mut draft, &source, None, faults, &mut work)
+            .map_err(map_map_update_point_relocation_rejection)?;
         let result_plan = draft
             .plan
             .records
@@ -1651,7 +1642,8 @@ impl RegionSetOwner {
         {
             {
                 let result_plan = DescriptorRecordPlan {
-                    kind: DescriptorRecordKind::ResidentFlatMap, index: new_result_index,
+                    kind: DescriptorRecordKind::ResidentFlatMap,
+                    index: new_result_index,
                 };
                 let identity = self
                     .root_scan_identity(lease)
@@ -1790,7 +1782,7 @@ impl RegionSetOwner {
         record_kinds.extend(source.record_kinds());
         record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
         let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
-        .map_err(map_map_update_point_build_rejection)?;
+            .map_err(map_map_update_point_build_rejection)?;
         let mut draft = begin_stopped_replacement(
             Some(lease),
             &source,
@@ -1822,22 +1814,11 @@ impl RegionSetOwner {
             DirectRelocationTail::PreserveCapacity,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
-        let mut rewritten_roots = rewrite_stopped_roots(
-            existing_roots,
-            &source,
-            draft.core(),
-            faults,
-            &mut work,
-        )
-        .map_err(map_map_update_point_relocation_rejection)?;
-        initialize_relocated_descriptors(
-            &mut draft,
-            &source,
-            None,
-            faults,
-            &mut work,
-        )
-        .map_err(map_map_update_point_relocation_rejection)?;
+        let mut rewritten_roots =
+            rewrite_stopped_roots(existing_roots, &source, draft.core(), faults, &mut work)
+                .map_err(map_map_update_point_relocation_rejection)?;
+        initialize_relocated_descriptors(&mut draft, &source, None, faults, &mut work)
+            .map_err(map_map_update_point_relocation_rejection)?;
 
         let child_count = replacement_pair_count
             .checked_mul(2)
@@ -2193,7 +2174,10 @@ impl RegionSetOwner {
                 replacement_pair_count,
             )) {
                 let offset = source.descriptor.cold_len + plans.len();
-                plans.push(DescriptorRecordPlan { kind, index: offset});
+                plans.push(DescriptorRecordPlan {
+                    kind,
+                    index: offset,
+                });
             }
             {
                 let identity = self
@@ -2263,7 +2247,7 @@ impl RegionSetOwner {
                         record,
                         ColdDescriptorSlot {
                             generation: DescriptorSlotGeneration::INITIAL,
-                                age: HeapObjectAge::Fresh,
+                            age: HeapObjectAge::Fresh,
                             placement: HeapObjectPlacement::Heap,
                         },
                     ));
@@ -2335,7 +2319,7 @@ impl RegionSetOwner {
             replacement_pair_count,
         ));
         let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
-        .map_err(map_map_update_point_build_rejection)?;
+            .map_err(map_map_update_point_build_rejection)?;
         let mut draft = begin_stopped_replacement(
             Some(lease),
             &source,
@@ -2367,22 +2351,11 @@ impl RegionSetOwner {
             DirectRelocationTail::PreserveCapacity,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
-        let mut rewritten_roots = rewrite_stopped_roots(
-            existing_roots,
-            &source,
-            draft.core(),
-            faults,
-            &mut work,
-        )
-        .map_err(map_map_update_point_relocation_rejection)?;
-        initialize_relocated_descriptors(
-            &mut draft,
-            &source,
-            None,
-            faults,
-            &mut work,
-        )
-        .map_err(map_map_update_point_relocation_rejection)?;
+        let mut rewritten_roots =
+            rewrite_stopped_roots(existing_roots, &source, draft.core(), faults, &mut work)
+                .map_err(map_map_update_point_relocation_rejection)?;
+        initialize_relocated_descriptors(&mut draft, &source, None, faults, &mut work)
+            .map_err(map_map_update_point_relocation_rejection)?;
 
         let result_plan = draft
             .plan

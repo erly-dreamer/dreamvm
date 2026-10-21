@@ -108,7 +108,9 @@ pub(super) fn physical_requested_bytes(owner: &RegionSetOwner) -> usize {
         + core.literal_origins.capacity() * size_of::<ResidentLiteralOrigin>()
 }
 
-pub(super) fn physical_identity(owner: &RegionSetOwner) -> (usize, usize, usize, usize, usize, usize) {
+pub(super) fn physical_identity(
+    owner: &RegionSetOwner,
+) -> (usize, usize, usize, usize, usize, usize) {
     let core = owner.core.as_ref().unwrap();
     (
         core::ptr::from_ref(&**core).addr(),
@@ -158,10 +160,14 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
             hamt_descriptors: Box::new([]),
             descriptor_capacity: 7,
         },
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(remaining_cold_slots(&reserved), 7);
     assert_eq!(reserved.occupied_cold_record_words(), 0);
-    assert_eq!(reserved.requested_bytes().unwrap(), size_of::<RegionSetCore>() + 7 * size_of::<physical::ColdSlot>());
+    assert_eq!(
+        reserved.requested_bytes().unwrap(),
+        size_of::<RegionSetCore>() + 7 * size_of::<physical::ColdSlot>()
+    );
     reserved.close();
 
     let mut input = inhabited_input();
@@ -181,7 +187,10 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
         size_of::<physical::ColdSlot>(),
         owner.requested_bytes().unwrap(),
     );
-    assert_eq!(owner.requested_bytes().unwrap(), physical_requested_bytes(&owner));
+    assert_eq!(
+        owner.requested_bytes().unwrap(),
+        physical_requested_bytes(&owner)
+    );
     for space in [DirectSpace::Young, DirectSpace::Old] {
         let buffer = source.core.direct(space);
         let capacity = match space {
@@ -191,20 +200,32 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
         assert_eq!(buffer.words.len(), capacity);
         assert_eq!(buffer.starts.len(), capacity.div_ceil(STARTS_PER_BYTE));
         for index in 0..capacity {
-            assert_eq!(buffer.pointer(index).unwrap(), NonNull::from(&buffer.words[index]));
+            assert_eq!(
+                buffer.pointer(index).unwrap(),
+                NonNull::from(&buffer.words[index])
+            );
         }
-        assert_eq!(buffer.pointer(capacity), Err(B5ProjectionRejection::IndexOutOfBounds));
+        assert_eq!(
+            buffer.pointer(capacity),
+            Err(B5ProjectionRejection::IndexOutOfBounds)
+        );
         let len = match space {
             DirectSpace::Young => source.descriptor.young_len,
             DirectSpace::Old => source.descriptor.old_len,
         };
         for index in len..capacity {
             assert_eq!(buffer.words[index], ObjectStorageWord::uninitialized());
-            assert_eq!(buffer.start(index).unwrap(), DirectStartMetadata::heap(DirectStartShape::Vacant));
+            assert_eq!(
+                buffer.start(index).unwrap(),
+                DirectStartMetadata::heap(DirectStartShape::Vacant)
+            );
         }
     }
     assert_eq!(plan.records.len(), 2);
-    assert_eq!(owner.occupied_cold_record_words(), 2 * size_of::<physical::ColdRecord>().div_ceil(BEAM_WORD_BYTES));
+    assert_eq!(
+        owner.occupied_cold_record_words(),
+        2 * size_of::<physical::ColdRecord>().div_ceil(BEAM_WORD_BYTES)
+    );
     for (index, plan_record) in plan.records.iter().enumerate() {
         let (_, qualified, record) = source.record_pointer(index).unwrap();
         assert_eq!(plan_record.index, index);
@@ -213,8 +234,14 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
         assert_eq!(qualified.kind, plan_record.kind);
         assert!(core::ptr::eq(record, &source.core.cold[index].record));
     }
-    assert!(matches!(source.core.cold[0].record, ResidentDescriptorInput::FlatMap(_)));
-    assert!(matches!(source.core.cold[1].record, ResidentDescriptorInput::NativeRecord(_)));
+    assert!(matches!(
+        source.core.cold[0].record,
+        ResidentDescriptorInput::FlatMap(_)
+    ));
+    assert!(matches!(
+        source.core.cold[1].record,
+        ResidentDescriptorInput::NativeRecord(_)
+    ));
     drop(source);
     owner.close();
 }
@@ -284,7 +311,6 @@ fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentNativeRecord,),
         ]
     );
-
 
     let domain = Domain::new();
     let input = all_admitted_input(&domain);
@@ -407,9 +433,15 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
     assert_eq!(size_of::<ResidentMagicRefDescriptor>(), 64);
     assert_eq!(size_of::<ContainedMagicRefDescriptor>(), 64);
     assert_eq!(fresh_requested_bytes(&empty), size_of::<RegionSetCore>());
-    assert_eq!(fresh_requested_bytes(&reserved), fresh_requested_bytes(&one));
+    assert_eq!(
+        fresh_requested_bytes(&reserved),
+        fresh_requested_bytes(&one)
+    );
     assert_eq!(fresh_requested_bytes(&two), fresh_requested_bytes(&mixed));
-    assert_eq!(fresh_requested_bytes(&two) - fresh_requested_bytes(&one), size_of::<physical::ColdSlot>());
+    assert_eq!(
+        fresh_requested_bytes(&two) - fresh_requested_bytes(&one),
+        size_of::<physical::ColdSlot>()
+    );
     assert_eq!(one.records[0].index, 0);
     assert_eq!(two.records[0].index, 0);
     assert_eq!(two.records[1].index, 1);
@@ -437,7 +469,10 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
         },
     )
     .unwrap();
-    assert_eq!(built_two.requested_bytes().unwrap(), physical_requested_bytes(&built_two));
+    assert_eq!(
+        built_two.requested_bytes().unwrap(),
+        physical_requested_bytes(&built_two)
+    );
     built_two.close();
 
     for identity in local_shells.into_iter().chain(external_shells) {
@@ -476,7 +511,10 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
             owner.project_descriptor(wrong_kind),
             Err(B5ProjectionRejection::RecordKindMismatch { .. })
         ));
-        assert_eq!(owner.requested_bytes().unwrap(), physical_requested_bytes(&owner));
+        assert_eq!(
+            owner.requested_bytes().unwrap(),
+            physical_requested_bytes(&owner)
+        );
         assert_eq!(saves.load(Ordering::SeqCst), 0);
         owner.close();
         assert_eq!(saves.load(Ordering::SeqCst), 0);
@@ -600,13 +638,11 @@ fn b5_magic_ref_prepublication_failures_contain_hostile_payloads() {
         match fault {
             Some(BuildFaultPoint::CorruptLayoutControlBeforeValidation) => assert!(matches!(
                 rejection,
-                B5BuildRejection::LayoutControl(LayoutControlRejection::UnknownFormatTag(7))
+                B5BuildRejection::InvalidAllocationLayout
             )),
             Some(BuildFaultPoint::CorruptSlotControlBeforeValidation) => assert!(matches!(
                 rejection,
-                B5BuildRejection::DescriptorControl(DescriptorControlRejection::UnknownRecordKind(
-                    0xff
-                ))
+                B5BuildRejection::InvalidAllocationLayout
             )),
             Some(fault) => {
                 assert!(matches!(rejection, B5BuildRejection::Injected(actual) if actual == fault));
@@ -931,13 +967,22 @@ fn b5_resource_owner_has_exact_layout_identity_and_explicit_close_separation() {
     };
     let two_plan = B5LayoutPlan::prepare(&two_resources).unwrap();
     assert_eq!(size_of::<ResidentResourceDescriptor>(), 32);
-    assert_eq!(fresh_requested_bytes(&reserved_plan), fresh_requested_bytes(&resource_plan));
-    assert_eq!(fresh_requested_bytes(&two_plan) - fresh_requested_bytes(&resource_plan), size_of::<physical::ColdSlot>());
+    assert_eq!(
+        fresh_requested_bytes(&reserved_plan),
+        fresh_requested_bytes(&resource_plan)
+    );
+    assert_eq!(
+        fresh_requested_bytes(&two_plan) - fresh_requested_bytes(&resource_plan),
+        size_of::<physical::ColdSlot>()
+    );
     assert_eq!(two_plan.records[0].index, 0);
     assert_eq!(two_plan.records[1].index, 1);
 
     let owner = RegionSetOwner::build(&domain.lease, resource_input).unwrap();
-    assert_eq!(owner.requested_bytes().unwrap(), physical_requested_bytes(&owner));
+    assert_eq!(
+        owner.requested_bytes().unwrap(),
+        physical_requested_bytes(&owner)
+    );
     assert_eq!(alias.strong_count(), 3);
     let reference = owner
         .descriptor_reference(NonZeroU32::new(1).unwrap())
@@ -1071,13 +1116,11 @@ fn b5_resource_build_faults_preserve_exact_alias_and_retire_the_draft() {
             }
             BuildFaultPoint::CorruptLayoutControlBeforeValidation => assert!(matches!(
                 rejection,
-                B5BuildRejection::LayoutControl(LayoutControlRejection::UnknownFormatTag(7))
+                B5BuildRejection::InvalidAllocationLayout
             )),
             BuildFaultPoint::CorruptSlotControlBeforeValidation => assert!(matches!(
                 rejection,
-                B5BuildRejection::DescriptorControl(DescriptorControlRejection::UnknownRecordKind(
-                    0xff
-                ))
+                B5BuildRejection::InvalidAllocationLayout
             )),
             _ => unreachable!("the fixture selects exact postallocation faults"),
         }
@@ -1573,7 +1616,10 @@ fn b5_hamt_descriptor_layout_projection_accounting_and_zero_lease_scan_are_exact
     assert_eq!(plan.records[1].index, 1);
 
     let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
-    assert_eq!(owner.requested_bytes().unwrap(), fresh_requested_bytes(&plan));
+    assert_eq!(
+        owner.requested_bytes().unwrap(),
+        fresh_requested_bytes(&plan)
+    );
     assert_eq!(Arc::strong_count(&store), 7);
     let first = owner
         .descriptor_reference(NonZeroU32::new(1).unwrap())

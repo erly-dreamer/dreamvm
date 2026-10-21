@@ -5282,35 +5282,35 @@ fn b5_miri_fault_matrix_drops_only_the_initialized_cold_prefix() {
 }
 
 #[test]
-fn b5_invalid_control_faults_roll_back_from_the_safe_plan() {
+fn b5_invalid_geometry_faults_retire_the_safe_core() {
     let domain = Domain::new();
 
     reset_test_lifecycle();
-    let layout_rejection = RegionSetOwner::build_with_fault(
+    let direct_geometry_rejection = RegionSetOwner::build_with_fault(
         &domain.lease,
         inhabited_input(),
         BuildFaultPoint::CorruptLayoutControlBeforeValidation,
     )
     .err()
-    .expect("invalid layout control cannot publish");
+    .expect("inconsistent direct buffer geometry cannot publish");
     assert!(matches!(
-        layout_rejection,
-        B5BuildRejection::LayoutControl(LayoutControlRejection::UnknownFormatTag(7))
+        direct_geometry_rejection,
+        B5BuildRejection::InvalidAllocationLayout
     ));
     assert_eq!(test_lifecycle().initialized_records_dropped, 2);
     assert_eq!(test_lifecycle().deallocations, 1);
 
     reset_test_lifecycle();
-    let slot_rejection = RegionSetOwner::build_with_fault(
+    let cold_geometry_rejection = RegionSetOwner::build_with_fault(
         &domain.lease,
         inhabited_input(),
         BuildFaultPoint::CorruptSlotControlBeforeValidation,
     )
     .err()
-    .expect("invalid trusted directory control cannot publish");
+    .expect("inconsistent cold vector geometry cannot publish");
     assert!(matches!(
-        slot_rejection,
-        B5BuildRejection::DescriptorControl(DescriptorControlRejection::UnknownRecordKind(0xff))
+        cold_geometry_rejection,
+        B5BuildRejection::InvalidAllocationLayout
     ));
     assert_eq!(test_lifecycle().initialized_records_dropped, 2);
     assert_eq!(test_lifecycle().deallocations, 1);

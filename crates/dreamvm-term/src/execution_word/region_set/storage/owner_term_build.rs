@@ -894,9 +894,8 @@ impl RegionSetOwner {
                 source.start(DirectSpace::Young, index + 1).unwrap(),
                 DirectStartShape::Vacant
             );
-            let pointer =
-                destination_direct_pointer(source.core, DirectSpace::Young, index)
-                    .expect("reserved snapshot cons pointer belongs to the live owner");
+            let pointer = destination_direct_pointer(source.core, DirectSpace::Young, index)
+                .expect("reserved snapshot cons pointer belongs to the live owner");
             ExecutionWord::direct(pointer, DirectKind::Cons)
                 .expect("reserved snapshot cons pointer remains encodable");
         }
@@ -1123,7 +1122,9 @@ impl RegionSetOwner {
                 } => None,
                 _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
             };
-            if kind.is_some() { record_count += 1; }
+            if kind.is_some() {
+                record_count += 1;
+            }
         }
         if record_count != plan.cold_descriptors || plan.direct_starts.len() != plan.direct_words {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -1687,7 +1688,10 @@ impl RegionSetOwner {
                 None => None,
             };
             if let Some(kind) = kind {
-                let typed_plan = DescriptorRecordPlan { kind, index: next_record_index };
+                let typed_plan = DescriptorRecordPlan {
+                    kind,
+                    index: next_record_index,
+                };
                 next_record_index += 1;
                 let slot = ColdDescriptorSlot {
                     generation: DescriptorSlotGeneration::INITIAL,
@@ -1883,8 +1887,9 @@ impl RegionSetOwner {
                 return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
             }
         }
-        let pointer = destination_direct_pointer(source.core, DirectSpace::Young, descriptor.young_len)
-        .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
+        let pointer =
+            destination_direct_pointer(source.core, DirectSpace::Young, descriptor.young_len)
+                .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
         let result = ExecutionWord::direct(pointer, DirectKind::Boxed)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         Ok(Some(PreparedSingleTupleTail {
@@ -1893,7 +1898,6 @@ impl RegionSetOwner {
             descriptor,
             end,
             result,
-
         }))
     }
 
@@ -1905,7 +1909,10 @@ impl RegionSetOwner {
     ) -> RegionSetTermBuildCommit {
         let initialized = initialized.as_ref();
         let words = initialized.len();
-        let core = self.core.as_mut().expect("a staged tuple retains its owner");
+        let core = self
+            .core
+            .as_mut()
+            .expect("a staged tuple retains its owner");
         assert!(
             core.marker.same_domain(&stage.publication)
                 && core.marker.generation() == stage.publication.generation()
@@ -1915,7 +1922,8 @@ impl RegionSetOwner {
         assert_eq!(core.descriptor, stage.descriptor);
         assert_eq!(words, stage.end - stage.descriptor.young_len);
         assert!(stage.end <= core.descriptor.young_capacity);
-        core.validate_geometry().expect("a staged tuple retains its admitted buffers");
+        core.validate_geometry()
+            .expect("a staged tuple retains its admitted buffers");
         core.young.words[stage.descriptor.young_len..stage.end].copy_from_slice(initialized);
         for index in stage.descriptor.young_len..stage.end {
             let shape = if index == stage.descriptor.young_len {
@@ -1923,14 +1931,21 @@ impl RegionSetOwner {
             } else {
                 DirectStartShape::Interior
             };
-            core.young.set_start(
-                index, DirectStartMetadata::allocated(shape, stage.placement),
-            ).expect("a staged tuple retains its admitted starts");
+            core.young
+                .set_start(
+                    index,
+                    DirectStartMetadata::allocated(shape, stage.placement),
+                )
+                .expect("a staged tuple retains its admitted starts");
         }
         core.descriptor = CanonicalDescriptor {
             young_len: stage.end,
             young_fragment_words: stage.descriptor.young_fragment_words
-                + if stage.placement == HeapObjectPlacement::Fragment { words } else { 0 },
+                + if stage.placement == HeapObjectPlacement::Fragment {
+                    words
+                } else {
+                    0
+                },
             ..stage.descriptor
         };
         RegionSetTermBuildCommit {
@@ -2044,8 +2059,13 @@ impl RegionSetOwner {
             .checked_add(1)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let kind = DescriptorRecordKind::ResidentMatchContext;
-        if cold_end > descriptor.cold_capacity { return Ok(None); }
-        let record_plan = DescriptorRecordPlan { kind, index: descriptor.cold_len };
+        if cold_end > descriptor.cold_capacity {
+            return Ok(None);
+        }
+        let record_plan = DescriptorRecordPlan {
+            kind,
+            index: descriptor.cold_len,
+        };
         let slot = ColdDescriptorSlot {
             generation: DescriptorSlotGeneration::INITIAL,
             age: HeapObjectAge::Fresh,
@@ -2624,7 +2644,11 @@ impl RegionSetOwner {
             PreparedTermBuildValue::ExistingRoot(index) => Ok(roots[index]),
             PreparedTermBuildValue::Inline(word) => Ok(word),
             PreparedTermBuildValue::Node(index) => {
-                let pointer = destination_direct_pointer(source.core, DirectSpace::Young, source.descriptor.young_len + index * 2)
+                let pointer = destination_direct_pointer(
+                    source.core,
+                    DirectSpace::Young,
+                    source.descriptor.young_len + index * 2,
+                )
                 .map_err(|rejection| {
                     map_term_build_relocation_rejection(B5RelocationRejection::from(rejection))
                 })?;

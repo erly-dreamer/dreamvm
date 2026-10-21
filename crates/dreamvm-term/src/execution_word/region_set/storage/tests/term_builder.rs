@@ -1608,15 +1608,18 @@ fn selected_fun_environment_projection_validates_only_the_selected_child() {
     assert_eq!(kind, DescriptorRecordKind::ResidentFun);
     // The selected child names a well-formed external slot absent from this
     // owner, while all physical geometry remains valid.
-    owner.overwrite_descriptor_child_for_test(
-        slot,
-        1,
-        ExecutionWord::external(
-            crate::execution_word::ExternalKind::Boxed,
-            crate::execution_word::MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
-            0,
-        ).unwrap(),
-    ).unwrap();
+    owner
+        .overwrite_descriptor_child_for_test(
+            slot,
+            1,
+            ExecutionWord::external(
+                crate::execution_word::ExternalKind::Boxed,
+                crate::execution_word::MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+                0,
+            )
+            .unwrap(),
+        )
+        .unwrap();
 
     assert!(
         owner
