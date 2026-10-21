@@ -35,6 +35,9 @@ memory owned by the Rust service, its async task, or its OS thread.
 operations add no fixed body surcharge. Their entry follows the actual call
 route: an ordinary direct light BIF pays its entry, while a heavy BIF or an
 indirect BIF export call does not. Allocation and GC work remain visible.
+Private semantic traversal can spend a process's scheduling budget without
+increasing this public counter. A wider nested key can therefore take more
+runtime slices while the operation's authored reduction cost stays the same.
 
 The equality operators `==`, `/=`, `=:=`, and `=/=` add no reductions for
 traversing compound values. Their guards also add no traversal charge.

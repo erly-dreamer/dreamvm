@@ -6656,11 +6656,11 @@ fn run_yielding_semantic_pair_rebinds_distinct_children_after_collection(residen
             };
             assert!(failed_work <= work_budget);
             assert_eq!(
-                step.reductions,
+                step.work,
                 failed_work.max(1) + 1,
                 "charge the paired need and failed second child"
             );
-            pair_retry_budget = Some(step.reductions);
+            pair_retry_budget = Some(step.work);
 
             continue;
         }
@@ -6673,10 +6673,10 @@ fn run_yielding_semantic_pair_rebinds_distinct_children_after_collection(residen
             assert!(matches!(
                 step.progress,
                 PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }
-                    if work_charged == step.reductions
+                    if work_charged == step.work
             ));
-            assert_eq!(Some(step.reductions), pair_retry_budget);
-            assert_eq!(step.reductions, work_budget);
+            assert_eq!(Some(step.work), pair_retry_budget);
+            assert_eq!(step.work, work_budget);
 
             let mut inventory = Vec::with_capacity(2 + semantic_roots.len());
             inventory.extend(seed_roots);
@@ -6709,8 +6709,8 @@ fn run_yielding_semantic_pair_rebinds_distinct_children_after_collection(residen
         match step.progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
                 assert!(work_charged <= work_budget);
-                assert!(step.reductions >= work_charged.max(1));
-                assert!(step.reductions <= work_budget);
+                assert!(step.work >= work_charged.max(1));
+                assert!(step.work <= work_budget);
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                 work_charged, ..

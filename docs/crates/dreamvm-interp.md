@@ -3043,8 +3043,10 @@ frontier runs. Failed unwind preparation retains that authority; deliberate
 resident transaction failure retires it with the other private requests.
 
 Rooted ordering comparisons publish their loop-local instruction position and
-charged reductions before either semantic Service or child-root admission leaves the
-dispatcher. Successful child-root admission therefore resumes the exact
+physical semantic work before either semantic Service or child-root admission
+leaves the dispatcher. That work consumes scheduling budget through the
+virtual reduction adjustment without increasing public process reductions.
+Successful child-root admission therefore resumes the exact
 instruction that owns the retained comparison, not an earlier canonical IP.
 
 Selected external stateless mailbox awaits retain their exact argument holder

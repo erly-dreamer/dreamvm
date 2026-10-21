@@ -161,7 +161,7 @@ impl RunningYieldingSemanticPairAccess<'_, '_, '_> {
                         work_budget,
                         |_| true,
                     )
-                    .map(|step| (step.progress, Some(step.reductions)))
+                    .map(|step| (step.progress, Some(step.work)))
             }
         }
     }

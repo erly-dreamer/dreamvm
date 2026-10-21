@@ -4711,9 +4711,8 @@ pub enum PreparedMapUpdateCandidateSemanticProgress {
 pub struct PreparedMapUpdateCandidateSemanticRootBankStep {
     /// Progress after any exact resident-root needs were fulfilled.
     pub progress: PreparedMapUpdateCandidateSemanticProgress,
-    /// Reduction receipt for all semantic work and root resolutions performed
-    /// by this call, using the resident comparison's original accounting.
-    pub reductions: usize,
+    /// Private work receipt for semantic traversal and root resolution.
+    pub work: usize,
 }
 
 /// Failure while advancing a semantic pair with its resident root bank.
@@ -13815,15 +13814,15 @@ impl RegionSetSemanticPairLoan<'_> {
         };
 
         let step_receipt = |work_charged: usize| work_charged.max(1);
-        let mut reductions = 0usize;
+        let mut work = 0usize;
         loop {
-            let remaining = work_budget.saturating_sub(reductions);
+            let remaining = work_budget.saturating_sub(work);
             if remaining == 0 {
                 return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
                     progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
                         work_charged: 0,
                     },
-                    reductions,
+                    work,
                 });
             }
             let progress = self
@@ -13892,7 +13891,7 @@ impl RegionSetSemanticPairLoan<'_> {
                                 progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
                                     work_charged,
                                 },
-                                reductions: reductions.saturating_add(receipt),
+                                work: work.saturating_add(receipt),
                             });
                         }
                         return Err(rejection);
@@ -13910,7 +13909,7 @@ impl RegionSetSemanticPairLoan<'_> {
                         semantic_roots.truncate(ordinal);
                         return Err(PreparedMapUpdateSemanticPlanRejection::Candidate.into());
                     }
-                    reductions = reductions.saturating_add(receipt);
+                    work = work.saturating_add(receipt);
                 }
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
                     work_charged,
@@ -13978,7 +13977,7 @@ impl RegionSetSemanticPairLoan<'_> {
                                     progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
                                         work_charged,
                                     },
-                                    reductions: reductions.saturating_add(receipt),
+                                    work: work.saturating_add(receipt),
                                 });
                             }
                             return Err(rejection);
@@ -13996,7 +13995,7 @@ impl RegionSetSemanticPairLoan<'_> {
                             semantic_roots.truncate(ordinal);
                             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate.into());
                         }
-                        reductions = reductions.saturating_add(receipt);
+                        work = work.saturating_add(receipt);
                     } else {
                         let first_ordinal = semantic_roots.len();
                         let second_ordinal = first_ordinal
@@ -14069,7 +14068,7 @@ impl RegionSetSemanticPairLoan<'_> {
                                     progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
                                         work_charged,
                                     },
-                                    reductions: reductions
+                                    work: work
                                         .saturating_add(receipt)
                                         .saturating_add(attempts.saturating_sub(1)),
                                 });
@@ -14093,23 +14092,23 @@ impl RegionSetSemanticPairLoan<'_> {
                             semantic_roots.truncate(first_ordinal);
                             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate.into());
                         }
-                        reductions = reductions.saturating_add(receipt).saturating_add(1);
+                        work = work.saturating_add(receipt).saturating_add(1);
                     }
                 }
                 other => {
                     let receipt = semantic_progress_receipt(&other);
                     return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
                         progress: other,
-                        reductions: reductions.saturating_add(receipt),
+                        work: work.saturating_add(receipt),
                     });
                 }
             }
-            if reductions >= work_budget {
+            if work >= work_budget {
                 return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
                     progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
-                        work_charged: reductions,
+                        work_charged: work,
                     },
-                    reductions,
+                    work,
                 });
             }
         }

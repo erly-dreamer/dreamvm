@@ -191,8 +191,8 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
                 )
             })
             .map_err(|_| Failure::Projection)?;
-        let reductions = u32::try_from(step.reductions).unwrap_or(u32::MAX);
-        *self.observed_work = self.observed_work.saturating_add(step.reductions);
+        let reductions = u32::try_from(step.work).unwrap_or(u32::MAX);
+        *self.observed_work = self.observed_work.saturating_add(step.work);
         let pending = || {
             Ok(YieldingSemanticStep::Pending {
                 reductions: reductions.max(1),
