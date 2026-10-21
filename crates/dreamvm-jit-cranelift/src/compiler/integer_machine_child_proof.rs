@@ -13,6 +13,9 @@ use cranelift_codegen::{dominator_tree::DominatorTree, flowgraph::ControlFlowGra
 use dreamvm_ir::{CallTarget, ControlFlowEdgeKind, InstructionReachability, InstructionSource};
 use dreamvm_native_code::{ArtifactKeyDigest, Fingerprint};
 use sha2::{Digest, Sha256};
+
+#[path = "integer_scalar_flow.rs"]
+mod scalar_flow;
 use std::hash::{Hash, Hasher};
 
 pub(crate) struct VerifiedIntegerMachineChildClif {
@@ -280,6 +283,7 @@ struct ChildMemory {
     admission: BTreeSet<Block>,
     status_store: Inst,
     settlement: BTreeSet<Block>,
+    returned_reductions: Inst,
 }
 
 fn word_offset(offset: i32, words: usize) -> bool {
@@ -810,6 +814,25 @@ pub(crate) fn verify_body(
     // No executed debit, call or non-refusal publication may flow into the
     // ordinary input-eligibility refusal. Late failures use the marker block.
     let cfg = ControlFlowGraph::with_function(function);
+    // ABI 2.1 transports canonical words at entry. The ordinary refusal
+    // frontier has structural guards only; Small checks belong to the real
+    // arithmetic source's Deopt path, including closed scalar children.
+    for predecessor in cfg.pred_iter(draft.refusal.block) {
+        match function.dfg.insts[predecessor.inst] {
+            InstructionData::Jump { .. } => {}
+            InstructionData::Brif { arg, blocks, .. } => {
+                if blocks[1].block(&function.dfg.value_lists) != draft.refusal.block {
+                    return None;
+                }
+                let structural = predecessor.block == entry_block
+                    || compared_constant(function, arg, IntCC::Equal, params[9], 0);
+                if !structural {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
     let mut pending = Vec::new();
     for index in 0..function.dfg.num_insts() {
         let inst = Inst::from_u32(u32::try_from(index).ok()?);
@@ -843,6 +866,7 @@ pub(crate) fn verify_body(
         }
         _ => return None,
     }
+    scalar_flow::verify(draft, params, child_memory.as_ref())?;
     verify_body_memory(draft, params, child_memory.as_ref())?;
     for index in 0..function.dfg.num_insts() {
         let inst = Inst::from_u32(u32::try_from(index).ok()?);
@@ -1291,7 +1315,7 @@ fn verify_call(
         }
     }
     let mut writes = writes.into_inner();
-    let (escaped, status_store, success) = verify_return(
+    let (escaped, status_store, success, returned_reductions) = verify_return(
         function,
         call,
         receipt,
@@ -1321,6 +1345,7 @@ fn verify_call(
             settlement: [success, function.layout.inst_block(escaped)?]
                 .into_iter()
                 .collect(),
+            returned_reductions,
         },
     ))
 }
@@ -1346,7 +1371,7 @@ fn verify_return(
     successor: InstructionSource,
     draft: &IntegerBodyDraft,
     writes: &mut BTreeSet<Inst>,
-) -> Option<(Inst, Inst, Block)> {
+) -> Option<(Inst, Inst, Block, Inst)> {
     let status = *function.dfg.inst_results(call).first()?;
     let block = function.layout.inst_block(call)?;
     let terminal = function.layout.last_inst(block)?;
@@ -1417,10 +1442,13 @@ fn verify_return(
     {
         return None;
     }
+    let returned_reductions = definition(function, remaining)?;
+    let actual_remaining = remaining;
     let (remaining_store, remaining) = last_store(function, escaped, params[4], 0)?;
     writes.insert(remaining_store);
     if !same(function, loaded(function, remaining, 0)?, child_metadata)
         || !defined_after_call(function, call, remaining)
+        || !same(function, remaining, actual_remaining)
     {
         return None;
     }
@@ -1459,7 +1487,7 @@ fn verify_return(
         return None;
     }
     writes.insert(status_store);
-    Some((escaped, status_store, success))
+    Some((escaped, status_store, success, returned_reductions))
 }
 
 fn conjunction_contains(
@@ -1978,6 +2006,153 @@ mod tests {
                 "refusal mutation {mutation}"
             );
         }
+    }
+
+    #[test]
+    fn ordinary_publication_cannot_replay_initial_budget_or_parent_count() {
+        for slot in [0, 1] {
+            let (mut draft, identity) = draft("fib", "fib");
+            assert!(verify_body(&draft, identity).is_some());
+            let function = &draft.context.func;
+            let initial = function
+                .dfg
+                .block_params(function.layout.blocks().next().unwrap())
+                [if slot == 0 { 5 } else { 9 }];
+            let offset = if slot == 0 { 0 } else { 24 };
+            let inst = draft
+                .exits
+                .iter()
+                .filter(|exit| slot != 0 || exit.exit as u32 == 0)
+                .flat_map(|exit| exit.scalar_stores)
+                .find_map(|(actual, inst)| {
+                    (actual == offset && !same(function, function.dfg.inst_args(inst)[0], initial))
+                        .then_some(inst)
+                })
+                .expect("real recursion changes the published scalar");
+            draft.context.func.dfg.inst_args_mut(inst)[0] = initial;
+            assert!(
+                verify_body(&draft, identity).is_none(),
+                "scalar slot {slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_entry_witness_and_phi_edges_cannot_reset_paid_budget() {
+        for change_witness in [false, true] {
+            let (mut draft, identity) = draft("fib", "fib");
+            assert!(verify_body(&draft, identity).is_some());
+            let function = &draft.context.func;
+            let initial = function
+                .dfg
+                .block_params(function.layout.blocks().next().unwrap())[5];
+            if change_witness {
+                let exit = draft
+                    .exits
+                    .iter()
+                    .find(|exit| exit.exit as u32 == 0)
+                    .unwrap();
+                let store = exit
+                    .scalar_stores
+                    .iter()
+                    .find(|(offset, _)| *offset == 0)
+                    .unwrap()
+                    .1;
+                draft.scalar_entries.get_mut(&exit.block).unwrap()[0] = initial;
+                draft.context.func.dfg.inst_args_mut(store)[0] = initial;
+            } else {
+                let (block, index) = draft
+                    .scalar_entries
+                    .iter()
+                    .find_map(|(block, values)| {
+                        match function
+                            .dfg
+                            .value_def(function.dfg.resolve_aliases(values[0]))
+                        {
+                            ValueDef::Param(owner, index)
+                                if owner == *block && !same(function, values[0], initial) =>
+                            {
+                                Some((*block, index))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .expect("real recursion has a remaining-budget phi");
+                let cfg = ControlFlowGraph::with_function(function);
+                let predecessor = cfg.pred_iter(block).next().unwrap().inst;
+                let function = &mut draft.context.func;
+                let dfg = &mut function.dfg;
+                let edges = dfg.insts[predecessor].branch_destination_mut(
+                    &mut dfg.jump_tables,
+                    &mut dfg.exception_tables,
+                );
+                let edge = edges
+                    .iter_mut()
+                    .find(|edge| edge.block(&dfg.value_lists) == block)
+                    .unwrap();
+                let mut ordinal = 0;
+                edge.update_args(&mut dfg.value_lists, |arg| {
+                    let result = if ordinal == index {
+                        initial.into()
+                    } else {
+                        arg
+                    };
+                    ordinal += 1;
+                    result
+                });
+            }
+            assert!(
+                verify_body(&draft, identity).is_none(),
+                "witness mutation {change_witness}"
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_leaf_accepts_words_and_deopts_at_its_arithmetic_source() {
+        let (draft, identity) = draft("jit_callext_b", "add");
+        assert!(verify_body(&draft, identity).is_some());
+        let function = &draft.context.func;
+        let cfg = ControlFlowGraph::with_function(function);
+        for predecessor in cfg.pred_iter(draft.refusal.block) {
+            if let InstructionData::Brif { arg, .. } = function.dfg.insts[predecessor.inst] {
+                let compare = definition(function, arg).unwrap();
+                if let InstructionData::IntCompare { args, .. } = function.dfg.insts[compare] {
+                    assert!(
+                        !definition(function, args[0])
+                            .is_some_and(|inst| function.dfg.insts[inst].opcode() == Opcode::Band)
+                    );
+                }
+            }
+        }
+        assert!(
+            draft
+                .exits
+                .iter()
+                .filter(|exit| exit.exit as u32 == 3)
+                .any(|exit| {
+                    cfg.pred_iter(exit.block).any(|predecessor| {
+                        let InstructionData::Brif { arg, blocks, .. } =
+                            function.dfg.insts[predecessor.inst]
+                        else {
+                            return false;
+                        };
+                        let Some(compare) = definition(function, arg) else {
+                            return false;
+                        };
+                        let InstructionData::IntCompare { args, .. } = function.dfg.insts[compare]
+                        else {
+                            return false;
+                        };
+                        blocks[1].block(&function.dfg.value_lists) == exit.block
+                            && constant(function, args[1]) == Some(dreamvm_term::fixnum::SMALL_TAG)
+                            && definition(function, args[0]).is_some_and(|inst| {
+                                function.dfg.insts[inst].opcode() == Opcode::Band
+                            })
+                    })
+                }),
+            "non-Small arithmetic operands have an original-source Deopt"
+        );
     }
 
     #[test]

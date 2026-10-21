@@ -15,22 +15,33 @@ fn store(builder: &mut FunctionBuilder<'_>, base: Value, offset: usize, value: V
         .ins()
         .store(MemFlagsData::new(), value, base, offset as i32)
 }
-fn guard(builder: &mut FunctionBuilder<'_>, condition: Value, refused: Block) {
+fn guard(
+    builder: &mut FunctionBuilder<'_>,
+    condition: Value,
+    refused: Block,
+    variables: &Variables,
+) {
     let accepted = builder.create_block();
     builder.ins().brif(condition, accepted, &[], refused, &[]);
     // This private arm has its only predecessor. Seal it before reading
     // caller variables so each guard forwards the original SSA values to
     // the shared unpaid fallback instead of introducing forwarding phis.
     builder.seal_block(accepted);
-    builder.switch_to_block(accepted);
+    switch_to_block(builder, accepted, variables);
 }
-fn present(builder: &mut FunctionBuilder<'_>, value: Value, refused: Block) {
+fn present(builder: &mut FunctionBuilder<'_>, value: Value, refused: Block, variables: &Variables) {
     let condition = builder.ins().icmp_imm(IntCC::NotEqual, value, 0);
-    guard(builder, condition, refused);
+    guard(builder, condition, refused, variables);
 }
-fn equal_constant(builder: &mut FunctionBuilder<'_>, value: Value, expected: i64, refused: Block) {
+fn equal_constant(
+    builder: &mut FunctionBuilder<'_>,
+    value: Value,
+    expected: i64,
+    refused: Block,
+    variables: &Variables,
+) {
     let condition = builder.ins().icmp_imm(IntCC::Equal, value, expected);
-    guard(builder, condition, refused);
+    guard(builder, condition, refused, variables);
 }
 
 pub(super) fn emit(
@@ -48,7 +59,7 @@ pub(super) fn emit(
     }
     let fallback = exit_block(builder, site, IntegerBodyExit::Deopt, pending)?;
     let target = load(builder, inputs.code_context, offset_of!(CodePrefix, target));
-    present(builder, target, fallback);
+    present(builder, target, fallback, variables);
     let child = load(
         builder,
         inputs.frame_context,
@@ -59,16 +70,16 @@ pub(super) fn emit(
         inputs.frame_context,
         offset_of!(FramePrefix, receipt),
     );
-    present(builder, child, fallback);
-    present(builder, receipt, fallback);
+    present(builder, child, fallback, variables);
+    present(builder, receipt, fallback, variables);
     let entered = load(builder, receipt, offset_of!(MachineChildReceipt, entered));
-    equal_constant(builder, entered, 0, fallback);
+    equal_constant(builder, entered, 0, fallback, variables);
     let kind = load(
         builder,
         target,
         offset_of!(MachineChildTarget<'static>, kind),
     );
-    equal_constant(builder, kind, 1, fallback);
+    equal_constant(builder, kind, 1, fallback, variables);
     let source = load(
         builder,
         target,
@@ -79,6 +90,7 @@ pub(super) fn emit(
         source,
         selector_for(site.source.offset.index())?,
         fallback,
+        variables,
     );
     let after = load(
         builder,
@@ -90,6 +102,7 @@ pub(super) fn emit(
         after,
         selector_for(successor.source.offset.index())?,
         fallback,
+        variables,
     );
     let epoch = load(
         builder,
@@ -97,12 +110,12 @@ pub(super) fn emit(
         offset_of!(MachineChildTarget<'static>, epoch),
     );
     let observed = builder.ins().icmp(IntCC::Equal, epoch, inputs.observed);
-    guard(builder, observed, fallback);
+    guard(builder, observed, fallback, variables);
     let current = builder
         .ins()
         .atomic_load(I64, MemFlagsData::new(), inputs.interrupt);
     let current = builder.ins().icmp(IntCC::Equal, current, epoch);
-    guard(builder, current, fallback);
+    guard(builder, current, fallback, variables);
     let entry = load(
         builder,
         target,
@@ -118,48 +131,48 @@ pub(super) fn emit(
         target,
         offset_of!(MachineChildTarget<'static>, view),
     );
-    present(builder, entry, fallback);
-    present(builder, code, fallback);
-    present(builder, view, fallback);
+    present(builder, entry, fallback, variables);
+    present(builder, code, fallback, variables);
+    present(builder, view, fallback, variables);
     let nested = load(builder, code, offset_of!(CodePrefix, target));
-    equal_constant(builder, nested, 0, fallback);
+    equal_constant(builder, nested, 0, fallback, variables);
     let debit = load(
         builder,
         target,
         offset_of!(MachineChildTarget<'static>, debit),
     );
-    present(builder, debit, fallback);
+    present(builder, debit, fallback, variables);
     let bounded =
         builder
             .ins()
             .icmp_imm(IntCC::UnsignedLessThanOrEqual, debit, i64::from(i32::MAX));
-    guard(builder, bounded, fallback);
+    guard(builder, bounded, fallback, variables);
     let remaining = builder.use_var(variables.reductions);
     let budget = builder
         .ins()
         .icmp(IntCC::SignedGreaterThan, remaining, debit);
-    guard(builder, budget, fallback);
+    guard(builder, budget, fallback, variables);
     let child_capacity = load(builder, child, offset_of!(FramePrefix, parent_capacity));
     let bounded = builder.ins().icmp_imm(
         IntCC::UnsignedLessThanOrEqual,
         child_capacity,
         MAX_CONTINUATION_RECORDS,
     );
-    guard(builder, bounded, fallback);
+    guard(builder, bounded, fallback, variables);
     let child_x = load(builder, child, offset_of!(FramePrefix, x));
     let child_y = load(builder, child, offset_of!(FramePrefix, y));
     let child_metadata = load(builder, child, offset_of!(FramePrefix, metadata));
-    present(builder, child_x, fallback);
-    present(builder, child_y, fallback);
-    present(builder, child_metadata, fallback);
+    present(builder, child_x, fallback, variables);
+    present(builder, child_y, fallback, variables);
+    present(builder, child_metadata, fallback, variables);
     let separate_x = builder.ins().icmp(IntCC::NotEqual, child_x, inputs.x);
-    guard(builder, separate_x, fallback);
+    guard(builder, separate_x, fallback, variables);
     let separate_y = builder.ins().icmp(IntCC::NotEqual, child_y, inputs.y);
-    guard(builder, separate_y, fallback);
+    guard(builder, separate_y, fallback, variables);
     let separate_metadata = builder
         .ins()
         .icmp(IntCC::NotEqual, child_metadata, inputs.metadata);
-    guard(builder, separate_metadata, fallback);
+    guard(builder, separate_metadata, fallback, variables);
 
     // All refusal edges precede the single original CallExt debit. The same
     // original epoch load and predicted post-debit budget qualify its poll.
@@ -244,16 +257,17 @@ pub(super) fn emit(
         scalar_status,
     );
     let child_remaining = load(builder, child_metadata, 0);
+    builder.def_var(variables.reductions, child_remaining);
     let returned = builder.ins().icmp_imm(IntCC::Equal, status, 0);
     let success = builder.create_block();
     let escape = builder.create_block();
     builder.ins().brif(returned, success, &[], escape, &[]);
-    builder.switch_to_block(escape);
+    switch_to_block(builder, escape, variables);
     // Preserve the stopped child metadata and top binding. Only the caller's
     // scalar remaining budget changes before every machine frame unwinds.
     store(builder, inputs.metadata, 0, child_remaining);
     builder.ins().return_(&[status]);
-    builder.switch_to_block(success);
+    switch_to_block(builder, success, variables);
     let result = load(builder, child_x, 0);
     store(builder, inputs.x, 0, result);
     store(builder, inputs.metadata, 0, child_remaining);

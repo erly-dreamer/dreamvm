@@ -89,6 +89,15 @@ already paid. Invalid entered state is an incident, never ordinary replay.
 Synchronous return consumes actual tagged child X0 and remaining budget
 and reuses the admitted child bank without allocating another call seat.
 
+ABI 2.1 uses the existing tagged-word transport for every integer body,
+including closed scalar leaves. Fresh entry accepts canonical argument
+words; a non-Small arithmetic operand deopts at its actual source before
+the operation. Ordinary Refused remains an unchanged input or selector
+failure, never an expected numeric mismatch after a caller pays entry.
+ABI 2.0 retains its existing payload selection. The candidate's transport
+cost must be measured on the matched scalar and Fib controls before any
+performance acceptance.
+
 The independent completed-CLIF consumer must qualify every call, return
 and memory write, including detached instructions; prove address origins,
 load and guard ordering, fresh loop epoch reads, actual result flow and

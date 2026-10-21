@@ -159,6 +159,10 @@ pub(crate) struct IntegerBodyDraft {
     pub(crate) max_parent_records: i64,
     pub(crate) running_x_words: u32,
     pub(crate) current_y_words: u32,
+    /// Actual scalar SSA at block entry, checked against every CFG edge and
+    /// the finite debit, parent and canonical reload transitions.
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(crate) scalar_entries: BTreeMap<Block, [Value; 2]>,
 }
 
 impl IntegerBodyDraft {
@@ -624,6 +628,22 @@ struct Variables {
     y: [Variable; INTEGER_CURRENT_Y_WORDS],
     reductions: Variable,
     parent_count: Variable,
+    #[cfg(feature = "integer-machine-child-jit")]
+    scalar_entries: std::cell::RefCell<BTreeMap<Block, [Value; 2]>>,
+}
+
+fn switch_to_block(builder: &mut FunctionBuilder<'_>, block: Block, variables: &Variables) {
+    builder.switch_to_block(block);
+    #[cfg(not(feature = "integer-machine-child-jit"))]
+    let _ = variables;
+    #[cfg(feature = "integer-machine-child-jit")]
+    {
+        let state = [
+            builder.use_var(variables.reductions),
+            builder.use_var(variables.parent_count),
+        ];
+        variables.scalar_entries.borrow_mut().insert(block, state);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -877,18 +897,22 @@ pub(crate) fn lower_integer_body(
         // Two-argument non-tail recursion can preserve an opaque second
         // argument in Y0. External returns and nil also need tagged transport.
         // Existing scalar groups and tail cycles keep their payload mode.
-        tagged_words: instructions.iter().any(|instruction| {
-            matches!(
-                instruction,
-                Instruction::Call { arity: 2, .. }
-                    | Instruction::CallExt { .. }
-                    | Instruction::CallExtOnly { .. }
-                    | Instruction::BsStartMatch3 { .. }
-                    | Instruction::BsStartMatch4 { .. }
-                    | Instruction::BsMatch { .. }
-            ) || matches!(instruction, Instruction::Move { src: Operand::Literal(value), .. }
+        // ABI 2.1 accepts canonical words uniformly, including scalar leaves.
+        // A non-Small arithmetic operand deopts at the original operation;
+        // it must not refuse after a foreign caller has paid and entered.
+        tagged_words: cfg!(feature = "integer-machine-child-jit")
+            || instructions.iter().any(|instruction| {
+                matches!(
+                    instruction,
+                    Instruction::Call { arity: 2, .. }
+                        | Instruction::CallExt { .. }
+                        | Instruction::CallExtOnly { .. }
+                        | Instruction::BsStartMatch3 { .. }
+                        | Instruction::BsStartMatch4 { .. }
+                        | Instruction::BsMatch { .. }
+                ) || matches!(instruction, Instruction::Move { src: Operand::Literal(value), .. }
                     if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Nil))
-        }),
+            }),
         x: std::array::from_fn(|_| builder.declare_var(I64)),
         used_x: std::array::from_fn(|index| {
             sites
@@ -898,6 +922,8 @@ pub(crate) fn lower_integer_body(
         y: std::array::from_fn(|_| builder.declare_var(I64)),
         reductions: builder.declare_var(I64),
         parent_count: builder.declare_var(I64),
+        #[cfg(feature = "integer-machine-child-jit")]
+        scalar_entries: Default::default(),
     };
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
@@ -933,6 +959,11 @@ pub(crate) fn lower_integer_body(
     };
     builder.def_var(variables.reductions, reductions);
     builder.def_var(variables.parent_count, parent_count);
+    #[cfg(feature = "integer-machine-child-jit")]
+    variables
+        .scalar_entries
+        .borrow_mut()
+        .insert(entry, [reductions, parent_count]);
     let zero = builder.ins().iconst(
         I64,
         if variables.tagged_words {
@@ -958,19 +989,19 @@ pub(crate) fn lower_integer_body(
     let valid = builder.ins().band(capacity_valid, count_valid);
     let entry_dispatch = builder.create_block();
     builder.ins().brif(valid, entry_dispatch, &[], refused, &[]);
-    builder.switch_to_block(entry_dispatch);
+    switch_to_block(&mut builder, entry_dispatch, &variables);
     let is_fresh = builder.ins().icmp_imm(IntCC::Equal, selector, 0);
     builder
         .ins()
         .brif(is_fresh, fresh, &[], resume_dispatch, &[]);
 
-    builder.switch_to_block(fresh);
+    switch_to_block(&mut builder, fresh, &variables);
     let no_parents = builder.ins().icmp_imm(IntCC::Equal, parent_count, 0);
     let fresh_load = builder.create_block();
     builder
         .ins()
         .brif(no_parents, fresh_load, &[], refused, &[]);
-    builder.switch_to_block(fresh_load);
+    switch_to_block(&mut builder, fresh_load, &variables);
     for index in 0..head.arity {
         load_current_word(
             &mut builder,
@@ -987,14 +1018,14 @@ pub(crate) fn lower_integer_body(
         &[],
     );
 
-    builder.switch_to_block(resume_dispatch);
+    switch_to_block(&mut builder, resume_dispatch, &variables);
     for (&ip, &block) in &reload_blocks {
         let next = builder.create_block();
         let matches = builder
             .ins()
             .icmp_imm(IntCC::Equal, selector, selector_for(ip)?);
         builder.ins().brif(matches, block, &[], next, &[]);
-        builder.switch_to_block(next);
+        switch_to_block(&mut builder, next, &variables);
     }
     builder.ins().jump(refused, &[]);
     let mut publications = Vec::new();
@@ -1002,7 +1033,7 @@ pub(crate) fn lower_integer_body(
         .try_reserve_exact(publication_sources.len())
         .map_err(|_| RecursiveCallPublicationError::Storage)?;
     for (&ip, &block) in &reload_blocks {
-        builder.switch_to_block(block);
+        switch_to_block(&mut builder, block, &variables);
         let site = sites[&ip];
         let values = published_values(site);
         let mut reload = Vec::new();
@@ -1102,7 +1133,7 @@ pub(crate) fn lower_integer_body(
         }
     };
     for (&ip, &block) in &blocks {
-        builder.switch_to_block(block);
+        switch_to_block(&mut builder, block, &variables);
         let local = local_by_ip[&ip];
         let instruction = &instructions[local];
         let site = sites[&ip];
@@ -1214,7 +1245,7 @@ pub(crate) fn lower_integer_body(
                             .ok_or(RecursiveCallPublicationError::UnsupportedIntegerBody)?,
                     );
                     builder.ins().brif(matches, target, &[], next_case, &[]);
-                    builder.switch_to_block(next_case);
+                    switch_to_block(&mut builder, next_case, &variables);
                 }
                 let failure = target_or_deopt(
                     &mut builder,
@@ -1261,7 +1292,7 @@ pub(crate) fn lower_integer_body(
                             &mut pending_exits,
                         )?;
                         builder.ins().brif(fits, accepted, &[], deopt, &[]);
-                        builder.switch_to_block(accepted);
+                        switch_to_block(&mut builder, accepted, &variables);
                         value
                     }
                     Op::Band => builder.ins().band(a, b),
@@ -1304,7 +1335,7 @@ pub(crate) fn lower_integer_body(
                     &mut pending_exits,
                 )?;
                 builder.ins().brif(fits, accepted, &[], deopt, &[]);
-                builder.switch_to_block(accepted);
+                switch_to_block(&mut builder, accepted, &variables);
                 let word = if variables.tagged_words {
                     tag_small(&mut builder, value)
                 } else {
@@ -1370,7 +1401,7 @@ pub(crate) fn lower_integer_body(
                     after_debit: after,
                 });
                 builder.ins().jump(after, &[]);
-                builder.switch_to_block(after);
+                switch_to_block(&mut builder, after, &variables);
                 poll(&mut builder, site, &variables, inputs, &mut pending_exits)?;
                 if matches!(instruction, Instruction::Call { .. }) {
                     if site.y_words != 1 || !site.initialized.contains(Register::Y(0)) {
@@ -1388,7 +1419,7 @@ pub(crate) fn lower_integer_body(
                         &mut pending_exits,
                     )?;
                     builder.ins().brif(fits, accepted, &[], capacity_exit, &[]);
-                    builder.switch_to_block(accepted);
+                    switch_to_block(&mut builder, accepted, &variables);
                     let address = record_address(&mut builder, inputs.parents, count);
                     let saved_word = builder.use_var(variables.y[0]);
                     let saved = if variables.tagged_words {
@@ -1466,14 +1497,14 @@ pub(crate) fn lower_integer_body(
                     after_debit: after,
                 });
                 builder.ins().jump(after, &[]);
-                builder.switch_to_block(after);
+                switch_to_block(&mut builder, after, &variables);
                 poll(&mut builder, site, &variables, inputs, &mut pending_exits)?;
                 let count = builder.use_var(variables.parent_count);
                 let has_parent = builder.ins().icmp_imm(IntCC::NotEqual, count, 0);
                 let restore = builder.create_block();
                 let done = builder.create_block();
                 builder.ins().brif(has_parent, restore, &[], done, &[]);
-                builder.switch_to_block(done);
+                switch_to_block(&mut builder, done, &variables);
                 let (term_stores, _normalization_stores, scalar_stores) =
                     publish(&mut builder, site, &variables, inputs)?;
                 emitted_exits
@@ -1491,7 +1522,7 @@ pub(crate) fn lower_integer_body(
                 });
                 let status = builder.ins().iconst(I32, IntegerBodyExit::Return as i64);
                 builder.ins().return_(&[status]);
-                builder.switch_to_block(restore);
+                switch_to_block(&mut builder, restore, &variables);
                 let count = builder.ins().iadd_imm(count, -1);
                 #[cfg(feature = "integer-machine-child-jit")]
                 {
@@ -1503,7 +1534,7 @@ pub(crate) fn lower_integer_body(
                     builder
                         .ins()
                         .brif(bounded, accepted, &[], defensive_refused, &[]);
-                    builder.switch_to_block(accepted);
+                    switch_to_block(&mut builder, accepted, &variables);
                 }
                 builder.def_var(variables.parent_count, count);
                 let address = record_address(&mut builder, inputs.parents, count);
@@ -1551,7 +1582,7 @@ pub(crate) fn lower_integer_body(
             _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
         }
     }
-    builder.switch_to_block(return_dispatch);
+    switch_to_block(&mut builder, return_dispatch, &variables);
     let coordinate = builder.block_params(return_dispatch)[0];
     for action in parent_actions.values() {
         let target = action
@@ -1574,12 +1605,12 @@ pub(crate) fn lower_integer_body(
             branch,
             target_block,
         });
-        builder.switch_to_block(next);
+        switch_to_block(&mut builder, next, &variables);
     }
     builder.ins().jump(defensive_refused, &[]);
     #[cfg(feature = "integer-machine-child-jit")]
     let defensive_refusal = {
-        builder.switch_to_block(defensive_refused);
+        switch_to_block(&mut builder, defensive_refused, &variables);
         let marker = builder.ins().iconst(I64, -1);
         let scalar_stores = [
             (reductions, METADATA_REDUCTIONS),
@@ -1602,7 +1633,7 @@ pub(crate) fn lower_integer_body(
             scalar_stores,
         }
     };
-    builder.switch_to_block(refused);
+    switch_to_block(&mut builder, refused, &variables);
     // Refusal does not overwrite input words. Its scalar receipt cannot stand
     // in for reconstruction of an activation or a runtime lifetime authority.
     #[cfg(not(feature = "integer-machine-child-jit"))]
@@ -1626,7 +1657,7 @@ pub(crate) fn lower_integer_body(
     let status = builder.ins().iconst(I32, IntegerBodyExit::Refused as i64);
     builder.ins().return_(&[status]);
     for (block, site, exit) in pending_exits {
-        builder.switch_to_block(block);
+        switch_to_block(&mut builder, block, &variables);
         let (term_stores, _normalization_stores, scalar_stores) =
             publish(&mut builder, site, &variables, inputs)?;
         emitted_exits
@@ -1671,6 +1702,8 @@ pub(crate) fn lower_integer_body(
         max_parent_records: MAX_CONTINUATION_RECORDS,
         running_x_words: INTEGER_RUNNING_X_WORDS as u32,
         current_y_words: INTEGER_CURRENT_Y_WORDS as u32,
+        #[cfg(feature = "integer-machine-child-jit")]
+        scalar_entries: variables.scalar_entries.into_inner(),
     };
     draft
         .before_instruction_schema()
@@ -1929,7 +1962,7 @@ fn small_operand(
     let accepted = builder.create_block();
     let deopt = exit_block(builder, site, IntegerBodyExit::Deopt, pending)?;
     builder.ins().brif(small, accepted, &[], deopt, &[]);
-    builder.switch_to_block(accepted);
+    switch_to_block(builder, accepted, variables);
     Ok(builder.ins().sshr_imm(word, i64::from(TAG_SHIFT)))
 }
 
@@ -1963,7 +1996,7 @@ fn load_current_word(
         let small = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
         let accepted = builder.create_block();
         builder.ins().brif(small, accepted, &[], refused, &[]);
-        builder.switch_to_block(accepted);
+        switch_to_block(builder, accepted, variables);
         builder.ins().sshr_imm(word, i64::from(TAG_SHIFT))
     };
     builder.def_var(register_variable(variables, register)?, value);
@@ -2145,13 +2178,13 @@ fn poll(
     builder
         .ins()
         .brif(interrupted, interrupt_exit, &[], after_interrupt, &[]);
-    builder.switch_to_block(after_interrupt);
+    switch_to_block(builder, after_interrupt, variables);
     let accepted = builder.create_block();
     let yield_exit = exit_block(builder, site, IntegerBodyExit::Yield, pending)?;
     builder
         .ins()
         .brif(exhausted, yield_exit, &[], accepted, &[]);
-    builder.switch_to_block(accepted);
+    switch_to_block(builder, accepted, variables);
     Ok(())
 }
 

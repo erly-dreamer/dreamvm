@@ -104,7 +104,7 @@ impl PreparedIntegerTextArtifactBuild {
         {
             dimensions.schemas = ArtifactSchemaVersions::new(
                 ARTIFACT_MANIFEST_ENCODING_VERSION,
-                5,
+                6,
                 1,
                 1,
                 4,
