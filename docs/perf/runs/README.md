@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Checked inline snapshot Association tail, 2026-10-21](snapshot-association-tail-2026-10-21.md)
+
 - [Owned-input grouping indexes rejected, 2026-10-21](owned-input-grouping-2026-10-21.md)
 
 - [Retained map-key census stamps, 2026-10-21](map-census-stamps-2026-10-21.md)

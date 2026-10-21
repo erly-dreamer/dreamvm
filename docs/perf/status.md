@@ -8,6 +8,13 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [snapshot Association tail](runs/snapshot-association-tail-2026-10-21.md)
+uses 38.345% to 89.827% less whole-child CPU on eligible native Store-backed
+commands. The confirmed compound/33 merge fallback costs +0.463% CPU; that
+small cost is accepted for the large eligible gains and unified checked writer.
+Ordinary imports normalize to overlays, so these are not all-map-producer or
+whole-runtime gains. No allocation or peak-memory saving is measured.
+
 The [generic owned-input grouping indexes](runs/owned-input-grouping-2026-10-21.md)
 are rejected. Large component commands improve, but confirmed shared, mixed
 and small controls cost more CPU after the final geometry revision. Existing
