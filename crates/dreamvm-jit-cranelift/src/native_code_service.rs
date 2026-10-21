@@ -4750,8 +4750,46 @@ mod tests {
                 .unwrap()
             };
             scheduler.activate_portable_module(callee).unwrap();
+            if let Some(service) = provider.as_ref().and_then(|provider| provider.upgrade()) {
+                let callable = scheduler
+                    .code_server()
+                    .admit_current_module(&erly_symbols::Atom::known("jit_callext_b"))
+                    .unwrap();
+                assert!(
+                    service.machine_child_integer_entry_ready(&callable, child_entry, 2),
+                    "exact published closed leaf is ready"
+                );
+            }
             let activated = scheduler.activate_portable_module(caller).unwrap();
             let function = scheduler.atom_table().intern("scalar_entry").unwrap();
+            // Resolve this actual source once through ordinary execution. The
+            // future-site capability requires its existing no-BIF classification.
+            let warm_entry = scheduler
+                .prepare_selected_direct_entry(function, &[Term::SmallInteger(0)])
+                .unwrap();
+            let warm_pid = scheduler
+                .try_spawn_activated_boot_driver(Arc::clone(&activated), warm_entry)
+                .unwrap();
+            let mut warmed = false;
+            for _ in 0..10000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                        if owner == warm_pid =>
+                    {
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(value).unwrap(),
+                            Term::SmallInteger(1)
+                        );
+                        warmed = true;
+                        break;
+                    }
+                    RunResult::Exception(owner, error) if owner == warm_pid => {
+                        panic!("warm call failed: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(warmed, "ordinary source classification completed");
             let entry = scheduler
                 .prepare_selected_direct_entry(function, &[acc])
                 .unwrap();
