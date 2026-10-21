@@ -77,13 +77,13 @@ fn persistent_detach_flattens_literal_edges_and_preserves_runtime_aliases() {
             )),
         ] {
             let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-            let mut traversal = trace_region_set_detach_cohort(
+            let traversal = trace_region_set_detach_cohort(
                 &source,
                 &[root],
                 RegionSetFragmentDetachFaultSelector::default(),
+                copy_literals,
             )
             .unwrap();
-            traversal.copy_literals = copy_literals;
             let detached = seal_region_set_detach_traversal(
                 &owner,
                 &domain.lease,
@@ -228,14 +228,14 @@ fn persistent_literal_detach_rejects_flat_dag_overflow_before_expansion() {
         .exported_roots[0];
     let before = owner_projection_state(&owner);
     let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-    let mut traversal = trace_region_set_detach_cohort(
+    let traversal = trace_region_set_detach_cohort(
         &source,
         &[root],
         RegionSetFragmentDetachFaultSelector::default(),
+        true,
     )
     .unwrap();
     assert_eq!(traversal.nodes.len(), 65);
-    traversal.copy_literals = true;
     assert!(matches!(
         seal_region_set_detach_traversal(
             &owner,

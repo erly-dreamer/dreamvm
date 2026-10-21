@@ -18547,7 +18547,6 @@ enum RegionSetDetachCoordinate {
 
 impl std::hash::Hash for RegionSetDetachCoordinate {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        use std::hash::Hash;
         match self {
             Self::Direct { space, index } => {
                 0_u8.hash(state);
