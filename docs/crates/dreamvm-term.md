@@ -9,6 +9,15 @@ contained Drop path and leaves the holder terminal; it does not reconstruct
 ownership from a handle or resume a partial owner. Pre-withdrawal validation
 and scratch reservation remain at each current consumer.
 
+The direct, default-off `literal-origin-seal-index` experiment selects detached
+literal provenance through the existing discovery coordinate index. Its
+fallible temporary table retains the first exact-word match and emits in node
+order; it adds no owner index or facade feature. The ordinary nested scan is
+the control. Scratch refusal precedes output metadata allocation only when
+the table is needed; existing subsequent rejection order stays unchanged.
+The existing planner Vec payload peak includes this temporary allocation.
+This is maintainer evidence work, with no performance claim or BEAM change.
+
 Under `test-observability`, the existing per-thread storage-access snapshot
 counts entries to DREAM's full-lifecycle `Pid::local_parts` wrapper, including
 foreign-domain refusals. The separately owner-held `local_parts_in_runtime`

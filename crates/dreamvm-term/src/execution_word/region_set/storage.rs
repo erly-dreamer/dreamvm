@@ -6055,6 +6055,8 @@ enum RegionSetFragmentDetachFaultPoint {
     ReachableNodeAllocation,
     ReachableIndexAllocation,
     BinaryCarrierIndexAllocation,
+    #[cfg(feature = "literal-origin-seal-index")]
+    LiteralOriginSelectionAllocation,
     WordBackingAllocation,
     ObjectLedgerAllocation,
     RootBackingAllocation,
@@ -18923,6 +18925,56 @@ struct RegionSetDetachHybridReplacement {
     store: Arc<PersistentMapStore>,
 }
 
+// The table is invocation-local and leaves discovery order and the trace index intact.
+#[cfg(feature = "literal-origin-seal-index")]
+fn select_detach_literal_origins(
+    source: &LiveB5Source<'_>,
+    nodes: &BuildVec<RegionSetDetachNode>,
+    index: &DetachMap<RegionSetDetachCoordinate, usize>,
+    copy_literals: bool,
+    faults: RegionSetFragmentDetachFaultSelector,
+) -> Result<BuildVec<Option<usize>>, RegionSetFragmentDetachRejection> {
+        let mut selected = BuildVec::new_in(nodes.allocator().clone());
+        if !copy_literals && !nodes.is_empty() && !source.literal_origins.is_empty() {
+            faults.check(RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation)?;
+            selected
+                .try_reserve_exact(nodes.len())
+                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+            selected.resize(nodes.len(), None);
+            for (origin_ordinal, origin) in source.literal_origins.iter().enumerate() {
+                // Unrelated origins are ignored, including invalid coordinates.
+                // Coordinate equality alone does not establish word equality.
+                let coordinate = (|| {
+                    Some(match origin.word.decode().ok()? {
+                        DecodedExecutionWord::Direct(reference) => {
+                            let (space, index, _) = source
+                                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                                .ok()?;
+                            RegionSetDetachCoordinate::Direct { space, index }
+                        }
+                        DecodedExecutionWord::External(reference) => {
+                            source.validate_external(reference, RelocationWordLocation::Root(0)).ok()?;
+                            let slot_index = usize::try_from(reference.owner_slot() - 1).ok()?;
+                            let (slot, _, _) = source.record_pointer(slot_index).ok()?;
+                            RegionSetDetachCoordinate::Descriptor {
+                                slot_index,
+                                slot_generation: slot.generation,
+                            }
+                        }
+                        _ => return None,
+                    })
+                })();
+                let Some(node_ordinal) = coordinate.and_then(|coordinate| index.get(&coordinate)) else {
+                    continue;
+                };
+                if nodes[*node_ordinal].word == origin.word {
+                    selected[*node_ordinal].get_or_insert(origin_ordinal);
+                }
+            }
+        }
+    Ok(selected)
+}
+
 fn seal_region_set_detach_traversal(
     owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
@@ -18952,6 +19004,11 @@ fn seal_region_set_detach_traversal(
     })?;
     let object_count = nodes.len();
     let segment = SegmentId::new(1).expect("one is a valid Fragment segment");
+    #[cfg(feature = "literal-origin-seal-index")]
+    let selected_origins = select_detach_literal_origins(&source, &nodes, &index, copy_literals, faults)?;
+    #[cfg(feature = "literal-origin-seal-index")]
+    let origin_count = selected_origins.iter().filter(|origin| origin.is_some()).count();
+    #[cfg(not(feature = "literal-origin-seal-index"))]
     let origin_count = nodes
         .iter()
         .filter(|node| {
@@ -18973,12 +19030,16 @@ fn seal_region_set_detach_traversal(
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
     let literal_origin_metadata_requested_allocations = usize::from(origin_count != 0);
     let vm = lease.vm_identity_domain();
-    for node in nodes.iter().filter(|_| !copy_literals) {
-        let Some(entry) = source
+    for (_node_ordinal, node) in nodes.iter().enumerate().filter(|_| !copy_literals) {
+        #[cfg(feature = "literal-origin-seal-index")]
+        let entry = selected_origins.get(_node_ordinal).copied().flatten()
+            .map(|ordinal| &source.literal_origins[ordinal]);
+        #[cfg(not(feature = "literal-origin-seal-index"))]
+        let entry = source
             .literal_origins
             .iter()
-            .find(|entry| entry.word == node.word)
-        else {
+            .find(|entry| entry.word == node.word);
+        let Some(entry) = entry else {
             continue;
         };
         if !entry.origin.belongs_to_vm(&vm) {
@@ -19994,6 +20055,10 @@ fn seal_region_set_detach_traversal(
     .unwrap_or(0);
     let planner_vec_payload_requested_bytes_peak = planner_vec_payload_requested_bytes_peak
         .checked_add(literal_origin_metadata_requested_bytes)
+        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+    #[cfg(feature = "literal-origin-seal-index")]
+    let planner_vec_payload_requested_bytes_peak = planner_vec_payload_requested_bytes_peak
+        .checked_add(detach_vec_payload_bytes::<Option<usize>>(selected_origins.capacity())?)
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
     let planner_vec_payload_requested_bytes_peak = match &literal_bindings {
         Some(bindings) => bindings
