@@ -536,7 +536,7 @@ impl RegionSetOwner {
                         )),
                 )?;
                 let ordinary =
-                    b5_reachability_totals(&source, &reachability, literal_marks.as_ref())?;
+                    b5_reachability_totals(&source, &reachability, literal_marks.as_ref(), mode)?;
 
                 // Extend the same mark state with the selected roots. The
                 // cumulative difference is exact exclusive reachability,
@@ -557,7 +557,7 @@ impl RegionSetOwner {
                         }),
                 )?;
                 let with_excluded =
-                    b5_reachability_totals(&source, &reachability, literal_marks.as_ref())?;
+                    b5_reachability_totals(&source, &reachability, literal_marks.as_ref(), mode)?;
                 let exclusive = checked_reachability_difference(with_excluded, ordinary)?;
 
                 // Minor collection keeps every old object alive implicitly.
@@ -601,16 +601,12 @@ impl RegionSetOwner {
             excluded,
         };
         faults.check(RelocationFaultPoint::AfterReachability)?;
-        let collection = B5CollectionPlan::prepare(&source, &trace.reachability, mode, None)?;
         let literals = literal_reachability_marks(&source)?;
-        let heap_words_after =
-            b5_reachability_totals(&source, &trace.reachability, literals.as_ref())?
-                .heap_words
-                .after_collection(mode)?;
+        let totals = b5_reachability_totals(&source, &trace.reachability, literals.as_ref(), mode)?;
         let selected = admit(RegionSetCollectionMarkedFacts {
             excluded,
-            heap_words_after,
-            destination_young_words: collection.destination_live_words(DirectSpace::Young)?,
+            heap_words_after: totals.heap_words.after_collection(mode)?,
+            destination_young_words: totals.destination_young_words,
         });
         if !selected.allow {
             return Ok(PreparedB5CollectionAttempt::Deferred(
@@ -618,13 +614,13 @@ impl RegionSetOwner {
                 selected.young_capacity_floor,
             ));
         }
-        self.finish_stopped_collection_plan(
+        self.finish_stopped_collection_trace(
             lease,
             roots,
             source,
             &trace,
-            collection,
             selected.young_capacity_floor,
+            None,
             faults,
         )
         .map(PreparedB5CollectionAttempt::Ready)
@@ -654,35 +650,9 @@ impl RegionSetOwner {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
         faults.check(RelocationFaultPoint::AfterReachability)?;
-        let collection = B5CollectionPlan::prepare(&source, reachability, mode, released_source)?;
-        self.finish_stopped_collection_plan(
-            lease,
-            roots,
-            source,
-            trace,
-            collection,
-            young_capacity_floor,
-            faults,
-        )
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the original collection plan and selected geometry prepare one unpublished candidate"
-    )]
-    fn finish_stopped_collection_plan(
-        &self,
-        lease: Option<&SchedulerTermLease>,
-        roots: &[ExecutionWord],
-        source: LiveB5Source<'_>,
-        trace: &PreparedB5CollectionTrace,
-        collection: B5CollectionPlan,
-        young_capacity_floor: usize,
-        faults: &RelocationFaultSelector,
-    ) -> Result<PreparedB5Collection, B5RelocationRejection> {
-        let mode = trace.mode;
+        let collection =
+            B5CollectionPlan::prepare(&source, reachability, mode, released_source, faults)?;
         let minor_roots = &trace.minor_roots;
-        let reachability = &trace.reachability;
         let excluded = trace.excluded;
         let traced_roots = if mode == B5CollectionMode::Minor {
             minor_roots.as_slice()
@@ -1074,6 +1044,7 @@ fn b5_reachability_totals(
     source: &LiveB5Source<'_>,
     reachability: &B5Reachability,
     literal_marks: Option<&B5Reachability>,
+    mode: B5CollectionMode,
 ) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
     if source.descriptor.young_survivor_words > source.descriptor.young_len {
         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -1094,6 +1065,21 @@ fn b5_reachability_totals(
             {
                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
             }
+            let age = match space {
+                DirectSpace::Old => HeapObjectAge::Old,
+                DirectSpace::Young if index < source.descriptor.young_survivor_words => {
+                    HeapObjectAge::Survivor
+                }
+                DirectSpace::Young => HeapObjectAge::Fresh,
+            };
+            if reachability.object_marks(space)[index] != 0
+                && collected_direct_destination(mode, age, false) == DirectSpace::Young
+            {
+                totals.destination_young_words = totals
+                    .destination_young_words
+                    .checked_add(end - index)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            }
             let is_literal = literal_marks.is_some_and(|lit| lit.object_marks(space)[index] == 1);
             if reachability.object_marks(space)[index] == 1 && !is_literal {
                 let physical_words = end - index;
@@ -1104,17 +1090,12 @@ fn b5_reachability_totals(
                 *direct = direct
                     .checked_add(physical_words)
                     .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-                let age = match space {
-                    DirectSpace::Old => HeapObjectAge::Old,
-                    DirectSpace::Young if index < source.descriptor.young_survivor_words => {
-                        totals.young_survivor_direct_words = totals
-                            .young_survivor_direct_words
-                            .checked_add(physical_words)
-                            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-                        HeapObjectAge::Survivor
-                    }
-                    DirectSpace::Young => HeapObjectAge::Fresh,
-                };
+                if age == HeapObjectAge::Survivor {
+                    totals.young_survivor_direct_words = totals
+                        .young_survivor_direct_words
+                        .checked_add(physical_words)
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                }
                 totals.heap_words.include_cold(
                     age,
                     source.start_metadata(space, index)?.placement,
@@ -1144,6 +1125,10 @@ fn checked_reachability_difference(
         old_direct_words: after
             .old_direct_words
             .checked_sub(before.old_direct_words)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+        destination_young_words: after
+            .destination_young_words
+            .checked_sub(before.destination_young_words)
             .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
         binary_vheap: after.binary_vheap.checked_difference(before.binary_vheap)?,
         young_binary_survivors: after
@@ -1224,6 +1209,24 @@ impl B5Reachability {
     }
 }
 
+// The same placement rule selects planner ranges and physical marked totals.
+// Semantic occupancy separately excludes immutable literal words.
+fn collected_direct_destination(
+    mode: B5CollectionMode,
+    age: HeapObjectAge,
+    releasing_literals: bool,
+) -> DirectSpace {
+    match (mode, age) {
+        (B5CollectionMode::Full | B5CollectionMode::Hibernate, _) | (_, HeapObjectAge::Fresh) => {
+            DirectSpace::Young
+        }
+        (B5CollectionMode::Preserve, HeapObjectAge::Survivor) if !releasing_literals => {
+            DirectSpace::Young
+        }
+        _ => DirectSpace::Old,
+    }
+}
+
 impl B5CollectionPlan {
     fn prepare(
         source: &LiveB5Source<'_>,
@@ -1232,18 +1235,16 @@ impl B5CollectionPlan {
         released_source: Option<
             &Arc<super::super::super::persistent_map::PersistentTermValueSource>,
         >,
+        faults: &RelocationFaultSelector,
     ) -> Result<Self, B5RelocationRejection> {
+        faults.check(RelocationFaultPoint::BeforeCollectionPlan)?;
         let release = released_source
             .map(|released| LiteralReleaseSelection::prepare(source, reachability, released))
             .transpose()?;
-        let (old_destination, survivor_destination) = match mode {
-            B5CollectionMode::Preserve if release.is_some() => (DirectSpace::Old, DirectSpace::Old),
-            B5CollectionMode::Preserve => (DirectSpace::Old, DirectSpace::Young),
-            B5CollectionMode::Minor => (DirectSpace::Old, DirectSpace::Old),
-            B5CollectionMode::Full | B5CollectionMode::Hibernate => {
-                (DirectSpace::Young, DirectSpace::Young)
-            }
-        };
+        let old_destination =
+            collected_direct_destination(mode, HeapObjectAge::Old, release.is_some());
+        let survivor_destination =
+            collected_direct_destination(mode, HeapObjectAge::Survivor, release.is_some());
         let old = DirectCollectionPlan::prepare(
             source,
             DirectSpace::Old,
@@ -1292,7 +1293,7 @@ impl B5CollectionPlan {
                 || reachability.object_marks(DirectSpace::Young),
                 |(_, _, ordinary)| ordinary.as_slice(),
             ),
-            DirectSpace::Young,
+            collected_direct_destination(mode, HeapObjectAge::Fresh, release.is_some()),
             allocation_offset,
             mode,
         )?;

@@ -9699,6 +9699,7 @@ enum RelocationFaultPoint {
     BeforeCandidateValidation,
     AfterCandidateValidation,
     BeforeSwap,
+    BeforeCollectionPlan,
 }
 
 #[derive(Default)]
@@ -22342,6 +22343,8 @@ struct B5ReachabilityTotals {
     young_direct_words: usize,
     young_survivor_direct_words: usize,
     old_direct_words: usize,
+    // Complete physical extent, including retained imported-literal words.
+    destination_young_words: usize,
     binary_vheap: B5BinaryVHeapScan,
     young_binary_survivors: B5BinaryVHeapScan,
     heap_words: RegionSetHeapWordObservation,

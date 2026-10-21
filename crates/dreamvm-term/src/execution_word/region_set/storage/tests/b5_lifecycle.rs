@@ -1672,6 +1672,7 @@ fn b5_collection_faults_preserve_byte_exact_source_and_original_roots() {
     faults.push(RelocationFaultPoint::BeforeCandidateValidation);
     faults.push(RelocationFaultPoint::AfterCandidateValidation);
     faults.push(RelocationFaultPoint::BeforeSwap);
+    faults.push(RelocationFaultPoint::BeforeCollectionPlan);
 
     for fault in faults {
         let domain = Domain::new();
@@ -6498,4 +6499,58 @@ fn collection_young_floor_faults_preserve_source_and_roots() {
                 .unwrap()
         );
     }
+}
+
+#[test]
+fn collection_refusal_precedes_fallible_planner_buffers() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let roots = [owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap()];
+    let before = owner_projection_state(&owner);
+    let faults = RelocationFaultSelector::selected(RelocationFaultPoint::BeforeCollectionPlan);
+    let mut reached_admission = false;
+    reset_test_lifecycle();
+    let attempt = owner
+        .prepare_stopped_collection_with_admission(
+            Some(&domain.lease),
+            &roots,
+            B5CollectionMode::Full,
+            None,
+            &faults,
+            |facts| {
+                reached_admission = true;
+                assert!(facts.destination_young_words > 0);
+                RegionSetCollectionLayoutAdmission {
+                    allow: false,
+                    young_capacity_floor: 1024,
+                }
+            },
+        )
+        .expect("refusal does not allocate planner buffers");
+    let PreparedB5CollectionAttempt::Deferred(trace, floor) = attempt else {
+        panic!("the original max-heap event precedes planning");
+    };
+    assert!(reached_admission);
+    assert_eq!(floor, 1024);
+    assert_eq!(test_lifecycle().allocation_attempts, 0);
+    assert_eq!(owner_projection_state(&owner), before);
+    let resumed = owner.finish_stopped_collection_trace(
+        Some(&domain.lease),
+        &roots,
+        LiveB5Source::open(&owner).unwrap(),
+        &trace,
+        floor,
+        None,
+        &faults,
+    );
+    assert!(matches!(
+        resumed,
+        Err(B5RelocationRejection::Injected(
+            RelocationFaultPoint::BeforeCollectionPlan
+        ))
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_eq!(test_lifecycle().allocation_attempts, 0);
 }

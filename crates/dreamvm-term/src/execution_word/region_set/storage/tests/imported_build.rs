@@ -4422,8 +4422,30 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
         .unwrap();
     let before = owner_projection_state(&owner);
     let original_roots = roots.clone();
+    let physical_young = LiveB5Source::open(&owner).unwrap().descriptor.young_len;
+    let deferred = owner
+        .compact_stopped_roots_with_retained_admission(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut roots,
+            None,
+            |facts| {
+                assert_eq!(facts.destination_young_words, physical_young);
+                assert!(
+                    facts.heap_words_after.young_words < physical_young,
+                    "retained imported literal words belong only to physical geometry"
+                );
+                false.into()
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+    drop(deferred);
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_eq!(roots, original_roots);
     for fault in [
         RelocationFaultPoint::AfterReachability,
+        RelocationFaultPoint::BeforeCollectionPlan,
         RelocationFaultPoint::AfterDescriptorRecord(1),
         RelocationFaultPoint::AfterCandidateValidation,
         RelocationFaultPoint::BeforeSwap,

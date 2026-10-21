@@ -257,7 +257,11 @@ the cumulative construction census for current occupancy. Other cold families
 and immutable literal or global provenance remain unqualified here.
 
 A stopped collection may retain its original mark and exclusion state before
-layout preparation. Admission refusal allocates no destination and restores
+layout preparation. Its existing marked-totals pass counts the complete
+physical young destination, including retained literal words, with the same
+placement rule used by the collection planner. Fallible planner buffers are
+allocated only after admission, so refusal keeps its original ordering before
+planning failure. Admission refusal allocates no destination and restores
 the same source owner and root coordinates. Resumption consumes that move-only
 plan after owner-generation, descriptor and complete-root validation. The
 scheduler must keep all source mutators quiescent across restored lexical
