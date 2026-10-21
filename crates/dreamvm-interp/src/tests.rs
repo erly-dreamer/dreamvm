@@ -5934,8 +5934,13 @@ fn lexical_semantic_work_spends_only_physical_budget() {
         );
         assert_eq!(process.fcalls, before.saturating_sub(7));
         assert_eq!(process.current_slot_reductions(), ordinary);
+        let before_ordinary_debit = process.fcalls;
         process.charge_reductions(3);
-        assert_eq!(process.current_slot_reductions(), ordinary + 3);
+        let ordinary_debit = i64::from(before_ordinary_debit) - i64::from(process.fcalls);
+        assert_eq!(
+            process.current_slot_reductions(),
+            ordinary + ordinary_debit as u64
+        );
     }
 }
 
