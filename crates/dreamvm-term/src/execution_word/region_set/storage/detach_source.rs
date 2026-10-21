@@ -58,6 +58,8 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                     let atom = crate::atom_registry::try_intern_atom(atom)
                         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
                     ExecutionWord::atom(atom.index()).map_err(|_| invalid())?
+                } else if value.is_empty_tuple() {
+                    ExecutionWord::empty_tuple()
                 } else if value.is_nil() {
                     ExecutionWord::nil()
                 } else {
@@ -72,6 +74,7 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                 match word.decode().map_err(|_| invalid())? {
                     DecodedFragmentStorageWord::Small(_)
                     | DecodedFragmentStorageWord::Atom(_)
+                    | DecodedFragmentStorageWord::EmptyTuple
                     | DecodedFragmentStorageWord::Nil => {}
                     _ => return Err(invalid()),
                 }
@@ -81,13 +84,28 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                 owner,
                 object,
                 inherited_literal,
-            } => RegionSetDetachSelection::Fragment {
-                identity: forest
+            } => {
+                let identity = forest
                     .original_copy_fragment_identity(owner)
-                    .map_err(|_| invalid())?,
-                object,
-                inherited_literal,
-            },
+                    .map_err(|_| invalid())?;
+                if object.shape() == FragmentObjectShape::Tuple
+                    && forest
+                        .original_copy_fragment_field_count(identity, object)
+                        .map_err(|_| invalid())?
+                        == 0
+                {
+                    RegionSetDetachSelection::Immediate(
+                        FragmentStorageWord::from_region_set_immediate(ExecutionWord::empty_tuple())
+                            .map_err(RegionSetFragmentDetachRejection::Word)?,
+                    )
+                } else {
+                    RegionSetDetachSelection::Fragment {
+                        identity,
+                        object,
+                        inherited_literal,
+                    }
+                }
+            }
             PersistentLiteralProjection::Store { store } => RegionSetDetachSelection::Store(
                 forest
                     .original_copy_store_identity(store)
@@ -112,6 +130,7 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                 {
                     DecodedExecutionWord::Small(_)
                     | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::EmptyTuple
                     | DecodedExecutionWord::Nil => Ok(None),
                     DecodedExecutionWord::NonValue => Err(invalid()),
                     DecodedExecutionWord::Direct(reference) => {
@@ -140,6 +159,7 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                 match word.decode().map_err(|_| invalid())? {
                     DecodedFragmentStorageWord::Small(_)
                     | DecodedFragmentStorageWord::Atom(_)
+                    | DecodedFragmentStorageWord::EmptyTuple
                     | DecodedFragmentStorageWord::Nil => Ok(None),
                     _ => Err(invalid()),
                 }

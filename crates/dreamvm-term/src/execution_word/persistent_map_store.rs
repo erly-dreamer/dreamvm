@@ -8844,6 +8844,12 @@ impl PersistentSemanticForest {
                 _ => Err(PersistentMapRejection::InvalidFragmentProjection),
             };
         }
+        if object.shape() == FragmentObjectShape::NativeRecord {
+            return Ok(backing
+                .native_record_projection(object)?
+                .physical_children
+                .len());
+        }
         fragment_object_field_count(edge, backing, object)
     }
 
@@ -8889,7 +8895,15 @@ impl PersistentSemanticForest {
         } else {
             self.literal_fragment_word_projection(
                 SemanticFragmentOwnerLocus(owner),
-                fragment_object_field(backing, object, index)?,
+                if object.shape() == FragmentObjectShape::NativeRecord {
+                    *backing
+                        .native_record_projection(object)?
+                        .physical_children
+                        .get(index)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                } else {
+                    fragment_object_field(backing, object, index)?
+                },
             )
         }
     }
@@ -8987,6 +9001,7 @@ impl PersistentSemanticForest {
             }
             DecodedFragmentStorageWord::Small(_)
             | DecodedFragmentStorageWord::Atom(_)
+            | DecodedFragmentStorageWord::EmptyTuple
             | DecodedFragmentStorageWord::Nil => Ok(PersistentLiteralProjection::Immediate(word)),
             DecodedFragmentStorageWord::Header(_) => {
                 Err(PersistentMapRejection::InvalidFragmentWord)
@@ -17505,6 +17520,9 @@ fn literal_fragment_child_root(
             Ok(PersistentRoot::inline(PortableImmediate::atom(
                 atom.atom_index().atom().clone(),
             )))
+        }
+        DecodedFragmentStorageWord::EmptyTuple => {
+            Ok(PersistentRoot::inline(PortableImmediate::empty_tuple()))
         }
         DecodedFragmentStorageWord::Nil => Ok(PersistentRoot::inline(PortableImmediate::nil())),
         DecodedFragmentStorageWord::Local(reference) => {

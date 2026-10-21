@@ -8047,3 +8047,86 @@ fn native_lookup_source_keeps_shared_cohort_resource_key_until_final_drop() {
     assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
     assert_eq!(closes.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn original_native_binding_copy_retains_definition_after_source_retirement() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let mut originals = fragments
+        .sealed_native_record_graph()
+        .into_owned_roots()
+        .unwrap()
+        .into_terms();
+    let value = originals.next().unwrap();
+    drop(originals);
+    let table = ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain());
+    let table = table
+        .put(OwnedTerm::portable_small(17).unwrap(), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let (_, copied) = table.snapshot().unwrap().pop().unwrap();
+    drop(table);
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![copied],
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    owner
+        .with_owner_term_ref(imported.exported_roots[0], |term| {
+            term.with_native_record(|record| {
+                assert_eq!(record.module().as_str(), "fragment_record_module");
+                assert_eq!(record.name().as_str(), "fragment_record_name");
+                assert!(record.is_exported());
+                assert_eq!(record.field_count(), 3);
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
+fn original_empty_tuple_binding_copy_imports_without_storage() {
+    let domain = Domain::new();
+    let table = ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+        .put(
+            OwnedTerm::portable_empty_tuple(),
+            OwnedTerm::portable_empty_tuple(),
+        )
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let (key, value) = table.snapshot().unwrap().pop().unwrap();
+    drop(table);
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![key, value],
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        &*imported.exported_roots,
+        &[ExecutionWord::empty_tuple(); 2]
+    );
+    assert_eq!(imported.report.imported_allocation_words, 0);
+    owner.close();
+}
