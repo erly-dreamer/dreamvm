@@ -4989,7 +4989,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                     work_charged,
                 } => {
-                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
                     let reservation = self
                         .resident_map_update
                         .as_mut()
@@ -6852,7 +6856,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                 work_charged,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
                 let reservation = self
                     .resident_map_update
                     .as_mut()
