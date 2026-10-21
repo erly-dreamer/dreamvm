@@ -2836,7 +2836,7 @@ mod tests {
                 super::super::persistent_term_store::ResidentPersistentTermInfoProgress::Pending { work_charged } => assert!(work_charged <= 1),
                 super::super::persistent_term_store::ResidentPersistentTermInfoProgress::Ready { count, memory_bytes, work_charged } => {
                     assert_eq!(count, 1);
-                    let expected = (4 + 2) * core::mem::size_of::<usize>() + core::mem::size_of::<ResourceRef>();
+                    let expected = (5 + 2) * core::mem::size_of::<usize>() + core::mem::size_of::<ResourceRef>();
                     assert_eq!(memory_bytes, expected as u64);
                     assert!(work_charged <= 1);
                     break;
