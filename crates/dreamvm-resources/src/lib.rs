@@ -247,6 +247,7 @@ pub use nif_resource::{
 pub use resource::WeakResource;
 pub use resource::{Resource, ResourceState};
 pub use resource_registry::{ResourceOwner, ResourceOwnerError, ResourceOwnerRegistry};
+pub use scheduler_doorbell::SchedulerDoorbell;
 
 // Re-exported so `#[resource]`-generated code (and hand-written NIF resource
 // impls) can submit `ResourceTypeInfo` registrations through a single

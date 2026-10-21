@@ -48,9 +48,11 @@
 #![cfg(loom)]
 
 use dreamvm_resources::cross_sched::{
-    Channel, CrossSchedSignal, OwnedMessageEnvelope, SelectedMessageFrom, StagedToken,
+    Channel, CrossSchedSignal, CrossSchedulerActivity, MigrationOverride, OwnedMessageEnvelope,
+    SelectedMessageFrom, StagedToken,
 };
 use dreamvm_term::{OwnedTerm, Pid};
+use loom::sync::Arc;
 
 /// Construct a minimal `Pid` for test use. Loom executes no BEAM bytecode, so
 /// any syntactically-valid pid is fine.
@@ -207,5 +209,75 @@ fn r6_concurrent_drain_against_two_routers_loses_nothing() {
             "every routed signal observed exactly once (no loss, no dup); \
              observed {observed:?}"
         );
+    });
+}
+
+#[test]
+fn take_front_restore_front_races_concurrent_send_preserving_fifo() {
+    loom::model(|| {
+        let (tx, rx) = Channel::<CrossSchedSignal>::new();
+        tx.send(send_sig(100, 1));
+        let head = rx.take_front().expect("take head");
+        assert_eq!(send_payload(&head), 1);
+
+        let tx_clone = tx.clone();
+        let h = loom::thread::spawn(move || {
+            tx_clone.send(send_sig(100, 2));
+        });
+
+        rx.restore_front(head);
+        h.join().expect("producer panicked");
+
+        let drained: Vec<i64> = rx.drain().iter().map(send_payload).collect();
+        assert_eq!(
+            drained,
+            vec![1, 2],
+            "restored head must stay ahead of concurrent send"
+        );
+        assert!(rx.is_empty());
+    });
+}
+
+#[test]
+fn migration_override_and_activity_quiescence_flush_fifo() {
+    loom::model(|| {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = domain.mint_pid(1, 0).expect("local pid");
+        let ov = Arc::new(MigrationOverride::new(domain.clone()));
+        let activity = Arc::new(CrossSchedulerActivity::new(2));
+        let (tx, rx) = Channel::<CrossSchedSignal>::new();
+
+        let ov_thread = Arc::clone(&ov);
+        let act_thread = Arc::clone(&activity);
+        let pid_thread = pid.clone();
+        let tx_thread = tx.clone();
+
+        let h = loom::thread::spawn(move || {
+            tx_thread.send(send_sig(1, 10));
+            if let Ok(prep) = ov_thread.prepare_fresh_set(&pid_thread, 1) {
+                prep.publish();
+            }
+            act_thread.record(0);
+        });
+
+        let snap_before = activity.snapshot();
+        let observed_override = ov.get(&pid);
+        let drained: Vec<i64> = rx.drain().iter().map(send_payload).collect();
+        let snap_after = activity.snapshot();
+
+        h.join().expect("thread panicked");
+
+        let remaining: Vec<i64> = rx.drain().iter().map(send_payload).collect();
+        let total = [drained.as_slice(), remaining.as_slice()].concat();
+        assert_eq!(total, vec![10]);
+
+        if observed_override == Some(1) && snap_before == snap_after {
+            assert_eq!(
+                drained,
+                vec![10],
+                "no pre-migration message left behind when quiescent"
+            );
+        }
+        assert!(ov.remove(&pid));
     });
 }

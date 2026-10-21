@@ -7,12 +7,24 @@
 //! source only after the scheduler admits delivery.
 
 use std::collections::VecDeque;
+
+#[cfg(not(loom))]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(loom))]
+use std::sync::{Arc, Mutex};
+
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(loom)]
+use loom::sync::{Arc, Mutex};
+
+use std::sync::OnceLock;
 
 use dreamvm_term::Port;
 use dreamvm_trace::message::TraceTimestampSnapshot;
 use tokio::sync::Notify;
+
+pub type PortProfileReservation = PortActivityToken;
 
 /// Existing source capture callback bound by the canonical port-table owner.
 #[doc(hidden)]
@@ -145,9 +157,9 @@ pub struct PortProfileJournal {
     // Derived only from queued edges under state; reserved credits are not edges.
     pending_edges: AtomicBool,
     state: Mutex<JournalState>,
-    timestamp: OnceLock<Arc<TimestampSource>>,
-    cancel: OnceLock<Arc<dyn Fn(u64) + Send + Sync>>,
-    notify: Arc<Notify>,
+    timestamp: OnceLock<std::sync::Arc<TimestampSource>>,
+    cancel: OnceLock<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
+    notify: std::sync::Arc<Notify>,
     capacity_notify: Notify,
 }
 
@@ -156,7 +168,7 @@ impl PortProfileJournal {
 
     /// Create the sole journal for one canonical port-table owner.
     #[must_use]
-    pub fn new(notify: Arc<Notify>) -> Arc<Self> {
+    pub fn new(notify: std::sync::Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
             pending_edges: AtomicBool::new(false),
             state: Mutex::new(JournalState {
@@ -175,7 +187,7 @@ impl PortProfileJournal {
     ///
     /// # Panics
     /// Panics when an owner attempts a second binding.
-    pub fn bind_timestamp(&self, source: Arc<TimestampSource>) {
+    pub fn bind_timestamp(&self, source: std::sync::Arc<TimestampSource>) {
         assert!(
             self.timestamp.set(source).is_ok(),
             "selected port profile timestamp source is bound once"
@@ -186,7 +198,7 @@ impl PortProfileJournal {
     ///
     /// # Panics
     /// Panics when an owner attempts a second binding.
-    pub fn bind_cancel(&self, callback: Arc<dyn Fn(u64) + Send + Sync>) {
+    pub fn bind_cancel(&self, callback: std::sync::Arc<dyn Fn(u64) + Send + Sync>) {
         assert!(
             self.cancel.set(callback).is_ok(),
             "port profile cancel is bound once"
@@ -409,7 +421,7 @@ impl Drop for PortActivityToken {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use dreamvm_term::VmIdentityDomain;

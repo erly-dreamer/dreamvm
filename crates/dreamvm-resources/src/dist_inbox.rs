@@ -37,8 +37,16 @@
 //! `std::sync::Mutex` and `Arc` only. No Tokio, no `.await`.
 
 use std::collections::VecDeque;
+
+#[cfg(not(loom))]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(loom))]
 use std::sync::{Arc, Mutex};
+
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(loom)]
+use loom::sync::{Arc, Mutex};
 
 use crate::cross_sched::{OwnedMessageEnvelope, SelectedEtfExitEnvelope, SelectedEtfExitReason};
 use dreamvm_term::{Pid, Port, Ref, VmIdentityDomain};
@@ -69,7 +77,7 @@ pub enum SelectedInboundDistSpawnRequest {
         /// Arity declared by the wire MFA.
         arity: u32,
         /// Complete ETF argument-list recipe.
-        arguments: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+        arguments: std::sync::Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
         /// Bounded, OTP-validated process and relationship options.
         options: SelectedInboundDistSpawnOptions,
     },
@@ -92,7 +100,7 @@ pub struct SelectedInboundDistSpawnTrace {
     /// Original wire MFA arity, before child argument-list interpretation.
     pub arity: u32,
     /// Exact ordered options, including an improper tail when present.
-    pub options: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+    pub options: std::sync::Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
     /// Original label recipe and typed wire token fields.
     pub token: crate::SelectedEtfSeqTraceToken,
 }
@@ -168,13 +176,13 @@ struct DistInboxInner {
     queue: Mutex<VecDeque<DistEvent>>,
     /// Current queued depth for the empty fast paths.
     queued: AtomicUsize,
-    doorbell: Option<Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
+    doorbell: Option<std::sync::Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
 }
 
 impl DistInboxInner {
     fn new(
         identity_domain: VmIdentityDomain,
-        doorbell: Option<Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
+        doorbell: Option<std::sync::Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
     ) -> Self {
         Self {
             identity_domain,
@@ -960,14 +968,14 @@ impl DistInbox {
     #[must_use]
     pub fn new_waking(
         identity_domain: VmIdentityDomain,
-        doorbell: Arc<crate::scheduler_doorbell::SchedulerDoorbell>,
+        doorbell: std::sync::Arc<crate::scheduler_doorbell::SchedulerDoorbell>,
     ) -> (DistInboxSender, DistInboxReceiver) {
         Self::new_with_doorbell(identity_domain, Some(doorbell))
     }
 
     fn new_with_doorbell(
         identity_domain: VmIdentityDomain,
-        doorbell: Option<Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
+        doorbell: Option<std::sync::Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
     ) -> (DistInboxSender, DistInboxReceiver) {
         let inner: Inner = Arc::new(DistInboxInner::new(identity_domain, doorbell));
         (
@@ -1203,9 +1211,14 @@ impl DistInboxReceiver {
     pub fn depth(&self) -> usize {
         self.inner.queued.load(Ordering::Acquire)
     }
+
+    /// Drain all queued events into an existing destination buffer.
+    pub fn drain_into(&self, target: &mut Vec<DistEvent>) {
+        target.extend(self.drain());
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 

@@ -15,7 +15,15 @@
 //! polled by the scheduler.
 
 use std::cell::RefCell;
+
+#[cfg(not(loom))]
 use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[cfg(loom)]
+use loom::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
 };
@@ -104,6 +112,7 @@ impl Default for AsyncBifVmState {
     }
 }
 
+#[cfg(not(loom))]
 thread_local! {
     /// The per-VM async-BIF state installed by the Scheduler driving the
     /// current slot. `None` outside a slot (unit tests, off-slot BIF calls);
@@ -120,6 +129,13 @@ thread_local! {
     /// run-queue executing bit, but reading the pid itself does not need an
     /// `RwLock` on the scheduler thread.
     static CURRENT_SLOT_PID: RefCell<Option<Pid>> = const { RefCell::new(None) };
+}
+
+#[cfg(loom)]
+loom::thread_local! {
+    static CURRENT_VM_STATE: RefCell<Option<Arc<AsyncBifVmState>>> =
+        RefCell::new(None);
+    static CURRENT_SLOT_PID: RefCell<Option<Pid>> = RefCell::new(None);
 }
 
 /// Install `state` as the per-VM async-BIF state for the running scheduler
@@ -274,7 +290,7 @@ pub fn owning_pid_attribution() -> Option<Pid> {
     current_pid()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
