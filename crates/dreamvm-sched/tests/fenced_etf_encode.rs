@@ -119,7 +119,14 @@ fn actual_tuple_encoding_completes_at_host_step_boundaries() {
     // A tuple with scalar children takes two steps per field, plus its begin
     // and end. Arities 127 and 255 end exactly at a 256-step host boundary.
     for arity in [126, 127, 128, 254, 255, 256] {
-        let term = Term::Tuple((1..=arity).map(Term::Integer).collect());
+        let term = Term::Tuple(
+            (1..=arity)
+                .map(|value| match u8::try_from(value) {
+                    Ok(value) => Term::SmallInteger(value),
+                    Err(_) => Term::Integer(value),
+                })
+                .collect(),
+        );
         let expected = erly_etf::encode_with_prefix(&term);
         let (encoded, _) = run_fixture("encode", std::slice::from_ref(&term));
         assert_eq!(encoded, Term::Binary(expected.clone()), "arity={arity}");
