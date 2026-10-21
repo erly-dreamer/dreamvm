@@ -7,8 +7,6 @@ license.workspace = true
 description = "BEAM value storage and VM-level identity types for DREAM"
 
 [features]
-# Private retained Fragment report accounting comparison, with no facade forwarding.
-fragment-forest-totals = []
 # Isolated owning-test allocation evidence; ordinary timing stays unobserved.
 collection-lease-observation = ["dreamvm-alloc/count-allocations", "test-observability"]
 # Runs the observing allocator tests against the jemalloc origin-arena provider.

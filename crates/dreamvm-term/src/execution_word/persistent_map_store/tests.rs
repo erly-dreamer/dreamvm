@@ -9037,7 +9037,6 @@ fn assert_fragment_schedule_report_totals(workspace: &PersistentSemanticWorkspac
                     .unwrap(),
             )
         });
-    #[cfg(feature = "fragment-forest-totals")]
     assert_eq!(workspace.fragment_schedule_report_totals, reports);
     assert_eq!(
         workspace.fragment_schedule_retained_totals().unwrap(),
@@ -9123,7 +9122,7 @@ fn fragment_forest_totals_preserve_complete_distinct_and_shared_operations() {
 }
 
 #[test]
-#[ignore = "fixed complete-operation consumer for paired private feature measurement"]
+#[ignore = "fixed complete-operation receiver forest measurement"]
 fn fragment_forest_totals_fixed_work() {
     let read_count = |name: &str, default: usize, maximum: usize| {
         let count = match std::env::var(name) {
@@ -9178,7 +9177,6 @@ fn fragment_forest_totals_fixed_work() {
     );
 }
 
-#[cfg(feature = "fragment-forest-totals")]
 #[test]
 fn fragment_forest_totals_overflow_refuses_before_schedule_publication() {
     let domains = TestDomains::new();
