@@ -28,7 +28,8 @@
          persistent_literal_copy_origins/0, persistent_qualified_binary_origins/0,
          persistent_unread_release/0, persistent_unread_target/2,
          persistent_unread_bare_release/0, persistent_unread_bare_target/1,
-         persistent_unread_nested_release/0, persistent_unread_nested_target/2]).
+         persistent_unread_nested_release/0, persistent_unread_nested_target/2,
+         persistent_map_head_origins/0, persistent_map_version_release/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -1406,3 +1407,93 @@ persistent_unread_nested_remaining(Deadline) ->
         N when N>0 -> N;
         _ -> error(unread_release_timeout)
     end.
+
+
+%% Equal independently decoded heads stay distinct; repeated paths retain the
+%% same head through persistent lookup, spawn arguments and local messages.
+persistent_map_head_origins() ->
+    Key = {?MODULE, map_heads},
+    Encoded = term_to_binary(maps:from_list([{I, {I}} || I <- lists:seq(1,40)])),
+    Raw = binary_to_term(Encoded),
+    Twin = binary_to_term(Encoded),
+    Joined = maps:put(extra, {erlang:unique_integer([positive]), Raw}, Raw),
+    ok = persistent_term:put(Key, {Raw, Raw, Twin, Joined, {nested, Raw}}),
+    Value = persistent_term:get(Key),
+    Parent = self(),
+    {Pid, Monitor} = spawn_monitor(fun() ->
+        receive {map_heads, Received} ->
+            Lookup = persistent_term:get(Key),
+            {A, Alias, B, Updated, {nested, Nested}} = Lookup,
+            Snapshot = persistent_term:get(),
+            {_, SnapshotValue} = lists:keyfind(Key, 1, Snapshot),
+            Parent ! {map_heads_report, self(),
+                {erts_debug:same(Value, Received),
+                 erts_debug:same(Received, Lookup),
+                 erts_debug:same(Lookup, SnapshotValue),
+                 erts_debug:same(A, Alias), erts_debug:same(A, B),
+                 erts_debug:same(A, Updated), erts_debug:same(A, Nested),
+                 erts_debug:same(A, element(2, maps:get(extra, Updated))),
+                 A =:= B andalso map_size(A) =:= 40 andalso
+                     map_size(Updated) =:= 41 andalso maps:get(17, Updated) =:= {17}}}
+        after 5000 -> error(map_heads_receive_timeout) end
+    end),
+    Pid ! {map_heads, Value},
+    Result = receive {map_heads_report, Pid, Report} -> Report
+    after 5000 -> error(map_heads_report_timeout) end,
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+    after 5000 -> error(map_heads_down_timeout) end,
+    true = persistent_term:erase(Key),
+    Result.
+
+%% Direct literal roots and resident map versions retain one shared payload
+%% when erase copies the retired area. Inspect the actual receiver's values.
+persistent_map_version_release() ->
+    Key = {?MODULE, map_versions},
+    OtherKey = {?MODULE, map_versions_other},
+    Leaf = {erlang:unique_integer([positive]), binary:copy(<<73>>, 1024)},
+    Map = maps:from_list([{I, Leaf} || I <- lists:seq(1,40)]),
+    ok = persistent_term:put(Key, Map),
+    ok = persistent_term:put(OtherKey, {unrelated, Leaf}),
+    Parent = self(),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    {Pid, Monitor} = spawn_opt(fun() ->
+        Original = persistent_term:get(Key),
+        Again = persistent_term:get(Key),
+        First = maps:put(1, first_version, Original),
+        Second = maps:put(2, second_version, First),
+        Other = persistent_term:get(OtherKey),
+        Module = persistent_unread_literal(),
+        Before = persistent_map_version_identity(Original, Again, First, Second),
+        Parent ! {map_versions_ready, self(), Before},
+        receive inspect ->
+            After = persistent_map_version_identity(Original, Again, First, Second),
+            Parent ! {map_versions_report, self(),
+                {After, erts_debug:same(Other, persistent_term:get(OtherKey)),
+                 erts_debug:same(Module, persistent_unread_literal()),
+                 maps:get(1, First) =:= first_version andalso
+                 maps:get(2, Second) =:= second_version andalso
+                 map_size(Original) =:= 40 andalso
+                 byte_size(element(2, maps:get(17, Second))) =:= 1024}},
+            receive stop -> {Original, Again, First, Second, Other, Module} end
+        after 5000 -> error(map_versions_inspect_timeout) end
+    end, [monitor, {min_heap_size, 10000}]),
+    Before = receive {map_versions_ready, Pid, Flags} -> Flags
+    after persistent_release_remaining(Deadline) -> error(map_versions_ready_timeout) end,
+    true = persistent_term:erase(Key),
+    _ = persistent_release_wait(Pid, Deadline),
+    Pid ! inspect,
+    After = receive {map_versions_report, Pid, Report} -> Report
+    after persistent_release_remaining(Deadline) -> error(map_versions_report_timeout) end,
+    Pid ! stop,
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+    after persistent_release_remaining(Deadline) -> error(map_versions_down_timeout) end,
+    true = persistent_term:erase(OtherKey),
+    {Before, After}.
+
+persistent_map_version_identity(Original, Again, First, Second) ->
+    Leaf = maps:get(17, Original),
+    {erts_debug:same(Original, Again),
+     erts_debug:same(Original, First), erts_debug:same(First, Second),
+     erts_debug:same(Leaf, maps:get(18, Original)),
+     erts_debug:same(Leaf, maps:get(17, First)),
+     erts_debug:same(Leaf, maps:get(17, Second))}.
