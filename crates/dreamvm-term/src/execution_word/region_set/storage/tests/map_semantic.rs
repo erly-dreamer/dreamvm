@@ -7232,7 +7232,16 @@ fn measure_fragment_head_memo_resources() {
         .ok()
         .map(|value| value.parse::<usize>().unwrap())
         .unwrap_or(1024);
-    let run = || run_fragment_head_memo_case(heads, false, true, 1, false).0;
+    let bindings = std::env::var("DREAMVM_HEAD_MEMO_BINDINGS")
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    let run = || {
+        if bindings {
+            run_fragment_head_memo_bindings(heads, 1)
+        } else {
+            run_fragment_head_memo_case(heads, false, true, 1, false).0
+        }
+    };
     head_memo_resources::start(None);
     let calls_before = dreamvm_alloc::thread_allocations();
     let count_digest = run();
@@ -7253,7 +7262,7 @@ fn measure_fragment_head_memo_resources() {
     assert!(bytes.post_insert_high_water_bytes > 0);
     assert_eq!(bytes.post_drop_live_bytes, 0);
     println!(
-        "heads={heads} whole_graph_allocation_calls={whole_graph_calls} memo_allocation_calls={} post_insert_high_water_requested_bytes={} last_pre_drop_live_requested_bytes={} post_drop_live_requested_bytes={} completed_memos={} digest={bytes_digest}",
+        "heads={heads} bindings={bindings} whole_graph_allocation_calls={whole_graph_calls} memo_allocation_calls={} post_insert_high_water_requested_bytes={} last_pre_drop_live_requested_bytes={} post_drop_live_requested_bytes={} completed_memos={} digest={bytes_digest}",
         counts.allocation_calls,
         bytes.post_insert_high_water_bytes,
         bytes.pre_drop_live_bytes,

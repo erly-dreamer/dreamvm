@@ -735,7 +735,8 @@ pub(super) mod head_memo_resources {
             if let Some((accounting, evidence)) = state.borrow_mut().as_mut() {
                 evidence.allocation_calls += calls;
                 if let Some(accounting) = accounting {
-                    evidence.post_insert_high_water_bytes = evidence.post_insert_high_water_bytes
+                    evidence.post_insert_high_water_bytes = evidence
+                        .post_insert_high_water_bytes
                         .max(other_bytes(accounting));
                 }
             }
