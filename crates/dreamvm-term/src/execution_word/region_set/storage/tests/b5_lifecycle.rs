@@ -599,6 +599,10 @@ fn direct_term_builder_normalizes_bigint_into_one_cold_descriptor() {
         TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
     )
     .unwrap();
+    let original_limbs = match &plan.nodes[0] {
+        TermBuildNode::BigInt { limbs, .. } => limbs.as_ptr(),
+        _ => panic!("the normalized integer retains its magnitude"),
+    };
     let before = owner_projection_state(&owner);
     let plan = match owner.try_install_prepared_term_tail_build(
         &domain.lease,
@@ -638,6 +642,7 @@ fn direct_term_builder_normalizes_bigint_into_one_cold_descriptor() {
         ResidentDescriptorView::BigInt(descriptor) => {
             assert_eq!(descriptor.sign, ResidentBigIntSign::Negative);
             assert_eq!(descriptor.limbs.as_ref(), expected_limbs.as_slice());
+            assert_eq!(descriptor.limbs.as_ptr(), original_limbs);
         }
         _ => panic!("a built arbitrary-precision integer owns one bigint descriptor"),
     }
@@ -702,6 +707,105 @@ fn direct_term_builder_normalizes_bigint_into_one_cold_descriptor() {
         _ => panic!("the fitting tail publishes its exact bigint descriptor"),
     }
     owner.close();
+}
+
+#[test]
+fn fitting_bigint_limbs_survive_late_refusal_and_move_with_mixed_payloads() {
+    let domain = Domain::new();
+    let (resource, closes, resource_drops) = resource_fixture(None);
+    let (payload, _, magic_drops) = tracked_magic_payload(None);
+    let identity = domain.vm.mint_ref_words(&[109, 113, 127]).unwrap();
+    let value = -((NumBigInt::from(1_u8) << 262143_u32) + NumBigInt::from(71_u8));
+    let expected = value.clone();
+    let mut plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let integer = builder.bigint(value)?;
+        let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x53; 1024]))?;
+        let resource = builder.resource(resource)?;
+        let magic = builder.magic_reference(identity, payload)?;
+        let result = builder.tuple(&[integer, integer, binary, resource, magic])?;
+        builder.select_result(result)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let original_limbs = match &plan.nodes[0] {
+        TermBuildNode::BigInt { limbs, .. } => limbs.as_ptr(),
+        _ => panic!("the first prepared node is the large integer"),
+    };
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(0, 128, DirectStartShape::Cons),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 8,
+        },
+    )
+    .unwrap();
+    let before = owner_projection_state(&owner);
+    assert!(matches!(
+        owner.try_install_prepared_term_tail(
+            &domain.lease,
+            &[],
+            &mut plan,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: usize::MAX,
+                old_binary_words: 0
+            },
+        ),
+        Err(RegionSetTermBuildRejection::Capacity)
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+    match &plan.nodes[0] {
+        TermBuildNode::BigInt { sign, limbs } => {
+            assert_eq!(*sign, ResidentBigIntSign::Negative);
+            assert_eq!(limbs.as_ptr(), original_limbs);
+            assert_eq!(
+                limbs.as_ref(),
+                expected.iter_u64_digits().collect::<Vec<_>>()
+            );
+        }
+        _ => panic!("refusal retains the complete original integer"),
+    }
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
+    let commit = owner
+        .try_install_prepared_term_tail(
+            &domain.lease,
+            &[],
+            &mut plan,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .expect("the same mixed plan fits after corrected accounting");
+    let mut first = ExecutionWord::nil();
+    let mut alias = ExecutionWord::nil();
+    owner
+        .project_owner_tuple_element_into(commit.exported_root, 0, &mut first)
+        .unwrap();
+    owner
+        .project_owner_tuple_element_into(commit.exported_root, 1, &mut alias)
+        .unwrap();
+    assert_eq!(first, alias);
+    owner
+        .with_owner_term_ref(first, |term| assert_exact_integer(term, expected))
+        .unwrap();
+    let reference = owner.descriptor_reference(NonZeroU32::MIN).unwrap();
+    match owner.project_descriptor(reference).unwrap() {
+        ResidentDescriptorView::BigInt(integer) => {
+            assert_eq!(integer.limbs.as_ptr(), original_limbs)
+        }
+        _ => panic!("the published integer keeps its normalized magnitude owner"),
+    }
+    drop(plan);
+    owner.close();
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
 }
 
 #[test]

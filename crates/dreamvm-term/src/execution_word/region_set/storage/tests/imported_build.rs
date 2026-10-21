@@ -2567,10 +2567,17 @@ fn recoverable_fused_payload_families_retry_with_aliases_and_retire() {
         let (resource, closes, resource_drops) = resource_fixture(None);
         let (payload, _, magic_drops) = tracked_magic_payload(None);
         let identity = domain.vm.mint_ref_words(&[101, 103, 107]).unwrap();
+        let expected_integer = (NumBigInt::from(1_u8) << 131071_u32) + NumBigInt::from(137_u8);
+        let expected_integer = if families.is_multiple_of(2) {
+            expected_integer
+        } else {
+            -expected_integer
+        };
         let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
             let first = builder.existing(roots.get(0).unwrap())?;
             let second = builder.existing(roots.get(1).unwrap())?;
-            let mut fields = vec![first, second];
+            let integer = builder.bigint(expected_integer.clone())?;
+            let mut fields = vec![first, second, integer, integer];
             if families & 1 != 0 {
                 fields.push(builder.binary(OwnedBinaryBytes::from_vec(vec![0x71; 1024]))?);
             }
@@ -2625,7 +2632,7 @@ fn recoverable_fused_payload_families_retry_with_aliases_and_retire() {
                 RegionSetFragmentInstallVHeapBase::default(),
             )
             .unwrap();
-        let mut fields = vec![ExecutionWord::nil(); 2 + families.count_ones() as usize];
+        let mut fields = vec![ExecutionWord::nil(); 4 + families.count_ones() as usize];
         for (index, field) in fields.iter_mut().enumerate() {
             assert!(
                 owner
@@ -2641,7 +2648,13 @@ fn recoverable_fused_payload_families_retry_with_aliases_and_retire() {
                 .unwrap()
         );
         assert_eq!(scalar, ExecutionWord::small(83).unwrap());
-        let mut index = 2;
+        assert_eq!(fields[2], fields[3]);
+        owner
+            .with_owner_term_ref(fields[2], |term| {
+                assert_exact_integer(term, expected_integer)
+            })
+            .unwrap();
+        let mut index = 4;
         if families & 1 != 0 {
             owner
                 .with_owner_term_ref(fields[index], |term| {

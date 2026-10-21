@@ -9339,6 +9339,7 @@ fn test_lifecycle() -> TestLifecycleSnapshot {
 
 // Move-only preparation carriers dispatched by the same checked tail writer.
 enum PreparedTermBuildTailRecord {
+    PendingBigInt { node_index: usize },
     Resident(ColdRecord),
     Hamt(HamtDescriptor),
 }
@@ -11582,6 +11583,9 @@ impl RegionSetOwner {
                 match record.expect("every prepared tail record is filled before publication") {
                     PreparedTermBuildTailRecord::Resident(record) => record,
                     PreparedTermBuildTailRecord::Hamt(record) => ColdRecord::Hamt(record),
+                    PreparedTermBuildTailRecord::PendingBigInt { .. } => {
+                        unreachable!("pending bigint limbs move before tail publication")
+                    }
                 };
             write_resident_descriptor_record_at(core, plan, record)
                 .expect("the prepared record retains its checked slot and kind");
@@ -12578,24 +12582,15 @@ impl RegionSetOwner {
                         &mut work,
                     )?;
                 }
-                TermBuildNode::BigInt { sign, limbs } => {
+                TermBuildNode::BigInt { .. } => {
                     let destination_index =
                         cold_descriptor_destination(placement, source.descriptor.cold_len)?;
-                    let mut copied_limbs = Vec::new();
-                    copied_limbs
-                        .try_reserve_exact(limbs.len())
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    if !has_exact_capacity(&copied_limbs, limbs.len()) {
-                        return Err(RegionSetTermBuildRejection::Allocation);
-                    }
-                    copied_limbs.extend_from_slice(limbs);
+                    let TermBuildNode::BigInt { sign, limbs } = &mut plan.nodes[node_index] else {
+                        unreachable!("the selected node retains its bigint family");
+                    };
                     let record = ResidentDescriptorInput::BigInt(
-                        ResidentBigIntDescriptor::new(
-                            *sign,
-                            finish_exact_box(copied_limbs, limbs.len())
-                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-                        )
-                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                        ResidentBigIntDescriptor::new(*sign, core::mem::take(limbs))
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                     );
                     install_initial_term_build_descriptor(
                         &mut draft,
@@ -17204,24 +17199,15 @@ fn initialize_term_build_nodes(
                     work,
                 )?;
             }
-            TermBuildNode::BigInt { sign, limbs } => {
+            TermBuildNode::BigInt { .. } => {
                 let destination_index =
                     cold_descriptor_destination(placement, first_descriptor_index)?;
-                let mut copied_limbs = Vec::new();
-                copied_limbs
-                    .try_reserve_exact(limbs.len())
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                if !has_exact_capacity(&copied_limbs, limbs.len()) {
-                    return Err(RegionSetTermBuildRejection::Allocation);
-                }
-                copied_limbs.extend_from_slice(limbs);
+                let TermBuildNode::BigInt { sign, limbs } = &mut plan.nodes[node_index] else {
+                    unreachable!("the selected node retains its bigint family");
+                };
                 let record = ResidentDescriptorInput::BigInt(
-                    ResidentBigIntDescriptor::new(
-                        *sign,
-                        finish_exact_box(copied_limbs, limbs.len())
-                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-                    )
-                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    ResidentBigIntDescriptor::new(*sign, core::mem::take(limbs))
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                 );
                 install_initial_term_build_descriptor(draft, destination_index, record, faults)?;
             }

@@ -1022,6 +1022,21 @@ impl RegionSetOwner {
             exported_root,
             replacement_young_binary_words,
         } = stage;
+        // Pending magnitudes remain in the plan through all fallible staging.
+        // Their normalized shape and destination slots are already checked.
+        for (_, record, _) in &mut records {
+            if let Some(PreparedTermBuildTailRecord::PendingBigInt { node_index }) = record {
+                let TermBuildNode::BigInt { sign, limbs } = &mut plan.nodes[*node_index] else {
+                    unreachable!("a pending bigint retains its sealed node kind");
+                };
+                *record = Some(PreparedTermBuildTailRecord::Resident(ColdRecord::BigInt(
+                    ResidentBigIntDescriptor {
+                        sign: *sign,
+                        limbs: core::mem::take(limbs),
+                    },
+                )));
+            }
+        }
         // Each hole was checked against one distinct Magic node and its exact
         // ordinal above. All allocations, projections and arithmetic are done.
         // This move-only fill and the audited commit cannot refuse or replay.
@@ -1258,28 +1273,16 @@ impl RegionSetOwner {
                             .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                     ))
                 }
-                TermBuildNode::BigInt { sign, limbs } => {
+                TermBuildNode::BigInt { limbs, .. } => {
                     if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
                         if ordinal == records.len())
                     {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
-                    let mut copied_limbs = Vec::new();
-                    copied_limbs
-                        .try_reserve_exact(limbs.len())
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    if !has_exact_capacity(&copied_limbs, limbs.len()) {
-                        return Err(RegionSetTermBuildRejection::Allocation);
+                    if !matches!(limbs.last(), Some(limb) if *limb != 0) {
+                        return Err(RegionSetTermBuildRejection::Capacity);
                     }
-                    copied_limbs.extend_from_slice(limbs);
-                    Some(ResidentDescriptorInput::BigInt(
-                        ResidentBigIntDescriptor::new(
-                            *sign,
-                            finish_exact_box(copied_limbs, limbs.len())
-                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-                        )
-                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                    ))
+                    None
                 }
                 TermBuildNode::BinaryView {
                     expected,
@@ -1734,6 +1737,9 @@ impl RegionSetOwner {
             };
             let kind = match &record {
                 Some(record) => Some(record.kind()),
+                None if matches!(node, TermBuildNode::BigInt { .. }) => {
+                    Some(DescriptorRecordKind::ResidentBigInt)
+                }
                 None if matches!(node, TermBuildNode::MagicRef { .. }) => {
                     Some(DescriptorRecordKind::ResidentMagicRef)
                 }
@@ -1752,17 +1758,23 @@ impl RegionSetOwner {
                 };
                 records.push((
                     typed_plan,
-                    Some(PreparedTermBuildTailRecord::Resident(match record {
-                        Some(record) => ColdRecord::prepare(record, source.core.cold.allocator())
-                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-                        None => ColdRecord::MagicRef(
-                            ControlBox::try_new_in(
-                                ContainedMagicRefDescriptor(None),
-                                source.core.cold.allocator().clone(),
-                            )
-                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-                        ),
-                    })),
+                    Some(if matches!(node, TermBuildNode::BigInt { .. }) {
+                        PreparedTermBuildTailRecord::PendingBigInt { node_index }
+                    } else {
+                        PreparedTermBuildTailRecord::Resident(match record {
+                            Some(record) => {
+                                ColdRecord::prepare(record, source.core.cold.allocator())
+                                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?
+                            }
+                            None => ColdRecord::MagicRef(
+                                ControlBox::try_new_in(
+                                    ContainedMagicRefDescriptor(None),
+                                    source.core.cold.allocator().clone(),
+                                )
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                            ),
+                        })
+                    }),
                     slot,
                 ));
             }

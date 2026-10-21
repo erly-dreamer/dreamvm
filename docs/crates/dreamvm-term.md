@@ -502,8 +502,12 @@ ordinary complete-root growth path; fitting results preserve all prior roots
 and their owner allocation.
 
 Fitting sealed term tails admit normalized BigInt nodes through the existing
-typed cold descriptor writer. Exact limb storage, cold slots, record extents,
-placements and output words prepare before the single vacant-tail publication.
+typed cold descriptor writer. Cold slots, record extents, normalized magnitude
+validation, placements and output words prepare before the single vacant-tail
+publication. Pending record slots name the original plan node until every
+fallible preflight succeeds, then move its exact limb Box into the cold record.
+Ordinary moving and fused-import writers likewise consume the original limb
+Box at their existing typed write boundaries.
 Capacity misses retain the original prepared plan for complete moving-root
 installation. Existing roots and publication identity stay unchanged on a fit.
 
