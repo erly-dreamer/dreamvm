@@ -582,7 +582,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "map_snapshot_perf",
     "map_compare",
     // Exact printer receipts and complete diagnostic byte output with nested
-    // Hybrid keys; sort_receipt/0 keeps output short while comparison yields.
+    // Hybrid keys; sort_receipt/0 keeps output short during deep key comparison.
     "term_printer_private_work",
     // Public prim_tty init/reinit PTY mode differential with compound options.
     "dream_prim_tty_init_probe",
