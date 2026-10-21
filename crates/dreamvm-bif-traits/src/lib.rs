@@ -274,21 +274,6 @@ pub enum TraceMatchSpecTarget {
 #[doc(hidden)]
 pub type TraceCodeBarrier = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-/// Per-pool reduction-scaling knobs shared with `dreamvm-interp`.
-pub trait SchedulingPolicy: Send + Sync + 'static {
-    /// Cost multiplier numerator (pool-scaled per BIF cost).
-    const COST_MULTIPLIER_NUMERATOR: u32;
-    /// Cost multiplier denominator. Conventionally greater than zero. Runtime
-    /// scaling divides with `checked_div(..).unwrap_or(0)`, so a zero
-    /// denominator yields cost 0 rather than panicking.
-    ///
-    /// To express a "free BIF" pool (no reduction charges), set
-    /// [`COST_MULTIPLIER_NUMERATOR`](Self::COST_MULTIPLIER_NUMERATOR) to `0`;
-    /// the saturating multiplication then produces zero regardless of the
-    /// denominator, so no division is needed.
-    const COST_MULTIPLIER_DENOMINATOR: u32;
-}
-
 mod trace_admission;
 #[doc(hidden)]
 pub use trace_admission::{

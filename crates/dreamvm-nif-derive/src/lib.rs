@@ -1928,7 +1928,34 @@ impl syn::parse::Parse for BeamModule {
         syn::braced!(content in input);
         let mut fns = Vec::new();
         while !content.is_empty() {
-            fns.push(content.parse::<ForeignItemFn>()?);
+            let ahead = content.fork();
+            let _ = ahead.call(syn::Attribute::parse_outer);
+            let _ = ahead.parse::<Visibility>();
+            if !ahead.peek(Token![fn])
+                && !ahead.peek(Token![async])
+                && let Ok(item) = content.parse::<syn::Item>()
+            {
+                return Err(syn::Error::new_spanned(
+                    item,
+                    "`#[beam_module]` blocks may only contain `#[import] fn ...;` declarations; move shared types, constants, and `use` items to the enclosing module (they are in scope automatically via `use super::*;`)",
+                ));
+            }
+            let attrs = content.call(syn::Attribute::parse_outer)?;
+            let vis: Visibility = content.parse()?;
+            let sig: syn::Signature = content.parse()?;
+            if content.peek(syn::token::Brace) {
+                return Err(syn::Error::new_spanned(
+                    &sig.ident,
+                    "`#[beam_module]` imports are body-less declarations (`#[import] fn name(...) -> Ret;`); remove the function body",
+                ));
+            }
+            let semi_token: Token![;] = content.parse()?;
+            fns.push(ForeignItemFn {
+                attrs,
+                vis,
+                sig,
+                semi_token,
+            });
         }
         Ok(BeamModule {
             attrs,
@@ -2492,6 +2519,78 @@ mod tests {
         assert_eq!(
             inferred_wire_name(&Ident::new_raw("type", Span::call_site())),
             "type"
+        );
+    }
+
+    #[test]
+    fn beam_module_rejects_non_import_items() {
+        use super::BeamModule;
+        use quote::quote;
+
+        let cases = [
+            quote! { struct Shared { id: i64 } },
+            quote! { type Alias = i64; },
+            quote! { const LIMIT: usize = 10; },
+            quote! { use std::time::Duration; },
+        ];
+        for item in cases {
+            let err = syn::parse2::<BeamModule>(quote! {
+                mod test_mod {
+                    #item
+                }
+            })
+            .err()
+            .expect("non-import items must be rejected");
+            assert!(
+                err.to_string().contains(
+                    "`#[beam_module]` blocks may only contain `#[import] fn ...;` declarations"
+                ),
+                "expected declaration rejection, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn beam_module_rejects_function_with_body() {
+        use super::BeamModule;
+        use quote::quote;
+
+        let err = syn::parse2::<BeamModule>(quote! {
+            mod test_mod {
+                #[import]
+                fn compute(x: i64) -> i64 {
+                    x
+                }
+            }
+        })
+        .err()
+        .expect("function with body must be rejected");
+        assert!(
+            err.to_string()
+                .contains("`#[beam_module]` imports are body-less declarations"),
+            "expected body-less rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn beam_module_allows_bodyless_async_to_reach_check_import_signature() {
+        use super::{BeamModule, check_import_signature};
+        use quote::quote;
+
+        let parsed = syn::parse2::<BeamModule>(quote! {
+            mod test_mod {
+                #[import]
+                async fn compute(x: i64) -> i64;
+            }
+        })
+        .expect("body-less async fn parses in BeamModule");
+        assert_eq!(parsed.fns.len(), 1);
+        let err = check_import_signature(&parsed.fns[0])
+            .expect_err("check_import_signature must reject async declarations");
+        assert!(
+            err.to_string()
+                .contains("import declarations cannot be `async`"),
+            "expected async rejection, got: {err}"
         );
     }
 }
