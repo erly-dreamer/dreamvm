@@ -4044,6 +4044,10 @@ fn push_frame(
 impl ExecutionWordProof {
     /// Append an actual native instance and its definition/order graph for
     /// ownership and malformed-storage unit controls.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "fixture inputs mirror the actual native definition and destination graph"
+    )]
     pub(in crate::execution_word) fn append_native_record_fixture(
         &self,
         segment: SegmentId,

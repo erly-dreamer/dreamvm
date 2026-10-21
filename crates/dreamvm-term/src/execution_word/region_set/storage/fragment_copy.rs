@@ -2314,16 +2314,13 @@ impl FragmentCopyPlan {
                     PreparedFragmentDescriptor::Resident(
                         ResidentDescriptorInput::NativeRecord(record),
                     ) => {
-                        for (count, element) in
-                            [(record.children.slots.len(), size_of::<ExecutionWord>())]
-                        {
-                            owned_payload_bytes = owned_payload_bytes
-                                .checked_add(planning_payload_bytes(count, element)?)
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                            owned_allocations = owned_allocations
-                                .checked_add(planning_allocation(count))
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        }
+                        let count = record.children.slots.len();
+                        owned_payload_bytes = owned_payload_bytes
+                            .checked_add(planning_payload_bytes(count, size_of::<ExecutionWord>())?)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        owned_allocations = owned_allocations
+                            .checked_add(planning_allocation(count))
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
                     }
                     PreparedFragmentDescriptor::Resident(
                         ResidentDescriptorInput::Float(_)
