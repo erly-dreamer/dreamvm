@@ -610,13 +610,15 @@ pub fn bif_erts_internal_binary_to_integer_selected<'call>(
 /// The preloaded Erlang `term_to_string/1` wrapper supplies `undefined`.
 ///
 /// OTP source: `erts_internal_term_to_string_2` in `bif.c` and the `%T`
-/// renderer in `erl_printf_term.c`.
+/// renderer in `erl_printf_term.c`. The ordinary call pays its entry; rooted
+/// rendering, map ordering, and result-charlist construction add no public
+/// reduction charge.
 
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "term_to_string",
     arity = 2,
-    cost = 2,
+    cost = 1,
     charge_owner = "continuation"
 )]
 pub fn bif_erts_internal_term_to_string_selected<'call>(

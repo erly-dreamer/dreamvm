@@ -3087,6 +3087,10 @@ punctuation does not consume precision. Exhaustion appends `"... "` and can
 leave delimiters open. Native DREAM resources use the additive stable
 `#Resource<type>` spelling; NIF resources remain MagicRefs. The raw callbacks,
 Unicode-codepoint helper, and approximate character-cap tests are removed.
+Pinned OTP's printer BIF bodies do not bump reductions for formatting. The
+ordinary call entry is their only public charge, including invalid precision;
+rooted map snapshot, exact-key sort, result chunks, and the display host effect
+retain bounded physical progress without billing that private work.
 Map associations are VM-local physical diagnostics. Small-map observations
 sort atom keys by raw runtime index, using the selected exact comparator for
 other keys. Large maps retain the sole Store's physical association order.

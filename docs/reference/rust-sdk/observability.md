@@ -41,6 +41,11 @@ key can therefore take more runtime slices while the operation's authored
 reduction cost stays the same. Other yielding BIF semantic paths retain
 their current accounting.
 
+`erts_internal:term_to_string/2` and `erlang:display/1` each pay their
+ordinary call entry. Their bounded diagnostic rendering, map-key ordering,
+and output construction do not add reductions. They can still yield while
+working on a large term.
+
 The equality operators `==`, `/=`, `=:=`, and `=/=` add no reductions for
 traversing compound values. Their guards also add no traversal charge.
 Ordinary call and return charges still apply, so comparing wider equal

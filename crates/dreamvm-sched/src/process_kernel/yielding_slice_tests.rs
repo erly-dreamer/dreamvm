@@ -366,3 +366,118 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
         .join()
         .unwrap();
 }
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn real_printer_sort_slices_keep_one_public_entry_receipt() {
+    use erly_etf::Term;
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+            let mut bifs = dreamvm_bif_erlang::BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+            let mut fixture = None;
+            for name in [
+                "otp/erlang",
+                "otp/erts_internal",
+                "otp/lists",
+                "term_printer_private_work",
+            ] {
+                let parsed =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+                let lowered =
+                    dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+                let module = scheduler.activate_portable_module(Arc::new(lowered)).unwrap();
+                if name == "term_printer_private_work" {
+                    fixture = Some(module);
+                }
+            }
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    scheduler.atom_table().intern("sort_receipt").unwrap(),
+                    &[],
+                )
+                .unwrap();
+            let caller = scheduler.spawn_activated_module(
+                fixture.unwrap(),
+                entry,
+                SpawnOpts {
+                    min_heap_size: Some(1_000_000),
+                    ..SpawnOpts::default()
+                },
+            );
+            scheduler.test_surrender_slot_per_yielded_slice(true);
+            let mut printer_slices = 0;
+            let mut public_at_first_slice = None;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let result = loop {
+                assert!(Instant::now() < deadline, "printer sort receipt deadline");
+                let step = scheduler.run_one();
+                if matches!(&step, crate::RunResult::Yielded(pid) if pid == &caller) {
+                    let at_printer = scheduler
+                        .kernel
+                        .with_beam_task(&caller, |task| {
+                            task.interp
+                                .resident_yielding_bif_origin()
+                                .and_then(|(bif, _)| {
+                                    task.interp.bif_table.as_deref()?.entry_view(bif)
+                                })
+                                .is_some_and(|entry| {
+                                    entry.module == "erts_internal"
+                                        && entry.function == "term_to_string"
+                                })
+                        })
+                        .unwrap_or(false);
+                    if at_printer {
+                        // The fixture has only two associations and a short
+                        // result. Repeated slices inside this retained BIF
+                        // come from the deep exact-key sort, not setup or
+                        // result-charlist chunking.
+                        printer_slices += 1;
+                        let public = scheduler
+                            .test_with_resident(&caller, |process| process.reductions)
+                            .expect("yielded printer caller remains resident");
+                        if let Some(first) = public_at_first_slice {
+                            assert_eq!(public, first, "private sort work is not public");
+                        } else {
+                            public_at_first_slice = Some(public);
+                        }
+                    }
+                }
+                match step {
+                    crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value)
+                        if pid == caller =>
+                    {
+                        break dreamvm_etf::owned_to_etf(value).unwrap();
+                    }
+                    crate::RunResult::Exception(pid, failure) => {
+                        panic!("printer fixture {pid:?}: {failure:?}")
+                    }
+                    crate::RunResult::Drained => scheduler.park_for_io_public(1),
+                    _ => {}
+                }
+            };
+            scheduler.test_surrender_slot_per_yielded_slice(false);
+            assert!(printer_slices >= 2, "deep sort must resume inside the printer BIF");
+            assert!(
+                matches!(
+                    result,
+                    Term::Tuple(ref receipt)
+                        if receipt.len() == 3
+                            && receipt[0] == Term::SmallInteger(1)
+                            && receipt[1] == Term::Atom(erly_symbols::Atom::known("true"))
+                ),
+                "pinned OTP prints with one entry receipt and no collection: {result:?}"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

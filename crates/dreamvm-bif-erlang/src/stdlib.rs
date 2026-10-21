@@ -8340,7 +8340,8 @@ pub fn bif_binary_to_list_3_selected<'call>(
 /// publication can retry without repeating the write.
 ///
 /// OTP source: `bif.c::display_1` calls `erts_printf("%.*T\n", INT_MAX, Term)`
-/// without inspecting its result, then returns `true`.
+/// without inspecting its result, then returns `true`. Printing and the host
+/// write add no public reductions beyond the ordinary call entry.
 
 #[dreamvm_bif_macro::bif(
     module = "erlang",

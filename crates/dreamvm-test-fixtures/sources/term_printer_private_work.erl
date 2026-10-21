@@ -1,7 +1,7 @@
 %% Exact public-reduction oracle for ERTS diagnostic printing.
 %% All measured calls use the same compiled indirect apply in probe/3.
 -module(term_printer_private_work).
--export([oracle/0, probe/3]).
+-export([oracle/0, printer_strings/0, sort_receipt/0, probe/3]).
 
 oracle() ->
     Shallow = printer_map(1),
@@ -14,6 +14,23 @@ oracle() ->
      worker(bad_precision, erts_internal, term_to_string, [Deep, 1]),
      worker(shallow_display, erlang, display, [Shallow]),
      worker(deep_display, erlang, display, [Deep])].
+
+%% Return complete byte charlists with stable diagnostic order. Hybrid map
+%% association order is VM-local and belongs only in the receipt workload.
+printer_strings() ->
+    Stable = {alpha, #{1 => one, 2 => two}, [65, 66], <<0, 1, 255>>},
+    Long = lists:duplicate(300, $x),
+    {erts_internal:term_to_string(Stable, undefined),
+     erts_internal:term_to_string(Long, undefined)}.
+
+%% Two associations fit one snapshot slice. The 4096-level common key prefix
+%% forces a retained exact-order comparison; precision keeps the result short.
+sort_receipt() ->
+    Hybrid = hybrid(),
+    Left = deep_key(4096, {Hybrid, alpha}),
+    Right = deep_key(4096, {Hybrid, beta}),
+    probe(erts_internal, term_to_string,
+          [#{Left => left, Right => right}, 2]).
 
 worker(Label, Module, Function, Args) ->
     Parent = self(),
@@ -42,12 +59,15 @@ summarize({ok, Value}) when is_list(Value) ->
 summarize(Result) -> Result.
 
 printer_map(Depth) ->
-    Hybrid = lists:foldl(fun(N, Acc) -> Acc#{N => N} end,
-                         #{}, lists:seq(1, 40)),
+    Hybrid = hybrid(),
     Left = deep_key(Depth, {Hybrid, alpha}),
     Right = deep_key(Depth, {Hybrid, beta}),
     maps:from_list([{Left, left}, {Right, right} |
                     [{N, N} || N <- lists:seq(1, 30)]]).
+
+hybrid() ->
+    lists:foldl(fun(N, Acc) -> Acc#{N => N} end,
+                #{}, lists:seq(1, 40)).
 
 deep_key(0, Leaf) -> Leaf;
 deep_key(N, Leaf) -> {deep_key(N - 1, Leaf), N}.

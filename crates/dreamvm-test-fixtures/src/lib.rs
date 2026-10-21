@@ -581,6 +581,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "map_large_iteration",
     "map_snapshot_perf",
     "map_compare",
+    // Exact printer receipts and complete diagnostic byte output with nested
+    // Hybrid keys; sort_receipt/0 keeps output short while comparison yields.
+    "term_printer_private_work",
     // Map enumeration over a map whose keys are 2-tuples
     // (the Phoenix.Tracker.State.replicas shape) must yield {Key, Value}
     // association data via every path -- maps:fold/3, next/1, to_list/1, and the

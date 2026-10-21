@@ -208,7 +208,6 @@ impl YieldingBifSeed for PrinterSeed {
             remaining: None,
             accumulator: *accumulator,
             system_limit: false,
-            slice_reductions: 0,
             destination: self.destination,
         }))
     }
@@ -314,7 +313,6 @@ struct Printer {
     remaining: Option<usize>,
     accumulator: YieldingRootId,
     system_limit: bool,
-    slice_reductions: u32,
     destination: PrinterDestination,
 }
 
@@ -871,12 +869,7 @@ impl Printer {
                         map.snapshot.expect("the snapshot was opened"),
                         cursor,
                     )? {
-                        YieldingMapSnapshotStep::Pending { reductions } => {
-                            self.slice_reductions = self
-                                .slice_reductions
-                                .saturating_add(u32::try_from(reductions).unwrap_or(u32::MAX));
-                            return Ok(false);
-                        }
+                        YieldingMapSnapshotStep::Pending { .. } => return Ok(false),
                         YieldingMapSnapshotStep::Advanced { has_more: true } => return Ok(false),
                         YieldingMapSnapshotStep::End
                         | YieldingMapSnapshotStep::Advanced { has_more: false } => {}
@@ -962,19 +955,11 @@ impl Printer {
                             YieldingSemanticPurpose::TotalOrder,
                             32,
                         )? {
-                            YieldingSemanticStep::Pending { reductions } => {
-                                self.slice_reductions =
-                                    self.slice_reductions.saturating_add(reductions);
-                                return Ok(false);
-                            }
+                            YieldingSemanticStep::Pending { .. } => return Ok(false),
                             YieldingSemanticStep::Ready {
                                 result: YieldingSemanticResult::Ordering(order),
-                                reductions,
-                            } => {
-                                self.slice_reductions =
-                                    self.slice_reductions.saturating_add(reductions);
-                                order
-                            }
+                                ..
+                            } => order,
                             _ => return Err(YieldingResumeFailure::BackendInvariant),
                         },
                     };
@@ -1058,11 +1043,10 @@ impl Printer {
     fn publish(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
-        reductions: u32,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         if self.system_limit {
             context.raise_system_limit()?;
-            return Ok(YieldingBifStep::Complete { reductions });
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
         }
         if !self.suffix_added {
             if self.precision <= 0
@@ -1078,7 +1062,7 @@ impl Printer {
                 // No host worker means no output attempt. The diagnostic
                 // BIF still has its best-effort true result.
                 context.return_term(&[], display_true)?;
-                return Ok(YieldingBifStep::Complete { reductions });
+                return Ok(YieldingBifStep::Complete { reductions: 0 });
             };
             self.append(b"\n")?;
             let bytes = std::mem::take(&mut self.bytes);
@@ -1096,18 +1080,21 @@ impl Printer {
                 }
                 dreamvm_error::TrapCompletion::Resume(Box::new(DisplayTrueCompletion))
             });
-            return Ok(YieldingBifStep::Trap { future, reductions });
+            return Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 0,
+            });
         }
         if matches!(self.destination, PrinterDestination::MatchSpecDiagnostic) {
             context.return_match_spec_diagnostic_bytes(&self.bytes)?;
-            return Ok(YieldingBifStep::Complete { reductions });
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
         }
         let remaining = self
             .remaining
             .expect("rendering fixes the result byte count");
         if remaining == 0 {
             context.return_root(self.accumulator)?;
-            return Ok(YieldingBifStep::Complete { reductions });
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
         }
         let start = remaining.saturating_sub(RESULT_BYTES_PER_SLICE);
         let bytes = &self.bytes[start..remaining];
@@ -1122,9 +1109,7 @@ impl Printer {
             builder.select_result(list)
         })?;
         self.remaining = Some(start);
-        Ok(YieldingBifStep::Yielded {
-            reductions: reductions.saturating_add(1),
-        })
+        Ok(YieldingBifStep::Yielded { reductions: 0 })
     }
 }
 
@@ -1155,7 +1140,6 @@ impl YieldingBifContinuation for Printer {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        self.slice_reductions = 0;
         let mut steps = 0;
         let result = (|| {
             while !self.done && steps < WORK_PER_SLICE {
@@ -1187,13 +1171,10 @@ impl YieldingBifContinuation for Printer {
                 }
                 steps += 1;
             }
-            let reductions = self
-                .slice_reductions
-                .saturating_add(steps.div_ceil(8) as u32);
             if self.done {
-                self.publish(context, reductions)
+                self.publish(context)
             } else {
-                Ok(YieldingBifStep::Yielded { reductions })
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
             }
         })();
         match result {
@@ -1201,11 +1182,7 @@ impl YieldingBifContinuation for Printer {
                 YieldingResumeFailure::Allocation
                 | YieldingResumeFailure::Build
                 | YieldingResumeFailure::RootInventory,
-            ) => Ok(YieldingBifStep::Yielded {
-                reductions: self
-                    .slice_reductions
-                    .saturating_add(steps.div_ceil(8) as u32),
-            }),
+            ) => Ok(YieldingBifStep::Yielded { reductions: 0 }),
             result => result,
         }
     }
