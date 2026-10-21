@@ -4,17 +4,19 @@ use super::code_path::{
     init_otp_sticky_and_preloaded, is_app_ebin, otp_lib_ebins_on_disk,
 };
 use super::config::{
-    command_logger_level, effective_otp_logger_level, effective_sys_config_logger_level,
+    collect_vm_args_flags, command_logger_level, effective_otp_logger_level,
+    effective_sys_config_logger_level, projected_vm_args,
 };
 use super::cookie::{build_tls_config, resolve_bad_perm_cookie, resolve_missing_cookie};
 use super::erlexec::{
     CompatFlagSupport, check_compat_flag_support, erlexec_value_skip, massage_erlexec_args,
     normalize_erlexec_mode_flags_inner,
 };
-use super::init_args::hostname_or_fallback;
+use super::init_args::{has_erl_remsh_arg, hostname_or_fallback};
 use super::resources::{
-    extract_async_threads, inline_runtime_vm_flags, otp_async_threads_from_env,
-    resolve_dirty_cpu_scheduler_counts, resolve_scheduler_counts_with_percentages,
+    apply_cgroup_advisory_defaults, extract_async_threads, extract_atom_table_size,
+    otp_async_threads_from_env, resolve_dirty_cpu_scheduler_counts,
+    resolve_scheduler_counts_with_percentages,
 };
 use super::shim::{run_flag_to_mfa, s_flag_to_mfa, shim_entries_to_mfas, terminal_s_flag_to_mfa};
 use super::signals::{
@@ -5033,17 +5035,13 @@ fn configure_vm_flags_unknown_plus_flag_warns_not_errors() {
 
 #[test]
 fn inline_runtime_flags_consume_the_terminal_s_marker_only() {
-    let parsed = inline_runtime_vm_flags(&flags(&[
-        "+ZZunknown",
-        "99",
-        "-noshell",
-        "++S",
-        "runner",
-        "main",
-    ]));
+    let mut args = bare_daemon_args();
+    args.erl_flags = flags(&["+ZZunknown", "99", "-noshell", "++S", "runner", "main"]);
+    let effective = EffectiveFlags::load(&args, None).expect("load flags");
+    let combined = effective.combined_runtime_vm_args();
 
-    assert!(parsed.iter().any(|flag| flag.name == "+ZZunknown"));
-    assert!(parsed.iter().all(|flag| flag.name != "++S"));
+    assert!(combined.flags.iter().any(|flag| flag.name == "+ZZunknown"));
+    assert!(combined.flags.iter().all(|flag| flag.name != "++S"));
 }
 
 /// `extract_async_threads` returns the `+A N` value from inline erl_flags.
@@ -5055,7 +5053,7 @@ fn extract_async_threads_reads_plus_a_from_erl_flags() {
     let mut args = bare_daemon_args();
     args.erl_flags = vec!["+A".to_string(), "16".to_string()];
     assert_eq!(
-        extract_async_threads(&args, None),
+        extract_async_threads(&args, None).unwrap(),
         Some(16),
         "+A 16 must be extracted from erl_flags"
     );
@@ -5066,7 +5064,7 @@ fn extract_async_threads_reads_glued_plus_a_from_erl_flags() {
     let mut args = bare_daemon_args();
     args.erl_flags = vec!["+A1".to_string()];
     assert_eq!(
-        extract_async_threads(&args, None),
+        extract_async_threads(&args, None).unwrap(),
         Some(1),
         "+A1 must be extracted from erl_flags"
     );
@@ -5077,7 +5075,7 @@ fn extract_async_threads_reads_glued_plus_a_from_erl_flags() {
 fn extract_async_threads_absent_returns_none() {
     let args = bare_daemon_args();
     assert_eq!(
-        extract_async_threads(&args, None),
+        extract_async_threads(&args, None).unwrap(),
         None,
         "absent +A must yield None"
     );
@@ -5116,7 +5114,7 @@ fn extract_atom_table_size_reads_plus_t_from_erl_flags() {
     let mut args = bare_daemon_args();
     args.erl_flags = vec!["+t".to_string(), "2097152".to_string()];
     assert_eq!(
-        extract_atom_table_size(&args, None),
+        extract_atom_table_size(&args, None).unwrap(),
         Some(2_097_152),
         "+t 2097152 must be extracted from erl_flags"
     );
@@ -5127,7 +5125,7 @@ fn extract_atom_table_size_reads_plus_t_from_erl_flags() {
 fn extract_atom_table_size_absent_returns_none() {
     let args = bare_daemon_args();
     assert_eq!(
-        extract_atom_table_size(&args, None),
+        extract_atom_table_size(&args, None).unwrap(),
         None,
         "absent +t must yield None"
     );
@@ -5146,7 +5144,7 @@ fn extract_atom_table_size_reads_plus_t_from_vm_args_file() {
 
     let args = bare_daemon_args();
     assert_eq!(
-        extract_atom_table_size(&args, Some(vm_args.as_path())),
+        extract_atom_table_size(&args, Some(vm_args.as_path())).unwrap(),
         Some(4_194_304),
         "+t 4194304 in vm.args must be extracted"
     );
@@ -5785,36 +5783,65 @@ fn prepare_erl_tool_daemon_args_default_erl_wants_shell() {
 }
 
 #[test]
-fn extract_root_flag_extracts_last_root_before_extra() {
-    let tokens = vec![
-        "-root".to_string(),
-        "/first/root".to_string(),
-        "-pa".to_string(),
-        "ebin".to_string(),
-        "-root".to_string(),
-        "/second/root".to_string(),
-        "-extra".to_string(),
-        "-root".to_string(),
-        "/ignored/root".to_string(),
-    ];
-    assert_eq!(extract_root_flag(&tokens), Some("/second/root"));
-}
-
-#[test]
 fn extract_root_from_args_precedence() {
     let args1 = DaemonArgs {
         otp_root: Some("/flag/root".to_string()),
         erl_flags: vec!["-root".to_string(), "/erl/root".to_string()],
         ..Default::default()
     };
-    assert_eq!(extract_root_from_args(&args1), Some("/flag/root"));
+    assert_eq!(
+        extract_root_from_args(&args1).unwrap(),
+        Some("/flag/root".to_string())
+    );
 
     let args2 = DaemonArgs {
         erl_flags: vec!["-root".to_string(), "/erl/root".to_string()],
         ..Default::default()
     };
-    assert_eq!(extract_root_from_args(&args2), Some("/erl/root"));
+    assert_eq!(
+        extract_root_from_args(&args2).unwrap(),
+        Some("/erl/root".to_string())
+    );
 
     let args3 = DaemonArgs::default();
-    assert_eq!(extract_root_from_args(&args3), None);
+    assert_eq!(extract_root_from_args(&args3).unwrap(), None);
+
+    let args4 = DaemonArgs {
+        erl_flags: vec![
+            "-root".to_string(),
+            "/erl/root".to_string(),
+            "-root".to_string(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        extract_root_from_args(&args4).unwrap(),
+        Some("/erl/root".to_string())
+    );
+}
+
+#[test]
+fn unreadable_vm_args_fails_fast_across_flag_consumers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing_vm_args = dir.path().join("nonexistent_vm.args");
+    let mut args = bare_daemon_args();
+    args.vm_args = Some(missing_vm_args.clone());
+
+    assert!(EffectiveFlags::load(&args, Some(&missing_vm_args)).is_err());
+    assert!(args.effective_flags(Some(&missing_vm_args)).is_err());
+    assert!(collect_vm_args_flags(&args, Some(&missing_vm_args)).is_err());
+    assert!(projected_vm_args(&args, Some(&missing_vm_args)).is_err());
+    assert!(daemon_sys_config_sources(&args, None).is_err());
+
+    let mut sched = test_scheduler();
+    assert!(
+        apply_cgroup_advisory_defaults(&mut sched, &args, Some(&missing_vm_args), None).is_err()
+    );
+    assert!(extract_async_threads(&args, Some(&missing_vm_args)).is_err());
+    assert!(extract_atom_table_size(&args, Some(&missing_vm_args)).is_err());
+
+    let mut shell_args = bare_daemon_args();
+    shell_args.shell = true;
+    shell_args.vm_args = Some(missing_vm_args.clone());
+    assert!(has_erl_remsh_arg(&shell_args, Some(&missing_vm_args)).is_err());
 }

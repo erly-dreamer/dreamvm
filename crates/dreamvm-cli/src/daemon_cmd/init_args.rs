@@ -87,26 +87,6 @@ pub(crate) fn extract_boot_flag(tokens: &[String]) -> Option<String> {
     value
 }
 
-/// Return the value of the last `-root <dir>` flag in the token stream, or
-/// `None` when no `-root` appears. Scanning stops at `-extra` / `++S`: tokens
-/// after it are plain arguments, not flags (`init.erl::parse_boot_args/1`).
-/// The last occurrence wins, matching stock `erl -root <dir>` semantics.
-pub(crate) fn extract_root_flag(tokens: &[String]) -> Option<&str> {
-    let mut value = None;
-    let mut i = 0;
-    while i < tokens.len() {
-        match tokens[i].as_str() {
-            "-extra" | "++S" => break,
-            "-root" => {
-                value = tokens.get(i + 1).map(|s| s.as_str());
-                i += 2;
-            }
-            _ => i += 1,
-        }
-    }
-    value
-}
-
 /// Collect every `-boot_var Var Dir` binding in the token stream as a flat
 /// `[Var, Dir, Var, Dir, ...]` list (the same shape clap's `--boot-var`
 /// `num_args = 2` `Append` produces, so both paths feed `run_boot_script`
@@ -375,24 +355,14 @@ pub(super) fn has_erl_remsh_arg(
         flag.name.trim_start_matches(['-', '+']) == "remsh" && !flag.args.is_empty()
     };
 
-    if let Some(loaded) = &args.loaded_vm_args {
-        if loaded.flags.iter().any(is_remsh) {
-            return Ok(true);
-        }
-    } else if let Some(path) = effective_vm_args
-        && read_vm_args(path)?.flags.iter().any(is_remsh)
+    let flags = args.effective_flags(effective_vm_args)?;
+    if let Some(loaded) = &flags.vm_args
+        && loaded.flags.iter().any(is_remsh)
     {
         return Ok(true);
     }
 
-    if let Some(parsed) = &args.parsed_erl_flags {
-        return Ok(parsed.flags.iter().any(is_remsh));
-    }
-
-    Ok(erl_flags_to_vm_args(&args.erl_flags)
-        .flags
-        .iter()
-        .any(is_remsh))
+    Ok(flags.inline.flags.iter().any(is_remsh))
 }
 
 /// The name DREAM was invoked as, for `init:get_argument(progname)`.
@@ -449,14 +419,8 @@ pub(super) fn configure_init_args(
     // shows it maps to `Args`, not `Flags`).
     let mut plain_args: Vec<String> = Vec::new();
 
-    let parsed_file = if let Some(loaded) = &args.loaded_vm_args {
-        Some(loaded.clone())
-    } else if let Some(path) = effective_vm_args {
-        Some(read_vm_args(path)?)
-    } else {
-        None
-    };
-    if let Some(parsed) = &parsed_file {
+    let flags = args.effective_flags(effective_vm_args)?;
+    if let Some(parsed) = &flags.vm_args {
         for flag in &parsed.flags {
             if flag.name == "-heart" {
                 heart_seen = true;
@@ -470,30 +434,21 @@ pub(super) fn configure_init_args(
             }
         }
     }
-    let erl_flags = if let Some(parsed) = &args.parsed_erl_flags {
-        Some(parsed.clone())
-    } else if !args.erl_flags.is_empty() {
-        Some(erl_flags_to_vm_args(&args.erl_flags))
-    } else {
-        None
-    };
-    if let Some(parsed) = &erl_flags {
-        for flag in &parsed.flags {
-            if flag.name == "-heart" {
-                heart_seen = true;
-                if cfg!(unix) {
-                    pairs.push((flag.name.clone(), flag.args.clone()));
-                }
-            } else if flag.name == "-extra" {
-                plain_args.extend(flag.args.iter().cloned());
-            } else {
-                let name = if flag.name == "++S" {
-                    "-S".to_owned()
-                } else {
-                    flag.name.clone()
-                };
-                pairs.push((name, flag.args.clone()));
+    for flag in &flags.inline.flags {
+        if flag.name == "-heart" {
+            heart_seen = true;
+            if cfg!(unix) {
+                pairs.push((flag.name.clone(), flag.args.clone()));
             }
+        } else if flag.name == "-extra" {
+            plain_args.extend(flag.args.iter().cloned());
+        } else {
+            let name = if flag.name == "++S" {
+                "-S".to_owned()
+            } else {
+                flag.name.clone()
+            };
+            pairs.push((name, flag.args.clone()));
         }
     }
 
@@ -744,7 +699,7 @@ pub(super) fn seed_init_script_name(
         DaemonError::load(format!("cannot resolve boot working directory: {error}"))
     })?;
     let otp = resolve_otp_source(args, bundle)?;
-    let explicit_root = extract_root_from_args(args);
+    let explicit_root = extract_root_from_args(args)?;
     let installation_root = explicit_root
         .map(PathBuf::from)
         .or_else(|| {

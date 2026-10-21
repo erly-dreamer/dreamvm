@@ -73,7 +73,9 @@ fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
             "erl",
             "-noshell",
             "-eval",
-            "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), io:format(\"APPS=~p~nRESULT=~p~n\",[[maps:get(name,A)||A<-Apps],'Elixir.MixProducerProbe':full_probe()]), halt(0).",
+            &support::wrap_eval_diagnostics(
+                "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), io:format(\"APPS=~p~nRESULT=~p~n\",[[maps:get(name,A)||A<-Apps],'Elixir.MixProducerProbe':full_probe()]), halt(0)."
+            ),
         ])
         .current_dir(&clean)
         .env_clear()

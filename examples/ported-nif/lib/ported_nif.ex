@@ -822,13 +822,15 @@ defmodule PortedNif do
   def rustler_logger_dependency_probe do
     proxy = Process.whereis(:logger_proxy)
     true = is_pid(proxy)
-    1 = :erlang.trace(proxy, true, [:receive, {:tracer, self()}])
+    enabled = :erlang.trace(proxy, true, [:receive, {:tracer, self()}])
 
     try do
       true = Native.rustler_logger_emit(41)
-      receive_rustler_logger_tuple(proxy, System.monotonic_time(:millisecond) + 1_000)
+      tuple = receive_rustler_logger_tuple(proxy, System.monotonic_time(:millisecond) + 1_000)
+      disabled = :erlang.trace(proxy, false, [:receive])
+      {enabled, disabled, tuple}
     after
-      1 = :erlang.trace(proxy, false, [:receive])
+      :erlang.trace(proxy, false, [:receive])
     end
   end
 

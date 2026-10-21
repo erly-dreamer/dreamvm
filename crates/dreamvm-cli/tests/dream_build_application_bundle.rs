@@ -137,7 +137,9 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
         .args([
             "-noshell",
             "-eval",
-            "io:format(\"BASENAME=~p~n\", [bundle_probe:ping()]), halt(0).",
+            &support::wrap_eval_diagnostics(
+                "io:format(\"BASENAME=~p~n\", [bundle_probe:ping()]), halt(0).",
+            ),
         ])
         .current_dir(&clean)
         .env_remove("DREAM_OTP_ROOT")

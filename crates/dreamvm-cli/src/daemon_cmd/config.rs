@@ -497,15 +497,12 @@ pub(super) fn resolve_config(
     // second) and resolve its two accepted spellings exactly once here so both
     // ordinary distribution and the early `-master` boundary see the same
     // effective module.
+    let flags = args.effective_flags(effective_vm_args)?;
     let mut epmd_args = erly_config::VmArgs { flags: Vec::new() };
-    if let Some(path) = effective_vm_args {
-        epmd_args.flags.extend(read_vm_args(path)?.flags);
+    if let Some(vm_args) = &flags.vm_args {
+        epmd_args.flags.extend(vm_args.flags.clone());
     }
-    if !args.erl_flags.is_empty() {
-        epmd_args
-            .flags
-            .extend(erl_flags_to_vm_args(&args.erl_flags).flags);
-    }
+    epmd_args.flags.extend(flags.inline.flags.clone());
     let fallback;
     let env = if let Some(env) = launch_state.and_then(|s| s.prepared_env.as_deref()) {
         env
@@ -565,20 +562,11 @@ pub(super) fn effective_otp_logger_level(
 ) -> Result<Option<String>, DaemonError> {
     let mut effective = effective_sys_config_logger_level(args, release_layout, loaded_sys_config)?;
 
-    if let Some(loaded) = &args.loaded_vm_args {
+    let flags = args.effective_flags(effective_vm_args)?;
+    if let Some(loaded) = &flags.vm_args {
         effective = command_logger_level(loaded, "vm.args")?.or(effective);
-    } else if let Some(path) = effective_vm_args {
-        effective = command_logger_level(&read_vm_args(path)?, "vm.args")?.or(effective);
     }
-    if let Some(parsed) = &args.parsed_erl_flags {
-        effective = command_logger_level(parsed, "inline Erlang flags")?.or(effective);
-    } else if !args.erl_flags.is_empty() {
-        effective = command_logger_level(
-            &erl_flags_to_vm_args(&args.erl_flags),
-            "inline Erlang flags",
-        )?
-        .or(effective);
-    }
+    effective = command_logger_level(&flags.inline, "inline Erlang flags")?.or(effective);
 
     Ok(effective)
 }
@@ -716,20 +704,8 @@ pub(super) fn collect_vm_args_flags(
         parse_scheduler_arg, parse_scheduler_percentage_arg, parse_vm_flags_checked,
     };
 
-    let mut collected: Vec<erly_config::VmFlag> = Vec::new();
-
-    if let Some(loaded) = &args.loaded_vm_args {
-        collected.extend(loaded.flags.clone());
-    } else if let Some(path) = vm_args_path
-        && let Ok(parsed) = read_vm_args(path)
-    {
-        collected.extend(parsed.flags);
-    }
-    if let Some(parsed) = &args.parsed_erl_flags {
-        collected.extend(parsed.flags.clone());
-    } else if !args.erl_flags.is_empty() {
-        collected.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
-    }
+    let flags = args.effective_flags(vm_args_path)?;
+    let collected: Vec<erly_config::VmFlag> = flags.combined_runtime_vm_args().flags;
 
     // `+S`, `+SDio`, `+SP`, `+SDcpu`, and `+SDPcpu` are startup topology
     // contracts, not advisory tuning flags. OTP aborts startup for a missing or
@@ -910,36 +886,18 @@ pub(super) fn projected_vm_args(
     vm_args_path: Option<&Path>,
 ) -> Result<CliOverrides, DaemonError> {
     let mut overrides = CliOverrides::default();
+    let flags = args.effective_flags(vm_args_path)?;
 
-    if let Some(loaded) = &args.loaded_vm_args {
+    if let Some(loaded) = &flags.vm_args {
         validate_mode_flag(loaded)
             .map_err(|e| DaemonError::usage(format!("vm.args -mode: {e}")))?;
         overrides = CliOverrides::from_vm_args(loaded);
-    } else if let Some(path) = vm_args_path {
-        // Use the recursive reader so -args_file chains inside the file are
-        // followed (with cycle detection).
-        let parsed = read_vm_args(path)?;
-        // Validate -mode before projecting: an unrecognised value is a loud
-        // usage error (operator typo must not silently fall back to Interactive).
-        validate_mode_flag(&parsed)
-            .map_err(|e| DaemonError::usage(format!("vm.args -mode: {e}")))?;
-        overrides = CliOverrides::from_vm_args(&parsed);
     }
 
-    if let Some(parsed) = &args.parsed_erl_flags {
-        validate_mode_flag(parsed)
+    if !flags.inline.flags.is_empty() {
+        validate_mode_flag(&flags.inline)
             .map_err(|e| DaemonError::usage(format!("erl flags -mode: {e}")))?;
-        overrides = CliOverrides::from_vm_args(parsed).merge_over(overrides);
-    } else if !args.erl_flags.is_empty() {
-        // The trailing argv tokens are command-line flags, not a vm.args file:
-        // group `-flag val...` runs into the typed model directly (the lossy
-        // text round-trip cannot represent values with embedded newlines).
-        let parsed = erl_flags_to_vm_args(&args.erl_flags);
-        // Validate -mode in the inline flags too.
-        validate_mode_flag(&parsed)
-            .map_err(|e| DaemonError::usage(format!("erl flags -mode: {e}")))?;
-        // Inline flags win over the file: project then merge over.
-        overrides = CliOverrides::from_vm_args(&parsed).merge_over(overrides);
+        overrides = CliOverrides::from_vm_args(&flags.inline).merge_over(overrides);
     }
 
     Ok(overrides)

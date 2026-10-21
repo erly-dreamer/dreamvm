@@ -174,7 +174,9 @@ fn generated_profiles_carry_only_their_selected_runtime_contents() {
             "erl",
             "-noshell",
             "-eval",
-            "I=dreamvm:build_info(),io:format(\"PROFILE=~s OTP_SHA=~B ELIXIR_SHA=~p APP=~p~n\",[maps:get(runtime_profile,I),byte_size(maps:get(otp_archive_sha256,I)),maps:get(elixir_archive_sha256,I),bundle_probe:ping()]),halt(0).",
+            &support::wrap_eval_diagnostics(
+                "I=dreamvm:build_info(),io:format(\"PROFILE=~s OTP_SHA=~B ELIXIR_SHA=~p APP=~p~n\",[maps:get(runtime_profile,I),byte_size(maps:get(otp_archive_sha256,I)),maps:get(elixir_archive_sha256,I),bundle_probe:ping()]),halt(0).",
+            ),
         ],
     );
     assert!(

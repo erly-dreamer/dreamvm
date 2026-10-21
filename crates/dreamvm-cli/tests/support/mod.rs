@@ -119,3 +119,14 @@ pub fn executable_tempfile(label: &str, suffix: &str, contents: impl AsRef<[u8]>
     }
     file
 }
+
+/// Wrap a multi-step source-free `-eval` expression so runtime exceptions print
+/// Class:Reason:Stack to stderr and exit 1 instead of failing silently or crashing
+/// without diagnostics.
+pub fn wrap_eval_diagnostics(expression: &str) -> String {
+    let trimmed = expression.trim();
+    let body = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    format!(
+        "try {body} catch Class:Reason:Stack -> io:format(standard_error, \"unhandled -eval exception: ~tp:~tp~n~tp~n\", [Class, Reason, Stack]), erlang:halt(1) end."
+    )
+}

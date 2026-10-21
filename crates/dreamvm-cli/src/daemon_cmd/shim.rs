@@ -650,14 +650,8 @@ pub(super) fn collect_shim_entries(
 ) -> Result<Vec<(String, Vec<String>)>, DaemonError> {
     let mut s_entries: Vec<(String, Vec<String>)> = Vec::new(); // (kind, raw_args)
 
-    let parsed_file = if let Some(loaded) = &args.loaded_vm_args {
-        Some(loaded.clone())
-    } else if let Some(path) = effective_vm_args {
-        Some(read_vm_args(path)?)
-    } else {
-        None
-    };
-    if let Some(parsed) = &parsed_file {
+    let flags = args.effective_flags(effective_vm_args)?;
+    if let Some(parsed) = &flags.vm_args {
         for flag in &parsed.flags {
             if matches!(
                 flag.name.as_str(),
@@ -667,22 +661,13 @@ pub(super) fn collect_shim_entries(
             }
         }
     }
-    let erl_flags = if let Some(parsed) = &args.parsed_erl_flags {
-        Some(parsed.clone())
-    } else if !args.erl_flags.is_empty() {
-        Some(erl_flags_to_vm_args(&args.erl_flags))
-    } else {
-        None
-    };
-    if let Some(parsed) = &erl_flags {
-        for flag in &parsed.flags {
-            if matches!(
-                flag.name.as_str(),
-                "-s" | "-run" | "++S" | "-eval" | "-noshell"
-            ) {
-                let kind = if flag.name == "++S" { "-S" } else { &flag.name };
-                s_entries.push((kind.to_owned(), flag.args.clone()));
-            }
+    for flag in &flags.inline.flags {
+        if matches!(
+            flag.name.as_str(),
+            "-s" | "-run" | "++S" | "-eval" | "-noshell"
+        ) {
+            let kind = if flag.name == "++S" { "-S" } else { &flag.name };
+            s_entries.push((kind.to_owned(), flag.args.clone()));
         }
     }
 

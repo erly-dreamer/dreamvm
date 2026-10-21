@@ -234,6 +234,14 @@ pub(crate) fn cmd_check_rustler_oracle(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(executable) = dream_executable {
+        // Run from an isolated temporary directory with a cleared environment (retaining
+        // only PATH, HOME pointing to the temp dir, and empty ERL_LIBS). This ensures
+        // the assembled standalone executable does not rely on ambient workspace artifacts
+        // or host environment variables. Note that reproducing failures with an inherited
+        // host environment or in the workspace directory may pass while this isolated stage fails.
+        let run_dir = tempfile::tempdir()
+            .map_err(|error| format!("cannot create temporary run directory: {error}"))?;
+        let path_env = std::env::var("PATH").unwrap_or_default();
         for (name, expression, expected) in [
             ("value corpus", oracle_expr, oracle_stdout.as_bytes()),
             (
@@ -249,13 +257,17 @@ pub(crate) fn cmd_check_rustler_oracle(args: &[String]) -> Result<(), String> {
         ] {
             let mut command = Command::new(&executable);
             command
-                .current_dir(&example)
+                .current_dir(run_dir.path())
+                .env_clear()
+                .env("PATH", &path_env)
+                .env("HOME", run_dir.path())
+                .env("ERL_LIBS", "")
                 .args(["elixir", "-e", expression]);
             let actual = run_command_bounded(&mut command, std::time::Duration::from_secs(120))
                 .map_err(|error| format!("DREAM Rustler {name}: {error}"))?;
             if !actual.status.success() || actual.stdout != expected {
                 return Err(format!(
-                    "DREAM Rustler {name} differs from stock OTP (exit {}):\nexpected:\n{}\nstdout:\n{}\nstderr:\n{}",
+                    "DREAM Rustler {name} differs from stock OTP (exit {}):\n(note: runs in an isolated tempdir with env_clear(), PATH, HOME=tempdir, and ERL_LIBS=\"\"; an inherited-env run may pass while this fails)\nexpected:\n{}\nstdout:\n{}\nstderr:\n{}",
                     actual.status.code().unwrap_or(-1),
                     String::from_utf8_lossy(expected),
                     String::from_utf8_lossy(&actual.stdout),

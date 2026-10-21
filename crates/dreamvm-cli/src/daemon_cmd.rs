@@ -109,9 +109,7 @@ use init_args::{
     host_part_for_bare_name, invoked_program_name, local_hostname_for_node, resolve_boot_value,
     seed_init_script_name,
 };
-pub(crate) use init_args::{
-    extract_boot_flag, extract_boot_var_flags, extract_root_flag, inject_scripted_boot,
-};
+pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags, inject_scripted_boot};
 use kernel_io::{
     clear_deferred_remsh_noshell, clear_deferred_user_nouser, custom_user_mod,
     defers_custom_user_start, register_kernel_io_processes, selected_custom_user,
@@ -479,13 +477,41 @@ pub struct DaemonArgs {
     )]
     pub erl_flags: Vec<String>,
 
-    /// Loaded and parsed `vm.args` cached for reuse across boot resolution.
+    /// Effective parsed VM and inline flags cached for reuse across boot resolution.
     #[arg(skip)]
-    pub(crate) loaded_vm_args: Option<erly_config::VmArgs>,
+    pub(crate) effective_flags: Option<EffectiveFlags>,
+}
 
-    /// Parsed inline `erl_flags` cached for reuse across boot resolution.
-    #[arg(skip)]
-    pub(crate) parsed_erl_flags: Option<erly_config::VmArgs>,
+#[derive(Debug, Clone)]
+pub(crate) struct EffectiveFlags {
+    pub(super) vm_args: Option<erly_config::VmArgs>,
+    pub(super) inline: erly_config::VmArgs,
+}
+
+impl EffectiveFlags {
+    fn load(args: &DaemonArgs, effective_vm_args: Option<&Path>) -> Result<Self, DaemonError> {
+        let vm_args = match effective_vm_args {
+            Some(path) => Some(read_vm_args(path)?),
+            None => None,
+        };
+        let inline = erl_flags_to_vm_args(&args.erl_flags);
+        Ok(Self { vm_args, inline })
+    }
+
+    pub(super) fn combined_runtime_vm_args(&self) -> erly_config::VmArgs {
+        let mut combined = self
+            .vm_args
+            .clone()
+            .unwrap_or(erly_config::VmArgs { flags: Vec::new() });
+        combined.flags.extend(
+            self.inline
+                .flags
+                .iter()
+                .filter(|flag| flag.name != "++S")
+                .cloned(),
+        );
+        combined
+    }
 }
 
 impl DaemonArgs {
@@ -493,6 +519,20 @@ impl DaemonArgs {
         Self {
             erl_flags,
             ..Default::default()
+        }
+    }
+
+    fn effective_flags(
+        &self,
+        effective_vm_args: Option<&Path>,
+    ) -> Result<std::borrow::Cow<'_, EffectiveFlags>, DaemonError> {
+        if let Some(ref flags) = self.effective_flags {
+            Ok(std::borrow::Cow::Borrowed(flags))
+        } else {
+            Ok(std::borrow::Cow::Owned(EffectiveFlags::load(
+                self,
+                effective_vm_args,
+            )?))
         }
     }
 }
@@ -845,12 +885,7 @@ fn run_inner(
         .vm_args
         .as_deref()
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
-    if let Some(path) = effective_vm_args {
-        args.loaded_vm_args = Some(read_vm_args(path)?);
-    }
-    if !args.erl_flags.is_empty() {
-        args.parsed_erl_flags = Some(erl_flags_to_vm_args(&args.erl_flags));
-    }
+    args.effective_flags = Some(EffectiveFlags::load(&args, effective_vm_args)?);
 
     // Configuration descriptors are one-shot process resources. Read and
     // close them once, before any dry-run or runtime consumer inspects the
@@ -915,7 +950,7 @@ fn run_inner(
     let _boot_accounting = memory_accounting
         .context(dreamvm_alloc::AllocationCategory::Other)
         .enter();
-    let atom_table_size = extract_atom_table_size(&args, pre_effective_vm_args);
+    let atom_table_size = extract_atom_table_size(&args, pre_effective_vm_args)?;
     let atom_table = memory_accounting
         .context(dreamvm_alloc::AllocationCategory::Atom)
         .with_scope(|| configured_atom_table(atom_table_size, memory_limit))?;

@@ -208,18 +208,8 @@ pub(super) fn apply_cgroup_advisory_defaults(
 
     // Check whether an explicit +P was supplied. Atom selection has already
     // happened before scheduler construction.
-    let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
-    if let Some(path) = effective_vm_args
-        && let Ok(parsed) = read_vm_args(path)
-    {
-        collected_flags.extend(parsed.flags);
-    }
-    if !args.erl_flags.is_empty() {
-        collected_flags.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
-    }
-    let synthetic = erly_config::VmArgs {
-        flags: collected_flags,
-    };
+    let flags = args.effective_flags(effective_vm_args)?;
+    let synthetic = flags.combined_runtime_vm_args();
     let (vm_flags, _) = parse_vm_flags(&synthetic);
     // Explicit +P already applied in configure_vm_flags; skip advisory.
     if vm_flags.max_processes.is_some() {
@@ -271,29 +261,13 @@ pub(super) fn apply_cgroup_advisory_defaults(
 pub(super) fn extract_async_threads(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
-) -> Option<u32> {
+) -> Result<Option<u32>, DaemonError> {
     use dreamvm_config::parse_vm_flags;
 
-    let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
-
-    if let Some(loaded) = &args.loaded_vm_args {
-        collected_flags.extend(loaded.flags.clone());
-    } else if let Some(path) = effective_vm_args
-        && let Ok(parsed) = read_vm_args(path)
-    {
-        collected_flags.extend(parsed.flags);
-    }
-    if let Some(parsed) = &args.parsed_erl_flags {
-        collected_flags.extend(parsed.flags.clone());
-    } else if !args.erl_flags.is_empty() {
-        collected_flags.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
-    }
-
-    let synthetic = erly_config::VmArgs {
-        flags: collected_flags,
-    };
+    let flags = args.effective_flags(effective_vm_args)?;
+    let synthetic = flags.combined_runtime_vm_args();
     let (vm_flags, _) = parse_vm_flags(&synthetic);
-    vm_flags.async_threads
+    Ok(vm_flags.async_threads)
 }
 
 /// Resolve the runtime's actual async-worker count before construction.
@@ -307,7 +281,7 @@ pub(super) fn resolved_async_threads(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
 ) -> Result<usize, DaemonError> {
-    if let Some(requested) = extract_async_threads(args, effective_vm_args) {
+    if let Some(requested) = extract_async_threads(args, effective_vm_args)? {
         if !(1..=1024).contains(&requested) {
             return Err(DaemonError::usage(format!(
                 "bad number of async threads {requested} (+A accepts 1..1024)"
@@ -366,29 +340,13 @@ pub(super) fn otp_async_threads_from_env(value: &str) -> usize {
 pub(super) fn extract_atom_table_size(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
-) -> Option<u64> {
+) -> Result<Option<u64>, DaemonError> {
     use dreamvm_config::parse_vm_flags;
 
-    let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
-
-    if let Some(loaded) = &args.loaded_vm_args {
-        collected_flags.extend(loaded.flags.clone());
-    } else if let Some(path) = effective_vm_args
-        && let Ok(parsed) = read_vm_args(path)
-    {
-        collected_flags.extend(parsed.flags);
-    }
-    if let Some(parsed) = &args.parsed_erl_flags {
-        collected_flags.extend(parsed.flags.clone());
-    } else if !args.erl_flags.is_empty() {
-        collected_flags.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
-    }
-
-    let synthetic = erly_config::VmArgs {
-        flags: collected_flags,
-    };
+    let flags = args.effective_flags(effective_vm_args)?;
+    let synthetic = flags.combined_runtime_vm_args();
     let (vm_flags, _) = parse_vm_flags(&synthetic);
-    vm_flags.atom_table_size
+    Ok(vm_flags.atom_table_size)
 }
 
 /// Immutable resource decisions made before the VM and scheduler are built.
@@ -451,24 +409,8 @@ pub(super) fn configure_vm_flags(
 ) -> Result<(), DaemonError> {
     use dreamvm_config::{parse_vm_flags_checked, report_unrecognized_vm_flags};
 
-    let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
-
-    if let Some(loaded) = &args.loaded_vm_args {
-        collected_flags.extend(loaded.flags.clone());
-    } else if let Some(path) = effective_vm_args {
-        // Expand nested -args_file chains so all +flags from the full tree are
-        // visible to parse_vm_flags (same expansion every other vm.args reader
-        // uses above).
-        let parsed = read_vm_args(path)?;
-        collected_flags.extend(parsed.flags);
-    }
-    if !args.erl_flags.is_empty() {
-        collected_flags.extend(inline_runtime_vm_flags(&args.erl_flags));
-    }
-
-    let synthetic = erly_config::VmArgs {
-        flags: collected_flags,
-    };
+    let flags = args.effective_flags(effective_vm_args)?;
+    let synthetic = flags.combined_runtime_vm_args();
     let (vm_flags, unknown) = parse_vm_flags_checked(&synthetic)
         .map_err(|error| DaemonError::usage(error.to_string()))?;
     let settings = scheduler.vm_settings();
@@ -764,22 +706,6 @@ pub(super) fn configure_vm_flags(
     //   +W -> port warning mode on PortTable
     // (NOTE: +t is wired -- applied pre-boot by extract_atom_table_size)
     Ok(())
-}
-
-/// Return the inline flags that belong to the VM runtime itself.
-///
-/// The launcher rewrites terminal `-S` to `++S` so later erlexec-compatible
-/// passes can distinguish it from the scheduler-count `+S` flag. Its module
-/// and arguments are init actions, not VM settings, so do not feed that
-/// private marker to the generic `+`-flag validator. Flags read from an actual
-/// `vm.args` file are intentionally left alone: a literal `++S` there remains
-/// an operator-visible unknown flag.
-pub(super) fn inline_runtime_vm_flags(tokens: &[String]) -> Vec<erly_config::VmFlag> {
-    erl_flags_to_vm_args(tokens)
-        .flags
-        .into_iter()
-        .filter(|flag| flag.name != "++S")
-        .collect()
 }
 
 /// Probe whether the host's active locale codeset is UTF-8, mirroring OTP's

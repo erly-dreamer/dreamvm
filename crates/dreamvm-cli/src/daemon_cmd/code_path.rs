@@ -28,26 +28,14 @@ pub(super) fn configure_code_path(
     let mut pa: Vec<PathBuf> = Vec::new();
     let mut pz: Vec<PathBuf> = Vec::new();
 
-    let parsed_file = if let Some(loaded) = &args.loaded_vm_args {
-        Some(loaded.clone())
-    } else if let Some(path) = effective_vm_args {
-        Some(read_vm_args(path)?)
-    } else {
-        None
-    };
-    if let Some(parsed) = &parsed_file {
+    let flags = args.effective_flags(effective_vm_args)?;
+    if let Some(parsed) = &flags.vm_args {
         let dirs = vm_args_code_dirs(parsed);
         pa.extend(dirs.pa);
         pz.extend(dirs.pz);
     }
-    if let Some(parsed) = &args.parsed_erl_flags {
-        let mut dirs = vm_args_code_dirs(parsed);
-        dirs.pa.append(&mut pa);
-        pa = dirs.pa;
-        pz.extend(dirs.pz);
-    } else if !args.erl_flags.is_empty() {
-        let parsed = erl_flags_to_vm_args(&args.erl_flags);
-        let mut dirs = vm_args_code_dirs(&parsed);
+    if !flags.inline.flags.is_empty() {
+        let mut dirs = vm_args_code_dirs(&flags.inline);
         dirs.pa.append(&mut pa);
         pa = dirs.pa;
         pz.extend(dirs.pz);
@@ -120,8 +108,10 @@ pub(super) fn configure_code_path(
         || !args.erl_flags.is_empty()
         || dreamvm_config::kernel_env_value(env_tuples, "sync_nodes_timeout").is_some()
         || (bundle.has_otp() && !bundle.applications().is_empty());
+    let explicit_root_storage = extract_root_from_args(args)?;
     let explicit_root = args.otp_root.as_deref().or_else(|| {
-        extract_root_from_args(args)
+        explicit_root_storage
+            .as_deref()
             .filter(|r| Path::new(r).join("bin").is_dir() || Path::new(r).join("lib").is_dir())
     });
     let configured_otp_source =
@@ -512,30 +502,32 @@ pub(super) enum OtpSource {
 }
 
 /// Extract explicit `-root <dir>` or `--otp-root <dir>` passed via arguments or flags.
-pub(super) fn extract_root_from_args(args: &DaemonArgs) -> Option<&str> {
+pub(super) fn extract_root_from_args(args: &DaemonArgs) -> Result<Option<String>, DaemonError> {
     if let Some(root) = args.otp_root.as_deref() {
-        return Some(root);
+        return Ok(Some(root.to_owned()));
     }
-    if let Some(dir) = args
-        .parsed_erl_flags
-        .as_ref()
-        .and_then(|parsed| parsed.flags.iter().rev().find(|f| f.name == "-root"))
-        .and_then(|flag| flag.args.first())
+    let flags = args.effective_flags(args.vm_args.as_deref())?;
+    if let Some(dir) = flags
+        .inline
+        .flags
+        .iter()
+        .rev()
+        .filter(|f| f.name == "-root")
+        .find_map(|f| f.args.first().cloned())
     {
-        return Some(dir.as_str());
+        return Ok(Some(dir));
     }
-    if let Some(root) = extract_root_flag(&args.erl_flags) {
-        return Some(root);
+    if let Some(dir) = flags.vm_args.as_ref().and_then(|parsed| {
+        parsed
+            .flags
+            .iter()
+            .rev()
+            .filter(|f| f.name == "-root")
+            .find_map(|f| f.args.first().cloned())
+    }) {
+        return Ok(Some(dir));
     }
-    if let Some(dir) = args
-        .loaded_vm_args
-        .as_ref()
-        .and_then(|parsed| parsed.flags.iter().rev().find(|f| f.name == "-root"))
-        .and_then(|flag| flag.args.first())
-    {
-        return Some(dir.as_str());
-    }
-    None
+    Ok(None)
 }
 
 /// Resolve which OTP the runtime should use, per the precedence in
@@ -549,8 +541,10 @@ pub(super) fn resolve_otp_source(
     args: &DaemonArgs,
     bundle: &dreamvm_code_server::RuntimeBundle,
 ) -> Result<OtpSource, DaemonError> {
+    let explicit_storage = extract_root_from_args(args)?;
     let explicit = args.otp_root.as_deref().or_else(|| {
-        extract_root_from_args(args)
+        explicit_storage
+            .as_deref()
             .filter(|r| Path::new(r).join("bin").is_dir() || Path::new(r).join("lib").is_dir())
     });
     resolve_otp_source_opt(explicit, bundle)
