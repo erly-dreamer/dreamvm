@@ -656,7 +656,7 @@ impl PreparedMachineChild {
         &self,
         caller_binding: &CodeBindingLease,
         caller_scratch: &Scratch,
-        loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
+        loan: &mut NativeLocalCallLoan<'_, '_>,
     ) -> Result<(), ()> {
         let stopped = self.stopped()?;
         let caller_packet = caller_binding
@@ -1672,7 +1672,6 @@ fn execute(
             '_,
             '_,
             '_,
-            dreamvm_sched::LatencyPolicy,
         >,
          _child_bank: Option<&mut dreamvm_interp::NativeIntegerBank>| {
             let active = u32::try_from(parent_count).map_err(|_| ())?;

@@ -4258,7 +4258,7 @@ impl NativeLocalCallLoan<'_, '_> {
         callback: impl for<'reader, 'owner, 'effect> FnOnce(
             &'reader mut NativeIntegerBank,
             &'reader mut NativeIntegerBank,
-            NativeLocalCallReader<'reader, 'owner, 'effect, P>,
+            NativeLocalCallReader<'reader, 'owner, 'effect>,
         ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         let (parent_capacity, child_capacity) =
@@ -4301,7 +4301,6 @@ impl NativeLocalCallLoan<'_, '_> {
                             resident_lexical_semantic: &process.resident_lexical_semantic,
                             terms,
                             request: self.request,
-                            policy: core::marker::PhantomData,
                             binary: std::cell::RefCell::new(None),
                             forwarding_shape: std::cell::Cell::new(None),
                             fixed_counter_result: std::cell::Cell::new(None),
