@@ -540,6 +540,30 @@ impl<'source> LiveRegionSemanticSource<'source> {
                 LiveResidentSemanticObject::Descriptor(qualified),
             ))),
             Err(B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
+                kind: DescriptorRecordKind::ResidentLiteralArea,
+            }) => {
+                let descriptor = self
+                    .owner
+                    .project_literal_area_descriptor_in_source(qualified, Some(&self.source))
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                let forest = descriptor
+                    .source
+                    .literal_forest
+                    .as_deref()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                Ok(Self::wrap_store_value(
+                    qualified,
+                    forest.literal_source_value(
+                        descriptor.selection,
+                        reference.word_offset(),
+                        match reference.kind() {
+                            ExternalKind::Boxed => FragmentRootShape::Boxed,
+                            ExternalKind::Cons => FragmentRootShape::Cons,
+                        },
+                    )?,
+                ))
+            }
+            Err(B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
                 kind: DescriptorRecordKind::HamtMap,
             }) => {
                 let descriptor = self
@@ -999,11 +1023,9 @@ impl<'source> LiveRegionSemanticSource<'source> {
             }
             LiveSemanticObject::Store { descriptor, object } => {
                 let descriptor_ref = descriptor;
-                let descriptor = self
+                let (semantic, semantic_root) = self
                     .owner
-                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
+                    .project_store_semantic_in_source(descriptor, Some(&self.source))?;
                 Ok(Self::wrap_store_value(
                     descriptor_ref,
                     semantic.object_loader_field_value_at(semantic_root, object, index)?,
@@ -1027,11 +1049,9 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
         match object {
             LiveSemanticObject::Resident(object) => self.resident_object_header(object),
             LiveSemanticObject::Store { descriptor, object } => {
-                let descriptor = self
+                let (semantic, semantic_root) = self
                     .owner
-                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
+                    .project_store_semantic_in_source(descriptor, Some(&self.source))?;
                 semantic.object_header_at(semantic_root, object)
             }
         }
@@ -1065,11 +1085,9 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)
             }
             LiveSemanticObject::Store { descriptor, object } => {
-                let descriptor = self
+                let (semantic, semantic_root) = self
                     .owner
-                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
+                    .project_store_semantic_in_source(descriptor, Some(&self.source))?;
                 semantic.native_record_field_name_at(semantic_root, object, index)
             }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
@@ -1087,11 +1105,9 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
             }
             LiveSemanticObject::Store { descriptor, object } => {
                 let descriptor_ref = descriptor;
-                let descriptor = self
+                let (semantic, semantic_root) = self
                     .owner
-                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
+                    .project_store_semantic_in_source(descriptor, Some(&self.source))?;
                 Ok(Self::wrap_store_value(
                     descriptor_ref,
                     semantic.object_field_value_at(semantic_root, object, index)?,

@@ -83,12 +83,11 @@ use collection::{
     trace_b5_reachability_charging_descriptor_suffix,
 };
 use detach::{
-    advance_detach_hybrid_materializer, detach_descriptor_family, detach_direct_plan,
-    detach_hybrid_generation, detach_region_set_root_batch, detach_vec_payload_bytes,
-    encode_detached_execution_word, encode_detached_execution_word_with_occurrence,
-    next_detach_manifest_id, prepare_detach_hybrid_materializer,
-    refresh_detach_traversal_after_collection, reserve_detach_vec, trace_region_set_detach_cohort,
-    validate_detach_binary_lease_key,
+    advance_detach_hybrid_materializer, detach_direct_plan, detach_hybrid_generation,
+    detach_region_set_root_batch, detach_vec_payload_bytes, encode_detached_execution_word,
+    encode_detached_execution_word_with_occurrence, next_detach_manifest_id,
+    prepare_detach_hybrid_materializer, refresh_detach_traversal_after_collection,
+    reserve_detach_vec, trace_region_set_detach_cohort, validate_detach_binary_lease_key,
 };
 #[cfg(test)]
 use lexical_semantic::validate_lexical_hash_object_arity;
@@ -202,26 +201,26 @@ use super::super::persistent_map_store::{
     CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource, FixedMapKeyState,
     LexicalBoundedMapField, LexicalSocketAddress, LexicalSocketControlMessage, LexicalSocketField,
     LexicalSocketIovPrefix, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, OwnedSemanticPairCursor,
-    OwnedSemanticPairProgress, PersistentMapCensusScratchReport,
-    PersistentMapExternalLeaseObservation, PersistentMapObservation, PersistentMapRejection,
-    PersistentMapSnapshotBorrowedSelection, PersistentMapSnapshotCheckpoint,
-    PersistentMapSnapshotDirection, PersistentMapSnapshotImport, PersistentMapSnapshotRole,
-    PersistentMapSnapshotSelection, PersistentMapStore, PersistentMapUpdateQueryRoute,
-    PersistentNestedStoreEdge, PersistentSemanticForest, PersistentSemanticPlan,
-    PersistentSemanticPlanBindingSession, PreparedSemanticObject, PreparedSemanticOperation,
-    ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, SemanticBinary,
-    SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticLocalIdentity,
-    SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
-    SocketPersistentObject, compare_scalars, hash_scalar, lexical_atom_map_scalar,
-    lexical_binary_bit_len, lexical_bounded_map_field, lexical_bounded_persistent_root,
-    lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
-    lexical_is_tagged_tuple, lexical_otp_utf_sizing_role, lexical_project_iodata,
-    lexical_project_persistent_iodata, lexical_socket_address, lexical_socket_controls,
-    lexical_socket_iov_prefix, lexical_visit_persistent_list, lexical_visit_projected_list,
-    scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
-    semantic_container_copy_words, semantic_hash_prepared_operation,
-    semantic_scalar_flat_copy_words, socket_persistent_field, socket_persistent_header,
-    socket_persistent_native_field, socket_persistent_root_value,
+    OwnedSemanticPairProgress, PersistentLiteralProjection, PersistentLiteralSource,
+    PersistentMapCensusScratchReport, PersistentMapExternalLeaseObservation,
+    PersistentMapObservation, PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
+    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
+    PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
+    PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
+    PersistentSemanticPlan, PersistentSemanticPlanBindingSession, PreparedSemanticObject,
+    PreparedSemanticOperation, ReachableSemanticBindingFamily, ReachableSemanticBindingNeed,
+    SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality,
+    SemanticLocalIdentity, SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar,
+    SemanticValue, SemanticWork, SocketPersistentObject, compare_scalars, hash_scalar,
+    lexical_atom_map_scalar, lexical_binary_bit_len, lexical_bounded_map_field,
+    lexical_bounded_persistent_root, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
+    lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
+    lexical_project_iodata, lexical_project_persistent_iodata, lexical_socket_address,
+    lexical_socket_controls, lexical_socket_iov_prefix, lexical_visit_persistent_list,
+    lexical_visit_projected_list, scalar_equal_with, scalar_rank,
+    semantic_compare_prepared_operation, semantic_container_copy_words,
+    semantic_hash_prepared_operation, semantic_scalar_flat_copy_words, socket_persistent_field,
+    socket_persistent_header, socket_persistent_native_field, socket_persistent_root_value,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
@@ -1745,6 +1744,27 @@ struct ResidentMapOriginOverlayObservation {
     allocator_header_bytes_unavailable: bool,
 }
 
+/// One seat in a receiver-qualified immutable persistent literal cohort.
+/// The whole checked block moves or retires together; words keep their actual
+/// original source offset rather than a reconstructed semantic object ID.
+struct ResidentLiteralAreaDescriptor {
+    source: Arc<PersistentTermValueSource>,
+    selection: PersistentLiteralSource,
+    first_slot: NonZeroU32,
+    slot_count: NonZeroU32,
+}
+
+impl ResidentLiteralAreaDescriptor {
+    fn forest(&self) -> Result<&PersistentSemanticForest, B5RelocationRejection> {
+        self.source
+            .literal_forest
+            .as_deref()
+            .ok_or(B5RelocationRejection::PersistentMap(
+                PersistentMapRejection::InvalidFragmentProjection,
+            ))
+    }
+}
+
 /// Typed payload authority for prepared and published cold records.
 ///
 /// HAMT inputs retain their separate preparation path and join these same
@@ -1764,6 +1784,7 @@ enum ResidentDescriptorInput {
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
+    LiteralArea(ResidentLiteralAreaDescriptor),
 }
 
 impl ResidentDescriptorInput {
@@ -1782,6 +1803,7 @@ impl ResidentDescriptorInput {
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
+            Self::LiteralArea(_) => DescriptorRecordKind::ResidentLiteralArea,
         }
     }
 }
@@ -1807,10 +1829,11 @@ enum DescriptorRecordKind {
     ResidentMapOrigin = 0x8d,
     ResidentMatchContext = 0x8e,
     ResidentNativeRecord = 0x8f,
+    ResidentLiteralArea = 0x90,
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::ResidentBigInt,
         Self::ResidentFloat,
         Self::ResidentRef,
@@ -1825,6 +1848,7 @@ impl DescriptorRecordKind {
         Self::ResidentMapOrigin,
         Self::ResidentMatchContext,
         Self::ResidentNativeRecord,
+        Self::ResidentLiteralArea,
     ];
 
     const fn layout(self) -> Layout {
@@ -1843,6 +1867,7 @@ impl DescriptorRecordKind {
             Self::ResidentMapOrigin => Layout::new::<ResidentMapOriginDescriptor>(),
             Self::ResidentMatchContext => Layout::new::<ResidentMatchContextDescriptor>(),
             Self::ResidentNativeRecord => Layout::new::<ResidentNativeRecordDescriptor>(),
+            Self::ResidentLiteralArea => Layout::new::<ResidentLiteralAreaDescriptor>(),
         }
     }
 }
@@ -2147,6 +2172,7 @@ const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
         DescriptorRecordKind::ResidentNativeRecord => {
             assert_send::<ResidentNativeRecordDescriptor>();
         }
+        DescriptorRecordKind::ResidentLiteralArea => assert_send::<ResidentLiteralAreaDescriptor>(),
     }
 }
 
@@ -7711,6 +7737,9 @@ impl<'owner> LiveB5Source<'owner> {
             return Ok(None);
         }
         let root = match plan.kind {
+            DescriptorRecordKind::ResidentLiteralArea => {
+                ImplicitOldColdRoot::LiteralArea(self.literal_cohort_range(record.literal_area())?)
+            }
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the exact live slot and record kind select this
                 // initialized lease for the immutable source loan.
@@ -7955,6 +7984,37 @@ impl<'owner> LiveB5Source<'owner> {
         if index >= self.descriptor.cold_len {
             return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
         }
+        let (slot, plan, record) = self.record_pointer(index)?;
+        if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+            let payload = record.literal_area();
+            let forest = payload.forest()?;
+            let first = usize::try_from(payload.first_slot.get() - 1)
+                .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+            let count = usize::try_from(payload.slot_count.get())
+                .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+            let selected = index
+                .checked_sub(first)
+                .filter(|selected| *selected < count);
+            let shape = match reference.kind() {
+                ExternalKind::Boxed => FragmentRootShape::Boxed,
+                ExternalKind::Cons => FragmentRootShape::Cons,
+            };
+            if count != forest.literal_sources.len()
+                || first
+                    .checked_add(count)
+                    .is_none_or(|end| end > self.descriptor.cold_len)
+                || selected.and_then(|selected| forest.literal_sources.get(selected))
+                    != Some(&payload.selection)
+                || !forest.literal_source_contains(
+                    payload.selection,
+                    reference.word_offset(),
+                    shape,
+                )
+            {
+                return Err(B5RelocationRejection::ExternalShapeMismatch { location });
+            }
+            return Ok(consume(slot, plan, record));
+        }
         if reference.word_offset() != 0 {
             return Err(B5RelocationRejection::ExternalOffsetNotRoot {
                 location,
@@ -7964,7 +8024,6 @@ impl<'owner> LiveB5Source<'owner> {
         if reference.kind() != ExternalKind::Boxed {
             return Err(B5RelocationRejection::ExternalShapeMismatch { location });
         }
-        let (slot, plan, record) = self.record_pointer(index)?;
         match plan.kind {
             DescriptorRecordKind::ResidentBigInt => {
                 // SAFETY: the trusted slot kind and exact record plan select
@@ -8051,6 +8110,9 @@ impl<'owner> LiveB5Source<'owner> {
                         .map_err(DescriptorPayloadRejection::HamtMap)?;
                 }
             }
+            DescriptorRecordKind::ResidentLiteralArea => {
+                unreachable!("literal source seats are validated before ordinary descriptor roots")
+            }
             DescriptorRecordKind::ResidentMapOrigin => {
                 return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
             }
@@ -8072,6 +8134,132 @@ impl<'owner> LiveB5Source<'owner> {
             }
         }
         Ok(consume(slot, plan, record))
+    }
+
+    /// Translate a retained original selection into this receiver's actual
+    /// source-slot and offset schema. Semantic object IDs never enter words.
+    fn literal_projection_word(
+        &self,
+        descriptor: &ResidentLiteralAreaDescriptor,
+        projection: PersistentLiteralProjection<'_>,
+    ) -> Result<ExecutionWord, PersistentMapRejection> {
+        let invalid = || PersistentMapRejection::InvalidFragmentProjection;
+        let (selection, offset, kind) = match projection {
+            PersistentLiteralProjection::Inline(value) => {
+                return if let Some(value) = value.as_small() {
+                    ExecutionWord::small(value).map_err(|_| invalid())
+                } else if let Some(atom) = value.as_atom() {
+                    let index = crate::atom_registry::try_intern_atom(atom)
+                        .map_err(|_| PersistentMapRejection::CounterOverflow)?;
+                    ExecutionWord::atom(index.index()).map_err(|_| invalid())
+                } else if value.is_nil() {
+                    Ok(ExecutionWord::nil())
+                } else {
+                    Err(invalid())
+                };
+            }
+            PersistentLiteralProjection::Immediate(word) => {
+                return match word.decode().map_err(|_| invalid())? {
+                    DecodedFragmentStorageWord::Small(value) => ExecutionWord::small(value),
+                    DecodedFragmentStorageWord::Atom(index) => {
+                        crate::atom_registry::resolve(index).ok_or_else(invalid)?;
+                        ExecutionWord::atom(index)
+                    }
+                    DecodedFragmentStorageWord::Nil => Ok(ExecutionWord::nil()),
+                    _ => return Err(invalid()),
+                }
+                .map_err(|_| invalid());
+            }
+            PersistentLiteralProjection::Fragment { owner, object } => (
+                PersistentLiteralSource::Fragment {
+                    owner,
+                    segment: object.segment(),
+                },
+                object.word_offset(),
+                if object.shape() == FragmentObjectShape::Cons {
+                    ExternalKind::Cons
+                } else {
+                    ExternalKind::Boxed
+                },
+            ),
+            PersistentLiteralProjection::Store { store } => (
+                PersistentLiteralSource::Store { store },
+                0,
+                ExternalKind::Boxed,
+            ),
+        };
+        let forest = descriptor
+            .source
+            .literal_forest
+            .as_deref()
+            .ok_or_else(invalid)?;
+        let ordinal = forest
+            .literal_sources
+            .iter()
+            .position(|source| *source == selection)
+            .ok_or_else(invalid)?;
+        if ordinal >= descriptor.slot_count.get() as usize {
+            return Err(invalid());
+        }
+        let slot = descriptor
+            .first_slot
+            .get()
+            .checked_add(u32::try_from(ordinal).map_err(|_| invalid())?)
+            .ok_or_else(invalid)?;
+        let word = ExecutionWord::external(kind, slot, offset).map_err(|_| invalid())?;
+        let DecodedExecutionWord::External(reference) = word.decode().map_err(|_| invalid())?
+        else {
+            return Err(invalid());
+        };
+        self.validate_external(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| invalid())?;
+        Ok(word)
+    }
+
+    /// Validate the complete retained source block without manufacturing a
+    /// term at an arbitrary segment offset. A segment can start with a cons,
+    /// or contain no term at offset zero at all.
+    fn literal_cohort_range(
+        &self,
+        payload: &ResidentLiteralAreaDescriptor,
+    ) -> Result<core::ops::Range<usize>, B5RelocationRejection> {
+        let forest = payload.forest()?;
+        let start = usize::try_from(payload.first_slot.get() - 1)
+            .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
+        let count = usize::try_from(payload.slot_count.get())
+            .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
+        let end = start
+            .checked_add(count)
+            .filter(|end| *end <= self.descriptor.cold_len)
+            .ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
+        if count != forest.literal_sources.len()
+            || !self.marker().belongs_to_vm(payload.source.vm())
+        {
+            return Err(B5RelocationRejection::PersistentMap(
+                PersistentMapRejection::InvalidFragmentProjection,
+            ));
+        }
+        for (index, selection) in (start..end).zip(&forest.literal_sources) {
+            let (_, plan, record) = self.record_pointer(index)?;
+            if plan.kind != DescriptorRecordKind::ResidentLiteralArea {
+                return Err(B5ProjectionRejection::RecordKindMismatch {
+                    expected: DescriptorRecordKind::ResidentLiteralArea,
+                    observed: plan.kind,
+                }
+                .into());
+            }
+            let seat = record.literal_area();
+            if !Arc::ptr_eq(&seat.source, &payload.source)
+                || seat.first_slot != payload.first_slot
+                || seat.slot_count != payload.slot_count
+                || seat.selection != *selection
+            {
+                return Err(B5RelocationRejection::PersistentMap(
+                    PersistentMapRejection::InvalidFragmentProjection,
+                ));
+            }
+        }
+        Ok(start..end)
     }
 
     fn project_match_context(
@@ -13126,7 +13314,7 @@ impl RegionSetOwner {
                 descriptor.validate()?;
                 Ok(ResidentDescriptorView::FlatMap(descriptor))
             }
-            DescriptorRecordKind::HamtMap => Err(
+            DescriptorRecordKind::HamtMap | DescriptorRecordKind::ResidentLiteralArea => Err(
                 B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
                     kind: observed_kind,
                 },
@@ -13289,6 +13477,60 @@ impl RegionSetOwner {
             .validate_vm(self.publication_marker()?)
             .map_err(DescriptorPayloadRejection::HamtMap)?;
         Ok(descriptor)
+    }
+
+    fn project_literal_area_descriptor_in_source(
+        &self,
+        reference: DescriptorReference,
+        source: Option<&LiveB5Source<'_>>,
+    ) -> Result<&ResidentLiteralAreaDescriptor, B5ProjectionRejection> {
+        match self.project_descriptor_in_source(reference, source) {
+            Err(B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
+                kind: DescriptorRecordKind::ResidentLiteralArea,
+            }) => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(B5ProjectionRejection::RecordKindMismatch {
+                    expected: DescriptorRecordKind::ResidentLiteralArea,
+                    observed: reference.kind,
+                });
+            }
+        }
+        let (_, _, record) =
+            self.descriptor_locus_for_projection(reference.one_based_slot, source)?;
+        let descriptor = record.literal_area();
+        if !self
+            .publication_marker()?
+            .belongs_to_vm(descriptor.source.vm())
+            || descriptor.source.literal_forest.is_none()
+        {
+            return Err(B5ProjectionRejection::AllocationExtentMismatch);
+        }
+        Ok(descriptor)
+    }
+
+    /// Both ordinary detached HAMTs and literal seats borrow their existing
+    /// immutable forest. Literal selection remains a separate physical locus.
+    fn project_store_semantic_in_source(
+        &self,
+        reference: DescriptorReference,
+        source: Option<&LiveB5Source<'_>>,
+    ) -> Result<(&PersistentSemanticForest, usize), PersistentMapRejection> {
+        if reference.kind == DescriptorRecordKind::ResidentLiteralArea {
+            let descriptor = self
+                .project_literal_area_descriptor_in_source(reference, source)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+            let forest = descriptor
+                .source
+                .literal_forest
+                .as_deref()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            Ok((forest, 0))
+        } else {
+            self.project_hamt_descriptor_in_source(reference, source)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                .detached_semantic()
+        }
     }
 
     // Semantic readers may reuse only a checked source of this exact immutable
@@ -13647,6 +13889,7 @@ struct ValidatedBinaryLease {
 
 enum ImplicitOldColdRoot {
     Word(ExecutionWord),
+    LiteralArea(core::ops::Range<usize>),
     BinaryLease(ValidatedBinaryLease),
     MapOrigin([ExecutionWord; 2]),
 }
@@ -15057,6 +15300,51 @@ fn initialize_relocated_descriptors(
                     children: ResidentChildren::new(children),
                     pair_count: source_descriptor.pair_count,
                     order: source_descriptor.order,
+                })
+            }
+            DescriptorRecordKind::ResidentLiteralArea => {
+                let descriptor = source_record.literal_area();
+                let start = usize::try_from(descriptor.first_slot.get() - 1)
+                    .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
+                let end = start
+                    .checked_add(descriptor.slot_count.get() as usize)
+                    .filter(|end| *end <= source.descriptor.cold_len)
+                    .ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
+                if source_index == start {
+                    source.literal_cohort_range(descriptor)?;
+                }
+                let range = start..end;
+                let destination_first = match collection {
+                    None => range.start,
+                    Some(collection) => {
+                        let first = collection.cold.destination_by_source_slot[range.start];
+                        for (ordinal, index) in range.filter(|_| source_index == start).enumerate()
+                        {
+                            if first == COLLECTION_UNMAPPED
+                                || collection.cold.destination_by_source_slot[index]
+                                    != first
+                                        .checked_add(ordinal)
+                                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?
+                            {
+                                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                            }
+                        }
+                        first
+                    }
+                };
+                ResidentDescriptorInput::LiteralArea(ResidentLiteralAreaDescriptor {
+                    source: Arc::clone(&descriptor.source),
+                    selection: descriptor.selection,
+                    first_slot: NonZeroU32::new(
+                        u32::try_from(
+                            destination_first
+                                .checked_add(1)
+                                .ok_or(B5ProjectionRejection::SlotOutOfBounds)?,
+                        )
+                        .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?,
+                    )
+                    .ok_or(B5ProjectionRejection::SlotOutOfBounds)?,
+                    slot_count: descriptor.slot_count,
                 })
             }
             DescriptorRecordKind::HamtMap => {
@@ -18702,14 +18990,15 @@ fn detach_descriptor_plan<'source, 'owner>(
                 children: none,
             })
         }
-        DescriptorRecordKind::ResidentMapOrigin => {
+        DescriptorRecordKind::ResidentMapOrigin | DescriptorRecordKind::ResidentLiteralArea => {
             Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
         }
-        DescriptorRecordKind::ResidentBinaryLease | DescriptorRecordKind::ResidentMatchContext => {
-            Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                detach_descriptor_family(plan.kind),
-            ))
-        }
+        DescriptorRecordKind::ResidentBinaryLease => Err(
+            RegionSetFragmentDetachRejection::UnsupportedFamily(TermFamily::Binary),
+        ),
+        DescriptorRecordKind::ResidentMatchContext => Err(
+            RegionSetFragmentDetachRejection::UnsupportedFamily(TermFamily::MatchContext),
+        ),
     }
 }
 
@@ -20580,6 +20869,20 @@ fn extend_b5_reachability(
                 }
             }
             DecodedExecutionWord::External(reference) => {
+                let index = usize::try_from(reference.owner_slot() - 1)
+                    .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+                if index >= source.descriptor.cold_len {
+                    return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
+                }
+                let (_, kind, record) = source.record_pointer(index)?;
+                if kind.kind == DescriptorRecordKind::ResidentLiteralArea {
+                    source.validate_external(reference, location)?;
+                    if reachability.descriptors[index] == 0 {
+                        let range = source.literal_cohort_range(record.literal_area())?;
+                        reachability.descriptors[range].fill(1);
+                    }
+                    continue;
+                }
                 if reference.kind() != ExternalKind::Boxed {
                     return Err(B5RelocationRejection::ExternalShapeMismatch { location });
                 }
@@ -20624,6 +20927,9 @@ fn extend_b5_reachability(
                             .float()
                             .validate()
                             .map_err(DescriptorPayloadRejection::Float)?;
+                    }
+                    DescriptorRecordKind::ResidentLiteralArea => {
+                        unreachable!("literal cohorts are marked before ordinary descriptor roots")
                     }
                     DescriptorRecordKind::ResidentRef
                     | DescriptorRecordKind::ResidentPort
@@ -21020,6 +21326,14 @@ fn b5_trace_traversal_bound(
                     .validate_cursor()
                     .map_err(DescriptorPayloadRejection::MatchContext)?;
                 1
+            }
+            DescriptorRecordKind::ResidentLiteralArea => {
+                let descriptor = record.literal_area();
+                descriptor.forest()?;
+                if index == (descriptor.first_slot.get() - 1) as usize {
+                    source.literal_cohort_range(descriptor)?;
+                }
+                0
             }
             DescriptorRecordKind::ResidentNativeRecord => {
                 // SAFETY: checked concrete-record premise.

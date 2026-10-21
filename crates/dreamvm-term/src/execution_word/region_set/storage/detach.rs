@@ -197,25 +197,6 @@ impl RegionSetFragmentDetachSession {
     }
 }
 
-pub(super) fn detach_descriptor_family(kind: DescriptorRecordKind) -> TermFamily {
-    match kind {
-        DescriptorRecordKind::ResidentBigInt => TermFamily::BigInt,
-        DescriptorRecordKind::ResidentFloat => TermFamily::Float,
-        DescriptorRecordKind::ResidentRef => TermFamily::Ref,
-        DescriptorRecordKind::ResidentMagicRef => TermFamily::MagicRef,
-        DescriptorRecordKind::ResidentFun => TermFamily::Fun,
-        DescriptorRecordKind::ResidentPort => TermFamily::Port,
-        DescriptorRecordKind::ResidentResource => TermFamily::Resource,
-        DescriptorRecordKind::ResidentPid => TermFamily::Pid,
-        DescriptorRecordKind::ResidentFlatMap => TermFamily::FlatMap,
-        DescriptorRecordKind::HamtMap => TermFamily::HamtMap,
-        DescriptorRecordKind::ResidentMapOrigin => TermFamily::HamtMap,
-        DescriptorRecordKind::ResidentBinaryLease => TermFamily::Binary,
-        DescriptorRecordKind::ResidentMatchContext => TermFamily::MatchContext,
-        DescriptorRecordKind::ResidentNativeRecord => TermFamily::NativeRecord,
-    }
-}
-
 pub(super) fn detach_direct_plan(
     source: &LiveB5Source<'_>,
     space: DirectSpace,

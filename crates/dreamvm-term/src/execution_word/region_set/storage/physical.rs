@@ -25,6 +25,7 @@ pub(super) enum ColdRecord {
     MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
     Hamt(HamtDescriptor),
+    LiteralArea(ControlBox<ResidentLiteralAreaDescriptor, OriginAllocator>),
 }
 
 impl ColdRecord {
@@ -52,6 +53,10 @@ impl ColdRecord {
             ResidentDescriptorInput::BinaryLease(record) => Self::BinaryLease(record),
             ResidentDescriptorInput::MatchContext(record) => Self::MatchContext(record),
             ResidentDescriptorInput::NativeRecord(record) => Self::NativeRecord(record),
+            ResidentDescriptorInput::LiteralArea(record) => Self::LiteralArea(
+                ControlBox::try_new_in(record, allocator.clone())
+                    .map_err(|_| B5BuildRejection::AllocationFailure)?,
+            ),
         })
     }
 
@@ -71,18 +76,28 @@ impl ColdRecord {
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
             Self::Hamt(_) => DescriptorRecordKind::HamtMap,
+            Self::LiteralArea(_) => DescriptorRecordKind::ResidentLiteralArea,
         }
     }
 
     fn maximum_boxed_bytes() -> usize {
         size_of::<ResidentFunDescriptor>().max(size_of::<ContainedMagicRefDescriptor>())
+            .max(size_of::<ResidentLiteralAreaDescriptor>())
     }
 
     pub(super) fn boxed_requested_bytes(&self) -> usize {
         match self {
             Self::MagicRef(_) => size_of::<ContainedMagicRefDescriptor>(),
             Self::Fun(_) => size_of::<ResidentFunDescriptor>(),
+            Self::LiteralArea(_) => size_of::<ResidentLiteralAreaDescriptor>(),
             _ => 0,
+        }
+    }
+
+    pub(super) fn literal_area(&self) -> &ResidentLiteralAreaDescriptor {
+        match self {
+            Self::LiteralArea(record) => record,
+            _ => panic!("a qualified record retains its literal-area kind"),
         }
     }
 
@@ -233,6 +248,13 @@ pub(super) struct ColdSlot {
     pub(super) placement: HeapObjectPlacement,
     pub(super) record: ColdRecord,
 }
+
+// Literal source metadata is an outlier box so ordinary cold seats retain
+// their selected physical footprint.
+const _: () = {
+    assert!(size_of::<ColdRecord>() == 48);
+    assert!(size_of::<ColdSlot>() == 64);
+};
 
 /// All entries, including the vacant suffix, are initialized safe values.
 /// The committed live extent stays in the core's canonical geometry.
