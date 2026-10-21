@@ -544,6 +544,52 @@ fn crc32_observable_contract_matches_pinned_otp() {
     assert_eq!(actual, expected);
 }
 
+/// This fixture explicitly calls erlang:subtract/2. The adjacent older list
+/// tests exercise the independent lists:subtract/2 provider instead.
+#[test]
+fn erlang_subtraction_phase_receipts_and_suffix_identity_match_pinned_otp() {
+    let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(error) => {
+            eprintln!("skipping erlang subtraction live differential: {error}");
+            return;
+        }
+    };
+    let erl = otp.executable("erl").expect("pinned OTP supplies erl");
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
+    let output = Command::new(erl)
+        .args(["+S", "1:1", "-noshell", "-pz"])
+        .arg(&fixture_dir)
+        .args([
+            "-eval",
+            "Bin = term_to_binary(bif_reduction_cost:erlang_subtract_oracle()), \
+             io:format(\"~s~n\", [binary:encode_hex(Bin)]), halt().",
+        ])
+        .output()
+        .expect("spawn pinned C BEAM erlang subtraction oracle");
+    assert!(
+        output.status.success(),
+        "pinned C BEAM erlang subtraction oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("OTP oracle stdout is UTF-8");
+    let hex = stdout.lines().last().expect("OTP emitted ETF hex").trim();
+    assert!(hex.len().is_multiple_of(2), "OTP emitted even-length hex");
+    let etf = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("OTP emitted valid hex"))
+        .collect::<Vec<_>>();
+    let expected = erly_etf::decode_with_prefix(&etf).expect("decode OTP subtraction oracle ETF");
+    let expected_fields = tuple(&expected);
+    assert!(bool_atom(&expected_fields[1]), "OTP reuses the small-RHS suffix");
+    assert!(bool_atom(&expected_fields[2]), "OTP reuses the set-sweep suffix");
+
+    let mut vm = build_vm();
+    let actual = run(&mut vm, "erlang_subtract_oracle");
+    assert_eq!(actual, expected);
+}
+
 /// Direct tests establish the stage boundary and exact root enumeration; this
 /// real-bytecode probe verifies resumption across validation, removal-set
 /// construction, and result sweep while a sibling remains runnable.

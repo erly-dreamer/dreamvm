@@ -39,6 +39,7 @@
 -module(bif_reduction_cost).
 -export([slope/0, interleave/0, slope_trapping/0, slope_deep/0,
          subtract_interleave/2, subtract_tail/2, subtract_catch/2,
+         erlang_subtract_oracle/0,
          reverse_interleave/1, reverse_tail/1, reverse_catch/1,
          argument_pin_oracle/0,
          seq_interleave/3, seq_tail/3,
@@ -307,6 +308,56 @@ subtract_catch(Lhs, Rhs) ->
     catch
         error:badarg -> caught
     end.
+
+%% These probes select erlang:subtract/2, not the independent native lists
+%% provider above. Inputs and receiver copies precede each reduction bracket.
+%% OTP 29.0.5 erl_bif_lists.c owns the threshold and phase-rounding laws.
+erlang_subtract_oracle() ->
+    Cases = [{lists:duplicate(16, x), lists:duplicate(33, y)},
+             {lists:duplicate(17, x), lists:duplicate(16, y)},
+             {lists:duplicate(17, x), lists:duplicate(17, y)},
+             {lists:duplicate(33, x), lists:duplicate(33, y)},
+             {lists:duplicate(33, x), lists:duplicate(17, x)},
+             {lists:duplicate(33, x), [x]},
+             {[1, 1.0, 1, 1.0], [1.0, 1]},
+             {[x], [x, y | bad]},
+             {[x | bad], []},
+             {[], [x | bad]}],
+    Receipts = [erlang_subtract_fresh(L, R) || {L, R} <- Cases],
+    Tail = lists:duplicate(33, tail),
+    {Receipts,
+     erlang_subtract_same([keep, x | Tail], [x], Tail),
+     erlang_subtract_same([keep | lists:seq(1,17)] ++ Tail,
+                         lists:seq(1,17), Tail)}.
+
+erlang_subtract_fresh(L, R) ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+        receive
+            {Left, Right} ->
+                {reductions, Before} = process_info(self(), reductions),
+                Result = try erlang:subtract(Left, Right)
+                         catch error:badarg -> badarg end,
+                {reductions, After} = process_info(self(), reductions),
+                Parent ! {self(), {After - Before, Result}}
+        end
+    end),
+    Pid ! {L, R},
+    receive {Pid, Receipt} -> Receipt end.
+
+%% Inspect sharing inside the receiver. Exporting a mailbox snapshot would
+%% copy its graph and could not establish identity in the process heap.
+erlang_subtract_same(L, R, Tail) ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+        receive
+            {Left, Right, Suffix} ->
+                Result = erlang:subtract(Left, Right),
+                Parent ! {self(), erts_debug:same(tl(Result), Suffix)}
+        end
+    end),
+    Pid ! {L, R, Tail},
+    receive {Pid, Same} -> Same end.
 
 %% Exercise a large lists:reverse/1 through the real scheduler while a sibling
 %% remains runnable. The direct Rust continuation test separately pins that
