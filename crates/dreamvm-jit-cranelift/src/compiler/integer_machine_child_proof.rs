@@ -224,6 +224,26 @@ fn inventory(function: &Function) -> impl Iterator<Item = (Inst, Opcode)> + '_ {
         .filter(|(_, opcode)| opcode.is_call())
 }
 
+fn verify_effect_inventory(function: &Function) -> Option<()> {
+    for index in 0..function.dfg.num_insts() {
+        let inst = Inst::from_u32(u32::try_from(index).ok()?);
+        let opcode = function.dfg.insts[inst].opcode();
+        let effect = opcode.is_call() || opcode.is_branch() || opcode.is_return()
+            || opcode.is_terminator() || opcode.can_load() || opcode.can_store()
+            || opcode.can_trap() || opcode.other_side_effects();
+        // Every admitted effect has a separate exact call, memory or control
+        // proof below. Pure SSA operations cannot introduce another effect.
+        // Inspect the entire DFG so detached conditional traps also refuse.
+        if effect && !matches!(opcode,
+            Opcode::Call | Opcode::CallIndirect | Opcode::Jump | Opcode::Brif
+                | Opcode::Return | Opcode::Load | Opcode::Store | Opcode::AtomicLoad)
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
 /// The only additional memory domain admitted by this one-child body. Values
 /// are recovered from the actual call operands, not emitter-supplied labels.
 struct ChildMemory {
@@ -526,6 +546,7 @@ pub(crate) fn verify_body(
     if !draft.context.func.global_values.is_empty() || draft.context.func.stack_limit.is_some() {
         return None;
     }
+    verify_effect_inventory(&draft.context.func)?;
     draft.before_instruction_schema().ok()?;
     let function = &draft.context.func;
     let entry_block = function.layout.blocks().next()?;
@@ -1473,6 +1494,7 @@ pub(crate) fn verify_entry(
     {
         return None;
     }
+    verify_effect_inventory(function)?;
     let entry = function.layout.blocks().next()?;
     let params = function.dfg.block_params(entry);
     let mut calls = inventory(function);
@@ -1596,6 +1618,34 @@ mod tests {
             .find(|(_, opcode)| *opcode == Opcode::CallIndirect)
             .unwrap()
             .0
+    }
+
+    fn insert_effect(function: &mut Function, anchor: Inst, mutation: usize, detached: bool) {
+        let entry = function.layout.blocks().next().unwrap();
+        let condition = function.dfg.block_params(entry)[0];
+        let mut cursor = FuncCursor::new(function).at_inst(anchor);
+        let effect = match mutation {
+            0 => cursor.ins().trapz(condition, cranelift_codegen::ir::TrapCode::INTEGER_OVERFLOW),
+            1 => cursor.ins().trapnz(condition, cranelift_codegen::ir::TrapCode::INTEGER_OVERFLOW),
+            _ => cursor.ins().fence(),
+        };
+        if detached { function.layout.remove_inst(effect); }
+    }
+
+    #[test]
+    fn non_call_effects_refuse_in_closed_and_linked_bodies() {
+        for (fixture, head) in [("fib", "fib"), ("jit_callext_a", "run")] {
+            for mutation in 0..3 {
+                for detached in [false, true] {
+                    let (mut draft, identity) = draft(fixture, head);
+                    assert!(verify_body(&draft, identity).is_some());
+                    let anchor = draft.context.func.layout.last_inst(draft.refusal.block).unwrap();
+                    insert_effect(&mut draft.context.func, anchor, mutation, detached);
+                    assert!(verify_body(&draft, identity).is_none(),
+                        "{fixture}, effect {mutation}, detached {detached}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1832,7 +1882,7 @@ mod tests {
         use cranelift_codegen::settings;
         use cranelift_module::{Linkage, Module, default_libcall_names};
         use cranelift_object::{ObjectBuilder, ObjectModule};
-        for mutation in 0..4 {
+        for mutation in 0..10 {
             let (body, identity) = draft("fib", "fib");
             let isa = cranelift_native::builder()
                 .unwrap()
@@ -1884,7 +1934,7 @@ mod tests {
                     let value = cursor.ins().iconst(I64, 0);
                     cursor.ins().store(MemFlagsData::new(), value, code, 0);
                 }
-                _ => {
+                3 => {
                     let headers = function.layout.blocks().nth(1).unwrap();
                     let branch = function.layout.last_inst(headers).unwrap();
                     let value = FuncCursor::new(function)
@@ -1893,6 +1943,7 @@ mod tests {
                         .iconst(cranelift_codegen::ir::types::I8, 1);
                     function.dfg.inst_args_mut(branch)[0] = value;
                 }
+                _ => insert_effect(function, call, (mutation - 4) % 3, mutation >= 7),
             }
             assert!(
                 verify_entry(function, identity).is_none(),
