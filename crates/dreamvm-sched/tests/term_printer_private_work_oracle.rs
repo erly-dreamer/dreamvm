@@ -19,10 +19,11 @@ fn run_dream(function: &str) -> Term {
     harness
         .load_fixture(FIXTURE)
         .expect("load real printer fixture");
-    harness
+    let result = harness
         .run_scheduled_etf(FIXTURE, function, &[])
         .result
-        .unwrap_or_else(|failure| panic!("{function}/0 failed: {failure:?}"))
+        .unwrap_or_else(|failure| panic!("{function}/0 failed: {failure:?}"));
+    dreamvm_etf::owned_to_etf(result).expect("printer result has a portable ETF form")
 }
 
 fn receipt_rows(result: &Term) -> Vec<Term> {
