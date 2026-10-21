@@ -71,7 +71,7 @@ impl OwnedTermVisitor for MessageVisitor {
     }
 }
 impl RustProcess for MeshReceiver {
-    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, message: OwnedTerm) {
         let mut visitor = MessageVisitor(Vec::new());
         message
             .visit_consuming(&mut visitor)
@@ -88,7 +88,6 @@ impl RustProcess for MeshReceiver {
                 .expect("observations")
                 .push((tag.as_str().to_owned(), node.as_str().to_owned()));
         }
-        Vec::new()
     }
 }
 

@@ -20,9 +20,8 @@ use std::sync::{
 struct Sink(Arc<AtomicUsize>);
 
 impl RustProcess for Sink {
-    fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, _msg: OwnedTerm) {
         self.0.fetch_add(1, Ordering::Relaxed);
-        Vec::new()
     }
 }
 

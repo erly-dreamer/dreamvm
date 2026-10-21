@@ -366,7 +366,7 @@ impl RustProcess for PgScopeProcess {
 
     /// Forward one selected mailbox owner without reconstructing a process
     /// term or retaining a resident heap borrow across the host-task channel.
-    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, msg: OwnedTerm) {
         if self.runtime.is_none() {
             self.runtime = self
                 .runtime_receiver
@@ -380,7 +380,6 @@ impl RustProcess for PgScopeProcess {
             scope: self.scope.clone(),
             message: self.pending.track(msg),
         });
-        Vec::new()
     }
 }
 

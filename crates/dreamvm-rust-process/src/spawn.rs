@@ -42,9 +42,7 @@ pub fn prepare_reserved_rust_process<T: RustProcess>(
 ///
 /// struct Echo;
 /// impl RustProcess for Echo {
-///     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
-///         vec![msg]
-///     }
+///     fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
 /// }
 ///
 /// let atom_table = Arc::new(AtomTable::new(64));

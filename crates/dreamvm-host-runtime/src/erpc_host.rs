@@ -192,12 +192,7 @@ impl Drop for SupervisedErpcHost {
 impl dreamvm_rust_process::RustProcess for SupervisedErpcHost {
     /// Consume selected mailbox ownership even though erpc has no mailbox
     /// protocol. The typed request channel remains the only request ingress.
-    fn handle_message_owned(
-        &mut self,
-        _msg: dreamvm_term::OwnedTerm,
-    ) -> Vec<dreamvm_term::OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {}
 }
 
 /// Install the optional erpc host without replacing BEAM-native dispatch.

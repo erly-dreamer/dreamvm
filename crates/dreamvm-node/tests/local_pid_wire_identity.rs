@@ -67,9 +67,7 @@ const COOKIE: &str = "c4cwirecookie";
 struct SelectedSendOrigin;
 
 impl RustProcess for SelectedSendOrigin {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 fn selected_send_origin(scheduler: &mut Scheduler) -> (DreamPid, DreamSubstrateTx) {

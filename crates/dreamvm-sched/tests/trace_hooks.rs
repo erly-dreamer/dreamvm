@@ -286,9 +286,7 @@ fn send_trace_fires_when_the_target_is_a_native_process_on_beam_stack() {
     /// A trivial native process; it only needs to exist as a send target.
     struct Echo;
     impl RustProcess for Echo {
-        fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
-            vec![msg]
-        }
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
     }
 
     let (mut sched, module) = build_sched_with_trace_events();
@@ -466,12 +464,11 @@ fn recv_trace_event_emitted_for_native_process() {
 
     struct Recorder(Arc<Mutex<Vec<erly_etf::Term>>>);
     impl RustProcess for Recorder {
-        fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+        fn handle_message_owned(&mut self, msg: OwnedTerm) {
             self.0
                 .lock()
                 .expect("recorder lock")
                 .push(owned_to_etf(msg).expect("native received portable payload"));
-            Vec::new()
         }
     }
 
@@ -538,9 +535,7 @@ fn native_receive_installs_and_resets_seq_trace_token() {
 
     struct Sink;
     impl RustProcess for Sink {
-        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
-            Vec::new()
-        }
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
     }
 
     let (mut sched, _module) = build_sched_with_trace_events();

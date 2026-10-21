@@ -57,9 +57,7 @@ const COOKIE: &str = "c3poolcookie";
 struct SelectedSendOrigin;
 
 impl RustProcess for SelectedSendOrigin {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 /// An initiator identity that advertises `DFLAG_PUBLISHED` (the normal/visible

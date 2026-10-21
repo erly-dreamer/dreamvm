@@ -11101,12 +11101,7 @@ mod tests {
         struct IdleHost;
 
         impl dreamvm_rust_process::RustProcess for IdleHost {
-            fn handle_message_owned(
-                &mut self,
-                _msg: dreamvm_term::OwnedTerm,
-            ) -> Vec<dreamvm_term::OwnedTerm> {
-                Vec::new()
-            }
+            fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {}
         }
 
         let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
@@ -11323,12 +11318,7 @@ mod tests {
 
         struct Idle;
         impl RustProcess for Idle {
-            fn handle_message_owned(
-                &mut self,
-                _msg: dreamvm_term::OwnedTerm,
-            ) -> Vec<dreamvm_term::OwnedTerm> {
-                Vec::new()
-            }
+            fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {}
         }
 
         let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
@@ -11531,10 +11521,7 @@ mod tests {
     struct PanickingRustHost;
 
     impl dreamvm_rust_process::RustProcess for PanickingRustHost {
-        fn handle_message_owned(
-            &mut self,
-            _msg: dreamvm_term::OwnedTerm,
-        ) -> Vec<dreamvm_term::OwnedTerm> {
+        fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {
             panic!("scheduler-driven Rust host failed")
         }
     }
@@ -16744,12 +16731,7 @@ mod tests {
     fn admit_host_ingress_sender(sched: &mut Scheduler) -> DreamPid {
         struct Sender;
         impl dreamvm_rust_process::RustProcess for Sender {
-            fn handle_message_owned(
-                &mut self,
-                _message: dreamvm_term::OwnedTerm,
-            ) -> Vec<dreamvm_term::OwnedTerm> {
-                Vec::new()
-            }
+            fn handle_message_owned(&mut self, _message: dreamvm_term::OwnedTerm) {}
         }
         sched
             .admit_root_rust_host(
@@ -16984,12 +16966,7 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         struct Sender;
         impl dreamvm_rust_process::RustProcess for Sender {
-            fn handle_message_owned(
-                &mut self,
-                _message: dreamvm_term::OwnedTerm,
-            ) -> Vec<dreamvm_term::OwnedTerm> {
-                Vec::new()
-            }
+            fn handle_message_owned(&mut self, _message: dreamvm_term::OwnedTerm) {}
         }
         let sender = sched
             .admit_root_rust_host(
@@ -17073,12 +17050,7 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         struct Sender;
         impl dreamvm_rust_process::RustProcess for Sender {
-            fn handle_message_owned(
-                &mut self,
-                _message: dreamvm_term::OwnedTerm,
-            ) -> Vec<dreamvm_term::OwnedTerm> {
-                Vec::new()
-            }
+            fn handle_message_owned(&mut self, _message: dreamvm_term::OwnedTerm) {}
         }
         let sender = sched
             .admit_root_rust_host(
@@ -17777,14 +17749,10 @@ mod tests {
             observed_pid: Arc<Mutex<Option<dreamvm_term::Pid>>>,
         }
         impl RustProcess for Recorder {
-            fn handle_message_owned(
-                &mut self,
-                _msg: dreamvm_term::OwnedTerm,
-            ) -> Vec<dreamvm_term::OwnedTerm> {
+            fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {
                 self.seen.fetch_add(1, Ordering::SeqCst);
                 *self.observed_pid.lock().expect("pid observation lock") =
                     dreamvm_resources::async_bif::current_pid();
-                Vec::new()
             }
         }
 
@@ -17851,12 +17819,7 @@ mod tests {
         /// Consumes each message; the reduction cost is one-per-message.
         struct Sink;
         impl RustProcess for Sink {
-            fn handle_message_owned(
-                &mut self,
-                _msg: dreamvm_term::OwnedTerm,
-            ) -> Vec<dreamvm_term::OwnedTerm> {
-                Vec::new()
-            }
+            fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {}
         }
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
@@ -17920,21 +17883,11 @@ mod tests {
 
         struct Alpha;
         impl RustProcess for Alpha {
-            fn handle_message_owned(
-                &mut self,
-                _msg: dreamvm_term::OwnedTerm,
-            ) -> Vec<dreamvm_term::OwnedTerm> {
-                Vec::new()
-            }
+            fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {}
         }
         struct Beta;
         impl RustProcess for Beta {
-            fn handle_message_owned(
-                &mut self,
-                _msg: dreamvm_term::OwnedTerm,
-            ) -> Vec<dreamvm_term::OwnedTerm> {
-                Vec::new()
-            }
+            fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {}
         }
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());

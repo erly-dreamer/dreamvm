@@ -19,9 +19,9 @@ pub enum ExitDisposition {
 
 /// A Rust struct that participates in the BEAM actor model as a process.
 ///
-/// Implementors receive messages from their mailbox via `handle_message_owned` and
-/// return zero or more reply terms. The host (`RustProcessHost`) drives the
-/// trait and integrates with scheduler-owned resident lifecycle.
+/// Implementors receive messages from their mailbox via `handle_message_owned`.
+/// The host (`RustProcessHost`) drives the trait and integrates with
+/// scheduler-owned resident lifecycle.
 ///
 /// # BEAM analogy
 ///
@@ -41,9 +41,9 @@ pub enum ExitDisposition {
 /// # Scope
 ///
 /// The trait deliberately exposes no scheduler handle or peer-send operation.
-/// It receives a message, may mutate its state, and returns terms to its
-/// driver. Higher-level process homes provide async waits, timers, links,
-/// monitors, and typed messaging through a context object.
+/// It receives a message and may mutate its state. Higher-level process homes
+/// provide async waits, timers, links, monitors, and typed messaging through a
+/// context object.
 pub trait RustProcess: Send + Sync + 'static {
     /// Generation-local accounting for messages this implementation forwards
     /// to another execution home.
@@ -79,13 +79,12 @@ pub trait RustProcess: Send + Sync + 'static {
         crate::take_native_message_with_residents(residents, pid)
     }
 
-    /// Consume one mailbox owner and return independently owned
-    /// replies.
+    /// Consume one mailbox message.
     ///
     /// The host never reconstructs a process-affine term or retains a
     /// resident heap borrow while Rust code runs.
     #[doc(hidden)]
-    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm>;
+    fn handle_message_owned(&mut self, msg: OwnedTerm);
 
     /// Cancel hosted work for an untrappable kill without running an exit
     /// callback. The scheduler closes the resource immediately afterward.

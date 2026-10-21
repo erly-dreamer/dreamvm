@@ -40,9 +40,7 @@ const THIRD_SCHED: usize = 2;
 
 struct IdleHost;
 impl dreamvm_rust_process::RustProcess for IdleHost {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 fn spawn_host(scheduler: &mut Scheduler) -> DreamPid {

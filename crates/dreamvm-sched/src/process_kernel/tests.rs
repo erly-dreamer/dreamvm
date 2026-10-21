@@ -6042,12 +6042,7 @@ impl dreamvm_rust_process::RustProcess for RootAdmissionProbe {
         Some(self.tracker.clone())
     }
 
-    fn handle_message_owned(
-        &mut self,
-        _msg: dreamvm_term::OwnedTerm,
-    ) -> Vec<dreamvm_term::OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {}
 
     fn handle_exit_owned(
         &mut self,
@@ -6370,9 +6365,7 @@ fn pre_seating_apply_incident_settles_original_producer_after_owner_exit() {
         kills: Arc<AtomicUsize>,
     }
     impl dreamvm_rust_process::RustProcess for DeferredProbe {
-        fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-            Vec::new()
-        }
+        fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 
         fn handle_kill(&mut self) {
             self.kills.fetch_add(1, Ordering::SeqCst);
@@ -7585,12 +7578,7 @@ fn taskless_collection_refuses_native_owner_rust_host() {
     struct OpaqueHost;
 
     impl dreamvm_rust_process::RustProcess for OpaqueHost {
-        fn handle_message_owned(
-            &mut self,
-            _msg: dreamvm_term::OwnedTerm,
-        ) -> Vec<dreamvm_term::OwnedTerm> {
-            Vec::new()
-        }
+        fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {}
     }
 
     let mut kernel = claimed_kernel();
@@ -7612,9 +7600,7 @@ fn taskless_collection_refuses_native_owner_rust_host() {
 fn native_literal_release_without_references_finishes_without_collection() {
     struct Host;
     impl dreamvm_rust_process::RustProcess for Host {
-        fn handle_message_owned(&mut self, _: OwnedTerm) -> Vec<OwnedTerm> {
-            Vec::new()
-        }
+        fn handle_message_owned(&mut self, _: OwnedTerm) {}
     }
 
     let mut kernel = claimed_kernel();
@@ -7713,9 +7699,8 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
 
     struct Host(Arc<AtomicUsize>);
     impl dreamvm_rust_process::RustProcess for Host {
-        fn handle_message_owned(&mut self, _: OwnedTerm) -> Vec<OwnedTerm> {
+        fn handle_message_owned(&mut self, _: OwnedTerm) {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Vec::new()
         }
     }
     enum Finish {
@@ -8142,9 +8127,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
 fn native_host_service_retains_accepted_cold_introspection() {
     struct Host;
     impl dreamvm_rust_process::RustProcess for Host {
-        fn handle_message_owned(&mut self, _: OwnedTerm) -> Vec<OwnedTerm> {
-            Vec::new()
-        }
+        fn handle_message_owned(&mut self, _: OwnedTerm) {}
     }
     let mut kernel = claimed_kernel();
     let pid = kernel
@@ -8219,12 +8202,8 @@ fn native_kernel_drives_rust_host_through_resident_operations() {
     struct RecordingHost(Arc<AtomicUsize>);
 
     impl dreamvm_rust_process::RustProcess for RecordingHost {
-        fn handle_message_owned(
-            &mut self,
-            _msg: dreamvm_term::OwnedTerm,
-        ) -> Vec<dreamvm_term::OwnedTerm> {
+        fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Vec::new()
         }
     }
 
@@ -8282,12 +8261,8 @@ fn native_host_collection_applies_max_heap_policy_to_drained_owner() {
     struct RecordingHost(Arc<AtomicUsize>);
 
     impl dreamvm_rust_process::RustProcess for RecordingHost {
-        fn handle_message_owned(
-            &mut self,
-            _msg: dreamvm_term::OwnedTerm,
-        ) -> Vec<dreamvm_term::OwnedTerm> {
+        fn handle_message_owned(&mut self, _msg: dreamvm_term::OwnedTerm) {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Vec::new()
         }
     }
 
@@ -8403,9 +8378,7 @@ fn native_host_collection_applies_max_heap_policy_to_drained_owner() {
 fn rust_host_source_detach_charges_retry_and_ready_to_process_and_vm() {
     struct OpaqueHost;
     impl dreamvm_rust_process::RustProcess for OpaqueHost {
-        fn handle_message_owned(&mut self, _: OwnedTerm) -> Vec<OwnedTerm> {
-            Vec::new()
-        }
+        fn handle_message_owned(&mut self, _: OwnedTerm) {}
     }
 
     let spawn_defaults = Arc::new(SpawnDefaultsStore::new());

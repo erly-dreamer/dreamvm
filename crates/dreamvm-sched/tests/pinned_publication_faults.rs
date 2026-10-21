@@ -27,12 +27,7 @@ static FAULT_SERIAL: Mutex<()> = Mutex::new(());
 struct PublicationSender;
 
 impl RustProcess for PublicationSender {
-    fn handle_message_owned(
-        &mut self,
-        _message: dreamvm_term::OwnedTerm,
-    ) -> Vec<dreamvm_term::OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: dreamvm_term::OwnedTerm) {}
 }
 
 struct FaultReset;

@@ -23,9 +23,7 @@ const DRIVE_BUDGET: usize = 10_000;
 struct PortDataSender;
 
 impl dreamvm_rust_process::RustProcess for PortDataSender {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 fn fixture_bif_table() -> BifTable {

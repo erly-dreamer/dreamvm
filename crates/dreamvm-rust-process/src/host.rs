@@ -40,9 +40,9 @@ pub fn take_native_message_with_residents(
 ///
 /// # Driving
 ///
-/// Call `drive(&mut table)` to flush all pending messages from the process's
-/// mailbox through `RustProcess::handle_message`. Any reply terms returned
-/// by `handle_message` are accumulated and returned to the caller.
+/// Call `drive_selected_with_residents` (or `DriveRustProcess::drive`) to flush
+/// pending messages from the process's mailbox through
+/// `RustProcess::handle_message_owned`.
 ///
 /// # Exit
 ///
@@ -64,7 +64,7 @@ pub struct RustProcessHost<T: RustProcess> {
     ///
     /// `Resource<T>` holds the implementation inside a `Mutex<Option<T>>`.
     /// Message dispatch borrows `&mut T` through `Resource::with_value_mut` for
-    /// the duration of `handle_message`.
+    /// the duration of `handle_message_owned`.
     resource: Resource<T>,
     /// Removed selected message whose receive event must publish first.
     pending_selected_message: Option<OwnedTerm>,
@@ -213,7 +213,7 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
     }
 
     fn drive(&mut self, residents: &mut ResidentOps<'_>) -> DriveOutcome {
-        let (_replies, messages, receive_trace, stop) =
+        let (messages, receive_trace, stop) =
             RustProcessHost::drive_selected_with_residents(self, residents);
         DriveOutcome {
             messages,
@@ -298,7 +298,6 @@ impl<T: RustProcess> RustProcessHost<T> {
         &mut self,
         residents: &mut ResidentOps<'_>,
     ) -> (
-        Vec<OwnedTerm>,
         u32,
         Option<SelectedNativeReceiveTrace>,
         SelectedRustProcessDriveStop,
@@ -309,7 +308,6 @@ impl<T: RustProcess> RustProcessHost<T> {
         );
         if self.resource.is_closed() {
             return (
-                Vec::new(),
                 0,
                 None,
                 SelectedRustProcessDriveStop::Fatal(RustHostFatalExit::Closed),
@@ -324,20 +322,13 @@ impl<T: RustProcess> RustProcessHost<T> {
                 }))
             };
             return match outcome {
-                Ok(Ok(replies)) => (
-                    replies,
-                    0,
-                    None,
-                    SelectedRustProcessDriveStop::MessageDispatched,
-                ),
+                Ok(Ok(())) => (0, None, SelectedRustProcessDriveStop::MessageDispatched),
                 Ok(Err(_closed)) => (
-                    Vec::new(),
                     0,
                     None,
                     SelectedRustProcessDriveStop::Fatal(RustHostFatalExit::Closed),
                 ),
                 Err(payload) => (
-                    Vec::new(),
                     0,
                     None,
                     SelectedRustProcessDriveStop::Fatal(self.exit_on_panic_selected(&*payload)),
@@ -356,7 +347,6 @@ impl<T: RustProcess> RustProcessHost<T> {
             Ok(Ok(taken)) => taken,
             Ok(Err(_closed)) => {
                 return (
-                    Vec::new(),
                     0,
                     None,
                     SelectedRustProcessDriveStop::Fatal(RustHostFatalExit::Closed),
@@ -364,7 +354,6 @@ impl<T: RustProcess> RustProcessHost<T> {
             }
             Err(payload) => {
                 return (
-                    Vec::new(),
                     0,
                     None,
                     SelectedRustProcessDriveStop::Fatal(self.exit_on_panic_selected(&*payload)),
@@ -374,20 +363,10 @@ impl<T: RustProcess> RustProcessHost<T> {
         let (message, token) = match taken {
             Ok(Some(message)) => message,
             Ok(None) => {
-                return (
-                    Vec::new(),
-                    0,
-                    None,
-                    SelectedRustProcessDriveStop::MailboxEmpty,
-                );
+                return (0, None, SelectedRustProcessDriveStop::MailboxEmpty);
             }
             Err(rejection) => {
-                return (
-                    Vec::new(),
-                    0,
-                    None,
-                    SelectedRustProcessDriveStop::Retry(rejection),
-                );
+                return (0, None, SelectedRustProcessDriveStop::Retry(rejection));
             }
         };
         if let Some(token) = token {
@@ -397,7 +376,6 @@ impl<T: RustProcess> RustProcessHost<T> {
             };
             self.pending_selected_message = Some(message);
             return (
-                Vec::new(),
                 1,
                 Some(receive_trace),
                 SelectedRustProcessDriveStop::ReceiveTracePending,
@@ -411,20 +389,13 @@ impl<T: RustProcess> RustProcessHost<T> {
             }))
         };
         match outcome {
-            Ok(Ok(replies)) => (
-                replies,
-                1,
-                None,
-                SelectedRustProcessDriveStop::MessageDispatched,
-            ),
+            Ok(Ok(())) => (1, None, SelectedRustProcessDriveStop::MessageDispatched),
             Ok(Err(_closed)) => (
-                Vec::new(),
                 1,
                 None,
                 SelectedRustProcessDriveStop::Fatal(RustHostFatalExit::Closed),
             ),
             Err(payload) => (
-                Vec::new(),
                 1,
                 None,
                 SelectedRustProcessDriveStop::Fatal(self.exit_on_panic_selected(&*payload)),

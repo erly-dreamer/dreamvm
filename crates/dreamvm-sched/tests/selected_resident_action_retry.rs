@@ -205,9 +205,8 @@ fn rust_host_action_retry_retains_rooted_front_until_exact_inventory_install() {
     struct RecordingHost(Arc<AtomicUsize>);
 
     impl RustProcess for RecordingHost {
-        fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+        fn handle_message_owned(&mut self, _message: OwnedTerm) {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Vec::new()
         }
     }
 

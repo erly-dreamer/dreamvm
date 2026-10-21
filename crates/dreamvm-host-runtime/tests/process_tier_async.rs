@@ -1304,7 +1304,7 @@ fn panicking_receive_hook_exits_its_owner_without_unwinding_scheduler() {
         > {
             panic!("receive hook fixture");
         }
-        fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+        fn handle_message_owned(&mut self, _message: OwnedTerm) {
             panic!("a failed receive cannot dispatch a message");
         }
     }

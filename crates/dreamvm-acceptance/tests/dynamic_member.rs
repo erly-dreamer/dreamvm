@@ -132,9 +132,8 @@ struct SchedulerStartup {
 type MemberMessages = Arc<Mutex<Vec<OwnedTerm>>>;
 struct MemberReceiver(MemberMessages);
 impl RustProcess for MemberReceiver {
-    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, message: OwnedTerm) {
         self.0.lock().expect("member observations").push(message);
-        Vec::new()
     }
 }
 

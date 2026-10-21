@@ -106,10 +106,9 @@ fn resident_service_polls_initial_and_arrival_work_but_not_idle_hosts() {
             self.polls.fetch_add(1, Ordering::SeqCst);
             dreamvm_rust_process::take_native_message_with_residents(residents, pid)
         }
-        fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+        fn handle_message_owned(&mut self, message: OwnedTerm) {
             assert_eq!(message.as_portable_small(), Some(19));
             self.messages.fetch_add(1, Ordering::SeqCst);
-            Vec::new()
         }
     }
     std::thread::Builder::new()

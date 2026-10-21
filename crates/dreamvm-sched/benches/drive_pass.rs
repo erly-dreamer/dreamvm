@@ -45,9 +45,7 @@ use dreamvm_term::{OwnedTerm, Pid as DreamPid};
 /// pass charges it one reduction per message regardless of body.
 struct Sink;
 impl RustProcess for Sink {
-    fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
 }
 
 /// Number of installed hosts for the N-hosts workloads. Matches the real

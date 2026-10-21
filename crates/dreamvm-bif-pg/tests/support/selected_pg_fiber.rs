@@ -35,9 +35,7 @@ struct FiberLifecycle {
 struct PgBatchMember;
 
 impl dreamvm_rust_process::RustProcess for PgBatchMember {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 /// Drive a real host-backed PG membership notification through the installed

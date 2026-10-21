@@ -190,9 +190,8 @@ impl dreamvm_rust_process::RustProcess for SupervisedIoHost {
 
     /// Move one selected mailbox owner to the drive task without rebuilding a
     /// raw process term or retaining a resident heap borrow across the channel.
-    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, msg: OwnedTerm) {
         let _ = self.inbound_tx.send(self.pending.track(msg));
-        Vec::new()
     }
 }
 

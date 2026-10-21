@@ -658,7 +658,7 @@ impl RustProcess for TaskBridge {
         taken
     }
 
-    fn handle_message_owned(&mut self, source: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, source: OwnedTerm) {
         let (retired, waker) = {
             let mut state = self
                 .mailbox
@@ -691,7 +691,6 @@ impl RustProcess for TaskBridge {
         if let Some(waker) = waker {
             waker.wake();
         }
-        Vec::new()
     }
 }
 

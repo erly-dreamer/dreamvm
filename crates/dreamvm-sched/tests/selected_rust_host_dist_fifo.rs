@@ -16,7 +16,7 @@ use erly_symbols::{Atom, NodeName};
 struct RecordingHost(Arc<Mutex<Vec<String>>>);
 
 impl RustProcess for RecordingHost {
-    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, message: OwnedTerm) {
         let message = dreamvm_etf::owned_to_etf(message)
             .expect("the distribution fixture message converts to ETF");
         let tag = match &message {
@@ -33,7 +33,6 @@ impl RustProcess for RecordingHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(tag);
-        Vec::new()
     }
 }
 

@@ -42,9 +42,8 @@ const FRAMES: usize = 20;
 struct Counter(Arc<AtomicUsize>);
 
 impl RustProcess for Counter {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Vec::new()
     }
 }
 

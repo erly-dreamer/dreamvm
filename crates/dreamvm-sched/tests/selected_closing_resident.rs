@@ -26,21 +26,11 @@ struct CountedProcess(Arc<AtomicUsize>);
 struct FiberDropProbe(Arc<AtomicUsize>);
 
 impl dreamvm_rust_process::RustProcess for IdleProcess {
-    fn handle_message_owned(
-        &mut self,
-        _message: dreamvm_term::OwnedTerm,
-    ) -> Vec<dreamvm_term::OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: dreamvm_term::OwnedTerm) {}
 }
 
 impl dreamvm_rust_process::RustProcess for CountedProcess {
-    fn handle_message_owned(
-        &mut self,
-        _message: dreamvm_term::OwnedTerm,
-    ) -> Vec<dreamvm_term::OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: dreamvm_term::OwnedTerm) {}
 }
 
 impl Drop for CountedProcess {

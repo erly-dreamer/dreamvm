@@ -71,11 +71,10 @@ impl EmptyProcess {
 }
 
 impl RustProcess for EmptyProcess {
-    fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, _msg: OwnedTerm) {
         if let Some(mut receiver) = self.runtime.take() {
             let _ = receiver.take_if_active();
         }
-        Vec::new()
     }
 }
 
@@ -102,9 +101,8 @@ struct MonitorProbe {
 }
 
 impl RustProcess for MonitorProbe {
-    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, msg: OwnedTerm) {
         self.messages.lock().expect("monitor probe lock").push(msg);
-        Vec::new()
     }
 }
 

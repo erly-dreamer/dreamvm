@@ -86,7 +86,7 @@ impl OwnedTermVisitor for MonitorVisitor {
 }
 
 impl RustProcess for BusyMonitor {
-    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, message: OwnedTerm) {
         let mut visitor = MonitorVisitor(Vec::new());
         message
             .visit_consuming(&mut visitor)
@@ -108,7 +108,6 @@ impl RustProcess for BusyMonitor {
             .lock()
             .expect("monitor observations")
             .push((sender.clone(), port.clone()));
-        Vec::new()
     }
 }
 

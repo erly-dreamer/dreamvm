@@ -49,9 +49,8 @@ struct MessageSink {
 type SinkTerm = OwnedTerm;
 
 impl RustProcess for MessageSink {
-    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, msg: OwnedTerm) {
         let _ = self.tx.send(msg);
-        Vec::new()
     }
 }
 
@@ -654,12 +653,11 @@ mod tests {
     }
 
     impl RustProcess for SlowHost {
-        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) {
             if let Some(started) = self.started.take() {
                 let _ = started.send(());
             }
             std::thread::sleep(Duration::from_millis(200));
-            Vec::new()
         }
     }
 

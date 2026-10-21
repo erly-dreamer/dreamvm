@@ -330,9 +330,8 @@ impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
     /// Move one selected server request into the drive task. Channel close and
     /// host teardown consume every queued owner through the ordinary pending
     /// message drop path.
-    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, msg: OwnedTerm) {
         let _ = self.inbound_tx.send(self.pending.track(msg));
-        Vec::new()
     }
 }
 

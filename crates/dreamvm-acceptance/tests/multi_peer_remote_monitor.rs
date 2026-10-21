@@ -60,7 +60,7 @@ impl OwnedTermVisitor for Visitor {
 }
 struct Observer(Arc<Mutex<Vec<Observation>>>);
 impl RustProcess for Observer {
-    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, message: OwnedTerm) {
         let mut visitor = Visitor(Vec::new());
         message
             .visit_consuming(&mut visitor)
@@ -152,14 +152,11 @@ impl RustProcess for Observer {
             _ => panic!("unexpected monitor observer message"),
         };
         self.0.lock().expect("observations").push(observation);
-        Vec::new()
     }
 }
 struct Target;
 impl RustProcess for Target {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 struct MonitorNode {

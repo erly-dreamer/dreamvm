@@ -125,12 +125,12 @@ drive reports an abnormal `closed` exit even when the mailbox is empty. The
 scheduler applies the same lifecycle cleanup instead of panicking or leaving a
 resident process without a driver.
 
-### Replies
+### Replies and effects
 
-The callback returns `Vec<OwnedTerm>`. Scheduler-hosted OTP services reply through their
-scheduler-owned host-effect channel, so the object-safe driver discards inline
-return owners and retains only the work count, optional owned receive-trace
-event, and typed stop outcome.
+The message callback returns `()`. Scheduler-hosted OTP services and application
+processes reply through channels, tasks, or their scheduler-owned host-effect
+channel. The object-safe driver returns only the work count, optional owned
+receive-trace event, and typed stop outcome.
 
 ## Feature flags
 
@@ -146,7 +146,7 @@ The crate tests cover:
 
 - guarded spawn, process-limit rejection, and capacity recovery after exit;
 - rejection of foreign and external same-visible pids without mailbox mutation;
-- mailbox arrival order and reply collection;
+- mailbox arrival order and message dispatch;
 - normal exit, link propagation, monitor delivery, and resource closure;
 - contained callback panics and bounded exit reasons;
 - receive and sequential-trace behavior in BEAM-capable builds;

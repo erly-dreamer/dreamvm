@@ -37,9 +37,7 @@ impl Drop for Child {
     }
 }
 impl dreamvm_rust_process::RustProcess for Child {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 fn pin(cpu: usize) {

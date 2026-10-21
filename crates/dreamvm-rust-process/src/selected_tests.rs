@@ -14,9 +14,7 @@ use crate::{
 struct OwnedEcho;
 
 impl RustProcess for OwnedEcho {
-    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
-        vec![message]
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 struct ExitRecorder {
@@ -24,9 +22,7 @@ struct ExitRecorder {
 }
 
 impl RustProcess for ExitRecorder {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 
     fn handle_exit_owned(&mut self, _reason: OwnedTerm) -> ExitDisposition {
         self.exited.store(true, Ordering::SeqCst);

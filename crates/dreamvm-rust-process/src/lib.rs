@@ -2,7 +2,7 @@
 //! monitors.
 //!
 //! A [`RustProcess`] implementation is a Rust value that receives values from
-//! an ordinary process mailbox and returns zero or more replies per message.
+//! an ordinary process mailbox.
 //! The runtime uses move-only `OwnedTerm` callbacks. [`RustProcessHost`]
 //! dispatches those callbacks and
 //! owns the resource wrapper whose closure runs `T::drop` deterministically on
@@ -28,9 +28,7 @@
 //!
 //! struct Echo;
 //! impl RustProcess for Echo {
-//!     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
-//!         vec![msg]
-//!     }
+//!     fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
 //! }
 //!
 //! let atom_table = Arc::new(AtomTable::new(64));

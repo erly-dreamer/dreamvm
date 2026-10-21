@@ -236,11 +236,8 @@ impl RustProcess for SupervisedGenServer {
         self.bridge.take_message_owned(residents, pid)
     }
 
-    fn handle_message_owned(
-        &mut self,
-        message: dreamvm_term::OwnedTerm,
-    ) -> Vec<dreamvm_term::OwnedTerm> {
-        self.bridge.handle_message_owned(message)
+    fn handle_message_owned(&mut self, message: dreamvm_term::OwnedTerm) {
+        self.bridge.handle_message_owned(message);
     }
 
     fn handle_kill(&mut self) {

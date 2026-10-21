@@ -32,9 +32,7 @@ impl RustProcess for RootProbe {
         Some(self.tracker.clone())
     }
 
-    fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
 }
 
 fn terminate_and_drive(scheduler: &mut Scheduler, pid: &dreamvm_term::Pid) {

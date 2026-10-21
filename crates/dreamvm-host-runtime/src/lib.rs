@@ -697,9 +697,7 @@ mod root_host_start_tests {
     }
 
     impl RustProcess for PanicExitProbe {
-        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
-            Vec::new()
-        }
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
 
         fn handle_exit_owned(&mut self, _reason: OwnedTerm) -> ExitDisposition {
             self.exits.fetch_add(1, Ordering::SeqCst);

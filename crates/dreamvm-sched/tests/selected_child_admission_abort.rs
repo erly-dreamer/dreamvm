@@ -26,9 +26,7 @@ struct ExitProbe {
 }
 
 impl RustProcess for ExitProbe {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 impl Drop for ExitProbe {
@@ -50,9 +48,7 @@ impl Drop for FiberDropProbe {
 }
 
 impl RustProcess for PanicDropProbe {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 impl Drop for PanicDropProbe {

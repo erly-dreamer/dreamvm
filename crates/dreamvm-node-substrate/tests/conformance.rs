@@ -63,12 +63,11 @@ struct MailboxHandle {
 struct TerminalObserver(Arc<Mutex<Vec<EtfTerm>>>);
 
 impl dreamvm_rust_process::RustProcess for TerminalObserver {
-    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+    fn handle_message_owned(&mut self, message: OwnedTerm) {
         self.0
             .lock()
             .expect("terminal sink poisoned")
             .push(owned_to_etf(message).expect("terminal monitor message converts to ETF"));
-        Vec::new()
     }
 }
 

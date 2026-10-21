@@ -5283,9 +5283,7 @@ mod tests {
     struct IdleProcess;
 
     impl dreamvm_rust_process::RustProcess for IdleProcess {
-        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
-            Vec::new()
-        }
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
     }
 
     struct DropTrackedProcess(Arc<AtomicUsize>);
@@ -5297,9 +5295,7 @@ mod tests {
     }
 
     impl dreamvm_rust_process::RustProcess for DropTrackedProcess {
-        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
-            Vec::new()
-        }
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
     }
 
     struct PanicDropProcess(Arc<AtomicBool>);
@@ -5312,9 +5308,7 @@ mod tests {
     }
 
     impl dreamvm_rust_process::RustProcess for PanicDropProcess {
-        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
-            Vec::new()
-        }
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
     }
 
     fn armed_slot() -> (

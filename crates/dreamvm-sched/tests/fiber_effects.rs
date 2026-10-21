@@ -194,15 +194,11 @@ type CallServerMessages = Arc<Mutex<Vec<dreamvm_term::OwnedTerm>>>;
 struct CallServerMailbox(CallServerMessages);
 
 impl dreamvm_rust_process::RustProcess for CallServerMailbox {
-    fn handle_message_owned(
-        &mut self,
-        message: dreamvm_term::OwnedTerm,
-    ) -> Vec<dreamvm_term::OwnedTerm> {
+    fn handle_message_owned(&mut self, message: dreamvm_term::OwnedTerm) {
         self.0
             .lock()
             .expect("call server mailbox poisoned")
             .push(message);
-        Vec::new()
     }
 }
 

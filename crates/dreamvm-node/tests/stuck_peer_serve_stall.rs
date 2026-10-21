@@ -64,9 +64,7 @@ const COOKIE: &str = "stuckpeerstallcookie";
 struct SelectedHealthyTarget;
 
 impl RustProcess for SelectedHealthyTarget {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
-        Vec::new()
-    }
+    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
 }
 
 #[test]
