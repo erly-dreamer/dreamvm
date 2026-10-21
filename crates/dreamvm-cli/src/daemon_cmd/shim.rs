@@ -251,10 +251,6 @@ impl ShimSiblings {
     pub(super) fn shutdown_in_place(&mut self, observations: &mut Vec<StoppedRuntimeObservation>) {
         use std::sync::atomic::Ordering;
         if let Some(dynamic_dist) = &self.dynamic_dist {
-            debug_assert!(matches!(
-                dynamic_dist.phase(),
-                DynamicDistWorkerPhase::Dormant | DynamicDistWorkerPhase::Terminal
-            ));
             dynamic_dist.set_phase(DynamicDistWorkerPhase::Terminal);
         }
         self.stop.store(true, Ordering::Relaxed);
@@ -275,6 +271,12 @@ impl ShimSiblings {
     }
 
     pub(super) fn shutdown(mut self, observations: &mut Vec<StoppedRuntimeObservation>) {
+        if let Some(dynamic_dist) = &self.dynamic_dist {
+            debug_assert!(matches!(
+                dynamic_dist.phase(),
+                DynamicDistWorkerPhase::Dormant | DynamicDistWorkerPhase::Terminal
+            ));
+        }
         self.shutdown_in_place(observations);
     }
 }
