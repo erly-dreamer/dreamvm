@@ -780,7 +780,8 @@ pub struct StructuralFragmentSealReport {
     pub adjacency_element_bytes: u64,
     /// Requested bytes in the resolved local edge allocation.
     pub adjacency_requested_bytes: u64,
-    /// Requested bytes in object metadata, segment extents, and roots.
+    /// Requested bytes in object metadata, start lookup, segment extents,
+    /// roots, and native-record permutation scratch.
     pub auxiliary_temporary_requested_bytes: u64,
     /// Maximum aggregate requested bytes in temporary heap allocations.
     pub temporary_requested_bytes_peak: u64,
