@@ -1641,6 +1641,7 @@ def measure_population(
     max_memory_psi_some_fraction: float,
     max_memory_psi_full_fraction: float,
     max_host_swap_delta_kib: int,
+    failure_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     host_before_child = host_memory_snapshot()
     child_environment = dict(environment)
@@ -1656,6 +1657,26 @@ def measure_population(
     )
     writer: int | None = None
     progress: list[dict[str, Any]] = []
+
+    def retain_rejected_window(
+        scope: str,
+        count: int,
+        snapshot: Mapping[str, Any],
+        before: Mapping[str, Any],
+        after: Mapping[str, Any],
+        health: Mapping[str, Any],
+    ) -> None:
+        if failure_evidence is not None:
+            failure_evidence["rejected_memory_window"] = {
+                "scope": scope,
+                "observed_worker_count": count,
+                "snapshot": snapshot,
+                "host_before": before,
+                "host_after": after,
+                "health_window": health,
+                "control_progress": list(progress),
+            }
+
     try:
         assert session.process is not None
         session.wait_for_progress(0, timeout_seconds, global_deadline)
@@ -1689,6 +1710,14 @@ def measure_population(
                 max_host_swap_delta_kib=max_host_swap_delta_kib,
             )
             if not window["valid"]:
+                retain_rejected_window(
+                    "zero-worker",
+                    final_count,
+                    final_snapshot,
+                    host_before,
+                    host_after,
+                    window,
+                )
                 raise ValueError(
                     "invalid zero-worker memory window: " + "; ".join(window["reasons"])
                 )
@@ -1706,6 +1735,14 @@ def measure_population(
                 max_host_swap_delta_kib=max_host_swap_delta_kib,
             )
             if not whole_child_health["valid"]:
+                retain_rejected_window(
+                    "whole-child",
+                    final_count,
+                    final_snapshot,
+                    host_before_child,
+                    host_after,
+                    whole_child_health,
+                )
                 raise ValueError(
                     f"invalid {runtime} whole-child memory window: "
                     + "; ".join(whole_child_health["reasons"])
@@ -1760,6 +1797,14 @@ def measure_population(
                 max_host_swap_delta_kib=max_host_swap_delta_kib,
             )
             if not window["valid"]:
+                retain_rejected_window(
+                    "chunk",
+                    process_count,
+                    next_snapshot,
+                    host_before,
+                    host_after,
+                    window,
+                )
                 raise ValueError(
                     f"invalid {runtime} memory window at {spawned} workers: "
                     + "; ".join(window["reasons"])
@@ -1800,6 +1845,14 @@ def measure_population(
             max_host_swap_delta_kib=max_host_swap_delta_kib,
         )
         if not whole_child_health["valid"]:
+            retain_rejected_window(
+                "whole-child",
+                process_count,
+                current_snapshot,
+                host_before_child,
+                progress[-1]["host_after"],
+                whole_child_health,
+            )
             raise ValueError(
                 f"invalid {runtime} whole-child memory window: "
                 + "; ".join(whole_child_health["reasons"])
@@ -2170,6 +2223,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                     args.max_memory_psi_full_fraction
                                 ),
                                 max_host_swap_delta_kib=(args.max_host_swap_delta_kib),
+                                failure_evidence=attempt,
                             )
                         baseline = measurement["baseline"]
                         sample = measurement["snapshot"]

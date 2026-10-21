@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
+from contextlib import ExitStack
 import pathlib
 import subprocess
 import sys
@@ -81,6 +84,121 @@ def v2_values(*, limit: int, current: int, high: int | None = None) -> dict[str,
 
 
 class PerfProcessDensityTest(unittest.TestCase):
+    def test_rejected_population_windows_survive_failed_packet_and_cleanup(
+        self,
+    ) -> None:
+        cases = [(0, False), (0, True), (2, False), (2, True)]
+        for target, whole_child in cases:
+            with self.subTest(target=target, whole_child=whole_child):
+                session = mock.Mock()
+                session.process.pid = 123
+                session.wait_for_progress.side_effect = [(0, 1), (0, 1), (target, 2)]
+                snapshot = {
+                    "proc": {"status": {"VmSize": 100, "VmSwap": 0}},
+                    "metrics_kib": metrics(100),
+                }
+                session.snapshot.return_value = snapshot
+                hosts = [
+                    {"effective_available_kib": 10**9, "ordinal": i} for i in range(5)
+                ]
+                rejected = {"valid": False, "reasons": ["memory pressure"]}
+                healthy = {"valid": True, "reasons": []}
+                windows = [healthy, rejected] if whole_child else [rejected]
+                writer = os.open(os.devnull, os.O_WRONLY)
+                with tempfile.TemporaryDirectory() as directory, ExitStack() as patches:
+                    output = pathlib.Path(directory) / "failed.json"
+                    patches.enter_context(
+                        mock.patch.object(HARNESS, "ChildSession", return_value=session)
+                    )
+                    patches.enter_context(
+                        mock.patch.object(
+                            HARNESS, "host_memory_snapshot", side_effect=hosts
+                        )
+                    )
+                    patches.enter_context(
+                        mock.patch.object(HARNESS, "host_provenance", return_value={})
+                    )
+                    patches.enter_context(
+                        mock.patch.object(
+                            HARNESS, "resolve_tools", return_value=(SCRIPT, SCRIPT, {})
+                        )
+                    )
+                    patches.enter_context(
+                        mock.patch.object(
+                            HARNESS, "runtime_environment", return_value=({}, {})
+                        )
+                    )
+                    patches.enter_context(
+                        mock.patch.object(
+                            HARNESS, "open_control_writer", return_value=writer
+                        )
+                    )
+                    patches.enter_context(
+                        mock.patch.object(
+                            HARNESS, "apply_address_space_limit", return_value={}
+                        )
+                    )
+                    patches.enter_context(mock.patch.object(HARNESS, "authorize_chunk"))
+                    patches.enter_context(
+                        mock.patch.object(
+                            HARNESS, "check_increment_admission", return_value={}
+                        )
+                    )
+                    post = patches.enter_context(
+                        mock.patch.object(HARNESS, "check_post_snapshot")
+                    )
+                    patches.enter_context(
+                        mock.patch.object(
+                            HARNESS, "memory_health_window", side_effect=windows
+                        )
+                    )
+                    cleanup = patches.enter_context(
+                        mock.patch.object(HARNESS, "cleanup_active_children")
+                    )
+                    with self.assertRaisesRegex(ValueError, "memory window"):
+                        HARNESS.main(
+                            [
+                                "--counts",
+                                str(target),
+                                "--repetitions",
+                                "1",
+                                "--memory-cap-mib",
+                                "1",
+                                "--output",
+                                str(output),
+                            ]
+                        )
+                    packet = json.loads(output.read_text())
+                    self.assertEqual(packet["campaign"]["status"], "failed")
+                    self.assertEqual(packet["pairs"], [])
+                    attempt = packet["attempts"][0]
+                    self.assertEqual(attempt["status"], "failed")
+                    evidence = attempt["rejected_memory_window"]
+                    self.assertEqual(
+                        evidence["scope"],
+                        "whole-child"
+                        if whole_child
+                        else "zero-worker"
+                        if target == 0
+                        else "chunk",
+                    )
+                    self.assertEqual(evidence["observed_worker_count"], target)
+                    self.assertEqual(evidence["snapshot"], snapshot)
+                    self.assertEqual(
+                        evidence["host_before"], hosts[2 if whole_child else 3]
+                    )
+                    self.assertEqual(evidence["host_after"], hosts[4])
+                    self.assertEqual(evidence["health_window"], rejected)
+                    self.assertEqual(
+                        len(evidence["control_progress"]),
+                        int(whole_child and target != 0),
+                    )
+                    self.assertEqual(post.call_count, int(whole_child))
+                    session.close.assert_called_once()
+                    cleanup.assert_called_once()
+                    with self.assertRaises(OSError):
+                        os.fstat(writer)
+
     def test_counts_and_order_are_exact_and_interleaved(self) -> None:
         self.assertEqual(HARNESS.parse_counts("0,10,10,100"), (0, 10, 100))
         self.assertEqual(HARNESS.runtime_order(0, 0), ("dream", "otp"))
