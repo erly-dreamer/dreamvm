@@ -3640,3 +3640,139 @@ fn b5_literal_binary_detach_keeps_original_carriers_and_copy_purpose() {
         owner.close();
     }
 }
+
+#[test]
+fn b5_literal_manifest_leaves_preserve_shells_faults_and_retirement() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (resource, close_calls, resource_drops) = resource_fixture(None);
+    let resource_alias = resource.clone();
+    let (payload, saves, magic_drops) = tracked_magic_payload(None);
+    let payload_alias = payload.clone();
+    let identity = domain.vm.mint_ref_words(&[137, 0, 0x43]).unwrap();
+    for fragment in [
+        fragments.sealed_many_resources(resource, 2),
+        fragments.sealed_many_magic(identity, payload, 2),
+    ] {
+        let shared = fragment.into_shared().unwrap();
+        let group = shared.publish_roots().unwrap();
+        drop(shared);
+        let value = PersistentRoot::from_fragment_group(group, 0).unwrap();
+        let forest = Arc::new(
+            PersistentSemanticForest::from_persistent_binding_roots(
+                persistent_small(7),
+                value.clone(),
+            )
+            .unwrap(),
+        );
+        let area =
+            crate::execution_word::persistent_map_store::persistent_literal_area_words(&forest)
+                .unwrap()
+                .unwrap();
+        // Enclosing pair, tuple header/fields and two distinct magic shells.
+        // Shared resource or magic payload ownership cannot merge the shells.
+        assert_eq!(area, 3 + 3 + 3 + 3);
+        let binding = PersistentRoot::from_persistent_term_value(
+            value.fragment_root().unwrap().clone(),
+            std::num::NonZeroUsize::new(usize::try_from(area).unwrap()),
+            Some(Arc::clone(&forest)),
+        );
+        let source = Arc::clone(binding.persistent_term_source().unwrap());
+        let count = NonZeroU32::new(u32::try_from(forest.literal_sources.len()).unwrap()).unwrap();
+        let descriptors = forest
+            .literal_sources
+            .iter()
+            .map(|selection| {
+                Some(ResidentDescriptorInput::LiteralArea(
+                    ResidentLiteralAreaDescriptor {
+                        source: Arc::clone(&source),
+                        selection: *selection,
+                        first_slot: NonZeroU32::new(1).unwrap(),
+                        slot_count: count,
+                    },
+                ))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: descriptors,
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: count.get() as usize,
+            },
+        )
+        .unwrap();
+        let opened = LiveB5Source::open(&owner).unwrap();
+        let root = opened
+            .literal_projection_word(
+                opened.core.cold[0].record.literal_area(),
+                forest.literal_root_projection(1).unwrap(),
+            )
+            .unwrap();
+        source.retire();
+        let before = owner_projection_state(&owner);
+        let resource_owners = resource_alias.strong_count();
+        for copy_literals in [false, true] {
+            let roots = [root, root];
+            let traversal = trace_region_set_detach_cohort(
+                &opened,
+                &roots,
+                RegionSetFragmentDetachFaultSelector::default(),
+                copy_literals,
+            )
+            .unwrap();
+            let failure = seal_region_set_detach_traversal(
+                &owner,
+                &domain.lease,
+                &roots,
+                traversal,
+                RegionSetFragmentDetachFaultSelector::selected(
+                    RegionSetFragmentDetachFaultPoint::AfterManifestOwnerClone(1),
+                ),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(failure, RegionSetFragmentDetachRejection::AllocationFailure);
+            assert_eq!(owner_projection_state(&owner), before);
+            assert_eq!(resource_alias.strong_count(), resource_owners);
+            assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
+            let traversal = trace_region_set_detach_cohort(
+                &opened,
+                &roots,
+                RegionSetFragmentDetachFaultSelector::default(),
+                copy_literals,
+            )
+            .unwrap();
+            let detached = seal_region_set_detach_traversal(
+                &owner,
+                &domain.lease,
+                &roots,
+                traversal,
+                RegionSetFragmentDetachFaultSelector::default(),
+            )
+            .unwrap();
+            let occurrences = if copy_literals { 2 } else { 1 };
+            assert_eq!(detached.report.copied_objects, 3 * occurrences);
+            assert_eq!(detached.report.segment_live_words, 7 * occurrences);
+            assert_eq!(detached.report.manifest_leases, 2 * occurrences);
+            drop(detached);
+            assert_eq!(owner_projection_state(&owner), before);
+            assert_eq!(resource_alias.strong_count(), resource_owners);
+        }
+        drop(opened);
+        owner.close();
+    }
+    assert_eq!(resource_alias.strong_count(), 1);
+    assert_eq!(saves.load(Ordering::SeqCst), 0);
+    assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
+    drop(resource_alias);
+    drop(payload_alias);
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+}

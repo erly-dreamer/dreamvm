@@ -32,6 +32,8 @@ pub(in crate::execution_word) fn persistent_literal_copy_shape_supported(
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::FlatMap
+            | FragmentObjectShape::Resource
+            | FragmentObjectShape::MagicRef
             | FragmentObjectShape::HamtMap
     )
 }
@@ -151,6 +153,26 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
                     let first = binary_carriers.insert((identity, carrier));
                     (5 + if first { 3 } else { 0 }, 0)
                 }
+            }
+        } else if matches!(
+            resolved.shape(),
+            FragmentObjectShape::Resource | FragmentObjectShape::MagicRef
+        ) {
+            // OTP erl_nif.c constructs Resource terms as magic references.
+            // The joined shell is ErtsMRefThing, three words on the pinned
+            // 64-bit target. Numeric reference identity cannot recover that
+            // shell geometry after scalarization. Validate the original join
+            // and keep (Fragment identity, original locus) as the visit key.
+            match (resolved.shape(), source.fragment_value(resolved)?) {
+                (
+                    FragmentObjectShape::Resource,
+                    SemanticValue::Scalar(SemanticScalar::Resource(_)),
+                )
+                | (
+                    FragmentObjectShape::MagicRef,
+                    SemanticValue::Scalar(SemanticScalar::LocalIdentity(_)),
+                ) => (3, 0),
+                _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
             }
         } else if resolved.shape() == FragmentObjectShape::FlatMap {
             let map = backing.structural_map_projection(resolved)?;

@@ -2227,6 +2227,16 @@ Immediates (small integers, atoms, nil) contribute zero words. This provides
 exact semantic compatibility with OTP's `size_shared` BIF while observing
 the process-resident representation without allocating or copying.
 
+The persistent binding original-area census admits joined Resource and
+MagicRef leaves. It counts each original Fragment locus once and charges
+three semantic words per shell, independently of payload identity, retained
+payload bytes and the two-word Fragment encoding. Resource construction uses
+OTP's magic-reference shell (`erl_nif.c`, `erts_mk_magic_ref`), and magic
+copying retains the existing off-heap owner (`copy.c`). The original detach
+writer creates fresh shells and final manifest entries for literal copy
+occurrences. This admitted leaf boundary does not complete the persistent
+literal-area carrier/release cut or qualify the unresolved map census.
+
 ## Semantic Heap Observation and Module Literals
 
 `RegionSetOwner::heap_word_observation()` and `RegionSetOwner::semantic_direct_young_and_old_word_len()`
