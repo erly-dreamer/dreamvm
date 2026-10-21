@@ -2328,6 +2328,51 @@ fn check_nested_shared_hybrid_detach(child_first: bool, collect: bool) {
     owner.close();
 }
 
+fn rooted_hash_for_detach_test(owner: &RegionSetOwner, domain: &Domain, root: ExecutionWord) -> u64 {
+    let qualification = domain.lease.activate_module_literal_image(
+        &[ModuleLiteralInput::etf(&EtfTerm::Nil)], module_literal_activation_identity(),
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+    ).unwrap();
+    let capability = qualification.lexical_semantic_capability();
+    let mut roots = vec![root];
+    let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+    loop {
+        match owner.start_or_resume_map_update_rooted_hash(
+            &domain.lease, 83, 0, PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+            &mut workspace, &capability, 64,
+        ).unwrap() {
+            PreparedMapUpdateCandidateSemanticProgress::Pending { .. } => {}
+            PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. } => {
+                workspace.try_reserve_pending_hash_capacity().unwrap();
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. } => {
+                workspace.try_reserve_pending_binding_capacity().unwrap();
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity { .. } => {
+                workspace.try_reserve_pending_resident_identity_capacity().unwrap();
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. } => {
+                workspace.try_reserve_pending_hybrid_schedule_capacity().unwrap();
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { need, .. } => {
+                let mut child = ExecutionWord::nil();
+                owner.fulfill_map_update_resident_semantic_root(
+                    &domain.lease, roots[need.source_role()], 83, need.source_role(), &need, &mut child,
+                ).unwrap();
+                let role = roots.len();
+                roots.push(child);
+                workspace.bind_resident_semantic_root(&need, role).unwrap();
+            }
+            PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot { duplicate_role, .. } => {
+                assert_eq!(duplicate_role + 1, roots.len());
+                roots.pop();
+            }
+            PreparedMapUpdateCandidateSemanticProgress::ReadyHash { hash, .. } => return hash,
+            other => panic!("rooted detach fixture hash returned {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn detached_head_reuses_resident_literal_after_graft_discovery() {
     for child_first in [false, true] {
@@ -2363,9 +2408,7 @@ fn detached_head_reuses_resident_literal_after_graft_discovery() {
             .unwrap();
         let parent = imported.rewritten_existing_roots.as_ref().unwrap()[0];
         let child = imported.exported_roots[0];
-        let hash = sender
-            .with_owner_term_ref(child, |term| term.exact_hash().unwrap())
-            .unwrap();
+        let hash = rooted_hash_for_detach_test(&sender, &domain, child);
         let receipt = sender
             .prepare_map_update_point_receipt(
                 &domain.lease,
@@ -6727,10 +6770,7 @@ fn hybrid_detach_selects_each_inventoried_head_when_base_versions_share_overlay(
     assert!(Arc::ptr_eq(&old.origins, &new.origins));
     assert!(!Arc::ptr_eq(&old.store, &new.store));
     assert_eq!(
-        owner
-            .with_owner_term_ref(external_word(3), |term| term.exact_hash())
-            .unwrap()
-            .unwrap(),
+        rooted_hash_for_detach_test(&owner, &domain, external_word(3)),
         parent_hash
     );
     let assert_pairs = |receiver: &RegionSetOwner, root, expected: &[(i64, i64)]| {

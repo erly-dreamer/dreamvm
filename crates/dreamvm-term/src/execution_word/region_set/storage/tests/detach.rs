@@ -904,10 +904,11 @@ fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
     let detached = owner
         .detach_fragment_root_batch(&domain.lease, &roots)
         .unwrap();
-    assert_eq!(Arc::strong_count(&store), 5);
+    assert_eq!(Arc::strong_count(&store), 4,
+        "the fresh head wrapper shares the kernel without retaining its old Store wrapper");
     assert!(fragment_probe.upgrade().is_some());
     owner.close();
-    assert_eq!(Arc::strong_count(&store), 2);
+    assert_eq!(Arc::strong_count(&store), 1);
 
     let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let received = receiver
@@ -926,15 +927,23 @@ fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
             received.exported_roots[0],
         ))
         .unwrap();
-    assert!(Arc::ptr_eq(&descriptor.store, &store));
+    assert!(!Arc::ptr_eq(&descriptor.store, &store));
+    let physical_identity = |map: &PersistentMapStore| map.physical_events()
+        .filter_map(|event| event.allocation_identity()).collect::<Vec<_>>();
+    assert_eq!(physical_identity(&descriptor.store), physical_identity(&store),
+        "the qualified fresh head keeps the original physical HAMT kernel");
     assert_eq!(descriptor.store.observe().unwrap(), store_before);
     assert_eq!(
         descriptor.store.external_lease_census().unwrap(),
         census_before
     );
-    assert_eq!(Arc::strong_count(&store), 4);
+    assert_eq!(Arc::strong_count(&store), 1);
     assert_eq!(Arc::strong_count(&nested_store), 3);
+    let original_wrapper = Arc::downgrade(&store);
     drop(store);
+    assert!(original_wrapper.upgrade().is_none());
+    assert!(fragment_probe.upgrade().is_some(),
+        "the receiver kernel retains its qualified Fragment payload after the original wrapper retires");
     receiver.close();
     assert_eq!(Arc::strong_count(&nested_store), 1);
     assert!(fragment_probe.upgrade().is_none());
