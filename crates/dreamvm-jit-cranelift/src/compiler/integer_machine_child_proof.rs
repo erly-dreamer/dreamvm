@@ -737,22 +737,12 @@ pub(crate) fn verify_body(
     else {
         return None;
     };
-    if !compared_constant(
-        function,
-        bounded,
-        IntCC::UnsignedLessThanOrEqual,
-        params[3],
-        1 << 20,
-    ) || !conjunction_contains(function, bounded, &|value| {
-        comparison(
-            function,
-            value,
-            IntCC::UnsignedLessThanOrEqual,
-            params[9],
-            params[3],
-        )
-    }) || blocks[1].block(&function.dfg.value_lists) != draft.refusal.block
-    {
+    let InstructionData::Binary { opcode: Opcode::Band, args: structural } = function.dfg.insts[definition(function, bounded)?] else { return None; };
+    let capacity = definition(function, structural[0])?;
+    if !matches!(function.dfg.insts[capacity], InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::UnsignedLessThanOrEqual, args }
+        if same(function, args[0], params[3]) && constant(function, args[1]) == Some(1 << 20))
+        || !comparison(function, structural[1], IntCC::UnsignedLessThanOrEqual, params[9], params[3])
+        || blocks[1].block(&function.dfg.value_lists) != draft.refusal.block {
         return None;
     }
     let mut external = draft
@@ -825,7 +815,8 @@ pub(crate) fn verify_body(
                     return None;
                 }
                 let structural = predecessor.block == entry_block
-                    || compared_constant(function, arg, IntCC::Equal, params[9], 0);
+                    || definition(function, arg).is_some_and(|inst| matches!(function.dfg.insts[inst], InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::Equal, args }
+                        if same(function, args[0], params[9]) && constant(function, args[1]) == Some(0)));
                 if !structural {
                     return None;
                 }
@@ -1405,9 +1396,10 @@ fn verify_return(
         .iter()
         .find(|publication| publication.source == successor)?;
     let next = publication.reload_block;
-    if destination.block(&function.dfg.value_lists) != next
-        || destination.len(&function.dfg.value_lists) != 0
-    {
+    // Scalar entry witnesses can retain otherwise dead incoming phis here.
+    // The scalar-flow consumer qualifies every actual argument on every
+    // predecessor edge; continuing state still comes from canonical reloads.
+    if destination.block(&function.dfg.value_lists) != next {
         return None;
     }
     let reload = *function
@@ -2079,7 +2071,12 @@ mod tests {
                     })
                     .expect("real recursion has a remaining-budget phi");
                 let cfg = ControlFlowGraph::with_function(function);
-                let predecessor = cfg.pred_iter(block).next().unwrap().inst;
+                let predecessor = cfg.pred_iter(block).find(|pred| {
+                    function.dfg.insts[pred.inst].branch_destination(&function.dfg.jump_tables, &function.dfg.exception_tables).iter().any(|edge| {
+                        edge.block(&function.dfg.value_lists) == block
+                            && edge.args(&function.dfg.value_lists).nth(index).and_then(|arg| arg.as_value()).is_some_and(|value| !same(function, value, initial))
+                    })
+                }).expect("a paid predecessor enters the budget phi").inst;
                 let function = &mut draft.context.func;
                 let dfg = &mut function.dfg;
                 let edges = dfg.insts[predecessor].branch_destination_mut(
@@ -2153,6 +2150,37 @@ mod tests {
                 }),
             "non-Small arithmetic operands have an original-source Deopt"
         );
+    }
+
+    #[test]
+    fn scalar_leaf_cannot_add_a_small_only_entry_refusal() {
+        let (mut draft, identity) = draft("jit_callext_b", "add");
+        let function = &draft.context.func;
+        let params = function.dfg.block_params(function.layout.blocks().next().unwrap()).to_vec();
+        let cfg = ControlFlowGraph::with_function(function);
+        let branch = cfg.pred_iter(draft.refusal.block).find_map(|pred| {
+            let InstructionData::Brif { arg, .. } = function.dfg.insts[pred.inst] else { return None; };
+            compared_constant(function, arg, IntCC::Equal, params[9], 0).then_some(pred.inst)
+        }).unwrap();
+        let condition = function.dfg.inst_args(branch)[0];
+        let function = &mut draft.context.func;
+        let mut cursor = FuncCursor::new(function).at_inst(branch);
+        let word = cursor.ins().load(I64, MemFlagsData::new(), params[0], 0);
+        let tag = cursor.ins().band_imm(word, dreamvm_term::fixnum::TAG_MASK as i64);
+        let small = cursor.ins().icmp_imm(IntCC::Equal, tag, dreamvm_term::fixnum::SMALL_TAG as i64);
+        let restricted = cursor.ins().band(condition, small);
+        function.dfg.inst_args_mut(branch)[0] = restricted;
+        assert!(verify_body(&draft, identity).is_none());
+    }
+
+    #[test]
+    fn a_later_debit_cannot_restart_from_the_invocation_budget() {
+        let (mut draft, identity) = draft("fib", "fib");
+        let function = &draft.context.func;
+        let initial = function.dfg.block_params(function.layout.blocks().next().unwrap())[5];
+        let debit = draft.debits.iter().find(|debit| !same(function, function.dfg.inst_args(debit.instruction)[0], initial)).unwrap().instruction;
+        draft.context.func.dfg.inst_args_mut(debit)[0] = initial;
+        assert!(verify_body(&draft, identity).is_none());
     }
 
     #[test]

@@ -86,6 +86,8 @@ pub(crate) struct IntegerBodyParent {
     pub(crate) term_store: Inst,
     pub(crate) saved_word: Value,
     pub(crate) coordinate_store: Inst,
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(crate) count_update: Inst,
     pub(crate) continuation_block: Block,
 }
 
@@ -1444,6 +1446,8 @@ pub(crate) fn lower_integer_body(
                             .store(MemFlagsData::new(), coordinate, address, 8);
                     let count = builder.ins().iadd_imm(count, 1);
                     builder.def_var(variables.parent_count, count);
+                    #[cfg(feature = "integer-machine-child-jit")]
+                    let count_update = builder.func.dfg.value_def(count).unwrap_inst();
                     parent_facts
                         .try_reserve(1)
                         .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -1455,6 +1459,8 @@ pub(crate) fn lower_integer_body(
                         term_store,
                         saved_word: saved,
                         coordinate_store,
+                        #[cfg(feature = "integer-machine-child-jit")]
+                        count_update,
                         continuation_block: *blocks
                             .get(&next_ip)
                             .ok_or(RecursiveCallPublicationError::Semantic)?,

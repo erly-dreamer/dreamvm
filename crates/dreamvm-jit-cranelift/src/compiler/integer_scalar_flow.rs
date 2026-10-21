@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 enum Event {
     Debit(u32),
     ExternalDebit,
-    Push,
+    Push(Value),
     Pop(Value),
     Reload(usize),
     ChildReturn,
@@ -20,7 +20,10 @@ enum Event {
 fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTreeMap<Inst, Event>> {
     let function = &draft.context.func;
     let mut events = BTreeMap::new();
-    let mut insert = |inst, event| events.insert(inst, event).is_none().then_some(());
+    let mut insert = |inst, event| {
+        function.layout.inst_block(inst)?;
+        events.insert(inst, event).is_none().then_some(())
+    };
     let billed: Vec<_> = draft
         .execution
         .iter()
@@ -54,31 +57,21 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
         insert(debit.instruction, Event::Debit(debit.amount))?;
     }
     for parent in &draft.parents {
-        insert(
-            function.layout.next_inst(parent.coordinate_store)?,
-            Event::Push,
-        )?;
+        let InstructionData::Store { args, .. } = function.dfg.insts[parent.term_store] else { return None; };
+        let index = record_index(function, args[1])?;
+        let cfg = ControlFlowGraph::with_function(function);
+        let dom = DominatorTree::with_function(function, &cfg);
+        if function.layout.inst_block(parent.count_update) != Some(parent.push_block)
+            || !dom.dominates(parent.coordinate_store, parent.count_update, &function.layout)
+            || !dom.dominates(parent.term_store, parent.count_update, &function.layout) { return None; }
+        insert(parent.count_update, Event::Push(index))?;
     }
     for parent in &draft.parent_restores {
         let InstructionData::Load { arg: address, .. } = function.dfg.insts[parent.term_load]
         else {
             return None;
         };
-        let InstructionData::Binary {
-            opcode: Opcode::Iadd,
-            args,
-        } = function.dfg.insts[definition(function, address)?]
-        else {
-            return None;
-        };
-        let InstructionData::Binary {
-            opcode: Opcode::Imul,
-            args,
-        } = function.dfg.insts[definition(function, args[1])?]
-        else {
-            return None;
-        };
-        insert(parent.term_load, Event::Pop(args[0]))?;
+        insert(parent.term_load, Event::Pop(record_index(function, address)?))?;
     }
     for site in &draft.publications {
         insert(site.reload_reductions, Event::Reload(0))?;
@@ -89,6 +82,12 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
         insert(child.returned_reductions, Event::ChildReturn)?;
     }
     Some(events)
+}
+
+fn record_index(function: &Function, address: Value) -> Option<Value> {
+    let InstructionData::Binary { opcode: Opcode::Iadd, args } = function.dfg.insts[definition(function, address)?] else { return None; };
+    let InstructionData::Binary { opcode: Opcode::Imul, args } = function.dfg.insts[definition(function, args[1])?] else { return None; };
+    Some(args[0])
 }
 
 fn edge_value(
@@ -123,10 +122,14 @@ fn transfer(
     for inst in function.layout.block_insts(block) {
         if let Some(event) = events.get(&inst) {
             match *event {
-                Event::Debit(_) | Event::Push => {
+                Event::Debit(_) | Event::Push(_) => {
                     let (slot, increment) = match *event {
                         Event::Debit(amount) => (0, -i64::from(amount)),
-                        _ => (1, 1),
+                        Event::Push(index) => {
+                            if !same(function, index, current[1]) { return None; }
+                            (1, 1)
+                        }
+                        _ => return None,
                     };
                     let InstructionData::Binary {
                         opcode: Opcode::Iadd,
