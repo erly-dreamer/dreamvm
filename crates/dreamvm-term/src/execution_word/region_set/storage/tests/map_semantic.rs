@@ -6927,7 +6927,9 @@ fn run_fragment_head_memo_case(
                 resident_descriptors: (0..heads)
                     .map(|index| {
                         Some(ResidentDescriptorInput::MapOrigin(
-                            ResidentMapOriginDescriptor::new([external_word(u32::try_from(heads + index + 1).unwrap()); 2]),
+                            ResidentMapOriginDescriptor::new(
+                                [external_word(u32::try_from(heads + index + 1).unwrap()); 2],
+                            ),
                         ))
                     })
                     .collect::<Vec<_>>()
@@ -7014,7 +7016,10 @@ fn run_fragment_head_memo_case(
                 assert_eq!(pair[0], child_word);
             }
             if !shared {
-                assert!(seen.insert(child_word.raw()), "independent heads stay distinct");
+                assert!(
+                    seen.insert(child_word.raw()),
+                    "independent heads stay distinct"
+                );
             } else {
                 assert_eq!(child_word, installed.exported_roots[1]);
             }

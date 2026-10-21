@@ -661,7 +661,7 @@ pub(super) enum PreparedCopiedMapField {
 // Each memo value owns its Store edge. Normalization only prunes discovery rows and never sources.
 // The caller owns that vector beyond this memo's final lookup and drop, so
 // neither address can be retired and reused during lookup.
-#[derive(Clone, Copy, Hash)]
+#[derive(Clone, Copy)]
 struct NestedMapCopyKey(PersistentNestedStoreIdentity, Option<usize>);
 
 impl PartialEq for NestedMapCopyKey {
@@ -673,6 +673,13 @@ impl PartialEq for NestedMapCopyKey {
 }
 
 impl Eq for NestedMapCopyKey {}
+
+impl std::hash::Hash for NestedMapCopyKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.0, state);
+        std::hash::Hash::hash(&self.1, state);
+    }
+}
 
 impl NestedMapCopyKey {
     fn new(
