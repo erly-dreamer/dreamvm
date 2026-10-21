@@ -2330,7 +2330,7 @@ impl NativeCodeService {
             .execution()
             .iter()
             .find(|member| member.source.entry == head.entry)
-            .is_some_and(|member| integer_member_is_declined_short_scalar_leaf(module, member))
+            .is_some_and(|member| integer_member_is_short_scalar_leaf(module, member))
         {
             return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
         }
@@ -3021,7 +3021,7 @@ impl NativeCodeService {
             // Short scalar leaves cost less in ordinary dispatch than their
             // current native admission and binding boundary. Recursive bodies
             // and loops keep their existing nomination.
-            if integer_member_is_declined_short_scalar_leaf(module, member) {
+            if integer_member_is_short_scalar_leaf(module, member) {
                 return false;
             }
         }
@@ -3447,13 +3447,10 @@ fn integer_entry_is_declined_before_nomination(
 
 // Share the existing nomination policy with production selection so an entry
 // that this runtime always declines cannot occupy the source's sole artifact.
-fn integer_member_is_declined_short_scalar_leaf(
+fn integer_member_is_short_scalar_leaf(
     module: &DreamModule,
     member: &dreamvm_ir::CompilerExecutionIr,
 ) -> bool {
-    if cfg!(feature = "native-leaf-policy") {
-        return false;
-    }
     let range = member.instruction_range();
     member.instructions().len() <= 16
         && module.instructions[range.start.index()..range.end.index()]
@@ -3510,9 +3507,7 @@ fn canonical_integer_build(
                     .execution()
                     .iter()
                     .find(|member| member.source.entry == head.entry)
-                    .is_some_and(|member| {
-                        integer_member_is_declined_short_scalar_leaf(module, member)
-                    })
+                    .is_some_and(|member| integer_member_is_short_scalar_leaf(module, member))
                 {
                     continue;
                 }
@@ -4413,10 +4408,9 @@ mod tests {
                 digits: (value as u64).to_le_bytes().to_vec(),
             })
         };
-        for (caller_name, function_name, args, expected, overflow, prewarm) in [
-            // This mode starts with only the original code factory and module
-            // activation. Repeated fixture calls must nominate and enter the
-            // callee without a test-owned request, wait or readiness probe.
+        for (caller_name, function_name, args, expected, _overflow, prewarm) in [
+            // Cold admission retains the same portable leaf policy without a
+            // test-owned request or readiness probe.
             (
                 "jit_callext_a",
                 "run",
@@ -4473,16 +4467,10 @@ mod tests {
                 execution_word_invocation::build_selected((*plan).clone());
             if prewarm {
                 let service = provider.upgrade().expect("original service owner");
-                let request = service.request_module(&callee, &bifs, declaration(plan.limits()));
-                if cfg!(feature = "native-leaf-policy") {
-                    let waiter = pending(request);
-                    assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-                } else {
-                    assert!(matches!(
-                        request,
-                        NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
-                    ));
-                }
+                assert!(matches!(
+                    service.request_module(&callee, &bifs, declaration(plan.limits())),
+                    NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+                ));
                 drop(service);
             }
             let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
@@ -4523,32 +4511,12 @@ mod tests {
                                 *expected
                             );
                             let counts = execution_word_invocation::observation::snapshot();
-                            if cfg!(feature = "native-leaf-policy") {
-                                assert!(
-                                    counts.calls > 0,
-                                    "actual callee entry (prewarm={prewarm}): {counts:?}"
-                                );
-                                assert!(counts.exits[0] > 0, "actual callee return: {counts:?}");
-                                if overflow {
-                                    assert!(
-                                        counts.exits[3] > 0,
-                                        "original overflow deopt: {counts:?}"
-                                    );
-                                    // Later calls receive the boxed result and
-                                    // refuse unchanged before ordinary dispatch.
-                                    assert!(counts.exits[4] > 0, "boxed input refusal: {counts:?}");
-                                } else {
-                                    assert_eq!(counts.exits[4], 0, "Small entry: {counts:?}");
-                                }
-                            } else {
-                                // Ordinary policy retains projection or bytecode.
-                                assert_eq!(
-                                    counts.calls, 0,
-                                    "short leaf stays portable: {counts:?}"
-                                );
-                                assert_eq!(counts.resumes, 0);
-                                assert_eq!(counts.exits, [0; 5]);
-                            }
+                            // The selected nomination policy declines this tiny
+                            // leaf; caller projection or bytecode preserves the
+                            // same normal, tail and overflow results.
+                            assert_eq!(counts.calls, 0, "short leaf stays portable: {counts:?}");
+                            assert_eq!(counts.resumes, 0);
+                            assert_eq!(counts.exits, [0; 5]);
                         } else {
                             let SchedulerExitReason::Abnormal(reason) = reason else {
                                 panic!("noninteger guard must fail");

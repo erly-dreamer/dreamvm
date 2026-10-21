@@ -82,9 +82,6 @@ default = ["execution-word-jit"]
 # ADR 0053: private generated invocation under the actual resident lease.
 # Default-candidate qualification remains pending under the owning ADR.
 execution-word-jit = []
-# Bounded current-ABI policy experiment: execute eligible leaves through the
-# existing ready driver instead of projecting their arithmetic in the host.
-native-leaf-policy = ["execution-word-jit"]
 # Private complete-consumer workload for nested external native callers.
 nested-native-callers-consumer = ["execution-word-jit", "dep:dreamvm-atom-table"]
 # ADR 0057: a source-derived scalar loop around one BIF-owned prepared effect.

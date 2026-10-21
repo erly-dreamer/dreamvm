@@ -539,12 +539,6 @@ fn scalar_leaf(
     arity: u32,
     bifs: &BifTable,
 ) -> Option<(crate::compiler::InspectionIntegerOpcode, usize, usize, i32)> {
-    // Leave arithmetic callees to ordinary external dispatch and its existing
-    // cold admission and ready driver. A nomination-only experiment would
-    // still execute these leaves here and measure the same projection.
-    if cfg!(feature = "native-leaf-policy") {
-        return None;
-    }
     use crate::compiler::InspectionIntegerOpcode as Op;
     let function = module.function_at_ip(entry)?;
     let (_, end) = crate::compiler::function_instruction_range(module, function);
