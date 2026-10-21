@@ -9067,33 +9067,26 @@ fn run_fragment_forest_totals_consumer(roles: usize, shared: bool) -> u64 {
         unreachable!()
     };
     let mut probes = Vec::new();
-    let pairs = (0..roles)
-        .map(|role| {
-            let root = if shared {
+    let roots = (0..roles)
+        .map(|_| {
+            if shared {
                 PersistentRoot::from_owned_semantic_fragment(source.clone())
             } else {
                 let (root, probe) = domains.flat_map_of_small_pairs(&[(1, 10), (2, 20)]);
                 probes.push(probe);
                 root
-            };
-            (small(role as i64), root)
+            }
         })
         .collect();
-    let store =
-        Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), pairs).unwrap());
-    assert_eq!(store.len(), roles);
     let budget = SemanticWorkspaceBudget::new(usize::MAX);
-    let forest = PersistentSemanticForest::from_stores(
-        vec![Arc::clone(&store), Arc::clone(&store)],
-        &budget,
-    )
-    .unwrap();
+    let forest =
+        PersistentSemanticForest::finish_roots(roots, None, &budget, budget.scratch()).unwrap();
     assert_eq!(
         forest.semantic_plan().observation().fragment_bindings,
         if shared { 1 } else { roles }
     );
     let first = forest.root(0).unwrap();
-    let second = forest.root(1).unwrap();
+    let second = forest.root(roles - 1).unwrap();
     let mut digest = None;
     for _ in 0..2 {
         let hash = exact_semantic_hash_using_budget(&FixedMapKeyState, &first, &budget)
@@ -9113,7 +9106,6 @@ fn run_fragment_forest_totals_consumer(roles: usize, shared: bool) -> u64 {
     }
     assert!(budget.peak_known_payload_bytes.get() >= budget.live_known_payload_bytes.get());
     drop(forest);
-    drop(store);
     drop(source);
     assert!(source_probe.upgrade().is_none());
     assert!(probes.iter().all(|probe| probe.upgrade().is_none()));
