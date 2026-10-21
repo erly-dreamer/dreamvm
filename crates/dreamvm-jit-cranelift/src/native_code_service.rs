@@ -4683,7 +4683,7 @@ mod tests {
             bifs.extend_process_bif_resolver();
             let caller = lowered_fixture_module("jit_callext_a", &bifs);
             let callee = lowered_fixture_module("jit_callext_b", &bifs);
-            let BeamSourceIdentity::RawBeam(source) = callee.metadata.source_identity else {
+            let BeamSourceIdentity::RawBeam(source) = caller.metadata.source_identity else {
                 panic!("committed source");
             };
             let child_entry = callee
@@ -4750,25 +4750,10 @@ mod tests {
                 .unwrap()
             };
             scheduler.activate_portable_module(callee).unwrap();
-            scheduler.activate_portable_module(caller).unwrap();
-            // Starting at run/2 executes its first body portably. This real
-            // interpreted apply creates the ordinary native call boundary.
-            let wrapper = lowered_fixture_module(
-                "call_ext_append_probe",
-                scheduler.arc_environment().bifs.bif_table.as_ref(),
-            );
-            let activated = scheduler.activate_portable_module(wrapper).unwrap();
-            let function = scheduler.atom_table().intern("named_apply_mfa").unwrap();
+            let activated = scheduler.activate_portable_module(caller).unwrap();
+            let function = scheduler.atom_table().intern("entry").unwrap();
             let entry = scheduler
-                .prepare_selected_direct_entry(
-                    function,
-                    &[
-                        Term::Atom(erly_symbols::Atom::known("jit_callext_a")),
-                        Term::Atom(erly_symbols::Atom::known("run")),
-                        Term::SmallInteger(1),
-                        acc,
-                    ],
-                )
+                .prepare_selected_direct_entry(function, &[acc])
                 .unwrap();
             let pid = scheduler
                 .try_spawn_activated_boot_driver(activated, entry)

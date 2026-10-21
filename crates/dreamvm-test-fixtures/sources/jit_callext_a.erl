@@ -23,7 +23,10 @@
 %% run(N, 0) = N * (N + 1) / 2  (sum 1..N). Fixnum for moderate N; a plain
 %% integer result so `scripts/perf-throughput.sh` can compare it to OTP.
 -module(jit_callext_a).
--export([run/2]).
+-export([run/2, entry/1]).
+
+%% One ordinary local call admits run/2 before its first external call.
+entry(Acc) -> run(1, Acc).
 
 run(0, Acc) -> Acc;
 run(N, Acc) when is_integer(N), N > 0 ->
