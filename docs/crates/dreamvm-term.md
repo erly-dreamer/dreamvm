@@ -196,9 +196,9 @@ Other map representations retain their semantic-source traversal. Writable
 detach pinning validates every selected binary-lease kind before the first
 mutation, ends its immutable source loan, then mutates those actual slots.
 
-Ordinary moving and fused-import term-build preparation consume Binary, Resource
-and MagicRef payloads
-directly from its exclusively owned plan at each original descriptor writer.
+Ordinary moving and fused-import term builds consume Binary, Resource and
+MagicRef payloads directly from their exclusively owned plans at each original
+descriptor writer.
 Earlier presence and kind validation stays complete. Remaining payloads keep
 their contained plan guards; initialized records keep draft rollback custody.
 No node-sized side tables copy that ownership before the write loop.
