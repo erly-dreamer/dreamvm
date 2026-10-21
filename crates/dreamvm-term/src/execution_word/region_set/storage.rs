@@ -237,7 +237,7 @@ use super::super::portable_hash_stream::PortableHashVisitor;
 use super::super::structural_fragment::RegionSetDetachStructuralFault;
 use super::super::structural_fragment::{
     FRAGMENT_EXTERNAL_IDENTITY_MARKER, FRAGMENT_FUN_METADATA_WORDS, FragmentBigIntSign,
-    FragmentNumericProjection, FragmentObjectShape, FragmentObjectStart,
+    FragmentFunProjection, FragmentNumericProjection, FragmentObjectShape, FragmentObjectStart,
     FragmentProjectionRejection, FragmentRootLocation, FragmentRootShape,
     FragmentStorageSealCandidate, FunCarrier, ResolvedFragmentRoot,
     StructuralFragmentSealRejection, StructuralFragmentSealReport, StructuralFragmentSegment,
@@ -720,6 +720,87 @@ struct ResidentFunProjection<'owner> {
     old_index: i32,
     old_uniq: u32,
     kind: FunKind,
+}
+
+/// One borrowed original callable selection. Literal environments remain
+/// source-relative until the caller projects each word under its owner loan.
+enum SourceFunProjection<'owner> {
+    Resident(&'owner ResidentFunDescriptor),
+    Literal {
+        reference: ExternalReference,
+        fun: FragmentFunProjection<'owner>,
+        vm: &'owner crate::VmIdentityDomain,
+    },
+}
+
+impl SourceFunProjection<'_> {
+    fn arity(&self) -> u32 {
+        match self {
+            Self::Resident(fun) => fun.arity,
+            Self::Literal { fun, .. } => fun.arity,
+        }
+    }
+
+    fn environment_len(&self) -> usize {
+        match self {
+            Self::Resident(fun) => fun.children.len(),
+            Self::Literal { fun, .. } => fun.env.len(),
+        }
+    }
+
+    fn environment_word(
+        &self,
+        source: &LiveB5Source<'_>,
+        index: usize,
+    ) -> Result<ExecutionWord, RegionSetTermProjectionRejection> {
+        let invalid = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+        match self {
+            Self::Resident(fun) => fun.children.slots.get(index).copied().ok_or_else(invalid),
+            Self::Literal { reference, .. } => source
+                .literal_field_word(*reference, index)
+                .map_err(|_| invalid()),
+        }
+    }
+
+    fn metadata(&self) -> Result<RegionSetFunMetadata, RegionSetTermProjectionRejection> {
+        Ok(match self {
+            Self::Resident(fun) => RegionSetFunMetadata {
+                module: fun.module.clone(),
+                function: fun.function.clone(),
+                creator: fun.creator.clone(),
+                new_uniq: fun.new_uniq,
+                arity: fun.arity,
+                fun_label: fun.fun_label,
+                index: fun.index,
+                old_index: fun.old_index,
+                old_uniq: fun.old_uniq,
+                kind: fun.kind(),
+                environment_len: fun.children.len(),
+            },
+            Self::Literal { fun, vm, .. } => {
+                let creator = fun
+                    .creator
+                    .map(|payload| match payload.materialize(vm) {
+                        crate::vm_identity::LocalIdentityMaterialization::Pid(pid) => Ok(pid),
+                        _ => Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                    })
+                    .transpose()?;
+                RegionSetFunMetadata {
+                    module: fun.module.clone(),
+                    function: fun.function.clone(),
+                    creator,
+                    new_uniq: fun.new_uniq,
+                    arity: fun.arity,
+                    fun_label: fun.fun_label,
+                    index: fun.index,
+                    old_index: fun.old_index,
+                    old_uniq: fun.old_uniq,
+                    kind: fun.carrier.kind(),
+                    environment_len: fun.env.len(),
+                }
+            }
+        })
+    }
 }
 
 /// Collection generation owned by one BinRef-equivalent lease.
@@ -8198,6 +8279,63 @@ impl<'owner> LiveB5Source<'owner> {
             }
         }
         Ok(consume(slot, plan, record))
+    }
+
+    fn fun_projection(
+        &self,
+        reference: ExternalReference,
+    ) -> Result<Option<SourceFunProjection<'owner>>, RegionSetTermProjectionRejection> {
+        let invalid = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+        self.with_validated_external(
+            reference,
+            RelocationWordLocation::Root(0),
+            |_, plan, record| match plan.kind {
+                DescriptorRecordKind::ResidentFun => {
+                    let fun = record.fun();
+                    fun.validate_marker(self.marker()).map_err(|_| invalid())?;
+                    Ok(Some(SourceFunProjection::Resident(fun)))
+                }
+                DescriptorRecordKind::ResidentLiteralArea => {
+                    let descriptor = record.literal_area();
+                    let forest = descriptor
+                        .source
+                        .literal_forest
+                        .as_deref()
+                        .ok_or_else(invalid)?;
+                    if !matches!(
+                        descriptor.selection,
+                        PersistentLiteralSource::Fragment { .. }
+                    ) {
+                        return Ok(None);
+                    }
+                    let (edge, object) = forest
+                        .literal_fragment_source(
+                            descriptor.selection,
+                            reference.word_offset(),
+                            match reference.kind() {
+                                ExternalKind::Boxed => FragmentRootShape::Boxed,
+                                ExternalKind::Cons => FragmentRootShape::Cons,
+                            },
+                        )
+                        .map_err(|_| invalid())?;
+                    if object.shape() != FragmentObjectShape::Fun {
+                        return Ok(None);
+                    }
+                    let fun = edge
+                        .semantic_backing()
+                        .map_err(|_| invalid())?
+                        .fun_projection(object)
+                        .map_err(|_| invalid())?;
+                    Ok(Some(SourceFunProjection::Literal {
+                        reference,
+                        fun,
+                        vm: descriptor.source.vm(),
+                    }))
+                }
+                _ => Ok(None),
+            },
+        )
+        .map_err(|_| invalid())?
     }
 
     fn literal_fragment_source(
@@ -19897,7 +20035,7 @@ fn seal_region_set_detach_source(
                     );
                 }
                 for field in 0..node.field_count {
-                    let (stored, location) = node.field_word(&source, field)?;
+                    let (stored, location) = node.field_word(source, field)?;
                     words.push(encode_detached_execution_word_with_occurrence(
                         source,
                         &nodes,
@@ -20389,9 +20527,9 @@ fn seal_region_set_detach_source(
                         ));
                         words.extend_from_slice(&fun.metadata[1..]);
                         for field in 0..node.field_count {
-                            let (child, location) = node.field_word(&source, field)?;
+                            let (child, location) = node.field_word(source, field)?;
                             words.push(encode_detached_execution_word_with_occurrence(
-                                &source,
+                                source,
                                 &nodes,
                                 &index,
                                 segment,

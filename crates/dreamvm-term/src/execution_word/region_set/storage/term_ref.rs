@@ -76,24 +76,16 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
             else {
                 return Ok(None);
             };
-            let slot = NonZeroU32::new(reference.owner_slot())
+            let source = term
+                .source
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let qualified = self
-                .owner
-                .descriptor_reference_in_source(slot, term.source)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            if qualified.kind != DescriptorRecordKind::ResidentFun {
+            let Some(fun) = source.fun_projection(reference)? else {
                 return Ok(None);
+            };
+            if index >= fun.environment_len() {
+                return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
             }
-            let descriptor = self
-                .owner
-                .project_fun_descriptor_in_source(qualified, term.source)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let child = descriptor
-                .environment
-                .get(index)
-                .copied()
-                .ok_or(RegionSetTermProjectionRejection::TraversalControlMismatch)?;
+            let child = fun.environment_word(source, index)?;
             self.with_term_ref(child, |_| ())
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             Ok(Some(child))
@@ -2102,6 +2094,11 @@ impl<'owner> RegionSetTermRef<'owner> {
                 // test consumes no backing bytes or source-relative position.
                 return Ok(true);
             }
+            if qualified.kind == DescriptorRecordKind::ResidentLiteralArea
+                && source.fun_projection(reference)?.is_some()
+            {
+                return Ok(false);
+            }
             // Detached fun and HAMT records have their own typed projectors;
             // the generic descriptor projector deliberately refuses them.
             match qualified.kind {
@@ -2406,6 +2403,11 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .owner
                 .descriptor_reference_in_source(one_based_slot, Some(source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::ResidentLiteralArea
+                && source.fun_projection(reference)?.is_some()
+            {
+                return Ok(None);
+            }
             // Detached Fun and HAMT descriptors require typed projection,
             // even for a non-match answer. Keep their payload validation;
             // private map-origin descriptors still fail external validation.
@@ -2583,19 +2585,8 @@ impl<'owner> RegionSetTermRef<'owner> {
             source.ensure_domain_live().map_err(|_| {
                 map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
             })?;
-            let qualified =
-                LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)
-                    .map_err(map_live_semantic_rejection)?;
-            if qualified.kind == DescriptorRecordKind::ResidentFun {
-                let fun = self
-                    .owner
-                    .project_fun_descriptor_in_source(qualified, Some(source))
-                    .map_err(|_| {
-                        map_live_semantic_rejection(
-                            PersistentMapRejection::InvalidFragmentProjection,
-                        )
-                    })?;
-                return Ok(Some(fun.arity));
+            if let Some(fun) = source.fun_projection(reference)? {
+                return Ok(Some(fun.arity()));
             }
         }
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
@@ -2641,36 +2632,9 @@ impl<'owner> RegionSetTermRef<'owner> {
         source: &LiveB5Source<'_>,
     ) -> Result<Option<RegionSetFunMetadata>, RegionSetTermProjectionRejection> {
         source
-            .validate_external(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let one_based_slot = NonZeroU32::new(reference.owner_slot())
-            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        // Qualify only this descriptor through the immutable checked source.
-        // Its slot, record extent and payload remain checked at each projection.
-        let qualified = self
-            .owner
-            .descriptor_reference_in_source(one_based_slot, Some(source))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if qualified.kind != DescriptorRecordKind::ResidentFun {
-            return Ok(None);
-        }
-        let descriptor = self
-            .owner
-            .project_fun_descriptor_in_source(qualified, Some(source))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        Ok(Some(RegionSetFunMetadata {
-            module: descriptor.module.clone(),
-            function: descriptor.function.clone(),
-            creator: descriptor.creator.cloned(),
-            new_uniq: descriptor.new_uniq.copied(),
-            arity: descriptor.arity,
-            fun_label: descriptor.fun_label,
-            index: descriptor.index,
-            old_index: descriptor.old_index,
-            old_uniq: descriptor.old_uniq,
-            kind: descriptor.kind,
-            environment_len: descriptor.environment.len(),
-        }))
+            .fun_projection(reference)?
+            .map(|fun| fun.metadata())
+            .transpose()
     }
 
     /// Classify one `is_function/2` arity operand without retaining its source.

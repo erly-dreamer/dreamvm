@@ -3957,3 +3957,204 @@ fn b5_external_fun_copy_retains_heap_shell_through_import_and_collection() {
     drop(opened);
     original.close();
 }
+
+#[test]
+fn b5_original_local_fun_environment_keeps_aliases_and_retired_reads() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (fragment, probe) = fragments.sealed_fun_with_aliased_tuple();
+    let shared = fragment.into_shared().unwrap();
+    let group = shared.publish_roots().unwrap();
+    drop(shared);
+    let value = PersistentRoot::from_fragment_group(group, 0).unwrap();
+    let forest = Arc::new(
+        PersistentSemanticForest::from_persistent_binding_roots(persistent_small(7), value.clone())
+            .unwrap(),
+    );
+    // Independent fixture geometry: enclosing pair, local shell/environment,
+    // and one original tuple shared by both environment fields. The complete
+    // physical source also retains an unrelated exported root, not this area.
+    let binding = PersistentRoot::from_persistent_term_value(
+        value.fragment_root().unwrap().clone(),
+        std::num::NonZeroUsize::new(3 + 4 + 3),
+        Some(Arc::clone(&forest)),
+    );
+    let source = Arc::clone(binding.persistent_term_source().unwrap());
+    let count = NonZeroU32::new(u32::try_from(forest.literal_sources.len()).unwrap()).unwrap();
+    let descriptors = forest
+        .literal_sources
+        .iter()
+        .map(|selection| {
+            Some(ResidentDescriptorInput::LiteralArea(
+                ResidentLiteralAreaDescriptor {
+                    source: Arc::clone(&source),
+                    selection: *selection,
+                    first_slot: NonZeroU32::new(1).unwrap(),
+                    slot_count: count,
+                },
+            ))
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: descriptors,
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: count.get() as usize,
+        },
+    )
+    .unwrap();
+    let opened = LiveB5Source::open(&owner).unwrap();
+    let root = opened
+        .literal_projection_word(
+            opened.core.cold[0].record.literal_area(),
+            forest.literal_root_projection(1).unwrap(),
+        )
+        .unwrap();
+    drop((binding, value, forest));
+    for retired in [false, true] {
+        if retired {
+            source.retire();
+        }
+        let view = RegionSetTermRef {
+            owner: &owner,
+            word: root,
+            source: Some(&opened),
+            _thread_bound: PhantomData,
+        };
+        let metadata = view.fun_metadata().unwrap().unwrap();
+        assert_eq!(metadata.kind, FunKind::Local);
+        assert_eq!(metadata.environment_len, 2);
+        assert_eq!(metadata.arity, 2);
+        assert_eq!(metadata.fun_label, 17);
+        assert_eq!(
+            metadata.new_uniq,
+            Some(core::array::from_fn(|index| index as u8))
+        );
+        assert_eq!(view.callable_arity().unwrap(), Some(2));
+        assert!(!view.is_binary_match_context().unwrap());
+        assert_eq!(view.binary_match_position().unwrap(), None);
+        let mut environment = [ExecutionWord::nil(); 2];
+        assert!(
+            owner
+                .project_owner_fun_environment_into(root, &mut environment)
+                .unwrap()
+        );
+        assert_eq!(environment[0], environment[1]);
+        let child = RegionSetTermRef {
+            owner: &owner,
+            word: environment[0],
+            source: Some(&opened),
+            _thread_bound: PhantomData,
+        };
+        assert_eq!(child.tuple_arity().unwrap(), Some(2));
+        assert_eq!(
+            child
+                .with_tuple_element(0, |field| field.as_small())
+                .unwrap(),
+            Some(Some(41))
+        );
+        let sentinel = ExecutionWord::small(99).unwrap();
+        let mut wrong = [sentinel];
+        assert_eq!(
+            owner.project_owner_fun_environment_into(root, &mut wrong),
+            Err(RegionSetTermProjectionRejection::TraversalControlMismatch)
+        );
+        assert_eq!(wrong, [sentinel]);
+        assert_eq!(
+            owner.project_owner_fun_environment_element_into(root, 2, &mut wrong[0]),
+            Err(
+                RegionSetFunEnvironmentProjectionRejection::IndexOutOfBounds {
+                    index: 2,
+                    environment_len: 2
+                }
+            )
+        );
+        assert_eq!(wrong, [sentinel]);
+        assert!(
+            owner
+                .project_owner_fun_environment_element_into(root, 1, &mut wrong[0])
+                .unwrap()
+        );
+        assert_eq!(wrong[0], environment[1]);
+        let loan = RegionSetTermReadLoan {
+            owner: &owner,
+            geometry: None,
+            source: std::cell::OnceCell::new(),
+            _thread_bound: PhantomData,
+        };
+        assert_eq!(
+            loan.etf_encode_fun_child(root, 0).unwrap(),
+            Some(environment[0])
+        );
+    }
+    let before = owner_projection_state(&owner);
+    for copy_literals in [false, true] {
+        let roots = [root, root];
+        let traversal = trace_region_set_detach_cohort(
+            &opened,
+            &roots,
+            RegionSetFragmentDetachFaultSelector::default(),
+            copy_literals,
+        )
+        .unwrap();
+        let detached = seal_region_set_detach_traversal(
+            &owner,
+            &domain.lease,
+            &roots,
+            traversal,
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            detached.report.copied_objects,
+            if copy_literals { 6 } else { 2 }
+        );
+        assert_eq!(
+            detached.report.segment_live_words,
+            if copy_literals { 46 } else { 20 }
+        );
+        assert_eq!(detached.report.manifest_leases, 0);
+        let destination = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = destination
+            .prepare_fragment_heap_copy_transit(&domain.lease, detached.fragment)
+            .unwrap();
+        let imported = destination
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("original fun fields install through the actual writer"));
+        assert_eq!(
+            imported.imported_allocation_words,
+            if copy_literals { 20 } else { 7 }
+        );
+        let mut first = [ExecutionWord::nil(); 2];
+        let mut second = first;
+        imported
+            .owner
+            .project_owner_fun_environment_into(imported.exported_roots[0], &mut first)
+            .unwrap();
+        imported
+            .owner
+            .project_owner_fun_environment_into(imported.exported_roots[1], &mut second)
+            .unwrap();
+        assert_eq!(first[0] == first[1], !copy_literals);
+        assert_eq!(first == second, !copy_literals);
+        let (heap, _, _) = imported
+            .owner
+            .heap_word_observation_for_roots(&domain.lease, &imported.exported_roots, None)
+            .unwrap();
+        assert_eq!(
+            heap.young_words + heap.old_words,
+            if copy_literals { 20 } else { 7 }
+        );
+        imported.owner.close();
+        assert_eq!(owner_projection_state(&owner), before);
+    }
+    drop(opened);
+    owner.close();
+    assert!(probe.upgrade().is_some());
+    drop(source);
+    assert!(probe.upgrade().is_none());
+}

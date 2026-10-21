@@ -813,24 +813,22 @@ impl RegionSetOwner {
         else {
             return Ok(false);
         };
-        let one_based_slot = NonZeroU32::new(reference.owner_slot())
-            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let qualified = self
-            .descriptor_reference_in_source(one_based_slot, Some(&source))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if qualified.kind != DescriptorRecordKind::ResidentFun {
+        let Some(fun) = source.fun_projection(reference)? else {
             return Ok(false);
-        }
-        let descriptor = self
-            .project_fun_descriptor_in_source(qualified, Some(&source))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if descriptor.environment.len() != output_slots.len() {
+        };
+        if fun.environment_len() != output_slots.len() {
             return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
         }
-        for child in descriptor.environment {
-            validate_word(*child)?;
+        for index in 0..fun.environment_len() {
+            validate_word(fun.environment_word(&source, index)?)?;
         }
-        output_slots.copy_from_slice(descriptor.environment);
+        // Both passes borrow the same immutable admitted source. Retirement
+        // changes borrowing eligibility, never its retained original fields.
+        for (index, output) in output_slots.iter_mut().enumerate() {
+            *output = fun
+                .environment_word(&source, index)
+                .expect("validated fields in the immutable fun source remain readable");
+        }
         Ok(true)
     }
 
@@ -884,24 +882,24 @@ impl RegionSetOwner {
         else {
             return Ok(false);
         };
-        let one_based_slot = NonZeroU32::new(reference.owner_slot())
-            .ok_or(RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
-        let qualified = self
-            .descriptor_reference_in_source(one_based_slot, Some(&source))
-            .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
-        if qualified.kind != DescriptorRecordKind::ResidentFun {
+        let Some(fun) = source
+            .fun_projection(reference)
+            .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?
+        else {
             return Ok(false);
+        };
+        let environment_len = fun.environment_len();
+        if index >= environment_len {
+            return Err(
+                RegionSetFunEnvironmentProjectionRejection::IndexOutOfBounds {
+                    index,
+                    environment_len,
+                },
+            );
         }
-        let descriptor = self
-            .project_fun_descriptor_in_source(qualified, Some(&source))
+        let child = fun
+            .environment_word(&source, index)
             .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
-        let environment_len = descriptor.environment.len();
-        let child = descriptor.environment.get(index).copied().ok_or(
-            RegionSetFunEnvironmentProjectionRejection::IndexOutOfBounds {
-                index,
-                environment_len,
-            },
-        )?;
         validate_word(child)?;
         *output_slot = child;
         Ok(true)
