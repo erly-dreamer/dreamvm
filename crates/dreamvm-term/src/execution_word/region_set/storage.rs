@@ -10846,7 +10846,7 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         roots: &mut [ExecutionWord],
-        mut deferred: RegionSetDeferredCollection,
+        deferred: RegionSetDeferredCollection,
     ) -> Result<
         RegionSetCollectionCommit,
         (RegionSetDeferredCollection, RegionSetCollectionRejection),
@@ -10867,7 +10867,7 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         roots: &mut [ExecutionWord],
-        deferred: RegionSetDeferredCollection,
+        mut deferred: RegionSetDeferredCollection,
         select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
     ) -> Result<
         RegionSetCollectionCommit,

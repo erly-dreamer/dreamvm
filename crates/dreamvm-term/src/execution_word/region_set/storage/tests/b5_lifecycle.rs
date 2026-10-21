@@ -6520,7 +6520,7 @@ fn collection_refusal_precedes_fallible_planner_buffers() {
             |_| panic!("refused admission does not select geometry"),
         )
         .expect("refusal does not allocate planner buffers");
-    let PreparedB5CollectionAttempt::Deferred(trace) = attempt else {
+    let PreparedB5CollectionAttempt::Deferred(mut trace) = attempt else {
         panic!("the original max-heap event precedes planning");
     };
     assert!(reached_admission);
@@ -6530,7 +6530,7 @@ fn collection_refusal_precedes_fallible_planner_buffers() {
         Some(&domain.lease),
         &roots,
         LiveB5Source::open(&owner).unwrap(),
-        &trace,
+        &mut trace,
         1024,
         None,
         &faults,

@@ -2546,6 +2546,7 @@ fn collection_lease_receipts_reuse_source_totals_with_exact_generation_charges()
                 Some(RegionSetCollectionRootRange { start: 1, len: 1 }),
                 &RelocationFaultSelector::default(),
                 |_| false,
+                |_| unreachable!("refused admission does not select geometry"),
             )
             .unwrap()
         {
@@ -2576,6 +2577,7 @@ fn collection_lease_receipts_reuse_source_totals_with_exact_generation_charges()
                 &roots,
                 source,
                 &mut trace,
+                0,
                 None,
                 &RelocationFaultSelector::default(),
             )
@@ -2832,6 +2834,7 @@ mod collection_lease_resources {
                         None,
                         &RelocationFaultSelector::default(),
                         |_| false,
+                        |_| unreachable!("refused admission does not select geometry"),
                     )
                     .unwrap()
                 {
@@ -2844,6 +2847,7 @@ mod collection_lease_resources {
                         roots,
                         LiveB5Source::open(owner).unwrap(),
                         &mut trace,
+                        0,
                         None,
                         &RelocationFaultSelector::default(),
                     )

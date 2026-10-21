@@ -87,8 +87,10 @@ No samples or cases are excluded.
 
 ## Separate allocation and lifetime evidence
 
-Diagnostic products enable `collection-lease-observation`, which activates
-counting and phase observation. They retain the same frozen source but are
+The diagnostic baseline enables `collection-lease-observation`; its candidate
+enables both `collection-lease-observation` and `collection-lease-census`.
+Observation activates counting and phase observation. Both retain the same
+frozen source but are
 separate from ordinary timing products. Their durations are not timing evidence.
 Counts include allocation and reallocation calls during preparation, not setup.
 
