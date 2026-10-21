@@ -73,7 +73,7 @@ use dreamvm_error::{
 };
 
 use dreamvm_resources::{OwnedMessageBuildRecipe, OwnedMessageEnvelope, StagedToken};
-use dreamvm_term::{ErasedResource, ResourceRef};
+use dreamvm_term::{ErasedResource, LexicalTermClass, ResourceRef};
 use rustix::termios::{self, OptionalActions, Termios};
 
 // ---------------------------------------------------------------------------
@@ -593,21 +593,14 @@ impl YieldingBifContinuation for TtyInitContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        if self.snapshot.is_none() {
-            match context.open_map_snapshot(
-                self.options,
-                YieldingMapSnapshotDirection::Forward,
-                YieldingMapSnapshotRole::Association,
-                dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
-            ) {
-                Ok(Some(snapshot)) => self.snapshot = Some(snapshot),
-                Ok(None) => return Self::badarg(context),
-                Err(error) => return Self::retry(error),
-            }
+        if !matches!(
+            context.etf_term_class(self.options)?,
+            LexicalTermClass::Map { .. }
+        ) {
+            return Self::badarg(context);
         }
-        // OTP validates the TTY resource before looking up the `input` key.
-        // Keep this projection short-lived so the option scan owns no host
-        // resource borrow across a yielding snapshot step.
+        // The type projection allocates no snapshot state. Check the resource
+        // after the map class, before the first fallible snapshot admission.
         let resource = match context.resource_ref(self.resource) {
             Ok(Some(resource)) if resource.type_name() == std::any::type_name::<ShellState>() => {
                 resource
@@ -619,6 +612,18 @@ impl YieldingBifContinuation for TtyInitContinuation {
         drop(resource);
         if !valid_resource {
             return Self::badarg(context);
+        }
+        if self.snapshot.is_none() {
+            match context.open_map_snapshot(
+                self.options,
+                YieldingMapSnapshotDirection::Forward,
+                YieldingMapSnapshotRole::Association,
+                dreamvm_error::YieldingMapSnapshotOrder::Representation,
+            ) {
+                Ok(Some(snapshot)) => self.snapshot = Some(snapshot),
+                Ok(None) => return Self::badarg(context),
+                Err(error) => return Self::retry(error),
+            }
         }
         let mut work = 0_u32;
         while self.input_raw.is_none() && work < 128 {

@@ -1,12 +1,14 @@
 //! Real BEAM and pinned OTP receipts for the rooted ERTS diagnostic printer.
 
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_test_harness::Harness;
 use erly_etf::Term;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "term_printer_private_work";
+static ORACLE_SERIAL: AtomicUsize = AtomicUsize::new(0);
 
 fn atom(name: &str) -> Term {
     Term::Atom(Atom::known(name))
@@ -46,13 +48,19 @@ fn receipt_rows(result: &Term) -> Vec<Term> {
 fn pinned_oracle() -> Term {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let result_path = std::env::temp_dir().join(format!(
+        "dream-printer-oracle-{}-{}.etf",
+        std::process::id(),
+        ORACLE_SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
     let eval = format!(
         "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
          Rows=[{{Label,R,G}} || {{Label,{{R,G,_}}}} <- {FIXTURE}:oracle()], \
          {{SortR,SortG,_}}={FIXTURE}:sort_worker_receipt(), \
          Result={{Rows,{FIXTURE}:printer_strings(),{{SortR,SortG}}}}, \
-         ok=file:write_file(\"/dev/stdout\",term_to_binary(Result)), halt().",
+         ok=file:write_file(\"{}\",term_to_binary(Result)), halt().",
         fixture.display(),
+        result_path.display(),
     );
     let output = Command::new(otp.executable("erl").expect("pinned erl"))
         .args(["+S", "1:1", "+SDcpu", "1:1", "+SDio", "1", "-noshell", "-eval"])
@@ -61,10 +69,15 @@ fn pinned_oracle() -> Term {
         .expect("run pinned printer oracle");
     assert!(
         output.status.success(),
-        "{}",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    erly_etf::decode_with_prefix(&output.stdout).expect("pinned OTP emits printer oracle terms")
+    // display/1 writes diagnostics to stdout, so the complete ETF reply has
+    // its own file rather than sharing or scanning that byte stream.
+    let bytes = std::fs::read(&result_path).expect("read pinned printer oracle ETF");
+    std::fs::remove_file(&result_path).expect("remove pinned printer oracle ETF");
+    erly_etf::decode_with_prefix(&bytes).expect("pinned OTP emits printer oracle terms")
 }
 
 #[test]
