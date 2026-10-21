@@ -315,14 +315,13 @@ forbids unsafe code and preserves existing exports and evidence paths.
 
 Safe binary-match source, cursor and extraction operations live in the
 `execution_word/region_set/storage/binary_match.rs` child with unsafe code
-forbidden. The parent storage kernel retains raw descriptors, checked owner
+forbidden. The parent storage kernel retains typed descriptors, checked owner
 admission, match-context installation and the shared preparation values. Existing
 public reexports and evidence modules keep their paths.
 
-The rest of the storage kernel's safe behaviour lives in flat children of
-`execution_word/region_set/storage/`, each forbidding unsafe code, while
-`storage.rs` keeps every data definition, every item containing `unsafe`, the
-installation and relocation kernel, and the session custody ceremony:
+The storage kernel and its flat children under
+`execution_word/region_set/storage/` forbid unsafe code. `storage.rs` retains
+shared data definitions, installation and relocation, and session custody:
 
 - `detach.rs`: direct detach plans, hybrid materialization and root batches.
 - `collection.rs`: stopped collection, growth and reachability planning.
@@ -1253,9 +1252,8 @@ seam; its exact edge remains in the cursor on storage refusal. The resulting
 canonical value is retained before ETS receives the boolean lookup reply.
 Receive `MapLookup` routes remain pending until their source boundary joins.
 
-The narrow audited unsafe representation is confined to the canonical
-execution-word and B5 storage modules selected by ADRs 0013 and 0049. The
-old unsafe arena, cons slab, and owning tagged-word kernels are absent.
+The canonical execution word and RegionSet storage use safe Rust. The old
+unsafe arena, cons slab, and owning tagged-word kernels are absent.
 
 ## BEAM behavior
 

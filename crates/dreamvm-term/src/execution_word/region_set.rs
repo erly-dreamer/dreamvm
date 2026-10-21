@@ -1,8 +1,8 @@
 //! Private term-only RegionSet core.
 //!
-//! The selected [`RegionSetOwner`] is the concrete coallocated B5 owner in the
-//! private storage module, and `dreamvm-gc::ProcessHeap` embeds exactly one.
-//! Its exact allocation marker drives higher-ranked shallow root admission and
+//! The selected [`RegionSetOwner`] owns a stable safe core with independent
+//! initialized direct buffers and typed cold records. `dreamvm-gc::ProcessHeap`
+//! embeds exactly one. Its exact publication marker drives shallow root admission and
 //! its consuming stopped kernel performs growth, relocation, collection,
 //! rollback, and terminal retirement.
 //!
@@ -12,10 +12,6 @@
 use super::term_domain::{PublicationTargetReceipt, SchedulerTermLease, TermDomainClockRejection};
 use super::{ExecutionWordError, ExecutionWordProof, RegionOwnerGeneration, TermScopeEpoch};
 
-#[allow(
-    unsafe_code,
-    reason = "ADR 0049 confines the canonical B5 storage kernel to this private module"
-)]
 mod storage;
 
 pub(in crate::execution_word) use storage::prepare_activated_module_literal_hamt_cohort;

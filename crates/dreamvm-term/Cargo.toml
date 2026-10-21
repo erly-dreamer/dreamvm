@@ -37,8 +37,7 @@ syn = { workspace = true }
 proptest = { workspace = true }
 trybuild = { workspace = true }
 
-# The crate keeps `unsafe` denied except in its audited selected
-# execution-word and B5 RegionSet representation kernels.
+# The crate keeps `unsafe` denied throughout its implementation.
 # Cargo does not allow inheriting the workspace lint table and overriding one
 # entry, so this table mirrors `[workspace.lints.rust]`.
 [lints.rust]
