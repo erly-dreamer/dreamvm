@@ -4943,7 +4943,7 @@ fn persistent_literal_area_counts_original_binary_carriers_across_roles() {
 }
 
 #[test]
-fn persistent_empty_tuple_binding_keeps_owning_copy_purpose() {
+fn persistent_empty_tuple_binding_admits_zero_word_literal_copy() {
     let vm = VmIdentityDomain::new();
     let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
     let value = domain
@@ -4971,8 +4971,8 @@ fn persistent_empty_tuple_binding_keeps_owning_copy_purpose() {
         .unwrap()
         .into_parts();
     let release = release.unwrap();
-    assert!(!release.requires_literal_collection());
-    assert_eq!(release.original_area_words(), Ok(None));
+    assert!(release.requires_literal_collection());
+    assert_eq!(release.original_area_words(), Ok(Some(3)));
     release.retire();
     assert_eq!(old.persistent_value_is_published(), Some(false));
 }

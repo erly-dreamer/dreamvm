@@ -54,6 +54,9 @@ fn persistent_root(domain: &Domain, shape: &Shape) -> PersistentRoot {
     match shape {
         Shape::Small(value) => return persistent_small(*value),
         Shape::Nil => return PersistentRoot::inline(PortableImmediate::nil()),
+        Shape::Tuple(items) if items.is_empty() => {
+            return PersistentRoot::inline(PortableImmediate::empty_tuple());
+        }
         Shape::List(items) if items.is_empty() => {
             return PersistentRoot::inline(PortableImmediate::nil());
         }

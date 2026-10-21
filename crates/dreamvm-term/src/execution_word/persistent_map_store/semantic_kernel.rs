@@ -531,21 +531,27 @@ enum InlineStep<LeftObject, RightObject> {
     Descend(LeftObject, RightObject),
 }
 
-fn inline_step<LeftObject, RightObject>(
-    left: SemanticValue<'_, LeftObject>,
-    right: SemanticValue<'_, RightObject>,
+fn inline_step<Left, Right>(
+    left_source: &Left,
+    right_source: &Right,
+    left: SemanticValue<'_, Left::Object>,
+    right: SemanticValue<'_, Right::Object>,
     relation: SemanticEquality,
     work: &mut InlineWork,
-) -> InlineStep<LeftObject, RightObject> {
+) -> Result<InlineStep<Left::Object, Right::Object>, PersistentMapRejection>
+where
+    Left: ExactMapKeySemanticSource,
+    Right: ExactMapKeySemanticSource,
+{
     if !work.charge(1) {
-        return InlineStep::Undecided;
+        return Ok(InlineStep::Undecided);
     }
-    match (left, right) {
+    Ok(match (left, right) {
         (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
             if let SemanticScalar::Binary(binary) = &left {
                 let words = usize::try_from(binary.bit_len() / 512).unwrap_or(usize::MAX);
                 if !work.charge(words) {
-                    return InlineStep::Undecided;
+                    return Ok(InlineStep::Undecided);
                 }
             }
             if scalar_equal_with(&left, &right, relation) {
@@ -557,13 +563,29 @@ fn inline_step<LeftObject, RightObject>(
         (SemanticValue::Object(left), SemanticValue::Object(right)) => {
             InlineStep::Descend(left, right)
         }
-        (SemanticValue::Scalar(SemanticScalar::EmptyTuple), SemanticValue::Object(_))
-        | (SemanticValue::Object(_), SemanticValue::Scalar(SemanticScalar::EmptyTuple)) => {
-            InlineStep::Undecided
+        (SemanticValue::Scalar(SemanticScalar::EmptyTuple), SemanticValue::Object(object)) => {
+            if matches!(
+                right_source.object_header(object)?,
+                SemanticObjectHeader::Tuple { arity: 0 }
+            ) {
+                InlineStep::Equal
+            } else {
+                InlineStep::Unequal
+            }
+        }
+        (SemanticValue::Object(object), SemanticValue::Scalar(SemanticScalar::EmptyTuple)) => {
+            if matches!(
+                left_source.object_header(object)?,
+                SemanticObjectHeader::Tuple { arity: 0 }
+            ) {
+                InlineStep::Equal
+            } else {
+                InlineStep::Unequal
+            }
         }
         (SemanticValue::Scalar(_), SemanticValue::Object(_))
         | (SemanticValue::Object(_), SemanticValue::Scalar(_)) => InlineStep::Unequal,
-    }
+    })
 }
 
 /// Decide equality of two semantic values without allocating, memoizing, or
@@ -588,7 +610,7 @@ where
 {
     let mut stack: [Option<InlinePending<Left::Object, Right::Object>>; INLINE_EQUALITY_STACK] =
         [const { None }; INLINE_EQUALITY_STACK];
-    let mut length = match inline_step(left, right, relation, work) {
+    let mut length = match inline_step(left_source, right_source, left, right, relation, work)? {
         InlineStep::Equal => return Ok(Some(true)),
         InlineStep::Unequal => return Ok(Some(false)),
         InlineStep::Undecided => return Ok(None),
@@ -631,11 +653,13 @@ where
                 _ => relation,
             };
             match inline_step(
+                left_source,
+                right_source,
                 left_source.object_field_value(left_object, index)?,
                 right_source.object_field_value(right_object, index)?,
                 field_relation,
                 work,
-            ) {
+            )? {
                 InlineStep::Equal => {}
                 InlineStep::Unequal => return Ok(Some(false)),
                 InlineStep::Undecided => return Ok(None),

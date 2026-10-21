@@ -7849,7 +7849,13 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
         .unwrap();
         assert!(children.iter().all(|child| *child != roots[1]));
         let mut copied = Vec::new();
-        for word in children {
+        // Native records trace their definition as well as public values.
+        let children = if kind == 2 {
+            &children[1..]
+        } else {
+            &children[..]
+        };
+        for &word in children {
             if matches!(word.decode().unwrap(), DecodedExecutionWord::Direct(_))
                 && !copied.contains(&word)
             {

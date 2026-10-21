@@ -1794,35 +1794,39 @@ impl TestDomains {
         let module = atom_registry::intern_atom(&Atom::known("magic_record_module"));
         let name = atom_registry::intern_atom(&Atom::known("magic_record"));
         let field = atom_registry::intern_atom(&Atom::known("magic"));
-        self.magic_graph(
-            identity,
-            payload,
-            vec![
-                proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
-                proof.fragment_atom(module.index()).unwrap(),
-                proof.fragment_atom(name.index()).unwrap(),
-                proof.fragment_bigint_limb(1),
-                proof.fragment_atom(field.index()).unwrap(),
+        let mut words = Vec::new();
+        let mut starts = Vec::new();
+        proof.append_native_record_fixture(
+            segment,
+            &mut words,
+            &mut starts,
+            module.index(),
+            name.index(),
+            true,
+            &[(
+                field.index(),
                 proof.fragment_local(
                     FragmentReferenceKind::Boxed,
                     segment,
-                    WordOffset::new(6).unwrap(),
+                    WordOffset::new(12).unwrap(),
                 ),
-                proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
-                proof.fragment_bigint_limb(0),
-            ],
-            vec![
-                proof.fragment_object_start(
-                    WordOffset::new(0).unwrap(),
-                    FragmentObjectShape::NativeRecord,
-                ),
-                proof.fragment_object_start(
-                    WordOffset::new(6).unwrap(),
-                    FragmentObjectShape::MagicRef,
-                ),
-            ],
+            )],
+        );
+        words.extend([
+            proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+            proof.fragment_bigint_limb(0),
+        ]);
+        starts.push(
+            proof
+                .fragment_object_start(WordOffset::new(12).unwrap(), FragmentObjectShape::MagicRef),
+        );
+        self.magic_graph(
+            identity,
+            payload,
+            words,
+            starts,
             FragmentRootShape::Boxed,
-            7,
+            13,
         )
     }
 
@@ -2097,6 +2101,7 @@ impl TestDomains {
             map_words.push(proof.fragment_small(*key).unwrap());
             map_words.push(proof.fragment_small(*value).unwrap());
         }
+        let mut native_starts = Vec::new();
         let (mut words, map_offset, root_shape) = match container {
             FragmentObjectShape::Tuple => (
                 vec![
@@ -2128,37 +2133,36 @@ impl TestDomains {
                 let name =
                     atom_registry::intern_atom(&Atom::known("fragment_map_container_record"));
                 let field = atom_registry::intern_atom(&Atom::known("map"));
-                (
-                    vec![
-                        proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
-                        proof.fragment_atom(module.index()).unwrap(),
-                        proof.fragment_atom(name.index()).unwrap(),
-                        proof.fragment_bigint_limb(1),
-                        proof.fragment_atom(field.index()).unwrap(),
+                let mut words = Vec::new();
+                proof.append_native_record_fixture(
+                    segment,
+                    &mut words,
+                    &mut native_starts,
+                    module.index(),
+                    name.index(),
+                    true,
+                    &[(
+                        field.index(),
                         proof.fragment_local(
                             FragmentReferenceKind::Boxed,
                             segment,
-                            WordOffset::new(6).unwrap(),
+                            WordOffset::new(12).unwrap(),
                         ),
-                    ],
-                    6,
-                    FragmentRootShape::Boxed,
-                )
+                    )],
+                );
+                (words, 12, FragmentRootShape::Boxed)
             }
             _ => panic!("fixture container must be tuple, cons, or native record"),
         };
         words.extend(map_words);
-        self.root(
-            words,
-            vec![
-                proof.fragment_object_start(WordOffset::new(0).unwrap(), container),
-                proof.fragment_object_start(
-                    WordOffset::new(map_offset).unwrap(),
-                    FragmentObjectShape::FlatMap,
-                ),
-            ],
-            root_shape,
-        )
+        if native_starts.is_empty() {
+            native_starts.push(proof.fragment_object_start(WordOffset::new(0).unwrap(), container));
+        }
+        native_starts.push(proof.fragment_object_start(
+            WordOffset::new(map_offset).unwrap(),
+            FragmentObjectShape::FlatMap,
+        ));
+        self.root(words, native_starts, root_shape)
     }
 
     fn nested_structural_map_chain(
@@ -2354,31 +2358,33 @@ impl TestDomains {
         let module = atom_registry::intern_atom(&Atom::known("identity_record_module"));
         let name = atom_registry::intern_atom(&Atom::known("identity_record"));
         let field = atom_registry::intern_atom(&Atom::known("pid"));
-        self.root(
-            vec![
-                proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
-                proof.fragment_atom(module.index()).unwrap(),
-                proof.fragment_atom(name.index()).unwrap(),
-                proof.fragment_bigint_limb(1),
-                proof.fragment_atom(field.index()).unwrap(),
+        let mut words = Vec::new();
+        let mut starts = Vec::new();
+        proof.append_native_record_fixture(
+            segment,
+            &mut words,
+            &mut starts,
+            module.index(),
+            name.index(),
+            true,
+            &[(
+                field.index(),
                 proof.fragment_local(
                     FragmentReferenceKind::Boxed,
                     segment,
-                    WordOffset::new(6).unwrap(),
+                    WordOffset::new(12).unwrap(),
                 ),
-                proof.fragment_header(ObjectKind::Pid, 2).unwrap(),
-                proof.fragment_bigint_limb(u64::from(id)),
-                proof.fragment_bigint_limb(u64::from(serial)),
-            ],
-            vec![
-                proof.fragment_object_start(
-                    WordOffset::new(0).unwrap(),
-                    FragmentObjectShape::NativeRecord,
-                ),
-                proof.fragment_object_start(WordOffset::new(6).unwrap(), FragmentObjectShape::Pid),
-            ],
-            FragmentRootShape::Boxed,
-        )
+            )],
+        );
+        words.extend([
+            proof.fragment_header(ObjectKind::Pid, 2).unwrap(),
+            proof.fragment_bigint_limb(u64::from(id)),
+            proof.fragment_bigint_limb(u64::from(serial)),
+        ]);
+        starts.push(
+            proof.fragment_object_start(WordOffset::new(12).unwrap(), FragmentObjectShape::Pid),
+        );
+        self.root(words, starts, FragmentRootShape::Boxed)
     }
 
     fn numeric_dag_tuple(

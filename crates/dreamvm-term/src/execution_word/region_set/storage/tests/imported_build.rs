@@ -506,7 +506,7 @@ fn native_record_nonempty_definition_graph_matches_otp_geometry() {
 #[test]
 fn native_record_empty_definition_graph_requires_canonical_empty_order() {
     // OTP uses its canonical zero-word empty tuple for field order.
-    // Keep this oracle at eight until the common tuple producer supports it.
+    // The committed definition and canonical order must occupy exactly eight words.
     assert_eq!(native_record_definition_graph_words(0), (8, 8));
 }
 
@@ -1097,7 +1097,14 @@ fn projected_tuple_fields_preserve_order_aliases_and_single_projection() {
             })
             .unwrap();
         assert_eq!(projected.get(), count);
-        assert_eq!(builder.nodes.len(), 1);
+        assert_eq!(builder.nodes.len(), usize::from(count != 0));
+        if count == 0 {
+            assert!(matches!(
+                builder.values[tuple.value],
+                TermBuildValue::EmptyTuple
+            ));
+            continue;
+        }
         let TermBuildValue::Node(node) = &builder.values[tuple.value] else {
             panic!("projected tuple retains the ordinary node recipe");
         };
@@ -6691,8 +6698,7 @@ fn copy_only_binding_masks_its_inherited_literal_origins() {
             .next()
             .unwrap();
         let key = fragments
-            .sealed_tuple(&[])
-            .0
+            .sealed_native_record_graph()
             .into_owned_roots()
             .unwrap()
             .into_terms()

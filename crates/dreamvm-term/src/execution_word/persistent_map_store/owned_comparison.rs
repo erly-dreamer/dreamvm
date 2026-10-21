@@ -557,6 +557,9 @@ impl OwnedTermExactCompareWorkspace {
                             self.left_path.selected()?,
                         )?;
                         self.shape = Some(match value {
+                            SemanticValue::Scalar(SemanticScalar::EmptyTuple) => {
+                                OwnedTermContainerShape::Tuple { arity: 0 }
+                            }
                             SemanticValue::Scalar(_) => OwnedTermContainerShape::Other,
                             SemanticValue::Object(object) => {
                                 match left.object_header_borrowed(object)? {

@@ -926,6 +926,16 @@ impl ActivatedModuleLiteralTermRef<'_> {
         index: usize,
         read: impl for<'child> FnOnce(ActivatedModuleLiteralTermRef<'child>) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        if matches!(
+            self.root_value()
+                .map_err(map_semantic_projection_rejection)?,
+            SemanticValue::Scalar(SemanticScalar::EmptyTuple)
+        ) {
+            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                index,
+                arity: 0,
+            });
+        }
         let Some(object) = self.object()? else {
             return Ok(None);
         };

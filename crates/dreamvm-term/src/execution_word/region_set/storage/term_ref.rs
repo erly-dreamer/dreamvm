@@ -544,6 +544,15 @@ impl RegionSetMapValueRef<'_> {
         index: usize,
         read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        if matches!(
+            self.value,
+            SemanticValue::Scalar(SemanticScalar::EmptyTuple)
+        ) {
+            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                index,
+                arity: 0,
+            });
+        }
         let SemanticValue::Object(object) = &self.value else {
             return Ok(None);
         };

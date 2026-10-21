@@ -47,6 +47,26 @@ impl RegionSetOwner {
         let replacement_old_binary_words = binary_vheap_base.old_binary_words;
 
         if plan.direct_words == 0 && plan.cold_descriptors == 0 {
+            for node in &plan.nodes {
+                match node {
+                    TermBuildNode::Tuple { fields } if fields.is_empty() => {}
+                    TermBuildNode::TupleUpdate { source, fields } if fields.is_empty() => {
+                        let word =
+                            resolve_immediate_term_build_value(&plan, *source, &existing_roots)?;
+                        let observed = self
+                            .with_term_ref(lease, word, |term| term.tuple_arity())
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        if observed != Some(0) {
+                            return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+                                expected: 0,
+                                observed,
+                            });
+                        }
+                    }
+                    _ => return Err(RegionSetTermBuildRejection::OwnerStorageInvariant),
+                }
+            }
             let exported_root =
                 resolve_immediate_term_build_value(&plan, plan.root, &existing_roots)?;
             let cohort_outputs = if let Some(mut outputs) = plan.cohort_outputs.take() {

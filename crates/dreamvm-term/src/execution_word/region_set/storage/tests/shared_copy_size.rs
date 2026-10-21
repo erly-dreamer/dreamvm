@@ -405,6 +405,7 @@ fn canonical_empty_tuple_matches_legacy_tuple_and_sorts_before_nonempty_tuple() 
         ),
     ] {
         let mut workspace = PreparedLexicalSemanticWorkspace::new();
+        workspace.try_reserve_pair_capacity(1, 0).unwrap();
         loop {
             match owner
                 .start_or_resume_lexical_semantic_pair(
@@ -458,6 +459,16 @@ fn canonical_empty_tuple_module_inline_and_update_keep_zero_storage() {
         .unwrap();
     assert_eq!(cohort.len(), 1);
     assert_eq!(cohort.roles().len(), 1);
+    cohort
+        .select_role(&cohort.roles()[0])
+        .unwrap()
+        .with_term_ref(|term| {
+            assert!(matches!(
+                term.with_tuple_element(0, |_| ()),
+                Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { index: 0, arity: 0 })
+            ));
+        })
+        .unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let root = owner
         .install_prepared_same_vm_module_literal_batch(

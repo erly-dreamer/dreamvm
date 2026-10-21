@@ -414,91 +414,34 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
 }
 
 #[test]
-fn lexical_peer_message_copy_retains_original_shell_fallbacks() {
+fn lexical_peer_message_copy_canonical_empty_tuple_has_no_storage() {
     let domain = Domain::new();
-    for (family, wrapped) in [(0, false), (0, true)] {
-        let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let mut young = FreshDirectInput::empty();
-        young.capacity = 64;
-        let mut receiver = RegionSetOwner::build(
+    let sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = ExecutionWord::empty_tuple();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let mut commit = receiver
+        .with_prepared_resident_message_copy(
+            &sender,
             &domain.lease,
-            FreshB5Input {
-                young,
-                old: FreshDirectInput::empty(),
-                resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
-                descriptor_capacity: 0,
+            &[root, root],
+            base,
+            Some(RegionSetIncomingMessageAllocation::new(0)),
+            |loan| {
+                loan.expect("canonical leaves need no destination capacity")
+                    .commit()
+                    .unwrap()
             },
         )
         .unwrap();
-        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-            let value = match family {
-                0 => builder.tuple(&[])?,
-                _ => unreachable!("only the global empty tuple keeps its shell policy"),
-            };
-            let result = if wrapped {
-                builder.tuple(&[value, value])?
-            } else {
-                value
-            };
-            builder.select_result(result)
-        })
-        .unwrap()
-        .prepare_same_vm_process_term_build_with_transient_pins(
-            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-            0,
-            0,
-        )
-        .unwrap();
-        let base = RegionSetFragmentInstallVHeapBase::default();
-        let root = sender
-            .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
-            .unwrap()
-            .exported_root;
-        let owned = sender
-            .detach_fragment_root_batch(&domain.lease, &[root])
-            .unwrap()
-            .fragment
-            .into_owned_roots()
-            .unwrap()
-            .into_terms()
-            .next()
-            .unwrap();
-        let source_before = owner_projection_state(&sender);
-        let before = owner_projection_state(&receiver);
-        for allocation in [None, Some(RegionSetIncomingMessageAllocation::new(64))] {
-            receiver
-                .with_prepared_resident_message_copy(
-                    &sender,
-                    &domain.lease,
-                    &[root],
-                    base,
-                    allocation,
-                    |loan| assert!(loan.is_none()),
-                )
-                .unwrap();
-            let mut retained = Some(vec![owned.clone()]);
-            let original_seat = retained.as_ref().unwrap().as_ptr();
-            assert!(
-                receiver
-                    .try_install_same_vm_incoming_message_batch(
-                        &domain.lease,
-                        &mut retained,
-                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-                        allocation,
-                        base,
-                    )
-                    .unwrap()
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(retained.as_ref().unwrap().as_ptr(), original_seat);
-            assert_eq!(owner_projection_state(&receiver), before);
-        }
-        assert_eq!(owner_projection_state(&sender), source_before);
-        sender.close();
-        receiver.close();
-    }
+    assert_eq!(commit.constructed_words, 0);
+    assert_eq!(commit.allocation_words, 0);
+    assert_eq!(commit.fragment_words, 0);
+    let outputs = commit.take_cohort_outputs().unwrap();
+    assert_eq!(outputs.as_ref(), &[root, root]);
+    assert_eq!(receiver.young_word_len(), 0);
+    sender.close();
+    receiver.close();
 }
 
 #[test]

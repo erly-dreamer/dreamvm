@@ -5177,16 +5177,13 @@ fn fragment_heap_copy_uses_roots_beyond_compact_segment_envelope() {
     };
     assert_eq!(success.exported_roots.len(), 514);
     assert_eq!(success.exported_roots[0], success.exported_roots[1]);
-    assert_ne!(success.exported_roots[0], success.exported_roots[513]);
-    let source = LiveB5Source::open(&success.owner).unwrap();
-    for (root_index, root) in success.exported_roots.iter().copied().enumerate() {
-        let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() else {
-            panic!("every compact-envelope fixture root must remain direct");
-        };
-        source
-            .direct_coordinate(reference, RelocationWordLocation::Root(root_index))
-            .unwrap();
-    }
+    assert!(
+        success
+            .exported_roots
+            .iter()
+            .all(|root| { matches!(root.decode().unwrap(), DecodedExecutionWord::EmptyTuple) })
+    );
+    assert_eq!(success.owner.young_word_len(), 0);
     success.owner.close();
 }
 

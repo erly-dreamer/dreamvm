@@ -1276,23 +1276,53 @@ mod tests {
     }
 
     #[test]
+    fn canonical_empty_tuple_owned_shape_preserves_root_and_nested_tuple() {
+        let vm = VmIdentityDomain::new();
+        let nested = tuple_fixture_word(vm, execution_word_proof().fragment_empty_tuple());
+        for (source, path) in [
+            (
+                OwnedTerm::portable_empty_tuple(),
+                std::collections::VecDeque::new(),
+            ),
+            (nested.owned, std::collections::VecDeque::from([0])),
+        ] {
+            let mut workspace =
+                crate::OwnedTermExactCompareWorkspace::for_container_shape(source, path);
+            loop {
+                match workspace
+                    .resume_container_shape(1)
+                    .unwrap_or_else(|_| panic!("valid empty tuple shape must project"))
+                {
+                    crate::OwnedTermContainerShapeProgress::Pending { .. } => {}
+                    crate::OwnedTermContainerShapeProgress::Ready { shape, .. } => {
+                        assert_eq!(shape, crate::OwnedTermContainerShape::Tuple { arity: 0 });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn canonical_empty_tuple_info_counts_empty_keys_values_and_nested_tuples() {
         let vm = VmIdentityDomain::new();
-        let nested = tuple_fixture_word(vm.clone(), execution_word_proof().fragment_empty_tuple());
-        for (key, value, words) in [
-            (
-                OwnedTerm::portable_empty_tuple(),
-                OwnedTerm::portable_empty_tuple(),
-                4,
-            ),
-            (
-                OwnedTerm::portable_small(7).unwrap(),
-                OwnedTerm::portable_empty_tuple(),
-                4,
-            ),
-            (OwnedTerm::portable_empty_tuple(), nested.owned.clone(), 6),
-            (nested.owned.clone(), OwnedTerm::portable_empty_tuple(), 6),
-        ] {
+        for case in 0..4 {
+            let nested =
+                tuple_fixture_word(vm.clone(), execution_word_proof().fragment_empty_tuple());
+            let (key, value, words) = match case {
+                0 => (
+                    OwnedTerm::portable_empty_tuple(),
+                    OwnedTerm::portable_empty_tuple(),
+                    4,
+                ),
+                1 => (
+                    OwnedTerm::portable_small(7).unwrap(),
+                    OwnedTerm::portable_empty_tuple(),
+                    4,
+                ),
+                2 => (OwnedTerm::portable_empty_tuple(), nested.owned, 6),
+                _ => (nested.owned, OwnedTerm::portable_empty_tuple(), 6),
+            };
             let version = ResidentPersistentTermStoreVersion::new(vm.clone())
                 .put(key, value)
                 .unwrap()

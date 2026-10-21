@@ -15927,7 +15927,16 @@ fn resolve_immediate_term_build_value(
             Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
         }
         PreparedTermBuildValue::Inline(word) => Ok(word),
-        PreparedTermBuildValue::Node(_) => Err(RegionSetTermBuildRejection::OwnerStorageInvariant),
+        PreparedTermBuildValue::Node(node) => {
+            if matches!(
+                plan.node_placements.get(node),
+                Some(TermBuildNodePlacement::EmptyTuple)
+            ) {
+                Ok(ExecutionWord::empty_tuple())
+            } else {
+                Err(RegionSetTermBuildRejection::OwnerStorageInvariant)
+            }
+        }
     }
 }
 

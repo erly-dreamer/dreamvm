@@ -1384,7 +1384,7 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
                 cold_capacity: RELOCATION_GROWTH.cold_capacity,
             },
             roots_rewritten: 6,
-            interior_words_rewritten: 11,
+            interior_words_rewritten: 12,
             direct_references_rewritten: 9,
             cold_references_validated: 5,
             region_set_allocations_live_before_swap: 2,
@@ -1448,7 +1448,10 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
     }
     match owner.project_descriptor(native_record_reference).unwrap() {
         ResidentDescriptorView::NativeRecord(descriptor) => {
-            assert_eq!(descriptor.children.slots.as_ref(), [old, flat_map]);
+            assert_eq!(
+                descriptor.children.slots.as_ref(),
+                [old, flat_map, ExecutionWord::nil()]
+            );
         }
         ResidentDescriptorView::BigInt(_)
         | ResidentDescriptorView::Float(_)
@@ -1623,7 +1626,7 @@ fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
             reachable_old_words: 0,
             reachable_descriptors: 2,
             roots_rewritten: 4,
-            interior_words_rewritten: 10,
+            interior_words_rewritten: 11,
             direct_references_rewritten: 7,
             cold_references_rewritten: 6,
             region_set_allocations_live_before_swap: 2,
@@ -2836,7 +2839,10 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     }
     match owner.project_descriptor(references[13]).unwrap() {
         ResidentDescriptorView::NativeRecord(descriptor) => {
-            assert_eq!(descriptor.children.slots.as_ref(), [young, flat_map]);
+            assert_eq!(
+                descriptor.children.slots.as_ref(),
+                [young, flat_map, ExecutionWord::nil()]
+            );
         }
         ResidentDescriptorView::BigInt(_)
         | ResidentDescriptorView::Float(_)
@@ -2851,7 +2857,7 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     }
 
     assert_eq!(report.roots_rewritten, 16);
-    assert_eq!(report.interior_words_rewritten, 18);
+    assert_eq!(report.interior_words_rewritten, 19);
     assert_eq!(report.direct_references_rewritten, 12);
     assert_eq!(report.cold_references_validated, 18);
     assert_eq!(report.region_set_allocations_live_before_swap, 2);
