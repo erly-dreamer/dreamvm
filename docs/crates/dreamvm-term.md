@@ -2205,3 +2205,10 @@ Other value families retain the exact hashing fallback. Key routing, mutation
 refusal, independent-cohort admission and Hybrid detach's logical work charges
 stay unchanged. The owning ignored consumer exercises actual immutable point
 puts and bounded Hybrid detach with matched value families.
+
+The private default-off `fragment-forest-totals` direct-crate experiment keeps
+checked totals for immutable retained Fragment schedule reports in the existing
+semantic workspace. The default control still folds those reports. Container
+capacity charges remain separate; append, prune, clear and final transfer keep
+the candidate totals aligned with actual schedule custody. The experiment does
+not select a production accounting policy or establish a performance result.

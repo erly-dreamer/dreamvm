@@ -9021,6 +9021,151 @@ fn persistent_map_fragment_maps_match_direct_nested_store() {
     assert!(duplicate_probe.upgrade().is_none());
 }
 
+fn assert_fragment_schedule_report_totals(workspace: &PersistentSemanticWorkspace) {
+    let reports = workspace
+        .fragment_schedules
+        .iter()
+        .fold((0_u64, 0_u64), |totals, schedule| {
+            (
+                totals
+                    .0
+                    .checked_add(schedule.report.retained_known_payload_bytes)
+                    .unwrap(),
+                totals
+                    .1
+                    .checked_add(schedule.report.retained_known_allocations)
+                    .unwrap(),
+            )
+        });
+    #[cfg(feature = "fragment-forest-totals")]
+    assert_eq!(workspace.fragment_schedule_report_totals, reports);
+    assert_eq!(
+        workspace.fragment_schedule_retained_totals().unwrap(),
+        (
+            reports.0
+                + payload_bytes(
+                    workspace.fragment_schedules.capacity(),
+                    size_of::<CanonicalFragmentMapSchedule>()
+                )
+                .unwrap()
+                + payload_bytes(
+                    workspace.fragment_schedule_indices.capacity(),
+                    size_of::<(UniqueFragmentIdentity, Option<usize>)>()
+                )
+                .unwrap(),
+            reports.1
+                + u64::from(workspace.fragment_schedules.capacity() != 0)
+                + u64::from(workspace.fragment_schedule_indices.capacity() != 0),
+        )
+    );
+}
+
+fn run_fragment_forest_totals_consumer(roles: usize, shared: bool) -> u64 {
+    let domains = TestDomains::new();
+    let (source, source_probe) = domains.flat_map_of_small_pairs(&[(1, 10), (2, 20)]);
+    let PersistentMapPairRoot::Fragment(source) = source.into_map_pair_root() else {
+        unreachable!()
+    };
+    let mut probes = Vec::new();
+    let pairs = (0..roles)
+        .map(|role| {
+            let root = if shared {
+                PersistentRoot::from_owned_semantic_fragment(source.clone())
+            } else {
+                let (root, probe) = domains.flat_map_of_small_pairs(&[(1, 10), (2, 20)]);
+                probes.push(probe);
+                root
+            };
+            (small(role as i64), root)
+        })
+        .collect();
+    let store =
+        Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), pairs).unwrap());
+    assert_eq!(store.len(), roles);
+    let budget = SemanticWorkspaceBudget::new(usize::MAX);
+    let forest = PersistentSemanticForest::from_stores(
+        vec![Arc::clone(&store), Arc::clone(&store)],
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(
+        forest.semantic_plan().observation().fragment_bindings,
+        if shared { 1 } else { roles }
+    );
+    let first = forest.root(0).unwrap();
+    let second = forest.root(1).unwrap();
+    let mut digest = None;
+    for _ in 0..2 {
+        let hash = exact_semantic_hash_using_budget(&FixedMapKeyState, &first, &budget)
+            .unwrap()
+            .0;
+        assert_eq!(*digest.get_or_insert(hash), hash);
+        assert!(
+            semantic_kernel::semantic_equal_using_budget(
+                &first,
+                &second,
+                SemanticEquality::Exact,
+                &budget
+            )
+            .unwrap()
+            .0
+        );
+    }
+    assert!(budget.peak_known_payload_bytes.get() >= budget.live_known_payload_bytes.get());
+    drop(forest);
+    drop(store);
+    drop(source);
+    assert!(source_probe.upgrade().is_none());
+    assert!(probes.iter().all(|probe| probe.upgrade().is_none()));
+    digest.unwrap()
+}
+
+#[test]
+fn fragment_forest_totals_preserve_complete_distinct_and_shared_operations() {
+    for roles in [1, 3, 32, 1024] {
+        assert_eq!(
+            run_fragment_forest_totals_consumer(roles, false),
+            run_fragment_forest_totals_consumer(roles, true)
+        );
+    }
+}
+
+#[test]
+#[ignore = "fixed complete-operation consumer for paired private feature measurement"]
+fn fragment_forest_totals_fixed_work() {
+    let roles = std::env::var("DREAM_FOREST_ROLES").map_or(1024, |value| value.parse().unwrap());
+    let repetitions =
+        std::env::var("DREAM_FOREST_REPETITIONS").map_or(1, |value| value.parse().unwrap());
+    let shared = std::env::var("DREAM_FOREST_SHARED").is_ok_and(|value| value == "1");
+    let mut digest = 0;
+    for _ in 0..repetitions {
+        digest ^= run_fragment_forest_totals_consumer(roles, shared);
+    }
+    eprintln!(
+        "fragment_forest roles={roles} shared={shared} repetitions={repetitions} digest={digest}"
+    );
+}
+
+#[cfg(feature = "fragment-forest-totals")]
+#[test]
+fn fragment_forest_totals_overflow_refuses_before_schedule_publication() {
+    let domains = TestDomains::new();
+    let (root, probe) = domains.flat_map_of_small_pairs(&[(1, 10)]);
+    let mut workspace = PersistentSemanticWorkspace::default();
+    workspace.begin_bulk_operation();
+    workspace.fragment_schedule_report_totals = (u64::MAX, 0);
+    assert!(matches!(
+        workspace.hash_root(&FixedMapKeyState, &root),
+        Err(PersistentMapRejection::CounterOverflow)
+    ));
+    assert!(workspace.fragment_schedules.is_empty());
+    assert!(workspace.fragment_schedule_indices.is_empty());
+    workspace.finish_bulk_operation();
+    assert_fragment_schedule_report_totals(&workspace);
+    drop(root);
+    assert!(probe.upgrade().is_none());
+}
+
 #[test]
 fn persistent_map_fragment_schedule_prunes_to_selected_key_graphs_before_latch() {
     let domains = TestDomains::new();
@@ -9059,6 +9204,7 @@ fn persistent_map_fragment_schedule_prunes_to_selected_key_graphs_before_latch()
                 .1,
         );
         workspace.hash_root(&FixedMapKeyState, value).unwrap();
+        assert_fragment_schedule_report_totals(&workspace);
     }
     assert_eq!(
         workspace.compare_roots(&pairs[0].0, &pairs[1].0).unwrap(),
@@ -9074,6 +9220,7 @@ fn persistent_map_fragment_schedule_prunes_to_selected_key_graphs_before_latch()
         .prune_fragment_schedules_to_selected(&selected, &signatures)
         .unwrap();
 
+    assert_fragment_schedule_report_totals(&workspace);
     assert_eq!(workspace.fragment_schedules.len(), 2);
     assert!(matches!(
         workspace.fragment_schedule_indices.get(&selected_identity),
@@ -9120,6 +9267,7 @@ fn persistent_map_fragment_schedule_prunes_to_selected_key_graphs_before_latch()
     );
     assert_eq!(clear_semantic_reserve_fault(), (true, 0));
     workspace.finish_bulk_operation();
+    assert_fragment_schedule_report_totals(&workspace);
     assert!(workspace.fragment_schedules.is_empty());
     assert!(workspace.fragment_schedule_indices.is_empty());
     drop(pairs);

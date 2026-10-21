@@ -7029,6 +7029,23 @@ enum PreparedPairTask {
     Finish(PreparedSemanticObject, PreparedSemanticObject),
 }
 
+#[cfg(feature = "fragment-forest-totals")]
+fn checked_fragment_schedule_report_totals(
+    totals: (u64, u64),
+    report: &CanonicalFragmentMapScheduleReport,
+) -> Result<(u64, u64), PersistentMapRejection> {
+    Ok((
+        totals
+            .0
+            .checked_add(report.retained_known_payload_bytes)
+            .ok_or(PersistentMapRejection::CounterOverflow)?,
+        totals
+            .1
+            .checked_add(report.retained_known_allocations)
+            .ok_or(PersistentMapRejection::CounterOverflow)?,
+    ))
+}
+
 struct PersistentSemanticWorkspace {
     prepared_hash_tasks: Vec<HashTask<PreparedSemanticObject>>,
     prepared_hash_digests: Vec<u64>,
@@ -7040,6 +7057,8 @@ struct PersistentSemanticWorkspace {
     fragment_edge_indices: SemanticTable<UniqueFragmentIdentity, usize>,
     fragment_owner_schedule_indices: Vec<Option<usize>>,
     fragment_schedules: Vec<CanonicalFragmentMapSchedule>,
+    #[cfg(feature = "fragment-forest-totals")]
+    fragment_schedule_report_totals: (u64, u64),
     fragment_schedule_indices: SemanticTable<UniqueFragmentIdentity, Option<usize>>,
     fragment_map_store_overrides:
         SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>,
@@ -7104,6 +7123,8 @@ impl Default for PersistentSemanticWorkspace {
             fragment_edge_indices: SemanticTable::default(),
             fragment_owner_schedule_indices: Vec::new(),
             fragment_schedules: Vec::new(),
+            #[cfg(feature = "fragment-forest-totals")]
+            fragment_schedule_report_totals: (0, 0),
             fragment_schedule_indices: SemanticTable::default(),
             fragment_map_store_overrides: SemanticTable::default(),
             fragment_signature_identities: Vec::new(),
@@ -8040,8 +8061,13 @@ impl PersistentSemanticPlan {
             "semantic-plan Fragment schedule index box",
             Some(budget),
         )?;
+        let fragment_schedules = core::mem::take(&mut workspace.fragment_schedules);
+        #[cfg(feature = "fragment-forest-totals")]
+        {
+            workspace.fragment_schedule_report_totals = (0, 0);
+        }
         let fragment_schedules = finish_semantic_exact_box(
-            core::mem::take(&mut workspace.fragment_schedules),
+            fragment_schedules,
             "semantic-plan Fragment schedule box",
             Some(budget),
         )?;
@@ -8915,6 +8941,10 @@ impl PersistentSemanticWorkspace {
 
     fn clear_fragment_schedules(&mut self) {
         self.fragment_schedules.clear();
+        #[cfg(feature = "fragment-forest-totals")]
+        {
+            self.fragment_schedule_report_totals = (0, 0);
+        }
         self.fragment_schedule_indices.clear();
     }
 
@@ -9080,8 +9110,17 @@ impl PersistentSemanticWorkspace {
                     "persistent Fragment semantic schedules",
                     budget,
                 )?;
+                #[cfg(feature = "fragment-forest-totals")]
+                let report_totals = checked_fragment_schedule_report_totals(
+                    self.fragment_schedule_report_totals,
+                    &plan.report,
+                )?;
                 let schedule = self.fragment_schedules.len();
                 self.fragment_schedules.push(plan);
+                #[cfg(feature = "fragment-forest-totals")]
+                {
+                    self.fragment_schedule_report_totals = report_totals;
+                }
                 self.fragment_schedule_indices
                     .insert(identity, Some(schedule));
                 Some(schedule)
@@ -9326,6 +9365,16 @@ impl PersistentSemanticWorkspace {
         let mut allocations = u64::from(self.fragment_schedules.capacity() != 0)
             .checked_add(u64::from(self.fragment_schedule_indices.capacity() != 0))
             .ok_or(PersistentMapRejection::CounterOverflow)?;
+        #[cfg(feature = "fragment-forest-totals")]
+        {
+            payload = payload
+                .checked_add(self.fragment_schedule_report_totals.0)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            allocations = allocations
+                .checked_add(self.fragment_schedule_report_totals.1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+        }
+        #[cfg(not(feature = "fragment-forest-totals"))]
         for schedule in &self.fragment_schedules {
             payload = payload
                 .checked_add(schedule.report.retained_known_payload_bytes)
@@ -9493,6 +9542,14 @@ impl PersistentSemanticWorkspace {
                 });
             }
         }
+        #[cfg(feature = "fragment-forest-totals")]
+        let report_totals = self
+            .fragment_schedules
+            .iter()
+            .filter(|schedule| keep.contains_key(&schedule.identity))
+            .try_fold((0, 0), |totals, schedule| {
+                checked_fragment_schedule_report_totals(totals, &schedule.report)
+            })?;
         let retained_schedule_count = self
             .fragment_schedules
             .iter()
@@ -9546,6 +9603,10 @@ impl PersistentSemanticWorkspace {
             }
         }
         self.fragment_schedules = schedules;
+        #[cfg(feature = "fragment-forest-totals")]
+        {
+            self.fragment_schedule_report_totals = report_totals;
+        }
         self.fragment_schedule_indices = indices;
         self.fragment_signature_identities = Vec::new();
         let prune_peak = self.fragment_schedule_builder_peak;
