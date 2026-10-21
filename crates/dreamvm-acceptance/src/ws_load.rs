@@ -54,10 +54,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::ClientConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_rustls::TlsConnector;
 
 use crate::ws::{self, WsClient};
 
@@ -1626,15 +1624,12 @@ struct MountedLv {
 /// GET / over HTTPS and extract the phx session/static tokens + LV id.
 async fn fetch_lv_template(cfg: &LoadConfig, tls: Arc<ClientConfig>) -> Result<LvTemplate, String> {
     let body = https_get_body(cfg.port, "/", tls).await?;
-    let phx_id = extract_phx_id(&body).ok_or("GET / missing LV id (data-phx-main)")?;
-    let phx_session =
-        extract_phx_attr(&body, "data-phx-session=\"").ok_or("GET / missing data-phx-session")?;
-    let phx_static =
-        extract_phx_attr(&body, "data-phx-static=\"").ok_or("GET / missing data-phx-static")?;
+    let tokens = crate::ws::scrape_lv_tokens_from_html(&body)
+        .ok_or_else(|| "GET / missing LiveView tokens".to_string())?;
     Ok(LvTemplate {
-        phx_id,
-        phx_session,
-        phx_static,
+        phx_id: tokens.id,
+        phx_session: tokens.session,
+        phx_static: tokens.static_token,
     })
 }
 
@@ -1677,23 +1672,6 @@ async fn mount_lv(
     })
 }
 
-fn extract_phx_attr(body: &str, marker: &str) -> Option<String> {
-    let start = body.find(marker)? + marker.len();
-    let rest = &body[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-fn extract_phx_id(body: &str) -> Option<String> {
-    let main_idx = body.find("data-phx-main")?;
-    let preceding = &body[..main_idx];
-    let id_marker = "id=\"phx-";
-    let id_start = preceding.rfind(id_marker)? + "id=\"".len();
-    let rest = &body[id_start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
 /// Percentile closure over a pre-sorted sample slice.
 fn percentile_fn(sorted: &[u64]) -> impl Fn(f64) -> f64 + '_ {
     move |q: f64| -> f64 {
@@ -1732,16 +1710,7 @@ async fn https_get_into<'a>(
     response: &'a mut Vec<u8>,
 ) -> Result<&'a [u8], String> {
     let attempt = async {
-        let connector = TlsConnector::from(tls);
-        let server_name =
-            ServerName::try_from("localhost").map_err(|e| format!("bad server name: {e}"))?;
-        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .map_err(|e| format!("tcp connect: {e}"))?;
-        let mut stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| format!("tls handshake: {e}"))?;
+        let mut stream = crate::ws::open_tls_with_config(port, tls).await?;
         stream
             .write_all(request)
             .await
@@ -1786,25 +1755,7 @@ fn build_client_config(
     cert_pem: &Path,
     key_pem: &Path,
 ) -> Option<Arc<ClientConfig>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut roots = RootCertStore::empty();
-    let ca_bytes = std::fs::read(ca_pem).ok()?;
-    for cert in rustls_pemfile::certs(&mut ca_bytes.as_slice()) {
-        roots.add(cert.ok()?).ok()?;
-    }
-    let cert_bytes = std::fs::read(cert_pem).ok()?;
-    let chain: Vec<_> = rustls_pemfile::certs(&mut cert_bytes.as_slice())
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let key_bytes = std::fs::read(key_pem).ok()?;
-    let key = rustls_pemfile::private_key(&mut key_bytes.as_slice())
-        .ok()
-        .flatten()?;
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(chain, key)
-        .ok()?;
-    Some(Arc::new(config))
+    crate::ws::https_client_config(ca_pem, cert_pem, key_pem)
 }
 
 fn phoenix_message_ref(text: &str) -> Option<u64> {
@@ -1824,16 +1775,7 @@ async fn ws_connect(
     query: &str,
     tls: Arc<ClientConfig>,
 ) -> Result<WsClient, String> {
-    let connector = TlsConnector::from(tls);
-    let server_name =
-        ServerName::try_from("localhost").map_err(|e| format!("bad server name: {e}"))?;
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .map_err(|e| format!("tcp connect: {e}"))?;
-    let stream = connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| format!("tls handshake: {e}"))?;
+    let stream = crate::ws::open_tls_with_config(port, tls).await?;
     ws::upgrade(
         stream,
         path,

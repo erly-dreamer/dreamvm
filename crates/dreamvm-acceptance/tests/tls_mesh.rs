@@ -235,15 +235,6 @@ impl MeshNode {
     }
 }
 
-/// The triple of PEM paths for node `idx`.
-fn leaf_paths(pki: &ClusterPki, idx: usize) -> (&Path, &Path, &Path) {
-    (
-        &pki.node_dist[idx].cert_pem,
-        &pki.node_dist[idx].key_pem,
-        &pki.ca_pem,
-    )
-}
-
 /// Establish one mesh link: `dialer` dials `target` (the C9 `dial_seeds`
 /// outbound side) while `target` accepts through the real C8 off-tick path,
 /// concurrently. The two `&mut MeshNode`s are disjoint, so `join!` drives both
@@ -284,7 +275,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
     // --- Stand up the three real TLS mesh nodes. ---
     let mut nodes = Vec::with_capacity(3);
     for (idx, name) in NODE_NAMES.iter().enumerate() {
-        let (cert, key, ca) = leaf_paths(&pki, idx);
+        let (cert, key, ca) = pki.leaf_paths(idx);
         nodes.push(MeshNode::start(name, epmd_addr, cert, key, ca).await);
     }
 
@@ -439,9 +430,9 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
     let epmd_addr: SocketAddr = epmd.address().parse().expect("epmd addr parses");
     let pki = ClusterPki::generate("simul", NODE_NAMES.len());
 
-    let (c0, k0, ca) = leaf_paths(&pki, 0);
+    let (c0, k0, ca) = pki.leaf_paths(0);
     let mut n1 = MeshNode::start(NODE_NAMES[0], epmd_addr, c0, k0, ca).await;
-    let (c1, k1, _) = leaf_paths(&pki, 1);
+    let (c1, k1, _) = pki.leaf_paths(1);
     let mut n2 = MeshNode::start(NODE_NAMES[1], epmd_addr, c1, k1, ca).await;
 
     // Subscribe each node's mesh_rx to node-down events so a spurious nodedown

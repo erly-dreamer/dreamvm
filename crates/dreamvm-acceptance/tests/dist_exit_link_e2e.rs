@@ -71,63 +71,10 @@ use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
 use erly_rpc_tokio::{AsyncClient, DriveError};
 use erly_symbols::{Atom, NodeName};
-use harness::require_otp;
+use harness::cluster_lab::wait_tcp;
+use harness::{dream_cli_bin, require_otp};
 
 const COOKIE: &str = "delxe2ecookie";
-
-// ---------------------------------------------------------------------------
-// Binary discovery
-// ---------------------------------------------------------------------------
-
-fn dream_cli_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let profile_dir = exe.parent()?.parent()?;
-    // The crate ships its binary as `dreamvm` (the `[[bin]] name` rename);
-    // `dreamvm-cli` is the pre-rename fallback. Missing `dreamvm` here made the
-    // test self-skip green instead of running.
-    for name in ["dreamvm", "dreamvm-cli"] {
-        let here = profile_dir.join(name);
-        if here.is_file() {
-            return Some(here);
-        }
-    }
-    let target = profile_dir.parent()?;
-    for profile in ["release", "debug"] {
-        for name in ["dreamvm", "dreamvm-cli"] {
-            let candidate = target.join(profile).join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// Readiness poll: wait until `127.0.0.1:port` accepts a TCP connection, or
-/// the deadline elapses. Replaces a fixed `Duration::from_millis(750)` boot
-/// sleep that raced n2's spawn against n1's EPMD bind under parallel load
-/// (under host CPU pressure, n1 can take seconds to bind; n2's `"auto"` probe
-/// during that window failed nondeterministically). The 60s budget absorbs the
-/// boot latency; on a healthy host the poll returns in tens of milliseconds.
-fn wait_tcp(port: u16, timeout: Duration) -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let deadline = Instant::now() + timeout;
-    loop {
-        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Fixture ebin materialisation + per-node config.

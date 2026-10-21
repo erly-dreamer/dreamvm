@@ -146,6 +146,19 @@ pub fn build_dist_app_ebin(dir: &Path, description: &str) -> PathBuf {
     ebin
 }
 
+/// Generate a `sys.config` string for distributed app failover/takeover between `n1` and `n2`.
+pub fn dist_app_sys_config(n1: &str, n2: &str, peer: &str, timeout_ms: u64) -> String {
+    format!(
+        "[\n  \
+         {{kernel, [\n    \
+           {{distributed, [{{r5_dist_app, ['{n1}', '{n2}']}}]}},\n    \
+           {{sync_nodes_mandatory, ['{peer}']}},\n    \
+           {{sync_nodes_timeout, {timeout_ms}}}\n  \
+         ]}}\n\
+         ].\n"
+    )
+}
+
 /// Whether `epmd` can be selected for this run.
 pub fn epmd_available() -> bool {
     let Some(otp) = require_otp("epmd prerequisite") else {
@@ -166,7 +179,29 @@ pub fn epmd_available() -> bool {
 pub fn dream_cli_bin() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
         let p = PathBuf::from(explicit);
-        return p.is_file().then_some(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(profile_dir) = exe.parent().and_then(|p| p.parent())
+    {
+        for name in ["dreamvm", "dreamvm-cli"] {
+            let here = profile_dir.join(name);
+            if here.is_file() {
+                return Some(here);
+            }
+        }
+        if let Some(target) = profile_dir.parent() {
+            for profile in ["release", "debug"] {
+                for name in ["dreamvm", "dreamvm-cli"] {
+                    let candidate = target.join(profile).join(name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     // crates/dreamvm-acceptance -> crates -> workspace root.
@@ -532,29 +567,18 @@ impl Cluster {
 }
 
 /// A throwaway directory removed on drop (holds the per-node `dream.toml`s).
-pub struct TempDir(PathBuf);
+pub struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "dreamvm-accept-cfg-{tag}-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create cluster temp dir");
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("dreamvm-accept-cfg-{tag}-"))
+            .tempdir()
+            .expect("create cluster temp dir");
         Self(dir)
     }
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 
@@ -587,6 +611,13 @@ pub struct SingleDaemon {
 }
 
 impl SingleDaemon {
+    /// The daemon's client-facing HTTPS endpoint port.
+    pub fn endpoint(&self) -> u16 {
+        self.daemon
+            .endpoint_port
+            .expect("serving daemon has an endpoint port")
+    }
+
     /// The client-facing HTTPS cert/key paths (shared with the cluster
     /// PKI so the same `tls_client::https_get` works).
     pub fn https_cert(&self) -> (&Path, &Path) {
@@ -1295,4 +1326,57 @@ fn collect_app_ebins(lib_root: &Path) -> Vec<PathBuf> {
         .collect();
     out.sort();
     out
+}
+
+/// Issue a curl GET over HTTP/1.1 with cluster CA verification.
+pub fn curl_get(port: u16, ca_pem: &Path, path: &str) -> std::process::Output {
+    Command::new("curl")
+        .arg("--http1.1")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--cacert")
+        .arg(ca_pem)
+        .arg("--resolve")
+        .arg(format!("localhost:{port}:127.0.0.1"))
+        .arg(format!("https://localhost:{port}{path}"))
+        .output()
+        .expect("spawn curl")
+}
+
+/// Issue a curl POST with a JSON body over HTTP/1.1 with cluster CA verification.
+pub fn curl_post_json(port: u16, ca_pem: &Path, path: &str, body: &str) -> std::process::Output {
+    Command::new("curl")
+        .arg("--http1.1")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--cacert")
+        .arg(ca_pem)
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg(body)
+        .arg("--resolve")
+        .arg(format!("localhost:{port}:127.0.0.1"))
+        .arg(format!("https://localhost:{port}{path}"))
+        .output()
+        .expect("spawn curl")
+}
+
+/// Decode an Erlang charlist printed as `List { ... SmallInteger(X) ... }` into a Rust String.
+pub fn decode_charlist(rendered: &str) -> Option<String> {
+    if !rendered.contains("List {") {
+        return None;
+    }
+    let mut out = String::new();
+    let mut found = false;
+    for cap in rendered.split("SmallInteger(").skip(1) {
+        if let Some(end) = cap.find(')')
+            && let Ok(n) = cap[..end].parse::<u32>()
+            && let Some(c) = char::from_u32(n)
+        {
+            out.push(c);
+            found = true;
+        }
+    }
+    found.then_some(out)
 }

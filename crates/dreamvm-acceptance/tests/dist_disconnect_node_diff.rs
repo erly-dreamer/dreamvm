@@ -59,40 +59,9 @@ use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
 use erly_rpc_tokio::{AsyncClient, DriveError};
 use erly_symbols::{Atom, NodeName};
 use harness::cluster_lab::wait_tcp;
-use harness::require_otp;
+use harness::{dream_cli_bin, require_otp};
 
 const COOKIE: &str = "discnodecookie";
-
-// ---------------------------------------------------------------------------
-// Binary discovery
-// ---------------------------------------------------------------------------
-
-fn dream_cli_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let profile_dir = exe.parent()?.parent()?;
-    for name in ["dreamvm", "dreamvm-cli"] {
-        let here = profile_dir.join(name);
-        if here.is_file() {
-            return Some(here);
-        }
-    }
-    let target = profile_dir.parent()?;
-    for profile in ["release", "debug"] {
-        for name in ["dreamvm", "dreamvm-cli"] {
-            let candidate = target.join(profile).join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
 
 // ---------------------------------------------------------------------------
 // Fixture ebin materialisation + per-node config.

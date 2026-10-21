@@ -46,7 +46,7 @@
 mod harness;
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use harness::cluster_lab::{self, ClusterLab, NodeSpec};
 
@@ -56,17 +56,6 @@ use harness::cluster_lab::{self, ClusterLab, NodeSpec};
 /// would also match `send_never_connected`.
 fn says(reply: &str, atom: &str) -> bool {
     reply.contains(&format!("\"{atom}\""))
-}
-
-fn await_ping(lab: &ClusterLab, node: &str, budget: Duration) -> bool {
-    let deadline = Instant::now() + budget;
-    while Instant::now() < deadline {
-        if lab.ping(node) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    false
 }
 
 fn drive(lab: &ClusterLab, node: &str, func: &str, args: &[&str]) -> String {
@@ -101,7 +90,7 @@ fn boot_lab(tag: &str, dream: &str, cbeam: &str, target: &str) -> Option<(Cluste
 
     let up: Vec<bool> = [dream, cbeam, target]
         .iter()
-        .map(|n| await_ping(&lab, n, Duration::from_secs(120)))
+        .map(|n| lab.await_ping(n, Duration::from_secs(120)))
         .collect();
     if !up.iter().any(|u| *u) {
         eprintln!(

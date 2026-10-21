@@ -67,10 +67,7 @@ fn channel_join_and_ping_roundtrip() {
 
     let (cert, key) = single.https_cert();
     let ca_pem = single.pki.ca_pem.clone();
-    let port = single
-        .daemon
-        .endpoint_port
-        .expect("no-dist daemon allocates an endpoint port");
+    let port = single.endpoint();
 
     rt.block_on(async {
         // Connect to `/socket/websocket?vsn=2.0.0`.

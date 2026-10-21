@@ -69,10 +69,7 @@ fn http2_alpn_negotiate_and_get() {
     let ca_pem = single.pki.ca_pem.clone();
     let cert = cert.to_path_buf();
     let key = key.to_path_buf();
-    let port = single
-        .daemon
-        .endpoint_port
-        .expect("no-dist daemon allocates an endpoint port");
+    let port = single.endpoint();
 
     // ------------------------------------------------------------------
     // Leg 1: ALPN negotiation. Offer h2 + http/1.1; the server must select

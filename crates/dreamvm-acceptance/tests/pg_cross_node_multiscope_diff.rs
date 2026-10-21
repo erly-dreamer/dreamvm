@@ -61,21 +61,6 @@ use harness::cluster_lab::{self, ClusterLab, NodeSpec};
 const DREAM_NODE: &str = "pgmsdream@127.0.0.1";
 const CBEAM_NODE: &str = "pgmscbeam@127.0.0.1";
 
-/// Poll `cluster ping` against `node` until it answers `pong`, or the deadline
-/// passes. Returns whether it came up.
-fn await_ping(lab: &ClusterLab, node: &str, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if lab.ping(node) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
-
 /// Drive `pg_scope_driver:Fun(Args)` on `node`, retrying only TRANSPORT
 /// failures (a failed one-shot dial / stalled handshake under parallel load) on
 /// a scaled-up backoff -- the same de-flake `cross_node_alias_demonitor` uses. A
@@ -152,8 +137,7 @@ fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
         return None;
     };
 
-    let dream_up = await_ping(&lab, DREAM_NODE, Duration::from_secs(120));
-    let cbeam_up = await_ping(&lab, CBEAM_NODE, Duration::from_secs(120));
+    let (dream_up, cbeam_up) = lab.await_both_up(DREAM_NODE, CBEAM_NODE, Duration::from_secs(120));
     if !dream_up && !cbeam_up {
         eprintln!(
             "SKIP pg_cross_node_multiscope: neither node answered `cluster ping` \

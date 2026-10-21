@@ -19,32 +19,22 @@ mod harness;
 use dreamvm_acceptance::prerequisite::unavailable;
 use dreamvm_test_toolchain::free_port;
 
-struct TempProject(PathBuf);
+struct TempProject(tempfile::TempDir);
 
 impl TempProject {
     fn new() -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let path = std::env::temp_dir().join(format!(
-            "dreamvm-phoenix-reload-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(path.join("source")).expect("create reload source directory");
-        std::fs::create_dir_all(path.join("home")).expect("create reload home directory");
-        std::fs::create_dir_all(path.join("cache")).expect("create reload cache directory");
-        Self(path)
+        let dir = tempfile::Builder::new()
+            .prefix("dreamvm-phoenix-reload-")
+            .tempdir()
+            .expect("create reload temp directory");
+        std::fs::create_dir_all(dir.path().join("source")).expect("create reload source directory");
+        std::fs::create_dir_all(dir.path().join("home")).expect("create reload home directory");
+        std::fs::create_dir_all(dir.path().join("cache")).expect("create reload cache directory");
+        Self(dir)
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

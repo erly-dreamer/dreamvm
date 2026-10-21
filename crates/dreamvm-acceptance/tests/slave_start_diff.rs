@@ -84,40 +84,12 @@
 
 mod harness;
 
-use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use harness::{EpmdGuard, otp_executable, require_otp, run_command_with_input};
-
-/// Locate the `dreamvm` binary: `DREAM_CLI_BIN`, then this test's own profile
-/// directory, then the sibling profile.
-fn dream_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let profile_dir = exe.parent()?.parent()?; // <target>/<profile>/deps/<test> -> <profile>
-    for name in ["dreamvm", "dreamvm-cli"] {
-        let here = profile_dir.join(name);
-        if here.is_file() {
-            return Some(here);
-        }
-    }
-    let target = profile_dir.parent()?;
-    for profile in ["release", "debug"] {
-        for name in ["dreamvm", "dreamvm-cli"] {
-            let candidate = target.join(profile).join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
+use harness::{
+    EpmdGuard, dream_cli_bin as dream_bin, otp_executable, require_otp, run_command_with_input,
+};
 
 /// The probe run through `-eval` on a node that boots WITHOUT `-name`/`-sname`.
 ///

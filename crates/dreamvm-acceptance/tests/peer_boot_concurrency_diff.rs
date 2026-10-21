@@ -48,6 +48,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use harness::cluster_lab::{COOKIE, ClusterLab, NodeSpec, compile_fixture};
+use harness::decode_charlist;
 
 /// The driver module run ON the origin node. `run/0` starts a default-dist peer
 /// child, holds the `peer:start_link` link in a SEPARATE long-lived process (so
@@ -119,30 +120,6 @@ hold(Parent) ->
 "#,
         cookie = COOKIE
     )
-}
-
-/// Decode a `cluster rpc`-rendered charlist (a `List` of `SmallInteger`s) back
-/// to its string. The driver's `run/0` returns an Erlang string (charlist); the
-/// `cluster rpc` verb prints the reply with the `erly_etf::Term` Debug
-/// formatter, so a charlist renders as `List { elements: [SmallInteger(NN), ...
-/// }`. Pull the integers and map to chars. (Same shape as the rpc/erpc surface
-/// differential's decoder.)
-fn decode_charlist(rendered: &str) -> Option<String> {
-    if !rendered.contains("List {") {
-        return None;
-    }
-    let mut out = String::new();
-    let mut found = false;
-    for cap in rendered.split("SmallInteger(").skip(1) {
-        if let Some(end) = cap.find(')')
-            && let Ok(n) = cap[..end].parse::<u32>()
-            && let Some(c) = char::from_u32(n)
-        {
-            out.push(c);
-            found = true;
-        }
-    }
-    found.then_some(out)
 }
 
 #[test]

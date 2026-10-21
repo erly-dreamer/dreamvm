@@ -40,7 +40,7 @@
 mod harness;
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use harness::cluster_lab::{self, ClusterLab, NodeSpec};
 
@@ -53,17 +53,6 @@ const TARGET: &str = "sotarget@127.0.0.1";
 /// quoted text so a fragment of one observation cannot satisfy another.
 fn says(reply: &str, observation: &str) -> bool {
     reply.contains(&format!("\"{observation}\""))
-}
-
-fn await_ping(lab: &ClusterLab, node: &str, budget: Duration) -> bool {
-    let deadline = Instant::now() + budget;
-    while Instant::now() < deadline {
-        if lab.ping(node) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    false
 }
 
 fn drive(lab: &ClusterLab, node: &str, func: &str, args: &[&str]) -> String {
@@ -94,7 +83,7 @@ fn boot_lab(tag: &str) -> Option<(ClusterLab, PathBuf)> {
 
     let up: Vec<bool> = [DREAM, CBEAM, TARGET]
         .iter()
-        .map(|n| await_ping(&lab, n, Duration::from_secs(120)))
+        .map(|n| lab.await_ping(n, Duration::from_secs(120)))
         .collect();
     if !up.iter().any(|u| *u) {
         eprintln!(

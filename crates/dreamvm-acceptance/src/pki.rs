@@ -37,7 +37,7 @@ pub struct LeafFiles {
 /// drop, so no cert bytes are ever committed.
 #[derive(Debug)]
 pub struct ClusterPki {
-    dir: PathBuf,
+    _dir: tempfile::TempDir,
     /// PEM path of the CA certificate -- the single trust anchor every leaf
     /// chains to. Wired into each node's `dream.toml [dist] tls_ca`.
     pub ca_pem: PathBuf,
@@ -61,33 +61,39 @@ impl ClusterPki {
     pub fn generate(tag: &str, node_count: usize) -> Self {
         let (ca_cert, ca_key) = self_signed_ca();
 
-        let dir = unique_temp_dir(tag);
-        std::fs::create_dir_all(&dir).expect("create temp PKI dir");
-        let ca_pem = dir.join("ca.pem");
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("dreamvm-accept-{tag}-"))
+            .tempdir()
+            .expect("create temp PKI dir");
+        let ca_pem = dir.path().join("ca.pem");
         std::fs::write(&ca_pem, ca_cert.pem()).expect("write CA pem");
 
         let node_dist = (0..node_count)
             .map(|i| {
                 let leaf = signed_leaf(&format!("n{}-dist", i + 1), &ca_cert, &ca_key);
-                write_leaf(&dir, &format!("n{}-dist", i + 1), &leaf)
+                write_leaf(dir.path(), &format!("n{}-dist", i + 1), &leaf)
             })
             .collect();
 
         let https_leaf = signed_leaf("https", &ca_cert, &ca_key);
-        let https = write_leaf(&dir, "https", &https_leaf);
+        let https = write_leaf(dir.path(), "https", &https_leaf);
 
         Self {
-            dir,
+            _dir: dir,
             ca_pem,
             node_dist,
             https,
         }
     }
-}
 
-impl Drop for ClusterPki {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+    /// The triple of PEM paths `(cert, key, ca)` for node `idx`.
+    #[must_use]
+    pub fn leaf_paths(&self, idx: usize) -> (&Path, &Path, &Path) {
+        (
+            &self.node_dist[idx].cert_pem,
+            &self.node_dist[idx].key_pem,
+            &self.ca_pem,
+        )
     }
 }
 
@@ -133,18 +139,6 @@ fn write_leaf(dir: &Path, name: &str, leaf: &InMemoryLeaf) -> LeafFiles {
     LeafFiles { cert_pem, key_pem }
 }
 
-/// A unique temp-dir path: temp root + tag + process id + a nanosecond stamp.
-fn unique_temp_dir(tag: &str) -> PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "dreamvm-accept-{tag}-{}-{stamp}",
-        std::process::id()
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,11 +161,11 @@ mod tests {
 
     #[test]
     fn temp_dir_is_removed_on_drop() {
-        let dir = {
+        let path = {
             let pki = ClusterPki::generate("drop", 1);
-            pki.dir.clone()
+            pki._dir.path().to_path_buf()
         };
-        assert!(!dir.exists(), "the PKI temp dir must be removed on drop");
+        assert!(!path.exists(), "the PKI temp dir must be removed on drop");
     }
 
     #[test]

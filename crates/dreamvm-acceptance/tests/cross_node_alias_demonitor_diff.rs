@@ -49,21 +49,6 @@ use harness::cluster_lab::{self, ClusterLab, NodeSpec};
 const DREAM_NODE: &str = "xnaddream@127.0.0.1";
 const CBEAM_NODE: &str = "xnadcbeam@127.0.0.1";
 
-/// Poll `cluster ping` against `node` until it answers `pong`, or the deadline
-/// passes. Returns whether it came up.
-fn await_ping(lab: &ClusterLab, node: &str, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if lab.ping(node) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
-
 /// Drive `alias_demonitor_driver:Fun(Args)` on `node` and return the printed
 /// reply term, retrying only TRANSPORT failures (a failed one-shot dial / stalled
 /// handshake under parallel load) on a scaled-up backoff -- the same de-flake
@@ -120,8 +105,7 @@ fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
 
     // Both nodes must answer `cluster ping` before driving. A generous budget
     // outlasts the daemon boot + the C node's net_kernel registration.
-    let dream_up = await_ping(&lab, DREAM_NODE, Duration::from_secs(120));
-    let cbeam_up = await_ping(&lab, CBEAM_NODE, Duration::from_secs(120));
+    let (dream_up, cbeam_up) = lab.await_both_up(DREAM_NODE, CBEAM_NODE, Duration::from_secs(120));
     if !dream_up && !cbeam_up {
         eprintln!(
             "SKIP cross_node_alias_demonitor: neither node answered `cluster ping` \

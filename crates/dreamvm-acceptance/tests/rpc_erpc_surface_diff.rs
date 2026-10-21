@@ -92,7 +92,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use harness::cluster_lab::{ClusterLab, NodeSpec};
-use harness::{otp_executable, require_otp};
+use harness::{decode_charlist, otp_executable, require_otp};
 
 const DRIVER_MODULE: &str = "rpc_sweep_drv";
 
@@ -424,30 +424,6 @@ fn parse_battery(s: &str) -> BTreeMap<String, String> {
         .filter_map(|kv| kv.split_once('='))
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect()
-}
-
-/// Decode a `cluster rpc`-rendered charlist (a `List` of `SmallInteger`s) back
-/// to its string. The driver's `run/1` returns an Erlang string (charlist); the
-/// `cluster rpc` verb prints the reply with the `erly_etf::Term` Debug
-/// formatter, so a charlist renders as `List { elements: [SmallInteger(NN), ...
-/// }`. Pull the integers and map to chars.
-fn decode_charlist(rendered: &str) -> Option<String> {
-    let marker = "List {";
-    if !rendered.contains(marker) {
-        return None;
-    }
-    let mut out = String::new();
-    let mut found = false;
-    for cap in rendered.split("SmallInteger(").skip(1) {
-        if let Some(end) = cap.find(')')
-            && let Ok(n) = cap[..end].parse::<u32>()
-            && let Some(c) = char::from_u32(n)
-        {
-            out.push(c);
-            found = true;
-        }
-    }
-    found.then_some(out)
 }
 
 // ---------------------------------------------------------------------------

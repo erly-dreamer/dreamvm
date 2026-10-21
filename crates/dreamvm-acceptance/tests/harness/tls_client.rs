@@ -23,18 +23,15 @@
 //! Both paths use the `ring` rustls provider (matching the dist-TLS stack) so
 //! the harness and the VM agree on the crypto backend.
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
+pub use dreamvm_acceptance::ws::{https_client_config, open_tls};
 use dreamvm_distribution::{DistClient, DistTlsConfig};
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
 
 /// Dial `peer_node` (an EPMD-registered daemon) as a real DREAM TLS initiator,
 /// over mutual TLS configured against the shared CA. Returns `true` if the full
@@ -110,60 +107,6 @@ pub async fn dist_tls_handshake_ok(
 // G1b client-facing HTTPS seam
 // ---------------------------------------------------------------------------
 
-/// Build a mutual-capable `ClientConfig`: trust `ca_pem`, present `cert_pem` +
-/// `key_pem`. Returns `None` on any PEM/parse error.
-type HttpsClientConfigKey = (PathBuf, PathBuf, PathBuf);
-
-static HTTPS_CLIENT_CONFIGS: OnceLock<Mutex<HashMap<HttpsClientConfigKey, Arc<ClientConfig>>>> =
-    OnceLock::new();
-
-pub(crate) fn https_client_config(
-    ca_pem: &Path,
-    cert_pem: &Path,
-    key_pem: &Path,
-) -> Option<Arc<ClientConfig>> {
-    let cache_key = (
-        ca_pem.to_path_buf(),
-        cert_pem.to_path_buf(),
-        key_pem.to_path_buf(),
-    );
-    let configs = HTTPS_CLIENT_CONFIGS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(config) = configs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&cache_key)
-        .cloned()
-    {
-        return Some(config);
-    }
-
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let mut roots = RootCertStore::empty();
-    let ca_bytes = std::fs::read(ca_pem).ok()?;
-    for cert in rustls_pemfile::certs(&mut ca_bytes.as_slice()) {
-        roots.add(cert.ok()?).ok()?;
-    }
-    let cert_bytes = std::fs::read(cert_pem).ok()?;
-    let chain: Vec<_> = rustls_pemfile::certs(&mut cert_bytes.as_slice())
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let key_bytes = std::fs::read(key_pem).ok()?;
-    let key = rustls_pemfile::private_key(&mut key_bytes.as_slice())
-        .ok()
-        .flatten()?;
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(chain, key)
-        .ok()?;
-    let config = Arc::new(config);
-    configs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(cache_key, Arc::clone(&config));
-    Some(config)
-}
-
 /// G1b seam: attempt to open a TLS connection to a node's client-facing HTTPS
 /// port. Returns `Ok(())` if the TLS handshake completed (the Phoenix endpoint
 /// is serving over HTTPS), or `Err(reason)` otherwise.
@@ -180,20 +123,8 @@ pub async fn https_connect(
     client_cert: &Path,
     client_key: &Path,
 ) -> Result<(), String> {
-    let Some(config) = https_client_config(ca_pem, client_cert, client_key) else {
-        return Err("could not build TLS client config".to_string());
-    };
-    let connector = TlsConnector::from(config);
-    let server_name =
-        ServerName::try_from("localhost").map_err(|e| format!("bad server name: {e}"))?;
     let attempt = async {
-        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .map_err(|e| format!("tcp connect: {e}"))?;
-        connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| format!("tls handshake: {e}"))?;
+        let _stream = open_tls(port, ca_pem, client_cert, client_key).await?;
         Ok::<(), String>(())
     };
     match tokio::time::timeout(Duration::from_secs(5), attempt).await {
@@ -283,29 +214,6 @@ impl HttpResponse {
     pub fn body_string(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
-}
-
-/// Open a TLS connection to `127.0.0.1:port` with the cluster's CA / client
-/// cert+key. Returns the established stream the caller drives further.
-pub async fn open_tls(
-    port: u16,
-    ca_pem: &Path,
-    client_cert: &Path,
-    client_key: &Path,
-) -> Result<TlsStream<tokio::net::TcpStream>, String> {
-    let Some(config) = https_client_config(ca_pem, client_cert, client_key) else {
-        return Err("could not build TLS client config".to_string());
-    };
-    let connector = TlsConnector::from(config);
-    let server_name =
-        ServerName::try_from("localhost").map_err(|e| format!("bad server name: {e}"))?;
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .map_err(|e| format!("tcp connect: {e}"))?;
-    connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| format!("tls handshake: {e}"))
 }
 
 /// Issue `GET path HTTP/1.1` over an established TLS stream and return the

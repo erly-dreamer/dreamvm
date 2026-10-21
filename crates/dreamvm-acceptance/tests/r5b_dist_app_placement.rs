@@ -53,22 +53,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use harness::cluster_lab::{ClusterLab, NodeSpec};
-
-/// The per-node distributed-app placement + sync_nodes barrier sys.config (the
-/// IDENTICAL shape the C BEAM oracle used). `peer` is THIS node's mandatory
-/// sync peer (the other node).
-fn dist_app_sys_config(n1: &str, n2: &str, peer: &str, timeout_ms: u64) -> String {
-    // Atoms with `@` and `.` need single-quoting in Erlang term syntax.
-    format!(
-        "[\n  \
-         {{kernel, [\n    \
-           {{distributed, [{{r5_dist_app, ['{n1}', '{n2}']}}]}},\n    \
-           {{sync_nodes_mandatory, ['{peer}']}},\n    \
-           {{sync_nodes_timeout, {timeout_ms}}}\n  \
-         ]}}\n\
-         ].\n"
-    )
-}
+use harness::dist_app_sys_config;
 
 // ---------------------------------------------------------------------------
 // The committed C BEAM oracle (R5b-specific differential reference)

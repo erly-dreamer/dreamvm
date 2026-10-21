@@ -188,15 +188,6 @@ impl MeshNode {
     }
 }
 
-/// PKI short-hand: `(cert, key, ca)` for node `idx`.
-fn leaf_paths(pki: &ClusterPki, idx: usize) -> (&Path, &Path, &Path) {
-    (
-        &pki.node_dist[idx].cert_pem,
-        &pki.node_dist[idx].key_pem,
-        &pki.ca_pem,
-    )
-}
-
 fn is_notification(msg: &(String, String), expected: &str, victim: &str) -> bool {
     msg.0 == expected && msg.1 == victim
 }
@@ -233,11 +224,11 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup_body() {
     let epmd_addr: SocketAddr = epmd.address().parse().expect("epmd addr parses");
     let pki = ClusterPki::generate("partition-heal", NODE_NAMES.len());
 
-    let (c0, k0, ca) = leaf_paths(&pki, 0);
+    let (c0, k0, ca) = pki.leaf_paths(0);
     let mut n1 = MeshNode::start(NODE_NAMES[0], epmd_addr, c0, k0, ca).await;
-    let (c1, k1, _) = leaf_paths(&pki, 1);
+    let (c1, k1, _) = pki.leaf_paths(1);
     let mut n2 = MeshNode::start(NODE_NAMES[1], epmd_addr, c1, k1, ca).await;
-    let (c2, k2, _) = leaf_paths(&pki, 2);
+    let (c2, k2, _) = pki.leaf_paths(2);
     let mut n3 = MeshNode::start(NODE_NAMES[2], epmd_addr, c2, k2, ca).await;
 
     // --- Form the full mesh: n1-n2, n1-n3, n2-n3. ---

@@ -44,21 +44,6 @@ use std::time::{Duration, Instant};
 
 use harness::cluster_lab::{ClusterLab, NodeSpec};
 
-/// Poll `node`'s own `erlang:nodes()` (over `cluster rpc`) until it lists
-/// `peer`, or the deadline passes. Returns the last view seen.
-fn await_nodes_contains(lab: &ClusterLab, node: &str, peer: &str, budget: Duration) -> String {
-    let deadline = Instant::now() + budget;
-    let mut view = String::new();
-    while Instant::now() < deadline {
-        view = lab.rpc(node, "erlang", "nodes", &[]).unwrap_or_default();
-        if view.contains(peer) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    view
-}
-
 #[test]
 fn beam_triggered_connect_node_and_ping() {
     let n1 = "n1@127.0.0.1";
@@ -116,7 +101,7 @@ fn beam_triggered_connect_node_and_ping() {
         conn.contains("true"),
         "net_kernel:connect_node('{n2}') from BEAM must return true, got {conn:?}"
     );
-    let after_connect = await_nodes_contains(&lab, n1, n2, Duration::from_secs(15));
+    let after_connect = lab.await_nodes_contains(n1, n2, Duration::from_secs(15));
     assert!(
         after_connect.contains(n2),
         "after BEAM connect_node, n1's erlang:nodes() must list {n2}, got {after_connect:?}"
@@ -130,7 +115,7 @@ fn beam_triggered_connect_node_and_ping() {
         ping.contains("pong"),
         "net_adm:ping('{n3}') from BEAM must return pong, got {ping:?}"
     );
-    let after_ping = await_nodes_contains(&lab, n1, n3, Duration::from_secs(15));
+    let after_ping = lab.await_nodes_contains(n1, n3, Duration::from_secs(15));
     assert!(
         after_ping.contains(n3),
         "after BEAM net_adm:ping, n1's erlang:nodes() must list {n3}, got {after_ping:?}"

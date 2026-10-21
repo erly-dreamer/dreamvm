@@ -40,47 +40,7 @@ use std::process::Command;
 mod harness;
 
 use dreamvm_acceptance::prerequisite::unavailable;
-use harness::start_single_daemon_no_dist_with_acceptance_app;
-
-/// `curl` invocation over the cluster CA against the daemon's HTTPS endpoint,
-/// returning the response body (stdout). Uses HTTP/1.1 (`--http1.1`) -- the
-/// proven Phoenix request path on DREAM.
-fn curl_get(port: u16, ca_pem: &std::path::Path, path: &str) -> std::process::Output {
-    Command::new("curl")
-        .arg("--http1.1")
-        .arg("--silent")
-        .arg("--show-error")
-        .arg("--cacert")
-        .arg(ca_pem)
-        .arg("--resolve")
-        .arg(format!("localhost:{port}:127.0.0.1"))
-        .arg(format!("https://localhost:{port}{path}"))
-        .output()
-        .expect("spawn curl")
-}
-
-fn curl_post_json(
-    port: u16,
-    ca_pem: &std::path::Path,
-    path: &str,
-    body: &str,
-) -> std::process::Output {
-    Command::new("curl")
-        .arg("--http1.1")
-        .arg("--silent")
-        .arg("--show-error")
-        .arg("--cacert")
-        .arg(ca_pem)
-        .arg("-H")
-        .arg("Content-Type: application/json")
-        .arg("-d")
-        .arg(body)
-        .arg("--resolve")
-        .arg(format!("localhost:{port}:127.0.0.1"))
-        .arg(format!("https://localhost:{port}{path}"))
-        .output()
-        .expect("spawn curl")
-}
+use harness::{curl_get, curl_post_json, start_single_daemon_no_dist_with_acceptance_app};
 
 /// Plug pipeline + Jason + Telemetry + Task + DateTime, all in two real HTTP
 /// requests, asserted against the C BEAM reference shape.
@@ -95,10 +55,7 @@ fn phoenix_runtime_features_match_c_beam() {
     }
 
     let ca_pem = single.pki.ca_pem.clone();
-    let port = single
-        .daemon
-        .endpoint_port
-        .expect("no-dist daemon allocates an endpoint port");
+    let port = single.endpoint();
 
     // Settle: let the Phoenix supervision tree finish starting.
     std::thread::sleep(std::time::Duration::from_secs(8));
@@ -247,10 +204,7 @@ fn phoenix_work_endpoint_matches_c_beam() {
     }
 
     let ca_pem = single.pki.ca_pem.clone();
-    let port = single
-        .daemon
-        .endpoint_port
-        .expect("no-dist daemon allocates an endpoint port");
+    let port = single.endpoint();
 
     // Settle: let the Phoenix supervision tree (incl. the WorkTable ETS owner)
     // finish starting.

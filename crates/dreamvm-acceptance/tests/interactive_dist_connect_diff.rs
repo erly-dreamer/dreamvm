@@ -44,41 +44,13 @@
 
 mod harness;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use harness::{EpmdGuard, otp_executable, require_otp, run_command_with_input};
-
-/// Locate the `dreamvm` binary: `DREAM_CLI_BIN`, then next to this test's target
-/// dir (debug/release), then the sibling profile. Mirrors the ClusterLab
-/// discovery (the `[[bin]] name = "dreamvm"` rename, `dreamvm-cli` fallback).
-fn dream_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let profile_dir = exe.parent()?.parent()?; // <target>/<profile>/deps/<test> -> <profile>
-    for name in ["dreamvm", "dreamvm-cli"] {
-        let here = profile_dir.join(name);
-        if here.is_file() {
-            return Some(here);
-        }
-    }
-    let target = profile_dir.parent()?;
-    for profile in ["release", "debug"] {
-        for name in ["dreamvm", "dreamvm-cli"] {
-            let candidate = target.join(profile).join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
+use harness::{
+    EpmdGuard, dream_cli_bin as dream_bin, otp_executable, require_otp, run_command_with_input,
+};
 
 /// A child process killed on drop (best-effort), so a panicking assertion does
 /// not leak a background node.

@@ -79,64 +79,24 @@ pub fn compile_fixture(src: &Path, out_ebin: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Locate the daemon binary. Prefers `DREAM_CLI_BIN`, then the binary sitting
-/// next to this test's own target dir (debug or release), so the default
-/// `cargo test` (debug) finds it. Unlike [`super::dream_cli_bin`], this helper
-/// also searches the debug profile used by the self-contained cluster tests.
-///
-/// The `dreamvm-cli` package ships its binary as `dreamvm`. The package name is
-/// retained as a fallback for existing local build artifacts.
-fn dream_cli_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    // <target>/<profile>/deps/<test> -> <target>/<profile>
-    let profile_dir = exe.parent()?.parent()?;
-    for name in ["dreamvm", "dreamvm-cli"] {
-        let here = profile_dir.join(name);
-        if here.is_file() {
-            return Some(here);
-        }
-    }
-    // Sibling profile (debug test asking for the release binary or vice versa).
-    let target = profile_dir.parent()?;
-    for profile in ["release", "debug"] {
-        for name in ["dreamvm", "dreamvm-cli"] {
-            let candidate = target.join(profile).join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
+pub use super::dream_cli_bin;
 
 // ---------------------------------------------------------------------------
 // Throwaway temp dir (per-node dream.toml / sys.config), removed on drop.
 // ---------------------------------------------------------------------------
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("cl-{tag}-{:x}-{seq:x}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create cluster_lab temp dir");
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("cl-{tag}-"))
+            .tempdir()
+            .expect("create cluster_lab temp dir");
         Self(dir)
     }
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 
@@ -863,6 +823,51 @@ impl ClusterLab {
         }
     }
 
+    /// Poll `ping` against `node` until it answers `pong`, or the timeout
+    /// passes. Returns whether it came up.
+    pub fn await_ping(&self, node: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.ping(node) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Wait until both `n1` and `n2` answer `ping`. Returns `(n1_up, n2_up)`.
+    pub fn await_both_up(&self, n1: &str, n2: &str, timeout: Duration) -> (bool, bool) {
+        let deadline = Instant::now() + timeout;
+        let (mut a, mut b) = (false, false);
+        while Instant::now() < deadline {
+            a = self.ping(n1);
+            b = self.ping(n2);
+            if a && b {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        (a, b)
+    }
+
+    /// Poll `node`'s own `erlang:nodes()` (over `cluster rpc`) until it lists
+    /// `peer`, or the timeout passes. Returns the last view seen.
+    pub fn await_nodes_contains(&self, node: &str, peer: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        let mut view = String::new();
+        while Instant::now() < deadline {
+            view = self.rpc(node, "erlang", "nodes", &[]).unwrap_or_default();
+            if view.contains(peer) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        view
+    }
+
     /// Whether `node`'s OWN dist connection set -- its authoritative
     /// `erlang:nodes()`, queried via `cluster rpc` -- currently lists `peer`.
     ///
@@ -1044,42 +1049,14 @@ impl ClusterLab {
         global_name: &str,
         timeout_ms: u64,
     ) -> ProbeOutcome {
-        let out = match Command::new(&self.bin)
-            .arg("cluster")
-            .arg("global-converge")
-            .arg(n1)
-            .arg(n2)
-            .arg("--name")
-            .arg("clusterlab_gprobe@127.0.0.1")
-            .arg("--cookie")
-            .arg(COOKIE)
-            .arg("--epmd-address")
-            .arg(&self.epmd_addr)
-            .arg("--timeout-ms")
-            .arg(timeout_ms.to_string())
-            .arg("--global-name")
-            .arg(global_name)
-            .output()
-        {
-            Ok(o) => o,
-            Err(_) => return ProbeOutcome::Unreachable,
-        };
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if stdout.contains("converged") {
-            ProbeOutcome::Converged
-        } else if stdout.contains("divergent") {
-            eprintln!(
-                "global-converge divergence: status={} stdout={} stderr={}",
-                out.status,
-                stdout,
-                String::from_utf8_lossy(&out.stderr),
-            );
-            ProbeOutcome::Divergent
-        } else {
-            // No classified stdout: a connect failure (cluster never formed)
-            // prints the error on stderr with no `converged`/`divergent` line.
-            ProbeOutcome::Unreachable
-        }
+        self.global_converge_diag(
+            n1,
+            n2,
+            global_name,
+            "clusterlab_gprobe@127.0.0.1",
+            timeout_ms,
+        )
+        .0
     }
 
     /// Like [`Self::global_converge`] but returns `(outcome, diagnostic)` where

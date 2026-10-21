@@ -37,26 +37,7 @@ use std::process::Command;
 mod harness;
 
 use dreamvm_acceptance::prerequisite::unavailable;
-use harness::start_single_daemon_no_dist_with_acceptance_app;
-
-/// `curl` GET over the cluster CA against the daemon's HTTPS endpoint, on
-/// HTTP/1.1 (the proven Phoenix request path on DREAM). Returns the full
-/// output (stdout body + exit status).
-fn curl_get(port: u16, ca_pem: &std::path::Path, path: &str) -> std::process::Output {
-    Command::new("curl")
-        .arg("--http1.1")
-        .arg("--silent")
-        .arg("--show-error")
-        .arg("--max-time")
-        .arg("120")
-        .arg("--cacert")
-        .arg(ca_pem)
-        .arg("--resolve")
-        .arg(format!("localhost:{port}:127.0.0.1"))
-        .arg(format!("https://localhost:{port}{path}"))
-        .output()
-        .expect("spawn curl")
-}
+use harness::{curl_get, start_single_daemon_no_dist_with_acceptance_app};
 
 /// Full LiveDashboard OS-data page web boot: GET `/dashboard/os_mon` and assert
 /// the page rendered with the os_mon-backed metric sections.
@@ -71,10 +52,7 @@ fn live_dashboard_os_data_page_renders() {
     }
 
     let ca_pem = single.pki.ca_pem.clone();
-    let port = single
-        .daemon
-        .endpoint_port
-        .expect("no-dist daemon allocates an endpoint port");
+    let port = single.endpoint();
 
     // Settle: let the Phoenix supervision tree (incl. :os_mon) finish starting.
     std::thread::sleep(std::time::Duration::from_secs(8));

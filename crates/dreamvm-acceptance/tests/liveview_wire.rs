@@ -63,38 +63,9 @@ use std::time::Duration;
 
 mod harness;
 
-use harness::tls_client::{WsClient, ws_connect};
+use dreamvm_acceptance::ws::scrape_lv_tokens_from_html;
+use harness::tls_client::ws_connect;
 use harness::{NO_DIST_LABEL, start_single_daemon_no_dist_with_acceptance_app};
-
-/// Scrape `attr="value"` for the first match of `id="phx-..."` /
-/// `data-phx-session="..."` / `data-phx-static="..."` style attributes.
-fn scrape_attr(html: &str, attr: &str) -> Option<String> {
-    let needle = format!("{attr}=\"");
-    let start = html.find(&needle)? + needle.len();
-    let rest = &html[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-/// Read WS frames until one matches `pred`, or the budget is exhausted.
-async fn read_until(
-    ws: &mut WsClient,
-    budget: usize,
-    label: &str,
-    pred: impl Fn(&str) -> bool,
-) -> String {
-    for _ in 0..budget {
-        let frame = ws
-            .read_frame(Duration::from_secs(15))
-            .await
-            .unwrap_or_else(|e| panic!("{label}: WS read frame failed: {e}"));
-        let text = frame.text();
-        if pred(&text) {
-            return text.into_owned();
-        }
-    }
-    panic!("{label}: no matching frame within {budget}-frame budget");
-}
 
 /// Full LiveView wire-protocol round-trip: dead render -> WS upgrade ->
 /// phx_join -> rendered diff -> increment event -> diff push.
@@ -113,10 +84,7 @@ fn liveview_socket_join_render_and_event_diff() {
     let cert = cert.to_path_buf();
     let key = key.to_path_buf();
     let ca_pem = single.pki.ca_pem.clone();
-    let port = single
-        .daemon
-        .endpoint_port
-        .expect("no-dist daemon allocates an endpoint port");
+    let port = single.endpoint();
 
     rt.block_on(async {
         // ------------------------------------------------------------------
@@ -135,13 +103,11 @@ fn liveview_socket_join_render_and_event_diff() {
             html.contains("id=\"counter\""),
             "liveview: dead render must contain the counter marker; body: {html}"
         );
-        let id = scrape_attr(&html, "id")
-            .filter(|v| v.starts_with("phx-"))
-            .unwrap_or_else(|| panic!("liveview: no phx-* container id in dead render: {html}"));
-        let session = scrape_attr(&html, "data-phx-session")
-            .unwrap_or_else(|| panic!("liveview: no data-phx-session in dead render: {html}"));
-        let static_tok = scrape_attr(&html, "data-phx-static")
-            .unwrap_or_else(|| panic!("liveview: no data-phx-static in dead render: {html}"));
+        let tokens = scrape_lv_tokens_from_html(&html)
+            .unwrap_or_else(|| panic!("liveview: no LiveView tokens in dead render: {html}"));
+        let id = tokens.id;
+        let session = tokens.session;
+        let static_tok = tokens.static_token;
         eprintln!("liveview: scraped container id={id}");
 
         // ------------------------------------------------------------------
@@ -180,10 +146,12 @@ fn liveview_socket_join_render_and_event_diff() {
             .await
             .expect("liveview: phx_join send must succeed");
 
-        let join_reply = read_until(&mut ws, 16, "liveview-join", |t| {
-            t.contains("\"phx_reply\"") && t.contains(&format!("\"{join_id}\""))
-        })
-        .await;
+        let join_reply = ws
+            .read_until(16, "liveview-join", |t| {
+                t.contains("\"phx_reply\"") && t.contains(&format!("\"{join_id}\""))
+            })
+            .await
+            .expect("liveview join reply");
         eprintln!("liveview: join reply = {join_reply}");
         assert!(
             join_reply.contains("\"status\":\"ok\""),
@@ -214,10 +182,12 @@ fn liveview_socket_join_render_and_event_diff() {
 
         // The event reply (status ok, empty response) and the diff push can
         // arrive in either order under the scheduler; accept both.
-        let ev_reply = read_until(&mut ws, 16, "liveview-event", |t| {
-            t.contains("\"phx_reply\"") && t.contains(&format!("\"{ev_ref}\""))
-        })
-        .await;
+        let ev_reply = ws
+            .read_until(16, "liveview-event", |t| {
+                t.contains("\"phx_reply\"") && t.contains(&format!("\"{ev_ref}\""))
+            })
+            .await
+            .expect("liveview event reply");
         eprintln!("liveview: event reply = {ev_reply}");
         assert!(
             ev_reply.contains("\"status\":\"ok\""),
@@ -226,7 +196,10 @@ fn liveview_socket_join_render_and_event_diff() {
 
         // The increment broadcasts {:bump, 1} on PubSub; the LiveView's
         // handle_info re-renders and pushes a diff whose dynamic 0 is "1".
-        let diff = read_until(&mut ws, 16, "liveview-diff", |t| t.contains("\"diff\"")).await;
+        let diff = ws
+            .read_until(16, "liveview-diff", |t| t.contains("\"diff\""))
+            .await
+            .expect("liveview diff push");
         eprintln!("liveview: diff push = {diff}");
         assert!(
             diff.contains("\"0\":\"1\""),

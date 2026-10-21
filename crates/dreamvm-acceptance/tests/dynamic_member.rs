@@ -755,15 +755,6 @@ impl MeshPgNode {
     }
 }
 
-/// PKI leaf paths for node `idx`.
-fn leaf_paths(pki: &ClusterPki, idx: usize) -> (&Path, &Path, &Path) {
-    (
-        &pki.node_dist[idx].cert_pem,
-        &pki.node_dist[idx].key_pem,
-        &pki.ca_pem,
-    )
-}
-
 struct NotificationVisitor(Vec<OwnedTermVisitEvent>);
 impl OwnedTermVisitor for NotificationVisitor {
     type Error = ();
@@ -824,11 +815,11 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
     // --- Step 1: Boot a 3-node cluster. ---
     // Build the listening nodes outside async: each pg host binds only after
     // the node's exact distribution incarnation is active.
-    let (c0, k0, ca) = leaf_paths(&pki, 0);
+    let (c0, k0, ca) = pki.leaf_paths(0);
     let mut n1 = MeshPgNode::build(NODE_NAMES[0], epmd_addr, c0, k0, ca, rt.handle());
-    let (c1, k1, _) = leaf_paths(&pki, 1);
+    let (c1, k1, _) = pki.leaf_paths(1);
     let mut n2 = MeshPgNode::build(NODE_NAMES[1], epmd_addr, c1, k1, ca, rt.handle());
-    let (c2, k2, _) = leaf_paths(&pki, 2);
+    let (c2, k2, _) = pki.leaf_paths(2);
     let mut n3 = MeshPgNode::build(NODE_NAMES[2], epmd_addr, c2, k2, ca, rt.handle());
 
     // Form the 3-node mesh: n1-n2, n1-n3, n2-n3.
@@ -923,7 +914,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
 
     // --- Step 4: Boot n4 with its own pg scope + member. ---
     // Build remains outside async for the incarnation-bound pg setup.
-    let (c3, k3, _) = leaf_paths(&pki, 3);
+    let (c3, k3, _) = pki.leaf_paths(3);
     let mut n4 = MeshPgNode::build(NODE_NAMES[3], epmd_addr, c3, k3, ca, rt.handle());
 
     let n4_member = n4.local_member(401);

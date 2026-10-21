@@ -31,19 +31,7 @@ mod harness;
 use std::time::Duration;
 
 use harness::cluster_lab::{ClusterLab, NodeSpec};
-
-/// The per-node distributed-app placement sys.config.
-fn dist_app_sys_config(n1: &str, n2: &str, peer: &str, timeout_ms: u64) -> String {
-    format!(
-        "[\n  \
-         {{kernel, [\n    \
-           {{distributed, [{{r5_dist_app, ['{n1}', '{n2}']}}]}},\n    \
-           {{sync_nodes_mandatory, ['{peer}']}},\n    \
-           {{sync_nodes_timeout, {timeout_ms}}}\n  \
-         ]}}\n\
-         ].\n"
-    )
-}
+use harness::dist_app_sys_config;
 
 #[test]
 fn dist_failover_healed_partition_no_auto_handback_until_explicit_takeover() {

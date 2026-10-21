@@ -57,37 +57,6 @@ use harness::cluster_lab::{self, ClusterLab, NodeSpec};
 const A: &str = "slr1@127.0.0.1"; // emitter (report generated here)
 const B: &str = "slr2@127.0.0.1"; // observer (capturing handler installed here)
 
-/// Poll until both daemons answer `cluster ping` with `pong`, or the deadline
-/// passes. Returns `(a_up, b_up)`.
-fn await_both_up(lab: &ClusterLab, timeout: Duration) -> (bool, bool) {
-    let deadline = Instant::now() + timeout;
-    let (mut a, mut b) = (false, false);
-    while Instant::now() < deadline {
-        a = lab.ping(A);
-        b = lab.ping(B);
-        if a && b {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    (a, b)
-}
-
-/// Poll the daemons' own `erlang:nodes()` until each lists the other (the dist
-/// mesh, distinct from EPMD registration). Returns whether the mesh formed.
-fn await_mesh(lab: &ClusterLab, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let v1 = lab.rpc(A, "erlang", "nodes", &[]).unwrap_or_default();
-        let v2 = lab.rpc(B, "erlang", "nodes", &[]).unwrap_or_default();
-        if v1.contains(B) && v2.contains(A) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    false
-}
-
 /// Drive `sasl_route_driver:Fun(Args)` on `node`, retrying only a transport
 /// `Err` (a stalled / failed one-shot prober dial under parallel load), never a
 /// value -- exactly the mnesia_dist rationale. A genuinely wedged daemon fails
@@ -154,7 +123,7 @@ fn cross_node_report_follows_group_leader_matching_otp() {
     };
 
     // Generous boot + mesh budgets: only a daemon that NEVER comes up fails.
-    let (a_up, b_up) = await_both_up(&lab, Duration::from_secs(120));
+    let (a_up, b_up) = lab.await_both_up(A, B, Duration::from_secs(120));
     if !a_up && !b_up {
         eprintln!(
             "SKIP sasl_multinode_route: neither daemon answered `cluster ping` \
@@ -166,7 +135,7 @@ fn cross_node_report_follows_group_leader_matching_otp() {
     assert!(a_up, "emitter node A must answer `cluster ping` with pong");
     assert!(b_up, "observer node B must answer `cluster ping` with pong");
     assert!(
-        await_mesh(&lab, Duration::from_secs(60)),
+        lab.await_peer_mesh(A, B, Duration::from_secs(60)),
         "the dist mesh must form (each daemon's erlang:nodes() lists the other) \
          before driving cross-node routing"
     );

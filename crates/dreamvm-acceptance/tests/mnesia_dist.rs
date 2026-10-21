@@ -57,37 +57,6 @@ use harness::cluster_lab::{self, ClusterLab, NodeSpec};
 const N1: &str = "mddn1@127.0.0.1";
 const N2: &str = "mddn2@127.0.0.1";
 
-/// Poll until both daemons answer `cluster ping` with `pong`, or the deadline
-/// passes. Returns `(a_up, b_up)`.
-fn await_both_up(lab: &ClusterLab, a_node: &str, b_node: &str, timeout: Duration) -> (bool, bool) {
-    let deadline = Instant::now() + timeout;
-    let (mut a, mut b) = (false, false);
-    while Instant::now() < deadline {
-        a = lab.ping(a_node);
-        b = lab.ping(b_node);
-        if a && b {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    (a, b)
-}
-
-/// Poll the daemons' own `erlang:nodes()` until each lists the other (the dist
-/// mesh, distinct from EPMD registration). Returns whether the mesh formed.
-fn await_mesh(lab: &ClusterLab, a_node: &str, b_node: &str, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let v1 = lab.rpc(a_node, "erlang", "nodes", &[]).unwrap_or_default();
-        let v2 = lab.rpc(b_node, "erlang", "nodes", &[]).unwrap_or_default();
-        if v1.contains(b_node) && v2.contains(a_node) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    false
-}
-
 /// Drive `mnesia_dist_driver:Fun(Args)` on `node` and return the printed reply,
 /// asserting the call succeeded (no hang / no dial failure). A timeout here is
 /// the recorded blocker surfacing -- the assertion message names it.
@@ -226,7 +195,7 @@ fn two_node_mnesia_replicates_matching_otp() {
     // boot-race class the iex/mix SIGTERM probe was hardened for). A large budget
     // costs nothing on an idle box -- the polls break as soon as both are up --
     // and only a daemon that NEVER comes up fails, which is a real boot bug.
-    let (n1_up, n2_up) = await_both_up(&lab, N1, N2, Duration::from_secs(120));
+    let (n1_up, n2_up) = lab.await_both_up(N1, N2, Duration::from_secs(120));
     if !n1_up && !n2_up {
         eprintln!(
             "SKIP mnesia_dist: neither daemon answered `cluster ping` \
@@ -238,7 +207,7 @@ fn two_node_mnesia_replicates_matching_otp() {
     assert!(n1_up, "n1 must answer `cluster ping` with pong");
     assert!(n2_up, "n2 must answer `cluster ping` with pong");
     assert!(
-        await_mesh(&lab, N1, N2, Duration::from_secs(60)),
+        lab.await_peer_mesh(N1, N2, Duration::from_secs(60)),
         "the dist mesh must form (each daemon's erlang:nodes() lists the other) \
          before driving mnesia"
     );
@@ -516,7 +485,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         return;
     };
 
-    let (n3_up, n4_up) = await_both_up(&lab, N3, N4, Duration::from_secs(120));
+    let (n3_up, n4_up) = lab.await_both_up(N3, N4, Duration::from_secs(120));
     if !n3_up && !n4_up {
         eprintln!(
             "SKIP mnesia_dist (add_table_copy): neither daemon answered `cluster ping` \
@@ -528,7 +497,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
     assert!(n3_up, "n3 must answer `cluster ping` with pong");
     assert!(n4_up, "n4 must answer `cluster ping` with pong");
     assert!(
-        await_mesh(&lab, N3, N4, Duration::from_secs(60)),
+        lab.await_peer_mesh(N3, N4, Duration::from_secs(60)),
         "the dist mesh must form (each daemon's erlang:nodes() lists the other) \
          before driving mnesia"
     );
@@ -693,10 +662,10 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
     // mesh; N4 then restarts mnesia and rejoins via the documented remerge path
     // `change_config(extra_db_nodes, [N3])`.
     lab.restart(N4).expect("restart N4");
-    let (_, n4_back) = await_both_up(&lab, N3, N4, Duration::from_secs(120));
+    let (_, n4_back) = lab.await_both_up(N3, N4, Duration::from_secs(120));
     assert!(n4_back, "N4 must answer `cluster ping` after restart");
     assert!(
-        await_mesh(&lab, N3, N4, Duration::from_secs(60)),
+        lab.await_peer_mesh(N3, N4, Duration::from_secs(60)),
         "the dist mesh must re-form after N4 restarts"
     );
     assert!(
@@ -852,7 +821,7 @@ fn two_node_mnesia_frag_distributes_matching_otp() {
         return;
     };
 
-    let (n5_up, n6_up) = await_both_up(&lab, N5, N6, Duration::from_secs(120));
+    let (n5_up, n6_up) = lab.await_both_up(N5, N6, Duration::from_secs(120));
     if !n5_up && !n6_up {
         eprintln!(
             "SKIP mnesia_dist (frag): neither daemon answered `cluster ping` \
@@ -864,7 +833,7 @@ fn two_node_mnesia_frag_distributes_matching_otp() {
     assert!(n5_up, "n5 must answer `cluster ping` with pong");
     assert!(n6_up, "n6 must answer `cluster ping` with pong");
     assert!(
-        await_mesh(&lab, N5, N6, Duration::from_secs(60)),
+        lab.await_peer_mesh(N5, N6, Duration::from_secs(60)),
         "the dist mesh must form (each daemon's erlang:nodes() lists the other) \
          before driving mnesia"
     );
