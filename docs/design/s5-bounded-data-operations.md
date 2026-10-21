@@ -2255,7 +2255,7 @@ commit 6)
 9. **feat(runtime): relate compound words from native code.** Helper ordinal
    10. Files: as S4 commit 5's helper module, by range. After S4 commit 5.
 
-**S5b: OTP heap geometry** (after S2 commit 2)
+**S5b: safe physical owner and OTP heap geometry** (after S2 commit 2)
 
 First assign the allocation-free whole-owner transaction cut of 3.4.7 to its
 complete current file fence. It removes existing handle-only duplication
@@ -2263,7 +2263,18 @@ without landing unused metadata. Next, the complete safe physical-owner
 conversion may retain replacement collection before the literal and semantic
 geometry cuts. It does not establish preserving Minor or a performance win.
 
-10. **refactor(dreamvm-gc)!: one OTP heap geometry model.** `OtpHeapGeometry`,
+10. **refactor(dreamvm-term)!: own young, old and cold storage independently.**
+    Replace the coallocated physical authority in all constructors, readers,
+    builders, imports, segments, observations, transfers and retirement paths.
+    Retain one owner, the current Minor/Full/Hibernate replacement collector,
+    active `literal_origins`, generation, age, placement and logical receipts.
+    Add no young cold index, promotion custody or other future metadata.
+    Files: term `region_set/storage.rs` and its owning child modules; gc
+    backing observation only where its existing scalar contract requires it.
+    Fresh property, fault, allocator, Miri and density evidence qualify this
+    complete physical cut independently of preserving Minor. No new unsafe
+    primitive, runtime peer or performance claim is introduced.
+11. **refactor(dreamvm-gc)!: one OTP heap geometry model.** `OtpHeapGeometry`,
     every transition of 3.4.6, `gc_cost` with `adjust_size`, `process_info` and
     trace readers; 3.4.7 sizing deletions. Production cutover requires the
     complete term ownership, routing and committed-stock producers of 3.4.6,
@@ -2282,36 +2293,36 @@ geometry cuts. It does not establish preserving Minor or a performance win.
 
 The older diagram orders preserving collection before literals. This series
 requires the complete literal producer, carrier, persistent-value and release
-cut before preserving Minor: zero-semantic copied literal bodies cannot fit a physical-old bound
-derived from OTP heap geometry. The current replacement collector already
-traces and compacts cold slots; the current release consumer uses a completed
+cut before preserving Minor: zero-semantic copied literal bodies cannot fit
+a physical-old bound derived from OTP heap geometry. The current replacement
+collector already traces and compacts cold slots; the current release consumer uses a completed
 Major followed by replacement relocation. Neither requires preserving Minor.
 
-11. **feat(runtime)!: name module literals through literal-area slots.**
+12. **feat(runtime)!: name module literals through literal-area slots.**
     `LiteralArea`, `ResidentLiteralArea`, projection, the operand cache,
     complete source-block admission/placement, collection retention, accounting
     exclusion; deletes module-origin production,
     `try_reuse_activated_module_literals` and the literal-operand install.
-    Persistent-value weak origins remain until their complete cut in step 14.
+    Persistent-value weak origins remain until their complete cut in step 15.
     Files: term `region_set/storage.rs` (descriptor
     kind, header), `storage/owner_import.rs`, `storage/term_ref.rs`,
     `storage/collection.rs` (skip rule), `term_domain/module_literal.rs`; gc
     `heap/scope_install.rs`; interp `resident/lexical.rs` operand resolution,
     `lib.rs` `ProcessImpl` cache; code-server `activated_module.rs` (literal
     offsets, by range after S4 commit 6).
-12. **feat(runtime): share literals in same-VM carriers.** Manifest literal
+13. **feat(runtime): share literals in same-VM carriers.** Manifest literal
     entries, receiver slot mapping, S3 direct-copy mapping, spawn intents,
     release-epoch check at commit; copies at ETS, distribution, `OwnedTerm`
     and host egress. Files: term `fragment_copy.rs`, `owner_fragment.rs`,
     `storage/direct_copy.rs` (after S3 commit 7); process `table.rs` spawn
     intent (by range after S1 commit 3); ets and host-runtime egress adapters.
-13. **feat(runtime): copy literals before releasing an area.** Release epoch,
+14. **feat(runtime): copy literals before releasing an area.** Release epoch,
     copy-literals system task, literal GC, staged-carrier copy, fenced
     deferral, orchestrator integration. Files: interp `lib.rs` purge
     orchestrator, `intercept/service_intercepts.rs`; sched
     `process_kernel/` system task arm; gc `heap/collection.rs`
     (literal GC); term `fragment_copy.rs`.
-14. **feat(dreamvm-persistent-term): store values as literal areas.** 3.5.7.
+15. **feat(dreamvm-persistent-term): store values as literal areas.** 3.5.7.
     Coordinated with the boot track, which owns the crate; lands after its
     bounded detach. Delete the remaining `literal_origins`,
     `ResidentLiteralOrigin` and origin rewrite authority when the last
@@ -2319,23 +2330,17 @@ Major followed by replacement relocation. Neither requires preserving Minor.
 
 **S5d: preserving minor collection** (after S4 commit 4 and complete S5c)
 
-15. **refactor(dreamvm-term)!: own young, old and cold storage independently.**
-    Replace the coallocated physical authority in all constructors, readers,
-    builders, imports, segments, observations, transfers and retirement paths;
-    retain one owner and the complete-root replacement collector. Include the
-    young cold index, vacancy and generation reuse. Files: term
-    `region_set/storage.rs` and its owning child modules; gc scoped consumers.
-    Fresh property, fault, allocator, Miri and density evidence qualify this
-    complete owner cut; no new unsafe primitive or runtime peer.
 16. **perf(runtime)!: preserve old storage through every admitted Minor.**
-    Young-only preparation and commit, exact physical-old bound, unread suffix
-    and actual queue-mode conversion; 3.4.7 deletions; property 8.4 and Miri
+    Young cold-slot index, vacancy and generation reuse, young-only
+    preparation and commit, exact physical-old bound, unread suffix and actual
+    queue-mode conversion; 3.4.7 deletions; property 8.4 and Miri
     8.6. Laws: zero old object-word and cold-child visits, bounded shallow
     coordinate checks, stable old storage through independent young growth.
     Files: term collector; gc
     `heap/collection.rs`; scheduler queue-mode conversion and root-range
-    consumers, including native homes; slot traversal scratch. This and the
-    safe-owner change form one integrated production candidate.
+    consumers, including native homes; slot traversal scratch. Qualify this
+    preserving-Minor candidate after complete S5c and semantic stocks; the
+    physical owner conversion has its separate acceptance above.
 17. **docs: accept ADR 0063.** ADR statuses (0041, 0049, 0058, 0061 status
     lines; decisions README); scope docs for `dreamvm-term`, `dreamvm-gc`,
     `dreamvm-interp`, `dreamvm-sched`, `dreamvm-bif-erlang`,
@@ -2345,13 +2350,13 @@ Major followed by replacement relocation. Neither requires preserving Minor.
     with section 10 measured.
 
 **Fence against S1.** S5 edits no lease, peer, acquisition, close, migration
-or binding code. Commit 12's spawn-intent change in `dreamvm-process`
+or binding code. Commit 13's spawn-intent change in `dreamvm-process`
 `table.rs` follows S1 commit 3 and edits by range.
 
 **Fence against S2.** S5 consumes the segment, its child rule, the append
 writer and the reservation. Commits 2 to 4 follow S2 commits 2 and 3. Commit 6
 follows S2 commit 4 and edits the append section of `storage.rs` only through
-a claim writer S2 agrees to host beside its append writer. Commits 10 and 16
+a claim writer S2 agrees to host beside its append writer. Commits 11 and 16
 follow S2 commit 2's gc mechanical change. S5 owns the collection section of
 `storage.rs`; S2 owns the segment and append sections.
 
