@@ -7049,7 +7049,7 @@ fn run_fragment_head_memo_case(
 
 #[test]
 fn fragment_head_memo_preserves_independent_and_repeated_heads() {
-    for heads in [1, 32, 1024] {
+    for heads in [1, 32, 64, 65, 1024] {
         for shared in [false, true] {
             for nested in [false, true] {
                 let (_, comparisons) = run_fragment_head_memo_case(heads, shared, nested, 1, false);

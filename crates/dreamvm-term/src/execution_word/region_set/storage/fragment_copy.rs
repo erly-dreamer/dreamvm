@@ -773,6 +773,11 @@ type NestedMapCopyEntry = (
 #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
 const NESTED_MAP_COPY_LINEAR_CAP: usize = 64;
 
+#[cfg(all(test, feature = "fragment-head-memo-index"))]
+thread_local! {
+    static MEMO_PROMOTION_CAPACITY_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
 enum NestedMapCopyEntries {
     Linear(PlanVec<NestedMapCopyEntry>),
@@ -853,8 +858,15 @@ impl NestedMapCopyMemo {
             {
                 let mut indexed = plan_map(entries.allocator());
                 // Reserve the complete destination before moving any owner.
+                let reserve = entries.len() + 1;
+                #[cfg(test)]
+                let reserve = if MEMO_PROMOTION_CAPACITY_FAULT.with(|armed| armed.replace(false)) {
+                    usize::MAX
+                } else {
+                    reserve
+                };
                 indexed
-                    .try_reserve(entries.len() + 1)
+                    .try_reserve(reserve)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 for (key, value) in entries.drain(..) {
                     indexed.insert(key, value);
@@ -879,6 +891,71 @@ impl NestedMapCopyMemo {
         #[cfg(all(test, feature = "collection-lease-observation"))]
         head_memo_resources::inserted(dreamvm_alloc::thread_allocations() - calls_before);
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "fragment-head-memo-index"))]
+mod memo_promotion_tests {
+    use super::*;
+
+    #[test]
+    fn memo_promotion_refusal_preserves_original_edges_and_retries() {
+        let vm = VmIdentityDomain::new();
+        let stores = (0..65)
+            .map(|_| Arc::new(PersistentMapStore::new_hamt_dynamic(vm.clone())))
+            .collect::<Vec<_>>();
+        let probes = stores.iter().map(Arc::downgrade).collect::<Vec<_>>();
+        let edges = stores
+            .iter()
+            .map(|store| PersistentNestedStoreEdge::from_shared(store.clone()))
+            .collect::<Vec<_>>();
+        let keys = edges
+            .iter()
+            .map(|edge| NestedMapCopyKey::new(edge, None))
+            .collect::<Vec<_>>();
+        let mut memo = NestedMapCopyMemo::new(&capture_allocator());
+        for (index, edge) in edges.into_iter().enumerate().take(64) {
+            memo.insert(
+                keys[index],
+                edge,
+                PreparedCopiedMapField::Inline(ExecutionWord::small(index as i64).unwrap()),
+            )
+            .unwrap();
+        }
+        MEMO_PROMOTION_CAPACITY_FAULT.with(|armed| armed.set(true));
+        assert!(matches!(
+            memo.insert(
+                keys[64],
+                PersistentNestedStoreEdge::from_shared(stores[64].clone()),
+                PreparedCopiedMapField::Inline(ExecutionWord::small(64).unwrap()),
+            ),
+            Err(FragmentHeapCopyRejection::Allocation)
+        ));
+        assert!(memo.get(keys[64]).is_none());
+        let incoming = stores[64].clone();
+        drop(stores);
+        for (index, key) in keys[..64].iter().enumerate() {
+            let Some(PreparedCopiedMapField::Inline(value)) = memo.get(*key) else {
+                panic!("promotion refusal retains each original representative");
+            };
+            assert_eq!(value, ExecutionWord::small(index as i64).unwrap());
+            assert!(probes[index].upgrade().is_some());
+        }
+        memo.insert(
+            keys[64],
+            PersistentNestedStoreEdge::from_shared(incoming),
+            PreparedCopiedMapField::Inline(ExecutionWord::small(64).unwrap()),
+        )
+        .unwrap();
+        for (index, key) in keys.iter().enumerate() {
+            assert!(probes[index].upgrade().is_some());
+            let Some(PreparedCopiedMapField::Inline(value)) = memo.get(*key) else {
+                panic!("promotion preserves the qualified original Store identity");
+            };
+            assert_eq!(value, ExecutionWord::small(index as i64).unwrap());
+        }
+        drop(memo);
+        assert!(probes.iter().all(|probe| probe.upgrade().is_none()));
     }
 }
 
