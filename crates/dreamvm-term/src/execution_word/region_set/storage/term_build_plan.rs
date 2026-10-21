@@ -752,6 +752,7 @@ pub(super) fn map_term_build_semantic_rejection(
 pub(super) fn canonical_map_semantic_source_work(
     values: &[TermBuildValue],
     nodes: &[TermBuildNode],
+    scratch: &mut term_build::TermBuildMapCensusScratch,
     roots: impl IntoIterator<Item = usize>,
     maximum: usize,
 ) -> Result<CanonicalMapSourceWork, RegionSetTermBuildRejection> {
@@ -772,18 +773,7 @@ pub(super) fn canonical_map_semantic_source_work(
     if values.len().saturating_add(nodes.len()) > maximum {
         return Err(RegionSetTermBuildRejection::Capacity);
     }
-    // A visit mark holds the one-based ordinal of the key that last reached the
-    // entry, so each key is censused on its own without clearing the marks.
-    let mut seen_values = Vec::new();
-    seen_values
-        .try_reserve_exact(values.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    seen_values.resize(values.len(), 0usize);
-    let mut seen_nodes = Vec::new();
-    seen_nodes
-        .try_reserve_exact(nodes.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    seen_nodes.resize(nodes.len(), 0usize);
+    while scratch.initialize_one(values.len(), nodes.len())? {}
     let mut stack = Vec::new();
     stack
         .try_reserve_exact(values.len())
@@ -798,10 +788,12 @@ pub(super) fn canonical_map_semantic_source_work(
         let mut work = 0usize;
         stack.push(root);
         while let Some(value) = stack.pop() {
-            let visited = seen_values
-                .get_mut(value)
-                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-            if core::mem::replace(visited, stamp) == stamp {
+            if !term_build::TermBuildMapCensusScratch::visit(
+                &mut scratch.seen_values,
+                &mut scratch.touched_values,
+                value,
+                stamp,
+            )? {
                 continue;
             }
             charge(&mut work, 1, maximum)?;
@@ -815,10 +807,12 @@ pub(super) fn canonical_map_semantic_source_work(
                 TermBuildValue::Small(_) | TermBuildValue::EmptyTuple | TermBuildValue::Nil => {}
                 TermBuildValue::Atom(atom) => charge(&mut work, atom.as_str().len(), maximum)?,
                 TermBuildValue::Node(node) => {
-                    let visited = seen_nodes
-                        .get_mut(*node)
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    if core::mem::replace(visited, stamp) == stamp {
+                    if !term_build::TermBuildMapCensusScratch::visit(
+                        &mut scratch.seen_nodes,
+                        &mut scratch.touched_nodes,
+                        *node,
+                        stamp,
+                    )? {
                         continue;
                     }
                     charge(&mut work, 1, maximum)?;

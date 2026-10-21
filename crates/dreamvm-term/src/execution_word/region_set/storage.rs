@@ -3862,6 +3862,7 @@ pub struct TermBuilder<'build> {
     local_root_count: usize,
     values: BuildVec<TermBuildValue>,
     nodes: BuildVec<TermBuildNode>,
+    map_census: term_build::TermBuildMapCensusScratch,
     root: Option<usize>,
     _brand: PhantomData<fn(&'build mut ()) -> &'build mut ()>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
