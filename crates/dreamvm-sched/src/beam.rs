@@ -363,6 +363,55 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
             }
         }
     }
+
+    fn current_pid(&self) -> Option<dreamvm_term::Pid> {
+        dreamvm_resources::async_bif::current_pid()
+    }
+
+    fn remove_selected_process_tracer_on_status(
+        &mut self,
+        session_id: u64,
+        tracee: &dreamvm_term::Pid,
+    ) {
+        let Some(registries) = self.kernel.vm_registries() else {
+            return;
+        };
+        let mut displaced = None;
+        let aggregate_flags = {
+            let mut sessions = registries.trace_write();
+            let Ok(reservation) = sessions.reserve_selected_tracee(session_id, 0) else {
+                return;
+            };
+            let aggregate = sessions.iter().fold(0, |flags, (sid, row)| {
+                if *sid == session_id {
+                    flags
+                } else {
+                    flags
+                        | row
+                            .selected_tracees
+                            .get(tracee)
+                            .map_or(0, |(session_flags, _, _)| *session_flags)
+                }
+            });
+            self.kernel.with_resident_ops(|ops| {
+                ops.with_selected_tracee_aggregate(tracee, aggregate, || {
+                    displaced = sessions
+                        .publish_selected_tracee(
+                            &reservation,
+                            tracee.clone(),
+                            dreamvm_trace::registry::SelectedTraceePublication::Remove,
+                        )
+                        .ok();
+                });
+            });
+            aggregate
+        };
+        self.kernel.with_beam_task_mut(tracee, |task| {
+            task.interp
+                .refresh_selected_current_trace_flags(aggregate_flags);
+        });
+        drop(displaced);
+    }
 }
 
 // ---------------------------------------------------------------------------

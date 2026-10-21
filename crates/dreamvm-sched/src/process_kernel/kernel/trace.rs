@@ -1859,7 +1859,8 @@ impl ProcessKernel {
                             parts,
                             flags,
                             scheduler_id,
-                        ),
+                        )
+                        .with_session_id(dreamvm_trace::registry::SESSION_DEFAULT),
                     ),
                     SelectedPreparedExitTrace::Process(delivery) => {
                         SelectedScheduledExitTrace::Process(delivery)

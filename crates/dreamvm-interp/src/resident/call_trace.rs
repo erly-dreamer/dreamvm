@@ -186,6 +186,7 @@ pub(crate) fn selected_trace_pattern_call_cost_already_paid(call_cost_paid: &mut
 }
 
 pub(crate) struct SelectedCallTracePendingEmission {
+    pub(crate) session_id: u64,
     pub(crate) meta_probe: bool,
     pub(crate) flags: u32,
     pub(crate) destination: dreamvm_trace::registry::SelectedTraceDestination,
@@ -2088,6 +2089,7 @@ impl ProcessImpl {
             return Err((SelectedCallTraceEmissionFailure::StaleRequest, recipe));
         }
         holder.pending_emission = Some(SelectedCallTracePendingEmission {
+            session_id: request.session_id,
             meta_probe: request.meta_probe,
             flags,
             destination,

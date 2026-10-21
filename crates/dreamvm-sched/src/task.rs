@@ -1537,13 +1537,16 @@ impl PendingResidentExceptionFromSequence {
                 state,
                 parts,
                 flags,
-            } => Box::new(crate::selected_tracer_event::SelectedTracerEvent::new(
-                module,
-                state,
-                parts,
-                flags,
-                scheduler_id,
-            )),
+            } => Box::new(
+                crate::selected_tracer_event::SelectedTracerEvent::new(
+                    module,
+                    state,
+                    parts,
+                    flags,
+                    scheduler_id,
+                )
+                .with_session_id(dreamvm_trace::registry::SESSION_DEFAULT),
+            ),
             PendingResidentExceptionFromEvent::ModuleEvent(event) => event,
             state => {
                 self.current = Some(state);
@@ -1748,7 +1751,8 @@ impl PendingResidentSend {
                     parts,
                     flags,
                     scheduler_id,
-                ),
+                )
+                .with_session_id(dreamvm_trace::registry::SESSION_DEFAULT),
                 PendingResidentOrdinarySendTrace::ModuleEvent(event)
                 | PendingResidentOrdinarySendTrace::PreparedModuleEvent(event)
                 | PendingResidentOrdinarySendTrace::CallbackReady(event) => event,
@@ -2742,7 +2746,8 @@ impl PendingResidentNameRegistry {
                 parts,
                 flags,
                 scheduler_id,
-            ),
+            )
+            .with_session_id(dreamvm_trace::registry::SESSION_DEFAULT),
             PendingResidentNameRegistryTrace::ModuleEvent(event)
             | PendingResidentNameRegistryTrace::PreparedModuleEvent(event) => event,
             _ => unreachable!("custom name event is qualified before extraction"),
@@ -2831,7 +2836,8 @@ impl PendingResidentCallTrace {
                     parts,
                     flags,
                     scheduler_id,
-                );
+                )
+                .with_session_id(self.request.session_id());
                 let event = if let Some(row) = self.request.meta_probe_row() {
                     event.into_meta_probe(row)
                 } else {

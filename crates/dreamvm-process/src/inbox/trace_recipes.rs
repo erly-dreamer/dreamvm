@@ -136,6 +136,34 @@ impl ResidentTracePortParts {
             _ => unreachable!("clock completion retains a genuine Port recipe"),
         }
     }
+
+    /// Exact tracee PID for process-bound events, or `None` for port events.
+    #[must_use]
+    pub fn process_tracee_pid(&self) -> Option<dreamvm_term::Pid> {
+        match self {
+            Self::Spawn { tracee, .. }
+            | Self::GarbageCollection { tracee, .. }
+            | Self::Schedule { tracee, .. }
+            | Self::Relationship { tracee, .. }
+            | Self::Name { tracee, .. }
+            | Self::Exit { tracee, .. }
+            | Self::Call { tracee, .. }
+            | Self::ReturnFrom { tracee, .. }
+            | Self::ReturnTo { tracee, .. }
+            | Self::ExceptionFrom { tracee, .. }
+            | Self::Send { tracee, .. }
+            | Self::Receive { tracee, .. } => Some(tracee.clone()),
+            Self::PortSchedule { .. }
+            | Self::PortSendMessage { .. }
+            | Self::PortSendConnected { .. }
+            | Self::PortSendClosed { .. }
+            | Self::PortProcessEvent { .. }
+            | Self::PortNameEvent { .. }
+            | Self::PortOpen { .. }
+            | Self::PortClosed { .. }
+            | Self::PortReceive { .. } => None,
+        }
+    }
 }
 
 /// Frozen OTP GC information, captured on one side of the collection.

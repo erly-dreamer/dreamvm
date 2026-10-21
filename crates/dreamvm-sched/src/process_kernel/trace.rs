@@ -1657,7 +1657,8 @@ pub(crate) fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootle
                     recipe.into_selected_port_parts(),
                     route.flags(),
                     scheduler_id,
-                ),
+                )
+                .with_session_id(route.session_id()),
             ));
             if clock_modes.capacity() != 0 {
                 clock_modes.push(0);

@@ -369,7 +369,8 @@ pub(crate) fn prepare_selected_receive_trace_batch(
                     .into_selected_port_parts(),
                     route.flags,
                     scheduler_id,
-                ),
+                )
+                .with_session_id(route.session_id()),
             )));
             continue;
         }

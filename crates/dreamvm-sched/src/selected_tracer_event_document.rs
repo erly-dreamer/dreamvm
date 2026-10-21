@@ -246,6 +246,10 @@ impl SelectedTracerEventDocumentSession {
         }
     }
 
+    pub(crate) fn parts(&self) -> &ResidentTracePortParts {
+        &self.parts
+    }
+
     /// Optional callback family names for this exact retained event.
     /// Mandatory `enabled/3` and `trace/5` are selected only when the current
     /// loaded NIF generation omits the corresponding optional callback.

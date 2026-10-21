@@ -3279,6 +3279,11 @@ impl ProcessKernel {
         self.vm_registries = Some(registries);
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn vm_registries(&self) -> Option<&dreamvm_bif_erlang::VmRegistries> {
+        self.vm_registries.as_deref()
+    }
+
     #[cfg(all(feature = "beam", feature = "fault-inject"))]
     pub(crate) fn clear_vm_registries_for_nif_init_send_fault(&mut self) {
         self.vm_registries = None;

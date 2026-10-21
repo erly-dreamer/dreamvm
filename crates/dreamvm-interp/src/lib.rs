@@ -1570,6 +1570,7 @@ pub enum SelectedCallTraceEmissionFailure {
 #[doc(hidden)]
 #[must_use = "a selected call-trace request must publish or terminate"]
 pub struct SelectedCallTraceEmissionRequest {
+    session_id: u64,
     meta_probe: bool,
     meta_removal: Option<(u64, Arc<dreamvm_trace::registry::MfaKey>, u64)>,
     provider_generation: u64,
@@ -1770,6 +1771,7 @@ impl SelectedCallTraceEmissionRequest {
             None
         };
         Ok(Self {
+            session_id: pending.session_id,
             meta_probe: pending.meta_probe,
             meta_removal,
             provider_generation: holder.provider_generation,
@@ -1795,6 +1797,13 @@ impl SelectedCallTraceEmissionRequest {
         self.meta_removal
             .as_ref()
             .map(|(session, key, revision)| (*session, Arc::clone(key), *revision))
+    }
+
+    /// The session identity that published this call trace request.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     /// Whether this retained request probes meta status before match evaluation.
@@ -13013,6 +13022,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             };
             if let Some((destination, recipe)) = event {
                 holder.pending_emission = Some(SelectedCallTracePendingEmission {
+                    session_id: route.session_id,
                     meta_probe: false,
                     flags: frozen.flags(),
                     destination,
@@ -14348,6 +14358,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     .expect("meta probe retains the exact call holder");
                 let holder: &mut SelectedCallTraceEvaluationHolder = holder;
                 holder.pending_emission = Some(SelectedCallTracePendingEmission {
+                    session_id: route_session_id,
                     meta_probe: true,
                     flags: route_flags,
                     destination,
@@ -14450,6 +14461,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             }
             let destination = holder.routes[holder.next_route].destination.clone();
             holder.pending_emission = Some(SelectedCallTracePendingEmission {
+                session_id: route_session_id,
                 meta_probe: false,
                 flags,
                 destination,

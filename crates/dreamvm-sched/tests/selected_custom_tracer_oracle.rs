@@ -4,6 +4,8 @@
 //! The send branch proves optional callback precedence. The meta branch uses
 //! mandatory callbacks and verifies retained State and actual Env.send effects.
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -45,14 +47,26 @@ fn enabled(tag: Atom, state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> A
     let marker: Option<(LocalPid, (Atom, rustler::Term<'_>, rustler::Term<'_>))> =
         state.decode().ok();
     match marker.map(|(_, (mode, _, _))| mode) {
-        Some(mode) if tag == trace_status() && mode == meta_remove() => remove(),
+        Some(mode)
+            if mode == meta_remove()
+                && (tag == trace_status() || tag == call() || tag == send()) =>
+        {
+            remove()
+        }
         Some(mode) if (tag == call() || tag == exception_from()) && mode == meta_emit() => trace(),
         _ => discard(),
     }
 }
 
 #[rustler::nif]
-fn enabled_send(tag: Atom, _state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
+fn enabled_send(tag: Atom, state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
+    let marker: Option<(LocalPid, (Atom, rustler::Term<'_>, rustler::Term<'_>))> =
+        state.decode().ok();
+    if let Some((_, (mode, _, _))) = marker {
+        if mode == meta_remove() && (tag == trace_status() || tag == send()) {
+            return remove();
+        }
+    }
     if tag == send() { trace() } else { discard() }
 }
 
@@ -215,4 +229,206 @@ fn run_custom_tracer() {
     assert!(
         matches!(run(&mut scheduler, driver, "run"), Term::Atom(ref atom) if atom.as_str() == "custom_tracer_ok")
     );
+}
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unique_tmpdir(tag: &str) -> TempDir {
+    let mut p = std::env::temp_dir();
+    p.push(format!(
+        "dreamvm-custom-tracer-{tag}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    TempDir(p)
+}
+
+fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
+    let erl = dir.join(format!("{name}.erl"));
+    std::fs::write(&erl, src).expect("write .erl");
+    let status = Command::new(erlc)
+        .arg("-o")
+        .arg(dir)
+        .arg(&erl)
+        .status()
+        .expect("spawn erlc");
+    assert!(status.success(), "erlc failed for {name}");
+}
+
+#[test]
+fn custom_tracer_trace_status_remove_under_sibling_migration_clears_tracer_and_flags_together_on_both_engines()
+ {
+    std::thread::Builder::new()
+        .name("custom-tracer-remove-oracle".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {
+                Ok(otp) => otp,
+                Err(error) if error.is_absent() => {
+                    eprintln!("skipping pinned OTP differential: {error}");
+                    return;
+                }
+                Err(error) => panic!("pinned OTP discovery failed: {error}"),
+            };
+            otp.require_canonical_beam()
+                .expect("oracle must be C BEAM");
+            let erlc = otp.executable("erlc").expect("pinned erlc");
+            let erl = otp.executable("erl").expect("pinned erl");
+
+            let tmp = unique_tmpdir("status-remove");
+            std::fs::create_dir_all(&tmp.0).expect("create temp dir");
+
+            let src = "-module(custom_tracer_status_remove_oracle).\n\
+-export([run/0, run_with_nif/0]).\n\
+run() ->\n\
+    Parent = self(),\n\
+    Tracer = spawn(fun() -> receive die -> ok end end),\n\
+    Worker = spawn_link(fun Loop() ->\n\
+        receive\n\
+            {send, Dest, Msg} ->\n\
+                Dest ! Msg,\n\
+                Loop();\n\
+            stop -> ok\n\
+        end\n\
+    end),\n\
+    1 = erlang:trace(Worker, true, [send, {tracer, Tracer}]),\n\
+    {tracer, Tracer} = erlang:trace_info(Worker, tracer),\n\
+    {flags, FlagsBefore} = erlang:trace_info(Worker, flags),\n\
+    true = lists:member(send, FlagsBefore),\n\
+    Tracer ! die,\n\
+    timer:sleep(50),\n\
+    Worker ! {send, Parent, ping},\n\
+    receive ping -> ok after 1000 -> error(ping_timeout) end,\n\
+    {tracer, []} = erlang:trace_info(Worker, tracer),\n\
+    {flags, []} = erlang:trace_info(Worker, flags),\n\
+    Worker ! stop,\n\
+    ok.\n\
+run_with_nif() ->\n\
+    Parent = self(),\n\
+    State = {Parent, {meta_remove, make_ref(), []}},\n\
+    Worker = spawn_link(fun Loop() ->\n\
+        receive\n\
+            migrate ->\n\
+                erlang:process_flag(scheduler, 2),\n\
+                Loop();\n\
+            {send, Dest, Msg} ->\n\
+                Dest ! Msg,\n\
+                Loop();\n\
+            stop -> ok\n\
+        end\n\
+    end),\n\
+    1 = erlang:trace(Worker, true, [send, {tracer, 'Elixir.PortedNif.Native', State}]),\n\
+    {tracer, {'Elixir.PortedNif.Native', State}} = erlang:trace_info(Worker, tracer),\n\
+    {flags, FlagsBefore} = erlang:trace_info(Worker, flags),\n\
+    true = lists:member(send, FlagsBefore),\n\
+    Worker ! migrate,\n\
+    Worker ! {send, Parent, ping},\n\
+    receive ping -> ok after 1000 -> error(ping_timeout) end,\n\
+    {tracer, []} = erlang:trace_info(Worker, tracer),\n\
+    {flags, []} = erlang:trace_info(Worker, flags),\n\
+    {ok, Worker}.\n";
+
+            compile(&erlc, &tmp.0, "custom_tracer_status_remove_oracle", src);
+
+            // 1. C BEAM engine verification
+            let output = Command::new(&erl)
+                .args(["-noshell", "-pa"])
+                .arg(&tmp.0)
+                .args([
+                    "-eval",
+                    "ok = custom_tracer_status_remove_oracle:run(), io:format(\"c_beam_ok\"), halt().",
+                ])
+                .output()
+                .expect("spawn pinned OTP oracle");
+            assert!(
+                output.status.success(),
+                "C BEAM oracle failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "c_beam_ok");
+
+            // 2. DREAM engine verification under N>1 sibling migration
+            let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+            let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+            let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let mut primary = Scheduler::new(AtomTable::default(), bifs).expect("scheduler");
+            for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+                activate(&mut primary, name);
+            }
+            let native = activate(&mut primary, "Elixir.PortedNif.Native");
+            assert!(
+                matches!(run(&mut primary, Arc::clone(&native), "load"), Term::Atom(ref atom) if atom.as_str() == "ok")
+            );
+
+            let beam_bytes = std::fs::read(tmp.0.join("custom_tracer_status_remove_oracle.beam")).expect("read beam");
+            let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse beam");
+            let module = dreamvm_ir::lower(&repr, primary.arc_environment().bifs.bif_table.as_ref()).expect("lower beam");
+            let test_mod = primary.activate_portable_module(Arc::new(module)).expect("activate module");
+
+            let mut schedulers = dreamvm_sched::SchedulerSet::build(primary, 2).into_schedulers();
+            let mut sched0 = schedulers.remove(0);
+            let mut sched1 = schedulers.remove(0);
+
+            let function = sched0
+                .atom_table()
+                .intern("run_with_nif")
+                .expect("intern real entry");
+            let entry = sched0.spawn_activated_module(
+                test_mod,
+                EntryPoint {
+                    function,
+                    args: Vec::new(),
+                },
+                SpawnOpts::default(),
+            );
+            let mut worker_pid = None;
+            for _ in 0..100_000 {
+                let out0 = sched0.run_one();
+                let out1 = sched1.run_one();
+                if let RunResult::Exited(pid, SchedulerExitReason::Normal, ref val) = out0 {
+                    if pid == entry {
+                        let term = dreamvm_etf::owned_to_etf(val.clone()).unwrap();
+                        if let Term::Tuple(elems) = term {
+                            if elems.len() == 2 && matches!(elems[0], Term::Atom(ref a) if a.as_str() == "ok") {
+                                if let Term::Pid(ref p) = elems[1] {
+                                    worker_pid = Some(dreamvm_term::Pid::external(p.clone()));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let RunResult::Exited(pid, SchedulerExitReason::Normal, ref val) = out1 {
+                    if pid == entry {
+                        let term = dreamvm_etf::owned_to_etf(val.clone()).unwrap();
+                        if let Term::Tuple(elems) = term {
+                            if elems.len() == 2 && matches!(elems[0], Term::Atom(ref a) if a.as_str() == "ok") {
+                                if let Term::Pid(ref p) = elems[1] {
+                                    worker_pid = Some(dreamvm_term::Pid::external(p.clone()));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let worker = worker_pid.expect("entry must exit normally returning {ok, Worker}");
+            let flags0 = sched0.test_with_resident(&worker, |p| p.flags.trace_flags);
+            let flags1 = sched1.test_with_resident(&worker, |p| p.flags.trace_flags);
+            let trace_flags = flags0.or(flags1).expect("worker resident exists");
+            assert_eq!(trace_flags, 0, "resident trace_flags must be 0 after custom tracer status remove");
+        })
+        .expect("spawn test thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
