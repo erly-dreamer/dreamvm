@@ -5404,12 +5404,17 @@ impl SharedFragmentRoot {
     ) -> impl ExactSizeIterator<Item = Result<ResolvedFragmentRoot, RootResolutionRejection>> + '_
     {
         let backing = &self.fragment.backing;
-        (0..backing.root_group.roots.count().get() as usize).map(|index| {
-            let root = backing
-                .root_id(index)
-                .ok_or(RootResolutionRejection::UnknownRoot)?;
-            backing.resolve_root(&root)
-        })
+        backing
+            .root_group
+            .roots
+            .literal_area_locations()
+            .iter()
+            .map(|location| {
+                backing
+                    .fragment_storage
+                    .resolve_location(*location)
+                    .ok_or(RootResolutionRejection::InvalidTarget)
+            })
     }
 
     /// Exact Fragment and manifest generations retained by this root.

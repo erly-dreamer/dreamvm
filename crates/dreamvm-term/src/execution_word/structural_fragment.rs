@@ -1854,6 +1854,46 @@ impl FragmentBigIntLimbs<'_> {
 }
 
 impl FragmentBackingV1 {
+    pub(super) fn literal_area_segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// Check only sealed extent and packed starts, never immutable payload.
+    pub(super) fn literal_area_contains(
+        &self,
+        segment: u32,
+        word_offset: u64,
+        shape: FragmentRootShape,
+    ) -> bool {
+        let Some(index) = segment
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+        else {
+            return false;
+        };
+        let Some(source) = self
+            .segments
+            .get(index)
+            .filter(|source| source._id.get() == segment)
+        else {
+            return false;
+        };
+        let Some(offset) = usize::try_from(word_offset).ok() else {
+            return false;
+        };
+        let Some(extent) = usize::try_from(source._extent.get()).ok() else {
+            return false;
+        };
+        if offset >= extent || offset >= source.words.len() {
+            return false;
+        }
+        matches!(
+            (shape, source.start_index.kind(extent, offset)),
+            (FragmentRootShape::Boxed, PackedFragmentStartKind::Boxed)
+                | (FragmentRootShape::Cons, PackedFragmentStartKind::Cons)
+        )
+    }
+
     pub(super) fn resolve_location(
         &self,
         location: FragmentRootLocation,
@@ -2445,6 +2485,10 @@ pub(super) struct ValidatedFragmentRootTable {
 }
 
 impl ValidatedFragmentRootTable {
+    pub(super) fn literal_area_locations(&self) -> &[FragmentRootLocation] {
+        &self.roots
+    }
+
     pub(super) const fn count(&self) -> NonZeroU32 {
         self.count
     }
@@ -6000,6 +6044,69 @@ mod tests {
                 Vec::new(),
             ),
             StructuralFragmentSealRejection::ZeroRoots,
+        );
+    }
+
+    #[test]
+    fn literal_area_qualification_reads_only_sealed_extent_and_packed_starts() {
+        let proof = super::super::execution_word_proof();
+        let success = candidate(
+            &proof,
+            vec![
+                segment(
+                    &proof,
+                    1,
+                    vec![
+                        proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                        proof.fragment_small(7).unwrap(),
+                    ],
+                    vec![object(&proof, 0, FragmentObjectShape::Tuple)],
+                    2,
+                ),
+                segment(
+                    &proof,
+                    2,
+                    vec![proof.fragment_small(9).unwrap(), proof.fragment_nil()],
+                    vec![object(&proof, 0, FragmentObjectShape::Cons)],
+                    1,
+                ),
+            ],
+            vec![
+                root(&proof, 1, 0, FragmentRootShape::Boxed),
+                root(&proof, 2, 0, FragmentRootShape::Cons),
+            ],
+        )
+        .seal()
+        .unwrap();
+        let (mut backing, _) = success
+            .into_parts()
+            .0
+            .into_fragment_backing()
+            .unwrap()
+            .into_parts();
+        assert_eq!(backing.literal_area_segment_count(), 2);
+        assert!(backing.literal_area_contains(1, 0, FragmentRootShape::Boxed));
+        assert!(backing.literal_area_contains(2, 0, FragmentRootShape::Cons));
+        for (segment, offset, shape) in [
+            (0, 0, FragmentRootShape::Boxed),
+            (3, 0, FragmentRootShape::Boxed),
+            (1, 0, FragmentRootShape::Cons),
+            (2, 0, FragmentRootShape::Boxed),
+            (1, 1, FragmentRootShape::Boxed),
+            (1, 2, FragmentRootShape::Boxed),
+            (2, 2, FragmentRootShape::Cons),
+            (1, (1_u64 << 33) - 1, FragmentRootShape::Boxed),
+        ] {
+            assert!(!backing.literal_area_contains(segment, offset, shape));
+        }
+        // Deliberate private-test corruption distinguishes metadata admission
+        // from an object reader. Ordinary reads still reject the bad header.
+        backing.segments[0].words[0] = proof.fragment_nil();
+        assert!(backing.literal_area_contains(1, 0, FragmentRootShape::Boxed));
+        assert!(
+            backing
+                .resolve_location(root(&proof, 1, 0, FragmentRootShape::Boxed))
+                .is_none()
         );
     }
 
