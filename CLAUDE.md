@@ -62,9 +62,10 @@ execution tests (mocks that pass while reality is broken are an
 explicit anti-pattern); differential testing against C BEAM for any
 crate whose behaviour must match (ADR 0008); safe Rust is the default
 and swappable algorithmic `unsafe` is allowed only behind a per-crate Cargo
-feature gate with benchmark evidence (ADR 0009). The canonical tagged word and
-coallocated B5 RegionSet use only the narrow audited foundation exceptions
-selected by ADRs 0013 and 0049. ADR 0052 separately selects one
+feature gate with benchmark evidence (ADR 0009). Term and RegionSet now use
+safe initialized buffers and typed cold records; the former tagged-word and
+coallocated B5 unsafe kernels are retired. ADRs 0013 and 0049 retain their
+historical decisions, not reusable unsafe permission. ADR 0052 selects one
 allocation-origin provider, which the CLI installs as its global allocator. No raw
 representation tournament is currently open;
 a future one needs a fresh coordinated ADR, a default-off direct-crate feature
@@ -193,9 +194,9 @@ No silent OTP-version drift: the supported OTP is named in
 - "Add `unsafe` to a canonical foundation representation" -> decline unless a
   governing ADR proves that no conforming safe physical peer exists and
   selects one private audited representation with Miri, property, fault,
-  provenance, allocator, density, and pinned-OTP evidence. ADRs 0013 and 0049
-  are the current narrow exceptions; they grant no evidence to later
-  algorithms.
+  provenance, allocator, density, and pinned-OTP evidence. The former ADR 0013
+  and 0049 Term kernels are retired; they grant no permission to reintroduce
+  unsafe code or evidence to later algorithms.
 - "Add `unsafe` merely to measure a candidate" -> decline unless an accepted
   fresh coordinated ADR closes one evidence tournament under a default-off
   direct-crate feature, forbids facade forwarding and runtime consumers,

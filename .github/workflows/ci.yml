@@ -138,10 +138,10 @@ jobs:
             --test origin_allocator_uninstalled
         working-directory: ${{ github.workspace }}
 
-  # ADR 0049 selects the ordinary B5 allocation kernel. This lane exercises
-  # its ownership, Fragment, persistent-root, and strict-provenance proofs.
+  # The safe RegionSet owner retains ADR 0049 holder and semantic contracts.
+  # Exercise ownership, Fragment, persistent-root, and strict-provenance proofs.
   region-set-b5-evidence:
-    name: RegionSet B5 ownership evidence (dreamvm-term)
+    name: Safe RegionSet ownership evidence (dreamvm-term)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
 

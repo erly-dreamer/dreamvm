@@ -1,6 +1,6 @@
 # 0049: Coallocate the production RegionSet
 
-Status: Accepted (physical selection reopened by ADR 0058)
+Status: Accepted (original physical selection retired; holder and semantic contracts retained)
 Date: 2026-08-09
 
 Supersedes: ADR 0046 (RegionSet storage evidence kernel).
@@ -9,18 +9,31 @@ Amends: ADR 0009 (unsafe performance paths), ADR 0013 (canonical tagged-word
 kernel), ADR 0024 (default-on legacy JIT), and ADR 0041 (execution words and
 separate storage ownership).
 
-Clarifies: ADR 0060 (the audited B5 module hosts the storage segment and
-its append writer, with no new unsafe block).
+Clarifies: ADR 0060 (the original B5 module hosts the storage segment and
+its append writer; the current implementation uses safe storage).
 
 Relates to: ADR 0008 (differential testing), ADR 0028 (allocator posture), ADR
 0048 (direct runtime authority cutovers), and the
 [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md).
 
-Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
-retains current B5 and its narrow audited exception, but reopens the single
-allocation requirement as a future physical choice. It selects no replacement
-or new unsafe permission. Ownership correctness and whole-operation performance
-must both justify the next layout; allocation count alone is insufficient.
+Current physical amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
+reopens the original single-allocation requirement. The current implementation
+retires the raw coallocated kernel in favor of one stable allocator-aware
+boxed core, independent initialized young and old word/start buffers, and a
+safe cold-slot vector of typed records. Term forbids unsafe code. One
+`RegionSetOwner` remains authoritative; no selector or raw fallback survives.
+
+This physical conversion preserves the holder cut and semantic contracts
+below, including qualified literal origins and replacement Minor, Full and
+Hibernate. It does not establish preserving Minor, S5 completion, resource
+acceptance or performance recovery. Fresh property, fault, allocator, density,
+Miri and pinned-OTP evidence remains required; historical coallocation evidence
+does not qualify the safe owner. [ADR 0063](0063-bounded-data-operations.md)
+remains Proposed for its wider bounded-operation and collection design.
+
+The original decision and rationale below describe the retired coallocated
+selection. Its narrow unsafe exception is historical and grants no permission
+to reintroduce that kernel or add unsafe algorithms.
 
 ## Context
 
@@ -46,7 +59,7 @@ representation fork that ADR 0041 was written to remove. The remaining work is
 to make B5's raw lifetime kernel auditable and correct, then switch every
 holder to it atomically.
 
-## Decision
+## Original decision
 
 ### B5 is the sole C1 physical representation
 
@@ -383,7 +396,7 @@ remains.
 Rollback returns to the coherent pre-5b revision. It does not keep B4 or the
 legacy owner available in a production build.
 
-## Consequences
+## Original consequences
 
 - C1 has one physical owner law and one allocation target for each process
   heap.

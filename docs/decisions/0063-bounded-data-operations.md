@@ -255,17 +255,18 @@ gain access to the remaining reduction budget.
 
 ### Minor collection preserves independent old storage
 
-The proposed physical owner replaces B5's coallocation with a stable boxed
-core, independent initialized young and old word/start buffers, and a separate
-safe cold-slot vector with typed records. One `RegionSetOwner` remains the
-authority. Current B5 remains production until the entire replacement is
-qualified; no physical selector or fallback survives. The existing safe
-allocator-aware `Vec` and `Box` primitives suffice. This selects no new unsafe
-writer and grants no extension to ADR 0049's raw-kernel exception.
+The implemented physical conversion replaces B5's raw coallocation with a
+stable boxed core, independent initialized young and old word/start buffers,
+and a separate safe cold-slot vector with typed records. One `RegionSetOwner`
+remains the authority; no raw kernel, physical selector or fallback survives.
+Safe allocator-aware containers suffice. This conversion retains replacement
+collection and does not establish the proposed preserving Minor below. The
+wider decision remains Proposed, and its qualification requirements remain
+open. Retired raw-kernel exceptions grant no new unsafe permission.
 
 Coallocation cannot implement every OTP-admitted Minor without an old walk.
-Current old and cold offsets depend on young capacity, and allocation growth
-can move the base as well. Old-to-old direct pointers then require rewriting.
+The retired coallocated old and cold offsets depend on young capacity, and
+allocation growth can move the base as well. Old-to-old direct pointers then require rewriting.
 OTP 29.0.5 `erl_gc.c:1430-1464` admits Minor from free old space and the old
 binary-vheap limit, independently allocating young storage from stack size
 and `max(size_before, need)`. Neither finite headroom nor section reordering

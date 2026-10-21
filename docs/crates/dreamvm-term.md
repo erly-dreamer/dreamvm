@@ -1385,7 +1385,7 @@ power-of-two capacity, falling back to the exact required capacity when rounding
 would exceed the encoded slot limit. The unpublished B5 layout and its allocation
 accounting include backing for those spare slots before publication.
 
-An empty owner contains only its B5 header. A fully qualified literal or generic
+An empty owner retains its safe core with empty direct buffers and cold slots. A fully qualified literal or generic
 import with no new physical words, starts, records or origin metadata publishes
 its logical outputs without entering the backing writer. Unchanged initialized
 lengths are checked before that return; no absent canonical descriptor is formed
