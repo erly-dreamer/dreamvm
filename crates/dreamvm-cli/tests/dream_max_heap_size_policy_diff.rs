@@ -380,6 +380,24 @@ fn persistent_qualified_lookup_and_snapshot_keep_value_identity() {
 }
 
 #[test]
+fn persistent_map_heads_keep_original_identity_and_copy_across_bindings() {
+    compare_entry(
+        "persistent_map_head_origins",
+        "{{true,true,true,true,false,false,true,true,true},\
+         {false,false,false,false,false,true,true,true}}",
+    );
+}
+
+#[test]
+fn persistent_release_keeps_sharing_across_resident_map_versions() {
+    compare_entry(
+        "persistent_map_version_release",
+        "{{true,false,false,true,true,true},\
+         {{true,false,false,true,true,true},true,true,true}}",
+    );
+}
+
+#[test]
 fn persistent_release_preserves_each_unread_message_copy_purpose() {
     compare_entry(
         "persistent_unread_release",
