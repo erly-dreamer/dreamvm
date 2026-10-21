@@ -113,7 +113,7 @@ pub(crate) fn run_from_env(observation: dreamvm_alloc::GlobalObservation) {
                     dreamvm_node_substrate::SelectedHostSendSource::from_typed(value),
                 ).unwrap();
             }
-            let Term::Tuple(result) = completion(&mut scheduler, &receiver, deadline) else {
+            let Term::Tuple(ref result) = completion(&mut scheduler, &receiver, deadline) else {
                 panic!("fixture returns its validated size, rounds and complete associations");
             };
             assert_eq!(result.len(), 3);
