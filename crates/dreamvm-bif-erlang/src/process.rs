@@ -3350,6 +3350,7 @@ fn selected_process_info_request(
 
 fn selected_process_info_trap<'call>(
     wait: dreamvm_resources::ResidentIntrospectReplyWait,
+    item_reductions: u32,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
         match wait.await {
@@ -3366,7 +3367,10 @@ fn selected_process_info_trap<'call>(
                 panic!("a process-info request receives only its own result purpose")
             }
             dreamvm_resources::ResidentIntrospectResult::Term(value) => {
-                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_detached(value))
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::with_reductions(
+                    dreamvm_error::resume::return_detached(value),
+                    item_reductions,
+                ))
             }
         }
     }))
@@ -3439,9 +3443,9 @@ fn bif_process_info_selected<'call>(
     };
     // OTP 29.0.5 erl_bif_info.c::erts_process_info calls process_info_aux
     // once per distinct atom index and once per dictionary tuple occurrence.
-    // An empty list costs zero; invalid or absent targets return first.
-    call.charge_extra_reductions(items);
-    selected_process_info_trap(wait)
+    // An empty list costs zero. Charge only once the target confirms a
+    // result, since an absent target can be discovered after admission.
+    selected_process_info_trap(wait, items)
 }
 
 // ---------------------------------------------------------------------------
@@ -3513,7 +3517,7 @@ fn bif_process_info_1_selected<'call>(
                 .expect("a rejected introspection effect leaves the terminal available");
         }
     };
-    selected_process_info_trap(wait)
+    selected_process_info_trap(wait, 0)
 }
 
 // ---------------------------------------------------------------------------
