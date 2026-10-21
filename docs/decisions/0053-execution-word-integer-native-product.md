@@ -73,6 +73,9 @@ second outstanding cross-binding call or helper callback is permitted.
 Preparation owns the exact callable request and native binding while the
 service is Open and admits both disjoint banks and all eventual escape
 storage before the parent loan. It uses only an already-loaded target.
+The sealed future source need not have an ordinary dispatch cache entry.
+Preparation independently excludes both canonical BIF tables and module
+intercepts before resolving the exact loaded export.
 A cold target may submit the existing pure compilation request; it cannot
 autoload, run on_load, trace or execute a skipped branch. Ordinary
 nomination keeps its existing short-leaf policy. Unused prepared child

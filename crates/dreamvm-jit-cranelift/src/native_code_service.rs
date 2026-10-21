@@ -4683,6 +4683,10 @@ mod tests {
             bifs.extend_process_bif_resolver();
             let caller = lowered_fixture_module("jit_machine_child", &bifs);
             let callee = lowered_fixture_module("jit_callext_b", &bifs);
+            let call_offset = caller.instructions.iter().position(|instruction| {
+                matches!(instruction, dreamvm_ir::Instruction::CallExt { dest, .. }
+                    if caller.atom(dest.module).atom().as_str() == "jit_callext_b")
+            }).unwrap();
             let BeamSourceIdentity::RawBeam(source) = caller.metadata.source_identity else {
                 panic!("committed source");
             };
@@ -4762,34 +4766,7 @@ mod tests {
             }
             let activated = scheduler.activate_portable_module(caller).unwrap();
             let function = scheduler.atom_table().intern("scalar_entry").unwrap();
-            // Resolve this actual source once through ordinary execution. The
-            // future-site capability requires its existing no-BIF classification.
-            let warm_entry = scheduler
-                .prepare_selected_direct_entry(function.clone(), &[Term::SmallInteger(0)])
-                .unwrap();
-            let warm_pid = scheduler
-                .try_spawn_activated_boot_driver(Arc::clone(&activated), warm_entry)
-                .unwrap();
-            let mut warmed = false;
-            for _ in 0..10000 {
-                match scheduler.run_one() {
-                    RunResult::Exited(owner, SchedulerExitReason::Normal, value)
-                        if owner == warm_pid =>
-                    {
-                        assert_eq!(
-                            dreamvm_etf::owned_to_etf(value).unwrap(),
-                            Term::SmallInteger(1)
-                        );
-                        warmed = true;
-                        break;
-                    }
-                    RunResult::Exception(owner, error) if owner == warm_pid => {
-                        panic!("warm call failed: {error:?}")
-                    }
-                    _ => {}
-                }
-            }
-            assert!(warmed, "ordinary source classification completed");
+            assert!(!activated.is_plain_user_site(call_offset), "fresh source has no ordinary no-BIF hint");
             let entry = scheduler
                 .prepare_selected_direct_entry(function, &[acc])
                 .unwrap();

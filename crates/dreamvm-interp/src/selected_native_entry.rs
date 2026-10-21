@@ -2800,7 +2800,6 @@ impl Dispatcher<'_, '_> {
         }
         let module = caller.owner.activated_module();
         if source.function.module != module.module().semantic_identity()
-            || !module.is_plain_user_site(source.offset.index())
             || packet
                 .sites()
                 .iter()
@@ -2832,15 +2831,33 @@ impl Dispatcher<'_, '_> {
         }
         let target_module = caller.owner.atom(dest.module);
         let target_function = caller.owner.atom(dest.function);
+        // A future site may never have reached ordinary dispatch. Repeat its
+        // canonical table lookups instead of requiring the cached no-BIF hint.
+        // This is value-independent and conservatively excludes every BIF.
         if Self::module_may_intercept(target_module.atom().as_str())
             || self
                 .bif_table
-                .resolve_bif(target_module.atom(), target_function.atom(), *arity)
+                .lookup(
+                    target_module.atom().as_str(),
+                    target_function.atom().as_str(),
+                    *arity,
+                )
                 .is_some()
         {
             return None;
         }
         let ctx = self.proc_ctx.as_deref()?;
+        if ctx
+            .process_bif_table
+            .lookup(
+                target_module.atom().as_str(),
+                target_function.atom().as_str(),
+                *arity,
+            )
+            .is_some()
+        {
+            return None;
+        }
         ctx.term_context?;
         let server = ctx.code_server.as_deref()?;
         // Check the original atomic tie before consulting any cached route.
