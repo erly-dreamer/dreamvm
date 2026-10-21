@@ -655,8 +655,23 @@ fn erlang_subtract_retains_low_budget_across_physical_cuts_and_retry() {
                     if name == "bif_reduction_cost" { fixture = Some(module); }
                 }
                 let left_len = if small_left { 16 } else { 17 };
-                let left = Term::List { elements: vec![Term::SmallInteger(1); left_len], tail: Box::new(Term::Nil) };
-                let right = Term::List { elements: vec![Term::SmallInteger(2); 17], tail: Box::new(Term::Nil) };
+                let left_elements = if small_left {
+                    (1..=16).map(Term::SmallInteger).collect::<Vec<_>>()
+                } else {
+                    vec![Term::SmallInteger(1); left_len]
+                };
+                let expected = Term::List {
+                    elements: if small_left { left_elements[1..].to_vec() } else { left_elements.clone() },
+                    tail: Box::new(Term::Nil),
+                };
+                let left = Term::List { elements: left_elements, tail: Box::new(Term::Nil) };
+                let mut right_elements = vec![Term::SmallInteger(99); 17];
+                if small_left {
+                    // Losing this retained head on refusal would leave 1 in
+                    // the result, so an advanced cursor cannot mask the bug.
+                    right_elements[0] = Term::SmallInteger(1);
+                }
+                let right = Term::List { elements: right_elements, tail: Box::new(Term::Nil) };
                 let entry = scheduler.prepare_selected_direct_entry(
                     scheduler.atom_table().intern("erlang_subtract_tail").unwrap(), &[left.clone(), right],
                 ).unwrap();
@@ -691,11 +706,14 @@ fn erlang_subtract_retains_low_budget_across_physical_cuts_and_retry() {
                     }
                 };
                 scheduler.test_surrender_slot_per_yielded_slice(false);
-                assert_eq!(result, left);
+                assert_eq!(result, expected);
                 PROBE.with(|probe| {
                     let mut probe = probe.borrow_mut();
                     let probe = probe.subtract.take().unwrap();
-                    assert_eq!(probe.reductions, if small_left { 17 } else { 3 }, "OTP phase receipt");
+                    // The first removal leaves 15 survivors. With budget 1,
+                    // the first two RHS cells overshoot 16 checks and settle 1;
+                    // the remaining 15 cells settle floor(225 / 16) = 14.
+                    assert_eq!(probe.reductions, if small_left { 15 } else { 3 }, "OTP phase receipt");
                     assert_eq!(probe.traps.len(), 1, "one genuine logical trap");
                     let (index, remaining) = probe.traps[0];
                     if initial_budget > 0 {
