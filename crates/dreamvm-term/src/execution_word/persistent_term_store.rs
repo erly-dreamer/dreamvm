@@ -1081,22 +1081,6 @@ fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {
     }
 }
 
-fn owned_value_into_root(
-    owned: OwnedTerm,
-    literal_area_words: Option<core::num::NonZeroUsize>,
-    literal_forest: Option<Arc<super::persistent_map_store::PersistentSemanticForest>>,
-) -> PersistentRoot {
-    match owned.storage {
-        OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
-        OwnedTermStorage::FragmentRoot(root) => {
-            PersistentRoot::from_persistent_term_value(root, literal_area_words, literal_forest)
-        }
-        OwnedTermStorage::PersistentTermValue(_) => {
-            unreachable!("new table sources require the original detached write role")
-        }
-    }
-}
-
 fn detached_mutation_inputs(
     key: OwnedTerm,
     value: OwnedTerm,
@@ -1110,49 +1094,66 @@ fn detached_mutation_inputs(
             rejection: ResidentPersistentTermRejection::Invariant,
         });
     }
-    // Prepare the original forest and raw map routes before selecting the
-    // area size. Raw large maps must not be excluded by the old copy census.
-    // No binding source exists yet, so this forest cannot retain its owner.
+    Ok((owned_into_root(key), owned_into_root(value)))
+}
+
+/// The Store's original independent/cohort admission runs before this
+/// ownership handoff. Only then may the new source retain internal backing
+/// edges in its immutable forest. Generic map inserts never use this path.
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal returns both original input owners"
+)]
+pub(super) fn prepare_persistent_binding_inputs(
+    key: PersistentRoot,
+    value: PersistentRoot,
+) -> Result<(PersistentRoot, PersistentRoot), PersistentMapMutationError> {
+    if key.persistent_term_source().is_some()
+        || value.persistent_term_source().is_some()
+        || value.is_nested_map()
+    {
+        return Err(PersistentMapMutationError::from_inputs(
+            PersistentMapRejection::InvalidFragmentProjection,
+            key,
+            value,
+        ));
+    }
+    // OTP copies snapshot keys and frees immediate-value bindings without a
+    // target literal release. The ordinary table key already owns its graph.
+    if value.as_inline().is_some() {
+        return Ok((key, value));
+    }
     let forest =
         match super::persistent_map_store::PersistentSemanticForest::from_persistent_binding_roots(
-            key.clone_persistent_root_for_semantics(),
-            value.clone_persistent_root_for_semantics(),
+            key.clone(),
+            value.clone(),
         ) {
             Ok(forest) => forest,
-            Err(rejection) => {
-                return Err(ResidentPersistentTermMutationFailure {
-                    key,
-                    value,
-                    rejection: rejection.into(),
-                });
-            }
+            Err(cause) => return Err(PersistentMapMutationError::from_inputs(cause, key, value)),
         };
-    let area = super::persistent_map_store::persistent_literal_area_words(&forest)
-        .map_err(ResidentPersistentTermRejection::from)
-        .and_then(|area| {
+    let area =
+        super::persistent_map_store::persistent_literal_area_words(&forest).and_then(|area| {
             area.map(|words| {
                 usize::try_from(words)
                     .ok()
                     .and_then(core::num::NonZeroUsize::new)
-                    .ok_or(ResidentPersistentTermRejection::SystemLimit)
+                    .ok_or(PersistentMapRejection::CounterOverflow)
             })
             .transpose()
         });
     let literal_area_words = match area {
         Ok(area) => area,
-        Err(rejection) => {
-            return Err(ResidentPersistentTermMutationFailure {
-                key,
-                value,
-                rejection,
-            });
-        }
+        Err(cause) => return Err(PersistentMapMutationError::from_inputs(cause, key, value)),
     };
     let literal_forest = literal_area_words.map(|_| Arc::new(forest));
-    Ok((
-        owned_into_root(key),
-        owned_value_into_root(value, literal_area_words, literal_forest),
-    ))
+    let super::persistent_map::PersistentMapPairRoot::Fragment(root) = value.into_map_pair_root()
+    else {
+        unreachable!("the detached binding value is a compound Fragment after admission")
+    };
+    let value =
+        PersistentRoot::from_persistent_term_value(root, literal_area_words, literal_forest);
+    debug_assert!(value.has_exclusive_table_value_source());
+    Ok((key, value))
 }
 
 // A fresh candidate source has never been returned by a lookup or published

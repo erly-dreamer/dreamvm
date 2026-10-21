@@ -3351,3 +3351,156 @@ fn b5_detach_coordinates_keep_source_offsets_and_shapes_distinct() {
     assert_eq!(ordinals.get(&coordinate(8, ExternalKind::Boxed)), Some(&1));
     assert_eq!(ordinals.get(&coordinate(4, ExternalKind::Cons)), Some(&2));
 }
+
+#[test]
+fn b5_literal_source_admission_refuses_foreign_and_incomplete_cohorts() {
+    fn source(fragments: &HamtFragmentDomain) -> Arc<PersistentTermValueSource> {
+        let (key, _) = fragments.tuple_root(&[7]);
+        let (value, _) = fragments.tuple_root(&[9, 11]);
+        let forest = Arc::new(
+            PersistentSemanticForest::from_persistent_binding_roots(key.clone(), value.clone())
+                .unwrap(),
+        );
+        let binding = PersistentRoot::from_persistent_term_value(
+            value.fragment_root().unwrap().clone(),
+            std::num::NonZeroUsize::new(8),
+            Some(forest),
+        );
+        Arc::clone(binding.persistent_term_source().unwrap())
+    }
+    fn input(source: &Arc<PersistentTermValueSource>) -> FreshB5Input {
+        let forest = source.literal_forest.as_ref().unwrap();
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: forest
+                .literal_sources
+                .iter()
+                .map(|selection| {
+                    Some(ResidentDescriptorInput::LiteralArea(
+                        ResidentLiteralAreaDescriptor {
+                            source: Arc::clone(source),
+                            selection: *selection,
+                            first_slot: NonZeroU32::new(1).unwrap(),
+                            slot_count: NonZeroU32::new(
+                                u32::try_from(forest.literal_sources.len()).unwrap(),
+                            )
+                            .unwrap(),
+                        },
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: forest.literal_sources.len(),
+        }
+    }
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let original = source(&fragments);
+    let other = source(&fragments);
+    let foreign_domain = Domain::new();
+    let foreign_fragments = HamtFragmentDomain::new(&foreign_domain.vm);
+    let foreign = source(&foreign_fragments);
+    let before = test_lifecycle().allocations;
+    assert!(matches!(
+        RegionSetOwner::build(&domain.lease, input(&foreign)),
+        Err(B5BuildRejection::ForeignLiteralAreaSource { one_based_slot: 1 })
+    ));
+    assert_eq!(test_lifecycle().allocations, before);
+    for case in 0..5 {
+        let mut candidate = input(&original);
+        match case {
+            0 => candidate.resident_descriptors[1] = Some(float(1.0)),
+            1 => {
+                let Some(ResidentDescriptorInput::LiteralArea(last)) =
+                    &mut candidate.resident_descriptors[1]
+                else {
+                    unreachable!()
+                };
+                last.source = Arc::clone(&other);
+            }
+            2 => candidate.resident_descriptors.swap(0, 1),
+            3 => {
+                let Some(ResidentDescriptorInput::LiteralArea(first)) =
+                    &mut candidate.resident_descriptors[0]
+                else {
+                    unreachable!()
+                };
+                first.first_slot = NonZeroU32::new(2).unwrap();
+            }
+            4 => {
+                let Some(ResidentDescriptorInput::LiteralArea(first)) =
+                    &mut candidate.resident_descriptors[0]
+                else {
+                    unreachable!()
+                };
+                first.slot_count = NonZeroU32::new(1).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = test_lifecycle().allocations;
+        assert!(
+            matches!(
+                RegionSetOwner::build(&domain.lease, candidate),
+                Err(B5BuildRejection::InvalidLiteralAreaCohort { one_based_slot: 1 })
+            ),
+            "case {case}"
+        );
+        assert_eq!(test_lifecycle().allocations, before);
+    }
+    let mut owner = RegionSetOwner::build(&domain.lease, input(&original)).unwrap();
+    let DecodedExecutionWord::External(reference) = external_word(2).decode().unwrap() else {
+        unreachable!()
+    };
+    // Deliberate test-only corruption exercises the common read guard even
+    // when the normal admitting constructor is bypassed.
+    for slot in &mut owner.core.as_mut().unwrap().cold {
+        let physical::ColdRecord::LiteralArea(record) = &mut slot.record else {
+            unreachable!()
+        };
+        record.source = Arc::clone(&foreign);
+    }
+    {
+        let opened = LiveB5Source::open(&owner).unwrap();
+        assert!(matches!(
+            opened.validate_external(reference, RelocationWordLocation::Root(0)),
+            Err(B5RelocationRejection::PersistentMap(
+                PersistentMapRejection::ForeignRoot
+            ))
+        ));
+        assert!(opened.literal_fragment_source(reference).is_err());
+        assert!(opened.literal_field_word(reference, 0).is_err());
+    }
+    for (index, slot) in owner.core.as_mut().unwrap().cold.iter_mut().enumerate() {
+        let physical::ColdRecord::LiteralArea(record) = &mut slot.record else {
+            unreachable!()
+        };
+        record.source = Arc::clone(if index == 0 { &original } else { &other });
+    }
+    {
+        let opened = LiveB5Source::open(&owner).unwrap();
+        assert!(matches!(
+            opened.validate_external(reference, RelocationWordLocation::Root(0)),
+            Err(B5RelocationRejection::ExternalShapeMismatch { .. })
+        ));
+        assert!(opened.literal_field_word(reference, 0).is_err());
+    }
+    let physical::ColdRecord::LiteralArea(record) =
+        &mut owner.core.as_mut().unwrap().cold[1].record
+    else {
+        unreachable!()
+    };
+    record.source = Arc::clone(&original);
+    original.retire();
+    assert!(!original.publication.can_borrow());
+    let opened = LiveB5Source::open(&owner).unwrap();
+    opened
+        .validate_external(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    assert_eq!(
+        opened.literal_field_word(reference, 0).unwrap(),
+        ExecutionWord::small(9).unwrap()
+    );
+    owner.close();
+}

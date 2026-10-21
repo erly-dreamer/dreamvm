@@ -85,10 +85,9 @@ use collection::{
 use detach::{
     advance_detach_hybrid_materializer, detach_direct_plan, detach_hybrid_generation,
     detach_literal_descriptor_plan, detach_region_set_root_batch, detach_vec_payload_bytes,
-    encode_detached_execution_word, encode_detached_execution_word_with_occurrence,
-    next_detach_manifest_id, prepare_detach_hybrid_materializer,
-    refresh_detach_traversal_after_collection, reserve_detach_vec, trace_region_set_detach_cohort,
-    validate_detach_binary_lease_key,
+    encode_detached_execution_word_with_occurrence, next_detach_manifest_id,
+    prepare_detach_hybrid_materializer, refresh_detach_traversal_after_collection,
+    reserve_detach_vec, trace_region_set_detach_cohort, validate_detach_binary_lease_key,
 };
 #[cfg(test)]
 use lexical_semantic::validate_lexical_hash_object_arity;
@@ -1758,6 +1757,49 @@ struct ResidentLiteralAreaDescriptor {
 }
 
 impl ResidentLiteralAreaDescriptor {
+    /// Validate the complete staged source block before its initialized extent
+    /// can publish. Every future literal append producer must call this same
+    /// admission boundary; immutable reads rely on this whole-block invariant.
+    fn validate_admission<'input>(
+        &self,
+        lease: &SchedulerTermLease,
+        first_slot: usize,
+        available_slots: usize,
+        seat: impl Fn(usize) -> Option<&'input Self>,
+    ) -> Result<usize, B5BuildRejection> {
+        let invalid = || B5BuildRejection::InvalidLiteralAreaCohort {
+            one_based_slot: first_slot,
+        };
+        if !lease.belongs_to_vm(self.source.vm()) {
+            return Err(B5BuildRejection::ForeignLiteralAreaSource {
+                one_based_slot: first_slot,
+            });
+        }
+        let forest = self.source.literal_forest.as_deref().ok_or_else(invalid)?;
+        let count = usize::try_from(self.slot_count.get()).map_err(|_| invalid())?;
+        let start = first_slot.checked_sub(1).ok_or_else(invalid)?;
+        let end = start
+            .checked_add(count)
+            .filter(|end| *end <= available_slots)
+            .ok_or_else(invalid)?;
+        if usize::try_from(self.first_slot.get()).ok() != Some(first_slot)
+            || count != forest.literal_sources.len()
+        {
+            return Err(invalid());
+        }
+        for (index, selection) in (start..end).zip(&forest.literal_sources) {
+            let input = seat(index).ok_or_else(invalid)?;
+            if !Arc::ptr_eq(&input.source, &self.source)
+                || input.first_slot != self.first_slot
+                || input.slot_count != self.slot_count
+                || input.selection != *selection
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(end)
+    }
+
     fn forest(&self) -> Result<&PersistentSemanticForest, B5RelocationRejection> {
         self.source
             .literal_forest
@@ -7018,6 +7060,26 @@ impl FreshB5Input {
     ) -> Result<(), B5BuildRejection> {
         self.validate_descriptor_order()?;
         let descriptor_len = self.descriptor_len()?;
+        let literal_seat = |index| {
+            let FreshDescriptorInputIndex::Resident(index) = self.descriptor_input_index(index)?
+            else {
+                return None;
+            };
+            let ResidentDescriptorInput::LiteralArea(input) =
+                self.resident_descriptors.get(index)?.as_ref()?
+            else {
+                return None;
+            };
+            Some(input)
+        };
+        let mut index = 0;
+        while index < descriptor_len {
+            if let Some(input) = literal_seat(index) {
+                index = input.validate_admission(lease, index + 1, descriptor_len, literal_seat)?;
+            } else {
+                index += 1;
+            }
+        }
         for dense_index in 0..descriptor_len {
             let one_based_slot = dense_index
                 .checked_add(1)
@@ -7918,25 +7980,6 @@ impl<'owner> LiveB5Source<'owner> {
         })
     }
 
-    pub(super) fn flat_map_descriptor_children(
-        &self,
-        slot_index: usize,
-    ) -> Result<&[ExecutionWord], RegionSetFragmentDetachRejection> {
-        let (_, plan, record) = self
-            .record_pointer(slot_index)
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        if plan.kind != DescriptorRecordKind::ResidentFlatMap {
-            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-        }
-        // SAFETY: the qualified slot and exact record kind select one
-        // initialized FlatMap descriptor for the lifetime of `self`.
-        let descriptor = record.flat_map();
-        descriptor
-            .validate()
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        Ok(&descriptor.children.slots)
-    }
-
     fn direct_coordinate(
         &self,
         reference: DirectReference,
@@ -8002,7 +8045,21 @@ impl<'owner> LiveB5Source<'owner> {
                 ExternalKind::Boxed => FragmentRootShape::Boxed,
                 ExternalKind::Cons => FragmentRootShape::Cons,
             };
-            if count != forest.literal_sources.len()
+            if !self.marker().belongs_to_vm(payload.source.vm()) {
+                return Err(B5RelocationRejection::PersistentMap(
+                    PersistentMapRejection::ForeignRoot,
+                ));
+            }
+            let (_, base_plan, base_record) = self.record_pointer(first)?;
+            if base_plan.kind != DescriptorRecordKind::ResidentLiteralArea {
+                return Err(B5RelocationRejection::ExternalShapeMismatch { location });
+            }
+            let base = base_record.literal_area();
+            if !Arc::ptr_eq(&base.source, &payload.source)
+                || base.first_slot != payload.first_slot
+                || base.slot_count != payload.slot_count
+                || forest.literal_sources.first() != Some(&base.selection)
+                || count != forest.literal_sources.len()
                 || first
                     .checked_add(count)
                     .is_none_or(|end| end > self.descriptor.cold_len)
@@ -9046,6 +9103,12 @@ enum B5BuildRejection {
     },
     ColdSlotLimitExceeded(usize),
     ForeignPersistentMapStore {
+        one_based_slot: usize,
+    },
+    ForeignLiteralAreaSource {
+        one_based_slot: usize,
+    },
+    InvalidLiteralAreaCohort {
         one_based_slot: usize,
     },
     PersistentMapStore {
@@ -13869,6 +13932,8 @@ fn map_empty_build_rejection(rejection: B5BuildRejection) -> RegionSetOwnerBuild
         | B5BuildRejection::ColdLengthExceedsCapacity { .. }
         | B5BuildRejection::ColdSlotLimitExceeded(_)
         | B5BuildRejection::ForeignPersistentMapStore { .. }
+        | B5BuildRejection::ForeignLiteralAreaSource { .. }
+        | B5BuildRejection::InvalidLiteralAreaCohort { .. }
         | B5BuildRejection::PersistentMapStore { .. }
         | B5BuildRejection::ForeignInternalMagicRef { .. }
         | B5BuildRejection::HamtDescriptorSlotOutOfBounds { .. }

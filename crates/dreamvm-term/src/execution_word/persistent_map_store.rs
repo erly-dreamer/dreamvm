@@ -11771,6 +11771,7 @@ enum PutPolicy {
 #[derive(Clone, Copy)]
 enum PersistentMapPointOwnership {
     Independent,
+    PersistentTermIndependent,
     PersistentTermCohort {
         identity: Option<UniqueFragmentIdentity>,
         fragment_root_count: usize,
@@ -17633,6 +17634,14 @@ impl PartialEq<PersistentMapRejection> for PersistentMapMutationError {
 }
 
 impl PersistentMapMutationError {
+    pub(super) fn from_inputs(
+        cause: PersistentMapRejection,
+        key: PersistentRoot,
+        value: PersistentRoot,
+    ) -> Self {
+        Self { cause, key, value }
+    }
+
     #[cfg(test)]
     fn cause(&self) -> &PersistentMapRejection {
         &self.cause
@@ -18125,7 +18134,12 @@ impl PersistentMapStore {
     > {
         self.scope(&self.vm)
             .expect("a Store accepts its own VM domain")
-            .put(key, value)
+            .put_with_policy(
+                key,
+                value,
+                PutPolicy::LastWins,
+                PersistentMapPointOwnership::PersistentTermIndependent,
+            )
             .map(|mutation| {
                 let release = mutation.previous.and_then(
                     super::persistent_term_store::ResidentPersistentTermRelease::from_entry,
@@ -19770,32 +19784,50 @@ impl PersistentMapScope<'_, '_> {
                     None,
                 ));
             }
-            if matches!(ownership, PersistentMapPointOwnership::Independent)
-                && key.shares_fragment_backing_with(&value)
+            if matches!(
+                ownership,
+                PersistentMapPointOwnership::Independent
+                    | PersistentMapPointOwnership::PersistentTermIndependent
+            ) && key.shares_fragment_backing_with(&value)
             {
                 return Err(PersistentMapRejection::AliasedIndependentCohorts);
             }
             let retained_flat_key = match lookup.entry.as_ref() {
                 Some(stored) => {
                     if matches!(self.store.order_lineage, PersistentMapOrderLineage::Flat(_)) {
-                        if matches!(ownership, PersistentMapPointOwnership::Independent) {
+                        if matches!(
+                            ownership,
+                            PersistentMapPointOwnership::Independent
+                                | PersistentMapPointOwnership::PersistentTermIndependent
+                        ) {
                             ensure_exclusive(&value)?;
                         }
                         Some(stored.key().clone())
                     } else {
-                        if matches!(ownership, PersistentMapPointOwnership::Independent)
-                            && !stored.key().same_storage(&key)
+                        if matches!(
+                            ownership,
+                            PersistentMapPointOwnership::Independent
+                                | PersistentMapPointOwnership::PersistentTermIndependent
+                        ) && !stored.key().same_storage(&key)
                         {
                             ensure_exclusive(&key)?;
                         }
-                        if matches!(ownership, PersistentMapPointOwnership::Independent) {
+                        if matches!(
+                            ownership,
+                            PersistentMapPointOwnership::Independent
+                                | PersistentMapPointOwnership::PersistentTermIndependent
+                        ) {
                             ensure_exclusive(&value)?;
                         }
                         None
                     }
                 }
                 None => {
-                    if matches!(ownership, PersistentMapPointOwnership::Independent) {
+                    if matches!(
+                        ownership,
+                        PersistentMapPointOwnership::Independent
+                            | PersistentMapPointOwnership::PersistentTermIndependent
+                    ) {
                         ensure_exclusive(&key)?;
                         ensure_exclusive(&value)?;
                     }
@@ -19852,6 +19884,13 @@ impl PersistentMapScope<'_, '_> {
         if let Err(cause) = inject_fault(PersistentMapFault::BeforeKernelMutation) {
             return Err(PersistentMapMutationError { cause, key, value });
         }
+        let (key, value) = match ownership {
+            PersistentMapPointOwnership::Independent => (key, value),
+            PersistentMapPointOwnership::PersistentTermIndependent
+            | PersistentMapPointOwnership::PersistentTermCohort { .. } => {
+                super::persistent_term_store::prepare_persistent_binding_inputs(key, value)?
+            }
+        };
         let insert_policy = match policy {
             PutPolicy::LastWins => InsertPolicy::Put,
             PutPolicy::RejectDuplicate => InsertPolicy::RejectExisting,
