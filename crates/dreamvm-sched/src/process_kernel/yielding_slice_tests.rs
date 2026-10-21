@@ -234,6 +234,9 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                 },
             );
             let collections_before = scheduler.kernel.gc_accounting.totals().0;
+            let caller_reductions_before = scheduler
+                .test_with_resident(&caller, |process| process.reductions)
+                .expect("new member caller is resident");
             let runtime_before = scheduler
                 .env
                 .vm_registries
@@ -278,7 +281,11 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                             .runtime_metrics
                             .reductions_total()
                             - runtime_before;
-                        assert_eq!(runtime_reductions, process_reductions);
+                        assert_eq!(
+                            runtime_reductions,
+                            process_reductions - caller_reductions_before,
+                            "the caller and runtime fold the same new authored debit"
+                        );
                         assert_eq!(
                             scheduler.kernel.gc_accounting.totals().0,
                             collections_before,
