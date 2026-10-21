@@ -299,9 +299,10 @@ impl RegionSetOwner {
             .core
             .as_ref()
             .expect("a stopped replacement consumes one live owner");
-        assert_eq!(
-            (core.marker.generation(), core.marker.epoch()),
-            (retirement.generation, retirement.epoch),
+        assert!(
+            core.marker.same_domain(&retirement.publication)
+                && core.marker.generation() == retirement.publication.generation()
+                && core.marker.epoch() == retirement.publication.epoch(),
             "the prepared retirement plan names the replaced publication"
         );
         let replacement = candidate.core.take().expect(message);

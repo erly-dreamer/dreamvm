@@ -6681,10 +6681,9 @@ struct PreparedRegionSetTermBuild {
     active_writable_alias: Option<PreparedActiveWritableAlias>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct B5RetirementPlan {
-    generation: RegionOwnerGeneration,
-    epoch: TermScopeEpoch,
+    publication: PublicationTargetReceipt,
     requested_bytes: usize,
 }
 
@@ -8040,8 +8039,7 @@ impl<'owner> LiveB5Source<'owner> {
 
     fn retirement_plan(&self) -> B5RetirementPlan {
         B5RetirementPlan {
-            generation: self.marker().generation(),
-            epoch: self.marker().epoch(),
+            publication: self.marker().pin_receipt(),
             requested_bytes: self.allocation.size(),
         }
     }
@@ -11924,23 +11922,24 @@ impl RegionSetOwner {
         else {
             return Err(RegionSetWritableTailFinishRejection::InvalidWriter);
         };
-        let (_, record_plan, record) = source
+        let (_, record_plan, _) = source
             .record_pointer(lease.slot_index)
             .map_err(|_| RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?;
         if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
             return Err(RegionSetWritableTailFinishRejection::OwnerStorageInvariant);
         }
-        let mut record = record.cast::<ResidentBinaryLeaseDescriptor>();
+        let slot_index = lease.slot_index;
+        let bit_len = window.bit_len;
         drop(source);
-        // SAFETY: the process is stopped, `record_pointer` joined the exact
-        // current RegionSet owner above, and no replacement can occur between
-        // that qualification and the purpose-bound mutation the caller performs
-        // through this borrow of the owner.
-        let descriptor = unsafe { record.as_mut() };
+        let slot = self.core.as_mut()
+            .ok_or(RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?
+            .cold.get_mut(slot_index)
+            .ok_or(RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?;
+        let descriptor = slot.record.binary_lease_mut();
         if !descriptor.admits_writer_epoch(epoch) {
             return Err(RegionSetWritableTailFinishRejection::InvalidWriter);
         }
-        Ok((window.bit_len, descriptor))
+        Ok((bit_len, descriptor))
     }
 
     /// Append one cons into vacant young capacity, from geometry the caller
@@ -11954,70 +11953,39 @@ impl RegionSetOwner {
         head: ExecutionWord,
         tail: ExecutionWord,
     ) -> Option<(ExecutionWord, CanonicalDescriptor)> {
-        let (base, direct, descriptor, result) = {
-            let source = LiveB5Source::from_geometry(self, geometry).ok()?;
-            let descriptor = source.descriptor;
-            let next_len = descriptor.young_len.checked_add(2)?;
-            if next_len > descriptor.young_capacity
-                || source
-                    .start(DirectSpace::Young, descriptor.young_len)
-                    .ok()?
-                    != DirectStartShape::Vacant
-                || source
-                    .start(DirectSpace::Young, descriptor.young_len + 1)
-                    .ok()?
-                    != DirectStartShape::Vacant
-            {
-                return None;
-            }
-            let pointer = destination_direct_pointer(
-                source.base,
-                &source.direct,
-                DirectSpace::Young,
-                descriptor.young_len,
-            )
-            .ok()?;
-            let result = ExecutionWord::direct(pointer, DirectKind::Cons).ok()?;
-            (source.base, source.direct, descriptor, result)
-        };
+        let core = self.core.as_mut()?;
+        core.validate_geometry().ok()?;
+        let descriptor = core.descriptor;
+        if descriptor != geometry.descriptor {
+            return None;
+        }
+        let next_len = descriptor.young_len.checked_add(2)?;
+        if next_len > descriptor.young_capacity
+            || core.young.start(descriptor.young_len).ok()?.shape != DirectStartShape::Vacant
+            || core.young.start(descriptor.young_len + 1).ok()?.shape != DirectStartShape::Vacant
+        {
+            return None;
+        }
+        let pointer = core.young.pointer(descriptor.young_len).ok()?;
+        let result = ExecutionWord::direct(pointer, DirectKind::Cons).ok()?;
         let published = CanonicalDescriptor {
-            young_len: descriptor.young_len + 2,
+            young_len: next_len,
             ..descriptor
         };
-        // SAFETY: this is the audited coallocated B5 representation boundary.
-        // The published descriptor and direct layout prove both word and
-        // packed-start extents lie inside the live allocation. Both starts
-        // were checked vacant, and the sole owner remains exclusively borrowed.
-        // Root coordinates cannot move during this append. Words and starts
-        // become reachable only when the descriptor length is published last.
-        // No allocation or fallible work follows the first
-        // write, and the old owner and all aliases retain their coordinates.
-        unsafe {
-            let words = base
-                .as_ptr()
-                .add(direct.young_words_offset)
-                .cast::<ObjectStorageWord>();
-            words
-                .add(descriptor.young_len)
-                .write(ObjectStorageWord::execution(head));
-            words
-                .add(descriptor.young_len + 1)
-                .write(ObjectStorageWord::execution(tail));
-            for (index, shape) in [
-                (descriptor.young_len, DirectStartShape::Cons),
-                (descriptor.young_len + 1, DirectStartShape::Interior),
-            ] {
-                let packed = base
-                    .as_ptr()
-                    .add(direct.young_starts_offset + index / STARTS_PER_BYTE);
-                let shift = (index % STARTS_PER_BYTE) * START_BITS;
-                packed.write(packed.read() | ((shape as u8) << shift));
-            }
-            base.as_ptr()
-                .add(direct.descriptor_offset)
-                .cast::<CanonicalDescriptor>()
-                .write(published);
-        }
+        // Capacity and both vacant starts are qualified before the first
+        // write. The initialized buffers keep their original allocations;
+        // publishing the live extent last makes both fields visible together.
+        core.young.words[descriptor.young_len] = ObjectStorageWord::execution(head);
+        core.young.words[descriptor.young_len + 1] = ObjectStorageWord::execution(tail);
+        core.young.set_start(
+            descriptor.young_len,
+            DirectStartMetadata::heap(DirectStartShape::Cons),
+        ).expect("the admitted cons start remains in the original buffer");
+        core.young.set_start(
+            descriptor.young_len + 1,
+            DirectStartMetadata::heap(DirectStartShape::Interior),
+        ).expect("the admitted cons tail remains in the original buffer");
+        core.descriptor = published;
         Some((result, published))
     }
 
@@ -12127,41 +12095,28 @@ impl RegionSetOwner {
     }
 
     fn graft_unread_descriptor_field(&mut self, index: usize, child: usize, copied: ExecutionWord) {
-        let source = LiveB5Source::open_region_set_detach(self)
-            .expect("completed Preserve append retains checked records");
-        let (_, plan, record) = source
-            .record_pointer(index)
-            .expect("prevalidated field retains its descriptor ordinal");
-        let kind = plan.kind;
-        drop(source);
-        // SAFETY: the original message scan validates this concrete child slot.
-        // Preserve append retains descriptor ordinals/kinds and duplicates their
-        // original child arrays. The sole stopped mutable owner excludes other
-        // borrows. Only a Copy execution word changes, never an Arc or user owner.
-        unsafe {
-            match kind {
-                DescriptorRecordKind::ResidentFlatMap => {
-                    let value = &mut *record.cast::<ResidentFlatMapDescriptor>().as_ptr();
-                    value.children.slots[child] = copied;
-                }
-                DescriptorRecordKind::ResidentNativeRecord => {
-                    let value = &mut *record.cast::<ResidentNativeRecordDescriptor>().as_ptr();
-                    value.children.slots[child] = copied;
-                }
-                DescriptorRecordKind::ResidentFun => {
-                    let value = &mut *record.cast::<ResidentFunDescriptor>().as_ptr();
-                    value.children.slots[child] = copied;
-                }
-                DescriptorRecordKind::ResidentMapOrigin => {
-                    (*record.cast::<ResidentMapOriginDescriptor>().as_ptr()).children[child] =
-                        copied;
-                }
-                DescriptorRecordKind::ResidentMatchContext => {
-                    assert_eq!(child, 0);
-                    (*record.cast::<ResidentMatchContextDescriptor>().as_ptr()).source = copied;
-                }
-                _ => unreachable!("only original resident execution fields are grafted"),
+        let core = self.core.as_mut()
+            .expect("completed Preserve append retains its original core");
+        let record = &mut core.cold.get_mut(index)
+            .expect("prevalidated field retains its descriptor ordinal").record;
+        match record.kind() {
+            DescriptorRecordKind::ResidentFlatMap => {
+                record.flat_map_mut().children.slots[child] = copied;
             }
+            DescriptorRecordKind::ResidentNativeRecord => {
+                record.native_record_mut().children.slots[child] = copied;
+            }
+            DescriptorRecordKind::ResidentFun => {
+                record.fun_mut().children.slots[child] = copied;
+            }
+            DescriptorRecordKind::ResidentMapOrigin => {
+                record.map_origin_mut().children[child] = copied;
+            }
+            DescriptorRecordKind::ResidentMatchContext => {
+                assert_eq!(child, 0);
+                record.match_context_mut().source = copied;
+            }
+            _ => unreachable!("only original resident execution fields are grafted"),
         }
     }
 
@@ -12171,33 +12126,14 @@ impl RegionSetOwner {
         index: usize,
         copied: ExecutionWord,
     ) {
-        let source = LiveB5Source::open_region_set_detach(self)
-            .expect("the completed append retains its checked owner");
-        let offset = match space {
-            DirectSpace::Young => source.direct.young_words_offset,
-            DirectSpace::Old => source.direct.old_words_offset,
+        let core = self.core.as_mut()
+            .expect("the completed append retains its original core");
+        let live_len = match space {
+            DirectSpace::Young => core.descriptor.young_len,
+            DirectSpace::Old => core.descriptor.old_len,
         };
-        let base = source.base;
-        assert!(
-            index
-                < match space {
-                    DirectSpace::Young => source.descriptor.young_len,
-                    DirectSpace::Old => source.descriptor.old_len,
-                }
-        );
-        drop(source);
-        // SAFETY: the original stopped message scan validates this execution
-        // field before append. Preserve append changes only the allocation base
-        // and vacant tail, never this field coordinate. The sole mutable owner
-        // excludes intervening collection or publication; ExecutionWord has no
-        // destructor. The complete caller roots are already rewritten.
-        unsafe {
-            base.as_ptr()
-                .add(offset)
-                .cast::<ObjectStorageWord>()
-                .add(index)
-                .write(ObjectStorageWord::execution(copied));
-        }
+        assert!(index < live_len);
+        core.direct_mut(space).words[index] = ObjectStorageWord::execution(copied);
     }
 
     fn reserve_selected_literal_origin_append(

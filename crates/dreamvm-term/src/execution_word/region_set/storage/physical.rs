@@ -342,11 +342,23 @@ impl RegionSetCore {
 impl RegionSetCore {
     pub(super) fn retire_records(&mut self) -> Option<B5RetirementIncident> {
         let mut first_incident = None;
-        // Remove custody before invoking a potentially hostile payload drop.
-        // An incident cannot cause a retry or prevent later slots retiring.
-        while let Some(slot) = self.cold.pop() {
-            let index = self.cold.len();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(slot)));
+        // Drain withdraws the initialized prefix before invoking payloads.
+        // Each next advances custody before a potentially hostile drop; an
+        // incident cannot cause a retry or prevent later slots retiring.
+        // Published resource drops report through this outer containment,
+        // rather than the preparation-only resource wrapper.
+        for (index, slot) in self.cold.drain(..).enumerate() {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match slot.record {
+                    ColdRecord::Resident(ResidentDescriptorInput::Resource(record)) => {
+                        drop(record.into_inner());
+                    }
+                    ColdRecord::Resident(ResidentDescriptorInput::MagicRef(record)) => {
+                        drop(record.into_inner());
+                    }
+                    record => drop(record),
+                }
+            }));
             if let Err(payload) = result {
                 first_incident.get_or_insert(B5RetirementIncident::Descriptor(index));
                 core::mem::forget(payload);
