@@ -194,7 +194,7 @@ pub use encode::{
 };
 pub use error::DecodeError;
 pub use float_literal::push_float_literal;
-pub use order::compare_terms;
+pub use order::{compare_terms, compare_terms_exact};
 pub use probe::probe;
 pub use term::{
     BigInt, BitBinary, EtfFloat, Export, InvalidBitCountError, NativeRecord, NewFun,

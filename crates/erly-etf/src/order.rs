@@ -153,6 +153,30 @@ pub fn compare_terms(a: &Term, b: &Term) -> Ordering {
     cmp(a, b, false)
 }
 
+/// Compare two [`Term`]s in OTP's exact-mode term order (map-key order).
+///
+/// This is identical to [`compare_terms`] except that integers and floats
+/// never compare equal: an integer always sorts before a float of equal
+/// numeric value (`1 < 1.0`), recursively through compound subterms. Map
+/// values inside nested maps still switch back to standard order, matching
+/// OTP `erts_cmp_compound(..., exact = 1)`.
+///
+/// # Examples
+///
+/// ```
+/// use core::cmp::Ordering;
+/// use erly_etf::{compare_terms, compare_terms_exact, EtfFloat, Term};
+///
+/// let one_i = Term::SmallInteger(1);
+/// let one_f = Term::Float(EtfFloat::try_from(1.0).unwrap());
+/// assert_eq!(compare_terms(&one_i, &one_f), Ordering::Equal);
+/// assert_eq!(compare_terms_exact(&one_i, &one_f), Ordering::Less);
+/// assert_eq!(compare_terms_exact(&one_f, &one_i), Ordering::Greater);
+/// ```
+pub fn compare_terms_exact(a: &Term, b: &Term) -> Ordering {
+    cmp(a, b, true)
+}
+
 /// Cross-type rank: ascending Erlang standard order. Terms of different
 /// rank order by rank; terms of equal rank fall to the within-type
 /// rules.

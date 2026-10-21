@@ -399,10 +399,12 @@ canonical helper set every crate is told to import.
 
 ### Term ordering
 
-- `compare_terms(&Term, &Term) -> core::cmp::Ordering` -- the canonical
-  Erlang standard term order (the order used by `erlang:'<'/2`,
-  `lists:sort/1`, and `ordered_set` ETS / Mnesia tables). This is the
-  workspace comparator: callers needing Erlang-order sorting
+- `compare_terms(&Term, &Term) -> core::cmp::Ordering` and
+  `compare_terms_exact(&Term, &Term) -> core::cmp::Ordering` -- the
+  canonical Erlang standard term order (the order used by `erlang:'<'/2`,
+  `lists:sort/1`, and `ordered_set` ETS / Mnesia tables) and its exact-mode
+  map-key counterpart (where an integer sorts before a float of equal value).
+  This is the workspace comparator: callers needing Erlang-order sorting
   (`erly-io-lib`'s `~k` map printing --- `~K`, the custom-ordering-fun
   form, is out of scope there and is not backed by this comparator;
   `erly-mnesia`'s `ordered_set` key order) call it rather than
