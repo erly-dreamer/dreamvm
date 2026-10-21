@@ -1233,6 +1233,11 @@ impl SelectedNativeContinuation for Continuation {
                         _ => false,
                     };
                 if !committed {
+                    // The original spare still owns this control's retirement
+                    // token. Terminal process cleanup marks it for the normal
+                    // post-lease Task drain; do not drop the caller here.
+                    let prepared = self.external.take().expect("preadmitted incident caller seat");
+                    scope.park_ready_native_caller(prepared.park(self));
                     return SelectedNativeScopedRunResult::new(
                         SelectedNativeOutcome::ProtocolFailure { displaced: None },
                         Some(continuation),
