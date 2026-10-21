@@ -12,47 +12,11 @@ use std::process::Command;
 
 use support::{dream_bin, otp_root, python3, tempdir, tool_bin, toolchain_path};
 
-const PROBE_SRC: &str = r#"-module(dream_prim_tty_init_probe).
--export([main/0]).
-
-wait_ack(Name, 0) -> erlang:error({ack_timeout, Name});
-wait_ack(Name, Left) ->
-    File = filename:join(os:getenv("TTY_ACK_DIR"), Name),
-    case file:read_file(File) of
-        {ok, <<"ok">>} -> ok;
-        _ -> timer:sleep(25), wait_ack(Name, Left - 1)
-    end.
-
-step(Name) ->
-    io:format("TTY_STEP=~s~n", [Name]),
-    wait_ack(Name, 200).
-
-main() ->
-    ok = prim_tty:load(),
-    %% The outer tuples and nested values must be ignored by tty_init's
-    %% `input` lookup even when the option map is no longer flat.
-    Ignored = maps:from_list([
-        {{I, #{nested => #{I => [I]}}}, #{payload => [I]}}
-        || I <- lists:seq(1, 256)]),
-    Base = Ignored#{input => disabled, output => cooked, ofd => stdout},
-    State0 = prim_tty:init(Base),
-    step("disabled"),
-    Raw = Base#{input := raw},
-    State1 = prim_tty:reinit(State0, Raw),
-    step("raw"),
-    State2 = prim_tty:reinit(State1, Raw),
-    true = State2 =:= State1,
-    step("raw_again"),
-    _State3 = prim_tty:reinit(State2, Raw#{input := cooked}),
-    step("cooked"),
-    halt(0).
-"#;
-
 // The child waits for an acknowledgement after each marker, so the driver
 // reads termios before the next reinit changes it. Both runs use the same PTY
 // driver and report only the flags affected by raw/cooked mode.
 const PTY_DRIVER: &str = r#"
-import os, pty, select, signal, sys, termios, time
+import errno, os, pty, select, signal, sys, termios, time
 
 ack_dir = sys.argv[1]
 command = sys.argv[2:]
@@ -83,7 +47,18 @@ try:
                 raise RuntimeError("missing %s; output=%r" % (name, buffer[-4096:]))
             ready, _, _ = select.select([fd], [], [], 0.1)
             if ready:
-                chunk = os.read(fd, 8192)
+                try:
+                    chunk = os.read(fd, 8192)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    done, status = os.waitpid(pid, os.WNOHANG)
+                    if done:
+                        pid = None
+                    raise RuntimeError(
+                        "child closed before %s; status=%s; output=%r"
+                        % (name, status if done else "running", buffer[-4096:])
+                    ) from error
                 if not chunk:
                     raise RuntimeError("child closed before %s" % name)
                 buffer += chunk
@@ -112,10 +87,23 @@ finally:
 "#;
 
 fn capture(py: &Path, driver: &Path, otp: &Path, module_dir: &Path, dream: bool) -> String {
-    let ack_dir = tempdir(if dream { "tty-dream-ack" } else { "tty-otp-ack" });
-    let binary = if dream { dream_bin() } else { tool_bin(otp, "erl") };
+    let ack_dir = tempdir(if dream {
+        "tty-dream-ack"
+    } else {
+        "tty-otp-ack"
+    });
+    let binary = if dream {
+        dream_bin()
+    } else {
+        tool_bin(otp, "erl")
+    };
     let mut command = Command::new("timeout");
-    command.arg("75").arg(py).arg(driver).arg(&*ack_dir).arg(binary);
+    command
+        .arg("75")
+        .arg(py)
+        .arg(driver)
+        .arg(&*ack_dir)
+        .arg(binary);
     if dream {
         command.arg("erl");
     }
@@ -148,11 +136,11 @@ fn public_prim_tty_init_and_reinit_match_otp_termios_modes() {
         return;
     };
     let dir = tempdir("prim-tty-init-diff");
-    support::erlc(
-        &tool_bin(&otp, "erlc"),
-        &dir,
-        &[("dream_prim_tty_init_probe", PROBE_SRC)],
-    );
+    std::fs::write(
+        dir.join("dream_prim_tty_init_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_prim_tty_init_probe"),
+    )
+    .expect("stage committed prim_tty bytecode");
     let driver = support::tempfile("prim-tty-init-driver", ".py", PTY_DRIVER);
     let expected = capture(&py, &driver, &otp, &dir, false);
     let actual = capture(&py, &driver, &otp, &dir, true);
