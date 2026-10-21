@@ -2416,9 +2416,10 @@ impl<'build> TermBuilder<'build> {
                 .checked_add(node.allocation_words()?)
                 .ok_or(RegionSetTermBuildRejection::Capacity)?;
             match node {
-                TermBuildNode::Tuple { fields } | TermBuildNode::TupleUpdate { fields, .. }
-                    if fields.is_empty() =>
-                {
+                TermBuildNode::Tuple { fields } if fields.is_empty() => {
+                    placements.push(TermBuildNodePlacement::EmptyTuple);
+                }
+                TermBuildNode::TupleUpdate { fields, .. } if fields.is_empty() => {
                     placements.push(TermBuildNodePlacement::EmptyTuple);
                 }
                 TermBuildNode::Cons { .. } => {
@@ -2568,11 +2569,8 @@ impl<'build> TermBuilder<'build> {
         }
         for node in &self.nodes {
             let (first, words) = match node {
-                TermBuildNode::Tuple { fields } | TermBuildNode::TupleUpdate { fields, .. }
-                    if fields.is_empty() =>
-                {
-                    continue;
-                }
+                TermBuildNode::Tuple { fields } if fields.is_empty() => continue,
+                TermBuildNode::TupleUpdate { fields, .. } if fields.is_empty() => continue,
                 TermBuildNode::Cons { .. } => (DirectStartShape::Cons, 2),
                 TermBuildNode::Tuple { fields } => (
                     DirectStartShape::Boxed,
