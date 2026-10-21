@@ -8,6 +8,12 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The [short-leaf policy experiment](runs/native-leaf-policy-2026-10-21.md)
+is rejected: current-ABI callee handoff costs 53.94 times the child CPU and
+34.10 times the instructions of the existing host scalar projection on the
+unchanged five-million-call target. Ordinary nomination and projection remain
+selected. This does not establish a machine-native link or close S4.
+
 The selected [qualified Binary value preflight](runs/point-binary-validation-2026-10-21.md)
 uses 22.5% to 91.6% less child CPU on the measured large-payload point-put and
 Hybrid detach/import commands. The small scalar point control costs 4.1% more
