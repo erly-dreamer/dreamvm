@@ -8,6 +8,12 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [printer root-order cut](runs/printer-root-order-2026-10-21.md)
+uses 5.190% less whole-CLI CPU on the deep-key command. The stable-output
+control costs +1.143% initially and +1.136% in independent confirmation; that
+small regression is accepted for the simpler canonical comparison boundary.
+No whole-runtime or memory-saving claim is made; map/list ordering remains open.
+
 The [bounded Hybrid schedule merge](runs/hybrid-schedule-merge-2026-10-21.md)
 is rejected against its frozen System/global optimized-libtest baseline.
 Every initial component command costs more CPU; separate confirmations retain

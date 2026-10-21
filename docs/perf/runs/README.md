@@ -22,6 +22,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Printer root-order cut accepted, 2026-10-21](printer-root-order-2026-10-21.md)
 - [Hybrid schedule merge rejected, 2026-10-21](hybrid-schedule-merge-2026-10-21.md)
 - [Retained ETF decode input rejected, 2026-10-21](retained-etf-decode-input-2026-10-21.md)
 
