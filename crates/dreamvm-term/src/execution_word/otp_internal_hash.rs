@@ -15,10 +15,10 @@ use crate::otp_hamt::{
     Entry as OtpHamtEntry, OtpHamtHashChild, OtpHamtHashNode, OtpHamtHashNodeTag,
 };
 
-use super::fragment_lifecycle::PersistentRoot;
 use super::fragment_lifecycle::{
     JoinedFragmentExternalIdentityNumericRef, JoinedFragmentExternalIdentitySemantic,
 };
+use super::persistent_map::PersistentRoot;
 use super::persistent_map_store::{
     ExactMapKeySemanticSource, PersistentMapRejection, SemanticBinary, SemanticCanonicalIdentity,
     SemanticLocalIdentity, SemanticObjectHeader, SemanticScalar, SemanticValue,

@@ -4195,10 +4195,10 @@ impl<'source> PreparedSemanticSource<'source> {
         })
     }
 
-    fn persistent_root_value<'borrow>(
-        &'borrow self,
-        root: &'borrow PersistentRoot,
-    ) -> Result<SemanticValue<'borrow, PreparedSemanticObject>, PersistentMapRejection> {
+    fn persistent_root_value(
+        &self,
+        root: &'source PersistentRoot,
+    ) -> Result<SemanticValue<'source, PreparedSemanticObject>, PersistentMapRejection> {
         match root.project()? {
             PersistentRootProjection::Inline(immediate) => Ok(immediate_value(immediate)),
             PersistentRootProjection::Fragment { resolved, .. } => {
@@ -4553,7 +4553,34 @@ impl<'source> ExactMapKeySemanticSource for PreparedSemanticSource<'source> {
         &'borrow self,
         root: &'borrow PersistentRoot,
     ) -> Result<SemanticValue<'borrow, Self::Object>, PersistentMapRejection> {
-        self.persistent_root_value(root)
+        match root.project()? {
+            PersistentRootProjection::Inline(immediate) => Ok(immediate_value(immediate)),
+            PersistentRootProjection::Fragment { resolved, .. } => {
+                let identity = root
+                    .fragment_storage_identity()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let owner = self
+                    .fragment_edge_indices
+                    .get(&identity)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                self.fragment_object_value(SemanticFragmentOwnerLocus(owner), resolved)
+            }
+            PersistentRootProjection::NestedMap => {
+                let edge = root
+                    .nested_store_edge()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let identity = edge.identity();
+                let store = self
+                    .nested_store_indices
+                    .get(&identity)
+                    .copied()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                self.require_available_store(store)?;
+                Ok(SemanticValue::Object(PreparedSemanticObject::Map(
+                    SemanticMapLocation::Store(store),
+                )))
+            }
+        }
     }
 }
 
