@@ -275,16 +275,16 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                         let process_reductions = scheduler
                             .test_with_resident(&caller, |process| process.reductions)
                             .expect("yielded process remains resident");
-                        let runtime_reductions = scheduler
+                        let runtime_now = scheduler
                             .env
                             .vm_registries
                             .runtime_metrics
-                            .reductions_total()
-                            - runtime_before;
+                            .reductions_total();
+                        let runtime_reductions = runtime_now - runtime_before;
                         assert_eq!(
                             runtime_reductions,
                             process_reductions - caller_reductions_before,
-                            "the caller and runtime fold the same new authored debit"
+                            "owner reached Waiting before baselines; caller initial={caller_reductions_before}, current={process_reductions}; runtime initial={runtime_before}, current={runtime_now}"
                         );
                         assert_eq!(
                             scheduler.kernel.gc_accounting.totals().0,
