@@ -1354,6 +1354,7 @@ dependencies = [
  "rustix",
  "serde",
  "sha2",
+ "signal-hook",
  "smallvec",
  "tempfile",
  "thiserror",

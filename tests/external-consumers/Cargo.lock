@@ -1146,6 +1146,7 @@ dependencies = [
  "rustc-hash",
  "rustix",
  "sha2",
+ "signal-hook",
  "smallvec",
  "thiserror",
  "tokio",

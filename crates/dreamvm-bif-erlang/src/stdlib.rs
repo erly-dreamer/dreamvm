@@ -9677,11 +9677,58 @@ pub fn arm_signal_watcher(sig_name: &str, vm: Arc<crate::vm_registries::VmRegist
 pub fn arm_signal_watcher(_sig_name: &str, _vm: Arc<crate::vm_registries::VmRegistries>) {}
 
 #[cfg(unix)]
+fn watchable_signal(name: &str) -> Option<(i32, tokio::signal::unix::SignalKind)> {
+    use signal_hook::consts::signal as sig;
+    use tokio::signal::unix::SignalKind;
+    let raw = match name {
+        "sighup" => sig::SIGHUP,
+        "sigquit" => sig::SIGQUIT,
+        "sigabrt" => sig::SIGABRT,
+        "sigalrm" => sig::SIGALRM,
+        "sigterm" => sig::SIGTERM,
+        "sigusr1" => sig::SIGUSR1,
+        "sigusr2" => sig::SIGUSR2,
+        "sigchld" => sig::SIGCHLD,
+        "sigtstp" => sig::SIGTSTP,
+        "sigcont" => sig::SIGCONT,
+        "sigwinch" => sig::SIGWINCH,
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        "siginfo" => sig::SIGINFO,
+        _ => return None,
+    };
+    Some((raw, SignalKind::from_raw(raw)))
+}
+
+#[cfg(unix)]
+struct HostSignalDefaultSlot {
+    armed_vms: usize,
+    emulate_default: Arc<std::sync::atomic::AtomicBool>,
+    registered: bool,
+}
+
+#[cfg(unix)]
+fn host_signal_default_slots()
+-> &'static std::sync::Mutex<std::collections::HashMap<i32, HostSignalDefaultSlot>> {
+    static SLOTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<i32, HostSignalDefaultSlot>>,
+    > = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(unix)]
 pub(crate) struct OsSignalWatchers {
     // Tokio's signal registry broadcasts each recorded event to every listener
     // registered for that signal (`tokio/src/signal/registry.rs`). Keeping one
     // stream per VM therefore gives host-level source, VM-level ownership.
     tasks: std::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
+    armed: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 #[cfg(unix)]
@@ -9689,6 +9736,7 @@ impl OsSignalWatchers {
     pub(crate) fn new() -> Self {
         Self {
             tasks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            armed: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -9697,10 +9745,8 @@ impl OsSignalWatchers {
     /// `handle` forwards the signal to `erl_signal_server`. `ignore` arms the
     /// same watcher with server delivery off, so the process owns the signal
     /// and drops it instead of letting the default action kill or stop the VM
-    /// (OTP installs `SIG_IGN`). `default` stops forwarding and disarms the
-    /// watcher when nothing else subscribed. Tokio never unregisters a libc
-    /// handler it installed, so a signal that was armed once cannot return to
-    /// its OS default action.
+    /// (OTP installs `SIG_IGN`). `default` stops forwarding and restores the
+    /// signal's OS default action when all VMs have disarmed it.
     fn set_handler(
         &self,
         inbox: &Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox>,
@@ -9710,19 +9756,45 @@ impl OsSignalWatchers {
         inbox.set_server_delivery(signal_name, handler == "handle");
         match handler {
             "handle" | "ignore" => self.arm(signal_name, Arc::clone(inbox)),
-            _ if !inbox.has_native_subscribers(signal_name) => self.disarm(signal_name),
+            "default" if !inbox.has_native_subscribers(signal_name) => {
+                self.restore_default(signal_name);
+            }
             _ => {}
         }
     }
 
-    fn disarm(&self, signal_name: &str) {
+    fn restore_default(&self, sig_name: &str) {
         if let Some(task) = self
             .tasks
             .lock()
             .expect("VM signal watcher map poisoned")
-            .remove(signal_name)
+            .remove(sig_name)
         {
             task.abort();
+        }
+        let was_armed = self
+            .armed
+            .lock()
+            .expect("VM signal watcher armed set poisoned")
+            .remove(sig_name);
+        if was_armed && let Some((raw_sig, _)) = watchable_signal(sig_name) {
+            let mut slots = host_signal_default_slots()
+                .lock()
+                .expect("host signal default slots poisoned");
+            if let Some(slot) = slots.get_mut(&raw_sig) {
+                slot.armed_vms = slot.armed_vms.saturating_sub(1);
+                if slot.armed_vms == 0 {
+                    if !slot.registered {
+                        let _ = signal_hook::flag::register_conditional_default(
+                            raw_sig,
+                            Arc::clone(&slot.emulate_default),
+                        );
+                        slot.registered = true;
+                    }
+                    slot.emulate_default
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
         }
     }
 }
@@ -9737,6 +9809,22 @@ impl Drop for OsSignalWatchers {
             .drain()
         {
             task.abort();
+        }
+        let armed = self
+            .armed
+            .get_mut()
+            .expect("VM signal watcher armed set poisoned");
+        if !armed.is_empty() {
+            let mut slots = host_signal_default_slots()
+                .lock()
+                .expect("host signal default slots poisoned");
+            for sig_name in armed.drain() {
+                if let Some((raw_sig, _)) = watchable_signal(&sig_name)
+                    && let Some(slot) = slots.get_mut(&raw_sig)
+                {
+                    slot.armed_vms = slot.armed_vms.saturating_sub(1);
+                }
+            }
         }
     }
 }
@@ -9754,7 +9842,7 @@ impl OsSignalWatchers {
 #[cfg(unix)]
 impl OsSignalWatchers {
     fn arm(&self, sig_name: &str, inbox: Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox>) {
-        use tokio::signal::unix::{SignalKind, signal};
+        use tokio::signal::unix::signal;
 
         // `os:set_signal/2` can run through a synchronous embedded driver as
         // well as through the scheduler wrapper. Guard the primitive that calls
@@ -9763,73 +9851,8 @@ impl OsSignalWatchers {
             return;
         }
 
-        // Signal number constants from POSIX (matches libc values on Linux/macOS).
-        // OTP source: `erts/emulator/sys/unix/sys.c::signalterm_to_signum`.
-        // tokio exposes named constructors for: alarm (SIGALRM), child (SIGCHLD),
-        // hangup (SIGHUP), quit (SIGQUIT), terminate (SIGTERM), user_defined1
-        // (SIGUSR1), user_defined2 (SIGUSR2), window_change (SIGWINCH).
-        // The remaining signals use from_raw with standard POSIX numbers.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const SIGABRT_NUM: i32 = 6;
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-        const SIGABRT_NUM: i32 = 6;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const SIGCONT_NUM: i32 = 18;
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-        const SIGCONT_NUM: i32 = 19;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const SIGTSTP_NUM: i32 = 20;
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-        const SIGTSTP_NUM: i32 = 18;
-        // Fallback: use Linux values for all other Unix targets.
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd"
-        )))]
-        const SIGABRT_NUM: i32 = 6;
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd"
-        )))]
-        const SIGCONT_NUM: i32 = 18;
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd"
-        )))]
-        const SIGTSTP_NUM: i32 = 20;
-
-        let kind = match sig_name {
-            "sighup" => SignalKind::hangup(),
-            "sigterm" => SignalKind::terminate(),
-            "sigusr1" => SignalKind::user_defined1(),
-            "sigusr2" => SignalKind::user_defined2(),
-            "sigwinch" => SignalKind::window_change(),
-            "sigcont" => SignalKind::from_raw(SIGCONT_NUM),
-            "sigchld" => SignalKind::child(),
-            "sigquit" => SignalKind::quit(),
-            "sigabrt" => SignalKind::from_raw(SIGABRT_NUM),
-            "sigalrm" => SignalKind::alarm(),
-            "sigtstp" => SignalKind::from_raw(SIGTSTP_NUM),
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "freebsd",
-                target_os = "openbsd",
-                target_os = "netbsd",
-                target_os = "dragonfly"
-            ))]
-            "siginfo" => SignalKind::from_raw(libc::SIGINFO),
-            // SIGSTOP cannot be caught; the kernel never invokes a handler.
-            _ => return,
+        let Some((raw_sig, kind)) = watchable_signal(sig_name) else {
+            return;
         };
 
         let mut tasks = self.tasks.lock().expect("VM signal watcher map poisoned");
@@ -9839,6 +9862,27 @@ impl OsSignalWatchers {
         let Ok(mut signal_stream) = signal(kind) else {
             return;
         };
+        {
+            let mut armed = self
+                .armed
+                .lock()
+                .expect("VM signal watcher armed set poisoned");
+            if armed.insert(sig_name.to_owned()) {
+                let mut slots = host_signal_default_slots()
+                    .lock()
+                    .expect("host signal default slots poisoned");
+                let slot = slots
+                    .entry(raw_sig)
+                    .or_insert_with(|| HostSignalDefaultSlot {
+                        armed_vms: 0,
+                        emulate_default: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        registered: false,
+                    });
+                slot.armed_vms += 1;
+                slot.emulate_default
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         let signal_name = sig_name.to_owned();
         let task_name = signal_name.clone();
         let task = tokio::spawn(async move {
@@ -9953,6 +9997,120 @@ mod os_signal_watcher_tests {
         let claim = inbox.claim_front(None).unwrap().unwrap();
         assert!(claim.current().is_none(), "ignored: nobody receives it");
         claim.commit();
+    }
+
+    #[test]
+    fn set_signal_default_restores_process_termination() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::process::ExitStatusExt;
+
+        if std::env::var("DREAMVM_TEST_SIGNAL_CHILD").as_deref() == Ok("default_usr1") {
+            let runtime = runtime();
+            let watchers = OsSignalWatchers::new();
+            let inbox = Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            ));
+            {
+                let _entered = runtime.enter();
+                watchers.set_handler(&inbox, "sigusr1", "handle");
+            }
+            watchers.set_handler(&inbox, "sigusr1", "default");
+
+            std::io::stdout()
+                .write_all(b"READY\n")
+                .expect("write READY");
+            std::io::stdout().flush().expect("flush READY");
+
+            std::thread::sleep(Duration::from_secs(10));
+            panic!("child1 survived SIGUSR1 after restoring default action");
+        }
+
+        if std::env::var("DREAMVM_TEST_SIGNAL_CHILD").as_deref() == Ok("rearm_usr1") {
+            let runtime = runtime();
+            let watchers = OsSignalWatchers::new();
+            let inbox = Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            ));
+            {
+                let _entered = runtime.enter();
+                watchers.set_handler(&inbox, "sigusr1", "handle");
+            }
+            watchers.set_handler(&inbox, "sigusr1", "default");
+            {
+                let _entered = runtime.enter();
+                watchers.set_handler(&inbox, "sigusr1", "handle");
+            }
+
+            std::io::stdout()
+                .write_all(b"READY\n")
+                .expect("write READY");
+            std::io::stdout().flush().expect("flush READY");
+
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                drive(&runtime);
+                if inbox.has_pending() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("timed out waiting for rearmed sigusr1");
+        }
+
+        let _serial = serialized();
+
+        let mut child1 = std::process::Command::new(std::env::current_exe().expect("current exe"))
+            .arg("--exact")
+            .arg("stdlib::os_signal_watcher_tests::set_signal_default_restores_process_termination")
+            .arg("--nocapture")
+            .env("DREAMVM_TEST_SIGNAL_CHILD", "default_usr1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn child1");
+
+        let stdout1 = child1.stdout.take().expect("child1 stdout");
+        let mut reader1 = std::io::BufReader::new(stdout1);
+        assert!(
+            (&mut reader1)
+                .lines()
+                .any(|line| line.expect("read line1").trim() == "READY"),
+            "child1 did not report READY"
+        );
+
+        let _ = std::process::Command::new("kill")
+            .args(["-USR1", &child1.id().to_string()])
+            .status();
+
+        let status1 = child1.wait().expect("wait child1");
+        assert_eq!(status1.signal(), Some(signal_hook::consts::signal::SIGUSR1));
+
+        let mut child2 = std::process::Command::new(std::env::current_exe().expect("current exe"))
+            .arg("--exact")
+            .arg("stdlib::os_signal_watcher_tests::set_signal_default_restores_process_termination")
+            .arg("--nocapture")
+            .env("DREAMVM_TEST_SIGNAL_CHILD", "rearm_usr1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn child2");
+
+        let stdout2 = child2.stdout.take().expect("child2 stdout");
+        let mut reader2 = std::io::BufReader::new(stdout2);
+        assert!(
+            (&mut reader2)
+                .lines()
+                .any(|line| line.expect("read line2").trim() == "READY"),
+            "child2 did not report READY"
+        );
+
+        let _ = std::process::Command::new("kill")
+            .args(["-USR1", &child2.id().to_string()])
+            .status();
+
+        let status2 = child2.wait().expect("wait child2");
+        assert!(
+            status2.success(),
+            "expected rearmed child2 to exit 0, got {status2:?}"
+        );
     }
 }
 
