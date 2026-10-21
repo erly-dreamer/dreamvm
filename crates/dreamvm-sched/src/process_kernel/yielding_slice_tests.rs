@@ -234,7 +234,6 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                     &[],
                 )
                 .unwrap();
-            let probe_module = Arc::clone(&module);
             // Match the pinned OTP oracle's presized spawn. Importing the
             // resident candidate otherwise triggers a public GC charge that
             // is unrelated to ETS member's authored receipt.
@@ -279,8 +278,19 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                         _ => "other scheduler event",
                     };
                     eprintln!(
-                        "runtime debit {} -> {} at {source}: {step:?}; owner={owner:?}, caller={caller:?}",
+                        "runtime debit {} -> {} at {source}: {step:?}; owner={owner:?}, caller={caller:?}, caller_task={:?}",
                         before_step, after_step,
+                        scheduler.kernel.with_beam_task(&caller, |task| (
+                            task.interp.ip,
+                            task.interp.fcalls,
+                            task.interp.current_dispatch_activated_module().map(|owner| {
+                                let module = owner.module();
+                                (
+                                    owner.atom(module.name).map(|atom| atom.atom().as_str().to_owned()),
+                                    format!("{:?}", module.instructions.get(task.interp.ip)),
+                                )
+                            }),
+                        )),
                     );
                 }
                 match step {
@@ -289,8 +299,11 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                             .kernel
                             .with_beam_task(&caller, |task| {
                                 use dreamvm_ir::Instruction;
-                                let instruction =
-                                    probe_module.module().instructions.get(task.interp.ip);
+                                let Some(owner) = task.interp.current_dispatch_activated_module()
+                                else {
+                                    return false;
+                                };
+                                let instruction = owner.module().instructions.get(task.interp.ip);
                                 let dest = match instruction {
                                     Some(
                                         Instruction::CallExt { dest, .. }
@@ -298,14 +311,12 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                                     ) => dest,
                                     _ => return false,
                                 };
-                                probe_module
-                                    .module()
+                                owner
                                     .atom(dest.module)
-                                    .is_some_and(|atom| atom.as_str() == "ets")
-                                    && probe_module
-                                        .module()
+                                    .is_some_and(|atom| atom.atom().as_str() == "ets")
+                                    && owner
                                         .atom(dest.function)
-                                        .is_some_and(|atom| atom.as_str() == "member")
+                                        .is_some_and(|atom| atom.atom().as_str() == "member")
                             })
                             .unwrap_or(false);
                         yielded_member += usize::from(at_member);
@@ -349,10 +360,6 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                 scheduler.kernel.gc_accounting.totals().0,
                 collections_before
             );
-            assert!(
-                yielded_member > 0,
-                "the measured ETS member call must resume semantic work"
-            );
             let Term::Tuple(ref receipts) = result else {
                 panic!("ETS fixture returned {result:?}");
             };
@@ -365,6 +372,10 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                     Term::SmallInteger(1),
                 ],
                 "pinned OTP 29.0.5 reports {{2, 2, 1}}; DREAM returned {result:?}"
+            );
+            assert!(
+                yielded_member > 0,
+                "the measured ETS member call must resume semantic work"
             );
         })
         .unwrap()
