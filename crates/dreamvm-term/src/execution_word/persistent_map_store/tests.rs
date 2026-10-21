@@ -4078,6 +4078,23 @@ fn nested_workspace_latch_and_peak_accounting_are_exact() {
 }
 
 #[test]
+fn copied_hamt_words_accepts_original_nested_map_key() {
+    let domains = TestDomains::new();
+    let inner_pairs = (0_i64..33).map(|i| (small(i), small(i + 100))).collect();
+    let nested_key = PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), inner_pairs)
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+    let mut outer_pairs = (0_i64..32)
+        .map(|i| (small(i), small(i + 200)))
+        .collect::<Vec<_>>();
+    outer_pairs.push((nested_key, small(999)));
+    let outer =
+        PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), outer_pairs).unwrap();
+    assert!(outer.flat_copy_hamt_words(std::iter::empty()).unwrap() > 0);
+}
+
+#[test]
 fn semantic_workspace_limit_precedes_reserve_and_returns_exact_bulk_source() {
     let domains = TestDomains::new();
 
