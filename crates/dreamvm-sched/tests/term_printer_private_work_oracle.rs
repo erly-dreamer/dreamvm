@@ -21,9 +21,61 @@ fn run_dream(function: &str) -> Term {
         .unwrap_or_else(|failure| panic!("{function}/0 failed: {failure:?}"))
 }
 
+fn receipt_rows(result: &Term) -> Vec<Term> {
+    let Term::List { elements, tail } = result else {
+        panic!("printer receipt fixture returned {result:?}");
+    };
+    assert_eq!(**tail, Term::Nil);
+    elements
+        .iter()
+        .map(|row| {
+            let Term::Tuple(fields) = row else {
+                panic!("printer receipt row is not a tuple: {row:?}");
+            };
+            let [label, Term::Tuple(receipt)] = fields.as_slice() else {
+                panic!("printer receipt row has unexpected shape: {row:?}");
+            };
+            let [reductions, no_gc, _summary] = receipt.as_slice() else {
+                panic!("printer receipt has unexpected shape: {row:?}");
+            };
+            Term::Tuple(vec![label.clone(), reductions.clone(), no_gc.clone()])
+        })
+        .collect()
+}
+
+fn pinned_oracle() -> Term {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let eval = format!(
+        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
+         Rows=[{{Label,R,G}} || {{Label,{{R,G,_}}}} <- {FIXTURE}:oracle()], \
+         {{SortR,SortG,_}}={FIXTURE}:sort_worker_receipt(), \
+         Result={{Rows,{FIXTURE}:printer_strings(),{{SortR,SortG}}}}, \
+         ok=file:write_file(\"/dev/stdout\",term_to_binary(Result)), halt().",
+        fixture.display(),
+    );
+    let output = Command::new(otp.executable("erl").expect("pinned erl"))
+        .args(["+S", "1:1", "+SDcpu", "1:1", "+SDio", "1", "-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned printer oracle");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    erly_etf::decode_with_prefix(&output.stdout).expect("pinned OTP emits printer oracle terms")
+}
+
 #[test]
 fn real_printer_receipts_match_pinned_otp_without_gc() {
     let result = run_dream("oracle");
+    let reference = pinned_oracle();
+    let Term::Tuple(reference_parts) = &reference else {
+        panic!("pinned printer oracle returned {reference:?}");
+    };
+    assert_eq!(reference_parts.len(), 3);
+    assert_eq!(receipt_rows(&result), reference_parts[0]);
     let Term::List { elements, tail } = &result else {
         panic!("printer receipt fixture returned {result:?}");
     };
@@ -59,29 +111,26 @@ fn real_printer_receipts_match_pinned_otp_without_gc() {
     for summary in &summaries[4..] {
         assert_eq!(**summary, Term::Tuple(vec![atom("ok"), atom("true")]));
     }
+    let sort_result = run_dream("sort_worker_receipt");
+    let Term::Tuple(sort_receipt) = sort_result else {
+        panic!("printer sort receipt returned {sort_result:?}");
+    };
+    assert_eq!(sort_receipt.len(), 3);
+    assert_eq!(
+        Term::Tuple(sort_receipt[..2].to_vec()),
+        reference_parts[2],
+        "retained sort keeps the exact pinned public receipt"
+    );
+    assert_eq!(sort_receipt[0], Term::SmallInteger(1));
+    assert_eq!(sort_receipt[1], atom("true"));
 }
 
 #[test]
 fn real_printer_returns_complete_pinned_otp_byte_charlists() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
-    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
-    let eval = format!(
-        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
-         Result={FIXTURE}:printer_strings(), \
-         ok=file:write_file(\"/dev/stdout\",term_to_binary(Result)), halt().",
-        fixture.display(),
-    );
-    let output = Command::new(otp.executable("erl").expect("pinned erl"))
-        .args(["+S", "1:1", "+SDcpu", "1:1", "+SDio", "1", "-noshell", "-eval"])
-        .arg(eval)
-        .output()
-        .expect("run pinned printer output oracle");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let expected = erly_etf::decode_with_prefix(&output.stdout)
-        .expect("pinned OTP emits the complete byte charlists");
-    assert_eq!(run_dream("printer_strings"), expected);
+    let reference = pinned_oracle();
+    let Term::Tuple(parts) = reference else {
+        panic!("pinned printer oracle returned {reference:?}");
+    };
+    assert_eq!(parts.len(), 3);
+    assert_eq!(run_dream("printer_strings"), parts[1]);
 }

@@ -1,7 +1,8 @@
 %% Exact public-reduction oracle for ERTS diagnostic printing.
 %% All measured calls use the same compiled indirect apply in probe/3.
 -module(term_printer_private_work).
--export([oracle/0, printer_strings/0, sort_receipt/0, probe/3]).
+-export([oracle/0, printer_strings/0, sort_receipt/0,
+         sort_worker_receipt/0, probe/3]).
 
 oracle() ->
     Shallow = printer_map(1),
@@ -26,11 +27,18 @@ printer_strings() ->
 %% Two associations fit one snapshot slice. The 4096-level common key prefix
 %% forces a retained exact-order comparison; precision keeps the result short.
 sort_receipt() ->
+    probe(erts_internal, term_to_string, sort_args()).
+
+sort_worker_receipt() ->
+    {sort, Receipt} = worker(sort, erts_internal, term_to_string,
+                             sort_args()),
+    Receipt.
+
+sort_args() ->
     Hybrid = hybrid(),
     Left = deep_key(4096, {Hybrid, alpha}),
     Right = deep_key(4096, {Hybrid, beta}),
-    probe(erts_internal, term_to_string,
-          [#{Left => left, Right => right}, 2]).
+    [#{Left => left, Right => right}, 2].
 
 worker(Label, Module, Function, Args) ->
     Parent = self(),
