@@ -433,6 +433,7 @@ impl PreparedSocketOutputClear {
                 .expect("one admitted replacement output cohort"),
         );
         history.output_busy = false;
+        history.status_busy = false;
         // Every synchronous ordinary syscall holds this same history loan.
         old.revoked
             .store(true, std::sync::atomic::Ordering::Release);
@@ -707,6 +708,7 @@ impl PendingSocketSend {
                 ClassicSendReply::Timeout
             } else {
                 history.output_busy = true;
+                history.status_busy = true;
                 ClassicSendReply::LowWatermark
             }
         } else {
@@ -816,6 +818,7 @@ impl PendingSocketSend {
             })
         {
             history.output_busy = false;
+            history.status_busy = false;
             Some(Arc::clone(&self.cohort))
         } else {
             None
@@ -1800,6 +1803,7 @@ pub(crate) fn prepare_send_timeout(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     history.output_busy = false;
+    history.status_busy = false;
     let reply = inner
         .tcp_callback
         .take_caller()

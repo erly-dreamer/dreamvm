@@ -1025,4 +1025,94 @@ mod tests {
         assert_eq!(reply_closed, Some(b"\0einval".to_vec()));
         assert!(canonical2.prepare_control_query(0x03f1_a310, &[]).is_err());
     }
+
+    #[test]
+    fn getstatus_connected_tcp_busy_status_bit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let _identity = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let owner = domain.mint_pid(1, 0).unwrap();
+        let port = domain.mint_port(1).unwrap();
+        let route = Arc::new(crate::ClassicTcpRouteRegistry::new());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(address).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nonblocking(true).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let client_tokio = tokio::net::TcpStream::from_std(client).unwrap();
+        let source = dreamvm_resources::port_profile::PortActivitySource::new(
+            port.clone(),
+            dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+                tokio::sync::Notify::new(),
+            )),
+        );
+        let state = SocketState::new(
+            AcceptedStream::Tcp(client_tokio),
+            Some(owner),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap()
+        .with_classic_activity(source);
+        let resource = Resource::new_unregistered(state);
+        let canonical = ClassicPortResource::from_resource_ref(
+            &resource.as_resource_ref(),
+            crate::ClassicBirthRegistry::Tcp(Arc::clone(&route)),
+            port,
+            domain.clone(),
+            Arc::new(LiveIndexInput),
+            Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
+            Arc::new(dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain)),
+        )
+        .unwrap();
+
+        // 1. Initially not busy: Connected role gives status 1 | 4 = 5
+        let reply = query(
+            &canonical,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply, Some(vec![1, 0, 0, 0, 5]));
+
+        // 2. Set status_busy to true: status includes 0x0080 -> status 1 | 4 | 128 = 133
+        resource
+            .with_value(|state| {
+                state.inner().stats.history.lock().unwrap().status_busy = true;
+            })
+            .unwrap();
+
+        assert_eq!(canonical.control_descriptor_status(), Some(133));
+        let reply_busy = query(
+            &canonical,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply_busy, Some(vec![1, 0, 0, 0, 133]));
+
+        // 3. Clear status_busy back to false
+        resource
+            .with_value(|state| {
+                state.inner().stats.history.lock().unwrap().status_busy = false;
+            })
+            .unwrap();
+
+        assert_eq!(canonical.control_descriptor_status(), Some(5));
+        let reply_unbusy = query(
+            &canonical,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply_unbusy, Some(vec![1, 0, 0, 0, 5]));
+    }
 }

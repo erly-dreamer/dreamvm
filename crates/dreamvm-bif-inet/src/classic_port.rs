@@ -1081,14 +1081,26 @@ impl ClassicPortResource {
                     {
                         0
                     } else {
-                        match *state.inner().role.lock().expect("TCP role mutex poisoned") {
-                            crate::resource::TcpRole::Open => 1,
-                            crate::resource::TcpRole::Listening => 1 | 8,
-                            crate::resource::TcpRole::Accepting => 1 | 8 | 32,
-                            crate::resource::TcpRole::MultiAccepting => 1 | 8 | 32 | 256,
-                            crate::resource::TcpRole::Connecting => 1 | 16,
-                            crate::resource::TcpRole::Connected => 1 | 4,
+                        let mut status =
+                            match *state.inner().role.lock().expect("TCP role mutex poisoned") {
+                                crate::resource::TcpRole::Open => 1,
+                                crate::resource::TcpRole::Listening => 1 | 8,
+                                crate::resource::TcpRole::Accepting => 1 | 8 | 32,
+                                crate::resource::TcpRole::MultiAccepting => 1 | 8 | 32 | 256,
+                                crate::resource::TcpRole::Connecting => 1 | 16,
+                                crate::resource::TcpRole::Connected => 1 | 4,
+                            };
+                        if state
+                            .inner()
+                            .stats
+                            .history
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .status_busy
+                        {
+                            status |= 0x0080;
                         }
+                        status
                     }
                 })
                 .ok(),

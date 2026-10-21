@@ -424,6 +424,7 @@ mod tests {
         busy.admit_caller(&mut Some(caller_notice(&registry, owner, port.clone(), 2)));
         busy.publish_callback_effects();
         assert!(registry.drain().is_empty());
+        assert!(inner.stats.history.lock().unwrap().status_busy);
         // init_caller replaces the reply independently of the payload whose
         // busy transition installed the timer. The overwritten ref stays pending.
         drop(inner.tcp_callback.replace_caller(Some(caller_notice(
@@ -447,6 +448,7 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].owner, current);
         assert!(!inner.stats.history.lock().unwrap().output_busy);
+        assert!(!inner.stats.history.lock().unwrap().status_busy);
         assert_eq!(inner.stats.pending_output_bytes(), 6);
         assert_eq!(inner.tcp_callback.alarm_deadline(), Some(later));
         let Some(crate::ClassicTcpTimeout::Request(key)) = inner.tcp_callback.pop_multi() else {

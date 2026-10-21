@@ -1646,10 +1646,12 @@ claims that the behavior is permanently out of scope.
     either and no correctness divergence. Faithful application against a Tokio
     stream has no clean equivalent (sub-follow-on, low value).
   - `high_watermark` / `low_watermark`: the values round-trip through
-    `getopts` and are inherited by accepted sockets exactly as OTP reports
-    them, but nothing consumes them. Honouring them means modelling the
-    driver's busy-port send-queue backpressure, which DREAM does not have
-    (sub-follow-on, design-gated).
+    `getopts`, are inherited by accepted sockets, and drive classic busy-port
+    send-queue backpressure. When pending send bytes reach `high_watermark`,
+    the driver enters busy state, setting `INET_F_BUSY` (`0x0080`) in
+    `prim_inet:getstatus/1` and delaying subsequent synchronous writes until
+    drained back to `low_watermark`. Birth-option and `setopts` watermarks are
+    clamped to maintain `low_watermark <= high_watermark`.
   Every other classic `setopts` name round-trips through `getopts`, including
   the driver-local `low_msgq_watermark`, `high_msgq_watermark`, `read_packets`,
   `read_ahead`, `user_timeout`, `debug`, and `nopush`.

@@ -1723,13 +1723,25 @@ fn selected_tcp_listen_option(
                 };
             }
             "packet_size" => config.soft.packet_size = selected_tcp_u32(value)?,
-            "high_watermark" => config.soft.high_watermark = selected_tcp_u32(value)?,
-            "low_watermark" => config.soft.low_watermark = selected_tcp_u32(value)?,
+            "high_watermark" => {
+                let n = selected_tcp_u32(value)?;
+                config.soft.low_watermark = config.soft.low_watermark.min(n);
+                config.soft.high_watermark = n;
+            }
+            "low_watermark" => {
+                let n = selected_tcp_u32(value)?;
+                config.soft.high_watermark = config.soft.high_watermark.max(n);
+                config.soft.low_watermark = n;
+            }
             "high_msgq_watermark" => {
-                config.soft.high_msgq_watermark = selected_tcp_u32(value)? as usize
+                let n = selected_tcp_u32(value)? as usize;
+                config.soft.low_msgq_watermark = config.soft.low_msgq_watermark.min(n);
+                config.soft.high_msgq_watermark = n;
             }
             "low_msgq_watermark" => {
-                config.soft.low_msgq_watermark = selected_tcp_u32(value)? as usize
+                let n = selected_tcp_u32(value)? as usize;
+                config.soft.high_msgq_watermark = config.soft.high_msgq_watermark.max(n);
+                config.soft.low_msgq_watermark = n;
             }
             "buffer" => {
                 config.soft.buffer =
