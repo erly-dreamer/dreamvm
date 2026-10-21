@@ -31,30 +31,6 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#rust-boundary-evidence).
 
-### Deferred-message root enumeration allocations
-
-High-priority performance follow-up: `DeferredMessageBuilder::execution_word_roots_mut`
-in `dreamvm-error` requires a boxed iterator. Socket list and framed builders
-in `dreamvm-resources/src/socket_delivery.rs` box one root reference, SCTP
-boxes four, and `http_delivery.rs` boxes its built/current chain.
-`dreamvm-process/src/process.rs::visit_execution_roots_mut` immediately consumes
-and drops each iterator while recording `DeferredMessage` roots. Prepared
-message slices in `dreamvm-sched/src/root_inventory.rs` admit the complete
-inventory again, so every visit pays one allocation/free per live root-bearing
-builder. Rootless empty iterators are zero-sized and do not incur this cost.
-
-Replace the protocol with an object-safe lifetime-generic callback:
-`fn visit_execution_word_roots_mut<'roots>(&'roots mut self, visit: &mut dyn FnMut(&'roots mut ExecutionWord))`.
-Cut all implementations and the process consumer over together, preserving root
-order, lifetimes, classifications and census checks. Update the error scope's
-protocol description. This is a coordinated runtime-root API change requiring
-process, resource and scheduler qualification, rather than a local iterator
-edit. Prove exact roots through yielding, collection and resident movement;
-exercise real socket list, framed, HTTP and SCTP delivery paths with pinned-OTP
-oracles. Confirm temporary allocation removal with populated builders and
-multiple queued messages; any nontrivial performance trade needs matched
-release A/A and interleaved A/B evidence.
-
 ### xtask and test-support consolidation
 
 Verified duplication that survives the shared `workspace_root`, `toml_escape`,
@@ -64,38 +40,6 @@ Verified duplication that survives the shared `workspace_root`, `toml_escape`,
   `compare_terms_exact(a, b)` (a free function beside `compare_terms`, no
   `Ord` impl) from erly-etf in an erly worktree, then delete the harness copy
   and let `canonical_etf_map` sort and dedup with it.
-
-### Completion wrapper and filesystem retry allocation candidates
-
-Two verified low-priority costs remain in `dreamvm-error`; neither candidate
-has been measured against the current code. Their changes add branching or
-retry state and require a separate measurement slice before adoption.
-
-- `resume::with_reductions` always allocates `ChargedRecipe`, including zero
-  charges. `dreamvm-sched/src/code_service.rs` supplies zero for native-info
-  replies even though `runtime_native_info.rs::resume_selected_native_info_lens`
-  already carries their metadata charge. Return the original recipe for zero;
-  keep nonzero charging before refusal or unwind. Check zero, nonzero and
-  saturating mixed charges, with native-info and module-load controls.
-- `ResumeContext::return_loader_file_error_request` and
-  `return_prim_file_list_dir_request` allocate a new retry box on every refusal.
-  `LoaderFileRetryRecipe` and `PrimFileListDirRetryRecipe` then call the same
-  helper and discard their prior box. File-trap producers have already finished
-  the host operation; process-kernel preparation/allocation refusals return the
-  intact request. Retain the original retry box after its first allocation,
-  using an `Option<Request>` taken for an attempt and restored on retry. Factor
-  terminal-latch handling so first-attempt success still needs no retry box.
-  Prove repeated-refusal identity, exact request retirement, no replay of host
-  effects, and unchanged committed/final-failure latch behavior.
-
-For each candidate, freeze a crate-owned harness and source before measurement.
-Count requested allocations and bytes, then run pinned release A/A and at least
-seven interleaved A/B repetitions reporting median instructions, cycles and CPU
-time. Compare both the targeted path and its ordinary control: zero/nonzero
-completions, and initial success/single/repeated file-terminal refusal. Adopt
-only a faster or equal and clearer result; retain measured rejection evidence
-in the owning performance ledger otherwise. These are untested candidates,
-not rejected optimizations or measured throughput claims.
 
 ### Term preparation scaling and ownership cleanup
 
@@ -190,63 +134,30 @@ duplicate-helper cleanup:
 
 `dreamvm-messaging` `Dest` (`DestTransfer` plus `DestCohortForward`,
 `DestCohortTransfer`, `DestCohortInverse` in `dest.rs`) repeats the
-`SelectedEncodeRecipeCohort*` ceremony in `dreamvm-nif/src/selected.rs`
+`EncodeRecipeCohort*` ceremony in `dreamvm-nif/src/encode.rs`
 method for method: `prepare` via `try_reserve_exact(original.capacity())`,
 `withdraw` with the empty-and-capacity assert pair, and `prepare_restore` /
 `restore` refilling the original allocation. `dreamvm-term` hand-copies the
 same ceremony across further type pairs. Proposed shape: one small
 `InertTransfer` trait (an associated `Transfer` type with `into_transfer` /
 `restore`) and one generic cohort in `dreamvm-nif`, implemented by `Dest` and
-`SelectedEncodeRecipe`, so `DestTransfer` collapses into the trait impl. This
+`EncodeRecipe`, so `DestTransfer` collapses into the trait impl. This
 is a cross-crate seam change, so land it with the `dreamvm-term` copies as one
 coherent chunk and check cohort allocation behavior is unchanged.
 
-### dreamvm-resources structural follow-ups
-
-Verified leftovers from the `dreamvm-resources` structure audit; each is a
-bounded change that was not worth bundling with the dead-code deletions.
-
-- **Re-anchor `tests/loom_current_routing_wake.rs` to `ArrivalIngress`.** The
-  model still mirrors the retired `InboxProducer` queue-and-close-bit shape, not
-  the accepted/observed frontier, seal, and wake states that
-  `dreamvm-process::inbox::ArrivalIngress` owns. `dreamvm-process` already
-  builds a loom target (`tests/loom_pid_route_epoch.rs`), so the real type may
-  be modelable in place; decide that before extending the mirror.
-- **One sequence-trace token.** `OwnedSeqTraceToken` and
-  `SelectedEtfSeqTraceToken` share eight scalar fields and a ten-argument
-  constructor and destructor. A single token generic over its label removes one
-  pair but renames about ninety consumer references across process, sched and
-  interp, so land it as its own coordinated change.
-
 ### Concretize the interpreter on `LatencyPolicy`
 
-`SchedulingPolicy` (`dreamvm-bif-traits`) has one implementor, `LatencyPolicy`
-in `dreamvm-interp`, yet `P: SchedulingPolicy` is threaded through
-`ProcessImpl<P>` and `Dispatcher<.., P>`: about 125 type-parameter sites in
-`dreamvm-interp/src/lib.rs` (counted before it was split into modules), roughly 100 more across 15 further files in
+`LatencyPolicy` in `dreamvm-interp` is the sole scheduling policy, yet `P` is
+threaded through `ProcessImpl<P>` and `Dispatcher<.., P>`: about 125
+type-parameter sites in `dreamvm-interp/src/lib.rs` (counted before it was split into modules), roughly 100 more across 15 further files in
 `dreamvm-interp`, `dreamvm-sched`, `dreamvm-jit-cranelift`, and `dreamvm-cli`.
 Monomorphisation makes the parameter zero-cost, so the case is readability
-only. Shape: delete the trait, move the two consts onto `LatencyPolicy` (or
-plain constants), and drop the parameter in one mechanical change. Land it
-between `lib.rs` and `process_kernel.rs` decompositions or while those files
-are quiet, because the churn touches hot dispatch signatures; mark the commit
-perf-relevant and confirm with an instructions:u A/B. Reintroduce a
-parameterised policy in the change that adds a second pool.
-
-### Drop the unobservable reply `Vec` from `RustProcess::handle_message_owned`
-
-`RustProcess::handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm>`
-promises "independently owned replies", but `DriveRustProcess::drive` discards
-the value (`_replies` in `dreamvm-rust-process/src/host.rs`) and `DriveOutcome`
-carries none. Every implementor in the workspace returns an empty `Vec`; replies
-travel through the scheduler-owned host-effect channel. Change the trait method
-to return `()`, delete the reply slot from `drive_selected_with_residents`'s
-tuple, and update the ~70 implementors (host-runtime hosts, `dreamvm-test`,
-`dreamvm-node*` and `dreamvm-acceptance` test hosts, and the many
-`dreamvm-sched` test and in-source fixtures), the crate rustdoc examples, and
-`docs/crates/dreamvm-rust-process.md`. Mechanical but touches the public SDK
-trait and most crates in one change, so land it as one commit with no other
-lane editing `dreamvm-sched` tests at the same time.
+only. Shape: move the two consts onto `LatencyPolicy` (or plain constants), and
+drop the parameter in one mechanical change. Land it between `lib.rs` and
+`process_kernel.rs` decompositions or while those files are quiet, because the
+churn touches hot dispatch signatures; mark the commit perf-relevant and confirm
+with an instructions:u A/B. Reintroduce a parameterised policy in the change
+that adds a second pool.
 
 ### Consolidate `dreamvm-acceptance` test scaffolding
 
@@ -284,29 +195,6 @@ behaviour-preservation, so none was done blind:
   closures beside `percentile_fn`. One report schema and one renderer.
 - `ws_load::build_client_config` rebuilds the rustls config per call while the
   harness caches it in `https_client_config`; share one cached builder.
-
-### Rename the "Rustler" vocabulary on the NIF call document
-
-`NifLoadTermDocument`, `NifCallTermDocument`, and their `NifLoad*` companions in
-`dreamvm-bif-traits/src/nif_load_term.rs` are named and documented after Rustler
-module-load callbacks, but their producers and consumers span `dreamvm-nif`,
-the scheduler's tracer-event documents, BIF-side ETF encoding, and the
-interpreter. Rename to the domain name (selected NIF call semantic document)
-across those crates in one mechanical change.
-
-### Drop the "Selected" prefix from the `dreamvm-nif` public API
-
-`dreamvm-nif/src/selected.rs` names its ordinary public API after the authority
-selection that produced it (`SelectedEncodeRecipe`, `SelectedEncodeSource`,
-`SelectedDecodeProgress`, the `Selected*DecodeState` family, the
-`SelectedSemanticTermDocument*` session types, and the `SelectedTermDocument`
-and `SelectedNode*` re-exports), and the file is named the same way. Rename to
-the plain domain names, re-export the `dreamvm-bif-traits` document types under
-their own names, and split the file by content (encode, decode, semantic
-document). The names cross into `dreamvm-host-runtime`, `dreamvm-messaging`,
-`dreamvm-fiber`, `dreamvm-native`, and the derive crate's generated code, so land
-it as one workspace-wide mechanical change together with the NIF call-document
-vocabulary rename above.
 
 ### Re-record the two corpus throughput benchmarks on an idle host
 
@@ -713,36 +601,14 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   `erts/emulator/sys/unix/sys.c` with a probe that `kill`s the VM after
   `handle` then `default`.
 
-- **`dreamvm-cli` flag-source and AOT-leg consolidation.**
-  (a) The effective flag source (`vm.args` plus inline `erl_flags`) is re-read
-  and re-parsed at eleven `daemon_cmd/` sites (`read_vm_args` then
-  `erl_flags_to_vm_args`). They are not interchangeable: eight propagate a read
-  failure (`resolve_config` epmd args, `effective_otp_logger_level`,
-  `projected_vm_args`, `collect_daemon_env_tuples`, `configure_code_path`,
-  `has_erl_remsh_arg`, `configure_init_args`, `collect_shim_entries`) while three
-  swallow it with `if let Ok` (`collect_vm_args_flags`,
-  `daemon_sys_config_sources`, `apply_cgroup_advisory_defaults`), and
-  `projected_vm_args` also validates `-mode` per source. Compute one
-  `EffectiveFlags { vm_args, inline }` in `run_inner`/`run_node`, thread it where
-  `args` and `effective_vm_args` travel today, and drop `inline_runtime_vm_flags`,
-  but first decide whether the three tolerant sites keep ignoring an unreadable
-  file (the strict sites normally fail first, so the tolerance may be dead) and
-  pin that with a test; otherwise the unification changes error behaviour.
-  (b) Two `-args_file` readers (`expand_erlexec_args_file`, token level with a
-  128-file depth cap, erlexec quoting, and `-extra` / `--` partitioning, and
-  `read_vm_args_recursive`, parsed `VmArgs` with no depth cap) carry independent
-  cycle and splice rules. They answer different questions (the launcher argv
-  rewrite versus the flag model), so a shared reader has to own tokenizing, cycle
-  and depth policy and let each caller convert; the two tokenizers differ today,
-  so pin the shared behaviour with a differential against `erlexec.c` first.
-  (c) `build_cmd.rs` still carries the static-artifact provenance and link-plan
-  encoders (`encode_static_artifact_provenance`, `linked_static_artifacts`,
-  `encode_static_artifact_link_plan`, `read_static_beam_entry`, their types and
-  magic constants) behind a call that always passes an empty application list.
-  Shrink `materialize_static_application_artifacts` to the empty catalog
-  production consumes and delete the rest with its unit tests, after confirming
-  what the generated `build.rs` and link probe read from `provenance.bin` and
-  `link-plan.txt`.
+- **`dreamvm-cli` `-args_file` reader consolidation.** Two `-args_file` readers
+  (`expand_erlexec_args_file`, token level with a 128-file depth cap, erlexec
+  quoting, and `-extra` / `--` partitioning, and `read_vm_args_recursive`, parsed
+  `VmArgs` with no depth cap) carry independent cycle and splice rules. They
+  answer different questions (the launcher argv rewrite versus the flag model),
+  so a shared reader has to own tokenizing, cycle and depth policy and let each
+  caller convert; the two tokenizers differ today, so pin the shared behaviour
+  with a differential against `erlexec.c` first.
 
 - **Bounded diagnostic rendering.** Large failing ETF values can amplify into
   enormous stderr and expensive Common Test failure processing. Qualify current
@@ -782,23 +648,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   Remove the old four-surface measurements from current claims; a correct
   global count does not establish global record inspection.
 
-- **A failed `-eval` in the example harness reports no reason.**
-  `check_source_free_erl_eval` prints only `Error! Failed to eval:` followed by
-  the expression it ran, matching OTP's `erl`. When the
-  `ported NIF differential` stage failed, that left nothing to act on: the
-  actual cause (`{badmatch,0}` from `erlang:trace/3`) only appeared after the
-  same expression was re-run by hand wrapped in a `try`. The harness runs the
-  binary itself, so it can wrap the expression and surface class, reason, and
-  stacktrace on failure instead of making the next reader rediscover them.
-  Worth pairing with the environment note that cost the most time on that hunt:
-  the stage runs with `env_clear` and only `PATH`, `HOME`, and an empty
-  `ERL_LIBS`, from a temp directory, so an inherited-environment reproduction
-  can pass while the stage fails.
-
-  Related, in the example itself: `PortedNif.rustler_logger_dependency_probe/0`
-  asserts a bare `1 = :erlang.trace(...)`. It would be a stronger differential
-  if it compared against the pinned OTP the way the rest of the corpus does,
-  rather than hard-coding the count.
 - **Gleam ecosystem suites still need anchored coverage.** The locked Gleam
   build-project fixture runs stdlib list transformations and Unicode/string
   FFI on DREAM and pinned OTP. A real `gleam_otp` counter actor also covers
@@ -821,19 +670,15 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   recipe, stamped against its inputs, or left uncached; separately,
   `add_source_tree` emits no directory-level `rerun-if-changed`, so an erly
   file that is *added* rather than modified does not repack the zip.
-- **Two Rust-to-BEAM call-path diagnostics point away from the actual rule.**
-  Both surfaced while writing the calling-beam example; both are wrong-signpost
-  errors rather than missing features.
+- **`MfaParseError::Format` diagnostic for unquoted Elixir modules.**
   `MfaParseError::Format` renders as "mfa string must have the form
   `module:function/arity`", which is misleading for the most common Elixir
   target: `"Elixir.Foo:bar/1"` *has* that form and still fails, because an
   uppercase-initial module is not a bare Erlang atom and needs quoting
   (`"'Elixir.Foo':bar/1"`). The message should name the quoting rule when the
   module segment fails to parse and the input starts with an uppercase letter.
-  Separately, a non-`#[import]` item inside a `#[beam_module]` module fails as
-  `expected `fn`` at the offending token; the macro knows the rule ("every item
-  needs `#[import]` or `#[import(inline)]`") and should say it. `MfaParseError`
-  lives in erly, so that half coordinates with the erly consumption lane.
+  `MfaParseError` lives in erly, so this coordinates with the erly consumption
+  lane.
 - **Crypto `notsup` audit.** Check every intentional absence against the
   pinned OTP build. X448 is now in the safe-Rust default build (the `x448`
   crate). The optional OpenSSL backend covers SRP, RSA X9.31, DSS, Ed448, and
@@ -872,17 +717,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   contexts to remaining tail, post-body, intercepted, trapped, internal and
   native stops through their original execution owners. A missing context
   currently refuses only the query and preserves the suspended target.
-
-- **Message-delivery observability counters have no producers.** Under
-  `test-observability`, the local-delivery, mailbox-enqueue, payload/off-heap
-  copy, alias-stage, and I/O-reply-intercept counters in
-  `dreamvm-process/src/message_observation.rs` are never written outside
-  `cfg(test)`: the `ProcessState::record_resident_*`, `record_transfer_delivery`,
-  `record_fast_*`, and `record_io_reply_intercept` wrappers in `table.rs` have no
-  callers, and the alias `Transfer` stage and `record_alias_revalidation` are
-  `cfg(test)`. The CLI observation report and the scope doc's conservation laws
-  still read them as live. Either wire the producers from the delivery paths or
-  delete the counters, the wrappers, the CLI report lines, and the laws together.
 
 - **Collapse the per-event resident publication copies in `dreamvm-process`.**
   One protocol is written once per trace/signal event kind and should become a
