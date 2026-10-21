@@ -2693,6 +2693,7 @@ fn measure_literal_origin_sealing() {
         );
     }
     assert_eq!(digest, expected_words.wrapping_mul(repetitions));
+    println!("work_digest={digest}");
     #[cfg(feature = "collection-lease-observation")]
     eprintln!(
         "literal_seal allocations={}",
