@@ -4863,7 +4863,7 @@ mod tests {
                     top[2],
                     Term::List {
                         elements: vec![acc.clone(), Term::SmallInteger(1)],
-                        tail: None
+                        tail: Box::new(Term::Nil)
                     }
                 );
             }
