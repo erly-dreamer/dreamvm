@@ -186,24 +186,6 @@ duplicate-helper cleanup:
   keeping the twelve `#[cfg(test)]` `_with_fault` wrappers in `storage.rs` as
   the model.
 
-### Remaining small-BIF-crate structure work
-
-- **`dreamvm-bif-crypto`.** The per-file failure-enum folds (projection,
-  access, install mappers in `cipher_selected`, `mac`, `generate_key`,
-  `mlkem`, `pkey_selected`, `rsa_crypt_selected`) still repeat the same map;
-  move the canonical map beside the rejection types in `dreamvm-bif-traits`
-  with `From` impls. Cipher resolution (`resolve_cipher`, key and IV length
-  tables, `aead_run`) is four name-keyed matches plus a `get_init_args`
-  sequence written twice; fold into one per-cipher descriptor table. Four
-  worker-result resume recipes share one shape. `Des3CbcState` duplicates the
-  legacy CBC loop for `des_ede3_cbc`; delete it only after a known-answer
-  test pins the `des_ede3_cbc`/`des3_cbc` output and reset behavior.
-- **`dreamvm-bif-zstd`.** The compress/decompress mirror arms in the
-  continuation dispatch can collapse over an owner-guarded context trait
-  (the guard accessor already did). The 2-symbol link anchor against crypto's
-  44-symbol list is a linker question: confirm with a build which shape keeps
-  the inventory submissions, then converge the BIF crates.
-
 ### Share the inert-transfer cohort ceremony across recipes
 
 `dreamvm-messaging` `Dest` (`DestTransfer` plus `DestCohortForward`,
@@ -235,14 +217,6 @@ bounded change that was not worth bundling with the dead-code deletions.
   constructor and destructor. A single token generic over its label removes one
   pair but renames about ninety consumer references across process, sched and
   interp, so land it as its own coordinated change.
-- **Single-root bounded socket builders.** The data, framed, list and datagram
-  builders in `socket_delivery.rs` repeat the slice bookkeeping, root-count
-  boilerplate and complete/yielded disposition that the SCTP builder already
-  extracted (`local_roots`, `yielded`, `complete`); their root counts differ,
-  so the helpers need a root-count parameter.
-- **`BlockingAdmission::owner()`.** `admit_tokio_with_owner` has one caller
-  that usually already holds the accounting `Arc`; an accessor on
-  `BlockingAdmission` replaces it.
 
 ### Concretize the interpreter on `LatencyPolicy`
 
@@ -769,16 +743,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   production consumes and delete the rest with its unit tests, after confirming
   what the generated `build.rs` and link probe read from `provenance.bin` and
   `link-plan.txt`.
-
-- **`dreamvm-native-code` ABI quick-check and file splits.**
-  `AbiHeader::check`, `AbiCompatibilityError` and `AbiVersion::supports` have
-  no production caller; either route `manifest.rs` `validate_abi` and the jit
-  prefix check through `check` or delete them and the lib.rs quick-start.
-  Split `diagnostics.rs` into `identity` and `codec`, and `manifest.rs` into
-  model, codec, and per-product graph validators; consolidate the three
-  hand-rolled LE codecs' fixed-width primitives and bounded-length guard
-  (`artifact.rs`, `manifest.rs`, `diagnostics.rs`) first, since it touches the
-  same lines.
 
 - **Bounded diagnostic rendering.** Large failing ETF values can amplify into
   enormous stderr and expensive Common Test failure processing. Qualify current
