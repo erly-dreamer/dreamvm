@@ -2107,11 +2107,13 @@ no alternative key hash or shadow map is introduced.
 `otp_internal_hash.rs` implements the ERTS 29.0.5 internal hash stream for
 qualified scalar and compound sources. Immediates (small integers, atoms,
 nil, local pids and ports) take the `ihash_mix64(tagged)` fast path. Other
-terms use the streaming `alpha`, `beta`, `ticks` state. The source currently
-hashes every semantic map as a flat map and uses Rust's `DefaultHasher` for
-external funs; those cases are not exact OTP internal hashes. Resident and
-Store point routes still use the DREAM-local semantic mixer. Flat-copy HAMT
-geometry therefore describes the current canonical DREAM routes, without
+terms use the streaming `alpha`, `beta`, `ticks` state. For copied Store keys,
+the source borrows original large-map HAMT nodes and prepares nested Store
+roots together. Store flat-map keys retain their selected Store order. Other
+semantic sources still project large maps as flat maps, and external funs use
+Rust's `DefaultHasher`; those cases are not exact OTP internal hashes. Resident
+and Store point routes still use the DREAM-local semantic mixer. Flat-copy
+HAMT geometry therefore describes the current canonical DREAM routes, without
 establishing OTP route or literal-area identity parity. These logical copied
 words are distinct from actual physical-owner allocation and from the
 unique-object and literal-exclusion contract below.
