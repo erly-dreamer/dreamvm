@@ -6310,7 +6310,7 @@ fn deferred_collection_retains_marks_and_rejects_other_owner_or_root_coordinates
             RegionSetCollectionKind::Minor,
             &mut roots,
             Some(RegionSetCollectionRootRange::new(1, 2)),
-            |_| false.into(),
+            |_| false,
         )
         .unwrap()
         .unwrap_err();
@@ -6401,17 +6401,15 @@ fn collection_young_floor_preserves_live_capacity_and_releases_dead_highwater() 
         };
         let mut selected = None;
         owner
-            .compact_stopped_roots_with_retained_admission(
+            .compact_stopped_roots_with_admitted_layout(
                 &domain.lease,
                 kind,
                 &mut roots,
                 None,
+                |_| true,
                 |facts| {
                     selected = Some(facts);
-                    RegionSetCollectionLayoutAdmission {
-                        allow: true,
-                        young_capacity_floor: 7,
-                    }
+                    7
                 },
             )
             .unwrap()
@@ -6436,18 +6434,13 @@ fn empty_deferred_collection_retains_positive_floor_without_early_publication() 
     let mut roots = [];
     reset_test_lifecycle();
     let deferred = owner
-        .compact_stopped_roots_with_retained_admission(
+        .compact_stopped_roots_with_admitted_layout(
             &domain.lease,
             RegionSetCollectionKind::Full,
             &mut roots,
             None,
-            |facts| {
-                assert_eq!(facts.destination_young_words, 0);
-                RegionSetCollectionLayoutAdmission {
-                    allow: false,
-                    young_capacity_floor: 31,
-                }
-            },
+            |_| false,
+            |_| panic!("refused header-only admission does not select geometry"),
         )
         .unwrap()
         .unwrap_err();
@@ -6455,7 +6448,10 @@ fn empty_deferred_collection_retains_positive_floor_without_early_publication() 
     assert_eq!(test_lifecycle().allocation_attempts, 0);
     assert!(deferred.trace.is_none());
     owner
-        .resume_deferred_collection(&domain.lease, &mut roots, deferred)
+        .resume_deferred_collection_with_layout(&domain.lease, &mut roots, deferred, |facts| {
+            assert_eq!(facts.destination_young_words, 0);
+            31
+        })
         .unwrap();
     assert_eq!(
         LiveB5Source::open(&owner)
@@ -6485,10 +6481,8 @@ fn collection_young_floor_faults_preserve_source_and_roots() {
             B5CollectionMode::Full,
             None,
             &RelocationFaultSelector::selected(fault),
-            |_| RegionSetCollectionLayoutAdmission {
-                allow: true,
-                young_capacity_floor: 1024,
-            },
+            |_| true,
+            |_| 1024,
         );
         assert!(prepared.is_err());
         assert_eq!(owner_projection_state(&owner), before);
@@ -6519,21 +6513,17 @@ fn collection_refusal_precedes_fallible_planner_buffers() {
             B5CollectionMode::Full,
             None,
             &faults,
-            |facts| {
+            |_| {
                 reached_admission = true;
-                assert!(facts.destination_young_words > 0);
-                RegionSetCollectionLayoutAdmission {
-                    allow: false,
-                    young_capacity_floor: 1024,
-                }
+                false
             },
+            |_| panic!("refused admission does not select geometry"),
         )
         .expect("refusal does not allocate planner buffers");
-    let PreparedB5CollectionAttempt::Deferred(trace, floor) = attempt else {
+    let PreparedB5CollectionAttempt::Deferred(trace) = attempt else {
         panic!("the original max-heap event precedes planning");
     };
     assert!(reached_admission);
-    assert_eq!(floor, 1024);
     assert_eq!(test_lifecycle().allocation_attempts, 0);
     assert_eq!(owner_projection_state(&owner), before);
     let resumed = owner.finish_stopped_collection_trace(
@@ -6541,7 +6531,7 @@ fn collection_refusal_precedes_fallible_planner_buffers() {
         &roots,
         LiveB5Source::open(&owner).unwrap(),
         &trace,
-        floor,
+        1024,
         None,
         &faults,
     );

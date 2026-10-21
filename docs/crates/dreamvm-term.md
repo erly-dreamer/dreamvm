@@ -257,11 +257,18 @@ the cumulative construction census for current occupancy. Other cold families
 and immutable literal or global provenance remain unqualified here.
 
 A stopped collection may retain its original mark and exclusion state before
-layout preparation. Its existing marked-totals pass counts the complete
-physical young destination, including retained literal words, with the same
-placement rule used by the collection planner. Fallible planner buffers are
-allocated only after admission, so refusal keeps its original ordering before
-planning failure. Admission refusal allocates no destination and restores
+layout preparation. Admission receives only the original exclusion report;
+when no exclusion range is selected it performs no literal marking or totals
+traversal before that verdict. Only an allowed collection selects geometry.
+Its marked-totals pass counts the complete physical young destination,
+including retained literal words, with the same placement rule used by the
+collection planner. Existing exclusion marks and totals are reused where
+complete. A deferred Full or Hibernate trace retains only the already-computed
+final occupancy and physical extent scalars from exclusion attribution;
+Minor's partial pre-promotion totals are not reused as final geometry. Literal geometry work and fallible planner buffers follow
+admission, so refusal keeps its original failure ordering. A deferred trace
+retains no geometry decision or borrowed selector. Refusal allocates no
+destination and restores
 the same source owner and root coordinates. Resumption consumes that move-only
 plan after owner-generation, descriptor and complete-root validation. The
 scheduler must keep all source mutators quiescent across restored lexical

@@ -101,7 +101,8 @@ impl RegionSetOwner {
             mode,
             excluded,
             faults,
-            |_| true.into(),
+            |_| true,
+            |_| 0,
         )? {
             B5CollectionOutcome::Collected(success) => Ok(success),
             B5CollectionOutcome::Refused { .. } => {
@@ -110,6 +111,10 @@ impl RegionSetOwner {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original admission and post-allow geometry have distinct failure boundaries"
+    )]
     pub(super) fn collect_stopped_inner_with_admission(
         self,
         lease: Option<&SchedulerTermLease>,
@@ -117,26 +122,30 @@ impl RegionSetOwner {
         mode: B5CollectionMode,
         excluded: Option<RegionSetCollectionRootRange>,
         faults: RelocationFaultSelector,
-        admit: impl FnOnce(RegionSetCollectionMarkedFacts) -> RegionSetCollectionLayoutAdmission,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
     ) -> Result<B5CollectionOutcome, B5CollectionFailure> {
         let mut admit = Some(admit);
-        let mut empty_admission = None;
+        let mut select_layout = Some(select_layout);
+        let mut empty_floor = None;
         if self.is_empty() == Ok(true) {
-            let selected = admit.take().expect("one original collection admission")(
-                RegionSetCollectionMarkedFacts::default(),
+            let allowed = admit.take().expect("one original collection admission")(
+                RegionSetCollectionExcludedReachability::default(),
             );
-            if !selected.allow {
+            if !allowed {
                 return Ok(B5CollectionOutcome::Refused {
                     owner: self,
                     roots,
                     trace: None,
-                    young_capacity_floor: selected.young_capacity_floor,
                 });
             }
-            if selected.young_capacity_floor != 0
+            let floor = select_layout.take().expect("one admitted layout selection")(
+                RegionSetCollectionMarkedFacts::default(),
+            );
+            if floor != 0
                 && matches!(mode, B5CollectionMode::Minor | B5CollectionMode::Full)
             {
-                empty_admission = Some(selected);
+                empty_floor = Some(floor);
             } else {
                 return Ok(B5CollectionOutcome::Collected(B5CollectionSuccess {
                     owner: self,
@@ -177,19 +186,22 @@ impl RegionSetOwner {
             mode,
             excluded,
             &faults,
+            |excluded| {
+                empty_floor.is_some()
+                    || admit.take().expect("one original collection admission")(excluded)
+            },
             |facts| {
-                empty_admission.unwrap_or_else(|| {
-                    admit.take().expect("one original collection admission")(facts)
+                empty_floor.unwrap_or_else(|| {
+                    select_layout.take().expect("one admitted layout selection")(facts)
                 })
             },
         ) {
             Ok(PreparedB5CollectionAttempt::Ready(prepared)) => prepared,
-            Ok(PreparedB5CollectionAttempt::Deferred(trace, young_capacity_floor)) => {
+            Ok(PreparedB5CollectionAttempt::Deferred(trace)) => {
                 return Ok(B5CollectionOutcome::Refused {
                     owner: self,
                     roots,
                     trace: Some(trace),
-                    young_capacity_floor,
                 });
             }
             Err(rejection) => {
@@ -454,16 +466,21 @@ impl RegionSetOwner {
             mode,
             excluded_range,
             faults,
-            |_| true.into(),
+            |_| true,
+            |_| 0,
         )
         .map(|prepared| match prepared {
             PreparedB5CollectionAttempt::Ready(prepared) => prepared,
-            PreparedB5CollectionAttempt::Deferred(_, _) => {
+            PreparedB5CollectionAttempt::Deferred(_) => {
                 unreachable!("unconditional collection admission cannot refuse")
             }
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original admission and post-allow geometry have distinct failure boundaries"
+    )]
     pub(super) fn prepare_stopped_collection_with_admission(
         &self,
         lease: Option<&SchedulerTermLease>,
@@ -471,7 +488,8 @@ impl RegionSetOwner {
         mode: B5CollectionMode,
         excluded_range: Option<RegionSetCollectionRootRange>,
         faults: &RelocationFaultSelector,
-        admit: impl FnOnce(RegionSetCollectionMarkedFacts) -> RegionSetCollectionLayoutAdmission,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
     ) -> Result<PreparedB5CollectionAttempt, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforePlanning)?;
         let source = LiveB5Source::open(self)?;
@@ -491,6 +509,8 @@ impl RegionSetOwner {
         } else {
             roots
         };
+        let mut existing_literals = None;
+        let mut existing_totals = None;
         let (reachability, excluded) = match excluded_range {
             None => (
                 trace_b5_collection_reachability(&source, traced_roots, mode)?,
@@ -586,6 +606,10 @@ impl RegionSetOwner {
                         traversal_bound,
                     )?;
                 }
+                if matches!(mode, B5CollectionMode::Full | B5CollectionMode::Hibernate) {
+                    existing_totals = Some(with_excluded);
+                }
+                existing_literals = Some(literal_marks);
                 (
                     reachability,
                     excluded_reachability_after_collection(exclusive, mode)?,
@@ -599,31 +623,65 @@ impl RegionSetOwner {
             minor_roots,
             reachability,
             excluded,
+            marked_geometry: existing_totals.map(|totals| {
+                (totals.heap_words, totals.destination_young_words)
+            }),
         };
+        // Preserve the original exclusion-only max-heap admission frontier.
+        // Literal geometry and planner allocation belong only to an allowed
+        // collection, including when no exclusion range is selected.
+        if !admit(excluded) {
+            return Ok(PreparedB5CollectionAttempt::Deferred(trace));
+        }
         faults.check(RelocationFaultPoint::AfterReachability)?;
-        let literals = literal_reachability_marks(&source)?;
-        let totals = b5_reachability_totals(&source, &trace.reachability, literals.as_ref(), mode)?;
-        let selected = admit(RegionSetCollectionMarkedFacts {
+        let literals = match existing_literals {
+            Some(literals) => literals,
+            None => literal_reachability_marks(&source)?,
+        };
+        let totals = match existing_totals {
+            Some(totals) => totals,
+            None => b5_reachability_totals(&source, &trace.reachability, literals.as_ref(), mode)?,
+        };
+        let floor = select_layout(RegionSetCollectionMarkedFacts {
             excluded,
             heap_words_after: totals.heap_words.after_collection(mode)?,
             destination_young_words: totals.destination_young_words,
         });
-        if !selected.allow {
-            return Ok(PreparedB5CollectionAttempt::Deferred(
-                trace,
-                selected.young_capacity_floor,
-            ));
-        }
         self.finish_stopped_collection_trace(
             lease,
             roots,
             source,
             &trace,
-            selected.young_capacity_floor,
+            floor,
             None,
             faults,
         )
         .map(PreparedB5CollectionAttempt::Ready)
+    }
+
+    pub(super) fn marked_collection_facts(
+        &self,
+        source: &LiveB5Source<'_>,
+        trace: &PreparedB5CollectionTrace,
+    ) -> Result<RegionSetCollectionMarkedFacts, B5RelocationRejection> {
+        let (heap_words, destination_young_words) = match trace.marked_geometry {
+            Some(geometry) => geometry,
+            None => {
+                let literals = literal_reachability_marks(source)?;
+                let totals = b5_reachability_totals(
+                    source,
+                    &trace.reachability,
+                    literals.as_ref(),
+                    trace.mode,
+                )?;
+                (totals.heap_words, totals.destination_young_words)
+            }
+        };
+        Ok(RegionSetCollectionMarkedFacts {
+            excluded: trace.excluded,
+            heap_words_after: heap_words.after_collection(trace.mode)?,
+            destination_young_words,
+        })
     }
 
     #[allow(

@@ -2215,7 +2215,6 @@ enum B5CollectionOutcome {
         owner: RegionSetOwner,
         roots: Box<[ExecutionWord]>,
         trace: Option<PreparedB5CollectionTrace>,
-        young_capacity_floor: usize,
     },
 }
 
@@ -2317,25 +2316,6 @@ pub struct RegionSetCollectionMarkedFacts {
     pub heap_words_after: RegionSetHeapWordObservation,
     /// Complete physical young destination, including retained literal words.
     pub destination_young_words: usize,
-}
-
-/// Original admission verdict and physical young floor for its replacement.
-/// The term owner applies geometry only; the caller owns collection policy.
-#[derive(Clone, Copy, Debug, Default)]
-#[doc(hidden)]
-pub struct RegionSetCollectionLayoutAdmission {
-    /// Whether this original trace may prepare its destination now.
-    pub allow: bool,
-    /// Required physical young capacity, applied only to ordinary collections.
-    pub young_capacity_floor: usize,
-}
-impl From<bool> for RegionSetCollectionLayoutAdmission {
-    fn from(allow: bool) -> Self {
-        Self {
-            allow,
-            young_capacity_floor: 0,
-        }
-    }
 }
 
 /// Physical literal relocation after the target's completed ordinary Major.
@@ -6431,11 +6411,15 @@ struct PreparedB5CollectionTrace {
     minor_roots: Vec<ExecutionWord>,
     reachability: B5Reachability,
     excluded: RegionSetCollectionExcludedReachability,
+    // Final original totals already computed for Full/Hibernate exclusion.
+    // Keep the fallible generation conversion after admission. No graph or
+    // literal mark buffer is retained for geometry alone.
+    marked_geometry: Option<(RegionSetHeapWordObservation, usize)>,
 }
 
 enum PreparedB5CollectionAttempt {
     Ready(PreparedB5Collection),
-    Deferred(PreparedB5CollectionTrace, usize),
+    Deferred(PreparedB5CollectionTrace),
 }
 
 /// A one-use original collection trace awaiting admission. It holds only
@@ -6447,7 +6431,6 @@ pub struct RegionSetDeferredCollection {
     kind: RegionSetCollectionKind,
     roots: Box<[ExecutionWord]>,
     trace: Option<PreparedB5CollectionTrace>,
-    young_capacity_floor: usize,
 }
 
 impl core::fmt::Debug for RegionSetDeferredCollection {
@@ -10587,11 +10570,12 @@ impl RegionSetOwner {
                 B5CollectionMode::Preserve,
                 None,
                 faults,
-                |_| false.into(),
+                |_| false,
+                |_| unreachable!("literal release only retains the original trace"),
             )
             .map_err(map_production_collection_rejection)?
         {
-            PreparedB5CollectionAttempt::Deferred(trace, _) => trace,
+            PreparedB5CollectionAttempt::Deferred(trace) => trace,
             PreparedB5CollectionAttempt::Ready(_) => unreachable!("literal copy retains its trace"),
         };
         let prepared = self
@@ -10655,10 +10639,8 @@ impl RegionSetOwner {
         excluded: Option<RegionSetCollectionRootRange>,
         admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
     ) -> Result<Option<RegionSetCollectionCommit>, RegionSetCollectionRejection> {
-        self.compact_stopped_roots_with_retained_admission(lease, kind, roots, excluded, |facts| {
-            admit(facts.excluded).into()
-        })
-        .map(Result::ok)
+        self.compact_stopped_roots_with_retained_admission(lease, kind, roots, excluded, admit)
+            .map(Result::ok)
     }
 
     /// Retain the original trace on admission refusal so the same collection
@@ -10666,8 +10648,7 @@ impl RegionSetOwner {
     /// or is discarded, the caller must keep the source heap and its complete
     /// root inventory quiescent. Scalar source validation does not authorize
     /// in-place mutation between these operations.
-    /// The callback selects the original physical young floor from inert
-    /// marked facts; refusal retains that floor with this original trace.
+    /// Admission receives only the original scalar exclusion report.
     /// This preserves admission and reachability semantics; resumption still
     /// uses the original checked layout and complete candidate validation.
     ///
@@ -10681,7 +10662,32 @@ impl RegionSetOwner {
         kind: RegionSetCollectionKind,
         roots: &mut [ExecutionWord],
         excluded: Option<RegionSetCollectionRootRange>,
-        admit: impl FnOnce(RegionSetCollectionMarkedFacts) -> RegionSetCollectionLayoutAdmission,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+    ) -> Result<
+        Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
+        RegionSetCollectionRejection,
+    > {
+        self.compact_stopped_roots_with_admitted_layout(lease, kind, roots, excluded, admit, |_| 0)
+    }
+
+    /// Select physical geometry only after original exclusion-only admission.
+    /// A deferred trace retains no geometry decision or borrowed callback.
+    ///
+    /// # Errors
+    /// Returns allocation or validation refusal without publishing the candidate.
+    #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original admission and post-allow geometry have distinct failure boundaries"
+    )]
+    pub fn compact_stopped_roots_with_admitted_layout(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        roots: &mut [ExecutionWord],
+        excluded: Option<RegionSetCollectionRootRange>,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
     ) -> Result<
         Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
         RegionSetCollectionRejection,
@@ -10727,6 +10733,7 @@ impl RegionSetOwner {
             excluded,
             RelocationFaultSelector::default(),
             admit,
+            select_layout,
         ) {
             Ok(B5CollectionOutcome::Collected(mut success)) => {
                 self.handle = success.owner.handle.take();
@@ -10754,7 +10761,6 @@ impl RegionSetOwner {
                 mut owner,
                 roots: original_roots,
                 trace,
-                young_capacity_floor,
             }) => {
                 self.handle = owner.handle.take();
                 debug_assert_eq!(roots, original_roots.as_ref());
@@ -10763,7 +10769,6 @@ impl RegionSetOwner {
                     kind,
                     roots: original_roots,
                     trace,
-                    young_capacity_floor,
                 }))
             }
             Err(mut failure) => {
@@ -10796,6 +10801,25 @@ impl RegionSetOwner {
         RegionSetCollectionCommit,
         (RegionSetDeferredCollection, RegionSetCollectionRejection),
     > {
+        self.resume_deferred_collection_with_layout(lease, roots, deferred, |_| 0)
+    }
+
+    /// Select admitted geometry from the same original deferred marks.
+    ///
+    /// # Errors
+    /// Returns the unchanged trace on source, geometry or candidate refusal.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err, reason = "return the original move-only trace on refusal")]
+    pub fn resume_deferred_collection_with_layout(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        deferred: RegionSetDeferredCollection,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+    ) -> Result<
+        RegionSetCollectionCommit,
+        (RegionSetDeferredCollection, RegionSetCollectionRejection),
+    > {
         let identity = match self.root_scan_identity(lease) {
             Ok(identity) => identity,
             Err(error) => return Err((deferred, RegionSetCollectionRejection::TermDomain(error))),
@@ -10819,12 +10843,17 @@ impl RegionSetOwner {
                     RegionSetCollectionRejection::DeferredSourceChanged,
                 ));
             }
+            let facts = match self.marked_collection_facts(&source, trace) {
+                Ok(facts) => facts,
+                Err(error) => return Err((deferred, map_production_collection_rejection(error))),
+            };
+            let floor = select_layout(facts);
             match self.finish_stopped_collection_trace(
                 Some(lease),
                 roots,
                 source,
                 trace,
-                deferred.young_capacity_floor,
+                floor,
                 None,
                 &RelocationFaultSelector::default(),
             ) {
@@ -10838,7 +10867,8 @@ impl RegionSetOwner {
                     RegionSetCollectionRejection::DeferredSourceChanged,
                 ));
             }
-            if deferred.young_capacity_floor != 0
+            let floor = select_layout(RegionSetCollectionMarkedFacts::default());
+            if floor != 0
                 && matches!(
                     deferred.kind,
                     RegionSetCollectionKind::Minor | RegionSetCollectionKind::Full
@@ -10850,13 +10880,11 @@ impl RegionSetOwner {
                     deferred.kind.into(),
                     None,
                     &RelocationFaultSelector::default(),
-                    |_| RegionSetCollectionLayoutAdmission {
-                        allow: true,
-                        young_capacity_floor: deferred.young_capacity_floor,
-                    },
+                    |_| true,
+                    |_| floor,
                 ) {
                     Ok(PreparedB5CollectionAttempt::Ready(prepared)) => Some(prepared),
-                    Ok(PreparedB5CollectionAttempt::Deferred(_, _)) => {
+                    Ok(PreparedB5CollectionAttempt::Deferred(_)) => {
                         unreachable!("the original empty collection is admitted")
                     }
                     Err(error) => {
@@ -10885,10 +10913,8 @@ impl RegionSetOwner {
                     deferred.kind.into(),
                     None,
                     RelocationFaultSelector::default(),
-                    |_| RegionSetCollectionLayoutAdmission {
-                        allow: true,
-                        young_capacity_floor: deferred.young_capacity_floor,
-                    },
+                    |_| true,
+                    |_| 0,
                 )
                 .map(|outcome| match outcome {
                     B5CollectionOutcome::Collected(success) => success,

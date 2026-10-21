@@ -426,8 +426,9 @@ Each item says what a missed qualification would look like.
    facts that select its next semantic capacity. The floor covers the actual
    destination plus semantic free words, including retained literal direct
    words and excluding mailbox-only or cold-object policy charges. It is
-   admitted before publication and retained across deferred max-heap service;
-   Hibernate still shrinks exactly. The real call round-trip construction
+   selected after original max-heap admission and before publication. Deferred
+   max-heap service retains the original request and policy observation, then
+   selects geometry on allowed resume. Hibernate still shrinks exactly. The real call round-trip construction
    ceiling remains zero, including its server's small reply tuple.
 4. **Obligations differential (test configuration).** A `cfg(test)` switch
    forces `bits = !0`, so every iteration takes the slow path. The interp

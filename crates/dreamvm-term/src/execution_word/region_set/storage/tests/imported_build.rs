@@ -4423,26 +4423,47 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
     let before = owner_projection_state(&owner);
     let original_roots = roots.clone();
     let physical_young = LiveB5Source::open(&owner).unwrap().descriptor.young_len;
-    let deferred = owner
-        .compact_stopped_roots_with_retained_admission(
-            &domain.lease,
-            RegionSetCollectionKind::Full,
-            &mut roots,
-            None,
-            |facts| {
-                assert_eq!(facts.destination_young_words, physical_young);
-                assert!(
-                    facts.heap_words_after.young_words < physical_young,
-                    "retained imported literal words belong only to physical geometry"
-                );
-                false.into()
-            },
-        )
-        .unwrap()
-        .unwrap_err();
-    drop(deferred);
-    assert_eq!(owner_projection_state(&owner), before);
-    assert_eq!(roots, original_roots);
+    assert!(!LiveB5Source::open(&owner).unwrap().literal_origins.is_empty());
+    // A real activated persistent literal requires allocating literal marks.
+    // Original max-heap refusal must precede that post-admission work, as
+    // well as every planner buffer and unpublished candidate.
+    for excluded_range in [None, Some(RegionSetCollectionRootRange::new(0, 1))] {
+        for fault in [
+            RelocationFaultPoint::AfterReachability,
+            RelocationFaultPoint::BeforeCollectionPlan,
+        ] {
+            let mut admitted = false;
+            reset_test_lifecycle();
+            let attempt = owner.prepare_stopped_collection_with_admission(
+                Some(&domain.lease),
+                &roots,
+                B5CollectionMode::Full,
+                excluded_range,
+                &RelocationFaultSelector::selected(fault),
+                |excluded| {
+                    if excluded_range.is_none() {
+                        assert_eq!(excluded, RegionSetCollectionExcludedReachability::default());
+                    }
+                    admitted = true;
+                    false
+                },
+                |_| panic!("refused literal collection does not select geometry"),
+            ).expect("original refusal precedes literal geometry and planner allocation");
+            let PreparedB5CollectionAttempt::Deferred(trace) = attempt else {
+                panic!("the original collection must remain deferred");
+            };
+            assert!(admitted);
+            assert_eq!(trace.marked_geometry.is_some(), excluded_range.is_some());
+            assert_eq!(test_lifecycle().allocation_attempts, 0);
+            assert_eq!(owner_projection_state(&owner), before);
+            assert_eq!(roots, original_roots);
+            // Once allowed, the same marks prove that literal direct words
+            // contribute to the physical floor but not semantic occupancy.
+            let facts = owner.marked_collection_facts(&LiveB5Source::open(&owner).unwrap(), &trace).unwrap();
+            assert_eq!(facts.destination_young_words, physical_young);
+            assert!(facts.heap_words_after.young_words < physical_young);
+        }
+    }
     for fault in [
         RelocationFaultPoint::AfterReachability,
         RelocationFaultPoint::BeforeCollectionPlan,

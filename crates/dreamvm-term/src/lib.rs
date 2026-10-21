@@ -143,7 +143,7 @@ pub use execution_word::{
     PreparedTermBuildPlan, PreparedTermBuildPlanTransfer, PreparedTermBuildTransfer,
     RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
     RegionSetBinarySizeInteger, RegionSetBoundedMapProjection, RegionSetCollectionCommit,
-    RegionSetCollectionMarkedFacts, RegionSetCollectionLayoutAdmission,
+    RegionSetCollectionMarkedFacts,
     RegionSetCollectionExcludedReachability, RegionSetCollectionKind, RegionSetCollectionRejection,
     RegionSetCollectionRootRange, RegionSetDeferredCollection, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,

@@ -52,7 +52,6 @@ struct SelectedCollectionLimits {
 }
 
 fn select_collection_limits(
-    policy: &ProcessHeapPolicy,
     before: ProcessRegionCollectionBefore,
     facts: dreamvm_term::RegionSetCollectionMarkedFacts,
 ) -> SelectedCollectionLimits {
@@ -79,8 +78,8 @@ fn select_collection_limits(
         .expect("exclusive old roots are a subset of the marked heap");
     let request = before.request;
     let mut limits = SelectedCollectionLimits {
-        young: policy.young_limit,
-        old: policy.old_limit,
+        young: before.observation.young_limit,
+        old: before.observation.old_limit,
     };
     match request.kind {
         RegionSetCollectionKind::Minor => size_limits_after_minor(
@@ -156,7 +155,6 @@ pub struct ProcessRegionDeferredCollection {
     pub admission: ProcessRegionMaxHeapAdmission,
     pub stage: ProcessRegionCollectionAdmissionStage,
     excluded: RegionSetCollectionExcludedReachability,
-    limits: SelectedCollectionLimits,
 }
 
 impl core::fmt::Debug for ProcessRegionDeferredCollection {
@@ -1578,7 +1576,6 @@ impl HeapParts<'_> {
             .try_reserve_exact(roots.len())
             .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
         words.extend(roots.iter().copied());
-        let policy = &*self.policy;
         let before = ProcessRegionCollectionBefore {
             request: ProcessRegionCollectionRequest {
                 kind,
@@ -1600,18 +1597,16 @@ impl HeapParts<'_> {
         let mut selected_limits = None;
         let commit = self
             .region_set
-            .compact_stopped_roots_with_retained_admission(
+            .compact_stopped_roots_with_admitted_layout(
                 lease,
                 kind,
                 &mut words,
                 excluded_roots,
+                |_| true,
                 |facts| {
-                    let limits = select_collection_limits(policy, before, facts);
+                    let limits = select_collection_limits(before, facts);
                     selected_limits = Some(limits);
-                    dreamvm_term::RegionSetCollectionLayoutAdmission {
-                        allow: true,
-                        young_capacity_floor: limits.physical_young_floor(kind, facts),
-                    }
+                    limits.physical_young_floor(kind, facts)
                 },
             )?
             .expect("unconditional original collection admission cannot defer");
@@ -1831,19 +1826,15 @@ impl HeapParts<'_> {
                 let mut admission = None;
                 let mut original_excluded = None;
                 let mut selected_limits = None;
-                let policy = &*self.policy;
                 let preliminary = request.max_heap.check_minor_before_full;
                 match self
                     .region_set
-                    .compact_stopped_roots_with_retained_admission(
+                    .compact_stopped_roots_with_admitted_layout(
                         lease,
                         request.kind,
                         &mut words,
                         excluded_roots,
-                        |facts| {
-                            let excluded = facts.excluded;
-                            let limits = select_collection_limits(policy, before, facts);
-                            selected_limits = Some(limits);
+                        |excluded| {
                             let mut phase_before = before;
                             if preliminary {
                                 phase_before.request.kind = RegionSetCollectionKind::Minor;
@@ -1856,11 +1847,12 @@ impl HeapParts<'_> {
                                     .is_none_or(|limit| selected.total_words <= limit);
                             admission = Some(selected);
                             original_excluded = Some(excluded);
-                            dreamvm_term::RegionSetCollectionLayoutAdmission {
-                                allow,
-                                young_capacity_floor: limits
-                                    .physical_young_floor(request.kind, facts),
-                            }
+                            allow
+                        },
+                        |facts| {
+                            let limits = select_collection_limits(before, facts);
+                            selected_limits = Some(limits);
+                            limits.physical_young_floor(request.kind, facts)
                         },
                     ) {
                     Ok(Ok(commit)) => (
@@ -1874,8 +1866,6 @@ impl HeapParts<'_> {
                             ProcessRegionDeferredCollection {
                                 term,
                                 before,
-                                limits: selected_limits
-                                    .expect("the deferred marks retain selected geometry"),
                                 admission: admission
                                     .expect("the deferred trace selects admission once"),
                                 stage: if preliminary {
@@ -1900,7 +1890,6 @@ impl HeapParts<'_> {
                     admission,
                     stage,
                     excluded,
-                    limits,
                 } = deferred;
                 if stage == ProcessRegionCollectionAdmissionStage::MinorBeforeFull {
                     // The same marks belong to the eventual Full collection.
@@ -1913,15 +1902,25 @@ impl HeapParts<'_> {
                             admission: collection_max_heap_admission(before, excluded),
                             stage: ProcessRegionCollectionAdmissionStage::Collection,
                             excluded,
-                            limits,
                         },
                     ));
                 }
-                match self
-                    .region_set
-                    .resume_deferred_collection(lease, &mut words, term)
-                {
-                    Ok(commit) => (commit, limits, admission),
+                let mut selected_limits = None;
+                match self.region_set.resume_deferred_collection_with_layout(
+                    lease,
+                    &mut words,
+                    term,
+                    |facts| {
+                        let limits = select_collection_limits(before, facts);
+                        selected_limits = Some(limits);
+                        limits.physical_young_floor(request.kind, facts)
+                    },
+                ) {
+                    Ok(commit) => (
+                        commit,
+                        selected_limits.expect("admitted deferred marks select geometry once"),
+                        admission,
+                    ),
                     Err((term, error)) => {
                         return Err((
                             ProcessRegionCollectionAdmission::Resume(
@@ -1931,7 +1930,6 @@ impl HeapParts<'_> {
                                     admission,
                                     stage,
                                     excluded,
-                                    limits,
                                 },
                             ),
                             error,
