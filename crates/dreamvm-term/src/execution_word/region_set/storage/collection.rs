@@ -2110,6 +2110,16 @@ pub(super) fn semantic_heap_observation(
         if marks.is_some_and(|marks| marks.descriptors[index] == 0) || is_literal {
             continue;
         }
+        if plan.kind == DescriptorRecordKind::ResidentFun {
+            let fun = record.fun();
+            fun.validate_marker(source.marker())?;
+            let count = fun
+                .carrier
+                .heap_words(fun.children.len())
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            words.include_cold(slot.age, slot.placement, count)?;
+            continue;
+        }
         if !matches!(
             plan.kind,
             DescriptorRecordKind::ResidentBigInt

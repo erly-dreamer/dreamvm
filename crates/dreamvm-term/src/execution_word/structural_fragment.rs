@@ -372,9 +372,65 @@ pub(super) const FRAGMENT_EXTERNAL_IDENTITY_MARKER: u64 = 1 << 60;
 pub(super) const FRAGMENT_PERSISTENT_MAP_MARKER: u64 = 1 << 59;
 pub(super) const FRAGMENT_FUN_METADATA_WORDS: usize = 14;
 
+/// Physical shell provenance, independent of Module/Persistent origins.
+/// Global exports are literal coordinates; copied exports occupy heap shells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FunCarrier {
+    Local,
+    GlobalExport,
+    CopiedExternal,
+}
+
+impl FunCarrier {
+    pub(super) const fn kind(self) -> FunKind {
+        match self {
+            Self::Local => FunKind::Local,
+            Self::GlobalExport | Self::CopiedExternal => FunKind::External,
+        }
+    }
+
+    pub(super) const fn ordinary(kind: FunKind) -> Self {
+        match kind {
+            FunKind::Local => Self::Local,
+            FunKind::External => Self::GlobalExport,
+        }
+    }
+
+    pub(super) const fn literal_copy(self) -> Self {
+        match self {
+            Self::GlobalExport => Self::CopiedExternal,
+            other => other,
+        }
+    }
+
+    pub(super) fn heap_words(self, env: usize) -> Option<usize> {
+        match self {
+            Self::GlobalExport => Some(0),
+            Self::Local | Self::CopiedExternal => env.checked_add(2),
+        }
+    }
+
+    pub(super) const fn fragment_tag(self) -> u64 {
+        match self {
+            Self::Local => 0,
+            Self::GlobalExport => 1,
+            Self::CopiedExternal => 2,
+        }
+    }
+
+    fn from_fragment_tag(tag: u64) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Local),
+            1 => Some(Self::GlobalExport),
+            2 => Some(Self::CopiedExternal),
+            _ => None,
+        }
+    }
+}
+
 /// Value-only view of one dormant fun carrier.
 pub(super) struct FragmentFunProjection<'backing> {
-    pub(super) kind: FunKind,
+    pub(super) carrier: FunCarrier,
     pub(super) module: AtomIndex,
     pub(super) function: AtomIndex,
     pub(super) arity: u32,
@@ -1422,7 +1478,7 @@ fn validate_native_record_definition<'words>(
 }
 
 struct FragmentFunShape<'payload> {
-    kind: FunKind,
+    carrier: FunCarrier,
     module_index: u32,
     function_index: u32,
     arity: u32,
@@ -1437,11 +1493,8 @@ struct FragmentFunShape<'payload> {
 
 fn fragment_fun_shape(payload: &[FragmentStorageWord]) -> Option<FragmentFunShape<'_>> {
     let metadata = payload.get(..FRAGMENT_FUN_METADATA_WORDS)?;
-    let kind = match metadata[0].scalar_payload_bits() {
-        0 => FunKind::Local,
-        1 => FunKind::External,
-        _ => return None,
-    };
+    let carrier = FunCarrier::from_fragment_tag(metadata[0].scalar_payload_bits())?;
+    let kind = carrier.kind();
     let module_index = decoded_atom_index(metadata[1])?;
     let function_index = decoded_atom_index(metadata[2])?;
     let arity = u32::try_from(metadata[3].scalar_payload_bits()).ok()?;
@@ -1492,7 +1545,7 @@ fn fragment_fun_shape(payload: &[FragmentStorageWord]) -> Option<FragmentFunShap
         return None;
     }
     Some(FragmentFunShape {
-        kind,
+        carrier,
         module_index,
         function_index,
         arity,
@@ -1509,7 +1562,7 @@ fn fragment_fun_shape(payload: &[FragmentStorageWord]) -> Option<FragmentFunShap
 fn fragment_fun_payload(payload: &[FragmentStorageWord]) -> Option<FragmentFunProjection<'_>> {
     let shape = fragment_fun_shape(payload)?;
     Some(FragmentFunProjection {
-        kind: shape.kind,
+        carrier: shape.carrier,
         module: atom_registry::resolve(shape.module_index)?
             .atom_index()
             .clone(),
@@ -5279,7 +5332,7 @@ mod tests {
             .resolve_location(roots.location(NonZeroU32::MIN).unwrap())
             .unwrap();
         let fun = backing.fun_projection(root).unwrap();
-        assert_eq!(fun.kind, FunKind::Local);
+        assert_eq!(fun.carrier.kind(), FunKind::Local);
         assert_eq!(fun.module.index(), module);
         assert_eq!(fun.function.index(), function);
         assert_eq!(fun.arity, 2);

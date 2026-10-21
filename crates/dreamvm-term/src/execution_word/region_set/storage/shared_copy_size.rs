@@ -73,7 +73,7 @@ fn collect_literal_coords(
             }
         } else if plan.kind == DescriptorRecordKind::ResidentFun {
             let desc = record.fun();
-            if desc.kind == FunKind::External {
+            if desc.carrier == FunCarrier::GlobalExport {
                 let slot_num = NonZeroU32::new(
                     u32::try_from(index + 1)
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
@@ -353,7 +353,7 @@ fn traverse(
                             }
                             DescriptorRecordKind::ResidentFun => {
                                 let desc = record.fun();
-                                if desc.kind == FunKind::External {
+                                if desc.carrier == FunCarrier::GlobalExport {
                                     continue;
                                 }
                                 if count_words {

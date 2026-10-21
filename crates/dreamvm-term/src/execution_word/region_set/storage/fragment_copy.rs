@@ -862,7 +862,7 @@ pub(super) struct PreparedFragmentFun {
     pub(super) index: u32,
     pub(super) old_index: i32,
     pub(super) old_uniq: u32,
-    pub(super) kind: FunKind,
+    pub(super) carrier: FunCarrier,
     pub(super) source_children: Box<[FragmentStorageWord]>,
     pub(super) destination_children: Vec<ExecutionWord>,
 }
@@ -1789,6 +1789,16 @@ impl FragmentCopyPlan {
                                 None => None,
                             };
                             let child_count = projection.env.len();
+                            if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                                imported_allocation_words = imported_allocation_words
+                                    .checked_add(
+                                        projection
+                                            .carrier
+                                            .heap_words(child_count)
+                                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                    )
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            }
                             let mut source_children = Vec::new();
                             source_children
                                 .try_reserve_exact(child_count)
@@ -1814,7 +1824,7 @@ impl FragmentCopyPlan {
                                 index: projection.index,
                                 old_index: projection.old_index,
                                 old_uniq: projection.old_uniq,
-                                kind: projection.kind,
+                                carrier: projection.carrier,
                                 source_children: {
                                     copy_faults.check_allocation(
                                         FragmentHeapCopyFaultPoint::BeforeFunSourceChildrenBox,
@@ -2860,7 +2870,7 @@ impl FragmentCopyPlan {
                     .storage()
                     .fun_projection(frame.root)
                     .map_err(FragmentHeapCopyRejection::Projection)?;
-                if projection.kind != FunKind::External {
+                if projection.carrier != FunCarrier::GlobalExport {
                     return Ok(false);
                 }
             } else {

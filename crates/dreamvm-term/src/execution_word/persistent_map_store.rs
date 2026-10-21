@@ -2344,7 +2344,7 @@ fn fragment_fun_semantic_header(
             index: fun.module.index(),
         })?
         .name();
-    match fun.kind {
+    match fun.carrier.kind() {
         FunKind::Local => Ok(SemanticObjectHeader::FunLocal {
             module,
             index: fun.index,

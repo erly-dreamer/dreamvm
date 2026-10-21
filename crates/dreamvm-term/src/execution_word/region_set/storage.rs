@@ -239,8 +239,8 @@ use super::super::structural_fragment::{
     FRAGMENT_EXTERNAL_IDENTITY_MARKER, FRAGMENT_FUN_METADATA_WORDS, FragmentBigIntSign,
     FragmentNumericProjection, FragmentObjectShape, FragmentObjectStart,
     FragmentProjectionRejection, FragmentRootLocation, FragmentRootShape,
-    FragmentStorageSealCandidate, ResolvedFragmentRoot, StructuralFragmentSealRejection,
-    StructuralFragmentSealReport, StructuralFragmentSegment,
+    FragmentStorageSealCandidate, FunCarrier, ResolvedFragmentRoot,
+    StructuralFragmentSealRejection, StructuralFragmentSealReport, StructuralFragmentSegment,
 };
 #[cfg(test)]
 use super::super::term_domain::FragmentHeapCopyBindingRejection;
@@ -460,7 +460,6 @@ pub(super) const ERL_REFC_BITS_WORDS: usize = 8;
 
 // OTP-29.0.5 erl_fun.h ERL_FUN_SIZE on 64-bit BEAM:
 // size in words of ErlFunThing header (2 words).
-pub(super) const ERL_FUN_WORDS: usize = 2;
 
 // OTP-29.0.5 erl_map.h MAP_HEADER_FLATMAP_SZ on 64-bit BEAM:
 // size in words of flatmap header (3 words).
@@ -653,12 +652,16 @@ struct ResidentFunDescriptor {
     index: u32,
     old_index: i32,
     old_uniq: u32,
-    kind: FunKind,
+    carrier: FunCarrier,
 }
 
 impl ResidentFunDescriptor {
+    fn kind(&self) -> FunKind {
+        self.carrier.kind()
+    }
+
     fn validate(&self) -> Result<(), DescriptorPayloadRejection> {
-        if self.kind == FunKind::Local
+        if self.kind() == FunKind::Local
             && (self.arity > u32::from(u8::MAX)
                 || self.children.len() > usize::from(u8::MAX)
                 || self
@@ -668,7 +671,7 @@ impl ResidentFunDescriptor {
         {
             return Err(DescriptorPayloadRejection::InvalidFun);
         }
-        if self.kind == FunKind::External
+        if self.kind() == FunKind::External
             && (self.fun_label != u32::MAX
                 || self.index != 0
                 || self.old_index != 0
@@ -3468,7 +3471,7 @@ enum TermBuildNode {
         index: u32,
         old_index: i32,
         old_uniq: u32,
-        kind: FunKind,
+        carrier: FunCarrier,
     },
     Cons {
         head: usize,
@@ -12734,7 +12737,7 @@ impl RegionSetOwner {
                     index,
                     old_index,
                     old_uniq,
-                    kind,
+                    carrier,
                 } => {
                     let TermBuildNodePlacement::Cold { ordinal } = placement else {
                         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -12755,7 +12758,7 @@ impl RegionSetOwner {
                         *index,
                         *old_index,
                         *old_uniq,
-                        *kind,
+                        *carrier,
                         source.descriptor.young_len,
                         source.descriptor.cold_len,
                         ordinal,
@@ -13621,7 +13624,7 @@ impl RegionSetOwner {
             index: descriptor.index,
             old_index: descriptor.old_index,
             old_uniq: descriptor.old_uniq,
-            kind: descriptor.kind,
+            kind: descriptor.kind(),
         })
     }
 
@@ -15466,7 +15469,7 @@ fn initialize_relocated_descriptors(
                     index: source_descriptor.index,
                     old_index: source_descriptor.old_index,
                     old_uniq: source_descriptor.old_uniq,
-                    kind: source_descriptor.kind,
+                    carrier: source_descriptor.carrier,
                 })
             }
             DescriptorRecordKind::ResidentPort => {
@@ -17090,7 +17093,7 @@ fn initialize_term_build_fun(
     index: u32,
     old_index: i32,
     old_uniq: u32,
-    kind: FunKind,
+    carrier: FunCarrier,
     first_direct_index: usize,
     first_descriptor_index: usize,
     descriptor_ordinal: usize,
@@ -17136,7 +17139,7 @@ fn initialize_term_build_fun(
         index,
         old_index,
         old_uniq,
-        kind,
+        carrier,
     };
     descriptor
         .validate_marker(source.marker())
@@ -17588,7 +17591,7 @@ fn initialize_term_build_nodes(
                 index,
                 old_index,
                 old_uniq,
-                kind,
+                carrier,
             } => {
                 let TermBuildNodePlacement::Cold { ordinal } = placement else {
                     return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -17609,7 +17612,7 @@ fn initialize_term_build_nodes(
                     *index,
                     *old_index,
                     *old_uniq,
-                    *kind,
+                    *carrier,
                     first_direct_index,
                     first_descriptor_index,
                     ordinal,
@@ -18416,7 +18419,7 @@ fn initialize_fragment_copy_objects(
                             index: fun.index,
                             old_index: fun.old_index,
                             old_uniq: fun.old_uniq,
-                            kind: fun.kind,
+                            carrier: fun.carrier,
                         };
                         descriptor.validate().map_err(|_| {
                             FragmentHeapCopyRejection::Projection(
@@ -20347,27 +20350,57 @@ fn seal_region_set_detach_source(
                         }
                     }
                     (FragmentObjectShape::Fun, DescriptorRecordKind::ResidentLiteralArea) => {
-                        let DecodedExecutionWord::External(reference) = node.word.decode()
-                            .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))? else {
+                        let DecodedExecutionWord::External(reference) =
+                            node.word.decode().map_err(|error| {
+                                RegionSetFragmentDetachRejection::Word(error.into())
+                            })?
+                        else {
                             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
                         };
-                        let (edge, object) = source.literal_fragment_source(reference)
+                        let (edge, object) = source
+                            .literal_fragment_source(reference)
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                        let backing = edge.semantic_backing()
+                        let backing = edge
+                            .semantic_backing()
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                        let fun = backing.fun_projection(object)
+                        let fun = backing
+                            .fun_projection(object)
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                        let payload = fun.env.len().checked_add(FRAGMENT_FUN_METADATA_WORDS)
+                        let payload = fun
+                            .env
+                            .len()
+                            .checked_add(FRAGMENT_FUN_METADATA_WORDS)
                             .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-                        words.push(FragmentStorageWord::from_region_set_header(ObjectKind::Fun,
-                            u64::try_from(payload).map_err(|_| RegionSetFragmentDetachRejection::Capacity)?)
-                            .map_err(RegionSetFragmentDetachRejection::Word)?);
-                        words.extend_from_slice(fun.metadata);
+                        words.push(
+                            FragmentStorageWord::from_region_set_header(
+                                ObjectKind::Fun,
+                                u64::try_from(payload)
+                                    .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                            )
+                            .map_err(RegionSetFragmentDetachRejection::Word)?,
+                        );
+                        words.push(FragmentStorageWord::from_region_set_scalar(
+                            if copy_literals {
+                                fun.carrier.literal_copy()
+                            } else {
+                                fun.carrier
+                            }
+                            .fragment_tag(),
+                        ));
+                        words.extend_from_slice(&fun.metadata[1..]);
                         for field in 0..node.field_count {
                             let (child, location) = node.field_word(&source, field)?;
-                            words.push(encode_detached_execution_word_with_occurrence(&source, &nodes, &index,
-                                segment, child, location,
-                                literal_bindings.as_ref().and_then(|bindings| bindings.child(node_ordinal, field)))?);
+                            words.push(encode_detached_execution_word_with_occurrence(
+                                &source,
+                                &nodes,
+                                &index,
+                                segment,
+                                child,
+                                location,
+                                literal_bindings
+                                    .as_ref()
+                                    .and_then(|bindings| bindings.child(node_ordinal, field)),
+                            )?);
                         }
                     }
                     (FragmentObjectShape::Fun, DescriptorRecordKind::ResidentFun) => {
@@ -20391,10 +20424,12 @@ fn seal_region_set_detach_source(
                             .map_err(RegionSetFragmentDetachRejection::Word)?,
                         );
                         words.push(FragmentStorageWord::from_region_set_scalar(
-                            match descriptor.kind {
-                                FunKind::Local => 0,
-                                FunKind::External => 1,
-                            },
+                            if copy_literals {
+                                descriptor.carrier.literal_copy()
+                            } else {
+                                descriptor.carrier
+                            }
+                            .fragment_tag(),
                         ));
                         for atom in [&descriptor.module, &descriptor.function] {
                             words.push(
@@ -20594,7 +20629,9 @@ fn seal_region_set_detach_source(
                                 Some(RegionSetDetachManifestMode::Magic { manifest_id }),
                             ) => (ObjectKind::MagicRef, manifest_id),
                             _ => {
-                                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                                return Err(
+                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                );
                             }
                         };
                         words.push(
@@ -21733,6 +21770,15 @@ fn reachable_cold_heap_words(
                     Some(
                         usize::try_from(descriptor.identity.beam_heap_words())
                             .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+                    )
+                }
+                DescriptorRecordKind::ResidentFun => {
+                    let fun = record.fun();
+                    fun.validate_marker(source.marker())?;
+                    Some(
+                        fun.carrier
+                            .heap_words(fun.children.len())
+                            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
                     )
                 }
                 DescriptorRecordKind::ResidentFlatMap => {

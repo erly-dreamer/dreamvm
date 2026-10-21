@@ -86,7 +86,7 @@ fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
             index,
             old_index,
             old_uniq,
-            kind,
+            carrier,
         } => Ok(TermBuildNode::Fun {
             module: *module,
             function: *function,
@@ -98,7 +98,7 @@ fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
             index: *index,
             old_index: *old_index,
             old_uniq: *old_uniq,
-            kind: *kind,
+            carrier: *carrier,
         }),
         TermBuildNode::Cons { head, tail } => Ok(TermBuildNode::Cons {
             head: *head,
@@ -610,9 +610,9 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
                 index,
                 old_uniq,
                 env,
-                kind,
+                carrier,
                 ..
-            }) => match kind {
+            }) => match carrier.kind() {
                 FunKind::Local => Ok(SemanticObjectHeader::FunLocal {
                     module: self.atom_name(*module)?,
                     index: *index,
@@ -985,13 +985,9 @@ impl TermBuildNode {
                 .ok_or(RegionSetTermBuildRejection::Capacity),
             Self::MagicRef { .. } => Ok(ERTS_MAGIC_REF_WORDS),
             Self::Resource { .. } => Ok(ERTS_MAGIC_REF_WORDS),
-            Self::Fun { env, kind, .. } => match kind {
-                FunKind::Local => env
-                    .len()
-                    .checked_add(ERL_FUN_WORDS)
-                    .ok_or(RegionSetTermBuildRejection::Capacity),
-                FunKind::External => Ok(0),
-            },
+            Self::Fun { env, carrier, .. } => carrier
+                .heap_words(env.len())
+                .ok_or(RegionSetTermBuildRejection::Capacity),
             Self::NativeRecord { fields, .. } => fields
                 .len()
                 .checked_add(RECORD_INST_HEADER_WORDS)

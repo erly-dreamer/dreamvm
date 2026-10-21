@@ -3257,7 +3257,7 @@ fn fun(domain: &Domain, children: Box<[ExecutionWord]>) -> ResidentDescriptorInp
         index: 3,
         old_index: -8,
         old_uniq: 91,
-        kind: FunKind::Local,
+        carrier: FunCarrier::Local,
     })
 }
 
@@ -3273,7 +3273,7 @@ fn external_fun(arity: u32) -> ResidentDescriptorInput {
         index: 0,
         old_index: 0,
         old_uniq: 0,
-        kind: FunKind::External,
+        carrier: FunCarrier::GlobalExport,
     })
 }
 
@@ -4250,7 +4250,7 @@ enum DescriptorProjectionState {
         index: u32,
         old_index: i32,
         old_uniq: u32,
-        kind: FunKind,
+        carrier: FunCarrier,
     },
     Port {
         reference: DescriptorReference,
@@ -4370,7 +4370,7 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
                 index: descriptor.index,
                 old_index: descriptor.old_index,
                 old_uniq: descriptor.old_uniq,
-                kind: descriptor.kind,
+                carrier: source.record_pointer(index).unwrap().2.fun().carrier,
             });
             continue;
         }

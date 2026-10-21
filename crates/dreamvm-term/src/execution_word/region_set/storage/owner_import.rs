@@ -1261,7 +1261,7 @@ impl RegionSetOwner {
                             && map.destination_children.is_empty()
                     }
                     Some(PreparedFragmentDescriptor::Fun(fun)) => {
-                        fun.kind == FunKind::External
+                        fun.carrier == FunCarrier::GlobalExport
                             && fun.source_children.is_empty()
                             && fun.destination_children.is_empty()
                     }
@@ -1705,7 +1705,7 @@ impl RegionSetOwner {
                             && map.destination_children.is_empty()
                     }
                     Some(PreparedFragmentDescriptor::Fun(fun)) => {
-                        fun.kind == FunKind::External
+                        fun.carrier == FunCarrier::GlobalExport
                             && fun.source_children.is_empty()
                             && fun.destination_children.is_empty()
                     }
@@ -2738,7 +2738,7 @@ impl RegionSetOwner {
                                 && map.destination_children.is_empty()
                         }
                         Some(PreparedFragmentDescriptor::Fun(fun)) => {
-                            fun.kind == FunKind::External
+                            fun.carrier == FunCarrier::GlobalExport
                                 && fun.source_children.is_empty()
                                 && fun.destination_children.is_empty()
                         }
@@ -3196,7 +3196,7 @@ impl RegionSetOwner {
                             index: fun.index,
                             old_index: fun.old_index,
                             old_uniq: fun.old_uniq,
-                            kind: fun.kind,
+                            carrier: fun.carrier,
                         };
                         descriptor.validate_marker(source.marker()).map_err(|_| {
                             FragmentHeapCopyRejection::Projection(

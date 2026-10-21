@@ -49,7 +49,7 @@ impl RegionSetDetachNode {
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             // OTP exports are global literals. Persistent insertion copies
             // each encountered shell even though ordinary creation costs zero.
-            return Ok(fun.kind == FunKind::External);
+            return Ok(fun.carrier == FunCarrier::GlobalExport);
         }
         Ok(plan.kind == DescriptorRecordKind::ResidentLiteralArea)
     }
@@ -598,7 +598,9 @@ pub(super) fn detach_literal_descriptor_plan(
         FragmentObjectShape::Fun => {
             let fun = backing.fun_projection(object).map_err(|_| invalid())?;
             (
-                fun.env.len().checked_add(FRAGMENT_FUN_METADATA_WORDS + 1)
+                fun.env
+                    .len()
+                    .checked_add(FRAGMENT_FUN_METADATA_WORDS + 1)
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
                 fun.env.len(),
             )

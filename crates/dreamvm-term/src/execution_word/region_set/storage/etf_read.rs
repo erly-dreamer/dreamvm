@@ -635,7 +635,7 @@ impl RegionSetTermReadLoan<'_> {
                     })
                     .transpose()?;
                 Ok(Some(crate::OwnedTermFunHeader {
-                    kind: fun.kind,
+                    kind: fun.carrier.kind(),
                     module: fun.module.atom().clone(),
                     function: fun.function.atom().clone(),
                     arity: fun.arity,

@@ -1619,7 +1619,7 @@ impl RegionSetOwner {
                     index,
                     old_index,
                     old_uniq,
-                    kind,
+                    carrier,
                 } => {
                     if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
                         if ordinal == records.len())
@@ -1667,7 +1667,7 @@ impl RegionSetOwner {
                         index: *index,
                         old_index: *old_index,
                         old_uniq: *old_uniq,
-                        kind: *kind,
+                        carrier: *carrier,
                     };
                     fun.validate_marker(source.marker())
                         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;

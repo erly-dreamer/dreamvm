@@ -1584,7 +1584,7 @@ impl OwnedTermVisitCursor {
                                 work_charged
                             );
                             let event = OwnedTermBoundedVisitEvent::BeginFun(OwnedTermFunHeader {
-                                kind: fun.kind,
+                                kind: fun.carrier.kind(),
                                 module: fun.module.atom().clone(),
                                 function: fun.function.atom().clone(),
                                 arity: fun.arity,
@@ -2455,7 +2455,7 @@ impl OwnedTerm {
                             emit(
                                 visitor,
                                 OwnedTermVisitEvent::BeginFun(OwnedTermFunHeader {
-                                    kind: fun.kind,
+                                    kind: fun.carrier.kind(),
                                     module: fun.module.atom().clone(),
                                     function: fun.function.atom().clone(),
                                     arity: fun.arity,

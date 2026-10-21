@@ -475,7 +475,7 @@ impl<'build> TermBuilder<'build> {
             index,
             old_index,
             old_uniq,
-            kind,
+            carrier: FunCarrier::ordinary(kind),
         });
         self.push_value(TermBuildValue::Node(node))
     }

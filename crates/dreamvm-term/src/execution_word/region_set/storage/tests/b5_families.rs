@@ -494,7 +494,7 @@ fn resident_fun_rejects_wide_local_state_and_noncanonical_creator() {
         index: 1,
         old_index: -1,
         old_uniq: 1,
-        kind: FunKind::Local,
+        carrier: FunCarrier::Local,
     };
     let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     assert!(
@@ -3775,4 +3775,160 @@ fn b5_literal_manifest_leaves_preserve_shells_faults_and_retirement() {
     drop(payload_alias);
     assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
     assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn b5_external_fun_copy_retains_heap_shell_through_import_and_collection() {
+    let domain = Domain::new();
+    let original = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(external_fun(300))].into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+    let root = external_word(1);
+    let opened = LiveB5Source::open(&original).unwrap();
+    assert_eq!(
+        RegionSetTermRef {
+            owner: &original,
+            word: root,
+            source: Some(&opened),
+            _thread_bound: PhantomData
+        }
+        .shared_copy_words()
+        .unwrap(),
+        0
+    );
+    let before = owner_projection_state(&original);
+    for copy_literals in [false, true] {
+        let roots = [root, root];
+        let traversal = trace_region_set_detach_cohort(
+            &opened,
+            &roots,
+            RegionSetFragmentDetachFaultSelector::default(),
+            copy_literals,
+        )
+        .unwrap();
+        let detached = seal_region_set_detach_traversal(
+            &original,
+            &domain.lease,
+            &roots,
+            traversal,
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            detached.report.copied_objects,
+            if copy_literals { 2 } else { 1 }
+        );
+        assert_eq!(
+            detached.report.segment_live_words,
+            (if copy_literals { 2 } else { 1 }) * (FRAGMENT_FUN_METADATA_WORDS + 1)
+        );
+        let destination = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = destination
+            .prepare_fragment_heap_copy_transit(&domain.lease, detached.fragment)
+            .unwrap();
+        let imported = destination
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("a copied fun retains its original shell placement"));
+        let expected_words = if copy_literals { 4 } else { 0 };
+        assert_eq!(imported.imported_allocation_words, expected_words);
+        assert_eq!(
+            imported.exported_roots[0] == imported.exported_roots[1],
+            !copy_literals
+        );
+        let (heap, _, _) = imported
+            .owner
+            .heap_word_observation_for_roots(&domain.lease, &imported.exported_roots, None)
+            .unwrap();
+        assert_eq!(heap.young_words + heap.old_words, expected_words);
+        let collected = imported
+            .owner
+            .collect_stopped(imported.exported_roots)
+            .ok()
+            .unwrap();
+        let live = LiveB5Source::open(&collected.owner).unwrap();
+        for root in &collected.roots {
+            let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+                panic!("a fun remains cold")
+            };
+            let (_, _, record) = live
+                .record_pointer(reference.owner_slot() as usize - 1)
+                .unwrap();
+            assert_eq!(
+                record.fun().carrier,
+                if copy_literals {
+                    FunCarrier::CopiedExternal
+                } else {
+                    FunCarrier::GlobalExport
+                }
+            );
+            let view = RegionSetTermRef {
+                owner: &collected.owner,
+                word: *root,
+                source: Some(&live),
+                _thread_bound: PhantomData,
+            };
+            assert_eq!(
+                view.shared_copy_words().unwrap(),
+                if copy_literals { 2 } else { 0 }
+            );
+        }
+        let (heap, _, _) = collected
+            .owner
+            .heap_word_observation_for_roots(&domain.lease, &collected.roots, None)
+            .unwrap();
+        assert_eq!(heap.young_words + heap.old_words, expected_words);
+        // A later ordinary copy preserves heap placement and runtime aliases.
+        let repeated = [collected.roots[0], collected.roots[0]];
+        let traversal = trace_region_set_detach_cohort(
+            &live,
+            &repeated,
+            RegionSetFragmentDetachFaultSelector::default(),
+            false,
+        )
+        .unwrap();
+        let later = seal_region_set_detach_traversal(
+            &collected.owner,
+            &domain.lease,
+            &repeated,
+            traversal,
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+        .unwrap();
+        assert_eq!(later.report.copied_objects, 1);
+        let terms = later
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .collect::<Vec<_>>();
+        let root = terms[0].clone_persistent_root_for_semantics();
+        let crate::execution_word::persistent_map::PersistentRootProjection::Fragment {
+            backing,
+            resolved,
+        } = root.project().unwrap()
+        else {
+            panic!("the detached fun owns its shell")
+        };
+        assert_eq!(
+            backing.fun_projection(resolved).unwrap().carrier,
+            if copy_literals {
+                FunCarrier::CopiedExternal
+            } else {
+                FunCarrier::GlobalExport
+            }
+        );
+        drop(live);
+        collected.owner.close();
+        assert_eq!(owner_projection_state(&original), before);
+    }
+    drop(opened);
+    original.close();
 }
