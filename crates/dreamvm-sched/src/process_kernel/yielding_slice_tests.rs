@@ -249,13 +249,13 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                             .kernel
                             .with_beam_task(&caller, |task| {
                                 use dreamvm_ir::Instruction;
-                                let instruction = probe_module
-                                    .module()
-                                    .instructions
-                                    .get(task.interp.ip);
+                                let instruction =
+                                    probe_module.module().instructions.get(task.interp.ip);
                                 let dest = match instruction {
-                                    Some(Instruction::CallExt { dest, .. }
-                                    | Instruction::CallExtOnly { dest, .. }) => dest,
+                                    Some(
+                                        Instruction::CallExt { dest, .. }
+                                        | Instruction::CallExtOnly { dest, .. },
+                                    ) => dest,
                                     _ => return false,
                                 };
                                 probe_module

@@ -3257,7 +3257,9 @@ fn selected_process_info_key_is_valid(key: TermRef<'_>) -> Result<bool, ()> {
     .ok_or(())?
 }
 
-fn selected_process_info_request(args: BifArgs<'_>) -> Result<(SelectedIntrospectRequest, u32), ()> {
+fn selected_process_info_request(
+    args: BifArgs<'_>,
+) -> Result<(SelectedIntrospectRequest, u32), ()> {
     args.with_term_ref(1, |key| {
         if let Some(atom) = key.as_atom().map_err(|_| ())? {
             return selected_process_info_atom_request(&atom)
@@ -3435,9 +3437,9 @@ fn bif_process_info_selected<'call>(
                 .expect("a rejected introspection effect leaves the terminal available");
         }
     };
-    // OTP 29.0.5 erl_bif_info.c::process_info_aux increments reds once
-    // per requested item, including duplicates. An empty list costs zero;
-    // invalid or absent targets return before the item loop.
+    // OTP 29.0.5 erl_bif_info.c::erts_process_info calls process_info_aux
+    // once per distinct atom index and once per dictionary tuple occurrence.
+    // An empty list costs zero; invalid or absent targets return first.
     call.charge_extra_reductions(items);
     selected_process_info_trap(wait)
 }

@@ -10444,12 +10444,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // lexical workspace. Its first call entry has already
                     // been paid, and the retained same-IP replay skips that
                     // entry. Keep the debit across this service boundary.
-                    let retained_ets_entry = self.process.resident_ets.as_ref().is_some_and(
-                        |holder| {
+                    let retained_ets_entry =
+                        self.process.resident_ets.as_ref().is_some_and(|holder| {
                             holder.resume_ip == resume_ip
                                 && holder.owner.same_owner(self.cur_module.owner())
-                        },
-                    );
+                        });
                     self.process.fcalls = if retained_ets_entry {
                         fcalls
                     } else {
