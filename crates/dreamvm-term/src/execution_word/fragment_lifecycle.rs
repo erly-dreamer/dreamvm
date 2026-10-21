@@ -4136,27 +4136,23 @@ impl OwnedTerm {
                     let resolved = root
                         .resolve()
                         .map_err(|_| OwnedTermImportBatchPreparationRejection::InvalidSharedRoot)?;
-                    let fragment = root.fragment.clone();
                     let source = shared.iter().position(|candidate| {
                         same_shared_import_binding(
                             &candidate.fragment,
                             candidate.persistent_value_source.as_ref(),
-                            &fragment,
+                            &root.fragment,
                             persistent_value_source,
                         )
                     });
                     let source = match source {
-                        Some(source) => {
-                            drop(fragment);
-                            source
-                        }
+                        Some(source) => source,
                         None => {
                             shared
                                 .try_reserve(1)
                                 .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
                             let source = shared.len();
                             shared.push(SharedBuilder {
-                                fragment,
+                                fragment: root.fragment.clone(),
                                 roots: Vec::new(),
                                 persistent_value_source: persistent_value_source.map(Arc::clone),
                             });

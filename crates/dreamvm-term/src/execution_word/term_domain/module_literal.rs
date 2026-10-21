@@ -1266,12 +1266,12 @@ impl ActivatedModuleLiteralSelection<'_> {
             roots: Vec<GroupedLiteralRoot>,
         }
 
-        enum InputRole {
+        enum InputRole<'a> {
             Inline(ActivatedModuleLiteralInline),
             SharedRoot {
                 root: usize,
                 expected_hamt_state: Option<usize>,
-                hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
+                hamts: Option<&'a Arc<ActivatedModuleLiteralHamtCohort>>,
             },
         }
 
@@ -1304,7 +1304,7 @@ impl ActivatedModuleLiteralSelection<'_> {
                 }) => InputRole::SharedRoot {
                     root: *root,
                     expected_hamt_state: None,
-                    hamts: value.state.hamts.clone(),
+                    hamts: value.state.hamts.as_ref(),
                 },
                 ActivatedModuleLiteralSelectionStorage::Role(ActivatedModuleLiteralRole {
                     storage: ActivatedModuleLiteralRoleStorage::Hamt { root, state_index },
@@ -1318,7 +1318,6 @@ impl ActivatedModuleLiteralSelection<'_> {
                             .hamts
                             .as_ref()
                             .filter(|cohort| cohort.store(*state_index).is_some())
-                            .cloned()
                             .ok_or(ModuleLiteralValueBatchPreparationRejection::InvalidRole)?,
                     ),
                 },
@@ -1355,11 +1354,12 @@ impl ActivatedModuleLiteralSelection<'_> {
                         .position(|(candidate, _, _, _)| *candidate == root);
                     let selected = match selected {
                         Some(selected) => {
-                            let same_hamts = match (&shared[source].roots[selected].3, &hamts) {
-                                (None, None) => true,
-                                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                                (None, Some(_)) | (Some(_), None) => false,
-                            };
+                            let same_hamts =
+                                match (shared[source].roots[selected].3.as_ref(), hamts) {
+                                    (None, None) => true,
+                                    (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                                    (None, Some(_)) | (Some(_), None) => false,
+                                };
                             if shared[source].roots[selected].2 != expected_hamt_state
                                 || !same_hamts
                             {
@@ -1382,7 +1382,7 @@ impl ActivatedModuleLiteralSelection<'_> {
                                 root,
                                 selected_root,
                                 expected_hamt_state,
-                                hamts,
+                                hamts.map(Arc::clone),
                             ));
                             selected
                         }
