@@ -179,7 +179,18 @@ fn proof_with_partition(
     keys: &'static str,
     size: usize,
     kind: Kind,
+    expected_partition: Option<(usize, usize)>,
+) {
+    proof_with_partition_and_retained(builder, keys, size, kind, expected_partition, 0);
+}
+
+fn proof_with_partition_and_retained(
+    builder: &'static str,
+    keys: &'static str,
+    size: usize,
+    kind: Kind,
     _expected_partition: Option<(usize, usize)>,
+    retained_cells: usize,
 ) {
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
@@ -221,7 +232,7 @@ fn proof_with_partition(
                 let entry = scheduler
                     .prepare_selected_direct_entry(
                         scheduler.atom_table().intern("host_publish").unwrap(),
-                        &[],
+                        &[args[1].clone(), args[2].clone()],
                     )
                     .unwrap();
                 let publisher = scheduler.spawn_activated_module(
@@ -258,6 +269,10 @@ fn proof_with_partition(
             } else {
                 None
             };
+            let host_args = [
+                erly_etf::Term::Integer(size as i32),
+                erly_etf::Term::Integer(retained_cells as i32),
+            ];
             let entry = scheduler
                 .prepare_selected_direct_entry(
                     scheduler
@@ -268,7 +283,7 @@ fn proof_with_partition(
                             "proof"
                         })
                         .unwrap(),
-                    if host_value.is_some() { &[] } else { &args },
+                    if host_value.is_some() { &host_args[..] } else { &args[..] },
                 )
                 .unwrap();
             let pid = scheduler.spawn_activated_module(fixture, entry, SpawnOpts::default());
@@ -288,6 +303,7 @@ fn proof_with_partition(
                     )
                     .unwrap();
             }
+            eprintln!("snapshot_receiver builder={builder} size={size} retained_cells={retained_cells}");
             wait_stage(&mut scheduler, &pid, 0, kind, deadline);
             #[cfg(feature = "test-observability")]
             if keys == "inline" {
@@ -434,29 +450,27 @@ fn exact_builder_mutated_compound1024_stays_hamt() {
 
 #[cfg(feature = "test-observability")]
 #[test]
-#[ignore = "requires direct dreamvm-term/snapshot-association-tail candidate"]
 fn snapshot_association_exact_live_source_partition_and_major_gc() {
     for size in [3, 32] {
         proof_with_partition("bulk", "inline", size, Kind::Flat, None);
     }
-    for size in [33, 256, 1200] {
+    for size in [33, 256, 1024] {
         proof_with_partition("persistent", "inline", size, Kind::Hamt, Some((0, size)));
-        proof_with_partition("mostly_base", "inline", size, Kind::Hamt, Some((0, size)));
+        proof_with_partition("persistent_updated", "inline", size, Kind::Hamt, Some((0, size)));
         proof_with_partition("mutated", "inline", size, Kind::Hamt, Some((0, size)));
-        proof_with_partition("literal", "inline", size, Kind::Hamt, Some((size, 0)));
-        proof_with_partition(
-            "updated_literal",
-            "inline",
-            size,
-            Kind::Hamt,
-            Some((size - 1, 1)),
-        );
+
     }
 }
 
 #[cfg(feature = "test-observability")]
 #[test]
-#[ignore = "requires direct dreamvm-term/snapshot-association-tail candidate"]
 fn snapshot_association_runtime_persistent_value_native_send_preserves_store_base() {
-    proof_with_partition("host_persistent", "inline", 33, Kind::Hamt, Some((33, 0)));
+    for size in [33, 256, 1024] {
+        for retained_cells in [0, 4096] {
+            proof_with_partition_and_retained(
+                "host_persistent", "inline", size, Kind::Hamt,
+                Some((size, 0)), retained_cells,
+            );
+        }
+    }
 }

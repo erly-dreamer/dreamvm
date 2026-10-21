@@ -6632,7 +6632,7 @@ enum PendingPersistentMapSnapshotRole {
 #[derive(Clone, Copy)]
 enum SnapshotConsHead {
     Word(ExecutionWord),
-    #[cfg(feature = "snapshot-association-tail")]
+
     Association {
         key: ExecutionWord,
         value: ExecutionWord,
@@ -11257,7 +11257,7 @@ impl RegionSetOwner {
         }
         let cons_offset = match head {
             SnapshotConsHead::Word(_) => 0,
-            #[cfg(feature = "snapshot-association-tail")]
+
             SnapshotConsHead::Association { .. } => 3,
         };
         let words = cons_offset + 2;
@@ -11283,7 +11283,7 @@ impl RegionSetOwner {
                 initialized[0] = ObjectStorageWord::execution(head);
                 initialized[1] = ObjectStorageWord::execution(tail);
             }
-            #[cfg(feature = "snapshot-association-tail")]
+
             SnapshotConsHead::Association { key, value } => {
                 let tuple = ExecutionWord::direct(
                     core.young.pointer(descriptor.young_len).ok()?,
@@ -11353,7 +11353,7 @@ impl RegionSetOwner {
         let (result, _) = self.append_cons_in_geometry(&geometry, head, accumulator)?;
         let (constructed_objects, constructed_words) = match head {
             SnapshotConsHead::Word(_) => (1, 2),
-            #[cfg(feature = "snapshot-association-tail")]
+
             SnapshotConsHead::Association { .. } => (2, 5),
         };
         Some(RegionSetTermBuildCommit {

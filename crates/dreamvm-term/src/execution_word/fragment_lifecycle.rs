@@ -2537,10 +2537,7 @@ impl FragmentVmDomain {
         Ok(building)
     }
 
-    #[cfg(all(
-        feature = "snapshot-association-tail",
-        any(test, feature = "test-observability")
-    ))]
+    #[cfg(any(test, feature = "test-observability"))]
     pub(in crate::execution_word) fn record_snapshot_inline_association_append(&self) {
         increment(
             &self.0.counters.snapshot_inline_association_appends,

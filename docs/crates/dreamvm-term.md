@@ -1,11 +1,11 @@
-The direct default-off `snapshot-association-tail` candidate admits a Store
-snapshot Association only when its key and value have already resolved to
-inline words. It extends the existing checked cons writer to publish the
-five-word tuple-plus-cons tail atomically under the same complete-root
-transaction. Capacity, noninline inputs, and selected fault points keep the
-original replacement path. Checkpoints, ordering and logical billing stay
-with the existing consumers. The candidate has no facade forwarding and no
-performance qualification yet.
+Store snapshot Associations append to the checked young tail when both
+resolved fields are inline and five words fit. The same complete-root
+transaction and cons writer publish the tuple-plus-cons extent last.
+Capacity, noninline inputs and selected fault points retain the existing
+replacement path; checkpoints, ordering and logical billing remain with
+the consumer. Ordinary copied maps normalize to resident overlays. Original
+persistent values delivered through native ingress can retain Store bases,
+so source qualification follows the actual receiver graph.
 
 Persistent-binding normalization uses the existing detach traversal with a
 closed borrowed resident/original source view. Original Fragment selections

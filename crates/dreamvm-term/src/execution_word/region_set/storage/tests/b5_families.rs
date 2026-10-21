@@ -2345,10 +2345,8 @@ fn persistent_map_snapshot_roles_preserve_large_representation_order_and_exact_e
             }
             roots[1] = commit.exported_root;
         }
-        assert_eq!(
+        assert!(
             appended > 0,
-            role != RegionSetPersistentMapSnapshotRole::Association
-                || cfg!(feature = "snapshot-association-tail"),
             "eligible inline snapshot roles use reserved direct tail space"
         );
 
@@ -3452,7 +3450,6 @@ fn b5_borrowed_original_detach_keeps_provenance_and_occurrence_aliases() {
     assert!(probe.upgrade().is_none());
 }
 
-#[cfg(feature = "snapshot-association-tail")]
 #[test]
 fn snapshot_association_tail_exact_fit_is_atomic_and_survives_collection() {
     let domain = Domain::new();
@@ -3555,7 +3552,6 @@ fn snapshot_association_tail_exact_fit_is_atomic_and_survives_collection() {
     }
 }
 
-#[cfg(feature = "snapshot-association-tail")]
 #[test]
 fn snapshot_association_step_preserves_fallback_fault_and_complete_roots() {
     let domain = Domain::new();

@@ -673,7 +673,7 @@ impl RegionSetOwner {
                         binary_vheap_base,
                     )
                 }
-                #[cfg(feature = "snapshot-association-tail")]
+
                 PersistentMapSnapshotBuildRole::Association {
                     key: PersistentMapPairBuildRoot::Inline(key),
                     value: PersistentMapPairBuildRoot::Inline(value),
@@ -692,10 +692,7 @@ impl RegionSetOwner {
             None
         };
         if let Some(commit) = append {
-            #[cfg(all(
-                feature = "snapshot-association-tail",
-                any(test, feature = "test-observability")
-            ))]
+            #[cfg(any(test, feature = "test-observability"))]
             if matches!(
                 build_role,
                 PersistentMapSnapshotBuildRole::Association { .. }
