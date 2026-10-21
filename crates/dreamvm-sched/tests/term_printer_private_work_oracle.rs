@@ -88,7 +88,15 @@ fn real_printer_receipts_match_pinned_otp_without_gc() {
         panic!("pinned printer oracle returned {reference:?}");
     };
     assert_eq!(reference_parts.len(), 3);
-    assert_eq!(receipt_rows(&result), reference_parts[0]);
+    let Term::List {
+        elements: reference_rows,
+        tail: reference_tail,
+    } = &reference_parts[0]
+    else {
+        panic!("pinned printer receipt rows returned {:?}", reference_parts[0]);
+    };
+    assert_eq!(**reference_tail, Term::Nil);
+    assert_eq!(receipt_rows(&result), *reference_rows);
     let Term::List { elements, tail } = &result else {
         panic!("printer receipt fixture returned {result:?}");
     };
@@ -125,7 +133,7 @@ fn real_printer_receipts_match_pinned_otp_without_gc() {
         assert_eq!(**summary, Term::Tuple(vec![atom("ok"), atom("true")]));
     }
     let sort_result = run_dream("sort_worker_receipt");
-    let Term::Tuple(sort_receipt) = sort_result else {
+    let Term::Tuple(sort_receipt) = &sort_result else {
         panic!("printer sort receipt returned {sort_result:?}");
     };
     assert_eq!(sort_receipt.len(), 3);
@@ -141,7 +149,7 @@ fn real_printer_receipts_match_pinned_otp_without_gc() {
 #[test]
 fn real_printer_returns_complete_pinned_otp_byte_charlists() {
     let reference = pinned_oracle();
-    let Term::Tuple(parts) = reference else {
+    let Term::Tuple(parts) = &reference else {
         panic!("pinned printer oracle returned {reference:?}");
     };
     assert_eq!(parts.len(), 3);
