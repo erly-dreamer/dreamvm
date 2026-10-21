@@ -1,5 +1,7 @@
 # Rust LiveView
 
+Status: Current.
+
 Rust application callbacks join the real Phoenix LiveView channel. Phoenix
 keeps the socket, lifecycle, assign bookkeeping, diff engine and transport.
 A small companion BEAM module adapts typed Rust results to those contracts.

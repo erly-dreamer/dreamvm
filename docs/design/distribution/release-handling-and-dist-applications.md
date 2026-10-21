@@ -1,5 +1,7 @@
 # Release handling and distributed applications
 
+Status: Current.
+
 DREAM supports same-ERTS OTP release upgrades and the basic distributed
 application lifecycle. Release orchestration stays in OTP's BEAM modules;
 DREAM supplies the code-generation, process, file, and restart primitives those

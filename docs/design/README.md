@@ -66,10 +66,6 @@ row layout, and the reduction cost model.
 - [Scheduler migration](scheduler/scheduler-migration.md)
 - [Process row end state](scheduler/process-row-endstate.md)
 - [Reduction cost model](scheduler/reduction-cost-model.md)
-- [Scheduler decomposition](scheduler/sched-decomposition.md) and
-  [environment decomposition](scheduler/scheduler-environment-decomposition.md)
- : crate-layout notes that belong inside the multi-scheduler design; folding
-  them in is a pending cleanup.
 
 ### [`process/`](process/)
 

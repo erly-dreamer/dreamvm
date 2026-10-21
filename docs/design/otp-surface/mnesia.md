@@ -1,5 +1,7 @@
 # mnesia: v0.6-IN drop-in state store
 
+Status: Current.
+
 **Scope locked 2026-06-29. mnesia is v0.6-IN.**
 
 This is the standalone scope doc consolidating DREAM's mnesia surface. There is

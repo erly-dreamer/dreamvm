@@ -1,5 +1,7 @@
 # Bitstrings and sub-binaries
 
+Status: Current.
+
 DREAM represents Erlang bitstrings at bit precision. Binary matching,
 construction, comparison, hashing, display, and ETF conversion all preserve
 the same significant bits as OTP, including values whose size is not divisible

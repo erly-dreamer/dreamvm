@@ -1,5 +1,7 @@
 # Native code inside DREAM
 
+Status: Current.
+
 This document describes the runtime boundary used by built-in functions,
 compiled-in Rust replacements for NIF-backed modules, and native Rust
 processes. It is a maintainer reference for the current implementation. Rust

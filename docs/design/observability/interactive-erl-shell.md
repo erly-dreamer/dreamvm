@@ -1,5 +1,7 @@
 # Interactive I/O and remote shells
 
+Status: Current.
+
 DREAM supports three user-I/O shapes:
 
 - local terminal sessions through `dreamvm erl` and `dreamvm iex`;

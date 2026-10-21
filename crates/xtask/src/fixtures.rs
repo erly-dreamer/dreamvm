@@ -92,6 +92,28 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
                 .join("dreamvm-logging")
                 .join("fixtures"),
         },
+        FixtureLocation {
+            label: "dreamvm-liveview",
+            sources_dir: workspace_root
+                .join("crates")
+                .join("dreamvm-liveview")
+                .join("sources"),
+            fixtures_dir: workspace_root
+                .join("crates")
+                .join("dreamvm-liveview")
+                .join("fixtures"),
+        },
+        FixtureLocation {
+            label: "dreamvm-test",
+            sources_dir: workspace_root
+                .join("crates")
+                .join("dreamvm-test")
+                .join("sources"),
+            fixtures_dir: workspace_root
+                .join("crates")
+                .join("dreamvm-test")
+                .join("fixtures"),
+        },
     ]
 }
 
@@ -160,6 +182,7 @@ fn gen_one_location(
 
     let mut erl_sources: Vec<PathBuf> = Vec::new();
     let mut asm_sources: Vec<PathBuf> = Vec::new();
+    let mut ex_sources: Vec<PathBuf> = Vec::new();
 
     for entry in entries {
         let entry = entry.map_err(|e| format!("reading sources entry: {e}"))?;
@@ -167,13 +190,7 @@ fn gen_one_location(
         match path.extension().and_then(|e| e.to_str()) {
             Some("erl") => erl_sources.push(path),
             Some("S") => asm_sources.push(path),
-            Some("ex") => {
-                eprintln!(
-                    "gen-fixtures [{label}]: skipping {} (Elixir fixture compilation is unsupported)",
-                    path.display(),
-                    label = loc.label
-                );
-            }
+            Some("ex") => ex_sources.push(path),
             Some("gleam") => {
                 eprintln!(
                     "gen-fixtures [{label}]: skipping {} (Gleam fixture compilation is unsupported)",
@@ -187,14 +204,7 @@ fn gen_one_location(
 
     erl_sources.sort();
     asm_sources.sort();
-
-    if erl_sources.is_empty() {
-        return Err(format!(
-            "gen-fixtures [{}]: no .erl sources found in {}",
-            loc.label,
-            loc.sources_dir.display()
-        ));
-    }
+    ex_sources.sort();
 
     // Compute each provenance-bearing source hash before compiling. Besides
     // recording provenance, this lets an unchanged run skip compilation.
@@ -239,6 +249,26 @@ fn gen_one_location(
         let sha256_hex = sha256_of_file(source)?;
         source_hashes.push((stem, sha256_hex));
     }
+    for source in &ex_sources {
+        let sha256_hex = sha256_of_file(source)?;
+        let candidate_stems = elixir_candidate_stems(source);
+
+        let mut matched = false;
+        for stem in candidate_stems {
+            let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
+            if beam_path.exists() && !source_hashes.iter().any(|(s, _)| s == &stem) {
+                source_hashes.push((stem, sha256_hex.clone()));
+                matched = true;
+            }
+        }
+        if !matched {
+            eprintln!(
+                "gen-fixtures [{label}]: skipping {} provenance (no matching .beam)",
+                source.display(),
+                label = loc.label
+            );
+        }
+    }
 
     // Escript-generated fixtures are committed prebuilt and are not recompiled
     // here. Record the combined hash of each
@@ -259,6 +289,14 @@ fn gen_one_location(
     }
 
     source_hashes.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if erl_sources.is_empty() && source_hashes.is_empty() {
+        return Err(format!(
+            "gen-fixtures [{}]: no sources found in {}",
+            loc.label,
+            loc.sources_dir.display()
+        ));
+    }
 
     let provenance_path = loc.fixtures_dir.join(".provenance.toml");
     let existing_hashes = read_existing_source_hashes(&provenance_path);
@@ -308,41 +346,46 @@ fn gen_one_location(
         // compiling. Ordinary sources share one erlc invocation; fixtures
         // whose filename differs from their declared module retain the
         // individual temporary-copy path.
-        let (batch_sources, individual_sources) = partition_erl_sources(&erl_sources)?;
-        if !batch_sources.is_empty() {
-            eprintln!(
-                "gen-fixtures [{label}]: compiling {} ordinary source(s) in one batch ...",
-                batch_sources.len(),
-                label = loc.label
-            );
-            match compile_erl_batch_with_retry(&batch_sources, &loc.sources_dir, &loc.fixtures_dir)
-            {
-                Ok(()) => compiled += batch_sources.len(),
-                Err(batch_error) => {
-                    eprintln!(
-                        "gen-fixtures [{label}]: batch compile failed; retrying each source \
-                         independently to preserve failure isolation: {batch_error}",
-                        label = loc.label
-                    );
-                    compile_erl_individually(
-                        &batch_sources,
-                        &loc.sources_dir,
-                        &loc.fixtures_dir,
-                        loc.label,
-                        &mut compiled,
-                        &mut failed,
-                    );
+        if !erl_sources.is_empty() {
+            let (batch_sources, individual_sources) = partition_erl_sources(&erl_sources)?;
+            if !batch_sources.is_empty() {
+                eprintln!(
+                    "gen-fixtures [{label}]: compiling {} ordinary source(s) in one batch ...",
+                    batch_sources.len(),
+                    label = loc.label
+                );
+                match compile_erl_batch_with_retry(
+                    &batch_sources,
+                    &loc.sources_dir,
+                    &loc.fixtures_dir,
+                ) {
+                    Ok(()) => compiled += batch_sources.len(),
+                    Err(batch_error) => {
+                        eprintln!(
+                            "gen-fixtures [{label}]: batch compile failed; retrying each source \
+                             independently to preserve failure isolation: {batch_error}",
+                            label = loc.label
+                        );
+                        compile_erl_individually(
+                            &batch_sources,
+                            &loc.sources_dir,
+                            &loc.fixtures_dir,
+                            loc.label,
+                            &mut compiled,
+                            &mut failed,
+                        );
+                    }
                 }
             }
+            compile_erl_individually(
+                &individual_sources,
+                &loc.sources_dir,
+                &loc.fixtures_dir,
+                loc.label,
+                &mut compiled,
+                &mut failed,
+            );
         }
-        compile_erl_individually(
-            &individual_sources,
-            &loc.sources_dir,
-            &loc.fixtures_dir,
-            loc.label,
-            &mut compiled,
-            &mut failed,
-        );
     } else {
         eprintln!(
             "gen-fixtures [{label}]: sources and OTP unchanged -- skipping recompilation",
@@ -1417,7 +1460,7 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
             let Some((source_path, source_ext)) = resolve_fixture_source(&loc.sources_dir, &stem)
             else {
                 errors.push(format!(
-                    "MISSING SOURCE [{label}]: {stem}.erl (or {stem}.S) not found in {} \
+                    "MISSING SOURCE [{label}]: {stem}.erl (or {stem}.S / .ex) not found in {} \
                      (provenance entry exists but source is gone)",
                     loc.sources_dir.display(),
                     label = loc.label
@@ -1569,6 +1612,14 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
                 &sha256_hex,
             )?;
             source_hashes.push((stem, sha256_hex));
+        } else if ext == "ex" {
+            let sha256_hex = sha256_of_file(&path)?;
+            for stem in elixir_candidate_stems(&path) {
+                let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
+                if beam_path.exists() && !source_hashes.iter().any(|(s, _)| s == &stem) {
+                    source_hashes.push((stem, sha256_hex.clone()));
+                }
+            }
         }
     }
 
@@ -1645,17 +1696,89 @@ fn ensure_refresh_does_not_bless_changed_erl(
     Ok(())
 }
 
+/// Extract all module names declared as `defmodule <Mod> do` in an Elixir source file.
+///
+/// Returns each module name formatted with the standard `Elixir.` prefix (e.g.
+/// `"Elixir.DreamVM.LiveView.Adapter"`), matching the stem of its compiled `.beam`.
+fn elixir_candidate_stems(path: &Path) -> Vec<String> {
+    let mut candidate_stems = elixir_modules_in_file(path);
+    if let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) {
+        candidate_stems.push(file_stem.to_string());
+        if !file_stem.starts_with("Elixir.") {
+            candidate_stems.push(format!("Elixir.{file_stem}"));
+        }
+    }
+    candidate_stems.sort();
+    candidate_stems.dedup();
+    candidate_stems
+}
+
+fn elixir_modules_in_file(path: &Path) -> Vec<String> {
+    let mut modules = Vec::new();
+    if let Ok(content) = std::fs::read_to_string(path) {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("defmodule") {
+                let rest = rest.trim_start();
+                if let Some(mod_name) = rest.split(|c: char| c.is_whitespace() || c == ',').next()
+                    && !mod_name.is_empty()
+                {
+                    let after_trimmed = rest[mod_name.len()..].trim_start();
+                    if after_trimmed == "do"
+                        || after_trimmed.starts_with("do ")
+                        || after_trimmed.starts_with("do\t")
+                        || after_trimmed.starts_with("do,")
+                        || after_trimmed.starts_with(", do:")
+                    {
+                        modules.push(format!("Elixir.{mod_name}"));
+                    }
+                }
+            }
+        }
+    }
+    modules
+}
+
+/// Resolve an Elixir module fixture stem to its source `.ex` file under `sources_dir`.
+///
+/// Handles both direct stem matches (e.g. `Mod.ex` for `Elixir.Mod`) and scanning
+/// `.ex` files for `defmodule <Mod> do`.
+fn resolve_elixir_source(sources_dir: &Path, stem: &str) -> Option<PathBuf> {
+    let mod_name = stem.strip_prefix("Elixir.").unwrap_or(stem);
+
+    let direct = sources_dir.join(format!("{mod_name}.ex"));
+    if direct.exists() {
+        return Some(direct);
+    }
+
+    let mut ex_files: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(sources_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("ex") {
+                ex_files.push(path);
+            }
+        }
+    }
+    ex_files.sort();
+
+    let expected_elixir_stem = format!("Elixir.{mod_name}");
+    ex_files
+        .into_iter()
+        .find(|path| elixir_modules_in_file(path).contains(&expected_elixir_stem))
+}
+
 /// Resolve a fixture stem to its source file under `sources_dir`.
 ///
 /// Prefers `{stem}.erl` (the compiled source of record); falls back to
 /// `{stem}.S` (hand-crafted BEAM assembly fixtures whose `.beam` is committed
 /// pre-built -- no current OTP compiler emits them directly, e.g.
-/// `bs_test_tail2_fixture`). Returns the source path and its extension label
-/// (`"erl"` or `"S"`), or `None` if neither exists.
+/// `bs_test_tail2_fixture`) and `.ex` (Elixir companion fixtures). Returns the
+/// source path and its extension label (`"erl"`, `"S"`, or `"ex"`), or `None` if
+/// none exists.
 ///
 /// Every pass resolves sources the same way; keeping the logic in one place
-/// prevents them from drifting (a hardcoded `.erl` once falsely flagged every
-/// `.S`-backed fixture as MISSING).
+/// prevents them from drifting.
 fn resolve_fixture_source(sources_dir: &Path, stem: &str) -> Option<(PathBuf, &'static str)> {
     let erl_path = sources_dir.join(format!("{stem}.erl"));
     if erl_path.exists() {
@@ -1664,6 +1787,13 @@ fn resolve_fixture_source(sources_dir: &Path, stem: &str) -> Option<(PathBuf, &'
     let asm_path = sources_dir.join(format!("{stem}.S"));
     if asm_path.exists() {
         return Some((asm_path, "S"));
+    }
+    let ex_path = sources_dir.join(format!("{stem}.ex"));
+    if ex_path.exists() {
+        return Some((ex_path, "ex"));
+    }
+    if let Some(path) = resolve_elixir_source(sources_dir, stem) {
+        return Some((path, "ex"));
     }
     None
 }
@@ -2296,6 +2426,40 @@ arith     = \"cafebabe\"\n\
             resolve_fixture_source(dir.path(), "ghost").is_none(),
             "a stem with no source must resolve to None"
         );
+    }
+
+    /// An Elixir module stem resolves to its .ex source declaring `defmodule <Mod> do`.
+    #[test]
+    fn resolve_fixture_source_resolves_elixir_module_via_defmodule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sources = dir.path();
+        std::fs::write(
+            sources.join("liveview_adapter.ex"),
+            b"defmodule DreamVM.LiveView.Adapter do\n  def mount, do: :ok\nend\n",
+        )
+        .expect("write .ex");
+
+        let (path, ext) = resolve_fixture_source(sources, "Elixir.DreamVM.LiveView.Adapter")
+            .expect("must resolve via defmodule scan");
+        assert_eq!(ext, "ex");
+        assert_eq!(path.file_name().unwrap(), "liveview_adapter.ex");
+    }
+
+    /// An Elixir module stem resolves via direct stem match without the `Elixir.` prefix.
+    #[test]
+    fn resolve_fixture_source_resolves_elixir_module_direct_stem() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sources = dir.path();
+        std::fs::write(
+            sources.join("DreamVM.Test.Clock.ex"),
+            b"defmodule DreamVM.Test.Clock do\nend\n",
+        )
+        .expect("write .ex");
+
+        let (path, ext) = resolve_fixture_source(sources, "Elixir.DreamVM.Test.Clock")
+            .expect("must resolve via direct stem without Elixir prefix");
+        assert_eq!(ext, "ex");
+        assert_eq!(path.file_name().unwrap(), "DreamVM.Test.Clock.ex");
     }
 
     /// `check-fixture-provenance` succeeds when .beam, .erl source, and

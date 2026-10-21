@@ -1,6 +1,6 @@
 # KA-3 / KA-4: native erly file device `get_until` + sole file front door
 
-Status note (currentness): KA-3 has SHIPPED. The `request_apply`
+Status: Current. KA-3 has SHIPPED. The `request_apply`
 primitive, `HostOp::ApplyMfa`, the `get_until` device state machine, and
 the transient-applier trampoline are integrated; `file:consult/1`,
 `file:path_consult/2`, and `dets` are served on every path through the

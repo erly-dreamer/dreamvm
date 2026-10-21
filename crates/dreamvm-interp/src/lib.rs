@@ -1131,7 +1131,7 @@ pub struct ProcessBifCtx<'a> {
     /// Threaded as flat borrows so the lifetimes stay covariant like the other
     /// `Option<&'a _>` fields. `None` disables the `code:*` interception.
     ///
-    /// Chunk 4 of `docs/design/scheduler/scheduler-environment-decomposition.md`: each
+    /// `docs/design/scheduler/multi-scheduler-runtime.md` ("Synchronization choices"): each
     /// BIF that mutates the code server acquires the mutex per-operation (not
     /// per-slot).
     ///
@@ -1143,7 +1143,7 @@ pub struct ProcessBifCtx<'a> {
     /// The ordered `ebin` search dirs for the `code:*` BIFs (paired with
     /// `code_server`). `Some` together with `code_server` or both `None`.
     ///
-    /// Chunk 4 of `docs/design/scheduler/scheduler-environment-decomposition.md`:
+    /// `docs/design/scheduler/multi-scheduler-runtime.md` ("Synchronization choices"):
     /// read-only accesses (which/where_is_file/get_path) take a read guard;
     /// mutations (add_path*/set_path) take the write guard per-operation.
     ///
@@ -1188,7 +1188,7 @@ pub struct ProcessBifCtx<'a> {
     /// With `Some(args)` the dispatcher additionally honours every flag the
     /// operator passed on the command line, including an explicit `-mode`.
     ///
-    /// Chunk 7 of `docs/design/scheduler/scheduler-environment-decomposition.md`:
+    /// `docs/design/scheduler/multi-scheduler-runtime.md` ("Synchronization choices"):
     /// holds `Arc<InitArgs>` rather than `&'a InitArgs`. The slot-build
     /// site clones the Arc from `Environment::init_args` under a brief
     /// read lock, then drops the lock. This is the field that required the

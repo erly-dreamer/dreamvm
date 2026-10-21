@@ -1,5 +1,7 @@
 # OS monitoring
 
+Status: Current.
+
 DREAM supports the Linux metrics commonly read through OTP's `cpu_sup`,
 `memsup`, and `disksup` modules. BEAM code calls the familiar OTP functions;
 DREAM serves the supported calls from a native Rust backend using `/proc` and

@@ -1,5 +1,7 @@
 # Native callbacks and companion modules
 
+Status: Current.
+
 A linked Rust function can serve an ordinary BEAM module/function/arity call
 through the public scoped `#[bif]` API. An OTP behaviour may retain its own
 state as BEAM terms and invoke those functions in the original process. The

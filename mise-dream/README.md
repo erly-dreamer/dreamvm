@@ -4,12 +4,14 @@
 
 DREAM is a Rust BEAM-compatible VM built on erly primitives.
 
-## Status (v0.6 era)
+## Status (v0.8 era)
 
-Pre-built release tarballs are not yet published.  The plugin installs
-DREAM by building from source inside the repository.  A GitHub-releases
-download path is stubbed in `bin/install` and will replace the source
-build once v0.6 ships a tagged release.
+DREAM ships its own multi-call executable (`dreamvm`) and launcher binaries
+(`erl`, `erlc`, `escript`, `run_erl`, `to_erl`, `erl_call`, `epmd`, `typer`,
+`dialyzer`, `ct_run`, `elixir`, `elixirc`, `iex`, `mix`). The plugin installs
+DREAM by building from source inside the repository or using `cargo xtask install`.
+A GitHub-releases download path is stubbed in `bin/install` for when pre-built
+release tarballs are published.
 
 ## Install the plugin
 
@@ -25,7 +27,7 @@ mise plugin install dream https://github.com/TODO/dreamvm.git#path:mise-dream
 
 ```sh
 # Install the version matching the workspace Cargo.toml:
-mise install dream@0.4.0
+mise install dream@0.8.0
 
 # Or let mise pick the latest listed version:
 mise install dream@latest
@@ -41,13 +43,13 @@ mise install dream@latest
 
 ```sh
 # Activate for the current shell:
-mise use dream@0.4.0
+mise use dream@0.8.0
 
 # Verify:
 erl --version
 
 # Or run directly:
-mise exec dream@0.4.0 -- erl --version
+mise exec dream@0.8.0 -- erl --version
 ```
 
 ## Install layout
@@ -57,22 +59,30 @@ After installation the directory at
 
 ```
 bin/
-  erl          -- dreamvm-cli binary (the BEAM-compatible runtime)
-  erlc         -- symlink to system erlc (OTP toolchain)
-  epmd         -- pass-through shim to system epmd
-  escript      -- symlink to system escript (best-effort)
-  run_erl      -- symlink to system run_erl (best-effort)
-  to_erl       -- symlink to system to_erl (best-effort)
-  erl_call     -- symlink to system erl_call (best-effort)
-  dialyzer     -- symlink to system dialyzer (best-effort)
+  dreamvm      -- the unified runtime executable
+  erl          -- symlink to dreamvm (BEAM-compatible runtime)
+  erlc         -- symlink to dreamvm (compiler launcher)
+  escript      -- symlink to dreamvm (escript runner)
+  run_erl      -- symlink to dreamvm
+  to_erl       -- symlink to dreamvm
+  erl_call     -- symlink to dreamvm
+  epmd         -- external-EPMD compatibility shim
+  typer        -- symlink to dreamvm
+  dialyzer     -- symlink to dreamvm
+  ct_run       -- symlink to dreamvm
+  elixir       -- symlink to dreamvm
+  elixirc      -- symlink to dreamvm
+  iex          -- symlink to dreamvm
+  mix          -- symlink to dreamvm
 erts-<version>/
   bin/
     erl        -- symlink to ../../bin/erl
     erlc       -- symlink to ../../bin/erlc
     epmd       -- symlink to ../../bin/epmd
 releases/
+  start_erl.data -- "<erts_vsn> <dream_vsn>"
   <version>/
-    OTP_VERSION  -- "dream-<version>"
+    OTP_VERSION  -- "29.0.5"
 lib/             -- placeholder
 ```
 
@@ -82,17 +92,17 @@ this layout makes DREAM act as a drop-in OTP root.
 ## Prerequisites
 
 - Rust toolchain (`cargo`) in PATH.
-- OTP installed (for `erlc`, `epmd`, `escript`).  Use
-  `mise install erlang@29.0.1` to satisfy this alongside DREAM.
+- OTP installed at build time (for compiling fixtures or embedding standard
+  libraries). Use `mise install erlang@29.0.5` to satisfy this alongside DREAM.
 
-## erlc stance
+## Multi-call toolchain and erlc stance
 
-DREAM does not embed the OTP compiler.  `bin/erlc` is a symlink to the
-system `erlc` from the mise-installed OTP.  This is the ecosystem-
-citizenship position: DREAM consumes `.beam` files produced by the
-canonical toolchains; it is not a compiler.  See
-`docs/stewardship/ecosystem-citizenship.md` for rationale.
+DREAM provides multi-call launcher binaries for the full suite of OTP and
+Elixir tools (`erl`, `erlc`, `escript`, `run_erl`, `to_erl`, `erl_call`, `epmd`,
+`typer`, `dialyzer`, `ct_run`, `elixir`, `elixirc`, `iex`, `mix`). `dreamvm link`
+or `cargo xtask install` sets up these links.
 
-If `erlc` is not on PATH at install time, the symlink step is skipped
-with a warning; add OTP to your PATH and re-run `mise install` to
-create it.  See `tools/erlc_shim.sh` for a diagnostic helper.
+When delegating compilation or analysis, DREAM integrates with canonical
+ecosystem toolchains while serving as the drop-in runtime. See
+`docs/stewardship/ecosystem-citizenship.md` for rationale and
+`docs/guides/install.md` for the supported installation workflows.

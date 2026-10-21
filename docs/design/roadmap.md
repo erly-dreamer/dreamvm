@@ -1,5 +1,7 @@
 # Roadmap
 
+Status: Current.
+
 This page maps DREAM's milestones. It describes outcomes, not the implementation
 queue. Current work lives in [the plan](../process/plan.md), detailed unfinished
 work lives in the [focused maintainer plans](../plans/) and

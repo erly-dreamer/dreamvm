@@ -1,5 +1,7 @@
 # BEAM observability
 
+Status: Current.
+
 DREAM exposes the observability interfaces that BEAM applications and tools
 already know: tracing, profiling, system monitors, sequential tracing,
 process introspection, and runtime statistics. Trace messages and BIF return

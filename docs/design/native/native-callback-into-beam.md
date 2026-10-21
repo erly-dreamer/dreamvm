@@ -1,5 +1,7 @@
 # Calling BEAM code from native runtime work
 
+Status: Current.
+
 DREAM can apply an Erlang module/function pair or closure from native runtime
 code and resume with its result. This is an internal runtime mechanism for
 features such as custom EPMD modules.

@@ -310,9 +310,8 @@ maintained fairness workload demonstrates a gap. See
   deleted move-via-inbox history, and the selected future owner-granted
   transfer.
 - `docs/design/scheduler/multi-scheduler-runtime.md`: the full architecture +
-  roadmap (this ADR is the core commitment).
-- `docs/design/scheduler/scheduler-environment-decomposition.md`: the prerequisite
-  `Arc<Environment>` ownership split.
+  roadmap (this ADR is the core commitment), including the `Arc<Environment>`
+  ownership split and synchronization choices.
 - OTP source: `~/github/erlang/otp/erts/emulator/beam/erl_process.{c,h}`
   (`ErtsSchedulerData` per-scheduler state `erl_process.h:687`;
   `try_steal_task` `erl_process.c:4640`; `check_balance`

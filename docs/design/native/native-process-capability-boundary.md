@@ -1,5 +1,7 @@
 # Native process capability boundary
 
+Status: Current.
+
 DREAM can provide its Rust process model without linking the BEAM execution
 engine. This document defines that compile-time boundary and the checks that
 keep it honest.

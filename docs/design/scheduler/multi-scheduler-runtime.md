@@ -59,6 +59,58 @@ coordination while sibling schedulers run the same slot state machine on their
 threads. A shared halt latch carries `init:stop`, `init:reboot`, and
 `erlang:halt` requests to the whole set.
 
+## Runtime shapes and crate layout
+
+The `dreamvm-sched` crate is split by ownership boundary rather than by the order
+in which the code was implemented. It supports two related runtimes:
+
+- `ProcessKernel` is the native-process runtime. It owns local processes,
+  mailboxes, links, monitors, timers, native hosts, fibers, and host ingress.
+- With the `beam` feature, `Scheduler` contains that kernel and adds BEAM
+  execution, code services, ports, distribution, and OTP boot services.
+
+The BEAM scheduler is composed from three ownership layers:
+
+```text
+Arc<Environment>                 shared by every scheduler in one VM
+        |
+Scheduler                       owned by one scheduler thread
+  |- ProcessKernel              process state and resident authority
+  |    |- ProcessState          resident-independent process services
+  |    `- ResidentStore         resident bodies, BEAM tasks, and run lanes
+  |- SchedulerIo                scheduler-local ports and inbox receivers
+  `- ControllerSet              OTP boot and application services
+        |
+ResidentBody                    one process and one execution association
+```
+
+`Environment` is shared across the VM. `ProcessKernel` owns one `ProcessState`
+and one `ResidentStore`. The Store owns each boxed process body, its optional
+BEAM `Task`, and its sole lane membership. Receiving channel halves, the port
+table, and slot caches remain scheduler-local. Static non-base placement is
+VM-shared coordination state, while each resident remains owned by one fixed
+scheduler. Code outside the owner thread communicates through typed inboxes
+rather than borrowing resident storage.
+
+### Where code lives
+
+| Area | Main files | Responsibility |
+| --- | --- | --- |
+| Public feature split | `lib.rs` | Selects native-only or BEAM-backed runtime exports. |
+| Native process runtime | `process_kernel.rs` and `process_kernel/`, `spawn_child.rs`, `fiber.rs` | Process lifecycle, host effects, timers, native process homes, and fiber polling. |
+| BEAM scheduler shell | `beam.rs` | Construction, public scheduler accessors, and composition of the subsystems below. |
+| Shared VM state | `environment.rs`, `module_registry.rs`, `autoload.rs` | Atoms, BIF tables, code, ETS, registries, configuration, and code-load coordination. |
+| Slot execution | `run_loop/` | Boundary drains, interpreter dispatch, result handling, exit policy, and module-load completion. |
+| Resident and runnable work | `resident_store.rs`, `task.rs` | Stable resident slots, intrusive priority lanes, exact leases, and interpreter task state. |
+| Scheduler-local I/O | `io.rs` | Port ownership and the receiving sides of distribution and runtime channels. |
+| OTP services | `controllers/` | Boot executor, application controller, and embedded runtime fixtures. |
+| Sibling coordination | `scheduler_set.rs`, `routing.rs`, `affinity.rs` | Scheduler construction, fixed-residency routing, static placement, and affinity policy. |
+| Diagnostics | `break_info.rs`, `drive_ledger.rs` | Break-menu snapshots and scheduler-drive diagnostics. |
+
+The files are intentionally not one type per file. A helper stays near the
+state machine whose invariant it serves; a new abstraction should be extracted
+only when it has a distinct owner or contract.
+
 ## Ownership
 
 A live process has one boxed `ResidentBody` in exactly one scheduler's
@@ -97,9 +149,133 @@ The main ownership boundaries are:
 | `PortTable` | Owned by one scheduler; port-owning processes remain pinned. |
 | Async BIF and VM context | Installed for one scheduler slot and cleared before the next slot. |
 
-The scheduler crate's lock order is documented in its scope file. New shared
-state must fit that order rather than introducing an ad hoc path into a sibling
-table.
+## Shared environment and synchronization
+
+Every BEAM scheduler in one DREAM VM owns its execution state and shares one
+`Arc<Environment>`.
+
+### What the environment owns
+
+The environment contains state whose identity or contents apply to the whole
+VM:
+
+- the atom table and immutable BIF dispatch tables;
+- module dispatch snapshots, the two-generation code server, code paths, and
+  code-load coordination;
+- ETS and persistent terms;
+- native import, resource, socket, metrics, and observability registries;
+- VM environment, init settings, scheduler counts, halt state, and residency
+  information shared by scheduler siblings.
+
+It does not own a scheduler's `ProcessState`, `ResidentStore`, port table,
+receiving channel halves, slot counters, or interpreter scratch state. The
+Store owns resident bodies, BEAM tasks, and run-lane membership. Those values
+stay on the scheduler that is allowed to mutate them.
+
+### Synchronization choices
+
+Shared fields use the narrowest synchronization that matches their access
+pattern:
+
+| State | Shape | Read and write discipline |
+| --- | --- | --- |
+| Atoms | `Arc<AtomTable>` | The atom table provides its own sharded synchronization. |
+| BIF dispatch | `Arc<BifDispatch>` | Built once and read without locking. |
+| Modules and exports | `RwLock<ModuleRegistry>` plus generation | Slots clone an immutable dispatch snapshot; publication briefly swaps the authoritative snapshot. |
+| Code server | `Arc<Mutex<CodeServer>>` | Serializes load, reload, delete, purge, and generation changes. |
+| Code path | `Arc<RwLock<CodePath>>` | Frequent resolution snapshots, infrequent path changes. |
+| ETS directory | `Arc<RwLock<EtsRegistry>>` | Directory changes take the write lock; table data has its own per-table synchronization. |
+| Persistent terms and registries | Shared service handles | Each service owns its internal synchronization and exposes snapshots or typed operations. |
+| Scalar runtime facts | Atomics or immutable values | Reads do not take a broad environment lock. |
+
+The environment itself has no catch-all mutex. A single lock would make
+unrelated atoms, code, ETS, metrics, and configuration operations contend and
+would make it easy to hold VM-wide state across a scheduler slot.
+
+### Lock order
+
+When an operation genuinely needs more than one shared directory, acquire them
+in this order:
+
+```text
+ets_registry -> code_server -> code_path -> modules
+```
+
+Most operations should take only one. Do not hold a guard while interpreting
+bytecode, running an `on_load` function, waiting for another scheduler, doing
+filesystem I/O, or invoking application code. Take a short snapshot, release
+the guard, and perform the longer work against the owned snapshot.
+
+The module-load flight mutex is a rendezvous outside this order. It chooses one
+leader for a missing module and records parked followers. It must be released
+before code-path I/O, parsing, lowering, hook execution, waiting, publication,
+or acquisition of the locks above.
+
+### Code snapshots and publication
+
+Interpreter and JIT slots use an immutable module-dispatch snapshot. A module
+generation lets a scheduler reuse its cached snapshot until publication
+changes it. This keeps the execution path free of a module-directory lock while
+still giving each slot a coherent code view.
+
+The scheduler-triggered module-miss path prepares bytes, parses the BEAM file,
+and lowers code away from the scheduler thread. The scheduler then applies the
+typed completion at a slot boundary. Publication updates the code server and
+module registry in the declared order and advances the code-load epoch so
+interpreter and JIT caches cannot keep stale targets.
+
+`on_load` remains scheduled VM work. Prepared code is not made generally
+visible until the hook succeeds; failure aborts the transaction and wakes
+parked callers with the same terminal result. ADR 0034 defines the transaction
+and the remaining loader authorities.
+
+### ETS and other snapshots
+
+The ETS registry lock protects directory structure, not an entire table
+operation. A lookup obtains the table handle under the directory read lock,
+then works through that table's own synchronization. Deletion and ownership
+cleanup use the directory write path. Code must not re-enter the interpreter
+while retaining the directory guard.
+
+Node-wide introspection follows the owner of the state it reports. Shared
+environment services can be sampled once. Process data is captured through
+owner-local Store operations, and port data through the scheduler-local port
+owner. Contributions are combined only after all siblings reply; a partial
+response is an error, not a plausible VM snapshot.
+
+### Rules for adding new fields to Environment
+
+Before adding a field to `Environment`, ask:
+
+- Is the value truly one-per-VM, or does one scheduler or process own it?
+- Can it become immutable after construction?
+- Can readers use an owned snapshot rather than retain a guard?
+- Does a service already own the needed synchronization?
+- What is the lock order if an operation must compose it with code or ETS?
+- What wakes a parked scheduler when an off-thread producer changes it?
+
+Document the answer in the field's Rust docs and in the crate scope when it
+changes an ownership invariant. Tests should cover independent VMs, concurrent
+schedulers, publication races, and failure paths that release every waiter.
+
+## Slot-boundary rule
+
+`Scheduler::run_one` is the single place that folds outside work into
+scheduler-owned state. A normal slot:
+
+- observes halt and timer state;
+- drains completed traps, distribution, sockets, ports, host effects, child
+  starts, queries, and cross-scheduler signals;
+- selects one runnable process and runs a bounded reduction slot;
+- applies the result, accounts reductions, performs boundary GC, and handles
+  lifecycle cleanup; and
+- consumes the lease into one close, park, or queue disposition and publishes
+  resulting wakeups.
+
+Keep I/O, parsing, long native work, and waits away from this thread. Their
+completion returns through a typed inbox and is applied at a later boundary.
+The scheduler may take short snapshots from shared state, but it must not keep
+an environment lock while interpreting a process or calling user code.
 
 ## Run lanes and process placement
 
@@ -260,6 +436,26 @@ wake edges include:
 
 The park has a bounded backstop, but ordinary internal completions have an
 event-driven wake. Correctness must not depend on waiting for the backstop.
+
+## Decomposition change checklist
+
+When adding scheduler state, decide its owner before choosing its type:
+
+- VM-wide immutable or internally synchronized state belongs in
+  `Environment`.
+- State touched only by one scheduler thread belongs on `Scheduler`,
+  `ProcessKernel`, `ResidentStore`, or `SchedulerIo`.
+- Process lifecycle and execution state belong in one `ResidentBody` cohort.
+  A BEAM resident's interpreter state remains in its Store-owned `Task`.
+- Off-thread producers need a typed request and a wake edge, not a shared
+  mutable resident store.
+- Process removal must use the scheduler termination seam so links, monitors,
+  ports, resources, native routes, ETS ownership, and tracing are cleaned up in
+  one place.
+
+Run `cargo xtask check-layers` after changing dependencies. Concurrency changes
+also need focused real-thread coverage, and state-machine races should use loom
+where a small model can express the invariant.
 
 ## Correctness invariants
 

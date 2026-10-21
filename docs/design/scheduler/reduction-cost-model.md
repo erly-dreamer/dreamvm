@@ -1,5 +1,7 @@
 # Reduction accounting
 
+Status: Current.
+
 Reductions are DREAM's unit of scheduler work. They bound how long a process
 runs before another process gets a turn, and they feed the value returned by
 `process_info(Pid, reductions)`. Correct accounting therefore matters for

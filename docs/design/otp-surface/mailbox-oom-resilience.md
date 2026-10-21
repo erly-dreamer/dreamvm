@@ -1,5 +1,7 @@
 # Mailbox memory and queue limits
 
+Status: Current.
+
 DREAM follows OTP's mailbox contribution to `max_heap_size` by default.
 Operators may also enable a DREAM-specific message-count limit when keeping the
 VM alive is more important than allowing an individual mailbox to grow without

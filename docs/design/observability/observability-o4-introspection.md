@@ -1,5 +1,7 @@
 # Process introspection
 
+Status: Current.
+
 DREAM exposes process state without sharing an interpreter across scheduler
 threads or stopping the VM. A scheduler reads the process records it owns. When
 an observation needs live interpreter state, the target's owner takes the

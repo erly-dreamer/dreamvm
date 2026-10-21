@@ -1,5 +1,7 @@
 # Rustler resource finalization and process-down callbacks
 
+Status: Current.
+
 This note fixes the ownership and scheduling model for Rustler-compatible
 resource destructors and process-down callbacks. It is an implementation
 boundary, not a second native resource API. DREAM-native code continues to use
