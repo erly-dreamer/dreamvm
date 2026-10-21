@@ -824,7 +824,7 @@ pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSourc
                                     bytes += 1;
                                     if bytes == 4 {
                                         hasher.mix_alpha_2f32(
-                                            (IHASH_TYPE_STRING | (bytes << 8)) as u32,
+                                            (IHASH_TYPE_STRING | ((bytes as u64) << 8)) as u32,
                                             word,
                                         );
                                         word = 0;
@@ -834,7 +834,7 @@ pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSourc
                                 }
                                 if bytes > 0 {
                                     hasher.mix_alpha_2f32(
-                                        (IHASH_TYPE_STRING | (bytes << 8)) as u32,
+                                        (IHASH_TYPE_STRING | ((bytes as u64) << 8)) as u32,
                                         word,
                                     );
                                 }
