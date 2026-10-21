@@ -2150,8 +2150,9 @@ Graph loci track physical and semantic identity:
 The private HAMT keeps a full-hash collision beneath every remaining route
 nibble. Bulk construction and point insertion therefore publish the same
 unary bitmap path, and copied-container sizing counts that path. This follows
-OTP 29.0.5 `hashmap_from_sorted_unique_array` in `erl_map.c`; the collision
-tuple is reached only after the hash route is exhausted. Collision sequence
+OTP 29.0.5 `hashmap_from_sorted_unique_array` creates the collision tuple,
+and `hashmap_from_chunked_array` in `erl_map.c` wraps it beneath the remaining
+bitmap nibbles. Collision sequence
 rope nodes are Rust ownership structure and contribute no BEAM words. This
 topology correction does not change the current DREAM-local route mixer or
 qualify the persistent literal-area census. The latter still reconstructs a

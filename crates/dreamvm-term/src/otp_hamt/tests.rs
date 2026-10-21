@@ -839,7 +839,7 @@ fn selected_first_collision_route_reserve_retries_from_original_map() {
     let source = sequential_rows(&[(7, 1)]);
     let original = physical_trace(&source);
     let route = source.prepare_query_route(hash(7)).unwrap();
-    let error = match route.try_prepare_missing_insert_with_reserve_fault(2, 102, 1, 2) {
+    let error = match route.try_prepare_missing_insert_with_reserve_fault(2, 102, 1, 3) {
         Err(error) => error,
         Ok(_) => panic!("first collision route reservation must reject"),
     };
@@ -4259,25 +4259,25 @@ fn every_point_insert_reserve_fault_preserves_source_root_and_inputs() {
         )
         .unwrap()
         .map;
+    let mut collision_insert_stages = vec!["collision sequence insertion leaf"];
+    collision_insert_stages.extend(core::iter::repeat_n("point-insert bitmap path", LEVELS - 1));
+    collision_insert_stages.push("point-insert head path");
     assert_faults(
         &collision,
         hash(1),
         3,
         InsertPolicy::Put,
-        &[
-            "collision sequence insertion leaf",
-            "point-insert head path",
-        ],
+        &collision_insert_stages,
     );
+    let mut collision_replace_stages = vec!["collision sequence replacement leaf"];
+    collision_replace_stages.extend(core::iter::repeat_n("point-insert bitmap path", LEVELS - 1));
+    collision_replace_stages.push("point-insert head path");
     assert_faults(
         &collision,
         hash(1),
         2,
         InsertPolicy::Put,
-        &[
-            "collision sequence replacement leaf",
-            "point-insert head path",
-        ],
+        &collision_replace_stages,
     );
 
     let internal = head_bitmap
