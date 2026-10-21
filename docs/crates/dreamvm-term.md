@@ -12,8 +12,10 @@ and scratch reservation remain at each current consumer.
 The direct, default-off `literal-origin-seal-index` experiment selects detached
 literal provenance through the existing discovery coordinate index. Its
 fallible temporary table retains the first exact-word match and emits in node
-order; it adds no owner index or facade feature. The ordinary nested scan is
-the control. Scratch refusal precedes output metadata allocation only when
+order; it adds no owner index or facade feature. A single actual traced node
+retains the ordinary linear scan without a selection allocation; runtime
+nodes and selected literal nodes both count. The ordinary nested scan is the
+control. Scratch refusal precedes output metadata allocation only when
 the table is needed; existing subsequent rejection order stays unchanged.
 The table is retired before word backing allocation. The existing planner
 Vec payload peak includes its actual simultaneous typed storage.

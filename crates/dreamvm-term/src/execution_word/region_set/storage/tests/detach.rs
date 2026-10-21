@@ -2399,58 +2399,61 @@ fn literal_seal_fixture(
 
 #[test]
 fn literal_seal_preserves_first_match_vm_rejection() {
-    let domain = Domain::new();
-    let (owner, root) = literal_seal_fixture(&domain, 3, 2, Some(1));
-    let before = owner_projection_state(&owner);
-    let foreign = Domain::new();
-    let (foreign_owner, _) = literal_seal_fixture(&foreign, 1, 0, Some(0));
-    let mut origins = owner.live_header().unwrap().literal_origins.clone();
-    let mut first = origins[1].clone();
-    first.origin = foreign_owner.live_header().unwrap().literal_origins[0]
-        .origin
-        .clone();
-    origins.insert(1, first);
-    // Neither a foreign coordinate nor an immediate word identifies a node.
-    let mut unrelated = foreign_owner.live_header().unwrap().literal_origins[0].clone();
-    origins.push(unrelated.clone());
-    unrelated.word = ExecutionWord::small(999).unwrap();
-    origins.push(unrelated);
-    for foreign_first in [true, false] {
-        if !foreign_first {
-            origins.swap(1, 2);
-        }
-        let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-        source.literal_origins = &origins;
-        let traversal = trace_region_set_detach_cohort(
-            &source,
-            &[root],
-            RegionSetFragmentDetachFaultSelector::default(),
-        )
-        .unwrap();
-        let sealed = seal_region_set_detach_source(
-            &source,
-            &domain.lease,
-            &[root],
-            traversal,
-            RegionSetFragmentDetachFaultSelector::default(),
-        );
-        if foreign_first {
-            assert!(matches!(
-                sealed,
-                Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
-            ));
-        } else {
-            let sealed = sealed.unwrap();
-            assert_eq!(
-                sealed.report.literal_origin_metadata_requested_allocations,
-                1
+    for runtime_nodes in [0, 2] {
+        let domain = Domain::new();
+        let (owner, root) = literal_seal_fixture(&domain, 3, runtime_nodes, Some(1));
+        let before = owner_projection_state(&owner);
+        let foreign = Domain::new();
+        let (foreign_owner, _) = literal_seal_fixture(&foreign, 1, 0, Some(0));
+        let mut origins = owner.live_header().unwrap().literal_origins.clone();
+        let mut first = origins[1].clone();
+        first.origin = foreign_owner.live_header().unwrap().literal_origins[0]
+            .origin
+            .clone();
+        origins.insert(1, first);
+        // Neither a foreign coordinate nor an immediate word identifies a node.
+        let mut unrelated = foreign_owner.live_header().unwrap().literal_origins[0].clone();
+        origins.push(unrelated.clone());
+        unrelated.word = ExecutionWord::small(999).unwrap();
+        origins.push(unrelated);
+        for foreign_first in [true, false] {
+            if !foreign_first {
+                origins.swap(1, 2);
+            }
+            let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+            source.literal_origins = &origins;
+            let traversal = trace_region_set_detach_cohort(
+                &source,
+                &[root],
+                RegionSetFragmentDetachFaultSelector::default(),
+            )
+            .unwrap();
+            assert_eq!(traversal.nodes.len(), runtime_nodes + 1);
+            let sealed = seal_region_set_detach_source(
+                &source,
+                &domain.lease,
+                &[root],
+                traversal,
+                RegionSetFragmentDetachFaultSelector::default(),
             );
-            assert_eq!(
-                sealed.report.literal_origin_metadata_requested_bytes,
-                size_of::<DetachedModuleLiteralOrigin>()
-            );
+            if foreign_first {
+                assert!(matches!(
+                    sealed,
+                    Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
+                ));
+            } else {
+                let sealed = sealed.unwrap();
+                assert_eq!(
+                    sealed.report.literal_origin_metadata_requested_allocations,
+                    1
+                );
+                assert_eq!(
+                    sealed.report.literal_origin_metadata_requested_bytes,
+                    size_of::<DetachedModuleLiteralOrigin>()
+                );
+            }
+            assert_eq!(owner_projection_state(&owner), before);
         }
-        assert_eq!(owner_projection_state(&owner), before);
     }
 }
 
@@ -2460,6 +2463,8 @@ fn literal_seal_index_scratch_refusal_and_skips() {
     let domain = Domain::new();
     for (origins, nodes, selected, copy_literals) in [
         (3, 2, Some(1), false),
+        (3, 1, None, false),
+        (3, 0, Some(1), false),
         (0, 2, None, false),
         (3, 0, None, false),
         (3, 2, Some(1), true),
@@ -2477,7 +2482,7 @@ fn literal_seal_index_scratch_refusal_and_skips() {
         let fault = RegionSetFragmentDetachFaultSelector::selected(
             RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation,
         );
-        let needs_scratch = !copy_literals && origins != 0 && nodes != 0;
+        let needs_scratch = !copy_literals && origins != 0 && traversal.nodes.len() > 1;
         let selection = select_detach_literal_origins(
             &source,
             &traversal.nodes,
@@ -2542,7 +2547,7 @@ fn literal_seal_fixed_work_consumer() {
                         for (ordinal, node) in traversal.nodes.iter().enumerate() {
                             assert_eq!(
                                 selected.get(ordinal).copied().flatten(),
-                                (!copy_literals)
+                                (!copy_literals && traversal.nodes.len() > 1)
                                     .then(|| source
                                         .literal_origins
                                         .iter()

@@ -18935,7 +18935,9 @@ fn select_detach_literal_origins(
     faults: RegionSetFragmentDetachFaultSelector,
 ) -> Result<BuildVec<Option<usize>>, RegionSetFragmentDetachRejection> {
     let mut selected = BuildVec::new_in(nodes.allocator().clone());
-    if !copy_literals && !nodes.is_empty() && !source.literal_origins.is_empty() {
+    // A single traced node has no repeated origin search to amortize.
+    // Keep the ordinary scan and avoid allocating a selection table.
+    if !copy_literals && nodes.len() > 1 && !source.literal_origins.is_empty() {
         faults.check(RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation)?;
         selected
             .try_reserve_exact(nodes.len())
@@ -19020,10 +19022,20 @@ fn seal_region_set_detach_source(
     let selected_origins =
         select_detach_literal_origins(source, &nodes, &index, copy_literals, faults)?;
     #[cfg(feature = "literal-origin-seal-index")]
-    let origin_count = selected_origins
-        .iter()
-        .filter(|origin| origin.is_some())
-        .count();
+    let origin_count = if nodes.len() == 1 {
+        usize::from(
+            !copy_literals
+                && source
+                    .literal_origins
+                    .iter()
+                    .any(|entry| entry.word == nodes[0].word),
+        )
+    } else {
+        selected_origins
+            .iter()
+            .filter(|origin| origin.is_some())
+            .count()
+    };
     #[cfg(not(feature = "literal-origin-seal-index"))]
     let origin_count = nodes
         .iter()
@@ -19048,11 +19060,18 @@ fn seal_region_set_detach_source(
     let vm = lease.vm_identity_domain();
     for (_node_ordinal, node) in nodes.iter().enumerate().filter(|_| !copy_literals) {
         #[cfg(feature = "literal-origin-seal-index")]
-        let entry = selected_origins
-            .get(_node_ordinal)
-            .copied()
-            .flatten()
-            .map(|ordinal| &source.literal_origins[ordinal]);
+        let entry = if nodes.len() == 1 {
+            source
+                .literal_origins
+                .iter()
+                .find(|entry| entry.word == node.word)
+        } else {
+            selected_origins
+                .get(_node_ordinal)
+                .copied()
+                .flatten()
+                .map(|ordinal| &source.literal_origins[ordinal])
+        };
         #[cfg(not(feature = "literal-origin-seal-index"))]
         let entry = source
             .literal_origins
