@@ -789,7 +789,7 @@ impl BifTable {
         }
         let offset = bif.index().checked_sub(PROCESS_BIF_SENTINEL_BASE)? as usize;
         let &(module, function, arity) = self.process_symbols.get(offset)?;
-        let entry = crate::process::SELECTED_PROCESS_BIF_REGISTRY.get(offset)?;
+        let entry = crate::process::PROCESS_BIF_REGISTRY.get(offset)?;
         if module != entry.module || function != entry.function || arity != entry.arity {
             return None;
         }
@@ -1419,7 +1419,7 @@ impl BifTable {
     /// After this call, [`BifTable::resolve_bif`] returns `Some(BifRef)` for
     /// every public process MFA admitted by the active provider. Local NIF
     /// resolution includes private rows from that same complete inventory.
-    /// Both indexes use `SELECTED_PROCESS_BIF_REGISTRY` order. The returned
+    /// Both indexes use `PROCESS_BIF_REGISTRY` order. The returned
     /// [`BifRef`] values use indices at or above the private process-BIF
     /// sentinel base, outside the normal dispatch range.
     ///
@@ -1452,7 +1452,7 @@ impl BifTable {
             "process BIF resolver may be extended only once"
         );
 
-        let registrations = crate::process::SELECTED_PROCESS_BIF_REGISTRY
+        let registrations = crate::process::PROCESS_BIF_REGISTRY
             .iter()
             .map(|e| (e.module, e.function, e.arity, e.visibility));
         for (offset, (module, function, arity, visibility)) in registrations.enumerate() {

@@ -54,7 +54,7 @@ use crate::workspace::{rust_files_where, workspace_root};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use dreamvm_bif_erlang::{BIF_REGISTRY, SELECTED_PROCESS_BIF_REGISTRY};
+use dreamvm_bif_erlang::{BIF_REGISTRY, PROCESS_BIF_REGISTRY};
 
 use crate::mfa_set::MfaSet;
 
@@ -69,7 +69,7 @@ pub fn cmd_check_bif_duplicates() -> Result<(), String> {
 
     if errors.is_empty() {
         let inv_count = BIF_REGISTRY.len();
-        let proc_count = SELECTED_PROCESS_BIF_REGISTRY.len();
+        let proc_count = PROCESS_BIF_REGISTRY.len();
         eprintln!(
             "check-bif-duplicates: ok ({inv_count} inventory BIFs + \
              {proc_count} process BIFs; no duplicates)"
@@ -121,7 +121,7 @@ fn check_inventory_bifs(errors: &mut Vec<String>) {
 fn check_process_bif_registry(errors: &mut Vec<String>) {
     let mut seen: HashMap<(&'static str, &'static str, u32), usize> = HashMap::new();
 
-    for entry in SELECTED_PROCESS_BIF_REGISTRY.iter() {
+    for entry in PROCESS_BIF_REGISTRY.iter() {
         *seen
             .entry((entry.module, entry.function, entry.arity))
             .or_insert(0) += 1;
@@ -152,7 +152,7 @@ fn check_process_bif_registry(errors: &mut Vec<String>) {
 /// A lexical callback has the exact signature the macro recognizes:
 /// immutable `Pid`, mutable
 /// `NativeCall`, `BifArgs`, mutable `ProcessBifContext`, and `NativeOutcome`.
-/// That signature makes the macro emit only `SelectedProcessBifRegistration`.
+/// That signature makes the macro emit only `ProcessBifRegistration`.
 /// Selected-only providers such as `dreamvm-bif-pg` are not linked into the
 /// default xtask binary, so their exact source signature is the available
 /// registration authority. The macro crate separately unit-tests that this
@@ -184,7 +184,7 @@ fn check_process_bif_registry(errors: &mut Vec<String>) {
 /// informational `Err` (not a silent pass) so the missing tool is surfaced.
 fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(), String> {
     // Build the selected process lookup set: (module, function, arity).
-    let registry_set: MfaSet = SELECTED_PROCESS_BIF_REGISTRY
+    let registry_set: MfaSet = PROCESS_BIF_REGISTRY
         .iter()
         .map(|e| (e.module.to_string(), e.function.to_string(), e.arity))
         .collect();

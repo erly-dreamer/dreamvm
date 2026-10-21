@@ -163,7 +163,7 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
         let crate_dir = crate_dir.map_err(|error| format!("read a crates entry: {error}"))?;
         let tests = crate_dir.path().join("tests");
         if tests.is_dir() {
-            collect_rust_files(&tests, &mut files)?;
+            files.extend(crate::workspace::rust_files_where(&tests, |_| true)?);
         }
     }
     files.sort();
@@ -1432,26 +1432,6 @@ fn test_predicates(filter: &str) -> Result<Vec<String>, String> {
         rest = &rest[at + close + 1..];
     }
     Ok(names)
-}
-
-fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
-    for entry in
-        fs::read_dir(dir).map_err(|error| format!("read directory {}: {error}", dir.display()))?
-    {
-        let entry = entry.map_err(|error| format!("read {} entry: {error}", dir.display()))?;
-        let path = entry.path();
-        if path.is_dir() {
-            // A crate's own build output, when someone has built inside the
-            // worktree. Nothing under it is a source file this check owns.
-            if path.file_name().is_some_and(|name| name == "target") {
-                continue;
-            }
-            collect_rust_files(&path, files)?;
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            files.push(path);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

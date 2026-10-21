@@ -269,7 +269,7 @@ fn registration_sources() -> Vec<RegistrationSource> {
             }),
     );
     registrations.extend(
-        inventory::iter::<dreamvm_process::SelectedProcessBifRegistration>
+        inventory::iter::<dreamvm_process::ProcessBifRegistration>
             .into_iter()
             .map(|entry| RegistrationSource {
                 pole: Pole::Process,

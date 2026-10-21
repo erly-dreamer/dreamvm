@@ -67,16 +67,6 @@ Verified duplication that survives the shared `workspace_root`, `toml_escape`,
   have shapes that differ only in how captures are keyed. Replace them with one
   driver in `oracle/mod.rs` that takes the per-generator input and projection
   hooks. ADR 0008 requires the gen/verify shape, not the copies.
-- Source enumerators: `fixtures.rs`, `surface_inventory.rs`,
-  `check_test_deadlines.rs`, `check_doc_style.rs`, `check_runtime_shims.rs`,
-  `check_facade_aliases.rs`, `check_process_exit_callers.rs`,
-  `version_stamps.rs`, and `bif_gap_sweep.rs` each walk Rust sources with
-  slightly different include and exclude rules. Fold them onto
-  `workspace::rust_files_where`.
-- `SELECTED_PROCESS_BIF_REGISTRY` and `SelectedProcessBifRegistration` in
-  `dreamvm-bif-erlang` carry a convergence-era adjective. Rename to
-  `PROCESS_BIF_REGISTRY` / `ProcessBifRegistration` in one commit spanning
-  `dreamvm-bif-erlang`, `dreamvm`, and xtask.
 - `dreamvm-test-harness::compare_etf_map_keys` re-derives OTP's exact-mode key
   order that `erly-etf` already implements privately. Expose
   `compare_terms_exact(a, b)` (a free function beside `compare_terms`, no
@@ -1744,12 +1734,6 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   failing to read removed tracked paths. Keep generated indexes current.
   Reuse a small checker; no new documentation framework is needed.
 
-- `examples/interop-testing/fixtures/factorial-oracle.toml` still records
-  `otp_version = "29.0.1"`; it was not regenerated when the pin moved to
-  29.0.5. The values are patch-stable so no test is wrong, but the provenance
-  no longer matches the pin, and `cargo xtask check-version-stamps` does not
-  cover example oracles. Regenerate it and decide whether example oracles
-  belong in the stamp check.
 - Re-baseline compiler throughput against the current pinned Elixir and matched
   inputs. Attribute type inference with per-module profile output where useful.
   Evaluate interpreted module compilation only for a concrete fixture or

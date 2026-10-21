@@ -34,10 +34,10 @@
 //! `dreamvm-bif-erlang`'s `dreamvm_internal:connect_node/1` live in the
 //! linked registry.
 
-use crate::workspace::workspace_root;
+use crate::workspace::{rust_files_where, workspace_root};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use syn::parse::Parser as _;
 
@@ -171,12 +171,11 @@ fn deduplicate_beam_verbs(verbs: &mut Vec<BeamVerb>) -> Result<(), String> {
 
 fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
     let mut verbs = Vec::new();
-    for file in rust_sources(&root.join("crates"))? {
+    for file in rust_files_where(&root.join("crates"), |text| {
+        text.lines().any(line_is_top_level_dream_bif_attr)
+    })? {
         let text = std::fs::read_to_string(&file)
             .map_err(|e| format!("reading {}: {e}", file.display()))?;
-        if !text.lines().any(line_is_top_level_dream_bif_attr) {
-            continue;
-        }
         let parsed: syn::File =
             syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", file.display()))?;
         let home = crate_name_of(&file, root)?;
@@ -749,30 +748,6 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
 // ---------------------------------------------------------------------------
 // Plumbing.
 // ---------------------------------------------------------------------------
-
-/// Every `.rs` file under a directory.
-fn rust_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let entries = std::fs::read_dir(&d).map_err(|e| format!("reading {}: {e}", d.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("reading {}: {e}", d.display()))?;
-            let path = entry.path();
-            if path.is_dir() {
-                // `target/` can appear inside a crate dir under some layouts.
-                if path.file_name().is_some_and(|n| n == "target") {
-                    continue;
-                }
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
-}
 
 /// The crate a source file belongs to: the `crates/<name>/` component.
 fn crate_name_of(file: &Path, root: &Path) -> Result<String, String> {

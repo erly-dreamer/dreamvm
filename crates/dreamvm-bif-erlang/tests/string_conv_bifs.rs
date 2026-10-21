@@ -162,7 +162,7 @@ fn list_to_atom_registration_exists() {
         ("binary_to_atom", 2, 0),
         ("binary_to_existing_atom", 2, 0),
     ] {
-        let entry = dreamvm_bif_erlang::SELECTED_PROCESS_BIF_REGISTRY
+        let entry = dreamvm_bif_erlang::PROCESS_BIF_REGISTRY
             .iter()
             .find(|entry| {
                 entry.module == "erlang" && entry.function == function && entry.arity == arity

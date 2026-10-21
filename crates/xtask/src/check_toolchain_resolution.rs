@@ -13,8 +13,9 @@
 //! `emu_flavor` against `jit`. Everything else must spawn an absolute path
 //! obtained from an `OtpInstallation` / `ElixirInstallation`.
 
+use crate::workspace::rust_files_where;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Bare engine names that must never be spawned from `PATH` by a test.
 const ENGINE_BINARIES: &[&str] = &[
@@ -73,9 +74,7 @@ fn hardcodes_mise_install(normalized_path: &str, line: &str) -> bool {
 
 /// Reject bare-name engine spawns outside the sanctioned resolver.
 pub(crate) fn cmd_check_toolchain_resolution() -> Result<(), String> {
-    let mut rust_files = Vec::new();
-    collect_rust_files(Path::new("crates"), &mut rust_files)?;
-    rust_files.sort();
+    let rust_files = rust_files_where(Path::new("crates"), |_| true)?;
 
     let patterns: Vec<String> = ENGINE_BINARIES
         .iter()
@@ -129,25 +128,6 @@ pub(crate) fn cmd_check_toolchain_resolution() -> Result<(), String> {
          a path under .local/share/mise/installs/ either: use support::otp_root().",
         violations.join("\n")
     ))
-}
-
-fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(()),
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.is_dir() {
-            if path.file_name().is_some_and(|name| name == "target") {
-                continue;
-            }
-            collect_rust_files(&path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

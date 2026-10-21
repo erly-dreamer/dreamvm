@@ -6,7 +6,7 @@ use dreamvm_bif_traits::{
     BifCostMetadata, BifRegistration, BifSchedule, BifVisibility, DeclaredBifCostKind,
     DeclaredBifCostProvenance, NativeAuthoringSurface, ReductionChargeOwner,
 };
-use dreamvm_process::{ProcessBifContext, SelectedProcessBifRegistration};
+use dreamvm_process::{ProcessBifContext, ProcessBifRegistration};
 use dreamvm_term::Pid;
 
 const MODULE: &str = "cost_metadata_test";
@@ -252,7 +252,7 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
 
 #[test]
 fn process_and_dirty_registrations_preserve_cold_metadata() {
-    let process = inventory::iter::<SelectedProcessBifRegistration>()
+    let process = inventory::iter::<ProcessBifRegistration>()
         .find(|reg| reg.module == "cost_metadata_process_test" && reg.function == "process")
         .expect("generated process registration");
     assert_eq!(process.cost_model.constant(), Some(1));
@@ -267,7 +267,7 @@ fn process_and_dirty_registrations_preserve_cold_metadata() {
         ("dirty_cpu", 6, BifSchedule::DirtyCpu),
         ("dirty_io", 7, BifSchedule::DirtyIo),
     ] {
-        let reg = inventory::iter::<SelectedProcessBifRegistration>()
+        let reg = inventory::iter::<ProcessBifRegistration>()
             .find(|reg| reg.module == MODULE && reg.function == function)
             .expect("generated Rustler worker purpose");
         assert_eq!(reg.cost_model.constant(), Some(cost));

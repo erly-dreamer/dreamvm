@@ -59,8 +59,8 @@ use dreamvm_process::process_bif::SelectedMonitorTarget;
 use dreamvm_process::{MonitorNodesOpts, NodeTypeOpt, ProcessPriority, RegName, SpawnOpts};
 
 use dreamvm_process::{
-    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedDistSpawnTicketProducer,
-    SelectedIntrospectRequest, SelectedProcessBifFn, SelectedProcessBifRegistration,
+    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, ProcessBifRegistration,
+    SelectedDistSpawnTicketProducer, SelectedIntrospectRequest, SelectedProcessBifFn,
     SelectedProcessFlag,
 };
 
@@ -3587,7 +3587,7 @@ pub(crate) fn is_builtin_atoms(
     }
     // Check process BIF registry.
 
-    for entry in SELECTED_PROCESS_BIF_REGISTRY.iter() {
+    for entry in PROCESS_BIF_REGISTRY.iter() {
         if entry.visibility == BifVisibility::Public
             && entry.arity == arity
             && module_atom.as_str() == entry.module
@@ -6405,12 +6405,11 @@ pub const ERTS_INTERNAL_IS_PROCESS_ALIVE_2_COST: u32 = 2;
 
 /// Process MFAs whose complete selected producer and consumer boundary is
 /// lexical rather than term-slice based.
-pub static SELECTED_PROCESS_BIF_REGISTRY: LazyLock<Vec<SelectedProcessBifRegistration>> =
-    LazyLock::new(|| {
-        inventory::iter::<SelectedProcessBifRegistration>()
-            .copied()
-            .collect()
-    });
+pub static PROCESS_BIF_REGISTRY: LazyLock<Vec<ProcessBifRegistration>> = LazyLock::new(|| {
+    inventory::iter::<ProcessBifRegistration>()
+        .copied()
+        .collect()
+});
 
 /// Link and initialize the selected process-BIF inventory without constructing
 /// a duplicate dispatch table.
@@ -6420,7 +6419,7 @@ pub static SELECTED_PROCESS_BIF_REGISTRY: LazyLock<Vec<SelectedProcessBifRegistr
 /// later [`ProcessBifTable`] reuses this same `LazyLock` allocation.
 #[must_use]
 pub fn selected_process_bif_link_anchor() -> usize {
-    SELECTED_PROCESS_BIF_REGISTRY.len()
+    PROCESS_BIF_REGISTRY.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -6507,7 +6506,7 @@ type ProcessBifModuleIndex = HashMap<&'static str, ProcessBifFunctionIndex>;
 
 /// Runtime dispatch table for process-aware BIFs.
 ///
-/// Collects [`SELECTED_PROCESS_BIF_REGISTRY`] into the lexical process resolver
+/// Collects [`PROCESS_BIF_REGISTRY`] into the lexical process resolver
 /// and retains the same registrations for passive inspection.
 pub struct ProcessBifTable {
     by_mfa: ProcessBifModuleIndex,
@@ -6524,11 +6523,11 @@ impl ProcessBifTable {
     /// Build the lexical process table against one executable-embedded cost
     /// overlay. Resolution is completed before the table is returned.
     pub fn with_cost_overlay(cost_overlay: EmbeddedBifCostOverlay) -> Self {
-        Self::build(SELECTED_PROCESS_BIF_REGISTRY.iter().copied(), cost_overlay)
+        Self::build(PROCESS_BIF_REGISTRY.iter().copied(), cost_overlay)
     }
 
     fn build(
-        selected_regs: impl IntoIterator<Item = SelectedProcessBifRegistration>,
+        selected_regs: impl IntoIterator<Item = ProcessBifRegistration>,
         cost_overlay: EmbeddedBifCostOverlay,
     ) -> Self {
         cost_overlay.validate();

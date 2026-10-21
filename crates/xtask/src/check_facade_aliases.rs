@@ -73,7 +73,7 @@
 //! all three carry paths that no expansion emits (the macro's own rewrite test
 //! names `::dreamvm_bif_erlang::BIF_REGISTRY`, which is not part of the ABI).
 
-use crate::workspace::workspace_root;
+use crate::workspace::{rust_files_where, workspace_root};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -263,7 +263,7 @@ fn collect_requirements(
     // crate for its alias and leaves the rest of the path alone.
     let bif_macro = root.join(BIF_MACRO);
     let alias_map = facade_alias_map(&read(&bif_macro.join("lib.rs"))?)?;
-    for file in rust_sources(&bif_macro)? {
+    for file in rust_files_where(&bif_macro, |_| true)? {
         let code = code_only(&read(&file)?);
         for (line, segments) in scan_absolute_paths(&code) {
             let Some(alias) = segments.first().and_then(|c| alias_map.get(c.as_str())) else {
@@ -825,17 +825,6 @@ fn site(root: &Path, file: &Path, line: usize) -> String {
 
 fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))
-}
-
-fn rust_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| format!("reading {}: {e}", dir.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .collect();
-    files.sort();
-    Ok(files)
 }
 
 #[cfg(test)]

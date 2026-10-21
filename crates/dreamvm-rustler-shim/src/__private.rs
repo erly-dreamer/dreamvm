@@ -79,7 +79,7 @@ pub mod process {
     pub mod process_bif {
         pub use dreamvm_process::process_bif::SelectedRustlerCall;
     }
-    pub use dreamvm_process::{ProcessBifContext, SelectedProcessBifRegistration};
+    pub use dreamvm_process::{ProcessBifContext, ProcessBifRegistration};
 }
 
 /// Exact resource-registration and dirty-dispatch vocabulary emitted by

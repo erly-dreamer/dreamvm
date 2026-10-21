@@ -1,7 +1,7 @@
 //! Canonical selected registrations for the file BIFs hosted by this crate.
 
 use dreamvm_bif_traits::{BifCostModel, BifRegistration, BifVisibility};
-use dreamvm_process::SelectedProcessBifRegistration;
+use dreamvm_process::ProcessBifRegistration;
 
 /// `(module, function, arity, constant cost)` for every public selected file
 /// BIF. Adding a BIF is one row.
@@ -68,7 +68,7 @@ fn process_file_bifs_have_one_selected_lexical_registration() {
     // its inventory constructor is linked.
     dreamvm_bif_file::set_native_name_encoding(None);
     for (module, function, arity, cost) in PROCESS_REGISTRATIONS.iter().copied() {
-        let registrations: Vec<_> = inventory::iter::<SelectedProcessBifRegistration>()
+        let registrations: Vec<_> = inventory::iter::<ProcessBifRegistration>()
             .filter(|registration| {
                 registration.module == module
                     && registration.function == function

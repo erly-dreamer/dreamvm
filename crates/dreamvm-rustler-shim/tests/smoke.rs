@@ -417,11 +417,10 @@ fn every_rustler_registration_is_explicit_and_body_owned() {
     use dreamvm_bif_traits::{
         DeclaredBifCostProvenance, NativeAuthoringSurface, ReductionChargeOwner,
     };
-    let entries: Vec<_> =
-        inventory::iter::<dreamvm_process::process_bif::SelectedProcessBifRegistration>
-            .into_iter()
-            .filter(|entry| entry.module == "dreamvm_rustler_timeslice_test")
-            .collect();
+    let entries: Vec<_> = inventory::iter::<dreamvm_process::process_bif::ProcessBifRegistration>
+        .into_iter()
+        .filter(|entry| entry.module == "dreamvm_rustler_timeslice_test")
+        .collect();
     assert!(!entries.is_empty());
     for entry in entries {
         assert_eq!(entry.cost_model.constant(), Some(1));

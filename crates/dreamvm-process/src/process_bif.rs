@@ -3289,7 +3289,7 @@ pub type SelectedProcessBifFn = for<'call, 'resident> fn(
 /// One lexical process-BIF registration at the selected resident boundary.
 ///
 #[derive(Clone, Copy)]
-pub struct SelectedProcessBifRegistration {
+pub struct ProcessBifRegistration {
     /// The Erlang module name.
     pub module: &'static str,
     /// The Erlang function name.
@@ -3315,7 +3315,7 @@ pub struct SelectedProcessBifRegistration {
     pub native_impl: &'static str,
 }
 
-inventory::collect!(SelectedProcessBifRegistration);
+inventory::collect!(ProcessBifRegistration);
 
 /// Validated registered Rust factory names and the original argument role.
 /// The interpreter retains the original call; only its scheduler owner detaches

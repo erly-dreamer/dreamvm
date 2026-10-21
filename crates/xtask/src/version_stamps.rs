@@ -21,7 +21,7 @@ pub fn check() -> Result<(), String> {
     let pinned = read_pinned_otp_version(&root)?;
     check_matrix_agreement(&root, &pinned)?;
     let mut mismatches: Vec<(std::path::PathBuf, String)> = Vec::new();
-    walk_stamped_test_files(&root.join("crates"), &mut |path| {
+    let mut check_file = |path: &Path| {
         let Ok(text) = fs::read_to_string(path) else {
             return;
         };
@@ -52,7 +52,10 @@ pub fn check() -> Result<(), String> {
                     .to_string(),
             ));
         }
-    });
+    };
+    for subtree in ["crates", "examples"] {
+        walk_stamped_test_files(&root.join(subtree), &mut check_file);
+    }
     if mismatches.is_empty() {
         Ok(())
     } else {

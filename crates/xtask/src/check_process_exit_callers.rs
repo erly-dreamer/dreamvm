@@ -1,7 +1,8 @@
 //! Enforce the scheduler's owner-aware process-removal seam.
 
+use crate::workspace::rust_files_where;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Method spellings that reach `ProcessTable`'s removals directly.
 const DIRECT_EXIT_PATTERNS: &[&str] = &[
@@ -101,7 +102,7 @@ pub(crate) fn cmd_check_process_exit_callers() -> Result<(), String> {
         "crates/dreamvm-host-runtime/src",
         "crates/dreamvm-interp/src",
     ] {
-        collect_rust_files(Path::new(root), &mut rust_files)?;
+        rust_files.extend(rust_files_where(Path::new(root), |_| true)?);
     }
 
     let mut violations = Vec::new();
@@ -229,21 +230,6 @@ fn contains_ignoring_whitespace(source: &str, pattern: &str) -> bool {
     }
 
     false
-}
-
-fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
-    for entry in
-        fs::read_dir(dir).map_err(|error| format!("read directory {}: {error}", dir.display()))?
-    {
-        let entry = entry.map_err(|error| format!("read {} entry: {error}", dir.display()))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rust_files(&path, files)?;
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            files.push(path);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

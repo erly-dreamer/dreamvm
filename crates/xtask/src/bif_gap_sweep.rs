@@ -399,7 +399,7 @@ fn known_bifs() -> MfaSet {
     }
     // The selected process inventory carries lexical process and environment
     // callbacks in the same resolver space.
-    for e in dreamvm_bif_erlang::SELECTED_PROCESS_BIF_REGISTRY.iter() {
+    for e in dreamvm_bif_erlang::PROCESS_BIF_REGISTRY.iter() {
         if e.visibility == BifVisibility::Public {
             set.insert(e.module, e.function, e.arity);
         }

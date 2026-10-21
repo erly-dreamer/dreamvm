@@ -84,7 +84,7 @@ The metadata inventory supports wrapper interception and does not dispatch.
 
 Stateless callbacks register through `dreamvm-bif-traits::BifRegistration`;
 process callbacks register through
-`dreamvm-process::SelectedProcessBifRegistration`. Both carry one executable
+`dreamvm-process::ProcessBifRegistration`. Both carry one executable
 `BifCostModel` and the same cold declaration metadata. Runtime dispatch reads
 the model, rather than consulting the metadata.
 

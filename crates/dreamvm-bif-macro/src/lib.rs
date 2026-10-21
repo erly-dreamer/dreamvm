@@ -342,10 +342,10 @@ mod selected_generation_tests {
         );
 
         assert!(output.contains("__dreamvm_selected_process_bif"));
-        assert!(output.contains(":: dreamvm_process :: SelectedProcessBifRegistration"));
+        assert!(output.contains(":: dreamvm_process :: ProcessBifRegistration"));
         assert!(output.contains("args . len () , 0u32 as usize"));
         assert!(output.contains("ProcessBifContext"));
-        assert!(!output.contains(":: dreamvm_process :: ProcessBifRegistration"));
+        assert!(!output.contains("SelectedProcessBifRegistration"));
         assert!(!output.contains("args : & [:: dreamvm_term :: Term]"));
     }
 
@@ -1030,7 +1030,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         quote! {
             ::dreamvm_process::__dreamvm_selected_process_bif! {
                 ::inventory::submit! {
-                    ::dreamvm_process::SelectedProcessBifRegistration {
+                    ::dreamvm_process::ProcessBifRegistration {
                         module: #module_str,
                         function: #bif_name_str,
                         arity: #arity_val,

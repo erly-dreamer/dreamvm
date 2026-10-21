@@ -354,7 +354,7 @@ There are three execution shapes:
 | Shape | Use | Registration |
 | --- | --- | --- |
 | Stateless BIF | The result depends only on detached arguments and explicit resource handles | `#[bif]` link-time inventory, resolved through `BifTable` |
-| Process BIF | The operation needs the caller pid and call-scoped semantic resident effects | Default builds use `ProcessBifRegistration` and `ResidentOps`; selected builds admit only lexical `SelectedProcessBifRegistration` rows |
+| Process BIF | The operation needs the caller pid and call-scoped semantic resident effects | All builds use `ProcessBifRegistration` and lexical resident effects |
 | Environment BIF | The operation needs the interpreter-owned `Env` abstraction | Default builds use `ENV_BIF_REGISTRY`; the selected provider does not admit this term-slice pole |
 
 The `#[dreamvm_bif_macro::bif]` macro is the normal authoring surface. It
@@ -668,7 +668,7 @@ backtrace-depth cap after validating the entire list. Reaching the registered
 body is an invariant fault until that intercept is connected.
 
 The selected process table admits only explicit lexical process rows from
-`SelectedProcessBifRegistration`. Legacy process and environment registrations
+`ProcessBifRegistration`. Legacy process and environment registrations
 remain available in default builds, but neither the selected table builder nor
 its resolver reads those inventories. A linked crate therefore cannot restore
 the old callback ABI by contributing an inventory row. Process MFAs without a

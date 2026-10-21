@@ -2386,7 +2386,7 @@ owned inputs. Postlease retirement extracts the prior chain iteratively and
 contains each application target, argument cohort and transform independently;
 it does not invoke either refused continuation or fabricate a return marker.
 
-`SelectedProcessBifRegistration` is the process-aware lexical BIF inventory.
+`ProcessBifRegistration` is the process-aware lexical BIF inventory.
 Its higher-ranked body
 receives the caller, one lexical `NativeCall` and `BifArgs` cohort, and a
 heapless `ProcessBifContext`. The context and `BifArgs` share the slot's sole

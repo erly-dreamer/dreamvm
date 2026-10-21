@@ -153,7 +153,7 @@ fn process_bifs_resolve_after_build_bif_table() {
     // Public lexical BIFs and private module-local NIF stubs use their
     // respective canonical resolver indexes.
     let t = table();
-    for entry in dreamvm_bif_erlang::SELECTED_PROCESS_BIF_REGISTRY.iter() {
+    for entry in dreamvm_bif_erlang::PROCESS_BIF_REGISTRY.iter() {
         match entry.visibility {
             dreamvm_bif_traits::BifVisibility::Public => {
                 assert_resolves(&t, entry.module, entry.function, entry.arity);

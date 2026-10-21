@@ -642,7 +642,7 @@ pub use time_calendar::os_system_time_us;
 // `dreamvm-process` crate so sibling BIF providers can use them. Only the
 // send costs, which the interpreter's send-site accounting reads, are exported.
 
-pub use process::SELECTED_PROCESS_BIF_REGISTRY;
+pub use process::PROCESS_BIF_REGISTRY;
 pub use process::{ProcessBifEntryView, ProcessBifKind, ProcessBifTable, SEND_COST, SEND3_COST};
 
 pub use vm_registries::{
