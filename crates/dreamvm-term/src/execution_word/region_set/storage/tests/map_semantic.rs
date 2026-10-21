@@ -7218,3 +7218,46 @@ fn measure_fragment_head_memo() {
         "heads={heads} repetitions={repetitions} shared={shared} nested={nested} bindings={bindings} digest={digest}"
     );
 }
+
+// Run this test alone in a fresh process. The first pass must precede global
+// observation because direct origin allocations then bypass the call counter.
+#[cfg(feature = "collection-lease-observation")]
+#[test]
+#[ignore = "isolated memo requested-live-byte and allocation-call diagnostics"]
+fn measure_fragment_head_memo_resources() {
+    use super::super::fragment_copy::head_memo_resources;
+    use dreamvm_alloc::{AllocationCategory, VmAccounting};
+
+    let heads = std::env::var("DREAMVM_HEAD_MEMO_HEADS")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(1024);
+    let run = || run_fragment_head_memo_case(heads, false, true, 1, false).0;
+    head_memo_resources::start(None);
+    let calls_before = dreamvm_alloc::thread_allocations();
+    let count_digest = run();
+    let whole_graph_calls = dreamvm_alloc::thread_allocations() - calls_before;
+    let counts = head_memo_resources::finish();
+
+    let observation = super::b5_families::collection_lease_resources::observe_global();
+    let accounting = VmAccounting::try_new().unwrap();
+    // The synchronous fixture and every graph producer run inside Processes.
+    // Only the memo captures Other; its backing retains that origin on free.
+    accounting.certify_complete_contexts(observation);
+    let context = accounting.context(AllocationCategory::Processes);
+    head_memo_resources::start(Some(accounting.clone()));
+    let bytes_digest = context.with_scope(run);
+    let bytes = head_memo_resources::finish();
+    assert_eq!(count_digest, bytes_digest);
+    assert!(bytes.completed_memos > 0);
+    assert!(bytes.post_insert_high_water_bytes > 0);
+    assert_eq!(bytes.post_drop_live_bytes, 0);
+    println!(
+        "heads={heads} whole_graph_allocation_calls={whole_graph_calls} memo_allocation_calls={} post_insert_high_water_requested_bytes={} last_pre_drop_live_requested_bytes={} post_drop_live_requested_bytes={} completed_memos={} digest={bytes_digest}",
+        counts.allocation_calls,
+        bytes.post_insert_high_water_bytes,
+        bytes.pre_drop_live_bytes,
+        bytes.post_drop_live_bytes,
+        bytes.completed_memos,
+    );
+}

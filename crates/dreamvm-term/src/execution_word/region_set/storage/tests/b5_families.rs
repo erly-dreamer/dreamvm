@@ -2745,7 +2745,7 @@ fn measure_collection_lease_census() {
 }
 
 #[cfg(feature = "collection-lease-observation")]
-mod collection_lease_resources {
+pub(super) mod collection_lease_resources {
     use super::*;
     use crate::collection_allocation_observation::{
         CollectionAllocationPhase, CollectionAllocationSnapshot, CollectionScope,
@@ -2757,6 +2757,10 @@ mod collection_lease_resources {
     #[global_allocator]
     static ALLOCATOR: dreamvm_alloc::Allocator<std::alloc::System> =
         dreamvm_alloc::Allocator::system();
+
+    pub(in super::super) fn observe_global() -> dreamvm_alloc::GlobalObservation {
+        ALLOCATOR.observe_global().unwrap()
+    }
 
     type PhaseObservation = (
         VmAccounting,

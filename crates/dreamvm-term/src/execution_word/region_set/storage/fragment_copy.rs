@@ -693,6 +693,75 @@ impl NestedMapCopyKey {
     }
 }
 
+// This observer is active only in an isolated ignored resource test. Other
+// contains only memo backing; all graph production stays in Processes.
+#[cfg(all(test, feature = "collection-lease-observation"))]
+pub(super) mod head_memo_resources {
+    use dreamvm_alloc::VmAccounting;
+    use std::cell::RefCell;
+
+    #[derive(Default, Debug)]
+    pub(in super::super) struct Evidence {
+        pub allocation_calls: u64,
+        pub post_insert_high_water_bytes: usize,
+        pub pre_drop_live_bytes: usize,
+        pub post_drop_live_bytes: usize,
+        pub completed_memos: usize,
+    }
+
+    thread_local! {
+        static STATE: RefCell<Option<(Option<VmAccounting>, Evidence)>> = const { RefCell::new(None) };
+    }
+
+    pub(in super::super) fn start(accounting: Option<VmAccounting>) {
+        STATE.with(|state| *state.borrow_mut() = Some((accounting, Evidence::default())));
+    }
+
+    pub(in super::super) fn finish() -> Evidence {
+        STATE.with(|state| state.borrow_mut().take().unwrap().1)
+    }
+
+    pub(super) fn active() -> bool {
+        STATE.with(|state| state.borrow().is_some())
+    }
+
+    fn other_bytes(accounting: &VmAccounting) -> usize {
+        let snapshot = accounting.snapshot().unwrap();
+        snapshot.system - snapshot.atom - snapshot.binary - snapshot.code - snapshot.ets
+    }
+
+    pub(super) fn inserted(calls: u64) {
+        STATE.with(|state| {
+            if let Some((accounting, evidence)) = state.borrow_mut().as_mut() {
+                evidence.allocation_calls += calls;
+                if let Some(accounting) = accounting {
+                    evidence.post_insert_high_water_bytes = evidence.post_insert_high_water_bytes
+                        .max(other_bytes(accounting));
+                }
+            }
+        });
+    }
+
+    pub(super) fn dropping(after: bool) {
+        STATE.with(|state| {
+            if let Some((accounting, evidence)) = state.borrow_mut().as_mut() {
+                if let Some(accounting) = accounting {
+                    let live = other_bytes(accounting);
+                    if after {
+                        evidence.post_drop_live_bytes = live;
+                        assert_eq!(live, 0, "memo is the sole Other allocation owner");
+                    } else {
+                        evidence.pre_drop_live_bytes = live;
+                    }
+                }
+                if after {
+                    evidence.completed_memos += 1;
+                }
+            }
+        });
+    }
+}
+
 // Only owning libtests retain the old linear baseline for the matched
 // experiment. The selected production path has one allocator-accounted table.
 struct NestedMapCopyMemo {
@@ -707,6 +776,18 @@ struct NestedMapCopyMemo {
 
 impl NestedMapCopyMemo {
     fn new(allocator: &OriginAllocator) -> Self {
+        #[cfg(all(test, feature = "collection-lease-observation"))]
+        let diagnostic_allocator;
+        #[cfg(all(test, feature = "collection-lease-observation"))]
+        let allocator = if head_memo_resources::active() {
+            diagnostic_allocator = dreamvm_alloc::with_current_category(
+                dreamvm_alloc::AllocationCategory::Other,
+                capture_allocator,
+            );
+            &diagnostic_allocator
+        } else {
+            allocator
+        };
         Self {
             #[cfg(all(test, not(feature = "fragment-head-memo-index")))]
             entries: PlanVec::new_in(allocator.clone()),
@@ -736,6 +817,8 @@ impl NestedMapCopyMemo {
         edge: PersistentNestedStoreEdge,
         field: PreparedCopiedMapField,
     ) -> Result<(), FragmentHeapCopyRejection> {
+        #[cfg(all(test, feature = "collection-lease-observation"))]
+        let calls_before = dreamvm_alloc::thread_allocations();
         self.entries
             .try_reserve(1)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -743,6 +826,8 @@ impl NestedMapCopyMemo {
         self.entries.push((key, (edge, field)));
         #[cfg(any(not(test), feature = "fragment-head-memo-index"))]
         self.entries.insert(key, (edge, field));
+        #[cfg(all(test, feature = "collection-lease-observation"))]
+        head_memo_resources::inserted(dreamvm_alloc::thread_allocations() - calls_before);
         Ok(())
     }
 }
@@ -5222,6 +5307,13 @@ impl RegionSetOwner {
             layouts.push(layout);
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterSourcePlan(index + 1))?;
         }
-        UnsealedFragmentCopyLayout::seal_forest(layouts)
+        let result = UnsealedFragmentCopyLayout::seal_forest(layouts);
+        #[cfg(all(test, feature = "collection-lease-observation"))]
+        {
+            head_memo_resources::dropping(false);
+            drop(nested);
+            head_memo_resources::dropping(true);
+        }
+        result
     }
 }
