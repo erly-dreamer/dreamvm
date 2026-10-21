@@ -1643,8 +1643,8 @@ fn verify_entry_memory(
             let Some(previous) = definition(function, args[1]) else {
                 return false;
             };
-            matches!(function.dfg.insts[previous], InstructionData::BinaryImm64 { opcode: Opcode::IaddImm, arg, imm }
-                if same(function, arg, align) && i64::from(imm) == -1)
+            matches!(function.dfg.insts[previous], InstructionData::Binary { opcode: Opcode::Iadd, args }
+                if same(function, args[0], align) && constant(function, args[1]) == Some(u32::MAX as u64))
         });
         if !power_of_two {
             return None;
