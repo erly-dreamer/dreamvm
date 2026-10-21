@@ -2556,8 +2556,14 @@ fn recoverable_fused_payload_families_retry_with_aliases_and_retire() {
     for families in 0_u8..8 {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
-        let source = fragments.sealed_tuple(&[83]).0
-            .into_owned_roots().unwrap().into_terms().next().unwrap();
+        let source = fragments
+            .sealed_tuple(&[83])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
         let (resource, closes, resource_drops) = resource_fixture(None);
         let (payload, _, magic_drops) = tracked_magic_payload(None);
         let identity = domain.vm.mint_ref_words(&[101, 103, 107]).unwrap();
@@ -2576,47 +2582,75 @@ fn recoverable_fused_payload_families_retry_with_aliases_and_retire() {
             }
             let result = builder.tuple(&fields)?;
             builder.select_result(result)
-        }).unwrap();
-        let recoverable = plan.prepare_same_vm_owned_term_term_build_recoverable(
-            vec![source.clone(), source],
-            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
-        ).unwrap();
+        })
+        .unwrap();
+        let recoverable = plan
+            .prepare_same_vm_owned_term_term_build_recoverable(
+                vec![source.clone(), source],
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
         let (prepared, retry_roles, retry_plan) = recoverable.into_parts();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let before = owner_projection_state(&owner);
-        let failure = owner.install_prepared_same_vm_owned_term_term_build_with_fault(
-            &domain.lease, Box::new([]), prepared,
-            RegionSetFragmentInstallVHeapBase::default(),
-            OwnedTermImportBatchFaultPoint::Copy(
-                FragmentHeapCopyFaultPoint::AfterCandidateValidation,
-            ),
-        ).unwrap_err();
-        assert_eq!(failure.rejection, RegionSetFragmentInstallRejection::PreparationPanicked);
+        let failure = owner
+            .install_prepared_same_vm_owned_term_term_build_with_fault(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+                OwnedTermImportBatchFaultPoint::Copy(
+                    FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::PreparationPanicked
+        );
         assert_eq!(owner_projection_state(&owner), before);
         assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
         assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
-        let retry = retry_plan.prepare_same_vm_owned_term_term_build_recoverable(
-            retry_roles,
-            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
-        ).unwrap();
+        let retry = retry_plan
+            .prepare_same_vm_owned_term_term_build_recoverable(retry_roles, |atom| {
+                Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
         let (prepared, retained_roles, retained_plan) = retry.into_parts();
-        let commit = owner.install_prepared_same_vm_owned_term_term_build(
-            &domain.lease, Box::new([]), prepared,
-            RegionSetFragmentInstallVHeapBase::default(),
-        ).unwrap();
+        let commit = owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
         let mut fields = vec![ExecutionWord::nil(); 2 + families.count_ones() as usize];
         for (index, field) in fields.iter_mut().enumerate() {
-            assert!(owner.project_owner_tuple_element_into(commit.exported_root, index, field).unwrap());
+            assert!(
+                owner
+                    .project_owner_tuple_element_into(commit.exported_root, index, field)
+                    .unwrap()
+            );
         }
         assert_eq!(fields[0], fields[1]);
         let mut scalar = ExecutionWord::nil();
-        assert!(owner.project_owner_tuple_element_into(fields[0], 0, &mut scalar).unwrap());
+        assert!(
+            owner
+                .project_owner_tuple_element_into(fields[0], 0, &mut scalar)
+                .unwrap()
+        );
         assert_eq!(scalar, ExecutionWord::small(83).unwrap());
         let mut index = 2;
         if families & 1 != 0 {
-            owner.with_owner_term_ref(fields[index], |term| {
-                assert_eq!(term.with_binary_bytes(|bytes| bytes.to_vec()).unwrap(), Some(vec![0x71; 1024]));
-            }).unwrap();
+            owner
+                .with_owner_term_ref(fields[index], |term| {
+                    assert_eq!(
+                        term.with_binary_bytes(|bytes| bytes.to_vec()).unwrap(),
+                        Some(vec![0x71; 1024])
+                    );
+                })
+                .unwrap();
             index += 1;
         }
         if families & 2 != 0 {
@@ -2624,13 +2658,25 @@ fn recoverable_fused_payload_families_retry_with_aliases_and_retire() {
             index += 1;
         }
         if families & 4 != 0 {
-            owner.with_owner_term_ref(fields[index], |term| {
-                assert_eq!(term.with_magic_ref(|reference, _| reference.clone()).unwrap(), Some(identity));
-            }).unwrap();
+            owner
+                .with_owner_term_ref(fields[index], |term| {
+                    assert_eq!(
+                        term.with_magic_ref(|reference, _| reference.clone())
+                            .unwrap(),
+                        Some(identity)
+                    );
+                })
+                .unwrap();
         }
         drop((retained_roles, retained_plan, resource, payload));
-        assert_eq!(resource_drops.load(Ordering::SeqCst), usize::from(families & 2 == 0));
-        assert_eq!(magic_drops.load(Ordering::SeqCst), usize::from(families & 4 == 0));
+        assert_eq!(
+            resource_drops.load(Ordering::SeqCst),
+            usize::from(families & 2 == 0)
+        );
+        assert_eq!(
+            magic_drops.load(Ordering::SeqCst),
+            usize::from(families & 4 == 0)
+        );
         owner.close();
         assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
         assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
