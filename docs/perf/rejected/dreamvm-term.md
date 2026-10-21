@@ -1,5 +1,26 @@
 # Rejected term performance candidates
 
+## Bounded stable merge for Hybrid schedules
+
+**Idea:** Merge source-relative indices while nested comparisons seat roles in
+unchanged entries, then apply a privately charged final permutation.
+
+**Verdict:** reject this exact System/global optimized-libtest pair. Every
+initial complete component command costs more CPU. Separate confirmations
+retain +2.468% for compound/4,096/mostly-base, +8.358% for immediate/4,096/
+all-overlay and +20.518% for immediate/33/mostly-base. Keep the existing
+implementation without further merge threshold or scratch tuning.
+
+**Evidence:** The [dated report](../runs/hybrid-schedule-merge-2026-10-21.md)
+and [self-contained packet](../runs/hybrid-schedule-merge-2026-10-21.json.zst)
+preserve the exact source patch, products' build composition and hashes,
+wait4 wrapper, initial and confirmation samples, and separate resource
+qualification. At width 4,096 the candidate adds 65,536 index-capacity bytes;
+metadata allocation geometry also changes. RSS ranges overlap, with no
+allocator-byte or memory-saving claim. This rejects the measured component
+pair, not merge sorting generally, and leaves the map/list ordering finding
+open. No CLI, printer, Jemalloc or whole-runtime result is established.
+
 ## Generic owned-input and activated-literal grouping indexes
 
 **Idea:** Promote source and selected-root grouping from linear vectors to

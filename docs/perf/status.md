@@ -8,6 +8,14 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The [bounded Hybrid schedule merge](runs/hybrid-schedule-merge-2026-10-21.md)
+is rejected against its frozen System/global optimized-libtest baseline.
+Every initial component command costs more CPU; separate confirmations retain
++2.468% to +20.518% costs. The candidate adds index scratch and changes metadata
+allocation geometry, with overlapping RSS ranges and no memory-saving claim.
+The map/list ordering finding stays open. This is no ordinary CLI, printer,
+Jemalloc or whole-runtime result.
+
 The [retained ETF input candidate](runs/retained-etf-decode-input-2026-10-21.md)
 is rejected against the frozen ordinary CLI baseline: confirmed 32 KiB and
 container commands cost +0.436% and +1.579% CPU. The temporary implementation
