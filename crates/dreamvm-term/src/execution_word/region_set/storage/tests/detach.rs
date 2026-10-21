@@ -2441,6 +2441,7 @@ fn literal_seal_preserves_first_match_vm_rejection() {
                 &source,
                 &[root],
                 RegionSetFragmentDetachFaultSelector::default(),
+                false,
             )
             .unwrap();
             assert_eq!(traversal.nodes.len(), runtime_nodes + 1);
@@ -2490,6 +2491,7 @@ fn literal_seal_scratch_refusal_and_skips() {
             &source,
             &[root],
             RegionSetFragmentDetachFaultSelector::default(),
+            false,
         )
         .unwrap();
         traversal.copy_literals = copy_literals;
@@ -2534,6 +2536,7 @@ fn literal_seal_fixed_work_consumer() {
                         &source,
                         &[root],
                         RegionSetFragmentDetachFaultSelector::default(),
+                        false,
                     )
                     .unwrap();
                     traversal.copy_literals = copy_literals;
@@ -2668,6 +2671,7 @@ fn measure_literal_origin_sealing() {
             &source,
             &[root],
             RegionSetFragmentDetachFaultSelector::default(),
+            false,
         )
         .unwrap();
         traversal.copy_literals = copy_literals;
@@ -2726,6 +2730,7 @@ fn measure_literal_origin_sealing() {
             &source,
             &[root],
             RegionSetFragmentDetachFaultSelector::default(),
+            false,
         )
         .unwrap();
         let selected = select_detach_literal_origins(

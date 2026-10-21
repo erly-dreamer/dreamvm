@@ -817,11 +817,14 @@ impl RegionSetDetachPublication<'_> {
     pub(super) fn seal(
         self,
         proof: crate::ValidatedFragmentStorageProof,
-        entries: crate::execution_word::structural_fragment::FragmentBox<
-            RegionSetDetachBinaryManifestEntry,
+        entries: impl Into<
+            crate::execution_word::structural_fragment::FragmentBox<
+                RegionSetDetachBinaryManifestEntry,
+            >,
         >,
         faults: RegionSetFragmentDetachFaultSelector,
     ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        let entries = entries.into();
         #[cfg(not(test))]
         let _ = faults;
         #[cfg(test)]

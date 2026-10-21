@@ -863,13 +863,9 @@ impl ResidentPersistentTermStoreVersion {
                                 store,
                                 publication: self.publication.clone(),
                             }),
-                            unused_inputs: unused.map(|(key, value)| {
-                                [
-                                    unpublished_input_into_owned(key),
-                                    unpublished_input_into_owned(value),
-                                ]
-                            }),
-                            unused_key: unused_key.map(unpublished_input_into_owned),
+                            unused_inputs: unused
+                                .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
+                            unused_key: unused_key.map(root_into_owned),
                             superseded_inputs: superseded
                                 .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
                             outcome: ResidentPersistentTermPutNewOutcome::Inserted,
@@ -926,13 +922,9 @@ impl ResidentPersistentTermStoreVersion {
                                 store,
                                 publication: self.publication.clone(),
                             }),
-                            unused_inputs: unused.map(|(key, value)| {
-                                [
-                                    unpublished_input_into_owned(key),
-                                    unpublished_input_into_owned(value),
-                                ]
-                            }),
-                            unused_key: unused_key.map(unpublished_input_into_owned),
+                            unused_inputs: unused
+                                .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
+                            unused_key: unused_key.map(root_into_owned),
                             superseded_inputs: superseded
                                 .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
                             outcome: ResidentPersistentTermPutNewOutcome::Inserted,
@@ -995,13 +987,9 @@ impl ResidentPersistentTermStoreVersion {
                                 store,
                                 publication: self.publication.clone(),
                             }),
-                            unused_inputs: unused.map(|(key, value)| {
-                                [
-                                    unpublished_input_into_owned(key),
-                                    unpublished_input_into_owned(value),
-                                ]
-                            }),
-                            unused_key: unused_key.map(unpublished_input_into_owned),
+                            unused_inputs: unused
+                                .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
+                            unused_key: unused_key.map(root_into_owned),
                             superseded_inputs: superseded
                                 .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
                             outcome: ResidentPersistentTermPutNewOutcome::Inserted,
@@ -1077,13 +1065,9 @@ impl ResidentPersistentTermStoreVersion {
                                 store,
                                 publication: self.publication.clone(),
                             }),
-                            unused_inputs: unused.map(|(key, value)| {
-                                [
-                                    unpublished_input_into_owned(key),
-                                    unpublished_input_into_owned(value),
-                                ]
-                            }),
-                            unused_key: unused_key.map(unpublished_input_into_owned),
+                            unused_inputs: unused
+                                .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
+                            unused_key: unused_key.map(root_into_owned),
                             superseded_inputs: superseded
                                 .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
                             outcome: ResidentPersistentTermPutNewOutcome::Inserted,
@@ -1282,18 +1266,6 @@ pub(super) fn prepare_persistent_binding_inputs(
                 superseded_inputs.expect("prepared binding keeps its original roles");
             Err(PersistentMapMutationError::from_inputs(cause, key, value))
         }
-    }
-}
-
-// A fresh candidate source has never been returned by a lookup or published
-// in a table version. Restore its ordinary detached input role on refusal.
-fn unpublished_input_into_owned(root: PersistentRoot) -> OwnedTerm {
-    let owned = root_into_owned(root);
-    match owned.storage {
-        OwnedTermStorage::PersistentTermValue(source) => OwnedTerm {
-            storage: OwnedTermStorage::FragmentRoot(source.root.clone()),
-        },
-        storage => OwnedTerm { storage },
     }
 }
 
