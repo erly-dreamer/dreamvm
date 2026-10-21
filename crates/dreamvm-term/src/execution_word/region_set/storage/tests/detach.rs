@@ -2318,6 +2318,20 @@ fn production_fragment_batch_import_vheap_preserves_base_and_rejects_overflow() 
     owner.close();
 }
 
+// Each runtime tuple has one header and two fields. The literal tuple has
+// one header and one immediate field. Runtime nodes stay shared when copying
+// literals; only the bottom runtime tuple's two literal edges expand.
+fn literal_seal_expected_words(nodes: usize, selected: bool, copy_literals: bool) -> usize {
+    3 * nodes
+        + if !selected {
+            0
+        } else if copy_literals && nodes != 0 {
+            4
+        } else {
+            2
+        }
+}
+
 // Actual module literals and an aliased runtime tuple graph feed the ordinary
 // detach consumer. Origin count and runtime node count vary independently.
 fn literal_seal_fixture(
@@ -2557,6 +2571,11 @@ fn literal_seal_fixed_work_consumer() {
                     }
                     let detached = detached.unwrap();
                     assert_eq!(
+                        detached.report.segment_live_words,
+                        literal_seal_expected_words(nodes, selected.is_some(), copy_literals)
+                    );
+
+                    assert_eq!(
                         detached
                             .report
                             .literal_origin_metadata_requested_allocations,
@@ -2597,9 +2616,11 @@ fn measure_literal_origin_sealing() {
     let nodes = parameter("DREAMVM_LITERAL_SEAL_NODES", 8);
     let origins = parameter("DREAMVM_LITERAL_SEAL_ORIGINS", 17);
     let repetitions = parameter("DREAMVM_LITERAL_SEAL_REPS", 100);
-    let copy_literals = parameter("DREAMVM_LITERAL_SEAL_COPY", 0) != 0;
+    let copy = parameter("DREAMVM_LITERAL_SEAL_COPY", 0);
+    assert!(copy <= 1);
+    let copy_literals = copy != 0;
     let case = std::env::var("DREAMVM_LITERAL_SEAL_CASE").unwrap_or_else(|_| "none".into());
-    assert!(nodes <= 1024 && origins <= 16384 && repetitions <= 100000);
+    assert!(nodes <= 1024 && origins <= 16384 && (1..=100000).contains(&repetitions));
     let selected = match case.as_str() {
         "none" => None,
         "early" | "duplicate" => {
@@ -2612,8 +2633,7 @@ fn measure_literal_origin_sealing() {
         }
         _ => panic!("unknown literal seal case"),
     };
-    // Literal copying expands occurrences, so bound the exponential alias DAG.
-    assert!(!copy_literals || selected.is_none() || nodes <= 12);
+    let expected_words = literal_seal_expected_words(nodes, selected.is_some(), copy_literals);
     let domain = Domain::new();
     let (owner, root) = literal_seal_fixture(&domain, origins, nodes, selected);
     let before = owner_projection_state(&owner);
@@ -2660,6 +2680,7 @@ fn measure_literal_origin_sealing() {
             sealed.report.literal_origin_metadata_requested_allocations,
             expected_origins
         );
+        assert_eq!(sealed.report.segment_live_words, expected_words);
         digest = digest.wrapping_add(std::hint::black_box(sealed.report.segment_live_words));
         assert_eq!(
             sealed
@@ -2671,6 +2692,7 @@ fn measure_literal_origin_sealing() {
             1
         );
     }
+    assert_eq!(digest, expected_words.wrapping_mul(repetitions));
     #[cfg(feature = "collection-lease-observation")]
     eprintln!(
         "literal_seal allocations={}",
