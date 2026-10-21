@@ -255,7 +255,7 @@ fn busy_dist_port_with_async_dist_is_suppressed() {
 
     // Mark sender as having async_dist enabled.
     sched
-        .test_with_resident_mut(&sender, |proc| {
+        .test_with_resident_mut_preserving_membership(&sender, |proc| {
             proc.flags.async_dist = true;
         })
         .expect("sender present");
@@ -285,15 +285,32 @@ fn busy_dist_port_with_async_dist_is_suppressed() {
 fn busy_dist_port_delivers_to_custom_trace_session() {
     let mut sched = make_scheduler();
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
-    // Arm only `busy_port` on default session so it won't receive the event.
-    let default_mon_pid = spawn_and_arm_monitor(&mut sched, "busy_port");
-    let custom_mon_pid = spawn_and_arm_monitor(&mut sched, "busy_port");
+    let custom_mon_pid = spawn_and_arm_monitor(&mut sched, "busy_dist_port");
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+        .unwrap();
+    let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).unwrap();
+    let module = sched.activate_portable_module(Arc::new(module)).unwrap();
+    let watched_fn = sched.atom_table().intern("watched").unwrap();
+    let default_mon_pid = sched.spawn_activated_module(
+        module,
+        EntryPoint {
+            function: watched_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
     let sender = default_mon_pid.clone();
     let controller = sched.vm_identity_domain().mint_port(7).unwrap();
 
-    // Configure custom trace session with busy_dist_port enabled.
+    // Configure session 0 with only `busy_port` and custom trace session 42
+    // with `busy_dist_port` enabled.
     {
-        let mut sessions = sched.vm_registries().trace.write().expect("trace registry");
+        let registries = sched.vm_registries();
+        let mut sessions = registries.trace.write().expect("trace registry");
+        let default_session = sessions.get_or_default_mut(0);
+        default_session.system_monitor.pid = Some(default_mon_pid.clone());
+        default_session.system_monitor.busy_port = true;
+        default_session.system_monitor.busy_dist_port = false;
         let custom = sessions.get_or_default_mut(42);
         custom.system_monitor.pid = Some(custom_mon_pid.clone());
         custom.system_monitor.busy_dist_port = true;

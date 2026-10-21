@@ -534,7 +534,9 @@ fn call_fun_external_prefers_native_bif_over_stub_body() {
          -export([run/2]).\n\
          run(M, X) ->\n\
          \x20   F = fun M:stub_fn/1,\n\
-         \x20   case F(X) of V -> V end.\n",
+         \x20   V = F(X),\n\
+         \x20   _ = erlang:phash2(V),\n\
+         \x20   V.\n",
     );
     let (mut sched, entry) = setup(
         &dir,

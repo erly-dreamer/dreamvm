@@ -674,7 +674,9 @@ fn system_info_via_external_fun_call() {
          -export([run/1]).\n\
          run(M) ->\n\
              F = fun M:system_info/1,\n\
-             case F(process_count) of V -> V end.\n",
+             V = F(process_count),\n\
+             _ = erlang:phash2(V),\n\
+             V.\n",
     );
     expect_positive_int(
         drive_caller_with_args(&dir, "sysinfo_extfun", vec![erlang_atom()]),
@@ -3675,7 +3677,9 @@ fn pdict_round_trip_via_external_fun_call() {
              Fput = fun M:put/2,\n\
              Fget = fun M:get/1,\n\
              Fput(key1, hello),\n\
-             case Fget(key1) of V -> V end.\n",
+             V = Fget(key1),\n\
+             _ = erlang:phash2(V),\n\
+             V.\n",
     );
     let value = drive_caller_with_args(&dir, "pd_extfun", vec![erlang_atom()]);
     match &value {

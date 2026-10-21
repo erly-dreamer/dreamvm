@@ -13039,21 +13039,21 @@ impl Scheduler {
                     Err(_) => return Err(event),
                 };
                 for (_, snapshot) in sessions {
-                    if snapshot.busy_dist_port {
-                        if let Some(monitor) = snapshot.pid {
-                            let plan = match dreamvm_port::prepare_selected_busy_dist_port_plan(
-                                sus_pid, dist_port,
-                            ) {
-                                Ok(plan) => plan,
-                                Err(_) => return Err(event),
-                            };
-                            if self
-                                .kernel
-                                .publish_selected_system_message(&monitor, plan)
-                                .is_err()
-                            {
-                                return Err(event);
-                            }
+                    if snapshot.busy_dist_port
+                        && let Some(monitor) = snapshot.pid
+                    {
+                        let plan = match dreamvm_port::prepare_selected_busy_dist_port_plan(
+                            sus_pid, dist_port,
+                        ) {
+                            Ok(plan) => plan,
+                            Err(_) => return Err(event),
+                        };
+                        if self
+                            .kernel
+                            .publish_selected_system_message(&monitor, plan)
+                            .is_err()
+                        {
+                            return Err(event);
                         }
                     }
                 }

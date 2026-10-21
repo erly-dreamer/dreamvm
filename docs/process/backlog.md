@@ -31,16 +31,6 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#rust-boundary-evidence).
 
-### xtask and test-support consolidation
-
-Verified duplication that survives the shared `workspace_root`, `toml_escape`,
-`render_expected_values`, and `rust_files_where` helpers:
-- `dreamvm-test-harness::compare_etf_map_keys` re-derives OTP's exact-mode key
-  order that `erly-etf` already implements privately. Expose
-  `compare_terms_exact(a, b)` (a free function beside `compare_terms`, no
-  `Ord` impl) from erly-etf in an erly worktree, then delete the harness copy
-  and let `canonical_etf_map` sort and dedup with it.
-
 ### Term preparation scaling and ownership cleanup
 
 The [term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
@@ -514,25 +504,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 
 ### Correctness and parity work
 
-
-- **jiffy `copy_strings` and sub-binary decoding.** jiffy returns decoded
-  strings as sub-binaries of the input unless `copy_strings` is set, so a small
-  string keeps the whole input alive. DREAM always builds an owned copy and
-  accepts `copy_strings` as a no-op. A sub-binary result would need the
-  continuation to build windows over the retained input binary, but the decoder
-  flattens an iolist into a private buffer first, so only a plain binary input
-  could share storage. Decide whether the saved copy is worth a second string
-  path before changing it.
-
-- **`dreamvm-cli` `-args_file` reader consolidation.** Two `-args_file` readers
-  (`expand_erlexec_args_file`, token level with a 128-file depth cap, erlexec
-  quoting, and `-extra` / `--` partitioning, and `read_vm_args_recursive`, parsed
-  `VmArgs` with no depth cap) carry independent cycle and splice rules. They
-  answer different questions (the launcher argv rewrite versus the flag model),
-  so a shared reader has to own tokenizing, cycle and depth policy and let each
-  caller convert; the two tokenizers differ today, so pin the shared behaviour
-  with a differential against `erlexec.c` first.
-
 - **Bounded diagnostic rendering.** Large failing ETF values can amplify into
   enormous stderr and expensive Common Test failure processing. Qualify current
   diagnostic output separately from decode/collection, and bound rendering
@@ -579,15 +550,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   establish complete API coverage. Extend corpus acquisition through the
   existing package locks and runner. See
   `docs/plans/conformance-corpus-breadth.md`.
-- **`MfaParseError::Format` diagnostic for unquoted Elixir modules.**
-  `MfaParseError::Format` renders as "mfa string must have the form
-  `module:function/arity`", which is misleading for the most common Elixir
-  target: `"Elixir.Foo:bar/1"` *has* that form and still fails, because an
-  uppercase-initial module is not a bare Erlang atom and needs quoting
-  (`"'Elixir.Foo':bar/1"`). The message should name the quoting rule when the
-  module segment fails to parse and the input starts with an uppercase letter.
-  `MfaParseError` lives in erly, so this coordinates with the erly consumption
-  lane.
 - **Crypto `notsup` audit.** Check every intentional absence against the
   pinned OTP build. X448 is now in the safe-Rust default build (the `x448`
   crate). The optional OpenSSL backend covers SRP, RSA X9.31, DSS, Ed448, and
@@ -612,13 +574,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   is only a batching hint and stays outside the parity verdict. The remaining
   modern-host operation tail is enumerated in the inet crate scope and the
   parity register.
-- **`busy_dist_port` system_monitor arm vs `async_dist` (minor nuance).** The
-  `async_dist` flag now correctly skips dist-busy SUSPENSION. OTP's `busy_dist_port`
-  system_monitor event is suspension-linked on the main path (so it too skips for
-  async_dist), but OTP ALSO fires it un-`ignore_busy`-gated on the fragmented-send
-  -continue path (`dist.c:3746`). DREAM gates only the suspension, not the monitor
-  arm. Niche system_monitor detail, not suspension/differential-relevant -- close
-  only if a real consumer observes it.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
@@ -626,44 +581,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   contexts to remaining tail, post-body, intercepted, trapped, internal and
   native stops through their original execution owners. A missing context
   currently refuses only the query and preserves the suspended target.
-
-- **Collapse the per-event resident publication copies in `dreamvm-process`.**
-  One protocol is written once per trace/signal event kind and should become a
-  generic over the per-event parts:
-  - `inbox/publication.rs`: eight `PrevalidatedResident*Publication::install_for_scheduler_terminal`
-    bodies and six `prepare_resident_*_publication` methods repeat the
-    guarded term build, the Inventory / RootScratchAllocation / TermDomain
-    retry-or-fatal mapping, and the postcommit construction. Replace them with
-    one `PrevalidatedResidentMessagePublication<Parts>` plus one install; the
-    twelve private `Retry`/`Fatal` preparation-failure enums become one
-    `PreparationFailure<T>`. The twin `PreparedResidentSignalCommit` and
-    `PreparedResidentEntryCommit` structs differ only in which counters they
-    bump.
-  - `inbox/trace_recipes.rs`: `ResidentCallTraceRecipeKind` and `ResidentCallTraceShape` carry
-    the same variants (Shape swaps each `Option<OwnedTerm>` for a presence
-    flag); `into_prepared_parts` / `from_prepared_parts` copy between them
-    (about 300 lines). Store the shape plus `roots: Option<Vec<OwnedTerm>>` on
-    the recipe instead.
-  - `table.rs`: `PreparedResidentDeliveryRoute` has 41 `prepare_*` methods, about
-    24 of which are `Signal::X { .. }` -> `PreparedResidentSignalBatch::try_identity`
-    -> `PreparedResidentSignalDelivery { route, batch }`. Two constructors per
-    error shape (`prepare_identity`, `prepare_identity_recover`) replace them;
-    `dreamvm-sched` is the heavy consumer, so change the call sites with it.
-  - `tests/selected_owner_exit_replacement_source_guard.rs` greps `table.rs`
-    for `FixedRecipe(` / `OwnerReasonRecipe(` / `replace_deferred_reason(`
-    text and will veto the consolidation above. Replace
-    `deferred_replacement_excludes_fixed_and_consumed_roles` with a behavioural
-    test through the `prepare_selected_owner_exit` harness: call
-    `replace_deferred_reason` and assert fixed-recipe and noproc reasons stay
-    unchanged while owner-reason recipes adopt the replacement. Likewise replace
-    the remaining behavioral substring assertions across all four
-    `tests/selected_*_source_guard.rs` files (`selected_monitor_down_mailbox_source_guard.rs`,
-    `selected_owner_exit_replacement_source_guard.rs`,
-    `selected_resident_message_publication_source_guard.rs`, and
-    `selected_system_monitor_publication_source_guard.rs`) with behavioral tests
-    over the real APIs, keeping only the true privacy/constructor-capability
-    guards.
-  Land these together in one lane, since they touch the same publication code.
 
 ### Acceptance and test infrastructure
 
@@ -808,66 +725,6 @@ must identify the actual build profile and workload.
   precede it. Identify the stalled phase before changing wake custody or
   deadlines; neither the rerun nor the source audit establishes a fix.
 
-- **Distribution bulk-send deadline ordering.**
-  `dream_streams_large_messages_to_an_otp_sink_without_a_wait_per_message` in
-  `dream_dist_round_trip_latency_diff.rs` declares
-  `scaled(Duration::from_secs(120))`, or 1200 seconds in the workspace test
-  profile, against the default 180-second nextest cap.
-  `check-test-deadlines` fails on this ordering. This records a static budget
-  mismatch; measurement and corrected sizing belong to the owning CLI
-  performance work, preserving its original workload and oracle.
-
-- **Acceptance test deadline ordering.**
-  `session_cookie_round_trip_returns_200`
-  does not run: it needs `acceptance/phoenix_app/_build/prod/lib`, which only
-  `just acceptance-fixtures` produces, so under the workspace nextest sweep it
-  prints its skip and returns in 0.4s. (`just acceptance-fixtures` currently
-  fails at its `mix hex.audit` step on advisories in the pinned deps, which is a
-  separate problem but is why no measurement of the real path is recorded here.)
-  And its 245s is 240s of HTTPS `GET /` deadlines over localhost plus a 5s
-  connect wait -- the two cheapest legs it has -- while the leg that can actually
-  wedge, booting the acceptance Phoenix app on DREAM's interpreter through
-  `BootExecutor::run`, has no deadline at all. Sizing the two request legs down
-  would clear the check and leave the real hazard exactly as unbounded as it is
-  now, so the fix wants a bound on the boot leg and a measurement of the whole
-  test with the fixture built, before any constant is chosen. It also ends with
-  `std::process::exit(0)` to beat its driver thread, which is worth replacing
-  while someone is in there. It is the one name left in `WAIVED` in
-  `crates/xtask/src/check_test_deadlines.rs`; deleting that name is the last step
-  of fixing it, because the check fails on a waiver that no longer describes
-  anything.
-
-  The sizing pattern the fixed ones established: legs that shell out to the
-  pinned OTP or Elixir toolchain take flat constants, because DREAM's build
-  profile does not touch them, and legs that run BEAM code on DREAM's interpreter
-  take `scaled` (in `crates/dreamvm-cli/tests/support/mod.rs`), sized from a
-  debug measurement rather than from a release one divided by ten. Raise the cap
-  with a scoped `.config/nextest.toml` override only where measurement says the
-  work needs it.
-
-- **Three PTY differentials carry a `timeout` backstop sized for a driver that
-  is not theirs.** `run_driver` in
-  `crates/dreamvm-cli/tests/dream_erl_jobcontrol_diff.rs` wraps every leg in one
-  shared `timeout 150`, and its own comment says the 150 is there to clear the
-  SIGSTOP/SIGCONT driver's raised `HARD_CAP` of 120. The other two drivers that
-  helper runs self-cap at 50. So `sigwinch_resize_rewrap_matches_otp` and
-  `ctrl_g_job_control_matches_otp` each budget 300s for legs their own drivers
-  abandon after 50s, and both needed a scoped `.config/nextest.toml` cap that a
-  per-driver backstop would have made unnecessary. Passing the backstop in as a
-  parameter, sized per driver, is the same change `dream_socket_sendfile_diff.rs`
-  already made for the same reason.
-
-  What is missing before choosing the constants is a measurement of the legs
-  themselves. None is recorded: the 150 was derived from a `HARD_CAP`, not from a
-  run, and the sendfile incident is the standing warning against sizing an
-  external `timeout` by arithmetic. It is a `SIGTERM`, so a leg that crosses it
-  dies with no output and the failure reads as a broken engine rather than as a
-  deadline. Measure each driver on an idle host and on a saturated one, in a
-  debug build, before touching the constant. The same question applies to
-  `exit_paths_restore_cooked_tty` (three legs at 130s) and to the two remsh
-  differentials (two legs at 90s over drivers that self-cap at 55), which took
-  scoped caps for the same reason.
-
 - **The pinned OTP has no classic SCTP on this host, so three differentials
   skip.** `netinet/sctp.h` and `libsctp` are not installed, so when mise built
   Erlang 29.0.5 from source the inet driver's configure left SCTP out.
@@ -916,12 +773,6 @@ must identify the actual build profile and workload.
   nothing. If these are meant to gate anything, the fixture needs a
   preflight-side prerequisite check like the pinned Erlang and Elixir ones,
   rather than existing by per-slot accident.
-- Add real differential fixtures for ring send/receive, gen_server ping-pong,
-  alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
-  save-pointer signal conversion, priority ordering, and seq-trace propagation.
-- Audit fixture tests that use `case Call of V -> V end` to force non-tail
-  position; OTP 29 may fold it. Use arithmetic pins or another shape proven in
-  the disassembly.
 - Isolate or serialize embedded-runtime and live-OTP subprocess differentials
   under heavy parallel load. This includes the ignored `ct_run` oracles and the
   `dream_profiler_trace_diff` exit-flush race. Observed tripping at load average
@@ -953,9 +804,6 @@ must identify the actual build profile and workload.
   weak references with OTP's monotonic weak identity; make the strong slot
   behave as an Erlang reference; and include VM ownership explicitly rather
   than relying on process-wide unique IDs to keep handles from crossing VMs.
-- Store `trace:system/3` monitor settings per trace session. The session-taking
-  monitor BIFs now validate live handles, but their settings still share the
-  VM's legacy monitor store.
 - Migrate remaining local CLI test helpers when touching their callers. Shared
   tests/support already supplies self-cleaning TempDir and TempFile guards;
   the guard implementation itself is complete. Avoid a bulk mechanical rewrite.
@@ -986,15 +834,6 @@ independent of distributed spawn trace-token propagation.
   distribution controller (`erlang:setnode/2` plus `dist_ctrl_put_data`)
   emitting a frame no released VM produces -- worth building only alongside
   other malformed-frame receiver coverage, not for this arm alone.
-
-- **erly's node does not auto-reply `badopt` to a bad spawn request.** The
-  improper tail now reaches `SpawnOpts::improper_tail` instead of killing
-  the connection, but `erly-node-blocking` / `erly-node-tokio` still surface
-  `NodeEvent::SpawnRequest` to the host rather than refusing it themselves.
-  OTP answers `spawn_reply` with `badopt` and never surfaces the request at
-  all. Strictly better than the old connection death, so a parity gap rather
-  than a regression. Needs its own design and tests in BOTH node crates,
-  which is why it was not folded into the codec commit.
 
 - **Evacuating a process can reorder its remote signals.** A process moved
   between workers can have earlier signals in the source worker's unpublished
@@ -1251,41 +1090,6 @@ trigger.
   ignored `rolling_upgrade_live_cluster` test and the crate scope name the
   acceptance shape. This is an additive cluster-wide atomic reload; OTP parity
   remains per-node load plus `sync_nodes`.
-  - Add the coordinator-side prepare timeout when wiring that driver. The
-    participant side already has its bounded-prepare net (`Phase::Prepared`
-    carries a `deadline`; `tick` self-aborts past it), but `Phase::Coordinating`
-    has no deadline and `tick` has no coordinator arm, so a participant that is
-    alive-but-silent, or a dropped `prepared` reply with no accompanying
-    nodedown, parks the coordinator in `Coordinating` forever. Recommended
-    shape: a `coordinate_timeout` in `ClusterReloadConfig`, a `deadline` on
-    `Phase::Coordinating` set from `now` in `begin_coordinating` (threading a
-    monotonic `now` into `submit`/`submit_rollback`, which today take no clock),
-    and a `tick` arm that presumed-aborts on the deadline by broadcasting `Abort`
-    plus `Rollback` -- the exact action the `on_nodedown` expected-node path
-    already emits, and safe because no `Commit` is broadcast before all-prepared,
-    so no participant can have committed. Two decisions must be settled against
-    the real driver rather than guessed here: the default timeout value and its
-    ordering against the participant `prepare_timeout` (the coordinator should
-    abort at or before the participants self-abort), and whether a coordinator
-    timeout presumed-aborts, retries, or commits the survivors -- the same
-    partition-recovery axis already deferred at `on_nodedown`. Pre-consumer:
-    this lands with the driver wiring, not before.
-  - Settle the in-doubt participant before the driver lands. A participant that
-    voted `prepared` may not discard its staging on its own: `tick` past
-    `prepare_timeout` and `on_nodedown` of its coordinator both roll back and
-    return to `Idle`, so a `Commit` that the coordinator already broadcast (it
-    goes `Idle` at the moment it broadcasts) is dropped by `take_prepared_for`
-    and the cluster silently splits across versions. Presumed abort is safe only
-    on the coordinator side, before any `Commit` exists. Proposed shape: replace
-    the unilateral `Rollback` with an in-doubt phase that asks the coordinator
-    (or the peers) for the decision on reconnect, aborting only when some
-    participant is known not to have prepared. If slot-hostage concerns keep the
-    unilateral abort, the minimum is to remember the self-aborted
-    `(update_id, coordinator)` so a later matching `Commit` becomes a loud
-    divergence action, and to have the coordinator collect commit acks. The unit
-    test `same_id_prepare_replay_is_idempotent_and_does_not_reset_the_deadline`
-    and the integration test `commit_after_self_abort_is_ignored` currently
-    enshrine the silent drop and change with this work.
 
 ## Permanent non-goals
 
@@ -1301,12 +1105,6 @@ Changing these boundaries requires a fresh ADR and a real trigger.
 - Proprietary `mFn:M:F/A` VM extension hooks.
 
 ## Recurring maintenance and research
-
-- Extend the source-only check-doc-links to validate Markdown destinations,
-  heading anchors (including explicit HTML IDs), and reachability from
-  docs/README.md. Include added files and handle unstaged deletions rather than
-  failing to read removed tracked paths. Keep generated indexes current.
-  Reuse a small checker; no new documentation framework is needed.
 
 - Re-baseline compiler throughput against the current pinned Elixir and matched
   inputs. Attribute type inference with per-module profile output where useful.

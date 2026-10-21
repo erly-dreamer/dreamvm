@@ -29,6 +29,21 @@
 //! - A process that both links and monitors a crashing target receives the
 //!   `{'EXIT', ...}` BEFORE the `{'DOWN', ...}` (links walked before monitors).
 //! - `monitor(process, self())` returns a ref and fires no immediate DOWN.
+//! - Linked normal exit is a no-op to non-trapping partners and a trappable
+//!   `{'EXIT', Pid, normal}` to trapping partners.
+//! - Linked abnormal exit terminates a non-trapping partner with the crash reason.
+//! - `demonitor(Ref, [flush])` before target exit suppresses the `'DOWN'`.
+//! - Late `process_flag(trap_exit, true)` flip before receive traps an exit from
+//!   a process linked while non-trapping.
+//! - Ring send/receive token passing through multiple cooperating processes.
+//! - gen_server request-reply ping-pong loop with alias-demonitor protocol.
+//! - Alias reply mode auto-deactivates after first message; DOWN precedes late reply;
+//!   demonitor withdraws alias.
+//! - Receive timeout variants: zero timeout with empty, matched, and skipped mailbox;
+//!   finite and infinity timeout variants.
+//! - Save-pointer signal conversion preserves skipped messages in mailbox order.
+//! - Process priority flag transitions and high-priority scheduling precedence.
+//! - Sequential trace token propagation across send and receive boundaries.
 //!
 //! Compiles the fixture at test time (the `demonitor_flush.rs` pattern) so the
 //! battery lives next to the assertions it encodes and skips cleanly when the
@@ -82,6 +97,25 @@ fn run_fixture_entry(function: &str, expected: &str) {
         .status()
         .expect("spawn erlc");
     assert!(status.success(), "erlc failed for the battery fixture");
+
+    let erl_bin = otp.executable("erl").expect("pinned OTP erl");
+    let otp_output = Command::new(&erl_bin)
+        .args(["-noshell", "-pa"])
+        .arg(&dir)
+        .args([
+            "-eval",
+            &format!(
+                "halt(case monitor_link_signal_battery:{function}() of {expected} -> 0; _ -> 1 end)."
+            ),
+        ])
+        .output()
+        .expect("spawn pinned OTP erl");
+    assert!(
+        otp_output.status.success(),
+        "pinned OTP oracle failed for monitor_link_signal_battery:{function}():\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&otp_output.stdout),
+        String::from_utf8_lossy(&otp_output.stderr)
+    );
 
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
@@ -173,4 +207,64 @@ fn monitor_link_signal_battery_matches_otp() {
 #[test]
 fn link_establishment_precedes_a_later_direct_kill_from_the_same_sender() {
     run_fixture_entry("link_kill_order", "ok");
+}
+
+#[test]
+fn linked_normal_exit_nontrapping_noop() {
+    run_fixture_entry("linked_normal_exit_nontrapping_noop", "ok");
+}
+
+#[test]
+fn linked_normal_exit_trapping_delivers_message() {
+    run_fixture_entry("linked_normal_exit_trapping_delivers_message", "ok");
+}
+
+#[test]
+fn linked_abnormal_exit_kills_nontrapping_partner() {
+    run_fixture_entry("linked_abnormal_exit_kills_nontrapping_partner", "ok");
+}
+
+#[test]
+fn demonitor_before_exit_suppresses_down() {
+    run_fixture_entry("demonitor_before_exit_suppresses_down", "ok");
+}
+
+#[test]
+fn late_trap_exit_flip_traps_linked_exit() {
+    run_fixture_entry("late_trap_exit_flip_traps_linked_exit", "ok");
+}
+
+#[test]
+fn ring_send_receive() {
+    run_fixture_entry("ring_send_receive", "ok");
+}
+
+#[test]
+fn gen_server_ping_pong() {
+    run_fixture_entry("gen_server_ping_pong", "ok");
+}
+
+#[test]
+fn alias_reply_demonitor_order() {
+    run_fixture_entry("alias_reply_demonitor_order", "ok");
+}
+
+#[test]
+fn receive_timeout_variants() {
+    run_fixture_entry("receive_timeout_variants", "ok");
+}
+
+#[test]
+fn save_pointer_signal_conversion() {
+    run_fixture_entry("save_pointer_signal_conversion", "ok");
+}
+
+#[test]
+fn priority_ordering() {
+    run_fixture_entry("priority_ordering", "ok");
+}
+
+#[test]
+fn seq_trace_propagation() {
+    run_fixture_entry("seq_trace_propagation", "ok");
 }

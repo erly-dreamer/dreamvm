@@ -11,7 +11,22 @@
 %% receive). The legs are written so the monitor/link is established before the
 %% child is told to proceed.
 -module(monitor_link_signal_battery).
--export([run/0, link_kill_order/0]).
+-export([
+    run/0,
+    link_kill_order/0,
+    linked_normal_exit_nontrapping_noop/0,
+    linked_normal_exit_trapping_delivers_message/0,
+    linked_abnormal_exit_kills_nontrapping_partner/0,
+    demonitor_before_exit_suppresses_down/0,
+    late_trap_exit_flip_traps_linked_exit/0,
+    ring_send_receive/0,
+    gen_server_ping_pong/0,
+    alias_reply_demonitor_order/0,
+    receive_timeout_variants/0,
+    save_pointer_signal_conversion/0,
+    priority_ordering/0,
+    seq_trace_propagation/0
+]).
 
 %% Focused entry for the same-sender signal-order regression. OTP queues the
 %% link operation before the later direct kill, so the trapping linker sees
@@ -48,6 +63,18 @@ run() ->
     ok = unregistered_name_monitor_with_tag_noproc(),
     ok = demonitor_flush_active_monitor_noop(),
     ok = unlink_then_immediate_kill_severs(),
+    ok = linked_normal_exit_nontrapping_noop(),
+    ok = linked_normal_exit_trapping_delivers_message(),
+    ok = linked_abnormal_exit_kills_nontrapping_partner(),
+    ok = demonitor_before_exit_suppresses_down(),
+    ok = late_trap_exit_flip_traps_linked_exit(),
+    ok = ring_send_receive(),
+    ok = gen_server_ping_pong(),
+    ok = alias_reply_demonitor_order(),
+    ok = receive_timeout_variants(),
+    ok = save_pointer_signal_conversion(),
+    ok = priority_ordering(),
+    ok = seq_trace_propagation(),
     pass.
 
 %% A live pid monitored, exits normal -> {'DOWN',Ref,process,Pid,normal},
@@ -449,6 +476,339 @@ unlink_then_immediate_kill_severs() ->
     case Got of
         nothing -> ok;
         Other -> error({unlink_then_immediate_kill_severs, Other})
+    end.
+
+%% Normal exit from linked process to a non-trapping partner is a no-op:
+%% partner survives and receives no exit message.
+linked_normal_exit_nontrapping_noop() ->
+    ok = drain_mailbox(),
+    OldTrap = process_flag(trap_exit, false),
+    Self = self(),
+    P = spawn_link(fun() -> receive go -> exit(normal) end end),
+    P ! go,
+    Res = receive
+        Msg -> error({linked_normal_exit_nontrapping_noop, unexpected_msg, Msg})
+    after 50 -> ok
+    end,
+    process_flag(trap_exit, OldTrap),
+    case is_process_alive(Self) of
+        true -> Res;
+        false -> error({linked_normal_exit_nontrapping_noop, caller_died})
+    end.
+
+%% Normal exit from linked process to a trapping partner delivers
+%% {'EXIT', Pid, normal}.
+linked_normal_exit_trapping_delivers_message() ->
+    ok = drain_mailbox(),
+    OldTrap = process_flag(trap_exit, true),
+    P = spawn_link(fun() -> receive go -> exit(normal) end end),
+    P ! go,
+    R = receive
+        {'EXIT', P, normal} -> ok;
+        Other -> {unexpected, Other}
+    after 1000 -> timeout
+    end,
+    process_flag(trap_exit, OldTrap),
+    case R of
+        ok -> ok;
+        Err -> error({linked_normal_exit_trapping_delivers_message, Err})
+    end.
+
+%% Abnormal exit from linked process kills a non-trapping partner; observer
+%% sees middleman die with the child abnormal reason.
+linked_abnormal_exit_kills_nontrapping_partner() ->
+    ok = drain_mailbox(),
+    Self = self(),
+    M = spawn(fun() ->
+        receive
+            {link_and_wait, Child} ->
+                link(Child),
+                Self ! {linked, self()},
+                receive hold -> ok end
+        end
+    end),
+    Ref = monitor(process, M),
+    C = spawn(fun() ->
+        receive go -> exit({crash, 123}) end
+    end),
+    M ! {link_and_wait, C},
+    receive {linked, M} -> ok after 1000 -> error({linked_abnormal_exit_kills_nontrapping_partner, link_timeout}) end,
+    C ! go,
+    receive
+        {'DOWN', Ref, process, M, {crash, 123}} -> ok;
+        Other -> error({linked_abnormal_exit_kills_nontrapping_partner, Other})
+    after 1000 -> error({linked_abnormal_exit_kills_nontrapping_partner, timeout})
+    end.
+
+%% demonitor before target exits suppresses the DOWN message.
+demonitor_before_exit_suppresses_down() ->
+    ok = drain_mailbox(),
+    P = spawn(fun() -> receive go -> exit(normal) end end),
+    Ref = monitor(process, P),
+    true = demonitor(Ref, [flush]),
+    P ! go,
+    ok = wait_dead(P, 200),
+    receive
+        {'DOWN', Ref, process, P, _} ->
+            error({demonitor_before_exit_suppresses_down, down_leaked})
+    after 50 -> ok
+    end.
+
+%% Late process_flag(trap_exit, true) flip traps an exit from a process linked
+%% while trap_exit was false.
+late_trap_exit_flip_traps_linked_exit() ->
+    ok = drain_mailbox(),
+    OldTrap = process_flag(trap_exit, false),
+    Child = spawn_link(fun() ->
+        exit({late_crash, 42})
+    end),
+    process_flag(trap_exit, true),
+    R = receive
+        {'EXIT', Child, {late_crash, 42}} -> ok;
+        Other -> {unexpected, Other}
+    after 1000 -> timeout
+    end,
+    process_flag(trap_exit, OldTrap),
+    case R of
+        ok -> ok;
+        Err -> error({late_trap_exit_flip_traps_linked_exit, Err})
+    end.
+
+%% Token passing around a cyclic ring of processes.
+ring_send_receive() ->
+    ok = drain_mailbox(),
+    Self = self(),
+    Starter = spawn(fun() ->
+        receive
+            {start, Procs, Hops} ->
+                ring_loop(Procs, Self, Hops)
+        end
+    end),
+    P3 = spawn(fun() -> ring_node(Starter) end),
+    P2 = spawn(fun() -> ring_node(P3) end),
+    P1 = spawn(fun() -> ring_node(P2) end),
+    Starter ! {start, P1, 10},
+    receive
+        {ring_finished, 0} -> ok;
+        Other -> error({ring_send_receive, Other})
+    after 1000 -> error({ring_send_receive, timeout})
+    end.
+
+ring_node(Next) ->
+    receive
+        {hop, 0, Boss} ->
+            Next ! {hop, 0, Boss},
+            ok;
+        {hop, N, Boss} ->
+            Next ! {hop, N - 1, Boss},
+            ring_node(Next)
+    end.
+
+ring_loop(_Next, Boss, 0) ->
+    Boss ! {ring_finished, 0};
+ring_loop(Next, Boss, Hops) ->
+    Next ! {hop, Hops, Boss},
+    receive
+        {hop, 0, Boss} ->
+            Boss ! {ring_finished, 0};
+        {hop, Remaining, Boss} ->
+            ring_loop(Next, Boss, Remaining)
+    end.
+
+%% gen_server ping-pong: simulated $gen_call request-reply with [alias | Ref]
+%% alias-demonitor protocol across multiple sequential ping-pong rounds.
+gen_server_ping_pong() ->
+    ok = drain_mailbox(),
+    Server = spawn(fun ServerLoop() ->
+        receive
+            {'$gen_call', {_To, [alias | Alias]}, ping} ->
+                Alias ! {Alias, pong},
+                ServerLoop();
+            {'$gen_call', {_To, [alias | Alias]}, {ping, N}} ->
+                Alias ! {Alias, {pong, N}},
+                ServerLoop();
+            stop -> ok
+        end
+    end),
+    Call = fun(Req) ->
+        Alias = monitor(process, Server, [{alias, reply_demonitor}]),
+        Server ! {'$gen_call', {self(), [alias | Alias]}, Req},
+        receive
+            {Alias, Reply} -> Reply
+        after 1000 -> error({gen_server_ping_pong, timeout, Req})
+        end
+    end,
+    pong = Call(ping),
+    {pong, 1} = Call({ping, 1}),
+    {pong, 2} = Call({ping, 2}),
+    {pong, 3} = Call({ping, 3}),
+    Server ! stop,
+    ok = wait_dead(Server, 200),
+    receive
+        {'DOWN', _, process, Server, _} -> error({gen_server_ping_pong, down_leaked})
+    after 50 -> ok
+    end,
+    ok.
+
+%% Alias reply mode auto-deactivates after first reply; DOWN-before-reply delivers DOWN;
+%% demonitor withdraws alias.
+alias_reply_demonitor_order() ->
+    ok = drain_mailbox(),
+    %% Leg A: reply_demonitor withdraws monitor upon reply; subsequent server exit emits no DOWN.
+    Server1 = spawn(fun() ->
+        receive {req, Alias} ->
+            Alias ! {reply, ok},
+            receive after 10 -> exit(normal) end
+        end
+    end),
+    Alias1 = monitor(process, Server1, [{alias, reply_demonitor}]),
+    Server1 ! {req, Alias1},
+    receive
+        {reply, ok} -> ok;
+        Other1 -> error({alias_reply_demonitor_order, leg_a, Other1})
+    after 1000 -> error({alias_reply_demonitor_order, leg_a_timeout})
+    end,
+    ok = wait_dead(Server1, 200),
+    receive
+        {'DOWN', Alias1, process, Server1, _} ->
+            error({alias_reply_demonitor_order, down_after_reply_demonitor})
+    after 50 -> ok
+    end,
+
+    %% Leg B: DOWN before reply: server crashes before replying -> caller sees DOWN.
+    Server2 = spawn(fun() ->
+        receive crash -> exit({server_crash, 99}) end
+    end),
+    Alias2 = monitor(process, Server2, [{alias, reply_demonitor}]),
+    Server2 ! crash,
+    receive
+        {'DOWN', Alias2, process, Server2, {server_crash, 99}} -> ok;
+        Other2 -> error({alias_reply_demonitor_order, leg_b, Other2})
+    after 1000 -> error({alias_reply_demonitor_order, leg_b_timeout})
+    end,
+
+    %% Leg C: alias reply mode auto-deactivates after first message; second send is dropped.
+    Alias3 = alias([reply]),
+    Alias3 ! msg_first,
+    Alias3 ! msg_second,
+    receive
+        msg_first -> ok;
+        Other3 -> error({alias_reply_demonitor_order, leg_c, Other3})
+    after 1000 -> error({alias_reply_demonitor_order, leg_c_timeout})
+    end,
+    receive
+        msg_second -> error({alias_reply_demonitor_order, second_reply_alias_delivered})
+    after 50 -> ok
+    end,
+    ok.
+
+%% Zero, finite, and infinity receive timeout variants.
+receive_timeout_variants() ->
+    ok = drain_mailbox(),
+    ZeroRes1 = receive _ -> error(unexpected) after 0 -> ok end,
+    ok = ZeroRes1,
+
+    Self = self(),
+    Self ! zero_msg,
+    ZeroRes2 = receive zero_msg -> ok after 0 -> error(timeout) end,
+    ok = ZeroRes2,
+
+    Self ! other_msg,
+    ZeroRes3 = receive target_msg -> error(unexpected) after 0 -> ok end,
+    ok = ZeroRes3,
+    receive other_msg -> ok after 0 -> error(missing_message) end,
+
+    FiniteRes1 = receive _ -> error(unexpected) after 10 -> ok end,
+    ok = FiniteRes1,
+
+    Self ! finite_msg,
+    FiniteRes2 = receive finite_msg -> ok after 1000 -> error(timeout) end,
+    ok = FiniteRes2,
+
+    Self ! infinity_msg,
+    InfRes = receive infinity_msg -> ok after infinity -> error(timeout) end,
+    ok = InfRes,
+    ok.
+
+%% Selective receive save-pointer preserves skipped messages across signal-to-message conversion.
+save_pointer_signal_conversion() ->
+    ok = drain_mailbox(),
+    Self = self(),
+    Self ! junk1,
+    Self ! junk2,
+    P = spawn(fun() -> receive go -> exit(reason1) end end),
+    Ref = monitor(process, P),
+    P ! go,
+    Down = receive {'DOWN', Ref, process, _, R} -> R after 1000 -> timeout end,
+    reason1 = Down,
+    J1 = receive junk1 -> ok after 0 -> missing end,
+    J2 = receive junk2 -> ok after 0 -> missing end,
+    ok = J1,
+    ok = J2,
+
+    OldTrap = process_flag(trap_exit, true),
+    Self ! ordinary_a,
+    L = spawn_link(fun() -> receive go -> exit(reason2) end end),
+    L ! go,
+    Exit = receive {'EXIT', L, R2} -> R2 after 1000 -> timeout end,
+    reason2 = Exit,
+    A = receive ordinary_a -> ok after 0 -> missing end,
+    ok = A,
+    process_flag(trap_exit, OldTrap),
+    ok.
+
+%% Priority flag transitions and higher-priority process execution precedence.
+priority_ordering() ->
+    ok = drain_mailbox(),
+    Self = self(),
+    normal = process_flag(priority, high),
+    high = process_flag(priority, low),
+    low = process_flag(priority, max),
+    max = process_flag(priority, normal),
+
+    P_Normal = spawn(fun() ->
+        Self ! {ready, normal},
+        receive go -> Self ! {finished, normal} end
+    end),
+    P_High = spawn(fun() ->
+        process_flag(priority, high),
+        Self ! {ready, high},
+        receive go -> Self ! {finished, high} end
+    end),
+    receive {ready, normal} -> ok end,
+    receive {ready, high} -> ok end,
+    P_Normal ! go,
+    P_High ! go,
+    First = receive {finished, L1} -> L1 after 1000 -> error({priority_ordering, timeout_first}) end,
+    Second = receive {finished, L2} -> L2 after 1000 -> error({priority_ordering, timeout_second}) end,
+    case {First, Second} of
+        {high, normal} -> ok;
+        Other -> error({priority_ordering, Other})
+    end.
+
+%% Sequential trace token propagation across send/receive.
+seq_trace_propagation() ->
+    ok = drain_mailbox(),
+    Self = self(),
+    erlang:seq_trace(label, 42),
+    erlang:seq_trace(send, true),
+    erlang:seq_trace('receive', true),
+    Worker = spawn(fun() ->
+        receive
+            {ping, From} ->
+                {label, Label} = erlang:seq_trace_info(label),
+                erlang:seq_trace(sequential_trace_token, []),
+                From ! {pong, Label}
+        end
+    end),
+    Worker ! {ping, Self},
+    erlang:seq_trace(send, false),
+    erlang:seq_trace('receive', false),
+    erlang:seq_trace(sequential_trace_token, []),
+    receive
+        {pong, 42} -> ok;
+        Other -> error({seq_trace_propagation, Other})
+    after 1000 -> error({seq_trace_propagation, timeout})
     end.
 
 %% --- helpers ---

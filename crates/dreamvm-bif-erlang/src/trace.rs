@@ -4650,19 +4650,20 @@ fn selected_trace_info_query<'call>(
         Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
     };
 
-    if let SelectedTraceInfoTarget::Atom(atom) = &target {
-        if atom.as_str() == "system" && session.is_some() {
-            let is_all = args
-                .with_term_ref(offset + 1, |value| {
-                    value
-                        .as_atom()
-                        .map(|atom| atom.is_some_and(|atom| atom.as_str() == "all"))
-                })
-                .unwrap_or(Ok(false))
-                .unwrap_or(false);
-            if !is_all {
-                return selected_monitor_raise(call, ExceptionSpec::BadOption);
-            }
+    if let SelectedTraceInfoTarget::Atom(atom) = &target
+        && atom.as_str() == "system"
+        && session.is_some()
+    {
+        let is_all = args
+            .with_term_ref(offset + 1, |value| {
+                value
+                    .as_atom()
+                    .map(|atom| atom.is_some_and(|atom| atom.as_str() == "all"))
+            })
+            .unwrap_or(Ok(false))
+            .unwrap_or(false);
+        if !is_all {
+            return selected_monitor_raise(call, ExceptionSpec::BadOption);
         }
     }
 
@@ -7276,14 +7277,16 @@ mod selected_profile_tests {
 
     #[test]
     fn build_monitor_options_list_round_trip() {
-        let mut snapshot = SystemMonitorSnapshot::default();
-        snapshot.busy_dist_port = true;
-        snapshot.busy_port = true;
-        snapshot.long_gc_ms = 10;
-        snapshot.long_schedule_ms = 20;
-        snapshot.large_heap = 1000;
-        snapshot.long_msgq_on = 15;
-        snapshot.long_msgq_off = 5;
+        let snapshot = SystemMonitorSnapshot {
+            busy_dist_port: true,
+            busy_port: true,
+            long_gc_ms: 10,
+            long_schedule_ms: 20,
+            large_heap: 1000,
+            long_msgq_on: 15,
+            long_msgq_off: 5,
+            ..Default::default()
+        };
 
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
             let options = selected_build_monitor_options_list(builder, &snapshot)?;
