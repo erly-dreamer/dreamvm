@@ -4766,10 +4766,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         allocation_retry: false,
                     })
                 }
-                PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
-                | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
-                    ..
+                PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                    work_charged,
+                } => {
+                    charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                    let reservation = self
+                        .resident_map_update
+                        .as_mut()
+                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?
+                        .candidate_semantics
+                        .try_reserve_pending_hybrid_schedule_capacity();
+                    match reservation {
+                        Ok(()) => Ok(MapUpdateSettlementAction::Service {
+                            allocation_retry: false,
+                        }),
+                        Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
+                            Ok(MapUpdateSettlementAction::Service {
+                                allocation_retry: true,
+                            })
+                        }
+                        Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
+                    }
                 }
+                PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
@@ -6462,8 +6481,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     })
                 }
             }
+            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                work_charged,
+            } => {
+                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                let reservation = self
+                    .resident_map_update
+                    .as_mut()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?
+                    .candidate_semantics
+                    .try_reserve_pending_hybrid_schedule_capacity();
+                match reservation {
+                    Ok(()) => Ok(MapUpdateSettlementAction::Service {
+                        allocation_retry: false,
+                    }),
+                    Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
+                        Ok(MapUpdateSettlementAction::Service {
+                            allocation_retry: true,
+                        })
+                    }
+                    Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
+                }
+            }
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
-            | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }

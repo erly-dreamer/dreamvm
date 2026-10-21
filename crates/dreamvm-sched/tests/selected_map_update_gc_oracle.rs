@@ -414,15 +414,38 @@ fn run_with_forced_major_collections(function: &str, args: Vec<EtfTerm>) -> Vec<
     let collections_before = scheduler.vm_registries().gc_accounting.totals().0;
     let mut requested = 0usize;
     let mut completed = 0usize;
-    let mut target_boundaries = 0usize;
+    let mut collected_while_parked = false;
     let mut requesters = Vec::new();
     let mut result = None;
 
     for _ in 0..DRIVE_BUDGET {
-        match scheduler.run_one() {
-            RunResult::Waiting(ref pid) | RunResult::Yielded(ref pid) if pid == &entry => {
-                target_boundaries += 1;
+        let collections_before_step = scheduler.vm_registries().gc_accounting.totals().0;
+        let outcome = scheduler.run_one();
+        if requested != 0
+            && !collected_while_parked
+            && scheduler.vm_registries().gc_accounting.totals().0 > collections_before_step
+        {
+            assert_eq!(
+                scheduler.test_with_resident(&entry, |process| {
+                    process.status == dreamvm_process::ProcessStatus::Waiting
+                        && process.synchronous_port_call
+                }),
+                Some(true),
+                "the requested collection completes while the target remains service-parked",
+            );
+            collected_while_parked = true;
+        }
+        match outcome {
+            RunResult::Waiting(ref pid) if pid == &entry => {
                 if requested == 0 {
+                    assert_eq!(
+                        scheduler.test_with_resident(&entry, |process| {
+                            process.status == dreamvm_process::ProcessStatus::Waiting
+                                && process.synchronous_port_call
+                        }),
+                        Some(true),
+                        "inject collection only at the map operation's service park",
+                    );
                     let requester_function = scheduler
                         .atom_table()
                         .intern("gc_requester")
@@ -447,13 +470,12 @@ fn run_with_forced_major_collections(function: &str, args: Vec<EtfTerm>) -> Vec<
                     }
                 }
             }
-            RunResult::Exited(pid, SchedulerExitReason::Normal, _)
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value)
                 if requesters.iter().any(|requester| requester == &pid) =>
             {
-                assert_eq!(
-                    target_boundaries, 1,
-                    "the real system task must complete before the parked map opcode gets another BEAM slot",
-                );
+                // Collection and reply publication precede this receive, but
+                // the requester may run after further target service returns.
+                assert_eq!(decode(value), [Token::Atom("ok".to_owned())]);
                 assert!(
                     scheduler.vm_registries().gc_accounting.totals().0
                         >= collections_before.saturating_add(1),
@@ -485,6 +507,10 @@ fn run_with_forced_major_collections(function: &str, args: Vec<EtfTerm>) -> Vec<
                     collections_after
                         >= collections_before.saturating_add(REQUESTED_COLLECTIONS as u64),
                     "every requested major collection must complete before the result",
+                );
+                assert!(
+                    collected_while_parked,
+                    "collection must interrupt parked map service before its result",
                 );
                 result = Some(decode(value));
                 break;
