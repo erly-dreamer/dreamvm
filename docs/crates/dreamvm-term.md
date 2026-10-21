@@ -1735,8 +1735,9 @@ charges retain their existing paths; the semantic plan remains the sole source
 through refusal and retry.
 
 Process heap observation carries the actual requested extents of the published
-safe core, initialized word/start buffers, typed cold-vector capacity and active
-literal-origin metadata. Each concrete allocation is counted once. It excludes
+safe core, initialized word/start buffers, typed cold-vector capacity, selected
+Fun, NativeRecord and MagicRef payload boxes, and active literal-origin
+metadata. Each concrete allocation is counted once. It excludes
 borrowed literal owners, external payload/manifest backing and unpublished
 transaction candidates. It is neither allocator usable size
 nor a VM-wide memory total. The scalar follows the existing owner-qualified

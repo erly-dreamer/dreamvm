@@ -11007,7 +11007,7 @@ impl RegionSetOwner {
     /// Qualify one stopped owner's current active writer and borrow the exact
     /// lease descriptor it names, together with the window's bit length.
     ///
-    /// Publication already validated the dense directory; this joins only the
+    /// Publication already validated the typed cold inventory; this joins only the
     /// exact current window and lease descriptor.
     fn active_writable_descriptor(
         &mut self,
@@ -11319,8 +11319,7 @@ impl RegionSetOwner {
             records,
         } = tail;
         // An all-inline or wholly reused graph has no physical tail to
-        // publish. In particular, a header-only owner has no canonical
-        // descriptor section, so even forming its backing pointers is invalid.
+        // publish. Its initialized core and buffer geometry remain unchanged.
         if words.as_ref().is_empty()
             && starts.is_empty()
             && records.is_empty()

@@ -852,7 +852,7 @@ impl RegionSetOwner {
     /// transaction candidates. This is not allocator usable size.
     ///
     /// # Panics
-    /// Panics if the original published allocation header cannot be qualified.
+    /// Panics if the original published core geometry cannot be qualified.
     #[doc(hidden)]
     #[must_use]
     pub fn published_backing_requested_bytes(&self) -> usize {

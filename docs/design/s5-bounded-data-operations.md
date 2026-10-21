@@ -1530,7 +1530,11 @@ remain unchanged; ADR 0049's one-allocation physical selection is amended.
 The physical conversion deletes coallocation-derived projection, raw record
 casts, initialization ledgers and pointer retirement after every actual
 consumer moves. It reports the new allocations truthfully, including the
-stable core, independent word/start buffers and typed cold-vector capacity.
+stable core, independent word/start buffers, typed cold-vector capacity and
+original-origin boxes for measured Fun, NativeRecord and MagicRef payload
+outliers. Their input variants remain unchanged. Fitting publication receives
+prepared boxes and performs no allocation. This bounded compact candidate
+retains one typed record authority and no family index or layout selector.
 Typed-vector density is an unresolved measurement gate, not an assumed win.
 
 Preserving Minor subsequently deletes Minor-mode old-root enumeration (`collection.rs:452-466`), the minor

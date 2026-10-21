@@ -1101,7 +1101,7 @@ impl RegionSetOwner {
     /// Qualify one holder word entering a construction under `geometry`.
     ///
     /// A direct word needs its exact object start, an external word its slot,
-    /// root offset, kind and record locator; an immediate is canonical by
+    /// root offset, kind and typed record; an immediate is canonical by
     /// decode. A word this owner did not mint is refused before any write.
     pub(super) fn qualify_holder_in(
         &self,
