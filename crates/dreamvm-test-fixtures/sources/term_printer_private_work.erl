@@ -55,7 +55,7 @@ worker(Label, Module, Function, Args) ->
     {Label, Result}.
 
 probe(Module, Function, Args) ->
-    GcBefore = erlang:process_info(self(), garbage_collection_info),
+    GcBefore = erlang:process_info(self(), garbage_collection),
     {reductions, Before} = erlang:process_info(self(), reductions),
     Result = try apply(Module, Function, Args) of
         Value -> {ok, Value}
@@ -63,7 +63,7 @@ probe(Module, Function, Args) ->
         error:badarg -> badarg
     end,
     {reductions, After} = erlang:process_info(self(), reductions),
-    GcAfter = erlang:process_info(self(), garbage_collection_info),
+    GcAfter = erlang:process_info(self(), garbage_collection),
     {After - Before, GcBefore =:= GcAfter, summarize(Result)}.
 
 summarize({ok, Value}) when is_list(Value) ->

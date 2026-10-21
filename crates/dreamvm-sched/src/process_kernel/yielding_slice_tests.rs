@@ -403,7 +403,7 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
             }
             let entry = scheduler
                 .prepare_selected_direct_entry(
-                    scheduler.atom_table().intern("sort_receipt").unwrap(),
+                    scheduler.atom_table().intern("oracle").unwrap(),
                     &[],
                 )
                 .unwrap();
@@ -418,10 +418,25 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
             scheduler.test_surrender_slot_per_yielded_slice(true);
             let mut printer_slices = 0;
             let mut public_at_first_slice = None;
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut last_step = String::new();
             let result = loop {
-                assert!(Instant::now() < deadline, "printer sort receipt deadline");
+                assert!(
+                    Instant::now() < deadline,
+                    "printer oracle diagnostic deadline: {last_step}"
+                );
                 let step = scheduler.run_one();
+                if !matches!(step, crate::RunResult::Drained) {
+                    let location = scheduler.kernel.with_beam_task(&caller, |task| {
+                        let ip = task.interp.ip;
+                        let instruction = task
+                            .interp
+                            .current_dispatch_activated_module()
+                            .and_then(|module| module.module().instructions.get(ip));
+                        format!("ip={ip}, instruction={instruction:?}")
+                    });
+                    last_step = format!("{step:?}, caller={location:?}");
+                }
                 if matches!(&step, crate::RunResult::Yielded(pid) if pid == &caller) {
                     let at_printer = scheduler
                         .kernel
