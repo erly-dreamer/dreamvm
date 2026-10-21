@@ -265,6 +265,48 @@ mod tests {
         let prepared =
             PreparedIntegerTextArtifactBuild::prepare(&module, head, &bif_table, runtime)
                 .expect("actual integer provider prepares");
+        // The existing integer product has no authority for foreign calls.
+        // Imports alone cannot detect a pointer call, including dead code.
+        let mut backend = baseline_object_module(prepared.key()).expect("object backend");
+        let arena = ArtifactModuleBindingArena::declare(
+            &mut backend,
+            &prepared.prepared.consumer,
+        )
+        .expect("integer declarations bind");
+        for identity in [prepared.entry_identity, prepared.body_identity] {
+            for unreachable in [false, true] {
+                let bound = &arena.definitions[&identity];
+                let mut function = Function::with_name_signature(
+                    UserFuncName::user(0, bound.func_id.as_u32()),
+                    bound.signature.clone(),
+                );
+                let mut context = FunctionBuilderContext::new();
+                let mut builder = FunctionBuilder::new(&mut function, &mut context);
+                let entry = builder.create_block();
+                builder.append_block_params_for_function_params(entry);
+                builder.switch_to_block(entry);
+                if unreachable {
+                    let result = builder.ins().iconst(I32, 0);
+                    builder.ins().return_(&[result]);
+                    let dead = builder.create_block();
+                    builder.switch_to_block(dead);
+                }
+                let signature = builder.import_signature(Signature::new(CallConv::SystemV));
+                let pointer = builder.ins().iconst(I64, 1);
+                builder.ins().call_indirect(signature, pointer, &[]);
+                let result = builder.ins().iconst(I32, 0);
+                builder.ins().return_(&[result]);
+                builder.seal_all_blocks();
+                builder.finalize();
+                assert!(matches!(
+                    arena.validate_completed_clif(identity, &function),
+                    Err(ArtifactConsumerError::UnsupportedIntegerCall {
+                        definition,
+                        opcode: cranelift_codegen::ir::Opcode::CallIndirect,
+                    }) if definition == identity
+                ));
+            }
+        }
         let key = prepared.key().clone();
         let fingerprint = *prepared.statepoints().fingerprint();
         let emitted = prepared

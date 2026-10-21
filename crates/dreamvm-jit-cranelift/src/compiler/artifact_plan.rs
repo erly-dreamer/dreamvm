@@ -410,6 +410,11 @@ pub(super) enum ArtifactConsumerError {
         definition: NativeFunctionIdentity,
         import: String,
     },
+    #[error("completed integer CLIF for {definition:?} contains unsupported call {opcode}")]
+    UnsupportedIntegerCall {
+        definition: NativeFunctionIdentity,
+        opcode: cranelift_codegen::ir::Opcode,
+    },
     #[error("cranelift module error: {0}")]
     Module(#[from] cranelift_module::ModuleError),
 }
@@ -1122,6 +1127,25 @@ impl ArtifactModuleBindingArena {
         }
         if function.signature != bound.signature {
             return Err(ArtifactConsumerError::DefinitionSignatureMismatch { definition });
+        }
+
+        if matches!(
+            definition.role(),
+            NativeFunctionRole::ExecutionWordIntegerEntry
+                | NativeFunctionRole::ExecutionWordIntegerBody
+        ) {
+            // Inspect the completed instruction inventory, including detached
+            // and unreachable instructions. External-symbol closure alone
+            // says nothing about an indirect pointer or exception/tail call.
+            for (_, instruction) in function.dfg.insts.iter() {
+                let opcode = instruction.opcode();
+                if opcode.is_call() && opcode != cranelift_codegen::ir::Opcode::Call {
+                    return Err(ArtifactConsumerError::UnsupportedIntegerCall {
+                        definition,
+                        opcode,
+                    });
+                }
+            }
         }
 
         for external in function.dfg.ext_funcs.values() {
