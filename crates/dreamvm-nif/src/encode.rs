@@ -630,46 +630,60 @@ impl EncodeRecipeTransfer {
         }
     }
 }
-/// Preadmitted empty conversion storage for an original recipe cohort.
 #[doc(hidden)]
-pub struct EncodeRecipeCohortForward(Vec<EncodeRecipeTransfer>);
-/// Inert exact recipe cohort, preserving its order and original cold capacity.
+pub trait InertTransfer: Sized {
+    type Transfer;
+
+    fn into_transfer(self) -> Self::Transfer;
+    fn restore(transfer: Self::Transfer) -> Self;
+}
+
 #[doc(hidden)]
-pub struct EncodeRecipeCohortTransfer(Vec<EncodeRecipeTransfer>);
-/// Original empty recipe vector retained locally for allocation-free rollback.
+pub struct InertCohortForward<T: InertTransfer>(Vec<T::Transfer>);
+
 #[doc(hidden)]
-pub struct EncodeRecipeCohortInverse(Vec<EncodeRecipe>);
-impl EncodeRecipeCohortForward {
-    /// Admit conversion storage while every original recipe remains in place.
+pub struct InertCohortTransfer<T: InertTransfer>(Vec<T::Transfer>);
+
+#[doc(hidden)]
+pub struct InertCohortInverse<T>(Vec<T>);
+
+impl<T> InertCohortInverse<T> {
+    #[doc(hidden)]
+    pub fn as_ptr(&self) -> *const T {
+        self.0.as_ptr()
+    }
+
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<T: InertTransfer> InertCohortForward<T> {
+    /// Admit conversion storage while every original item remains in place.
     ///
     /// # Errors
-    /// Returns capacity refusal without consuming any recipe or owned role.
+    /// Returns capacity refusal without consuming any item.
     #[doc(hidden)]
-    pub fn prepare(
-        original: &Vec<EncodeRecipe>,
-    ) -> Result<Self, std::collections::TryReserveError> {
+    pub fn prepare(original: &Vec<T>) -> Result<Self, std::collections::TryReserveError> {
         let mut values = Vec::new();
         values.try_reserve_exact(original.capacity())?;
         Ok(Self(values))
     }
-    /// Move original recipes and retain the same empty source allocation.
+
+    /// Move original items and retain the same empty source allocation.
     #[doc(hidden)]
-    pub fn withdraw(
-        self,
-        mut original: Vec<EncodeRecipe>,
-    ) -> (EncodeRecipeCohortTransfer, EncodeRecipeCohortInverse) {
+    pub fn withdraw(self, mut original: Vec<T>) -> (InertCohortTransfer<T>, InertCohortInverse<T>) {
         let Self(mut values) = self;
         assert!(values.is_empty() && values.capacity() >= original.len());
-        for recipe in original.drain(..) {
-            values.push(recipe.into_transfer());
+        for item in original.drain(..) {
+            values.push(item.into_transfer());
         }
-        (
-            EncodeRecipeCohortTransfer(values),
-            EncodeRecipeCohortInverse(original),
-        )
+        (InertCohortTransfer(values), InertCohortInverse(original))
     }
 }
-impl EncodeRecipeCohortTransfer {
+
+impl<T: InertTransfer> InertCohortTransfer<T> {
     /// Admit empty destination storage before complete owner installation.
     ///
     /// # Errors
@@ -677,20 +691,42 @@ impl EncodeRecipeCohortTransfer {
     #[doc(hidden)]
     pub fn prepare_restore(
         &self,
-    ) -> Result<EncodeRecipeCohortInverse, std::collections::TryReserveError> {
+    ) -> Result<InertCohortInverse<T>, std::collections::TryReserveError> {
         let mut values = Vec::new();
         values.try_reserve_exact(self.0.capacity())?;
-        Ok(EncodeRecipeCohortInverse(values))
+        Ok(InertCohortInverse(values))
     }
-    /// Restore exact original recipe order into preadmitted or original storage.
+
+    /// Restore exact original item order into preadmitted or original storage.
     #[doc(hidden)]
-    pub fn restore(self, storage: EncodeRecipeCohortInverse) -> Vec<EncodeRecipe> {
-        let EncodeRecipeCohortInverse(mut values) = storage;
+    pub fn restore(self, storage: InertCohortInverse<T>) -> Vec<T> {
+        let InertCohortInverse(mut values) = storage;
         assert!(values.is_empty() && values.capacity() >= self.0.len());
-        for recipe in self.0 {
-            values.push(recipe.restore());
+        for item in self.0 {
+            values.push(T::restore(item));
         }
         values
+    }
+}
+
+#[doc(hidden)]
+pub type EncodeRecipeCohortForward = InertCohortForward<EncodeRecipe>;
+
+#[doc(hidden)]
+pub type EncodeRecipeCohortTransfer = InertCohortTransfer<EncodeRecipe>;
+
+#[doc(hidden)]
+pub type EncodeRecipeCohortInverse = InertCohortInverse<EncodeRecipe>;
+
+impl InertTransfer for EncodeRecipe {
+    type Transfer = EncodeRecipeTransfer;
+
+    fn into_transfer(self) -> Self::Transfer {
+        EncodeRecipe::into_transfer(self)
+    }
+
+    fn restore(transfer: Self::Transfer) -> Self {
+        transfer.restore()
     }
 }
 

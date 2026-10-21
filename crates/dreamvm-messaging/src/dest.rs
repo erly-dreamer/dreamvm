@@ -117,7 +117,8 @@ impl Dest {
 }
 
 // Exact original destination vocabulary in source-free transfer custody.
-enum DestTransfer {
+#[doc(hidden)]
+pub enum DestTransfer {
     Pid(Pid),
     Alias(dreamvm_term::Ref),
     Name(Atom),
@@ -125,8 +126,11 @@ enum DestTransfer {
     Global(dreamvm_nif::EncodeRecipeTransfer),
     Via(Atom, dreamvm_nif::EncodeRecipeTransfer),
 }
-impl Dest {
-    fn into_transfer(self) -> DestTransfer {
+
+impl dreamvm_nif::InertTransfer for Dest {
+    type Transfer = DestTransfer;
+
+    fn into_transfer(self) -> Self::Transfer {
         match self {
             Self::Pid(value) => DestTransfer::Pid(value),
             Self::Alias(value) => DestTransfer::Alias(value),
@@ -136,72 +140,27 @@ impl Dest {
             Self::Via(module, recipe) => DestTransfer::Via(module, recipe.into_transfer()),
         }
     }
-}
-impl DestTransfer {
-    fn restore(self) -> Dest {
-        match self {
-            Self::Pid(value) => Dest::Pid(value),
-            Self::Alias(value) => Dest::Alias(value),
-            Self::Name(value) => Dest::Name(value),
-            Self::NameOnNode(name, node) => Dest::NameOnNode(name, node),
-            Self::Global(recipe) => Dest::Global(recipe.restore()),
-            Self::Via(module, recipe) => Dest::Via(module, recipe.restore()),
+
+    fn restore(transfer: Self::Transfer) -> Self {
+        match transfer {
+            DestTransfer::Pid(value) => Dest::Pid(value),
+            DestTransfer::Alias(value) => Dest::Alias(value),
+            DestTransfer::Name(value) => Dest::Name(value),
+            DestTransfer::NameOnNode(name, node) => Dest::NameOnNode(name, node),
+            DestTransfer::Global(recipe) => Dest::Global(recipe.restore()),
+            DestTransfer::Via(module, recipe) => Dest::Via(module, recipe.restore()),
         }
     }
 }
-/// Preadmitted empty transfer storage for original destinations.
+
 #[doc(hidden)]
-pub struct DestCohortForward(Vec<DestTransfer>);
-/// Source-free original destinations, retaining their order and recipes.
+pub type DestCohortForward = dreamvm_nif::InertCohortForward<Dest>;
+
 #[doc(hidden)]
-pub struct DestCohortTransfer(Vec<DestTransfer>);
-/// Original empty destination allocation retained for source rollback.
+pub type DestCohortTransfer = dreamvm_nif::InertCohortTransfer<Dest>;
+
 #[doc(hidden)]
-pub struct DestCohortInverse(Vec<Dest>);
-impl DestCohortForward {
-    /// Admit transfer storage without consuming an original destination.
-    ///
-    /// # Errors
-    /// Returns allocation refusal with every original destination unchanged.
-    #[doc(hidden)]
-    pub fn prepare(original: &Vec<Dest>) -> Result<Self, std::collections::TryReserveError> {
-        let mut values = Vec::new();
-        values.try_reserve_exact(original.capacity())?;
-        Ok(Self(values))
-    }
-    /// Withdraw original destinations, retaining their emptied source vector.
-    #[doc(hidden)]
-    pub fn withdraw(self, mut original: Vec<Dest>) -> (DestCohortTransfer, DestCohortInverse) {
-        let Self(mut values) = self;
-        assert!(values.is_empty() && values.capacity() >= original.len());
-        for destination in original.drain(..) {
-            values.push(destination.into_transfer());
-        }
-        (DestCohortTransfer(values), DestCohortInverse(original))
-    }
-}
-impl DestCohortTransfer {
-    /// Admit empty destination storage before restoring an owning transaction.
-    ///
-    /// # Errors
-    /// Returns allocation refusal with the entire transfer unchanged.
-    #[doc(hidden)]
-    pub fn prepare_restore(&self) -> Result<DestCohortInverse, std::collections::TryReserveError> {
-        let mut values = Vec::new();
-        values.try_reserve_exact(self.0.capacity())?;
-        Ok(DestCohortInverse(values))
-    }
-    /// Restore original variants and recipes into prepared or original storage.
-    #[doc(hidden)]
-    pub fn restore(self, storage: DestCohortInverse) -> Vec<Dest> {
-        let DestCohortInverse(mut values) = storage;
-        assert!(values.is_empty() && values.capacity() >= self.0.len());
-        for destination in self.0 {
-            values.push(destination.restore());
-        }
-        values
-    }
-}
+pub type DestCohortInverse = dreamvm_nif::InertCohortInverse<Dest>;
 
 #[cfg(test)]
 mod transfer_tests {
@@ -221,8 +180,8 @@ mod transfer_tests {
         let original_capacity = original.capacity();
         let forward = DestCohortForward::prepare(&original).unwrap();
         let (flight, inverse) = forward.withdraw(original);
-        assert_eq!(inverse.0.as_ptr(), original_pointer);
-        assert!(inverse.0.is_empty());
+        assert_eq!(inverse.as_ptr(), original_pointer);
+        assert!(inverse.is_empty());
         let flight = std::thread::spawn(move || flight).join().unwrap();
         let restored = flight.restore(inverse);
         assert_eq!(restored.as_ptr(), original_pointer);
