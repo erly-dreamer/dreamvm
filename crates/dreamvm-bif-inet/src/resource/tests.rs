@@ -320,9 +320,7 @@ async fn passive_send_reset_installs_one_delayed_recv_result() {
         (true, std::io::ErrorKind::ConnectionReset),
     ] {
         let inner = loopback_inner().await;
-        inner
-            .show_econnreset
-            .store(show, std::sync::atomic::Ordering::Relaxed);
+        inner.soft_opts.lock().unwrap().show_econnreset = show;
         let (current, terminal) = inner.finish_io_error(
             IoDirection::Write,
             std::io::Error::new(std::io::ErrorKind::ConnectionReset, "synthetic reset"),
@@ -564,9 +562,7 @@ async fn passive_recv_waits_for_exhausted_reader_handoff_or_terminal() {
     );
 
     let (terminal_inner, _terminal_peer) = loopback_pair_inner().await;
-    terminal_inner
-        .show_econnreset
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    terminal_inner.soft_opts.lock().unwrap().show_econnreset = true;
     let _owned = terminal_inner
         .read_half
         .lock()
@@ -627,9 +623,7 @@ async fn framed_recv_waits_for_exhausted_reader_handoff_or_terminal() {
     );
 
     let (terminal_inner, _terminal_peer) = loopback_pair_inner().await;
-    terminal_inner
-        .show_econnreset
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    terminal_inner.soft_opts.lock().unwrap().show_econnreset = true;
     let _owned = terminal_inner
         .read_half
         .lock()
@@ -696,9 +690,7 @@ async fn http_recv_waits_for_exhausted_reader_handoff_or_terminal() {
     ));
 
     let (terminal_inner, _terminal_peer) = loopback_pair_inner().await;
-    terminal_inner
-        .show_econnreset
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    terminal_inner.soft_opts.lock().unwrap().show_econnreset = true;
     let _owned = terminal_inner
         .read_half
         .lock()
@@ -732,7 +724,7 @@ async fn exhausted_reader_reactivation_drains_buffer_without_new_network_data() 
     use dreamvm_resources::socket_delivery::{ActiveMode, SocketDeliveryRegistry, SocketMessage};
 
     let (inner, _peer) = loopback_pair_inner().await;
-    *inner.packet_mode.lock().expect("packet mode") = PacketMode::Named("line".to_string());
+    inner.soft_opts.lock().unwrap().packet = PacketMode::Named("line".to_string());
     inner.recv_buf.lock().await.extend_from_slice(b"one\ntwo\n");
 
     let registry = SocketDeliveryRegistry::new(dreamvm_term::VmIdentityDomain::new());
@@ -852,7 +844,7 @@ async fn drain_waits_for_a_contended_buffer_and_keeps_the_framing() {
     use dreamvm_resources::socket_delivery::ActiveMode;
 
     let inner = loopback_inner().await;
-    *inner.packet_mode.lock().expect("packet mode") = PacketMode::Named("line".to_string());
+    inner.soft_opts.lock().unwrap().packet = PacketMode::Named("line".to_string());
     inner.arm_budget(ActiveMode::True);
     let (tx, rx) = std::sync::mpsc::channel();
 
@@ -964,9 +956,7 @@ async fn notice_stored_before_reader_arms_is_delivered_once() {
     use std::time::Duration;
 
     let inner = loopback_inner().await;
-    inner
-        .show_econnreset
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    inner.soft_opts.lock().unwrap().show_econnreset = true;
     inner.arm_budget(ActiveMode::True);
     let (_, terminal) = inner.finish_io_error(
         IoDirection::Write,
@@ -1006,9 +996,7 @@ async fn hidden_and_shown_read_resets_preserve_opposite_write_law() {
         (true, std::io::ErrorKind::NotConnected),
     ] {
         let inner = loopback_inner().await;
-        inner
-            .show_econnreset
-            .store(show, std::sync::atomic::Ordering::Relaxed);
+        inner.soft_opts.lock().unwrap().show_econnreset = show;
         let (_, terminal) = inner.finish_io_error(
             IoDirection::Read,
             std::io::Error::new(std::io::ErrorKind::ConnectionReset, "read reset"),
@@ -1039,9 +1027,7 @@ async fn exhausted_active_once_and_multi_delay_one_reset_then_closed() {
             inner
                 .exit_on_close
                 .store(0, std::sync::atomic::Ordering::Relaxed);
-            inner
-                .show_econnreset
-                .store(show, std::sync::atomic::Ordering::Relaxed);
+            inner.soft_opts.lock().unwrap().show_econnreset = show;
             inner.arm_budget(mode);
             inner
                 .active_budget
@@ -1070,9 +1056,7 @@ async fn exhausted_active_once_and_multi_delay_one_reset_then_closed() {
 #[tokio::test]
 async fn active_reset_notice_is_claimed_exactly_once() {
     let inner = loopback_inner().await;
-    inner
-        .show_econnreset
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    inner.soft_opts.lock().unwrap().show_econnreset = true;
     inner.arm_budget(dreamvm_resources::socket_delivery::ActiveMode::True);
 
     let left = inner.clone();
@@ -1117,9 +1101,7 @@ async fn exit_on_close_false_read_reset_is_delivered_once_then_closed() {
         inner
             .exit_on_close
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        inner
-            .show_econnreset
-            .store(show, std::sync::atomic::Ordering::Relaxed);
+        inner.soft_opts.lock().unwrap().show_econnreset = show;
         let (current, terminal) = inner.finish_io_error(
             IoDirection::Read,
             std::io::Error::new(std::io::ErrorKind::ConnectionReset, "read reset"),
@@ -1176,9 +1158,7 @@ async fn hidden_exit_on_close_false_reset_defers_opposite_close_until_write_fail
 #[tokio::test]
 async fn immediate_successful_write_shutdown_keeps_epipe_reset_gated() {
     let inner = loopback_inner().await;
-    inner
-        .show_econnreset
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    inner.soft_opts.lock().unwrap().show_econnreset = true;
     socket_shutdown(&inner, std::net::Shutdown::Write).expect("shutdown write");
     assert!(
         !inner
@@ -1601,9 +1581,7 @@ async fn socket_completion_uses_captured_vm_accounting_off_thread() {
             dreamvm_resources::socket_delivery::SocketMessage::FramedList(_)
         ));
         assert_eq!(server_source.io_snapshot().input, 0);
-        server
-            .deliver_term
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        server.soft_opts.lock().unwrap().deliver_term = 0;
         assert!(
             drain_active_frames_locked(&server, b"port", &tx)
                 .await
@@ -1633,7 +1611,7 @@ async fn active_once_publication_preserves_the_consumers_rearm() {
 
     for packet in ["raw", "line", "http"] {
         let inner = loopback_inner().await;
-        *inner.packet_mode.lock().expect("packet mode") = PacketMode::Named(packet.to_string());
+        inner.soft_opts.lock().unwrap().packet = PacketMode::Named(packet.to_string());
         inner.arm_budget(ActiveMode::Once);
         let (tx, rx) = std::sync::mpsc::channel();
         let original = inner.clone();
@@ -1676,7 +1654,7 @@ async fn active_numeric_publication_preserves_new_mode_and_buffered_frames() {
         ActiveMode::True,
     ] {
         let inner = loopback_inner().await;
-        *inner.packet_mode.lock().expect("packet mode") = PacketMode::Named("line".to_string());
+        inner.soft_opts.lock().unwrap().packet = PacketMode::Named("line".to_string());
         inner.arm_budget(ActiveMode::Multi(2));
         let (tx, rx) = std::sync::mpsc::channel();
         let rx = std::rc::Rc::new(rx);
@@ -1728,7 +1706,7 @@ async fn failed_active_publication_closes_the_reader_without_replaying_bytes() {
 
     for packet in ["raw", "line", "http"] {
         let inner = loopback_inner().await;
-        *inner.packet_mode.lock().expect("packet mode") = PacketMode::Named(packet.to_string());
+        inner.soft_opts.lock().unwrap().packet = PacketMode::Named(packet.to_string());
         inner.arm_budget(ActiveMode::Once);
         let (tx, rx) = std::sync::mpsc::channel();
         drop(rx);
@@ -3198,7 +3176,7 @@ async fn receive_accounting_follows_active_frames_and_passive_remainders() {
     use dreamvm_resources::socket_delivery::{ActiveMode, SocketDeliveryRegistry};
 
     let (inner, _peer) = loopback_pair_inner().await;
-    *inner.packet_mode.lock().unwrap() = PacketMode::Size(2);
+    inner.soft_opts.lock().unwrap().packet = PacketMode::Size(2);
     inner.arm_budget(ActiveMode::Once);
     let registry = SocketDeliveryRegistry::new(dreamvm_term::VmIdentityDomain::new());
     let (tx, _rx) = std::sync::mpsc::channel();
@@ -3221,10 +3199,10 @@ async fn receive_accounting_follows_active_frames_and_passive_remainders() {
     );
     assert_eq!(&inner.stats.snapshot()[..2], &[10, 2]);
 
-    *inner.packet_mode.lock().unwrap() = PacketMode::Named("line".into());
+    inner.soft_opts.lock().unwrap().packet = PacketMode::Named("line".into());
     assert!(reader::publish_active_input(&inner, Ok(4), b"held", &tx, &registry.waker(),).await);
     assert_eq!(&inner.stats.snapshot()[..2], &[10, 2]);
-    *inner.packet_mode.lock().unwrap() = PacketMode::Size(0);
+    inner.soft_opts.lock().unwrap().packet = PacketMode::Size(0);
     inner.arm_budget(ActiveMode::Once);
     assert!(reader::publish_buffered_input(&inner, &tx, &registry.waker()).await);
     assert_eq!(&inner.stats.snapshot()[..2], &[14, 3]);

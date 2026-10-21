@@ -147,8 +147,7 @@ pub(crate) fn try_buffered_frame(inner: &SocketInner, mode: &FrameMode) -> Optio
         return None; // active socket: the reader delivers; do not race it.
     }
     let mut leftover = inner.recv_buf.try_lock().ok()?;
-    let delim = inner.line_delimiter.load(Ordering::Relaxed);
-    let packet_size = inner.packet_size.load(Ordering::Relaxed);
+    let (delim, packet_size) = inner.with_soft_opts(|opts| (opts.line_delimiter, opts.packet_size));
     let frame = try_extract_frame_limited(&mut leftover, mode, delim, packet_size)
         .ok()
         .flatten()?;

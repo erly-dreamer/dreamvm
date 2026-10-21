@@ -2118,7 +2118,9 @@ mod oracle_tests {
         let oracle: Oracle = toml::from_str(include_str!("../tests/oracles/re_oracle.toml"))
             .expect("committed oracle parses");
         assert_eq!(oracle.provenance.otp_version, "29.0.5");
-        assert!(!oracle.entries.is_empty());
+        assert!(!oracle.entries.is_empty(), "re_oracle.toml has no entries");
+        let total_entries = oracle.entries.len();
+        let mut dispatched = 0usize;
         for entry in oracle.entries {
             let capture_spec = match entry.capture {
                 Selection::Names(names) => {
@@ -2237,6 +2239,11 @@ mod oracle_tests {
                 }
                 _ => panic!("{} produced a different oracle result shape", entry.name),
             }
+            dispatched += 1;
         }
+        assert_eq!(
+            dispatched, total_entries,
+            "every re_oracle.toml entry must be dispatched"
+        );
     }
 }

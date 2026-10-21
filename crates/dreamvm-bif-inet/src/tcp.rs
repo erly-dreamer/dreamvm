@@ -3695,14 +3695,16 @@ pub(crate) fn classic_tcp_passive_input(
         *role == crate::resource::TcpRole::Connected
             && inner.active_budget.load(Ordering::SeqCst) == 0
     })?;
-    let packet = inner
-        .packet_mode
-        .lock()
-        .expect("packet_mode mutex poisoned")
-        .clone();
+    let (packet, binary_mode, header, line_delimiter, packet_size) = inner.with_soft_opts(|opts| {
+        (
+            opts.packet.clone(),
+            opts.binary_mode != 0,
+            opts.header,
+            opts.line_delimiter,
+            opts.packet_size,
+        )
+    });
     let mode = FrameMode::from_packet_mode(&packet);
-    let binary_mode = inner.binary_mode.load(Ordering::Relaxed) != 0;
-    let header = inner.header.load(Ordering::Relaxed);
     let before = buffered.len();
     let frame: std::io::Result<Vec<u8>> = match &mode {
         None if buffered.is_empty() || (length != 0 && buffered.len() < length) => return None,
@@ -3714,14 +3716,10 @@ pub(crate) fn classic_tcp_passive_input(
             let delimiter = if matches!(mode, FrameMode::Http { .. }) {
                 b'\n'
             } else {
-                inner.line_delimiter.load(Ordering::Relaxed)
+                line_delimiter
             };
-            match crate::resource::try_extract_frame_limited(
-                buffered,
-                mode,
-                delimiter,
-                inner.packet_size.load(Ordering::Relaxed),
-            ) {
+            match crate::resource::try_extract_frame_limited(buffered, mode, delimiter, packet_size)
+            {
                 Ok(Some(frame)) => Ok(frame),
                 Ok(None) => return None,
                 Err(_) => {
@@ -3775,11 +3773,12 @@ pub(crate) fn classic_tcp_passive_input(
 
 impl ClassicTcpRecvResult {
     pub(crate) fn input_error(inner: &crate::resource::SocketInner, error: std::io::Error) -> Self {
-        use std::sync::atomic::Ordering;
+        let (binary_mode, header) =
+            inner.with_soft_opts(|opts| (opts.binary_mode != 0, opts.header));
         Self {
             io: RecvIo::Data(Err(error)),
-            binary_mode: inner.binary_mode.load(Ordering::Relaxed) != 0,
-            header: inner.header.load(Ordering::Relaxed),
+            binary_mode,
+            header,
         }
     }
 }
@@ -4882,11 +4881,7 @@ pub(crate) fn begin_original_tcp_active_callback(
             Ok(Some(TcpActiveCallback {
                 changes_active,
                 mode: state.active_mode_with(|id| deliveries.active_mode(id)),
-                packet: inner
-                    .packet_mode
-                    .lock()
-                    .expect("packet_mode mutex poisoned")
-                    .clone(),
+                packet: inner.with_soft_opts(|opts| opts.packet.clone()),
             }))
         })
         .map_err(|_| atom_einval())?
@@ -4912,10 +4907,7 @@ pub(crate) fn finish_original_tcp_active_callback(
                     == crate::resource::TcpRole::Connected,
                 same_packet_type(
                     &before.packet,
-                    &inner
-                        .packet_mode
-                        .lock()
-                        .expect("packet_mode mutex poisoned"),
+                    &inner.with_soft_opts(|opts| opts.packet.clone()),
                 ),
             )
         })
@@ -5112,10 +5104,7 @@ fn tcp_setopt_active_from_original(
         let old_mode = before.map_or(current, |before| before.mode);
         let selection_changed = std::mem::discriminant(&mode) != std::mem::discriminant(&old_mode);
         let same_packet = before.is_none_or(|before| {
-            let packet = inner
-                .packet_mode
-                .lock()
-                .expect("packet_mode mutex poisoned");
+            let packet = inner.with_soft_opts(|opts| opts.packet.clone());
             same_packet_type(&before.packet, &packet)
         });
         let admit_reader = connected && mode.is_active() && selection_changed;
@@ -6013,10 +6002,11 @@ mod banked_receive_tests {
         )
         .unwrap();
         let inner = state.clone_inner();
-        *inner.packet_mode.lock().unwrap() = PacketMode::Size(2);
-        inner
-            .binary_mode
-            .store(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut opts = inner.soft_opts.lock().unwrap();
+            opts.packet = PacketMode::Size(2);
+            opts.binary_mode = 1;
+        }
         let resource = Resource::new_unregistered(state);
         let mut input =
             ClassicTcpInput::prepare(resource.clone(), tokio::runtime::Handle::current()).unwrap();

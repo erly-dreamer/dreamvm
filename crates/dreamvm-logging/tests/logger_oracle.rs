@@ -73,6 +73,12 @@ fn logger_oracle_passes() {
         "oracle provenance otp_version mismatch"
     );
 
+    assert!(
+        !oracle.entries.is_empty(),
+        "logger_oracle.toml has no entries"
+    );
+
+    let mut dispatched = 0usize;
     for entry in &oracle.entries {
         match entry.kind.as_str() {
             "compare" => {
@@ -95,7 +101,14 @@ fn logger_oracle_passes() {
             }
             other => panic!("oracle entry {:?} has unknown kind {other:?}", entry.name),
         }
+        dispatched += 1;
     }
+
+    assert_eq!(
+        dispatched,
+        oracle.entries.len(),
+        "every logger_oracle.toml entry must be verified"
+    );
 
     eprintln!(
         "logger_oracle_passes: {} entries verified against OTP {}",

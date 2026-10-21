@@ -76,9 +76,7 @@ impl PreparedDeferredShutdown {
                     .load(std::sync::atomic::Ordering::SeqCst)
                     != 0;
                 let shown_reset = error.raw_os_error() == Some(libc::ECONNRESET)
-                    && inner
-                        .show_econnreset
-                        .load(std::sync::atomic::Ordering::Relaxed);
+                    && inner.with_soft_opts(|opts| opts.show_econnreset);
                 {
                     let mut terminal = inner
                         .io_terminal

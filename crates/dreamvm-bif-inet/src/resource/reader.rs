@@ -484,26 +484,18 @@ pub(super) fn drain_active_frames(
         .option_callback
         .lock()
         .expect("socket option callback mutex poisoned");
-    let packet = inner
-        .packet_mode
-        .lock()
-        .expect("packet_mode mutex poisoned")
-        .clone();
+    let (packet, binary_mode, header, deliver_term, line_delim, packet_size) = inner
+        .with_soft_opts(|opts| {
+            (
+                opts.packet.clone(),
+                opts.binary_mode != 0,
+                opts.header,
+                opts.deliver_term != 0,
+                opts.line_delimiter,
+                opts.packet_size,
+            )
+        });
     let frame_mode = FrameMode::from_packet_mode(&packet);
-    // `{mode, list}` delivers the payload as an Erlang string (list of byte
-    // integers) instead of a binary, matching a passive `recv` in list mode.
-    // OTP `ssh` reads its `{packet, line}` hello banner this way and matches
-    // `"SSH-" ++ _` (`ssh_connection_handler.erl:1154`). Read live so a
-    // mid-stream `setopts({mode, _})` takes effect on the next frame.
-    let binary_mode = inner.binary_mode.load(Ordering::Relaxed) != 0;
-    // `{header, N}` splits the leading N bytes of a binary-mode payload into a
-    // list prefix (a no-op in list mode and when N == 0). Read live so a
-    // mid-stream `setopts({header, _})` takes effect on the next frame.
-    let header = inner.header.load(Ordering::Relaxed);
-    // `{deliver, port}` is sampled when the reader turns bytes into one active
-    // event, matching the inet driver's descriptor lookup at `tcp_reply_data`.
-    // A later setopts must not reshape an event already queued for delivery.
-    let deliver_term = inner.deliver_term.load(Ordering::Relaxed) != 0;
 
     // Current active-mode framing budget: -1 unlimited, 0 passive (hold raw),
     // N>0 = N packets left. Read once per pass.
@@ -566,11 +558,6 @@ pub(super) fn drain_active_frames(
             packet_error: false,
         };
     };
-
-    // Read the current line delimiter live (a mid-stream setopts may have
-    // changed it). HTTP always uses '\n'; line-mode uses the socket's delimiter.
-    let line_delim = inner.line_delimiter.load(Ordering::Relaxed);
-    let packet_size = inner.packet_size.load(Ordering::Relaxed);
 
     match mode {
         FrameMode::Http { binary } => {

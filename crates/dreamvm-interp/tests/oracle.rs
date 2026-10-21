@@ -175,6 +175,11 @@ fn interp_oracle_passes() {
         "oracle provenance otp_version mismatch"
     );
 
+    assert!(
+        !oracle.entries.is_empty(),
+        "interp_oracle.toml has no entries"
+    );
+
     // Group entries by fixture name so we load each fixture only once.
     let mut by_fixture: HashMap<String, Vec<&InterpOracleEntry>> = HashMap::new();
     for entry in &oracle.entries {
@@ -266,6 +271,12 @@ fn interp_oracle_passes() {
             total_verified += 1;
         }
     }
+
+    assert_eq!(
+        total_verified,
+        oracle.entries.len(),
+        "every interp_oracle.toml entry must be verified"
+    );
 
     eprintln!(
         "interp_oracle_passes: {total_verified} entries verified against OTP {}",

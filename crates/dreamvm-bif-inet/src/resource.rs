@@ -187,7 +187,7 @@ pub enum TcpRole {
 pub(crate) struct SocketInner {
     pub(crate) tcp_callback: Arc<crate::ClassicTcpCallback>,
     // The same option authority is lent to canonical queue admission/drain.
-    soft_opts: Arc<std::sync::Mutex<SoftOpts>>,
+    pub(crate) soft_opts: Arc<std::sync::Mutex<SoftOpts>>,
     // Lock order: option_callback (when used), role, descriptor selection.
     // The same role guards FDOPEN and synchronous input polls; no guard awaits.
     pub(crate) role: Arc<std::sync::Mutex<TcpRole>>,
@@ -266,11 +266,6 @@ pub(crate) struct SocketInner {
     /// Serializes the decide-register-arm sequence of `{active, _}` setopts,
     /// which any process holding the socket may run from any scheduler.
     pub(crate) active_transition: Arc<std::sync::Mutex<()>>,
-    /// Whether a connection reset is reported as `econnreset` or as a close.
-    ///
-    /// OTP's inet driver defaults this option to false and applies the gate to
-    /// active and passive reads as well as sends.
-    pub(crate) show_econnreset: Arc<std::sync::atomic::AtomicBool>,
     /// Directional terminal I/O state for the classic inet descriptor.
     ///
     /// OTP closes a descriptor exactly once when a reset is discovered, then
@@ -299,66 +294,6 @@ pub(crate) struct SocketInner {
     /// `SocketInner` clone outside the `Resource::with_value` boundary and must
     /// read-modify-write the state across recv calls.
     pub(crate) http_state: Arc<std::sync::atomic::AtomicU8>,
-    /// Live `{packet, _}` framing mode for the active-mode reader task.
-    ///
-    /// The reader task (`spawn_socket_reader`) frames each delivered packet the
-    /// same way passive `recv` does, so active and passive return byte-identical
-    /// payloads. A socket can switch packet modes mid-stream (`setopts({packet,
-    /// _})`), so the reader must consult the *current* mode per frame rather than
-    /// a snapshot taken at arm time. The authoritative copy is
-    /// `SocketState::soft_opts.packet` (behind a `std::sync::Mutex`); this is the
-    /// shared mirror the reader reads, kept in lock-step by `setopts` (which
-    /// writes both). It lives in `SocketInner` (not `SocketState`) for the same
-    /// reason as `recv_buf`/`http_state`: the reader only holds a `SocketInner`
-    /// clone, taken outside the `Resource::with_value` boundary.
-    pub(crate) packet_mode: Arc<std::sync::Mutex<PacketMode>>,
-    /// Live `{mode, binary | list}` flag for the active-mode reader task.
-    ///
-    /// `true` == binary (the default). When a socket is in `list` mode the
-    /// active-mode reader must deliver the payload of `{tcp, S, Data}` (and the
-    /// `line`/length framings) as an Erlang *string* (list of byte integers),
-    /// not a binary -- exactly like a passive `recv` in list mode. OTP `ssh`
-    /// relies on this: its version-exchange handler reads the hello banner under
-    /// `{packet, line}` in the default (list) mode and matches `"SSH-" ++ _`
-    /// (`ssh_connection_handler.erl:1154`); a binary payload never matches that
-    /// list pattern, so the banner is misclassified as an info-line and the
-    /// handshake fails with "Protocol mismatch".
-    ///
-    /// Mirror of `SocketState::soft_opts.binary_mode`, kept in lock-step by
-    /// `setopts` for the same reason as `packet_mode`: the reader holds only a
-    /// `SocketInner` clone and cannot reach `SocketState`. `http`/`http_bin`
-    /// payloads are tuples and unaffected by this flag.
-    pub(crate) binary_mode: Arc<std::sync::atomic::AtomicI32>,
-    /// Mirror of `SocketState::soft_opts.header` (`{header, N}`), kept in
-    /// lock-step by `setopts` for the same reason as `binary_mode`: the active-
-    /// mode reader holds only a `SocketInner` clone. Consulted (with
-    /// `binary_mode`) by `drain_active_frames` to split the leading `N` bytes of
-    /// each binary-mode payload into a list prefix. `http`/`http_bin` payloads
-    /// are tuples and unaffected.
-    pub(crate) header: Arc<std::sync::atomic::AtomicU32>,
-    /// Live `{deliver, term | port}` selector for the active reader.
-    ///
-    /// `true` keeps the transport-tagged term shape; `false` sends the raw
-    /// de-framed bytes through the classic `{Socket,{data,Payload}}` port
-    /// protocol. Kept in lock-step with [`SoftOpts::deliver_term`].
-    pub(crate) deliver_term: Arc<std::sync::atomic::AtomicI32>,
-    /// Live `{line_delimiter, Byte}` for the active-mode reader task and the
-    /// passive `socket_recv_framed` path.
-    ///
-    /// Mirror of `SoftOpts::line_delimiter`, kept in lock-step by
-    /// `SocketState::update_soft_opts` for the same reason as `binary_mode`
-    /// and `header`: the reader task holds only a `SocketInner` clone and
-    /// cannot reach `SocketState`. Default `\n` (0x0a), matching
-    /// `SoftOpts::default().line_delimiter`.
-    pub(crate) line_delimiter: Arc<std::sync::atomic::AtomicU8>,
-    /// Live `{packet_size, N}` receive limit. `0` means unlimited.
-    ///
-    /// The framing paths inspect this before waiting for a declared packet
-    /// body, so an oversized length header fails immediately with `emsgsize`
-    /// instead of growing `recv_buf` toward an attacker-controlled length.
-    /// Kept in lock-step with `SoftOpts::packet_size` by
-    /// [`SocketState::update_soft_opts`].
-    pub(crate) packet_size: Arc<std::sync::atomic::AtomicU32>,
     /// Live byte / packet counters backing `inet:getstat/1,2`.
     ///
     /// Lives on `SocketInner` (not `SocketState`) because both the passive
@@ -406,6 +341,13 @@ pub(crate) struct SocketInner {
     /// the server) -- so the re-frame must be triggered proactively. The reader
     /// races this against its `read()` in the same `select!` as `shutdown`.
     pub(crate) rearm: Arc<tokio::sync::Notify>,
+}
+
+impl SocketInner {
+    pub(crate) fn with_soft_opts<R>(&self, f: impl FnOnce(&SoftOpts) -> R) -> R {
+        let guard = self.soft_opts.lock().expect("soft_opts mutex poisoned");
+        f(&guard)
+    }
 }
 
 /// Send bytes via a cloned `SocketInner` arc.
@@ -1271,10 +1213,7 @@ async fn write_committed(
 // tcp_reply_data tests deliver=port before its passive async-term branch.
 // Count only the completed body, never incomplete reads or length prefixes.
 pub(crate) fn record_passive_port_body(inner: &SocketInner, bytes: usize) {
-    if inner
-        .deliver_term
-        .load(std::sync::atomic::Ordering::Relaxed)
-        == 0
+    if inner.with_soft_opts(|opts| opts.deliver_term == 0)
         && !inner.closed.load(std::sync::atomic::Ordering::Acquire)
         && let Some(source) = inner.port_activity.as_ref()
     {
@@ -1509,17 +1448,15 @@ pub async fn socket_recv_framed(
 ) -> Result<Vec<u8>, std::io::Error> {
     use tokio::io::AsyncReadExt;
     // Read the current line delimiter. Must be done before the lock guard is
-    // held across awaits (atomic load is sync and instant).
-    let delim = inner
-        .line_delimiter
-        .load(std::sync::atomic::Ordering::Relaxed);
+    // held across awaits (mutex load is sync and instant).
+    let delim = inner.with_soft_opts(|opts| opts.line_delimiter);
 
     // Fast path: a complete frame is already buffered from a prior read. The
     // buffer lock is released before waiting for the read half; see below.
     {
         let mut leftover = inner.recv_buf.lock().await;
         inner.preflight_io(IoDirection::Read)?;
-        let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
+        let packet_size = inner.with_soft_opts(|opts| opts.packet_size);
         match extract_received_frame(inner, &mut leftover, &mode, delim, packet_size) {
             Ok(Some(frame)) => {
                 record_passive_port_body(inner, frame.len());
@@ -1545,7 +1482,7 @@ pub async fn socket_recv_framed(
 
     let mut chunk = vec![0u8; 4096];
     loop {
-        let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
+        let packet_size = inner.with_soft_opts(|opts| opts.packet_size);
         match extract_received_frame(inner, &mut leftover, &mode, delim, packet_size) {
             Ok(Some(frame)) => {
                 record_passive_port_body(inner, frame.len());
@@ -1639,7 +1576,7 @@ pub(crate) async fn socket_recv_http(
     let buffered = {
         let mut leftover = inner.recv_buf.lock().await;
         inner.preflight_io(IoDirection::Read)?;
-        let packet_size = inner.packet_size.load(Ordering::Relaxed);
+        let packet_size = inner.with_soft_opts(|opts| opts.packet_size);
         match extract_received_frame(inner, &mut leftover, &http, b'\n', packet_size) {
             Ok(line) => line,
             Err(FrameError::PacketTooLarge) => {
@@ -1659,7 +1596,7 @@ pub(crate) async fn socket_recv_http(
                 .expect("passive HTTP read-half handoff returned without ownership");
             let mut chunk = vec![0u8; 4096];
             loop {
-                let packet_size = inner.packet_size.load(Ordering::Relaxed);
+                let packet_size = inner.with_soft_opts(|opts| opts.packet_size);
                 match extract_received_frame(inner, &mut leftover, &http, b'\n', packet_size) {
                     Ok(Some(line)) => break line,
                     Ok(None) => {}

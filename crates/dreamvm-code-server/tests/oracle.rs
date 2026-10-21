@@ -123,10 +123,13 @@ fn build_boot(instructions: Vec<EtfTerm>) -> Vec<u8> {
 // Dispatch oracle entries
 // ---------------------------------------------------------------------------
 
-fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
-    let tag = entry.oracle_tag.as_deref()?;
+fn dispatch_entry(entry: &OracleEntry) -> String {
+    let tag = entry
+        .oracle_tag
+        .as_deref()
+        .unwrap_or_else(|| panic!("oracle entry {:?}: missing oracle_tag", entry.name));
 
-    let result = match tag {
+    match tag {
         // ----- code: BIF subset (driveable otp_expr entries) -----
         // Each projects the BEAM-observable CLASSIFICATION OTP's headless
         // code: call yields -- never an absolute path -- run against the real
@@ -380,9 +383,7 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
                 entry.name, other
             )
         }
-    };
-
-    Some(result)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -405,13 +406,15 @@ fn code_server_oracle_passes() {
         "oracle provenance mismatch"
     );
 
+    assert!(
+        !oracle.entries.is_empty(),
+        "code_server_oracle.toml has no entries"
+    );
+
     let mut dispatched = 0usize;
 
     for entry in &oracle.entries {
-        let got = match dispatch_entry(entry) {
-            Some(v) => v,
-            None => continue,
-        };
+        let got = dispatch_entry(entry);
         dispatched += 1;
 
         let expected = entry
@@ -429,6 +432,12 @@ fn code_server_oracle_passes() {
             got
         );
     }
+
+    assert_eq!(
+        dispatched,
+        oracle.entries.len(),
+        "every code_server_oracle.toml entry must be dispatched"
+    );
 
     eprintln!(
         "code_server_oracle_passes: {dispatched}/{} entries dispatched against OTP {}",

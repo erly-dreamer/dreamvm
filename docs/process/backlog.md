@@ -186,20 +186,6 @@ duplicate-helper cleanup:
   keeping the twelve `#[cfg(test)]` `_with_fault` wrappers in `storage.rs` as
   the model.
 
-### Share one soft-option store between `SocketState` and the active reader
-
-`SocketInner` in `dreamvm-bif-inet/src/resource.rs` carries seven mirrors of
-`SoftOpts` fields (`packet_mode`, `binary_mode`, `header`, `deliver_term`,
-`line_delimiter`, `packet_size`, `show_econnreset`) that every soft-option
-mutation must publish by hand in `update_soft_opts` (`resource/state.rs`), and
-three other setters seed by hand. Proposed shape: hold one `Arc<std::sync::Mutex<SoftOpts>>` in
-`SocketInner`, shared with `SocketState`, delete the mirror fields and the
-mirror half of `update_soft_opts`, and have `drain_active_frames`
-(`resource/reader.rs`) take the lock once per frame pass. Many resource tests
-assign `inner.packet_mode` directly and the reader loads
-`packet_size`/`line_delimiter` inside its frame loops, so re-measure the
-active receive path.
-
 ### Remaining small-BIF-crate structure work
 
 - **`dreamvm-bif-crypto`.** The per-file failure-enum folds (projection,
@@ -1310,18 +1296,6 @@ must identify the actual build profile and workload.
 - Audit hard-coded subprocess timeouts and sleep-based races across CLI
   differentials. Extract a shared contention-aware helper if that removes the
   duplicated wall-cap logic.
-- Assert each oracle runner dispatches every committed row, so a misspelled
-  or renamed `oracle_tag` cannot hide. The fail-fast half is already in place:
-  every tag-dispatch runner (`dreamvm-bif-maps`, `dreamvm-code-server`,
-  `dreamvm-persistent-term`, `dreamvm-process`, `dreamvm-port`,
-  `dreamvm-bif-erlang/tests/{counters_,}oracle.rs`, and the application probe's
-  exact tag-set match) now panics on an unrecognized tag/name or dispatches by
-  `function`/`arity`, which cannot silently skip. The remaining slice is the
-  dispatched-count assertion: a handful of runners (e.g. `dreamvm-code-server`,
-  `dreamvm-bif-erlang`) track a `dispatched` counter but only log it, and the
-  rest do not track one. Asserting `dispatched == entries.len() - documented
-  skips` per runner closes the last hole, an entry that ships with no
-  `oracle_tag` at all and is dropped by the dispatch helper's leading `?`.
 
 ### Remaining distribution spawn boundaries
 

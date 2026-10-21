@@ -80,11 +80,17 @@ fn gc_stress_oracle_matches_dream() {
     let oracle = load_oracle(oracle_path)
         .unwrap_or_else(|e| panic!("failed to load gc_stress oracle from {oracle_path}: {e}"));
 
+    assert!(
+        !oracle.entries.is_empty(),
+        "gc_stress_oracle.toml has no entries"
+    );
+
     let mut harness = dreamvm_test_harness::Harness::new();
     harness
         .load_fixture("gc_stress")
         .expect("gc_stress fixture must load cleanly");
 
+    let mut dispatched = 0usize;
     for entry in &oracle.entries {
         // Parse args: all integer literals.
         let args: Vec<Term> = entry.args.iter().map(|s| parse_arg(s)).collect();
@@ -100,7 +106,14 @@ fn gc_stress_oracle_matches_dream() {
         };
 
         assert_matches_oracle(call_result, &entry);
+        dispatched += 1;
     }
+
+    assert_eq!(
+        dispatched,
+        oracle.entries.len(),
+        "every gc_stress_oracle.toml entry must be dispatched"
+    );
 }
 
 // ---------------------------------------------------------------------------

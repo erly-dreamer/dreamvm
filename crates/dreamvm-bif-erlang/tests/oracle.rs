@@ -101,16 +101,25 @@ fn bif_oracle_passes() {
         .load_fixture("fun_call_test")
         .expect("load real apply wrapper");
 
+    let mut dispatched = 0usize;
+    let mut skipped_process_bif = 0usize;
+
     for entry in &oracle.entries {
         // Skip process-aware BIF entries: they live in ProcessBifTable, not
         // BifTable, and are dispatched with a &Pid + &mut ProcessTable context
         // that pure oracle dispatch cannot supply. These entries are documented
         // here for coverage; they are verified in
         // crates/dreamvm-process/tests/oracle.rs.
-        if entry.oracle_tag.as_deref() == Some("pid_result")
-            || entry.oracle_tag.as_deref() == Some("process_bif")
-        {
-            continue;
+        match entry.oracle_tag.as_deref() {
+            Some("pid_result" | "process_bif") => {
+                skipped_process_bif += 1;
+                continue;
+            }
+            Some(other) => panic!(
+                "oracle entry {:?}: unknown oracle_tag {other:?}",
+                entry.name
+            ),
+            None => {}
         }
 
         // Parse args.
@@ -163,21 +172,25 @@ fn bif_oracle_passes() {
             }
             _ => panic!("oracle entry {:?}: expected value or exception", entry.name),
         }
+        dispatched += 1;
     }
 
-    let dispatched = oracle
-        .entries
-        .iter()
-        .filter(|e| {
-            e.oracle_tag.as_deref() != Some("pid_result")
-                && e.oracle_tag.as_deref() != Some("process_bif")
-        })
-        .count();
+    assert!(dispatched > 0, "no bif_oracle.toml entries were dispatched");
+    assert_eq!(
+        skipped_process_bif, 14,
+        "expected exactly the 14 documented process-BIF carve-out entries in bif_oracle.toml"
+    );
+    assert_eq!(
+        dispatched + skipped_process_bif,
+        oracle.entries.len(),
+        "every bif_oracle.toml entry must be dispatched or accounted for in the process-BIF carve-out"
+    );
+
     eprintln!(
         "bif_oracle_passes: {} entries dispatched via BifTable ({} total, {} process-bif skipped) against OTP {}",
         dispatched,
         oracle.entries.len(),
-        oracle.entries.len() - dispatched,
+        skipped_process_bif,
         oracle.provenance.otp_version
     );
 }

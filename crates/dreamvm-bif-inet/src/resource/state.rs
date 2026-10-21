@@ -416,22 +416,11 @@ impl SocketState {
                 // Default true: on EOF close fully, matching OTP `exitf = 1`.
                 // OTP: `inet_drv.c:10904` `desc->exitf = 1` in `tcp_inet_init`.
                 exit_on_close: Arc::new(std::sync::atomic::AtomicI32::new(1)),
-                show_econnreset: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 io_terminal: Arc::new(std::sync::Mutex::new(IoTerminal::default())),
                 recv_buf: Arc::new(TokioMutex::new(Vec::new())),
                 active_transition: Arc::default(),
                 // Start expecting a start-line (OTP statep == 0).
                 http_state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
-                // Default raw, mirroring SoftOpts::default().packet.
-                packet_mode: Arc::new(std::sync::Mutex::new(PacketMode::Size(0))),
-                header: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-                deliver_term: Arc::new(std::sync::atomic::AtomicI32::new(1)),
-                // Default list, mirroring SoftOpts::default().binary_mode (OTP
-                // gen_tcp defaults to list mode; `binary` flips it true).
-                binary_mode: Arc::new(std::sync::atomic::AtomicI32::new(0)),
-                // Default '\n', mirroring SoftOpts::default().line_delimiter.
-                line_delimiter: Arc::new(std::sync::atomic::AtomicU8::new(b'\n')),
-                packet_size: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 stats: Arc::new(SocketStats::new(io_accounting)),
                 // Passive until the first active arm sets the budget from the
                 // requested ActiveMode.
@@ -625,40 +614,9 @@ impl SocketState {
     }
 
     /// Apply a mutation to the stored soft inet-driver options.
-    ///
-    /// Mirrors the resulting `packet` mode, `binary | list` mode,
-    /// `{header, N}`, `{packet_size, N}`, and `{show_econnreset, Bool}` into the
-    /// shared reader state so the active-mode
-    /// reader task observes a mid-stream `setopts({packet, _})` /
-    /// `setopts({mode, _})` / `setopts({header, _})` on its next frame. The
-    /// copies are kept in lock-step here (the single write point), so the reader
-    /// never sees a stale mode.
     pub(crate) fn update_soft_opts(&self, f: impl FnOnce(&mut SoftOpts)) {
         let mut opts = self.soft_opts.lock().expect("soft_opts mutex poisoned");
         f(&mut opts);
-        *self
-            .inner
-            .packet_mode
-            .lock()
-            .expect("packet_mode mutex poisoned") = opts.packet.clone();
-        self.inner
-            .binary_mode
-            .store(opts.binary_mode, std::sync::atomic::Ordering::Relaxed);
-        self.inner
-            .header
-            .store(opts.header, std::sync::atomic::Ordering::Relaxed);
-        self.inner
-            .deliver_term
-            .store(opts.deliver_term, std::sync::atomic::Ordering::Relaxed);
-        self.inner
-            .line_delimiter
-            .store(opts.line_delimiter, std::sync::atomic::Ordering::Relaxed);
-        self.inner
-            .packet_size
-            .store(opts.packet_size, std::sync::atomic::Ordering::Relaxed);
-        self.inner
-            .show_econnreset
-            .store(opts.show_econnreset, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Set the `exit_on_close` flag.

@@ -280,9 +280,7 @@ impl SocketInner {
             };
 
             let reason = if normalized == NormalizedTerminal::Reset
-                && self
-                    .show_econnreset
-                    .load(std::sync::atomic::Ordering::Relaxed)
+                && self.with_soft_opts(|opts| opts.show_econnreset)
             {
                 TerminalReason::ConnectionReset
             } else {

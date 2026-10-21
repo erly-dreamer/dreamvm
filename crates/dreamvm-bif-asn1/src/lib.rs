@@ -973,7 +973,9 @@ mod selected_tests {
             toml::from_str(include_str!("../tests/oracles/asn1_ber_oracle.toml"))
                 .expect("selected ASN.1 oracle");
         assert_eq!(oracle.provenance.otp_version, "29.0.5");
+        assert!(!oracle.entries.is_empty(), "asn1 oracle has no entries");
 
+        let mut dispatched = 0usize;
         for entry in &oracle.entries {
             let input = hex_to_bytes(&entry.input_hex);
             match entry.bif.as_str() {
@@ -1068,7 +1070,14 @@ mod selected_tests {
                 }
                 other => panic!("unknown selected ASN.1 oracle BIF: {other}"),
             }
+            dispatched += 1;
         }
+
+        assert_eq!(
+            dispatched,
+            oracle.entries.len(),
+            "every asn1 oracle entry must be dispatched"
+        );
     }
 
     #[test]
