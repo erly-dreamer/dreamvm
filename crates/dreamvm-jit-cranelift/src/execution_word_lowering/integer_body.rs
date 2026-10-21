@@ -68,6 +68,8 @@ pub(crate) struct IntegerBodyPublication {
     pub(crate) reload_loads: Vec<Inst>,
     #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) reload_reductions: Inst,
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(crate) reload_parent_count: Inst,
     pub(crate) reload_branch: Inst,
     pub(crate) reduction: StatepointReductionRule,
     pub(crate) resume_target: Block,
@@ -1030,6 +1032,17 @@ pub(crate) fn lower_integer_body(
             builder.def_var(variables.reductions, remaining);
             builder.func.dfg.value_def(remaining).unwrap_inst()
         };
+        #[cfg(feature = "integer-machine-child-jit")]
+        let reload_parent_count = {
+            let count = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                inputs.metadata,
+                METADATA_PARENT_COUNT,
+            );
+            builder.def_var(variables.parent_count, count);
+            builder.func.dfg.value_def(count).unwrap_inst()
+        };
         let resume_target = after_debit.get(&ip).copied().unwrap_or(blocks[&ip]);
         let reload_branch = builder.ins().jump(resume_target, &[]);
         publications.push(IntegerBodyPublication {
@@ -1041,6 +1054,8 @@ pub(crate) fn lower_integer_body(
             reload_loads,
             #[cfg(feature = "integer-machine-child-jit")]
             reload_reductions,
+            #[cfg(feature = "integer-machine-child-jit")]
+            reload_parent_count,
             reload_branch,
             resume_target,
             reduction: match source_debit(&instructions[local_by_ip[&ip]]) {

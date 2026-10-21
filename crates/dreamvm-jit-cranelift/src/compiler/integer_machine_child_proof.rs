@@ -1164,6 +1164,15 @@ fn verify_return(
     {
         return None;
     }
+    let reload = *function
+        .dfg
+        .inst_results(publication.reload_parent_count)
+        .first()?;
+    if !same(function, loaded(function, reload, 24)?, params[4])
+        || function.layout.inst_block(publication.reload_parent_count) != Some(next)
+    {
+        return None;
+    }
     let (result_store, result) = last_store(function, returned, params[0], 0)?;
     writes.insert(result_store);
     if !same(function, loaded(function, result, 0)?, child_x)
