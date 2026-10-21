@@ -297,15 +297,16 @@ impl YieldingBifContinuation for Continuation {
             .try_reserve_exact(64 * 1024)
             .map_err(|_| YieldingResumeFailure::Allocation)?;
         bytes.resize(64 * 1024, 0);
-        let (accounting, admission) = match dreamvm_resources::blocking_pool::admit_tokio_with_owner(
+        let admission = match dreamvm_resources::blocking_pool::admit_tokio(
             dreamvm_resources::blocking_pool::current(),
         ) {
-            Ok(pair) => pair,
+            Ok(admission) => admission,
             Err(_) => {
                 context.raise_system_limit()?;
                 return Ok(YieldingBifStep::Complete { reductions: 1 });
             }
         };
+        let accounting = std::sync::Arc::clone(admission.owner());
         let socket = self
             .socket
             .take()

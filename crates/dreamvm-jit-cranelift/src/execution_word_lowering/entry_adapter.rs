@@ -18,7 +18,7 @@ use cranelift_codegen::ir::{AbiParam, Inst, InstBuilder, MemFlagsData, Value};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use cranelift_object::ObjectModule;
-use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind};
+use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 
 #[repr(C)]
 struct RuntimePrefix {
@@ -176,11 +176,21 @@ pub(crate) fn emit_integer_entry_adapter(
 }
 
 fn check_header<T>(builder: &mut FunctionBuilder<'_>, address: Value, kind: AbiKind) -> Value {
-    let magic = builder.ins().load(I64, MemFlagsData::new(), address, 0);
+    let magic = builder.ins().load(
+        I64,
+        MemFlagsData::new(),
+        address,
+        AbiHeader::magic_offset() as i32,
+    );
     let magic = builder
         .ins()
         .icmp_imm(IntCC::Equal, magic, u64::from_le_bytes(ABI_MAGIC) as i64);
-    let actual_kind = builder.ins().load(I32, MemFlagsData::new(), address, 8);
+    let actual_kind = builder.ins().load(
+        I32,
+        MemFlagsData::new(),
+        address,
+        AbiHeader::kind_offset() as i32,
+    );
     let kind = builder
         .ins()
         .icmp_imm(IntCC::Equal, actual_kind, i64::from(kind.get()));
@@ -188,16 +198,26 @@ fn check_header<T>(builder: &mut FunctionBuilder<'_>, address: Value, kind: AbiK
         cranelift_codegen::ir::types::I16,
         MemFlagsData::new(),
         address,
-        12,
+        (AbiHeader::version_offset() + AbiVersion::major_offset()) as i32,
     );
     let version = builder.ins().icmp_imm(IntCC::Equal, major, 2);
-    let size = builder.ins().load(I32, MemFlagsData::new(), address, 16);
+    let size = builder.ins().load(
+        I32,
+        MemFlagsData::new(),
+        address,
+        (AbiHeader::layout_offset() + AbiLayout::size_offset()) as i32,
+    );
     let size = builder.ins().icmp_imm(
         IntCC::UnsignedGreaterThanOrEqual,
         size,
         size_of::<T>() as i64,
     );
-    let provided_align = builder.ins().load(I32, MemFlagsData::new(), address, 20);
+    let provided_align = builder.ins().load(
+        I32,
+        MemFlagsData::new(),
+        address,
+        (AbiHeader::layout_offset() + AbiLayout::align_offset()) as i32,
+    );
     let align = builder.ins().icmp_imm(
         IntCC::UnsignedGreaterThanOrEqual,
         provided_align,

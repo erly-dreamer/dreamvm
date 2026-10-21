@@ -6,6 +6,7 @@ use std::fmt;
 use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
 use sha2::{Digest, Sha256};
 
+use crate::wire::{BoundedLenError, LeReader, LeWriter};
 use crate::{CpuProfile, Endianness, NativeExecutionProduct, ObjectFormat, TargetSpec};
 
 /// Version of [`PersistentArtifactKey::canonical_bytes`].
@@ -709,7 +710,7 @@ impl PersistentArtifactKey {
     /// Integers use little-endian encoding. Strings and ordered collections use
     /// `u64` lengths, and maps and sets iterate in bytewise Rust string order.
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut out = Encoder::default();
+        let mut out = KeyEncoder::default();
         out.fixed(ARTIFACT_KEY_MAGIC);
         out.u16(ARTIFACT_KEY_ENCODING_VERSION);
         out.fixed(self.beam.as_bytes());
@@ -792,7 +793,7 @@ impl PersistentArtifactKey {
         out.fixed(runtime.helper_abi.as_bytes());
         out.fixed(runtime.bif_abi.as_bytes());
 
-        out.0
+        out.into_inner()
     }
 
     /// Decode one exact canonical persistent-key encoding.
@@ -815,7 +816,7 @@ impl PersistentArtifactKey {
             });
         }
 
-        let mut decoder = Decoder::new(bytes);
+        let mut decoder = KeyDecoder::new(bytes);
         if decoder.take(ARTIFACT_KEY_MAGIC.len())? != ARTIFACT_KEY_MAGIC {
             return Err(ArtifactKeyDecodeError::InvalidMagic);
         }
@@ -1057,41 +1058,54 @@ impl fmt::Display for ArtifactKeyDecodeError {
 
 impl std::error::Error for ArtifactKeyDecodeError {}
 
-#[derive(Default)]
-struct Encoder(Vec<u8>);
+impl From<BoundedLenError> for ArtifactKeyDecodeError {
+    fn from(err: BoundedLenError) -> Self {
+        match err {
+            BoundedLenError::Truncated => Self::Truncated,
+            BoundedLenError::Limit {
+                what,
+                actual,
+                limit,
+            } => Self::Limit {
+                what,
+                actual,
+                limit,
+            },
+            BoundedLenError::HostSize(what) => Self::HostSize(what),
+        }
+    }
+}
 
-impl Encoder {
+#[derive(Default)]
+struct KeyEncoder(LeWriter);
+
+impl KeyEncoder {
     fn fixed(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
+        self.0.fixed(bytes);
     }
 
     fn u8(&mut self, value: u8) {
-        self.0.push(value);
+        self.0.u8(value);
     }
 
     fn u16(&mut self, value: u16) {
-        self.0.extend_from_slice(&value.to_le_bytes());
+        self.0.u16(value);
     }
 
     fn u32(&mut self, value: u32) {
-        self.0.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn u64(&mut self, value: u64) {
-        self.0.extend_from_slice(&value.to_le_bytes());
+        self.0.u32(value);
     }
 
     fn boolean(&mut self, value: bool) {
-        self.u8(u8::from(value));
+        self.0.boolean(value);
     }
 
     fn string(&mut self, value: &str) {
-        self.u64(value.len() as u64);
-        self.fixed(value.as_bytes());
+        self.0.string(value);
     }
 
     fn string_map(&mut self, values: &BTreeMap<String, String>) {
-        self.u64(values.len() as u64);
+        self.0.u64(values.len() as u64);
         for (key, value) in values {
             self.string(key);
             self.string(value);
@@ -1099,66 +1113,59 @@ impl Encoder {
     }
 
     fn string_set(&mut self, values: &BTreeSet<String>) {
-        self.u64(values.len() as u64);
+        self.0.u64(values.len() as u64);
         for value in values {
             self.string(value);
         }
     }
 
     fn fingerprint_map(&mut self, values: &BTreeMap<String, Fingerprint>) {
-        self.u64(values.len() as u64);
+        self.0.u64(values.len() as u64);
         for (name, fingerprint) in values {
             self.string(name);
             self.fixed(fingerprint.as_bytes());
         }
     }
+
+    #[cfg(test)]
+    fn u64(&mut self, value: u64) {
+        self.0.u64(value);
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.0.into_inner()
+    }
 }
 
-struct Decoder<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
+struct KeyDecoder<'a>(LeReader<'a>);
 
-impl<'a> Decoder<'a> {
+impl<'a> KeyDecoder<'a> {
     const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
+        Self(LeReader::new(bytes))
     }
 
     fn remaining(&self) -> usize {
-        self.bytes.len() - self.position
+        self.0.remaining()
     }
 
     fn take(&mut self, len: usize) -> Result<&'a [u8], ArtifactKeyDecodeError> {
-        let end = self
-            .position
-            .checked_add(len)
-            .ok_or(ArtifactKeyDecodeError::Truncated)?;
-        if end > self.bytes.len() {
-            return Err(ArtifactKeyDecodeError::Truncated);
-        }
-        let value = &self.bytes[self.position..end];
-        self.position = end;
-        Ok(value)
+        Ok(self.0.take(len)?)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], ArtifactKeyDecodeError> {
-        Ok(self.take(N)?.try_into().expect("length checked above"))
+        Ok(self.0.array()?)
     }
 
     fn u8(&mut self) -> Result<u8, ArtifactKeyDecodeError> {
-        Ok(self.take(1)?[0])
+        Ok(self.0.u8()?)
     }
 
     fn u16(&mut self) -> Result<u16, ArtifactKeyDecodeError> {
-        Ok(u16::from_le_bytes(self.array()?))
+        Ok(self.0.u16()?)
     }
 
     fn u32(&mut self) -> Result<u32, ArtifactKeyDecodeError> {
-        Ok(u32::from_le_bytes(self.array()?))
-    }
-
-    fn u64(&mut self) -> Result<u64, ArtifactKeyDecodeError> {
-        Ok(u64::from_le_bytes(self.array()?))
+        Ok(self.0.u32()?)
     }
 
     fn boolean(&mut self) -> Result<bool, ArtifactKeyDecodeError> {
@@ -1174,15 +1181,7 @@ impl<'a> Decoder<'a> {
         what: &'static str,
         limit: usize,
     ) -> Result<usize, ArtifactKeyDecodeError> {
-        let value = self.u64()?;
-        if value > limit as u64 {
-            return Err(ArtifactKeyDecodeError::Limit {
-                what,
-                actual: value,
-                limit,
-            });
-        }
-        usize::try_from(value).map_err(|_| ArtifactKeyDecodeError::HostSize(what))
+        Ok(self.0.bounded_len(what, limit)?)
     }
 
     fn string(&mut self, what: &'static str) -> Result<String, ArtifactKeyDecodeError> {
@@ -1508,7 +1507,7 @@ mod tests {
         );
 
         assert_eq!(
-            Decoder::new(&[2]).boolean(),
+            KeyDecoder::new(&[2]).boolean(),
             Err(ArtifactKeyDecodeError::InvalidBool(2))
         );
 
@@ -1519,14 +1518,14 @@ mod tests {
             Err(ArtifactKeyDecodeError::TrailingBytes(1))
         );
 
-        let mut unordered = Encoder::default();
+        let mut unordered = KeyEncoder::default();
         unordered.u64(2);
         unordered.string("z");
         unordered.string("first");
         unordered.string("a");
         unordered.string("second");
         assert_eq!(
-            Decoder::new(&unordered.0).string_map("test map"),
+            KeyDecoder::new(&unordered.0.0).string_map("test map"),
             Err(ArtifactKeyDecodeError::NonCanonicalOrder("test map"))
         );
     }

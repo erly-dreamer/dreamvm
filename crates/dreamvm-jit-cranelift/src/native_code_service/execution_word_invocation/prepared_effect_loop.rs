@@ -12,7 +12,7 @@ use dreamvm_interp::{
     NativePreparedEffectLoopCalloutOutcome, NativePreparedEffectLoopEntryReceipt,
     NativePreparedEffectLoopLoan, NativePreparedEffectLoopSourceReceipt,
 };
-use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
+use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion};
 use dreamvm_native_statepoint::{PreparedEffectLoopPlan, PreparedEffectLoopTarget};
 use dreamvm_sched::{
     SelectedNativeContinuation, SelectedNativeOutcome, SelectedNativeRunLease,
@@ -421,12 +421,16 @@ where
     // frame and its invocation-local scope remain live for the synchronous
     // generated call. No pointer is retained after this function returns.
     let frame = unsafe { &mut *raw_frame.cast::<PreparedEffectLoopFramePrefix>() };
-    let expected_header = AbiHeader::new(
-        AbiKind::NATIVE_FRAME,
-        AbiVersion::new(2, 1),
-        AbiLayout::of::<PreparedEffectLoopFramePrefix>(),
-    );
-    if frame.header != expected_header || frame.scope.is_null() {
+    if frame
+        .header
+        .check(AbiRequirement {
+            kind: AbiKind::NATIVE_FRAME,
+            minimum_version: AbiVersion::new(2, 1),
+            minimum_layout: AbiLayout::of::<PreparedEffectLoopFramePrefix>(),
+        })
+        .is_err()
+        || frame.scope.is_null()
+    {
         return PROTOCOL_FAILURE;
     }
 

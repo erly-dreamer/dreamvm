@@ -109,6 +109,7 @@ mod symbol;
 mod target;
 mod text_artifact;
 mod vm_text_plan;
+mod wire;
 
 pub use abi::{
     ABI_MAGIC, AbiCompatibilityError, AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion,

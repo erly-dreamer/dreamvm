@@ -2204,6 +2204,165 @@ pub fn prepare_selected_socket_terminal_plan(
     .map(Some)
 }
 
+fn deferred_socket_local_roots(
+    root_count: usize,
+) -> Result<Box<[usize]>, RegionSetTermBuildRejection> {
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(root_count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    roots.extend(0..root_count);
+    Ok(roots.into_boxed_slice())
+}
+
+fn deferred_socket_yielded(
+    root_count: usize,
+    plan: PreparedTermBuildPlan,
+    reductions: u32,
+) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+    Ok(PreparedDeferredMessageBuild::new(
+        plan,
+        deferred_socket_local_roots(root_count)?,
+        reductions,
+        DeferredMessageBuildDisposition::Yielded,
+    ))
+}
+
+fn deferred_socket_complete(
+    root_count: usize,
+    plan: PreparedTermBuildPlan,
+    reductions: u32,
+    message_count: usize,
+) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+    Ok(PreparedDeferredMessageBuild::new(
+        plan,
+        deferred_socket_local_roots(root_count)?,
+        reductions,
+        DeferredMessageBuildDisposition::Complete { message_count },
+    ))
+}
+
+fn deferred_socket_slice_disposition(
+    root_count: usize,
+    plan: PreparedTermBuildPlan,
+    reductions: u32,
+    complete: bool,
+    emit_passive: bool,
+) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+    if complete {
+        deferred_socket_complete(root_count, plan, reductions, 1 + usize::from(emit_passive))
+    } else {
+        deferred_socket_yielded(root_count, plan, reductions)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReverseSliceStep {
+    count: usize,
+    start: usize,
+    complete: bool,
+}
+
+impl ReverseSliceStep {
+    fn from_remaining(remaining: usize) -> Self {
+        let count = remaining.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
+        let start = remaining - count;
+        let complete = start == 0;
+        Self {
+            count,
+            start,
+            complete,
+        }
+    }
+}
+
+fn prepend_reverse_byte_slice<'build>(
+    builder: &mut TermBuilder<'build>,
+    bytes: &[u8],
+    mut tail: BuiltTerm<'build>,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    for byte in bytes.iter().rev().copied() {
+        let byte = builder.small(i64::from(byte))?;
+        tail = builder.cons(byte, tail)?;
+    }
+    Ok(tail)
+}
+
+fn wrap_with_optional_passive<'build>(
+    builder: &mut TermBuilder<'build>,
+    socket: BuiltTerm<'build>,
+    message: BuiltTerm<'build>,
+    passive_tag: &str,
+    emit_passive: bool,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    if emit_passive {
+        let tag = erly_symbols::Atom::from_utf8(passive_tag.as_bytes())
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let tag = builder.atom(tag)?;
+        let passive = builder.tuple(&[tag, socket])?;
+        builder.tuple(&[message, passive])
+    } else {
+        builder.tuple(&[message])
+    }
+}
+
+struct SingleRootSliceState {
+    remaining: usize,
+    started: bool,
+    current: ExecutionWord,
+}
+
+impl SingleRootSliceState {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            started: false,
+            current: dreamvm_term::execution_word_proof().nil(),
+        }
+    }
+
+    fn step(&self) -> ReverseSliceStep {
+        ReverseSliceStep::from_remaining(self.remaining)
+    }
+
+    fn commit_yield(&mut self) {
+        self.remaining = self
+            .remaining
+            .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
+        self.started = true;
+    }
+}
+
+macro_rules! impl_single_root_deferred_socket_builder {
+    ($ty:ident) => {
+        impl DeferredMessageBuilder for $ty {
+            fn prepare_selected(
+                &self,
+            ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+                self.prepare_slice()
+            }
+
+            fn selected_partial_root_mut(&mut self) -> Option<&mut ExecutionWord> {
+                Some(&mut self.slice.current)
+            }
+
+            fn commit_selected_yield(&mut self) {
+                self.slice.commit_yield();
+            }
+
+            fn execution_word_roots_mut(
+                &mut self,
+            ) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
+                Box::new(std::iter::once(&mut self.slice.current))
+            }
+
+            fn term_root_count(&self) -> usize {
+                1
+            }
+        }
+    };
+}
+
 /// Rootless selected builder for one raw active socket delivery.
 ///
 /// The scheduler retains the exact [`PendingDelivery`] until this copied
@@ -2266,28 +2425,19 @@ impl SelectedDeferredSocketDataBuilder {
             let data_tag = erly_symbols::Atom::from_utf8(kind.data_tag().as_bytes())
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = socket.build(builder)?;
+            let socket_term = socket.build(builder)?;
             let payload = builder.binary(OwnedBinaryBytes::from_vec(data))?;
-            let data = builder.tuple(&[data_tag, socket, payload])?;
-            let messages = if emit_passive {
-                let passive_tag = erly_symbols::Atom::from_utf8(kind.passive_tag().as_bytes())
-                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let passive_tag = builder.atom(passive_tag)?;
-                let passive = builder.tuple(&[passive_tag, socket])?;
-                builder.tuple(&[data, passive])?
-            } else {
-                builder.tuple(&[data])?
-            };
+            let data = builder.tuple(&[data_tag, socket_term, payload])?;
+            let messages = wrap_with_optional_passive(
+                builder,
+                socket_term,
+                data,
+                kind.passive_tag(),
+                emit_passive,
+            )?;
             builder.select_result(messages)
         })?;
-        Ok(PreparedDeferredMessageBuild::new(
-            plan,
-            Vec::new().into_boxed_slice(),
-            0,
-            DeferredMessageBuildDisposition::Complete {
-                message_count: 1 + usize::from(emit_passive),
-            },
-        ))
+        deferred_socket_complete(0, plan, 0, 1 + usize::from(emit_passive))
     }
 }
 
@@ -2442,9 +2592,7 @@ pub struct SelectedDeferredSocketPortDataBuilder {
     socket: SocketIdentity,
     kind: SocketKind,
     emit_passive: bool,
-    next_prefix: usize,
-    started: bool,
-    current: ExecutionWord,
+    slice: SingleRootSliceState,
 }
 
 impl SelectedDeferredSocketPortDataBuilder {
@@ -2483,32 +2631,29 @@ impl SelectedDeferredSocketPortDataBuilder {
             socket: delivery.socket.clone(),
             kind: delivery.kind,
             emit_passive: delivery.emit_passive,
-            next_prefix,
-            started: false,
-            current: dreamvm_term::execution_word_proof().nil(),
+            slice: SingleRootSliceState::new(next_prefix),
         })
     }
 
     fn prepare_slice(&self) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        let count = self.next_prefix.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
-        let start = self.next_prefix - count;
-        let complete = start == 0;
-        let prefix = &self.data[start..self.next_prefix];
-        let tail = if !self.started && !self.list && (self.header as usize) <= self.data.len() {
+        let step = self.slice.step();
+        let prefix = &self.data[step.start..self.slice.remaining];
+        let tail = if !self.slice.started && !self.list && (self.header as usize) <= self.data.len()
+        {
             let mut tail = Vec::new();
-            tail.try_reserve_exact(self.data.len() - self.next_prefix)
+            tail.try_reserve_exact(self.data.len() - self.slice.remaining)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            tail.extend_from_slice(&self.data[self.next_prefix..]);
+            tail.extend_from_slice(&self.data[self.slice.remaining..]);
             Some(tail)
         } else {
             None
         };
-        let started = self.started;
+        let started = self.slice.started;
         let socket = &self.socket;
         let kind = self.kind;
         let emit_passive = self.emit_passive;
         let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
-            let mut payload = if started {
+            let payload = if started {
                 builder.existing(
                     roots
                         .get(0)
@@ -2519,76 +2664,30 @@ impl SelectedDeferredSocketPortDataBuilder {
             } else {
                 builder.nil()?
             };
-            for byte in prefix.iter().rev().copied() {
-                let byte = builder.small(i64::from(byte))?;
-                payload = builder.cons(byte, payload)?;
-            }
-            if !complete {
+            let payload = prepend_reverse_byte_slice(builder, prefix, payload)?;
+            if !step.complete {
                 return builder.select_result(payload);
             }
             let data_tag = erly_symbols::Atom::from_utf8(b"data")
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = socket.clone().build(builder)?;
+            let socket_term = socket.clone().build(builder)?;
             let data = builder.tuple(&[data_tag, payload])?;
-            let port_data = builder.tuple(&[socket, data])?;
-            let messages = if emit_passive {
-                let passive_tag = erly_symbols::Atom::from_utf8(kind.passive_tag().as_bytes())
-                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let passive_tag = builder.atom(passive_tag)?;
-                let passive = builder.tuple(&[passive_tag, socket])?;
-                builder.tuple(&[port_data, passive])?
-            } else {
-                builder.tuple(&[port_data])?
-            };
+            let port_data = builder.tuple(&[socket_term, data])?;
+            let messages = wrap_with_optional_passive(
+                builder,
+                socket_term,
+                port_data,
+                kind.passive_tag(),
+                emit_passive,
+            )?;
             builder.select_result(messages)
         })?;
-        let mut local_roots = Vec::new();
-        local_roots
-            .try_reserve_exact(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        local_roots.push(0);
-        Ok(PreparedDeferredMessageBuild::new(
-            plan,
-            local_roots.into_boxed_slice(),
-            count as u32,
-            if complete {
-                DeferredMessageBuildDisposition::Complete {
-                    message_count: 1 + usize::from(emit_passive),
-                }
-            } else {
-                DeferredMessageBuildDisposition::Yielded
-            },
-        ))
+        deferred_socket_slice_disposition(1, plan, step.count as u32, step.complete, emit_passive)
     }
 }
 
-impl DeferredMessageBuilder for SelectedDeferredSocketPortDataBuilder {
-    fn prepare_selected(
-        &self,
-    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        self.prepare_slice()
-    }
-
-    fn selected_partial_root_mut(&mut self) -> Option<&mut ExecutionWord> {
-        Some(&mut self.current)
-    }
-
-    fn commit_selected_yield(&mut self) {
-        self.next_prefix = self
-            .next_prefix
-            .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
-        self.started = true;
-    }
-
-    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        Box::new(std::iter::once(&mut self.current))
-    }
-
-    fn term_root_count(&self) -> usize {
-        1
-    }
-}
+impl_single_root_deferred_socket_builder!(SelectedDeferredSocketPortDataBuilder);
 
 /// Selected bounded builder for one active UDP datagram.
 ///
@@ -2604,8 +2703,7 @@ pub struct SelectedDeferredSocketDatagramBuilder {
     list: bool,
     socket: SocketIdentity,
     emit_passive: bool,
-    next_byte: usize,
-    current: ExecutionWord,
+    slice: SingleRootSliceState,
 }
 
 impl SelectedDeferredSocketDatagramBuilder {
@@ -2649,21 +2747,18 @@ impl SelectedDeferredSocketDatagramBuilder {
         ancillary.extend_from_slice(source_ancillary);
         Ok(Self {
             from,
-            next_byte: if *list { data.len() } else { 0 },
+            slice: SingleRootSliceState::new(if *list { data.len() } else { 0 }),
             data,
             ancillary,
             list: *list,
             socket: delivery.socket.clone(),
             emit_passive: delivery.emit_passive,
-            current: dreamvm_term::execution_word_proof().nil(),
         })
     }
 
     fn prepare_slice(&self) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        let count = self.next_byte.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
-        let start = self.next_byte - count;
-        let complete = start == 0;
-        let bytes = &self.data[start..self.next_byte];
+        let step = self.slice.step();
+        let bytes = &self.data[step.start..self.slice.remaining];
         let binary = if self.list {
             None
         } else {
@@ -2673,7 +2768,7 @@ impl SelectedDeferredSocketDatagramBuilder {
             data.extend_from_slice(&self.data);
             Some(data)
         };
-        let from = if complete {
+        let from = if step.complete {
             Some(match &self.from {
                 DatagramFrom::Inet(address) => DatagramFrom::Inet(*address),
                 DatagramFrom::Unix(source) => {
@@ -2687,7 +2782,7 @@ impl SelectedDeferredSocketDatagramBuilder {
         } else {
             None
         };
-        let ancillary = if complete {
+        let ancillary = if step.complete {
             Some(self.ancillary.as_slice())
         } else {
             None
@@ -2696,7 +2791,7 @@ impl SelectedDeferredSocketDatagramBuilder {
         let socket = &self.socket;
         let emit_passive = self.emit_passive;
         let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
-            let mut payload = if list {
+            let payload = if list {
                 builder.existing(
                     roots
                         .get(0)
@@ -2707,39 +2802,15 @@ impl SelectedDeferredSocketDatagramBuilder {
                     binary.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 ))?
             };
-            for byte in bytes.iter().rev().copied() {
-                let byte = builder.small(i64::from(byte))?;
-                payload = builder.cons(byte, payload)?;
-            }
-            if !complete {
+            let payload = prepend_reverse_byte_slice(builder, bytes, payload)?;
+            if !step.complete {
                 return builder.select_result(payload);
             }
             let from = from.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let (address, port) = match from {
                 DatagramFrom::Inet(address) => {
                     let port = address.port();
-                    let address = match address.ip() {
-                        std::net::IpAddr::V4(address) => {
-                            let octets = address.octets();
-                            let a = builder.small(i64::from(octets[0]))?;
-                            let b = builder.small(i64::from(octets[1]))?;
-                            let c = builder.small(i64::from(octets[2]))?;
-                            let d = builder.small(i64::from(octets[3]))?;
-                            builder.tuple(&[a, b, c, d])?
-                        }
-                        std::net::IpAddr::V6(address) => {
-                            let segments = address.segments();
-                            let a = builder.small(i64::from(segments[0]))?;
-                            let b = builder.small(i64::from(segments[1]))?;
-                            let c = builder.small(i64::from(segments[2]))?;
-                            let d = builder.small(i64::from(segments[3]))?;
-                            let e = builder.small(i64::from(segments[4]))?;
-                            let f = builder.small(i64::from(segments[5]))?;
-                            let g = builder.small(i64::from(segments[6]))?;
-                            let h = builder.small(i64::from(segments[7]))?;
-                            builder.tuple(&[a, b, c, d, e, f, g, h])?
-                        }
-                    };
+                    let address = selected_socket_ip(builder, address.ip())?;
                     (address, builder.small(i64::from(port))?)
                 }
                 DatagramFrom::Unix(path) if path.is_empty() => {
@@ -2775,68 +2846,26 @@ impl SelectedDeferredSocketDatagramBuilder {
             let udp = erly_symbols::Atom::from_utf8(b"udp")
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let udp = builder.atom(udp)?;
-            let socket = socket.clone().build(builder)?;
+            let socket_term = socket.clone().build(builder)?;
             let datagram = if ancillary.is_empty() {
-                builder.tuple(&[udp, socket, address, port, payload])?
+                builder.tuple(&[udp, socket_term, address, port, payload])?
             } else {
-                builder.tuple(&[udp, socket, address, port, controls, payload])?
+                builder.tuple(&[udp, socket_term, address, port, controls, payload])?
             };
-            let messages = if emit_passive {
-                let passive_tag = erly_symbols::Atom::from_utf8(b"udp_passive")
-                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let passive_tag = builder.atom(passive_tag)?;
-                let passive = builder.tuple(&[passive_tag, socket])?;
-                builder.tuple(&[datagram, passive])?
-            } else {
-                builder.tuple(&[datagram])?
-            };
+            let messages = wrap_with_optional_passive(
+                builder,
+                socket_term,
+                datagram,
+                "udp_passive",
+                emit_passive,
+            )?;
             builder.select_result(messages)
         })?;
-        let mut local_roots = Vec::new();
-        local_roots
-            .try_reserve_exact(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        local_roots.push(0);
-        Ok(PreparedDeferredMessageBuild::new(
-            plan,
-            local_roots.into_boxed_slice(),
-            count as u32,
-            if complete {
-                DeferredMessageBuildDisposition::Complete {
-                    message_count: 1 + usize::from(emit_passive),
-                }
-            } else {
-                DeferredMessageBuildDisposition::Yielded
-            },
-        ))
+        deferred_socket_slice_disposition(1, plan, step.count as u32, step.complete, emit_passive)
     }
 }
 
-impl DeferredMessageBuilder for SelectedDeferredSocketDatagramBuilder {
-    fn prepare_selected(
-        &self,
-    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        self.prepare_slice()
-    }
-
-    fn selected_partial_root_mut(&mut self) -> Option<&mut ExecutionWord> {
-        Some(&mut self.current)
-    }
-
-    fn commit_selected_yield(&mut self) {
-        self.next_byte = self
-            .next_byte
-            .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
-    }
-
-    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        Box::new(std::iter::once(&mut self.current))
-    }
-
-    fn term_root_count(&self) -> usize {
-        1
-    }
-}
+impl_single_root_deferred_socket_builder!(SelectedDeferredSocketDatagramBuilder);
 
 enum SelectedSocketSctpBuildPhase {
     PayloadOrCauses,
@@ -3021,25 +3050,11 @@ impl SelectedDeferredSocketSctpBuilder {
         })
     }
 
-    fn local_roots() -> Result<Box<[usize]>, RegionSetTermBuildRejection> {
-        let mut roots = Vec::new();
-        roots
-            .try_reserve_exact(4)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        roots.extend(0..4);
-        Ok(roots.into_boxed_slice())
-    }
-
     fn yielded(
         plan: PreparedTermBuildPlan,
         reductions: u32,
     ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        Ok(PreparedDeferredMessageBuild::new(
-            plan,
-            Self::local_roots()?,
-            reductions,
-            DeferredMessageBuildDisposition::Yielded,
-        ))
+        deferred_socket_yielded(4, plan, reductions)
     }
 
     fn complete(
@@ -3047,12 +3062,7 @@ impl SelectedDeferredSocketSctpBuilder {
         reductions: u32,
         message_count: usize,
     ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        Ok(PreparedDeferredMessageBuild::new(
-            plan,
-            Self::local_roots()?,
-            reductions,
-            DeferredMessageBuildDisposition::Complete { message_count },
-        ))
+        deferred_socket_complete(4, plan, reductions, message_count)
     }
 
     fn prepare_event_info_flags(
@@ -3098,15 +3108,12 @@ impl SelectedDeferredSocketSctpBuilder {
                 let start = self.next_payload_or_cause - count;
                 let bytes = &data[start..self.next_payload_or_cause];
                 let plan = PreparedTermBuildPlan::build(4, move |builder, roots| {
-                    let mut list = builder.existing(
+                    let list = builder.existing(
                         roots
                             .first()
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?;
-                    for byte in bytes.iter().rev().copied() {
-                        let byte = builder.small(i64::from(byte))?;
-                        list = builder.cons(byte, list)?;
-                    }
+                    let list = prepend_reverse_byte_slice(builder, bytes, list)?;
                     builder.select_result(list)
                 })?;
                 Self::yielded(plan, count as u32)
@@ -3410,13 +3417,8 @@ impl SelectedDeferredSocketSctpBuilder {
             let port = builder.small(i64::from(from.port()))?;
             let body = builder.tuple(&[ancillary, payload])?;
             let message = builder.tuple(&[tag, socket, address, port, body])?;
-            let messages = if emit_passive {
-                let passive_tag = selected_socket_atom(builder, "sctp_passive")?;
-                let passive = builder.tuple(&[passive_tag, socket])?;
-                builder.tuple(&[message, passive])?
-            } else {
-                builder.tuple(&[message])?
-            };
+            let messages =
+                wrap_with_optional_passive(builder, socket, message, "sctp_passive", emit_passive)?;
             builder.select_result(messages)
         })?;
         Self::complete(
@@ -3527,9 +3529,7 @@ pub struct SelectedDeferredSocketFramedBuilder {
     socket: SocketIdentity,
     kind: SocketKind,
     emit_passive: bool,
-    next_prefix: usize,
-    started: bool,
-    current: ExecutionWord,
+    slice: SingleRootSliceState,
 }
 
 impl SelectedDeferredSocketFramedBuilder {
@@ -3566,22 +3566,18 @@ impl SelectedDeferredSocketFramedBuilder {
             socket: delivery.socket.clone(),
             kind: delivery.kind,
             emit_passive: delivery.emit_passive,
-            next_prefix,
-            started: false,
-            current: dreamvm_term::execution_word_proof().nil(),
+            slice: SingleRootSliceState::new(next_prefix),
         })
     }
 
     fn prepare_slice(&self) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        let count = self.next_prefix.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
-        let start = self.next_prefix - count;
-        let complete = start == 0;
-        let prefix = &self.data[start..self.next_prefix];
-        let tail = if !self.started && (self.header as usize) <= self.data.len() {
+        let step = self.slice.step();
+        let prefix = &self.data[step.start..self.slice.remaining];
+        let tail = if !self.slice.started && (self.header as usize) <= self.data.len() {
             let tail_start = if self.header == 0 {
                 0
             } else {
-                self.next_prefix
+                self.slice.remaining
             };
             let mut tail = Vec::new();
             tail.try_reserve_exact(self.data.len() - tail_start)
@@ -3591,12 +3587,12 @@ impl SelectedDeferredSocketFramedBuilder {
         } else {
             None
         };
-        let started = self.started;
+        let started = self.slice.started;
         let socket = &self.socket;
         let kind = self.kind;
         let emit_passive = self.emit_passive;
         let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
-            let mut payload = if started {
+            let payload = if started {
                 builder.existing(
                     roots
                         .get(0)
@@ -3607,75 +3603,29 @@ impl SelectedDeferredSocketFramedBuilder {
             } else {
                 builder.nil()?
             };
-            for byte in prefix.iter().rev().copied() {
-                let byte = builder.small(i64::from(byte))?;
-                payload = builder.cons(byte, payload)?;
-            }
-            if !complete {
+            let payload = prepend_reverse_byte_slice(builder, prefix, payload)?;
+            if !step.complete {
                 return builder.select_result(payload);
             }
             let data_tag = erly_symbols::Atom::from_utf8(kind.data_tag().as_bytes())
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = socket.clone().build(builder)?;
-            let data = builder.tuple(&[data_tag, socket, payload])?;
-            let messages = if emit_passive {
-                let passive_tag = erly_symbols::Atom::from_utf8(kind.passive_tag().as_bytes())
-                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let passive_tag = builder.atom(passive_tag)?;
-                let passive = builder.tuple(&[passive_tag, socket])?;
-                builder.tuple(&[data, passive])?
-            } else {
-                builder.tuple(&[data])?
-            };
+            let socket_term = socket.clone().build(builder)?;
+            let data = builder.tuple(&[data_tag, socket_term, payload])?;
+            let messages = wrap_with_optional_passive(
+                builder,
+                socket_term,
+                data,
+                kind.passive_tag(),
+                emit_passive,
+            )?;
             builder.select_result(messages)
         })?;
-        let mut local_roots = Vec::new();
-        local_roots
-            .try_reserve_exact(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        local_roots.push(0);
-        Ok(PreparedDeferredMessageBuild::new(
-            plan,
-            local_roots.into_boxed_slice(),
-            count as u32,
-            if complete {
-                DeferredMessageBuildDisposition::Complete {
-                    message_count: 1 + usize::from(emit_passive),
-                }
-            } else {
-                DeferredMessageBuildDisposition::Yielded
-            },
-        ))
+        deferred_socket_slice_disposition(1, plan, step.count as u32, step.complete, emit_passive)
     }
 }
 
-impl DeferredMessageBuilder for SelectedDeferredSocketFramedBuilder {
-    fn prepare_selected(
-        &self,
-    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        self.prepare_slice()
-    }
-
-    fn selected_partial_root_mut(&mut self) -> Option<&mut ExecutionWord> {
-        Some(&mut self.current)
-    }
-
-    fn commit_selected_yield(&mut self) {
-        self.next_prefix = self
-            .next_prefix
-            .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
-        self.started = true;
-    }
-
-    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        Box::new(std::iter::once(&mut self.current))
-    }
-
-    fn term_root_count(&self) -> usize {
-        1
-    }
-}
+impl_single_root_deferred_socket_builder!(SelectedDeferredSocketFramedBuilder);
 
 /// Selected bounded builder for one active `{mode, list}` socket delivery.
 ///
@@ -3689,8 +3639,7 @@ pub struct SelectedDeferredSocketListBuilder {
     socket: SocketIdentity,
     kind: SocketKind,
     emit_passive: bool,
-    next_byte: usize,
-    current: ExecutionWord,
+    slice: SingleRootSliceState,
 }
 
 impl SelectedDeferredSocketListBuilder {
@@ -3713,97 +3662,49 @@ impl SelectedDeferredSocketListBuilder {
         data.try_reserve_exact(source.len()).map_err(|_| ())?;
         data.extend_from_slice(source);
         Ok(Self {
-            next_byte: data.len(),
+            slice: SingleRootSliceState::new(data.len()),
             data,
             socket: delivery.socket.clone(),
             kind: delivery.kind,
             emit_passive: delivery.emit_passive,
-            current: dreamvm_term::execution_word_proof().nil(),
         })
     }
 
     fn prepare_slice(&self) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        let count = self.next_byte.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
-        let start = self.next_byte - count;
-        let complete = start == 0;
-        let bytes = &self.data[start..self.next_byte];
+        let step = self.slice.step();
+        let bytes = &self.data[step.start..self.slice.remaining];
         let socket = &self.socket;
         let kind = self.kind;
         let emit_passive = self.emit_passive;
         let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
-            let mut list = builder.existing(
+            let list = builder.existing(
                 roots
                     .get(0)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
-            for byte in bytes.iter().rev().copied() {
-                let byte = builder.small(i64::from(byte))?;
-                list = builder.cons(byte, list)?;
-            }
-            if !complete {
+            let list = prepend_reverse_byte_slice(builder, bytes, list)?;
+            if !step.complete {
                 return builder.select_result(list);
             }
             let data_tag = erly_symbols::Atom::from_utf8(kind.data_tag().as_bytes())
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = socket.clone().build(builder)?;
-            let data = builder.tuple(&[data_tag, socket, list])?;
-            let messages = if emit_passive {
-                let passive_tag = erly_symbols::Atom::from_utf8(kind.passive_tag().as_bytes())
-                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let passive_tag = builder.atom(passive_tag)?;
-                let passive = builder.tuple(&[passive_tag, socket])?;
-                builder.tuple(&[data, passive])?
-            } else {
-                builder.tuple(&[data])?
-            };
+            let socket_term = socket.clone().build(builder)?;
+            let data = builder.tuple(&[data_tag, socket_term, list])?;
+            let messages = wrap_with_optional_passive(
+                builder,
+                socket_term,
+                data,
+                kind.passive_tag(),
+                emit_passive,
+            )?;
             builder.select_result(messages)
         })?;
-        let mut local_roots = Vec::new();
-        local_roots
-            .try_reserve_exact(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        local_roots.push(0);
-        Ok(PreparedDeferredMessageBuild::new(
-            plan,
-            local_roots.into_boxed_slice(),
-            count as u32,
-            if complete {
-                DeferredMessageBuildDisposition::Complete {
-                    message_count: 1 + usize::from(emit_passive),
-                }
-            } else {
-                DeferredMessageBuildDisposition::Yielded
-            },
-        ))
+        deferred_socket_slice_disposition(1, plan, step.count as u32, step.complete, emit_passive)
     }
 }
 
-impl DeferredMessageBuilder for SelectedDeferredSocketListBuilder {
-    fn prepare_selected(
-        &self,
-    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        self.prepare_slice()
-    }
-
-    fn selected_partial_root_mut(&mut self) -> Option<&mut ExecutionWord> {
-        Some(&mut self.current)
-    }
-
-    fn commit_selected_yield(&mut self) {
-        self.next_byte = self
-            .next_byte
-            .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
-    }
-
-    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        Box::new(std::iter::once(&mut self.current))
-    }
-
-    fn term_root_count(&self) -> usize {
-        1
-    }
-}
+impl_single_root_deferred_socket_builder!(SelectedDeferredSocketListBuilder);
 
 #[cfg(test)]
 mod tests {
