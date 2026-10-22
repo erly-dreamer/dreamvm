@@ -45,8 +45,12 @@ emits the next actual send attempt. Accepted writes are never replayed.
 A canonical heavy BIF invoked by an authored external tail call retains its
 wrapper Return receipt separately from body work. Its original process-call
 metadata qualifies that debit after successful result publication. Running
-self introspection uses the original call; asynchronous admission attaches the
-receipt only to its genuine future's recipe. Refusal retains that recipe's
+self introspection uses the original call. Canonical foreign process-info
+redirects to the real OTP receive helper and carries the original wrapper's
+successful Return on the exact cold frame attachment; the helper pays its own
+entry, receive and Return. Real trace metadata shares that attachment without
+fabricating a trace mark or growing ordinary frames. Other asynchronous
+admission attaches the receipt only to its genuine future's recipe. Refusal retains that recipe's
 unspent receipt, and a synthetic close cannot inherit it after cancellation.
 Non-tail and inline calls, synthetic native entries and custom providers
 acquire no wrapper debit. A pending tail-return flag alone carries control
@@ -2406,15 +2410,22 @@ it does not complete the querying future directly. Draining that reply from
 the caller's own ingress completes the future and publishes only the pending
 trap nomination, so unrelated wakes cannot resume the call.
 
-Selected process introspection follows the same caller-ingress completion law
-with a move-only detached result. The lexical BIF validates the complete key or
-proper key list and records only argument ordinals in its effect. Scheduler
-settlement installs the caller trap before detaching those roles and publishing
-the target request. When that request reaches the target signal fold, the fold
-moves it into pre-reserved pending state and returns a typed service boundary;
-no later instruction or ordinary signal runs first. The target execution
-holder retains the imported request word as an explicit root until a direct
-detached result build commits or exit selects the prepared `undefined` reply.
+Canonical foreign process-info enters the loaded real
+`erts_internal:await_result/1` after its request and required receive marker are
+accepted. The original module, CP and tail wrapper Return remain on the exact
+existing return frame. Successful helper Return authorizes the current BEAM
+save cursor; it does not restore a prior selected seat. The existing receive
+holder distinguishes this permission from an exact selected candidate.
+`RemoveMessage` consumes the actual current lane and seat, and `LoopRecEnd`
+advances it. Ordinary missing and stale selected holders still fail. A fresh
+`LoopRec`, exception or cancellation retires the permission through the same
+holder lifecycle. This matches OTP's save-first reset even when the outer
+receive had skipped messages before the query.
+
+Other selected introspection purposes retain native caller-ingress completion
+with a move-only detached result. The target fold moves their request into
+preadmitted pending state and services that request before later target code
+or ordinary signals can overtake it.
 
 `NativeOutcome::AwaitMailbox` follows the same rule. The watched references,
 deadline, current module, and resume offset travel together until a matching

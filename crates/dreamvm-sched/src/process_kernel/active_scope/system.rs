@@ -251,8 +251,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             pins,
         )?;
         let request = self.process_mut().rare_mut().pending_introspect.remove(0);
+        let keep_source = request.reply.is_process_info_message();
         let completion = SelectedIntrospectCompletion::from_result(request, detached);
-        task.interp.clear_resident_introspect_source();
+        if !keep_source {
+            task.interp.clear_resident_introspect_source();
+        }
         Ok(Some(
             completion
                 .with_display_output(display_output)

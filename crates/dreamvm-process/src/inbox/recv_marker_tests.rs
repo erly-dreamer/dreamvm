@@ -215,3 +215,203 @@ fn recv_marker_preserved_and_adjusted_across_message_flush() {
     assert!(inbox.use_recv_marker(Some([11, 22, 33])));
     assert_eq!(inbox.save_ptr(), 2);
 }
+
+fn publish_required_marker(inbox: &mut Inbox, reference: Ref) {
+    let words = reference.ids().try_into().unwrap();
+    assert!(inbox.reserve_required_recv_marker(words));
+    let entry = StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(
+        Signal::ImplicitReceiveMarker { reference },
+    )));
+    let publication = inbox
+        .prepare_selected_staged_publication(dreamvm_term::execution_word_proof().nil(), entry)
+        .unwrap_or_else(|_| panic!("the rootless marker reserves its actual publication"));
+    let PrevalidatedResidentStagedPublication::Identity(publication) = publication else {
+        panic!("the implicit marker retains one identity signal");
+    };
+    let publication = publication
+        .into_rootless_scheduler_postcommit()
+        .unwrap_or_else(|_| panic!("the identity marker needs no heap roots"));
+    assert!(
+        !inbox
+            .prepare_scheduler_resident_inbox_postcommit(publication)
+            .publish()
+    );
+}
+
+fn apply_next_required_marker(inbox: &mut Inbox) {
+    let Some(Signal::ImplicitReceiveMarker { reference }) = inbox.next_signal(false) else {
+        panic!("the original FIFO marker folds first");
+    };
+    assert!(inbox.apply_required_recv_marker(reference.ids().try_into().unwrap()));
+}
+
+fn current_word(inbox: &Inbox) -> ExecutionWord {
+    let candidate = inbox.current_beam_receive_candidate().unwrap().unwrap();
+    inbox
+        .with_resident_receive_candidate_words(&candidate, |word, _| word)
+        .unwrap()
+}
+
+#[test]
+fn required_recv_markers_reserve_empty_and_refuse_protected_capacity() {
+    let mut inbox = Inbox::new();
+    for value in 0..RECV_MARKER_BLOCK_SIZE {
+        assert!(inbox.reserve_required_recv_marker([value as u32, 0, 0]));
+    }
+    assert!(!inbox.reserve_required_recv_marker([99, 0, 0]));
+    inbox.push_test_message(dreamvm_term::execution_word_proof().nil());
+    assert_eq!(
+        inbox.reserve_recv_marker(),
+        None,
+        "compiler reuse cannot evict a required query binding"
+    );
+    for value in 0..RECV_MARKER_BLOCK_SIZE {
+        assert!(inbox.recv_markers.as_ref().unwrap().slots.iter().any(|slot| {
+            matches!(slot.state, RecvMarkerState::RequiredPending { ref_words } if ref_words == [value as u32, 0, 0])
+        }));
+    }
+    inbox.clear_recv_marker(Some([0, 0, 0]), None);
+    assert!(inbox.reserve_recv_marker().is_some());
+}
+
+#[test]
+fn required_recv_marker_leaves_later_alias_at_exact_boundary_visible() {
+    let proof = dreamvm_term::execution_word_proof();
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let mut inbox = Inbox::new();
+    inbox.push_test_message(proof.small(10).unwrap());
+    publish_required_marker(&mut inbox, domain.mint_ref([11, 0, 0]).unwrap());
+    let alias_value = proof.small(20).unwrap();
+    inbox.push_signal(Signal::AliasMsg {
+        alias: domain.mint_ref([12, 0, 0]).unwrap(),
+        from: dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+        msg: crate::signal_queue::ResidentSignalRoot::unpublished(alias_value),
+        token: ResidentInboxMsgToken::Undefined,
+        priority: false,
+    });
+    inbox.push_test_message(proof.small(30).unwrap());
+    apply_next_required_marker(&mut inbox);
+    assert_eq!(
+        inbox.save_ptr(),
+        1,
+        "the marker's own seat is removed exactly once"
+    );
+    let generation = core::num::NonZeroU64::new(1).unwrap();
+    assert!(matches!(
+        inbox.install_resident_signal_fold_placeholder(false, generation),
+        Some(Signal::AliasMsg { .. })
+    ));
+    let reservation = inbox
+        .reserve_resident_signal_fold_publication(generation, false, 1, None)
+        .unwrap();
+    inbox.publish_resident_signal_fold(reservation, alias_value, ResidentInboxMsgToken::Undefined);
+    assert_eq!(
+        current_word(&inbox),
+        alias_value,
+        "the later alias is visible at the recorded boundary"
+    );
+    let candidate = inbox.current_beam_receive_candidate().unwrap().unwrap();
+    inbox
+        .advance_resident_receive_candidate(&candidate)
+        .unwrap();
+    assert_eq!(
+        current_word(&inbox),
+        proof.small(30).unwrap(),
+        "the later reply retains its original order"
+    );
+    assert_eq!(inbox.signal_len(), 0);
+    assert_eq!(inbox.message_len(), 3);
+}
+
+#[test]
+fn required_recv_marker_preserves_priority_alias_suffix_and_save_first_terminal() {
+    let proof = dreamvm_term::execution_word_proof();
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let mut inbox = Inbox::new();
+    inbox.push_test_message(proof.small(20).unwrap());
+    let alias = |value, priority| Signal::AliasMsg {
+        alias: domain.mint_ref([value as u32, 0, 0]).unwrap(),
+        from: dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+        msg: crate::signal_queue::ResidentSignalRoot::unpublished(proof.small(value).unwrap()),
+        token: ResidentInboxMsgToken::Undefined,
+        priority,
+    };
+    inbox.push_signal(alias(10, true));
+    publish_required_marker(&mut inbox, domain.mint_ref([21, 0, 0]).unwrap());
+    inbox.push_signal(alias(30, true));
+    inbox.push_test_message(proof.small(40).unwrap());
+    let first = core::num::NonZeroU64::new(1).unwrap();
+    assert!(matches!(
+        inbox.install_resident_signal_fold_placeholder(false, first),
+        Some(Signal::AliasMsg { priority: true, .. })
+    ));
+    let reservation = inbox
+        .reserve_resident_signal_fold_publication(first, true, 1, None)
+        .unwrap();
+    inbox.publish_resident_signal_fold(
+        reservation,
+        proof.small(10).unwrap(),
+        ResidentInboxMsgToken::Undefined,
+    );
+    apply_next_required_marker(&mut inbox);
+    let later = core::num::NonZeroU64::new(2).unwrap();
+    assert!(matches!(
+        inbox.install_resident_signal_fold_placeholder(false, later),
+        Some(Signal::AliasMsg { priority: true, .. })
+    ));
+    let reservation = inbox
+        .reserve_resident_signal_fold_publication(later, true, 1, None)
+        .unwrap();
+    inbox.publish_resident_signal_fold(
+        reservation,
+        proof.small(30).unwrap(),
+        ResidentInboxMsgToken::Undefined,
+    );
+    // The helper may rescan an unmatched priority prefix. Neither that prefix
+    // nor the newly materialized suffix may disappear behind its save cursor.
+    for value in [10, 30] {
+        assert_eq!(current_word(&inbox), proof.small(value).unwrap());
+        let candidate = inbox.current_beam_receive_candidate().unwrap().unwrap();
+        inbox
+            .advance_resident_receive_candidate(&candidate)
+            .unwrap();
+    }
+    assert_eq!(current_word(&inbox), proof.small(40).unwrap());
+    let reply = inbox.current_beam_receive_candidate().unwrap().unwrap();
+    let _ = inbox.commit_resident_receive_candidate(reply);
+    assert_eq!(
+        current_word(&inbox),
+        proof.small(10).unwrap(),
+        "successful reply removal resets to the actual preferred lane"
+    );
+    assert_eq!(inbox.message_len(), 3);
+    assert_eq!(inbox.signal_len(), 0);
+}
+
+#[test]
+fn canceled_required_recv_marker_is_cursor_inert() {
+    let proof = dreamvm_term::execution_word_proof();
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let mut inbox = Inbox::new();
+    inbox.push_test_message(proof.small(10).unwrap());
+    let reference = domain.mint_ref([31, 0, 0]).unwrap();
+    publish_required_marker(&mut inbox, reference.clone());
+    inbox.push_test_message(proof.small(20).unwrap());
+    inbox.clear_recv_marker(Some(reference.ids().try_into().unwrap()), None);
+    let candidate = inbox.current_beam_receive_candidate().unwrap().unwrap();
+    inbox
+        .advance_resident_receive_candidate(&candidate)
+        .unwrap();
+    assert!(matches!(
+        inbox.next_signal(false),
+        Some(Signal::ImplicitReceiveMarker { .. })
+    ));
+    let save = inbox.save_ptr();
+    assert!(!inbox.apply_required_recv_marker(reference.ids().try_into().unwrap()));
+    assert_eq!(
+        inbox.save_ptr(),
+        save,
+        "cleared admission cannot reset the current cursor"
+    );
+    assert_eq!(current_word(&inbox), proof.small(20).unwrap());
+}

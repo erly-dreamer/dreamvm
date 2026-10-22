@@ -1226,18 +1226,22 @@ list. Keys are validated before target lookup. A genuinely remote PID raises
 `undefined`. The scalar locality query forwards to the sole resident identity
 helper, keeping node identity separate from current PID creation.
 
-The effect retains argument ordinals until the scheduler installs the caller's
-trap, then detaches any arbitrary dictionary key or key-list role under the
-same running inventory and publishes the ordered target request. Target
-service constructs one detached result directly from saved process and
-execution state. Canonical self-inspection keeps the original retained call
-and builds its result from that same snapshot and plan preparation under the
-running owner, without a request/reply round trip or fresh reduction grant.
-Self queries add no generic external-signal fold, preserve an active receive
-candidate, and never consume or advance its unread message. The existing
-producer postlude loses a pending self-drain obligation across same-slot
-reentry while a candidate is held; that separate signal-service edge remains
-unqualified and requires an existing-owner correction.
+The canonical synchronous effect retains argument ordinals until caller
+settlement. Self-inspection builds its result from the shared snapshot and plan
+under the running owner, without a request/reply round trip or fresh reduction
+grant. Required self-signal service retains its exact obligation across
+reentry and preserves the original selected receive message.
+
+Foreign requests detach arbitrary dictionary keys or key lists under the
+original running inventory. The caller reserves the real
+`erts_internal:await_result/1` continuation and a required receive marker
+before publishing its ordered target request. A successful target replies with
+an ordinary `{Ref, Value}` message. The real helper owns selective receive,
+fetch and Return work; no fused process-info future or fixed receipt emulates
+that receive. An absent target returns `undefined` directly. Keys with OTP's
+forced-signal flag reset the caller's save pointer on rejected admission;
+other missing-target lookups retain their prior cursor.
+
 List requests preserve order and duplicates
 and always wrap absent registered names. The default `/1` key list omits an
 absent registered name. The owning-Term callback, interpreter self/cross
@@ -1267,7 +1271,8 @@ excludes the query's own item charge. Snapshot, plan and result installation
 reuse the existing root inventory and direct process-BIF return/retirement
 conventions.
 
-Foreign transport retains a value-only reply with no caller item debit.
+Foreign transport retains a value-only ordinary reply with no caller item
+debit. Its real helper accounts for the caller's implicit receive.
 OTP's forced-signal path bypasses the caller's `BUMP_REDS`. Instead
 `erl_proc_sig_queue.c::handle_process_info` bills the target's signal service
 from the observed work and sends only the value. Its fast-lock path can

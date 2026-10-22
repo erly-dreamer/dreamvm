@@ -12452,7 +12452,20 @@ impl Scheduler {
                     Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Retry) => {
                         self.nominate_selected_resident_service(&pid, 0);
                     }
-                    Err(_) => unreachable!("off-lease result promotion only refuses storage"),
+                    Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Fatal) => {
+                        self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
+                    }
+                    Err(
+                        crate::process_kernel::SelectedIntrospectTargetBuildFailure::Contained(
+                            incident,
+                        ),
+                    ) => {
+                        self.terminate_process_immediately_with_incident(
+                            &pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                    }
                 }
             }
 

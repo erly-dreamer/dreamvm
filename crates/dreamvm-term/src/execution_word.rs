@@ -1763,3 +1763,9 @@ fn canonical_empty_tuple_encoding_reserves_only_exact_special_two() {
         Err(ExecutionWordError::InternalNonValueEscaped)
     );
 }
+
+#[cfg(any(test, feature = "test-observability"))]
+#[doc(hidden)]
+pub use fragment_lifecycle::{
+    arm_shared_root_publication_fault_after, shared_root_publication_fault_is_armed,
+};

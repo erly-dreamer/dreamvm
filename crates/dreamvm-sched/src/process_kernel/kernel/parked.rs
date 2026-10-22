@@ -19,8 +19,20 @@ impl ProcessKernel {
         completion: SelectedIntrospectCompletion,
     ) -> Result<SelectedIntrospectCompletion, SelectedIntrospectTargetBuildFailure> {
         match completion.promote() {
-            Ok(completion) => Ok(completion),
-            Err(request) => {
+            Ok(completion) => {
+                if completion.has_process_info_message() {
+                    self.with_beam_task_mut(pid, |task| {
+                        task.interp.clear_resident_introspect_source()
+                    });
+                    self.with_resident_mut(pid, |process| {
+                        process.clear_selected_taskless_introspect_source()
+                    });
+                }
+                Ok(completion)
+            }
+            Err((request, rejection, retirement_incident)) => {
+                // The same source stays installed across Storage refusal, so
+                // retry cannot import it again or collect the observed heap.
                 self.with_resident_mut(pid, |process| {
                     let pending = &mut process.rare_mut().pending_introspect;
                     assert!(
@@ -30,7 +42,29 @@ impl ProcessKernel {
                     pending.insert(0, request);
                 })
                 .expect("a served target remains resident until its off-lease terminal");
-                Err(SelectedIntrospectTargetBuildFailure::Retry)
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "introspect-reply",
+                        );
+                    }))
+                {
+                    return Err(SelectedIntrospectTargetBuildFailure::Contained(incident));
+                }
+                match rejection {
+                    dreamvm_term::OwnedTermPublicationRejection::Roots(
+                        dreamvm_term::SharedRootPublicationRejection::Storage
+                        | dreamvm_term::SharedRootPublicationRejection::FaultInjected,
+                    ) => Err(SelectedIntrospectTargetBuildFailure::Retry),
+                    dreamvm_term::OwnedTermPublicationRejection::Roots(
+                        dreamvm_term::SharedRootPublicationRejection::AccountingOverflow
+                        | dreamvm_term::SharedRootPublicationRejection::InvalidRoot,
+                    )
+                    | dreamvm_term::OwnedTermPublicationRejection::Share(_) => {
+                        Err(SelectedIntrospectTargetBuildFailure::Fatal)
+                    }
+                }
             }
         }
     }
@@ -2137,8 +2171,11 @@ impl ProcessKernel {
                         &mut heap_scope, term_lease, atom_table, build_plan, pins,
                     )?;
                     let request = process.rare_mut().pending_introspect.remove(0);
+                    let keep_source = request.reply.is_process_info_message();
                     let completion = SelectedIntrospectCompletion::from_result(request, detached);
-                    process.clear_selected_taskless_introspect_source();
+                    if !keep_source {
+                        process.clear_selected_taskless_introspect_source();
+                    }
                     Ok(Some(completion.with_retirement_incident(retirement_incident)))
                 },
             );
@@ -2431,8 +2468,11 @@ impl ProcessKernel {
                         .rare_mut()
                         .pending_introspect
                         .remove(0);
+                    let keep_source = request.reply.is_process_info_message();
                     let completion = SelectedIntrospectCompletion::from_result(request, detached);
-                    task.interp.clear_resident_introspect_source();
+                    if !keep_source {
+                        task.interp.clear_resident_introspect_source();
+                    }
                     Ok(Some(completion.with_display_output(display_output).with_retirement_incident(retirement_incident)))
                 },
             )

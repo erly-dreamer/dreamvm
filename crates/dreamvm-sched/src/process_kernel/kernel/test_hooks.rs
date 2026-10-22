@@ -316,6 +316,18 @@ impl ProcessKernel {
             .unwrap_or(false)
     }
 
+    /// Observe the original imported request holder without projecting its word.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_has_resident_introspect_source(&self, pid: &DreamPid) -> bool {
+        self.with_beam_task(pid, |task| task.interp.has_resident_introspect_source())
+            .unwrap_or_else(|| {
+                self.with_resident(pid, |process| {
+                    process.has_selected_taskless_introspect_source()
+                })
+                .unwrap_or(false)
+            })
+    }
+
     /// Observe only whether one BEAM task retains a resident yielding BIF.
     #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_has_resident_yielding_bif(&self, pid: &DreamPid) -> bool {

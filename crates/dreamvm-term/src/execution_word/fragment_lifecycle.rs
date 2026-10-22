@@ -38,21 +38,58 @@ use test_support::{
     arm_magic_owner_box_reserve_fault, arm_manifest_join_storage_fault,
     arm_owned_term_cohort_storage_fault, arm_post_join_lifecycle_fault,
     arm_resource_owner_box_capacity_fault, arm_resource_owner_box_reserve_fault,
-    inject_post_join_lifecycle_fault, inject_shared_root_publication_fault,
-    record_heap_copy_admission_rejection, record_heap_copy_clock_rejection,
+    inject_post_join_lifecycle_fault, record_heap_copy_admission_rejection,
+    record_heap_copy_clock_rejection,
 };
 #[cfg(test)]
 pub(in crate::execution_word) use test_support::{
     FragmentMagicSourceRejection, arm_fragment_heap_copy_admission_panic_for_test,
     arm_fragment_heap_copy_rejection_panic_for_test, arm_fragment_heap_copy_retire_panic_for_test,
-    arm_fragment_heap_copy_transfer_panic_for_test, arm_shared_root_publication_fault_after,
+    arm_fragment_heap_copy_transfer_panic_for_test,
 };
 
 use super::structural_fragment::FragmentBox;
 use core::marker::PhantomData;
 use dreamvm_alloc::capture_allocator;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-observability"))]
 use std::cell::Cell;
+#[cfg(any(test, feature = "test-observability"))]
+std::thread_local! {
+    static SHARED_ROOT_PUBLICATION_FAULT_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-observability"))]
+/// Arm the existing per-thread root-publication refusal after this many roots.
+/// This hidden seam exercises the actual consuming Fragment publication path.
+#[doc(hidden)]
+pub fn arm_shared_root_publication_fault_after(published: usize) {
+    SHARED_ROOT_PUBLICATION_FAULT_AFTER.with(|armed| {
+        assert!(
+            armed.replace(Some(published)).is_none(),
+            "shared-root publication fault already armed"
+        );
+    });
+}
+
+#[cfg(any(test, feature = "test-observability"))]
+/// Whether this test thread has not yet reached its armed publication refusal.
+#[doc(hidden)]
+pub fn shared_root_publication_fault_is_armed() -> bool {
+    SHARED_ROOT_PUBLICATION_FAULT_AFTER.with(|armed| armed.get().is_some())
+}
+
+#[cfg(any(test, feature = "test-observability"))]
+fn inject_shared_root_publication_fault(published: usize) -> bool {
+    SHARED_ROOT_PUBLICATION_FAULT_AFTER.with(|armed| {
+        if armed.get() == Some(published) {
+            armed.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::rc::Rc;
@@ -5404,7 +5441,7 @@ impl SharedImmutableFragment {
                 fragment: self.clone(),
                 root,
             });
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-observability"))]
             if inject_shared_root_publication_fault(roots.len()) {
                 return Err(SharedRootPublicationRejection::FaultInjected);
             }

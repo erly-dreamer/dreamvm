@@ -3219,8 +3219,16 @@ is:
   internal check stops signal folding immediately; a later public GC remains
   in the untouched suffix, while an earlier accepted GC completes before the
   internal check.
+- Canonical foreign process-info uses a real preloaded OTP receive helper and
+  ordinary reference-correlated replies. Bare BEAM runtimes admit the complete
+  pinned `erts_internal` through the existing support-module activation. The
+  trusted CLI ERTS cohort retains that current executable only when its MD5
+  matches; ordinary user replacement retains preloaded/sticky validation.
 - Successful selected process introspection removes its request only after one
-  detached result and prepared caller reply are complete. The target lease and
+  detached result and prepared caller reply are complete. Canonical ordinary
+  replies retain that exact request and its installed source through off-lease
+  Fragment promotion. Root-capability Storage refusal restores the original
+  first pending seat, without source reimport, GC or later target mutation. The target lease and
   producer lock are restored before the common terminal retires the request
   source and attempts that reply. It retains the chronological first hostile
   destructor or publication incident, still attempts the later operation, and
@@ -3287,8 +3295,8 @@ is:
   Waiting, trap-waiting, hibernated, and suspended targets are serviced under
   owner-local system authority without dispatching BEAM code, and the saved
   pre-service status supplies OTP's request-for-other status correction. A
-  lexical self request carries a rootless `running` override through the same
-  request and caller-ingress completion path.
+  canonical self query instead settles through its original running call.
+  Other introspection purposes retain their existing native reply consumers.
 - `accept_system_task` arms the resident-local self-system-task one-shot so an
   in-slot target yields to its serve boundary. The parked serve consumes that
   one-shot itself; leaking it would force a spurious yield on the next

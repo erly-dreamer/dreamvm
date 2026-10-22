@@ -680,14 +680,6 @@ impl<'a> ResidentOps<'a> {
         self.write_current_process(|process| process.and_then(|p| p.inbox.reserve_recv_marker()))
     }
 
-    /// Reserve the exact Ref for a required implicit query receive.
-    #[doc(hidden)]
-    pub fn reserve_exact_current_required_recv_marker(&mut self, ref_words: [u32; 3]) -> bool {
-        self.write_current_process(|process| {
-            process.is_some_and(|process| process.inbox.reserve_required_recv_marker(ref_words))
-        })
-    }
-
     /// Bind a reserved receive marker token to reference words on the current process.
     pub fn bind_exact_current_recv_marker(&mut self, token: i64, ref_words: Option<[u32; 3]>) {
         self.write_current_process(|process| {

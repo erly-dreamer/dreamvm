@@ -4707,7 +4707,6 @@ fn selected_trace_info_query<'call>(
         let wait = match process.select_introspection(
             pid.clone(),
             dreamvm_process::SelectedIntrospectRequest::TraceInfo { session },
-            0,
         ) {
             Ok(wait) => wait,
             Err(()) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),

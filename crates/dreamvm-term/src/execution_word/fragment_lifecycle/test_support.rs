@@ -5,7 +5,6 @@ use super::*;
 #[cfg(test)]
 std::thread_local! {
     pub(super) static POST_JOIN_LIFECYCLE_FAULT: Cell<bool> = const { Cell::new(false) };
-    pub(super) static SHARED_ROOT_PUBLICATION_FAULT_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
     pub(super) static MANIFEST_JOIN_STORAGE_FAULT: Cell<bool> = const { Cell::new(false) };
     pub(super) static RESOURCE_OWNER_BOX_RESERVE_FAULT: Cell<bool> = const { Cell::new(false) };
     pub(super) static RESOURCE_OWNER_BOX_CAPACITY_FAULT: Cell<bool> = const { Cell::new(false) };
@@ -126,28 +125,6 @@ pub(super) fn inject_post_join_lifecycle_fault() {
     if POST_JOIN_LIFECYCLE_FAULT.with(|armed| armed.replace(false)) {
         panic!("deterministic post-join lifecycle fault");
     }
-}
-
-#[cfg(test)]
-pub(in crate::execution_word) fn arm_shared_root_publication_fault_after(published: usize) {
-    SHARED_ROOT_PUBLICATION_FAULT_AFTER.with(|armed| {
-        assert!(
-            armed.replace(Some(published)).is_none(),
-            "shared-root publication fault already armed"
-        );
-    });
-}
-
-#[cfg(test)]
-pub(super) fn inject_shared_root_publication_fault(published: usize) -> bool {
-    SHARED_ROOT_PUBLICATION_FAULT_AFTER.with(|armed| {
-        if armed.get() == Some(published) {
-            armed.set(None);
-            true
-        } else {
-            false
-        }
-    })
 }
 
 #[cfg(test)]

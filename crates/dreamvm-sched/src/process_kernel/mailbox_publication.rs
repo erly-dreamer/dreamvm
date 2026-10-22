@@ -533,7 +533,20 @@ impl SelectedIntrospectCompletion {
     // Promotion preserves the Fragment backing. Its root-capability allocation
     // and any failure retirement run only after all target loans are restored.
     // The original request remains available until that allocation succeeds.
-    pub(crate) fn promote(self) -> Result<Self, dreamvm_process::PendingIntrospect> {
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact request and original retirement receipt without allocating"
+    )]
+    pub(crate) fn promote(
+        self,
+    ) -> Result<
+        Self,
+        (
+            dreamvm_process::PendingIntrospect,
+            dreamvm_term::OwnedTermPublicationRejection,
+            bool,
+        ),
+    > {
         let Self {
             body,
             display_output,
@@ -549,7 +562,7 @@ impl SelectedIntrospectCompletion {
             } => {
                 let result = match result.into_owned() {
                     Ok(result) => result,
-                    Err(_) => return Err(request),
+                    Err(rejection) => return Err((request, rejection, retirement_incident)),
                 };
                 request.reply.select_process_info_message(result);
                 let (reply, source) = request.into_selected_reply();
@@ -561,6 +574,10 @@ impl SelectedIntrospectCompletion {
             display_output,
             retirement_incident,
         })
+    }
+
+    pub(crate) fn has_process_info_message(&self) -> bool {
+        matches!(&self.body, SelectedIntrospectCompletionBody::Ready { reply, .. } if reply.is_process_info_message())
     }
 
     pub(crate) fn with_retirement_incident(mut self, incident: bool) -> Self {

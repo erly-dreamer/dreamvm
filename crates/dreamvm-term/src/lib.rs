@@ -254,3 +254,9 @@ pub use vm_identity::{
     VmNodeConnectedEntrySnapshot, VmNodeConnectionEpoch, VmNodeConnectionLease,
     VmNodeEntrySnapshot, VmNodePendingConnect, VmNodeVisibility, VmWireIdentity,
 };
+
+#[cfg(any(test, feature = "test-observability"))]
+#[doc(hidden)]
+pub use execution_word::{
+    arm_shared_root_publication_fault_after, shared_root_publication_fault_is_armed,
+};

@@ -37,6 +37,14 @@ current state within the current reduction budget. Both `process_info/1` and
 work. Repeated atom keys in a list share one item charge; repeated dictionary
 lookups each perform their own work.
 
+A foreign query may wait for its target through an ordinary reference reply.
+Its caller executes the actual selective receive helper, including its normal
+fetch, entry and Return work. Existing mailbox messages remain unread. As in
+OTP, an implicit query receive resets the BEAM save pointer when it consumes
+the reply; hand-written bytecode that resumes an outer receive uses that
+current cursor. Target signal-service accounting remains a separate runtime
+boundary; caller receive accounting does not establish target billing parity.
+
 `reductions` includes BEAM call entry and completed body work. Dictionary
 operations add no fixed body surcharge. Their entry follows the actual call
 route: an ordinary direct light BIF pays its entry, while a heavy BIF or an

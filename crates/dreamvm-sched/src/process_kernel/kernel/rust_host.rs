@@ -2646,8 +2646,11 @@ impl ProcessKernel {
                         &mut heap_scope, term_lease, atom_table, build_plan, pins,
                     )?;
                     let request = process.rare_mut().pending_introspect.remove(0);
+                    let keep_source = request.reply.is_process_info_message();
                     let completion = SelectedIntrospectCompletion::from_result(request, detached);
-                    process.clear_selected_taskless_introspect_source();
+                    if !keep_source {
+                        process.clear_selected_taskless_introspect_source();
+                    }
                     Ok(Some(completion.with_retirement_incident(retirement_incident)))
                 },
             );

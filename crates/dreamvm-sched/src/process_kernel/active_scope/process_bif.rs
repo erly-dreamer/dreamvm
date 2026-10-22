@@ -3725,7 +3725,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 requester,
                 observe_self_as_running,
                 request,
-                item_reductions: _,
                 ack,
             } => {
                 let request_route = self

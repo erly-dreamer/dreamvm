@@ -6422,15 +6422,15 @@ fn bif_process_display_selected<'call>(
                     .expect("a refused display result retains its exception terminal")
             });
     };
-    let wait =
-        match process.select_introspection(target, SelectedIntrospectRequest::ProcessDisplay, 0) {
-            Ok(wait) => wait,
-            Err(()) => {
-                return call
-                    .raise(ExceptionSpec::RustPanic)
-                    .expect("a refused display effect retains its exception terminal");
-            }
-        };
+    let wait = match process.select_introspection(target, SelectedIntrospectRequest::ProcessDisplay)
+    {
+        Ok(wait) => wait,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a refused display effect retains its exception terminal");
+        }
+    };
     dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
         match wait.await {
             dreamvm_resources::ResidentIntrospectResult::Undefined => {

@@ -4102,11 +4102,39 @@ impl Scheduler {
             .memory_accounting
             .context(dreamvm_alloc::AllocationCategory::Code)
             .enter();
+        for (position, module) in modules.iter().enumerate() {
+            if modules[..position]
+                .iter()
+                .any(|earlier| earlier.name == module.name)
+            {
+                return Err(PortableModuleBatchActivationError::DuplicateModule {
+                    module: module.name.clone(),
+                }
+                .into());
+            }
+        }
         let mut portable = Vec::new();
         portable
             .try_reserve_exact(modules.len())
             .map_err(|_| PortableModuleBatchActivationError::Storage)?;
         for mut module in modules {
+            // The core already admits the full pinned helper for bare BEAM
+            // callers. The trusted ERTS boot cohort retains that exact current
+            // executable; an unrelated replacement still uses ordinary code
+            // version and preloaded-module validation below.
+            if module.name.as_str() == "erts_internal" {
+                let server = self
+                    .env
+                    .code_server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if server
+                    .current_module(&module.name)
+                    .is_some_and(|current| current.module().loaded_info().md5 == module.md5)
+                {
+                    continue;
+                }
+            }
             // OTP's make_preload strips the Line chunk from the executable
             // ERTS cohort. Installed ebin files still contain it; preserve the
             // preloaded execution origin rather than their disk line metadata.
@@ -4182,6 +4210,13 @@ impl Scheduler {
 
     /// Activate, commit, and publish the complete embedded support batch.
     fn install_initial_support_modules(&mut self, modules: Vec<Arc<DreamModule>>) {
+        // Bare BEAM runtimes use the same real ERTS helper as CLI boot.
+        self.env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_preloaded(erly_symbols::Atom::known("erts_internal"))
+            .expect("initial ERTS helper registration has no competing activation");
         self.activate_portable_module_batch(modules)
             .unwrap_or_else(|error| panic!("embedded support publication rejected: {error}"));
     }
@@ -5450,6 +5485,13 @@ impl Scheduler {
     #[must_use]
     pub fn test_has_parked_direct_process_bif_trap(&self, pid: &DreamPid) -> bool {
         self.kernel.test_has_parked_direct_process_bif_trap(pid)
+    }
+
+    /// Observe only the original imported introspection request root.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_has_resident_introspect_source(&self, pid: &DreamPid) -> bool {
+        self.kernel.test_has_resident_introspect_source(pid)
     }
 
     /// Observe the root count, remaining reductions, and parked materializer
@@ -11704,6 +11746,42 @@ mod tests {
             .acquire_current_for_dispatch(module_name.atom())
             .expect("direct spawn publishes one callable owner");
         assert!(Arc::ptr_eq(&dispatch, &callable));
+    }
+
+    #[test]
+    fn bare_erts_helper_survives_matching_preloaded_boot_cohort() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new())
+            .expect("the minimal core inventory admits its real helper");
+        let name = scheduler.atom_table().intern("erts_internal").unwrap();
+        let original = scheduler.acquire_current_dispatch_module(&name).unwrap();
+        assert!(scheduler.code_server().is_preloaded(name.atom()));
+        assert!(scheduler.code_server().is_sticky(name.atom()));
+        let bytes = dreamvm_test_fixtures::fixture_bytes("otp/erts_internal");
+        let repr = dreamvm_loader::parse_beam(bytes).unwrap();
+        scheduler
+            .activate_preloaded_module_batch(vec![repr.clone()])
+            .unwrap();
+        let retained = scheduler.acquire_current_dispatch_module(&name).unwrap();
+        assert!(
+            Arc::ptr_eq(&original, &retained),
+            "trusted boot retains the already current executable"
+        );
+        let module =
+            dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        assert!(
+            scheduler
+                .activate_portable_module(Arc::new(module))
+                .is_err(),
+            "ordinary user loading retains preloaded replacement rules"
+        );
+        let retained = scheduler.acquire_current_dispatch_module(&name).unwrap();
+        assert!(Arc::ptr_eq(&original, &retained));
+        assert!(
+            scheduler
+                .activate_preloaded_module_batch(vec![repr.clone(), repr])
+                .is_err(),
+            "matching helper retention cannot hide a duplicate boot member"
+        );
     }
 
     #[test]

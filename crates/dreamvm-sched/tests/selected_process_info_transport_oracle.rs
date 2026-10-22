@@ -4,7 +4,7 @@
 //! the two scheduler homes and controls which owner runs next, but it does not
 //! construct an interpreter program. Target requests, requester traps, and
 //! ordinary suffixes travel through the production BEAM BIF and ingress paths.
-//! The closed and fatal continuation cases each inject one production exit
+//! The trapped and fatal continuation cases each inject one production exit
 //! signal because selected `exit/2` remains outside this cut.
 //!
 //! OTP 29.0.5 authorities:
@@ -689,6 +689,28 @@ impl Scenario {
         target
     }
 
+    fn drive_until_query_waiting(&mut self, requester: &DreamPid) {
+        self.drive_until_status(CALLER_HOME, requester, ProcessStatus::Waiting);
+        assert_eq!(
+            self.schedulers[CALLER_HOME]
+                .test_with_resident(requester, |process| process.pending_trap.is_some()),
+            Some(false),
+            "the real query helper parks in receive without a generic future",
+        );
+        #[cfg(feature = "test-observability")]
+        {
+            assert!(self.schedulers[CALLER_HOME].test_at_receive_boundary(
+                requester,
+                "erts_internal",
+                "await_result",
+                1,
+            ));
+            assert!(
+                !self.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(requester)
+            );
+        }
+    }
+
     fn drive_until_status(&mut self, home: usize, pid: &DreamPid, want: ProcessStatus) {
         for _ in 0..DRIVE_BUDGET {
             if self.schedulers[home]
@@ -1149,18 +1171,7 @@ fn run_probe(scenario: &mut Scenario, target: &DreamPid, items: EtfTerm) -> Valu
             items,
         ],
     );
-    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
-    #[cfg(feature = "test-observability")]
-    {
-        assert!(
-            scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester)
-        );
-        assert_eq!(
-            scenario.schedulers[CALLER_HOME]
-                .test_with_resident(&requester, |process| process.pending_trap.is_some()),
-            Some(true),
-        );
-    }
+    scenario.drive_until_query_waiting(&requester);
     let exits = scenario.drive_until_exits(&[requester.clone(), observer.clone()]);
     assert_eq!(exits.value(&requester), exits.value(&observer));
     assert!(
@@ -1171,7 +1182,7 @@ fn run_probe(scenario: &mut Scenario, target: &DreamPid, items: EtfTerm) -> Valu
 }
 
 #[test]
-fn direct_process_bif_non_tail_and_tail_continuations_resume_once() {
+fn foreign_process_info_non_tail_and_tail_continuations_resume_once() {
     let Some(otp) = run_pinned_otp_direct_continuations() else {
         eprintln!("skipping pinned OTP comparison: OTP toolchain unavailable");
         return;
@@ -1196,16 +1207,7 @@ fn direct_process_bif_non_tail_and_tail_continuations_resume_once() {
         "probe_tail",
         vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
     );
-    tail.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
-    #[cfg(feature = "test-observability")]
-    {
-        assert!(tail.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
-        assert_eq!(
-            tail.schedulers[CALLER_HOME]
-                .test_with_resident(&requester, |process| process.pending_trap.is_some()),
-            Some(true),
-        );
-    }
+    tail.drive_until_query_waiting(&requester);
     let exits = tail.drive_until_exits(std::slice::from_ref(&requester));
     assert_empty_message_queue_snapshot(exits.value(&requester));
     assert!(
@@ -1296,7 +1298,7 @@ fn selected_process_info_includes_real_port_links_and_monitors_until_close() {
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn direct_process_bif_continuation_survives_requested_major_gc_while_parked() {
+fn foreign_process_info_helper_survives_requested_major_gc_while_parked() {
     assert_direct_process_info_call_sites();
 
     let mut scenario = Scenario::new();
@@ -1311,13 +1313,7 @@ fn direct_process_bif_continuation_survives_requested_major_gc_while_parked() {
             atom("message_queue_len"),
         ],
     );
-    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
-    assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
-    assert_eq!(
-        scenario.schedulers[CALLER_HOME]
-            .test_with_resident(&requester, |process| process.pending_trap.is_some()),
-        Some(true),
-    );
+    scenario.drive_until_query_waiting(&requester);
 
     let collections_before = scenario.schedulers[CALLER_HOME]
         .vm_registries()
@@ -1348,10 +1344,11 @@ fn direct_process_bif_continuation_survives_requested_major_gc_while_parked() {
     assert_eq!(
         scenario.schedulers[CALLER_HOME]
             .test_with_resident(&requester, |process| process.status.clone()),
-        Some(ProcessStatus::TrapWaiting),
+        Some(ProcessStatus::Waiting),
         "the withheld process-info target cannot complete the parked call",
     );
-    assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+
+    scenario.drive_until_query_waiting(&requester);
 
     let exits = scenario.drive_until_exits(&[requester.clone(), observer.clone()]);
     assert_eq!(exits.value(&requester), exits.value(&observer));
@@ -1425,8 +1422,8 @@ fn assert_parked_direct_process_bif_terminal(completion: TrapCompletion, expecte
     let target = scenario.spawn_target();
     let requester = scenario.spawn_fixture(
         CALLER_HOME,
-        "probe_tail",
-        vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
+        "display_tail",
+        vec![EtfTerm::Pid(target.to_erly())],
     );
     scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
     assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
@@ -1496,8 +1493,8 @@ fn direct_process_bif_holder_correlates_raised_failed_and_unattempted_latches() 
     let target = scenario.spawn_target();
     let requester = scenario.spawn_fixture(
         CALLER_HOME,
-        "probe_tail",
-        vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
+        "display_tail",
+        vec![EtfTerm::Pid(target.to_erly())],
     );
     scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
     assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
@@ -1523,21 +1520,15 @@ fn direct_process_bif_holder_correlates_raised_failed_and_unattempted_latches() 
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn trapped_abnormal_exit_closes_one_parked_direct_process_bif_continuation() {
+fn trapped_abnormal_exit_preserves_foreign_query_receive() {
     let mut scenario = Scenario::new();
     let target = scenario.spawn_target();
     let requester = scenario.spawn_fixture(
         CALLER_HOME,
-        "probe_tail",
+        "probe_trapped_exit",
         vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
     );
-    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
-    assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
-    assert_eq!(
-        scenario.schedulers[CALLER_HOME]
-            .test_with_resident(&requester, |process| process.pending_trap.is_some()),
-        Some(true),
-    );
+    scenario.drive_until_query_waiting(&requester);
     scenario.schedulers[CALLER_HOME]
         .test_with_resident_mut_preserving_membership(&requester, |process| {
             process.flags.trap_exit = true;
@@ -1556,10 +1547,21 @@ fn trapped_abnormal_exit_closes_one_parked_direct_process_bif_continuation() {
         })
     );
     scenario.schedulers[CALLER_HOME].wake_for_signal(requester.clone());
-    let exits = scenario.drive_home_until_exits(CALLER_HOME, std::slice::from_ref(&requester));
+    // OTP erl_proc_sig_queue.c converts a trapped exit to an ordinary
+    // {'EXIT', From, Reason} message. await_result/1 selects only its Ref.
+    scenario.drive_until_query_waiting(&requester);
+    let exits = scenario.drive_until_exits(std::slice::from_ref(&requester));
     assert_eq!(
         exits.value(&requester),
-        &Value::tuple(vec![Value::atom("error"), Value::atom("closed")]),
+        &Value::tuple(vec![
+            Value::tuple(vec![Value::atom("message_queue_len"), Value::Small(0)]),
+            Value::tuple(vec![
+                Value::atom("EXIT"),
+                Value::Pid(target.clone()),
+                Value::atom("system_limit")
+            ]),
+        ]),
+        "the real reply resumes once and leaves the trapped exit for the caller receive",
     );
     assert!(!scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
     assert!(!scenario.schedulers[CALLER_HOME].test_contains_resident(&requester));
@@ -1568,7 +1570,7 @@ fn trapped_abnormal_exit_closes_one_parked_direct_process_bif_continuation() {
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn fatal_exit_retires_one_parked_direct_process_bif_continuation() {
+fn fatal_exit_retires_foreign_query_receive() {
     let mut scenario = Scenario::new();
     let target = scenario.spawn_target();
     let requester = scenario.spawn_fixture(
@@ -1576,13 +1578,7 @@ fn fatal_exit_retires_one_parked_direct_process_bif_continuation() {
         "probe_tail",
         vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
     );
-    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
-    assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
-    assert_eq!(
-        scenario.schedulers[CALLER_HOME]
-            .test_with_resident(&requester, |process| process.pending_trap.is_some()),
-        Some(true),
-    );
+    scenario.drive_until_query_waiting(&requester);
 
     // Selected `exit/2` is outside this cut. Inject the same production
     // direct-kill signal shape that its owner-side implementation publishes,
@@ -1708,14 +1704,7 @@ fn foreign_process_info_receive_helper_resets_caller_save_pointer() {
 
         let mut scheduler = Scheduler::new(AtomTable::default(), fixture_bif_table())
             .expect("qualified foreign receive test VM clock");
-        for fixture in [
-            "otp/erlang",
-            "otp/erts_internal",
-            "otp/lists",
-            "otp/maps",
-            probe,
-            driver,
-        ] {
+        for fixture in ["otp/erlang", "otp/lists", "otp/maps", probe, driver] {
             let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
                 .unwrap_or_else(|error| panic!("{fixture}: parse receive fixture: {error}"));
             let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
@@ -1853,7 +1842,7 @@ fn request_cutoff_excludes_later_ordinary_suffix_and_reports_waiting() {
             info_items(),
         ],
     );
-    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    scenario.drive_until_query_waiting(&requester);
 
     let marker_observer = scenario.spawn_observer();
     let marker = atom("after_request_cutoff");
@@ -1907,7 +1896,7 @@ fn caller_ingress_reply_preserves_an_earlier_caller_mailbox_message() {
             atom("before_reply"),
         ],
     );
-    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    scenario.drive_until_query_waiting(&requester);
 
     let exits = scenario.drive_until_exits(&[requester.clone(), observer.clone()]);
     assert_eq!(exits.value(&requester), exits.value(&observer));
@@ -1937,7 +1926,7 @@ fn same_sender_request_and_kill_order_is_observable_in_both_directions() {
             info_items(),
         ],
     );
-    request_first.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    request_first.drive_until_query_waiting(&requester);
     let exits = request_first.drive_until_exits(&[requester.clone(), observer.clone()]);
     assert_eq!(exits.value(&requester), exits.value(&observer));
     let reply = envelope_fields(exits.value(&requester), "request_then_kill_reply", 5);
@@ -1959,7 +1948,7 @@ fn same_sender_request_and_kill_order_is_observable_in_both_directions() {
             info_items(),
         ],
     );
-    kill_first.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    kill_first.drive_until_query_waiting(&requester);
     let exits = kill_first.drive_until_exits(&[requester.clone(), observer.clone()]);
     assert_eq!(exits.value(&requester), exits.value(&observer));
     let reply = envelope_fields(exits.value(&requester), "kill_then_request_reply", 5);
@@ -2015,19 +2004,7 @@ fn dead_target_returns_undefined_and_dead_requester_leaves_no_reply_root() {
             info_items(),
         ],
     );
-    dead_requester.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
-    #[cfg(feature = "test-observability")]
-    {
-        assert!(
-            dead_requester.schedulers[CALLER_HOME]
-                .test_has_parked_direct_process_bif_trap(&requester)
-        );
-        assert_eq!(
-            dead_requester.schedulers[CALLER_HOME]
-                .test_with_resident(&requester, |process| process.pending_trap.is_some()),
-            Some(true),
-        );
-    }
+    dead_requester.drive_until_query_waiting(&requester);
 
     let kill_observer = dead_requester.spawn_observer();
     let killer = dead_requester.spawn_fixture(
@@ -2283,5 +2260,139 @@ fn selected_save_calls_records_real_external_calls_in_process_info() {
             ),
         ]),
         "process_info(last_calls) matches the original pinned self-enable fixture",
+    );
+}
+
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn process_info_promotion_refusal_retains_exact_request_and_source() {
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_target();
+    let observer = scenario.spawn_observer();
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe",
+        vec![
+            EtfTerm::Pid(observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
+            atom_list(&["heap_size", "reductions"]),
+        ],
+    );
+    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::Waiting);
+    assert!(scenario.schedulers[CALLER_HOME].test_at_receive_boundary(
+        &requester,
+        "erts_internal",
+        "await_result",
+        1
+    ));
+    assert_eq!(
+        scenario.schedulers[CALLER_HOME]
+            .test_with_resident(&requester, |process| process.pending_trap.is_some()),
+        Some(false)
+    );
+
+    let mut original_source = None;
+    let mut original_heap = None;
+    let mut original_reductions = None;
+    for _ in 0..2 {
+        dreamvm_term::arm_shared_root_publication_fault_after(1);
+        for _ in 0..DRIVE_BUDGET {
+            let result = scenario.schedulers[TARGET_HOME].run_one();
+            assert!(
+                !matches!(
+                    result,
+                    RunResult::Exception(..)
+                        | RunResult::Exited(..)
+                        | RunResult::NodeTerminated(_)
+                        | RunResult::HaltRequested(_)
+                ),
+                "target service must retain its request on root-publication refusal: {result:?}"
+            );
+            if !dreamvm_term::shared_root_publication_fault_is_armed() {
+                break;
+            }
+        }
+        assert!(
+            !dreamvm_term::shared_root_publication_fault_is_armed(),
+            "the actual result promotion reaches the armed root-publication refusal"
+        );
+        assert!(
+            scenario.schedulers[TARGET_HOME].test_has_resident_introspect_source(&target),
+            "the same installed source survives off-lease refusal"
+        );
+        let (source, reductions) = scenario.schedulers[TARGET_HOME]
+            .test_with_resident(&target, |process| {
+                let pending = &process.rare_opt().unwrap().pending_introspect;
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].observed_status, Some(ProcessStatus::Waiting));
+                assert_eq!(pending[0].reply.destination_pid(), &requester);
+                assert!(pending[0].reply.is_process_info_message());
+                (
+                    pending[0]
+                        .items
+                        .selected_owned_source()
+                        .expect("the real key list retains its exact source"),
+                    process.reductions,
+                )
+            })
+            .unwrap();
+        let heap = scenario.schedulers[TARGET_HOME]
+            .test_selected_process_heap_observation(&target)
+            .unwrap();
+        let heap = (
+            heap.heap_size,
+            heap.total_heap_size,
+            heap.live_words,
+            heap.heap_bytes,
+            heap.minor_gcs,
+        );
+        if let Some(original) = &original_source {
+            assert!(
+                source.has_same_retained_root(original),
+                "retry preserves source identity rather than rebuilding its graph"
+            );
+            assert_eq!(
+                Some(heap),
+                original_heap,
+                "refused promotion cannot reimport or collect the observed target heap"
+            );
+            assert_eq!(
+                Some(reductions),
+                original_reductions,
+                "retry cannot execute target code or spend a later target operation"
+            );
+        } else {
+            original_source = Some(source);
+            original_heap = Some(heap);
+            original_reductions = Some(reductions);
+        }
+        assert_eq!(
+            scenario.schedulers[CALLER_HOME].test_with_resident(&requester, |process| (
+                process.status.clone(),
+                process.inbox.message_len()
+            )),
+            Some((ProcessStatus::Waiting, 0)),
+            "no partial ordinary reply is published"
+        );
+    }
+    let exits = scenario.drive_until_exits(&[requester.clone(), observer.clone()]);
+    assert_eq!(exits.value(&requester), exits.value(&observer));
+    let reply = envelope_fields(exits.value(&requester), "process_info_reply", 4);
+    let rows = proper_list(&reply[3]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        *process_info_row_value(&reply[3], "heap_size"),
+        Value::Small(original_heap.unwrap().0 as i64)
+    );
+    assert_eq!(
+        *process_info_row_value(&reply[3], "reductions"),
+        Value::Small(original_reductions.unwrap() as i64)
+    );
+    assert!(!scenario.schedulers[TARGET_HOME].test_has_resident_introspect_source(&target));
+    assert_eq!(
+        scenario.schedulers[TARGET_HOME]
+            .test_with_resident(&target, |process| process.pending_introspect_is_empty()),
+        Some(true)
     );
 }
