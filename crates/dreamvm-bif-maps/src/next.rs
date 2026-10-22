@@ -950,8 +950,12 @@ impl YieldingBifContinuation for Next {
                         core::cmp::Ordering::Equal => {
                             // Build releases its current pair. Retain separate
                             // slab seats so repeated/custom keys can reuse rows.
-                            self.item = Some(context.retain_root(row.item)?);
-                            self.key = Some(context.retain_root(row.key)?);
+                            if self.item.is_none() {
+                                self.item = Some(context.retain_root(row.item)?);
+                            }
+                            if self.key.is_none() {
+                                self.key = Some(context.retain_root(row.key)?);
+                            }
                             self.phase = Phase::Build;
                         }
                     }
