@@ -2683,28 +2683,36 @@ mod tests {
         let entry = function.layout.blocks().next().unwrap();
         let params = function.dfg.block_params(entry).to_vec();
         let cfg = ControlFlowGraph::with_function(function);
-        let guard = draft
-            .exits
+        let fresh = verify_refusal_frontier(&draft, &params, &cfg).unwrap();
+        let entry_source = draft
+            .execution
             .iter()
-            .filter(|exit| exit.exit as u32 == 3)
-            .find_map(|exit| {
-                cfg.pred_iter(exit.block).find_map(|pred| {
-                    let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[pred.inst]
-                    else {
-                        return None;
-                    };
-                    let InstructionData::IntCompare { args, .. } =
-                        function.dfg.insts[definition(function, arg)?]
-                    else {
-                        return None;
-                    };
-                    (blocks[1].block(&function.dfg.value_lists) == exit.block
-                        && constant(function, args[1]) == Some(dreamvm_term::fixnum::SMALL_TAG))
-                    .then_some((pred.block, pred.inst))
-                })
-            })
-            .expect("actual Small arithmetic guard");
+            .find(|ir| ir.source.entry.0 == identity.entry_label())
+            .unwrap()
+            .instructions()
+            .first()
+            .unwrap()
+            .source;
+        let input = draft
+            .canonical_inputs
+            .iter()
+            .find(|input| input.input_block == fresh && input.source == entry_source)
+            .expect("actual fresh canonical input");
+        let word = function.dfg.inst_results(input.loads[0])[0];
+        assert_eq!(function.layout.inst_block(input.loads[0]), Some(fresh));
+        assert!(same(
+            function,
+            loaded(function, word, 0).unwrap(),
+            params[0]
+        ));
+        let guard = (fresh, function.layout.last_inst(fresh).unwrap());
+        assert_eq!(
+            small_word_branch(function, guard.1, word).unwrap()[1],
+            input.deopt
+        );
         let state = draft.scalar_entries[&guard.0];
+        assert!(same(function, state[0], params[5]));
+        assert!(same(function, state[1], params[9]));
         let refusal_state = draft.scalar_entries[&draft.refusal.block];
         let function = &mut draft.context.func;
         let arguments: Vec<_> = function
