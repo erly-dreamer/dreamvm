@@ -8488,3 +8488,229 @@ fn original_empty_tuple_binding_copy_imports_without_storage() {
     assert_eq!(imported.report.imported_allocation_words, 0);
     owner.close();
 }
+
+#[test]
+#[ignore = "matched owning-term literal provenance import fixed-work consumer"]
+fn measure_literal_origin_owned_import() {
+    use core::convert::Infallible;
+
+    let case = std::env::var("DREAMVM_LITERAL_IMPORT_CASE").unwrap_or_else(|_| "small".into());
+    let (source_count, width, populated) = match case.as_str() {
+        "small" => (2, 2, false),
+        "medium" => (8, 16, false),
+        "populated" => (8, 16, true),
+        _ => panic!("unknown literal import case"),
+    };
+    let owners = std::env::var("DREAMVM_LITERAL_IMPORT_OWNERS").unwrap_or_else(|_| "shared".into());
+    assert!(matches!(owners.as_str(), "shared" | "independent"));
+    let repetitions = std::env::var("DREAMVM_LITERAL_IMPORT_REPS")
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(100);
+    assert!((1..=10_000).contains(&repetitions));
+
+    let domain = Domain::new();
+    let initial = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let literal = EtfTerm::Tuple(
+        (0..width)
+            .map(|index| EtfTerm::Tuple(vec![EtfTerm::SmallInteger(index as u8)]))
+            .collect(),
+    );
+    let activate = || {
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |_| -> Result<AtomIndex, Infallible> { unreachable!("integer tuple fixture") },
+            )
+            .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let root = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([]),
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .exported_roots[0];
+        (cohort, owner, root)
+    };
+    let detach = |owner: &mut RegionSetOwner, root| {
+        let detached = owner
+            .detach_fragment_root_batch(&domain.lease, &[root])
+            .unwrap();
+        assert!(detached.report.literal_origin_metadata_requested_bytes > 0);
+        detached
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap()
+    };
+    let mut cohorts = Vec::with_capacity(source_count + 2);
+    let mut inputs = Vec::with_capacity(source_count + 2);
+    if owners == "shared" {
+        let (cohort, mut owner, root) = activate();
+        for _ in 0..source_count {
+            inputs.push(detach(&mut owner, root));
+        }
+        owner.close();
+        cohorts.push(cohort);
+    } else {
+        for _ in 0..source_count {
+            let (cohort, mut owner, root) = activate();
+            inputs.push(detach(&mut owner, root));
+            owner.close();
+            cohorts.push(cohort);
+        }
+    }
+    // Two equal-value, separately activated images must remain distinct.
+    for _ in 0..2 {
+        let (cohort, mut owner, root) = activate();
+        inputs.push(detach(&mut owner, root));
+        owner.close();
+        cohorts.push(cohort);
+    }
+    let retained = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let mut work_digest = 0_usize;
+    for _ in 0..repetitions {
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let existing_roots = if populated {
+            let values = (0..width).map(|index| index as i64).collect::<Vec<_>>();
+            let (fragment, _) = fragments.sealed_tuple(&values);
+            receiver
+                .install_fragment_root_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    fragment,
+                    1,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap()
+                .exported_roots
+        } else {
+            Box::new([])
+        };
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            inputs.clone(),
+            |_| -> Result<AtomIndex, Infallible> { unreachable!("integer tuple fixture") },
+        )
+        .unwrap();
+        let commit = receiver
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                existing_roots,
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert!(!commit.retirement_incident);
+        assert_eq!(commit.exported_roots.len(), source_count + 2);
+        assert_eq!(commit.report.exported_roots, source_count + 2);
+        if populated {
+            let retained_roots = commit.rewritten_existing_roots.as_ref().unwrap();
+            assert_eq!(retained_roots.len(), 1);
+            receiver
+                .with_owner_term_ref(retained_roots[0], |term| {
+                    assert_eq!(term.tuple_arity().unwrap(), Some(width));
+                    for index in 0..width {
+                        assert_eq!(
+                            term.with_tuple_element(index, |child| child.as_small())
+                                .unwrap(),
+                            Some(Some(index as i64))
+                        );
+                    }
+                })
+                .unwrap();
+        } else {
+            assert!(commit.rewritten_existing_roots.as_ref().unwrap().is_empty());
+        }
+        for (index, root) in commit.exported_roots.iter().copied().enumerate() {
+            assert_eq!(
+                root == commit.exported_roots[0],
+                index == 0 || (owners == "shared" && index < source_count)
+            );
+            receiver
+                .with_owner_term_ref(root, |term| {
+                    assert_eq!(term.tuple_arity().unwrap(), Some(width));
+                    for child_index in 0..width {
+                        term.with_tuple_element(child_index, |child| {
+                            assert_eq!(child.tuple_arity().unwrap(), Some(1));
+                            assert_eq!(
+                                child
+                                    .with_tuple_element(0, |value| value.as_small())
+                                    .unwrap(),
+                                Some(Some(child_index as i64))
+                            );
+                        })
+                        .unwrap()
+                        .unwrap();
+                    }
+                })
+                .unwrap();
+        }
+        let control_left = commit.exported_roots[source_count];
+        let control_right = commit.exported_roots[source_count + 1];
+        assert_ne!(control_left, control_right);
+        receiver
+            .with_owner_term_ref_pair(control_left, control_right, |left, right| {
+                assert!(left.exact_equal(&right).unwrap());
+            })
+            .unwrap();
+        work_digest = work_digest
+            .wrapping_mul(31)
+            .wrapping_add(commit.report.imported_allocation_words)
+            .wrapping_add(commit.report.exported_roots)
+            .wrapping_add(width);
+        receiver.close();
+        let after = domain.lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(after.live_registrations, retained.live_registrations);
+        assert_eq!(
+            after.live_backing_requested_bytes,
+            retained.live_backing_requested_bytes
+        );
+        assert_eq!(
+            after.live_backing_requested_allocations,
+            retained.live_backing_requested_allocations
+        );
+        assert_eq!(
+            after.live_manifest_requested_bytes,
+            retained.live_manifest_requested_bytes
+        );
+        assert_eq!(
+            after.live_manifest_requested_allocations,
+            retained.live_manifest_requested_allocations
+        );
+        assert_eq!(
+            after.live_manifest_retained_binary_bytes,
+            retained.live_manifest_retained_binary_bytes
+        );
+    }
+    drop((inputs, cohorts));
+    let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(retired.live_registrations, initial.live_registrations);
+    assert_eq!(
+        retired.live_backing_requested_bytes,
+        initial.live_backing_requested_bytes
+    );
+    assert_eq!(
+        retired.live_backing_requested_allocations,
+        initial.live_backing_requested_allocations
+    );
+    assert_eq!(
+        retired.live_manifest_requested_bytes,
+        initial.live_manifest_requested_bytes
+    );
+    assert_eq!(
+        retired.live_manifest_requested_allocations,
+        initial.live_manifest_requested_allocations
+    );
+    assert_eq!(
+        retired.live_manifest_retained_binary_bytes,
+        initial.live_manifest_retained_binary_bytes
+    );
+    println!("work_digest={work_digest}");
+}
