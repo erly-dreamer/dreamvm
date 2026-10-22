@@ -1684,7 +1684,9 @@ fn foreign_process_info_receive_helper_resets_caller_save_pointer() {
             probe_path.display(),
             driver_path.display(),
         );
-        let output = Command::new(otp.executable("erl").expect("pinned erl executable"))
+        let output = Command::new("timeout")
+            .args(["--kill-after=5s", "30s"])
+            .arg(otp.executable("erl").expect("pinned erl executable"))
             .args([
                 "+S", "1:1", "+A", "1", "-noshell", "-noinput", "-eval", &eval,
             ])
@@ -1692,7 +1694,8 @@ fn foreign_process_info_receive_helper_resets_caller_save_pointer() {
             .expect("run foreign-query selected-receive oracle");
         assert!(
             output.status.success(),
-            "{driver}: {}",
+            "{driver}: OTP leg failed with {}: {}",
+            output.status,
             String::from_utf8_lossy(&output.stderr)
         );
         let oracle = dreamvm_test_harness::parse_term_notation(
@@ -1703,12 +1706,55 @@ fn foreign_process_info_receive_helper_resets_caller_save_pointer() {
         .expect("parse the complete foreign receive oracle result");
         assert_eq!(oracle, expected, "{driver}: pinned OTP value and order");
 
-        let mut harness = dreamvm_test_harness::Harness::new();
-        harness.load_fixture(probe).expect("load receive assembly");
-        harness.load_fixture(driver).expect("load receive driver");
-        let result = harness.run_scheduled_etf(driver, "run", &[]);
-        let actual = dreamvm_etf::owned_to_etf(result.expect_ok())
-            .expect("the complete receive result is portable");
+        let mut vm = dreamvm::Vm::new();
+        for fixture in [
+            "otp/erlang",
+            "otp/erts_internal",
+            "otp/lists",
+            "otp/maps",
+            probe,
+            driver,
+        ] {
+            vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(fixture))
+                .unwrap_or_else(|error| panic!("{fixture}: load receive fixture: {error}"));
+        }
+        let mut scheduler = vm
+            .build_persistent_scheduler()
+            .expect("build foreign receive scheduler");
+        let module = scheduler.atom_table().intern(driver).expect("driver atom");
+        let owner = scheduler
+            .acquire_current_dispatch_module(&module)
+            .expect("receive driver is activated");
+        let function = scheduler.atom_table().intern("run").expect("entry atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[])
+            .expect("prepare foreign receive driver");
+        let pid = scheduler.spawn_activated_module(owner, entry, SpawnOpts::default());
+        let value = (0..DRIVE_BUDGET)
+            .find_map(|_| match scheduler.run_one() {
+                RunResult::Exited(exit, reason, value) if exit == pid => {
+                    assert!(
+                        matches!(reason, SchedulerExitReason::Normal),
+                        "{driver}: DREAM entry exited abnormally: {reason:?}"
+                    );
+                    Some(value)
+                }
+                RunResult::Exception(exit, error) if exit == pid => {
+                    panic!("{driver}: DREAM entry raised: {error:?}")
+                }
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("{driver}: DREAM node terminated before entry returned")
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{driver}: DREAM leg did not return within {DRIVE_BUDGET} scheduler steps; entry status: {:?}",
+                    scheduler.test_with_resident(&pid, |process| process.status.clone())
+                )
+            });
+        let actual =
+            dreamvm_etf::owned_to_etf(value).expect("the complete receive result is portable");
         // The skip probe selects second, but the real foreign-query helper
         // resets save-first: the outer removal consumes first. The target's
         // own two unread messages are unchanged in both cases.
