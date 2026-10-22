@@ -21,7 +21,7 @@ fn run_pinned_otp(function: &str) -> Term {
     let fixture_stem = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
     let eval = format!(
         "{{module,map_large_iteration}} = code:load_abs(\"{}\"), \
-         io:format(\"~0w~n\", [map_large_iteration:{}()]), halt().",
+         io:format(\"~w~n\", [map_large_iteration:{}()]), halt().",
         fixture_stem.display(),
         function,
     );
