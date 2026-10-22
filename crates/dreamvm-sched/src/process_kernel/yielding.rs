@@ -12,6 +12,10 @@ pub(crate) enum RunningYieldingSlice {
     /// scheduler resumes it in the same slot while reductions remain.
     Yielded,
     TrapInstalled,
+    /// A real BEAM trap helper is installed and must start in a new slot.
+    BeamEntered,
+    /// The original yielding owner requests an existing interpreter service.
+    Dispatch(dreamvm_interp::InterpError),
     Complete {
         dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicketOutcome>,
     },

@@ -7980,6 +7980,28 @@ impl Scheduler {
                                 Ok(crate::process_kernel::RunningYieldingSlice::TrapInstalled) => {
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
+                                Ok(crate::process_kernel::RunningYieldingSlice::BeamEntered) => {
+                                    break (
+                                        Err(InterpError::Yielded {
+                                            resume_ip: task.interp.ip,
+                                        }),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|start| start.elapsed()),
+                                    );
+                                }
+                                Ok(crate::process_kernel::RunningYieldingSlice::Dispatch(
+                                    error,
+                                )) => {
+                                    break (
+                                        Err(error),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|start| start.elapsed()),
+                                    );
+                                }
                                 Ok(crate::process_kernel::RunningYieldingSlice::Complete {
                                     dist_spawn,
                                 }) => {

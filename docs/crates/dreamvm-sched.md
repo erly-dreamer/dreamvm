@@ -914,6 +914,13 @@ X0 return. Engine work runs once; result construction and resource retries
 resume the completed builder. Missing or stale holders reject completion,
 and failed parked work retires its retained holder before failure publication.
 
+A closed global-regex terminal publishes its retained arguments into the
+original process and enters the real `re:grun/3` BEAM export. Native body
+retirement precedes a normal slot yield before helper dispatch, matching the
+pinned BIF trap boundary. The helper's single-match native calls then use the
+same yielding owner. Module-load and prepublication retries keep the original
+body; successful helper entry leaves no parked parent native continuation.
+
 OTP's `ssl.beam` owns TLS connection processes and uses the selected inet
 substrate. The scheduler carries no native TLS registry, owner-exit cleanup,
 thread-local registry, or higher-order `ssl:*` BIF table. Its native callback

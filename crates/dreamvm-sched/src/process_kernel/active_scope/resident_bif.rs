@@ -89,6 +89,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 std::panic::resume_unwind(incident);
             }
         };
+        if let (
+            Ok(dreamvm_error::YieldingBifStep::BeamTailCall {
+                request,
+                reductions,
+            }),
+            dreamvm_error::YieldingResumeTerminal::Active,
+        ) = (&step, terminal)
+        {
+            task.interp.charge_resident_yielding_reductions(*reductions);
+            let entered = task.interp.enter_resident_yielding_beam_tail_call(*request);
+            if matches!(
+                &entered,
+                Ok(Some(dreamvm_interp::InterpError::ModuleNotLoaded { .. }))
+            ) || matches!(
+                &entered,
+                Err(dreamvm_error::YieldingResumeFailure::Allocation
+                    | dreamvm_error::YieldingResumeFailure::Build
+                    | dreamvm_error::YieldingResumeFailure::RootInventory)
+            ) {
+                task.interp
+                    .restore_resident_yielding_continuation(continuation)?;
+                return match entered {
+                    Ok(Some(error)) => Ok(RunningYieldingSlice::Dispatch(error)),
+                    _ => Ok(RunningYieldingSlice::Yielded),
+                };
+            }
+            task.interp.retire_resident_yielding_body(
+                heap_scope,
+                self.context.state.term_domain_lease(),
+                continuation,
+            )?;
+            task.interp.retire_resident_yielding_bif();
+            return match entered {
+                Ok(None) => Ok(RunningYieldingSlice::BeamEntered),
+                Ok(Some(error)) => Ok(RunningYieldingSlice::Dispatch(error)),
+                Err(error) => Err(error),
+            };
+        }
         let mut continuation = Some(continuation);
         if !matches!(
             (&step, &terminal),

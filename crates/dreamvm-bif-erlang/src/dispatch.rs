@@ -1244,6 +1244,22 @@ impl BifTable {
             && std::ptr::fn_addr_eq(entry.func, callback)
     }
 
+    /// Qualify the original regex provider before its BEAM global trap export.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_selected_regex_run(&self, bif: BifRef) -> bool {
+        let Some(entry) = self.entry_view(bif) else {
+            return false;
+        };
+        let callback: dreamvm_bif_traits::BifFn = match entry.arity {
+            2 if entry.function == "run" => crate::re::bif_re_run_2_selected_shim,
+            3 if entry.function == "run" => crate::re::bif_re_run_3_selected_shim,
+            4 if entry.function == "internal_run" => crate::re::bif_re_internal_run_4_selected_shim,
+            _ => return false,
+        };
+        entry.module == "re" && std::ptr::fn_addr_eq(entry.func, callback)
+    }
+
     /// Identify the canonical bounded argument-forwarding provider.
     #[doc(hidden)]
     #[must_use]

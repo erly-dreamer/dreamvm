@@ -823,6 +823,146 @@ impl ResidentYieldingBif {
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
 impl ProcessImpl {
+    /// Enter the original regex invocation's real global trap export.
+    ///
+    /// A module-load stop retains this holder unchanged. Every argument and
+    /// frame reservation precedes helper entry; the caller retires the native
+    /// body only after this commits or publishes an exception materialization.
+    #[doc(hidden)]
+    pub fn enter_resident_yielding_beam_tail_call(
+        &mut self,
+        request: dreamvm_error::YieldingBeamTailCall,
+    ) -> Result<Option<InterpError>, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let dreamvm_error::YieldingBeamTailCall::RegexGlobal { arguments } = request;
+        let wrapper = self.yielding_bif.as_ref().ok_or(Failure::InvalidRoot)?;
+        let origin = wrapper.origin.as_ref().ok_or(Failure::BackendInvariant)?;
+        if wrapper.parked_purpose.is_some()
+            || wrapper.trace_origin.is_some()
+            || wrapper.match_spec_origin.is_some()
+            || wrapper.match_spec_diagnostic_origin.is_some()
+            || self.dispatch_module.is_none()
+            || self.yielding_bif_dst != Register::X(0)
+            || self.yielding_bif_fail != Label::NO_FAIL
+            || !matches!(
+                origin.site,
+                ResidentStatelessBifSite::CallExt
+                    | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::NifStartBifIntercept
+            )
+            || !self
+                .bif_table
+                .as_deref()
+                .is_some_and(|table| table.is_selected_regex_run(origin.bif))
+        {
+            return Err(Failure::BackendInvariant);
+        }
+        let words = [
+            wrapper.roots.word(arguments[0])?,
+            wrapper.roots.word(arguments[1])?,
+            wrapper.roots.word(arguments[2])?,
+        ];
+        let module = AtomIndex::pack(Atom::known("re"), 0, 0);
+        let target = self
+            .module_table
+            .as_ref()
+            .and_then(|modules| modules.get(&module))
+            .cloned();
+        if target.is_none() && !self.autoload_already_failed(&module) {
+            return Ok(Some(InterpError::ModuleNotLoaded {
+                module,
+                resume_ip: self.ip,
+            }));
+        }
+        let owner = target.map(ExecutionModuleOwner::activated);
+        let entry = owner.as_ref().and_then(|owner| {
+            owner
+                .dispatch_borrow()
+                .resolve_exported_function(&Atom::known("grun"), 3)
+        });
+        if self.x_regs.len() < 3 {
+            self.x_regs
+                .try_reserve(3 - self.x_regs.len())
+                .map_err(|_| Failure::Allocation)?;
+        }
+        // Stateless yielding admission already advanced a non-tail call or
+        // restored its popped tail CP. Preserve a retained sentinel/trace
+        // frame, otherwise wrap that actual continuation for helper Return.
+        if entry.is_some() && !self.resume_via_sentinel_return {
+            self.try_reserve_return_frames(1)
+                .map_err(|_| Failure::Allocation)?;
+        }
+        if self.x_regs.len() < 3 {
+            self.x_regs.resize(3, self.nil_word);
+        }
+        self.x_regs[..3].copy_from_slice(&words);
+        let Some(entry_ip) = entry else {
+            let error = self
+                .request_synthetic_undef_materialization(
+                    Atom::known("re"),
+                    Atom::known("grun"),
+                    3,
+                    false,
+                )
+                .map_err(|_| Failure::RootInventory)?;
+            return Ok(Some(error));
+        };
+        let owner = owner.expect("a resolved trap export retains its code owner");
+        let record = Arc::clone(&owner.record);
+        let caller = self
+            .dispatch_module
+            .replace(owner)
+            .ok_or(Failure::BackendInvariant)?;
+        if !self.resume_via_sentinel_return {
+            self.push_return_frame(ReturnFrame {
+                return_ip: if self.terminate_on_resume {
+                    APPLY_FUN_RETURN_SENTINEL
+                } else {
+                    self.ip
+                },
+                return_module: if self.terminate_on_resume {
+                    None
+                } else {
+                    Some(caller)
+                },
+                caller_y_top: self.y_top,
+                caller_stack_words: self.stack_words,
+                retained_y_ceiling: 0,
+                return_attachment: None,
+                resident_ets_fold: None,
+                debugger_saved_x: None,
+                native_caller: None,
+            });
+        } else if let Some(frame) = self
+            .call_stack
+            .iter_mut()
+            .rev()
+            .find(|frame| frame.return_ip != TAIL_TRACE_RETURN_SENTINEL)
+            && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
+            && frame.return_module.is_none()
+        {
+            frame.return_module = Some(caller);
+        }
+        self.terminate_on_resume = false;
+        self.resume_via_sentinel_return = false;
+        self.gc_live_hint = None;
+        self.gates.clear_paid_call_source();
+        self.ip = entry_ip;
+        // OTP bif.h routes BIF_TRAP through emit_bif_export_trap to the
+        // export prologue. emit_i_test_yield decrements FCALLS at that entry.
+        self.charge_reductions(StandardCost::cost(&Instruction::Call {
+            arity: 3,
+            label: Label::NO_FAIL,
+        }));
+        *self.gates.admitted_beam_call_entry_mut() = Some(AdmittedBeamCallEntry {
+            owner: record,
+            ip: entry_ip,
+            arity: 3,
+            hooks: AdmittedBeamEntryHooks::None,
+        });
+        Ok(None)
+    }
+
     /// Admit one selected yielding continuation from the exact live X-argument
     /// prefix.
     ///

@@ -18,7 +18,8 @@ use crate::regex_registry::{RegexRegistry, SelectedRegexHandle};
 
 const SLICE_WORK: u32 = 4096;
 
-/// Subject bytes the matcher scans per reduction, measured on the pinned OTP.
+/// Existing backend scan estimate, in subject bytes per reduction.
+/// OTP itself accounts consumed PCRE loop iterations, not copied bytes.
 const RE_SCAN_BYTES_PER_REDUCTION: usize = 128;
 
 /// Bytes of a binary subject copied to the matcher in one step.
@@ -112,9 +113,17 @@ pub(super) fn start<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    let mut first = true;
     if matches!(operation, Operation::InternalRun) {
         let valid = match args.with_term_ref(3, |value| value.as_atom()) {
-            Ok(Ok(atom)) => atom.is_some_and(|atom| matches!(atom.as_str(), "true" | "false")),
+            Ok(Ok(atom)) => atom.is_some_and(|atom| match atom.as_str() {
+                "true" => true,
+                "false" => {
+                    first = false;
+                    true
+                }
+                _ => false,
+            }),
             Ok(Err(error)) => {
                 return call
                     .raise(crate::arith::selected_projection_exception(error))
@@ -159,6 +168,7 @@ pub(super) fn start<'call>(
         argument_count: args.len(),
         vm,
         pattern,
+        first,
     }))
 }
 
@@ -167,6 +177,7 @@ struct RegexSeed {
     argument_count: usize,
     vm: Arc<crate::VmRegistries>,
     pattern: PatternInput,
+    first: bool,
 }
 
 impl YieldingBifSeed for RegexSeed {
@@ -205,6 +216,8 @@ impl YieldingBifSeed for RegexSeed {
             input: None,
             subject: None,
             validate_subject_unicode: false,
+            first: self.first,
+            global_options_ready: false,
             source: None,
             initialized: false,
             import_tag: None,
@@ -699,6 +712,8 @@ struct InputContinuation {
     input: Option<ByteInput>,
     subject: Option<Vec<u8>>,
     validate_subject_unicode: bool,
+    first: bool,
+    global_options_ready: bool,
     source: Option<Vec<u8>>,
     initialized: bool,
     import_tag: Option<YieldingRootId>,
@@ -907,17 +922,40 @@ impl InputContinuation {
             && self.options_done
             && !matches!(self.operation, Operation::Inspect)
         {
+            let global = self.options.run.global;
+            if global && matches!(self.pattern, PatternInput::Compiled(_)) {
+                if self.options.run.compile_only_opt {
+                    install_failure(context, WorkerFailure::Badarg)?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: work.div_ceil(8).max(1),
+                    });
+                }
+                return global_call(
+                    context,
+                    GlobalRun {
+                        subject: self.arguments[0],
+                        original_pattern: None,
+                        options: self.options_root.expect("global has an option list"),
+                        need_clean: false,
+                    },
+                    self.arguments[1],
+                    self.result_roots[1],
+                    &mut self.global_options_ready,
+                    work.div_ceil(8).max(1),
+                );
+            }
             let unicode = match &self.pattern {
                 PatternInput::Compiled(input) => input.unicode,
                 _ => self.options.compile.unicode,
             };
-            if !self.operation.compiles() && self.subject.is_none() {
+            if !self.operation.compiles() && !global && self.subject.is_none() {
                 if self.input.is_none() {
                     let binary = matches!(
                         context.etf_term_class(self.arguments[0])?,
                         LexicalTermClass::Binary { .. }
                     );
-                    self.validate_subject_unicode = unicode
+                    self.validate_subject_unicode = self.first
+                        && unicode
                         && (!binary
                             || (matches!(self.options.run.capture_type, CaptureType::List)
                                 && !self.options.run.global));
@@ -943,7 +981,7 @@ impl InputContinuation {
             }
             let needs_source = matches!(self.pattern, PatternInput::Inline);
             if self.failure.is_none()
-                && (self.operation.compiles() || self.subject.is_some())
+                && (self.operation.compiles() || global || self.subject.is_some())
                 && needs_source
                 && self.source.is_none()
             {
@@ -984,13 +1022,21 @@ impl InputContinuation {
         }
         let ready = self.options_done
             && (matches!(self.operation, Operation::Inspect)
-                || ((self.operation.compiles() || self.subject.is_some())
+                || ((self.operation.compiles()
+                    || self.options.run.global
+                    || self.subject.is_some())
                     && (!matches!(self.pattern, PatternInput::Inline) || self.source.is_some())));
         if !ready {
             return Ok(YieldingBifStep::Yielded {
                 reductions: work.div_ceil(8).max(1),
             });
         }
+        let global = self.options.run.global.then(|| GlobalRun {
+            subject: self.arguments[0],
+            original_pattern: Some(self.arguments[1]),
+            options: self.options_root.expect("global has an option list"),
+            need_clean: self.options.run.compile_only_opt,
+        });
         let job = RegexJob {
             operation: self.operation,
             vm: self.vm.clone(),
@@ -1024,6 +1070,7 @@ impl InputContinuation {
                         result.unwrap_or(Err(WorkerFailure::WorkerUnavailable)),
                         options_root,
                         result_roots,
+                        global,
                     )),
                 })
             },
@@ -1100,9 +1147,59 @@ pub(super) enum RunResult {
     Nomatch,
     Match,
     Captures {
+        #[cfg(test)]
         global: bool,
         matches: Vec<Vec<Capture>>,
     },
+}
+
+#[derive(Clone, Copy)]
+struct GlobalRun {
+    subject: YieldingRootId,
+    original_pattern: Option<YieldingRootId>,
+    options: YieldingRootId,
+    need_clean: bool,
+}
+
+fn global_call(
+    context: &mut YieldingResumeContext<'_>,
+    source: GlobalRun,
+    pattern: YieldingRootId,
+    tuple: YieldingRootId,
+    ready: &mut bool,
+    reductions: u32,
+) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    if !*ready {
+        context.replace_root(
+            tuple,
+            &[
+                source.options,
+                source.original_pattern.unwrap_or(source.options),
+            ],
+            |builder, roots| {
+                let options = builder.existing(roots.get(0).unwrap())?;
+                let clean = builder.atom(erly_symbols::Atom::known(if source.need_clean {
+                    "true"
+                } else {
+                    "false"
+                }))?;
+                let tuple = if source.original_pattern.is_some() {
+                    let original = builder.existing(roots.get(1).unwrap())?;
+                    builder.tuple(&[options, clean, original])?
+                } else {
+                    builder.tuple(&[options, clean])?
+                };
+                builder.select_result(tuple)
+            },
+        )?;
+        *ready = true;
+    }
+    Ok(YieldingBifStep::BeamTailCall {
+        request: dreamvm_error::YieldingBeamTailCall::RegexGlobal {
+            arguments: [source.subject, pattern, tuple],
+        },
+        reductions,
+    })
 }
 enum WorkerResult {
     Compiled {
@@ -1119,6 +1216,7 @@ enum WorkerResult {
         result: RunResult,
         subject: Option<Arc<[u8]>>,
         subject_len: usize,
+        start: usize,
         unicode: bool,
     },
     Names(Vec<Arc<[u8]>>),
@@ -1178,6 +1276,7 @@ impl RegexJob {
             _ => self.options.compile.unicode,
         };
         if !self.operation.compiles()
+            && !self.options.run.global
             && (self.options.run.offset > self.subject.len()
                 || (self.validate_subject_unicode && std::str::from_utf8(&self.subject).is_err()))
         {
@@ -1221,6 +1320,7 @@ impl RegexJob {
                     result,
                     subject,
                     subject_len,
+                    start: self.options.run.offset,
                     unicode: output_unicode,
                 }
             })
@@ -1272,13 +1372,13 @@ impl RegexJob {
         }
         let text = decode_pattern(&self.source, unicode)?;
         let mut flags = self.options.compile;
-        if !self.operation.compiles() {
+        if !self.operation.compiles() && !self.options.run.global {
             flags.anchored = false;
             flags.notbol = self.options.run.notbol;
             flags.noteol = self.options.run.noteol
         }
         match super::compile_engine(&text, &flags) {
-            Ok(engine) if self.operation.compiles() => {
+            Ok(engine) if self.operation.compiles() || self.options.run.global => {
                 let export = flags.export;
                 Ok(WorkerResult::Compiled {
                     program: CompiledRegex::new(engine, text, flags),
@@ -1392,13 +1492,15 @@ fn run_fancy(
     options: &RunOptions,
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
-    let raw = &bytes[options.offset..];
+    let raw = bytes.as_ref();
     let (text, remap) = if unicode {
         let text = if let Some(s) = subject_str {
-            let slice = s.get(options.offset..).ok_or(WorkerFailure::Badarg)?;
-            Cow::Borrowed(slice)
+            s.get(options.offset..).ok_or(WorkerFailure::Badarg)?;
+            Cow::Borrowed(s)
         } else {
-            Cow::Borrowed(std::str::from_utf8(raw).map_err(|_| WorkerFailure::Badarg)?)
+            let text = std::str::from_utf8(raw).map_err(|_| WorkerFailure::Badarg)?;
+            text.get(options.offset..).ok_or(WorkerFailure::Badarg)?;
+            Cow::Borrowed(text)
         };
         (text, None)
     } else if raw.is_ascii() {
@@ -1422,10 +1524,16 @@ fn run_fancy(
         remap.push(raw.len());
         (Cow::Owned(text), Some(remap))
     };
+    let start = remap.as_ref().map_or(options.offset, |remap| {
+        remap
+            .iter()
+            .position(|&offset| offset == options.offset)
+            .expect("a validated byte offset has a translated position")
+    });
     let subject = super::Subject {
         text,
         remap,
-        base: options.offset,
+        base: 0,
     };
     let spec = super::resolve_capture_spec(&options.capture_spec, regex);
     let has_named_keys = match spec.as_ref() {
@@ -1437,106 +1545,134 @@ fn run_fancy(
     } else {
         Vec::new()
     };
-    let mut output = Vec::new();
-    let mut matched = false;
-    let mut position = 0;
-    loop {
-        let caps = if options.global {
-            regex
-                .captures_from_pos(&subject.text, position)
-                .ok()
-                .flatten()
-        } else {
-            super::find_match(regex, &subject.text, options.notempty, options.anchored)
+    let make_captures = |caps: &fancy_regex::Captures<'_>| -> Result<Vec<Capture>, WorkerFailure> {
+        let participating = super::participating_group_count(caps);
+        let size = match spec.as_ref() {
+            CaptureSpec::All | CaptureSpec::AllNames => participating,
+            CaptureSpec::AllButFirst => participating.saturating_sub(1),
+            CaptureSpec::First => 1,
+            CaptureSpec::None => 0,
+            CaptureSpec::Named(keys) => keys.len(),
         };
-        let Some(caps) = caps else { break };
-        let Some(full) = caps.get(0) else { break };
-        if options.anchored && full.start() != position {
-            break;
-        }
-        let participating = super::participating_group_count(&caps);
-        if capture_capacity(count).is_some_and(|capacity| participating > capacity) {
-            break;
-        }
-        let empty = full.start() == full.end();
-        if !(empty && options.notempty) {
-            matched = true;
-            if !super::captures_nothing(&spec) {
-                let size = match spec.as_ref() {
-                    CaptureSpec::All | CaptureSpec::AllNames => participating,
-                    CaptureSpec::AllButFirst => participating.saturating_sub(1),
-                    CaptureSpec::First => 1,
-                    CaptureSpec::None => 0,
-                    CaptureSpec::Named(keys) => keys.len(),
-                };
-                let mut captures = Vec::new();
-                captures
-                    .try_reserve_exact(size)
-                    .map_err(|_| WorkerFailure::SystemLimit)?;
-                let capture = |matched: Option<fancy_regex::Match<'_>>| Capture {
-                    span: matched.map(|matched| {
-                        (
-                            subject.orig_offset(matched.start()),
-                            subject.orig_offset(matched.end()),
-                        )
-                    }),
-                    ty: options.capture_type,
-                    list_failure: None,
-                };
-                match spec.as_ref() {
-                    CaptureSpec::All | CaptureSpec::AllNames => {
-                        for index in 0..participating {
-                            captures.push(capture(caps.get(index)))
-                        }
-                    }
-                    CaptureSpec::AllButFirst => {
-                        for index in 1..participating {
-                            captures.push(capture(caps.get(index)))
-                        }
-                    }
-                    CaptureSpec::First => captures.push(capture(caps.get(0))),
-                    CaptureSpec::None => {}
-                    CaptureSpec::Named(keys) => {
-                        for key in keys {
-                            let matched = match key {
-                                CaptureKey::Name(name) => {
-                                    super::resolve_named_capture(&caps, &names, name)
-                                }
-                                CaptureKey::Index(index) => {
-                                    (*index < caps.len()).then(|| caps.get(*index)).flatten()
-                                }
-                            };
-                            captures.push(capture(matched));
-                        }
-                    }
+        let mut captures = Vec::new();
+        captures
+            .try_reserve_exact(size)
+            .map_err(|_| WorkerFailure::SystemLimit)?;
+        let capture = |matched: Option<fancy_regex::Match<'_>>| Capture {
+            span: matched.map(|matched| {
+                (
+                    subject.orig_offset(matched.start()),
+                    subject.orig_offset(matched.end()),
+                )
+            }),
+            ty: options.capture_type,
+            list_failure: None,
+        };
+        match spec.as_ref() {
+            CaptureSpec::All | CaptureSpec::AllNames => {
+                for index in 0..participating {
+                    captures.push(capture(caps.get(index)))
                 }
-                output
-                    .try_reserve(1)
-                    .map_err(|_| WorkerFailure::SystemLimit)?;
-                output.push(captures);
+            }
+            CaptureSpec::AllButFirst => {
+                for index in 1..participating {
+                    captures.push(capture(caps.get(index)))
+                }
+            }
+            CaptureSpec::First => captures.push(capture(caps.get(0))),
+            CaptureSpec::None => {}
+            CaptureSpec::Named(keys) => {
+                for key in keys {
+                    let matched = match key {
+                        CaptureKey::Name(name) => super::resolve_named_capture(caps, &names, name),
+                        CaptureKey::Index(index) => {
+                            (*index < caps.len()).then(|| caps.get(*index)).flatten()
+                        }
+                    };
+                    captures.push(capture(matched));
+                }
             }
         }
-        if !options.global {
-            break;
-        }
-        if empty {
-            let Some(next) = subject.text[full.end()..].chars().next() else {
+        Ok(captures)
+    };
+    // The committed engine oracle retains its adapter-level global reference.
+    // Production global calls transfer to the loaded re:grun/3 before a worker.
+    #[cfg(test)]
+    if options.global {
+        let mut output = Vec::new();
+        let mut matched = false;
+        let mut position = start;
+        loop {
+            let caps = regex
+                .captures_from_pos(&subject.text, position)
+                .ok()
+                .flatten();
+            let Some(caps) = caps else { break };
+            let Some(full) = caps.get(0) else { break };
+            if options.anchored && full.start() != position {
                 break;
-            };
-            position = full.end() + next.len_utf8();
+            }
+            if capture_capacity(count)
+                .is_some_and(|capacity| super::participating_group_count(&caps) > capacity)
+            {
+                break;
+            }
+            let empty = full.start() == full.end();
+            if !(empty && options.notempty) {
+                matched = true;
+                if !super::captures_nothing(&spec) {
+                    output
+                        .try_reserve(1)
+                        .map_err(|_| WorkerFailure::SystemLimit)?;
+                    output.push(make_captures(&caps)?);
+                }
+            }
+            if empty {
+                let Some(next) = subject.text[full.end()..].chars().next() else {
+                    break;
+                };
+                position = full.end() + next.len_utf8();
+            } else {
+                position = full.end();
+            }
+        }
+        return Ok(if !matched {
+            RunResult::Nomatch
+        } else if super::captures_nothing(&spec) {
+            RunResult::Match
         } else {
-            position = full.end()
-        }
+            RunResult::Captures {
+                global: true,
+                matches: output,
+            }
+        });
     }
-    Ok(if !matched {
-        RunResult::Nomatch
-    } else if super::captures_nothing(&spec) {
-        RunResult::Match
-    } else {
-        RunResult::Captures {
-            global: options.global,
-            matches: output,
-        }
+    let Some(caps) = super::find_match(
+        regex,
+        &subject.text,
+        start,
+        options.notempty,
+        options.anchored,
+    ) else {
+        return Ok(RunResult::Nomatch);
+    };
+    if capture_capacity(count)
+        .is_some_and(|capacity| super::participating_group_count(&caps) > capacity)
+    {
+        return Ok(RunResult::Nomatch);
+    }
+    if super::captures_nothing(&spec) {
+        return Ok(RunResult::Match);
+    }
+    let mut matches = Vec::new();
+    matches
+        .try_reserve_exact(1)
+        .map_err(|_| WorkerFailure::SystemLimit)?;
+    matches.push(make_captures(&caps)?);
+    Ok(RunResult::Captures {
+        #[cfg(test)]
+        global: false,
+        matches,
     })
 }
 
@@ -1548,12 +1684,12 @@ struct ResultContinuation {
     roots: [YieldingRootId; 3],
     payload: Option<(dreamvm_term::Ref, MagicPayload)>,
     initialized: bool,
-    match_index: usize,
     capture_index: usize,
-    match_started: bool,
     list_position: Option<usize>,
     /// The matcher's scan has been billed.
     scan_billed: bool,
+    global: Option<GlobalRun>,
+    global_options_ready: bool,
 }
 
 impl ResultContinuation {
@@ -1563,6 +1699,7 @@ impl ResultContinuation {
         result: Result<WorkerResult, WorkerFailure>,
         options_root: Option<YieldingRootId>,
         roots: [YieldingRootId; 3],
+        global: Option<GlobalRun>,
     ) -> Self {
         Self {
             operation,
@@ -1572,11 +1709,11 @@ impl ResultContinuation {
             roots,
             payload: None,
             initialized: false,
-            match_index: 0,
             capture_index: 0,
-            match_started: false,
             list_position: None,
             scan_billed: false,
+            global,
+            global_options_ready: false,
         }
     }
 
@@ -1595,21 +1732,24 @@ impl ResultContinuation {
             if let WorkerResult::Run {
                 result: run,
                 subject_len,
+                start,
                 ..
             } = result
             {
-                // OTP bills the matcher a reduction for each 128 bytes it
-                // scans: all of the subject on no match, up to the end of the
-                // last match otherwise.
+                // Preserve the backend's scan estimate for this primitive
+                // invocation. OTP erl_bif_re.c instead bills consumed PCRE
+                // loop iterations; the real grun helper supplies its own
+                // calls and returns. Never count an earlier offset prefix.
                 let scanned = match run {
-                    RunResult::Nomatch => *subject_len,
+                    RunResult::Nomatch => subject_len.saturating_sub(*start),
                     RunResult::Match => 0,
                     RunResult::Captures { matches, .. } => matches
                         .iter()
                         .flat_map(|captures| captures.iter())
                         .filter_map(|capture| capture.span.map(|(_, end)| end))
                         .max()
-                        .unwrap_or(0),
+                        .unwrap_or(*start)
+                        .saturating_sub(*start),
                 };
                 let reductions =
                     u32::try_from(scanned / RE_SCAN_BYTES_PER_REDUCTION).unwrap_or(u32::MAX);
@@ -1666,6 +1806,30 @@ impl ResultContinuation {
                     let captures = program.engine.nsub();
                     let unicode = i64::from(program.flags.unicode);
                     let crlf = i64::from(program.engine.crlf(program.flags.newline));
+                    if let Some(global) = self.global {
+                        if !self.initialized {
+                            context.replace_root(self.roots[0], &[], |builder, _| {
+                                let tag = builder.atom(erly_symbols::Atom::known("re_pattern"))?;
+                                let captures = builder.small(captures)?;
+                                let unicode = builder.small(unicode)?;
+                                let crlf = builder.small(crlf)?;
+                                let reference =
+                                    builder.magic_reference(reference.clone(), payload.clone())?;
+                                let pattern =
+                                    builder.tuple(&[tag, captures, unicode, crlf, reference])?;
+                                builder.select_result(pattern)
+                            })?;
+                            self.initialized = true;
+                        }
+                        return global_call(
+                            context,
+                            global,
+                            self.roots[0],
+                            self.roots[1],
+                            &mut self.global_options_ready,
+                            work.div_ceil(8).max(1),
+                        );
+                    }
                     context.return_term(&[], |builder, _| {
                         let tag = builder.atom(erly_symbols::Atom::known("re_pattern"))?;
                         let captures = builder.small(captures)?;
@@ -1769,204 +1933,169 @@ impl ResultContinuation {
                 ..
             } => return_atom(context, "match")?,
             WorkerResult::Run {
-                result: RunResult::Captures { global, matches },
+                result: RunResult::Captures { matches, .. },
                 subject,
                 unicode,
                 ..
             } => {
+                let [captures] = matches.as_slice() else {
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                };
                 if !self.initialized {
-                    self.match_index = matches.len();
-                    self.initialized = true
+                    clear_list(context, self.roots[1])?;
+                    self.capture_index = captures.len();
+                    self.initialized = true;
                 }
-                while self.match_index > 0 && *work < SLICE_WORK {
-                    let captures = &matches[self.match_index - 1];
-                    if !self.match_started {
-                        clear_list(context, self.roots[1])?;
-                        self.capture_index = captures.len();
-                        self.match_started = true;
-                    }
-                    while self.capture_index > 0 && *work < SLICE_WORK {
-                        let capture = &captures[self.capture_index - 1];
-                        if matches!(capture.ty, CaptureType::List) {
-                            let (start, captured_end) = capture.span.unwrap_or((0, 0));
-                            let end = capture
-                                .list_failure
-                                .map_or(captured_end, |failure| failure.valid_end);
-                            if self.list_position.is_none() {
-                                clear_list(context, self.roots[0])?;
-                                self.list_position = Some(end)
-                            }
-                            let subject_bytes = subject
-                                .as_deref()
-                                .expect("subject present for list captures");
-                            while self.list_position.expect("capture cursor initialized") > start
-                                && *work < SLICE_WORK
+                while self.capture_index > 0 && *work < SLICE_WORK {
+                    let capture = &captures[self.capture_index - 1];
+                    if matches!(capture.ty, CaptureType::List) {
+                        let (start, captured_end) = capture.span.unwrap_or((0, 0));
+                        let end = capture
+                            .list_failure
+                            .map_or(captured_end, |failure| failure.valid_end);
+                        if self.list_position.is_none() {
+                            clear_list(context, self.roots[0])?;
+                            self.list_position = Some(end)
+                        }
+                        let subject_bytes = subject
+                            .as_deref()
+                            .expect("subject present for list captures");
+                        while self.list_position.expect("capture cursor initialized") > start
+                            && *work < SLICE_WORK
+                        {
+                            let mut batch_scalars = [0i64; 64];
+                            let mut batch_len = 0;
+                            let mut curr_pos =
+                                self.list_position.expect("capture cursor initialized");
+                            while curr_pos > start
+                                && batch_len < 64
+                                && *work + (batch_len as u32 + 1) * 8 <= SLICE_WORK
                             {
-                                let mut batch_scalars = [0i64; 64];
-                                let mut batch_len = 0;
-                                let mut curr_pos =
-                                    self.list_position.expect("capture cursor initialized");
-                                while curr_pos > start
-                                    && batch_len < 64
-                                    && *work + (batch_len as u32 + 1) * 8 <= SLICE_WORK
-                                {
-                                    let (scalar, width) = if *unicode {
-                                        let mut scalar_start = curr_pos - 1;
-                                        while scalar_start > start
-                                            && subject_bytes[scalar_start] & 0xc0 == 0x80
-                                        {
-                                            scalar_start -= 1;
-                                        }
-                                        let text = std::str::from_utf8(
-                                            &subject_bytes[scalar_start..curr_pos],
-                                        )
-                                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-                                        let scalar = text
-                                            .chars()
-                                            .next_back()
-                                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                                        (scalar as i64, scalar.len_utf8())
-                                    } else {
-                                        (i64::from(subject_bytes[curr_pos - 1]), 1)
-                                    };
-                                    batch_scalars[batch_len] = scalar;
-                                    batch_len += 1;
-                                    curr_pos -= width;
-                                }
-                                if batch_len == 0 {
-                                    break;
-                                }
-                                context.replace_root(
-                                    self.roots[0],
-                                    &[self.roots[0]],
-                                    |builder, roots| {
-                                        let mut tail = builder.existing(roots.get(0).ok_or(
-                                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                                        )?)?;
-                                        for &scalar in &batch_scalars[..batch_len] {
-                                            let head = builder.small(scalar)?;
-                                            tail = builder.cons(head, tail)?;
-                                        }
-                                        builder.select_result(tail)
-                                    },
-                                )?;
-                                self.list_position = Some(curr_pos);
-                                *work += (batch_len as u32) * 8;
+                                let (scalar, width) = if *unicode {
+                                    let mut scalar_start = curr_pos - 1;
+                                    while scalar_start > start
+                                        && subject_bytes[scalar_start] & 0xc0 == 0x80
+                                    {
+                                        scalar_start -= 1;
+                                    }
+                                    let text =
+                                        std::str::from_utf8(&subject_bytes[scalar_start..curr_pos])
+                                            .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+                                    let scalar = text
+                                        .chars()
+                                        .next_back()
+                                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                                    (scalar as i64, scalar.len_utf8())
+                                } else {
+                                    (i64::from(subject_bytes[curr_pos - 1]), 1)
+                                };
+                                batch_scalars[batch_len] = scalar;
+                                batch_len += 1;
+                                curr_pos -= width;
                             }
-                            if self.list_position != Some(start) {
-                                return Ok(YieldingBifStep::Yielded {
-                                    reductions: work.div_ceil(8).max(1),
-                                });
+                            if batch_len == 0 {
+                                break;
                             }
                             context.replace_root(
-                                self.roots[1],
-                                &[self.roots[0], self.roots[1]],
+                                self.roots[0],
+                                &[self.roots[0]],
                                 |builder, roots| {
-                                    let list = builder.existing(roots.get(0).ok_or(
+                                    let mut tail = builder.existing(roots.get(0).ok_or(
                                         dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                                     )?)?;
-                                    let head = if let Some(failure) = capture.list_failure {
-                                        let tag = builder.atom(erly_symbols::Atom::known(
-                                            if failure.incomplete {
-                                                "incomplete"
-                                            } else {
-                                                "error"
-                                            },
-                                        ))?;
-                                        let rest = builder.shared_binary_window(
+                                    for &scalar in &batch_scalars[..batch_len] {
+                                        let head = builder.small(scalar)?;
+                                        tail = builder.cons(head, tail)?;
+                                    }
+                                    builder.select_result(tail)
+                                },
+                            )?;
+                            self.list_position = Some(curr_pos);
+                            *work += (batch_len as u32) * 8;
+                        }
+                        if self.list_position != Some(start) {
+                            return Ok(YieldingBifStep::Yielded {
+                                reductions: work.div_ceil(8).max(1),
+                            });
+                        }
+                        context.replace_root(
+                            self.roots[1],
+                            &[self.roots[0], self.roots[1]],
+                            |builder, roots| {
+                                let list = builder.existing(roots.get(0).ok_or(
+                                    dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                )?)?;
+                                let head = if let Some(failure) = capture.list_failure {
+                                    let tag = builder.atom(erly_symbols::Atom::known(
+                                        if failure.incomplete {
+                                            "incomplete"
+                                        } else {
+                                            "error"
+                                        },
+                                    ))?;
+                                    let rest = builder.shared_binary_window(
+                                        subject.clone().expect("subject present for list captures"),
+                                        end,
+                                        captured_end - end,
+                                    )?;
+                                    builder.tuple(&[tag, list, rest])?
+                                } else {
+                                    list
+                                };
+                                let tail = builder.existing(roots.get(1).ok_or(
+                                    dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                )?)?;
+                                let result = builder.cons(head, tail)?;
+                                builder.select_result(result)
+                            },
+                        )?;
+                        self.list_position = None;
+                    } else {
+                        context.replace_root(
+                            self.roots[1],
+                            &[self.roots[1]],
+                            |builder, roots| {
+                                let tail = builder.existing(roots.get(0).ok_or(
+                                    dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                )?)?;
+                                let head = match capture.ty {
+                                    CaptureType::Index => {
+                                        let (start, length) =
+                                            capture.span.map_or((-1, 0), |(start, end)| {
+                                                (start as i64, (end - start) as i64)
+                                            });
+                                        let start = builder.signed_integer(start)?;
+                                        let length = builder.signed_integer(length)?;
+                                        builder.tuple(&[start, length])?
+                                    }
+                                    CaptureType::Binary => {
+                                        let (start, end) = capture.span.unwrap_or((0, 0));
+                                        builder.shared_binary_window(
                                             subject
                                                 .clone()
-                                                .expect("subject present for list captures"),
-                                            end,
-                                            captured_end - end,
-                                        )?;
-                                        builder.tuple(&[tag, list, rest])?
-                                    } else {
-                                        list
-                                    };
-                                    let tail = builder.existing(roots.get(1).ok_or(
-                                        dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                                    )?)?;
-                                    let result = builder.cons(head, tail)?;
-                                    builder.select_result(result)
-                                },
-                            )?;
-                            self.list_position = None;
-                        } else {
-                            context.replace_root(
-                                self.roots[1],
-                                &[self.roots[1]],
-                                |builder, roots| {
-                                    let tail = builder.existing(roots.get(0).ok_or(
-                                        dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                                    )?)?;
-                                    let head = match capture.ty {
-                                        CaptureType::Index => {
-                                            let (start, length) =
-                                                capture.span.map_or((-1, 0), |(start, end)| {
-                                                    (start as i64, (end - start) as i64)
-                                                });
-                                            let start = builder.signed_integer(start)?;
-                                            let length = builder.signed_integer(length)?;
-                                            builder.tuple(&[start, length])?
-                                        }
-                                        CaptureType::Binary => {
-                                            let (start, end) = capture.span.unwrap_or((0, 0));
-                                            builder.shared_binary_window(
-                                                subject
-                                                    .clone()
-                                                    .expect("subject present for binary captures"),
-                                                start,
-                                                end - start,
-                                            )?
-                                        }
-                                        CaptureType::List => {
-                                            unreachable!("list capture handled above")
-                                        }
-                                    };
-                                    let result = builder.cons(head, tail)?;
-                                    builder.select_result(result)
-                                },
-                            )?;
-                        }
-                        self.capture_index -= 1;
-                        *work += 8;
+                                                .expect("subject present for binary captures"),
+                                            start,
+                                            end - start,
+                                        )?
+                                    }
+                                    CaptureType::List => {
+                                        unreachable!("list capture handled above")
+                                    }
+                                };
+                                let result = builder.cons(head, tail)?;
+                                builder.select_result(result)
+                            },
+                        )?;
                     }
-                    if self.capture_index > 0 {
-                        return Ok(YieldingBifStep::Yielded {
-                            reductions: work.div_ceil(8).max(1),
-                        });
-                    }
-                    if !*global {
-                        return_match(context, self.roots[1])?;
-                        return Ok(YieldingBifStep::Complete {
-                            reductions: work.div_ceil(8).max(1),
-                        });
-                    }
-                    context.replace_root(
-                        self.roots[2],
-                        &[self.roots[1], self.roots[2]],
-                        |builder, roots| {
-                            let head = builder.existing(roots.get(0).ok_or(
-                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                            )?)?;
-                            let tail = builder.existing(roots.get(1).ok_or(
-                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                            )?)?;
-                            let result = builder.cons(head, tail)?;
-                            builder.select_result(result)
-                        },
-                    )?;
-                    self.match_index -= 1;
-                    self.match_started = false;
+                    self.capture_index -= 1;
                     *work += 8;
                 }
-                if self.match_index > 0 {
+                if self.capture_index > 0 {
                     return Ok(YieldingBifStep::Yielded {
                         reductions: work.div_ceil(8).max(1),
                     });
                 }
-                return_match(context, self.roots[2])?;
+                return_match(context, self.roots[1])?;
             }
         }
         Ok(YieldingBifStep::Complete {

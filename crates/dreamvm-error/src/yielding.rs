@@ -36,6 +36,22 @@ pub enum YieldingBifStep {
     /// Park one regex worker while its existing holder retains every argument
     /// and result role. Completion restores a bounded builder to that holder.
     RegexTrap { future: TrapFuture, reductions: u32 },
+    /// Transfer the selected native invocation to its real BEAM trap helper.
+    /// The destination qualifies the closed purpose and original call before
+    /// publishing arguments and retiring this yielding holder.
+    BeamTailCall {
+        request: YieldingBeamTailCall,
+        reductions: u32,
+    },
+}
+
+/// Closed native-to-BEAM trap exports, carrying only original-holder root IDs.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum YieldingBeamTailCall {
+    /// `re:run/2,3` transfers to the loaded `re:grun/3` export. Arguments are
+    /// the original subject, a live compiled pattern, and OTP's options tuple.
+    RegexGlobal { arguments: [YieldingRootId; 3] },
 }
 
 /// Opaque identity of one process-resident root retained by a yielding BIF.

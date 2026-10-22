@@ -439,54 +439,81 @@ pub(super) fn run_selected(
 ) -> Result<RunResult, WorkerFailure> {
     let spec = resolve_spec(&opts.capture_spec, prog);
     let mut locs = prog.regex.capture_locations();
-    let mut output = Vec::new();
-    let mut matched = false;
-    let mut pos = opts.offset;
-    while pos <= subject.len() {
-        let spans = if opts.global {
-            spans_at(prog, subject, &mut locs, pos)
-        } else {
-            first_match(prog, subject, subject_str, &mut locs, pos, opts.notempty)
-        };
-        let Some(spans) = spans else { break };
-        let Some((start, end)) = spans[0] else { break };
-        if super::selected::capture_capacity(count)
-            .is_some_and(|capacity| participating(&spans) > capacity)
-        {
-            break;
-        }
-        let empty = start == end;
-        if !(empty && opts.notempty) {
-            matched = true;
-            if !super::captures_nothing(&spec) {
-                let captures = build_captures(&spans, prog, &spec, opts)?;
-                output
-                    .try_reserve(1)
-                    .map_err(|_| WorkerFailure::SystemLimit)?;
-                output.push(captures);
+    #[cfg(test)]
+    if opts.global {
+        let mut output = Vec::new();
+        let mut matched = false;
+        let mut pos = opts.offset;
+        while pos <= subject.len() {
+            let spans = spans_at(prog, subject, &mut locs, pos);
+            let Some(spans) = spans else { break };
+            let Some((start, end)) = spans[0] else { break };
+            if super::selected::capture_capacity(count)
+                .is_some_and(|capacity| participating(&spans) > capacity)
+            {
+                break;
+            }
+            let empty = start == end;
+            if !(empty && opts.notempty) {
+                matched = true;
+                if !super::captures_nothing(&spec) {
+                    let captures = build_captures(&spans, prog, &spec, opts)?;
+                    output
+                        .try_reserve(1)
+                        .map_err(|_| WorkerFailure::SystemLimit)?;
+                    output.push(captures);
+                }
+            }
+            if empty {
+                match next_char_pos(subject, subject_str, end, prog.unicode) {
+                    Some(next) => pos = next,
+                    None => break,
+                }
+            } else {
+                pos = end;
             }
         }
-        if !opts.global {
-            break;
-        }
-        if empty {
-            match next_char_pos(subject, subject_str, end, prog.unicode) {
-                Some(next) => pos = next,
-                None => break,
-            }
+        return Ok(if !matched {
+            RunResult::Nomatch
+        } else if super::captures_nothing(&spec) {
+            RunResult::Match
         } else {
-            pos = end;
-        }
+            RunResult::Captures {
+                global: true,
+                matches: output,
+            }
+        });
     }
-    Ok(if !matched {
-        RunResult::Nomatch
-    } else if super::captures_nothing(&spec) {
-        RunResult::Match
-    } else {
-        RunResult::Captures {
-            global: opts.global,
-            matches: output,
-        }
+    let Some(spans) = first_match(
+        prog,
+        subject,
+        subject_str,
+        &mut locs,
+        opts.offset,
+        opts.notempty,
+    ) else {
+        return Ok(RunResult::Nomatch);
+    };
+    if opts.anchored && spans[0].is_some_and(|(start, _)| start != opts.offset) {
+        return Ok(RunResult::Nomatch);
+    }
+    if super::selected::capture_capacity(count)
+        .is_some_and(|capacity| participating(&spans) > capacity)
+    {
+        return Ok(RunResult::Nomatch);
+    }
+    if super::captures_nothing(&spec) {
+        return Ok(RunResult::Match);
+    }
+    let mut matches = Vec::new();
+    matches
+        .try_reserve_exact(1)
+        .map_err(|_| WorkerFailure::SystemLimit)?;
+    matches.push(build_captures(&spans, prog, &spec, opts)?);
+    Ok(RunResult::Captures {
+        #[cfg(test)]
+        global: false,
+        matches,
     })
 }
 

@@ -134,6 +134,14 @@ retained. The independent bounded semantic-pair operation keeps its existing
 map/list and hash consumers. A CPU-only
 yield stays runnable; a completed projection may transfer host-owned work to
 one cancellable asynchronous trap.
+
+A closed `RegexGlobal` terminal instead transfers the original invocation to
+its loaded BEAM trap export. The request carries only root IDs for the subject,
+compiled pattern and options tuple. It names no caller-selected MFA and keeps
+no parent continuation around the helper. The destination qualifies the exact
+native provider, reserves its argument and return boundaries, then retires the
+yielding holder after publication. A prepublication refusal or module-load
+stop retains that same body and root inventory for retry.
 Capacity-checked root builds pass the same sealed plan to the destination for
 both admission and installation. A declined group publishes no root and asks
 the original scheduler to collect before retry. Only consecutive successful

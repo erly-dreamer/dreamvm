@@ -633,6 +633,15 @@ builder without publishing X0 or finishing a tail call; the final builder
 slice performs that terminal. Failed completion retires the parked holder
 before the scheduler installs its owner-minted failure.
 
+The selected global-regex terminal transfers to the loaded `re:grun/3` export
+with the original subject, compiled pattern and pinned options tuple. It
+reserves its X prefix and normal Return frame before publication, preserving
+the continuation already established by stateless yielding admission. Retained
+sentinel and trace frames keep their existing metadata. The helper's real
+Return completes that invocation; the native body and slab retire before its
+`internal_run` calls can use the same yielding slot. A helper module-load stop
+or prepublication refusal retains the original body, roots and compiled payload.
+
 This split is load-bearing. An opcode handler must never block a scheduler
 thread while waiting for I/O, another process, or module loading.
 

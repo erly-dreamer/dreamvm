@@ -153,6 +153,16 @@ main(_) ->
     Pr("compiled_anchored_offset", re:run(<<"ABCabcdABC">>,AnchoredMP,[anchored,{offset,3}])),
     Pr("compiled_newline_conflict", Bg(fun() -> re:run(<<"a">>,CRLF,[{newline,lf}]) end)),
     Pr("compiled_newline_same", re:run(<<"a">>,CRLF,[{newline,anycrlf}])),
+    Pr("global_tail_cp", global_non_tail(<<"aba">>, <<"a">>, [global],
+                                         #{kept => [<<"original-root">>]})),
+    PairOptions = [global,{newline,lf}],
+    Pr("global_pair_error_source", global_error_source(
+         fun() -> global_tail(<<"a">>,CRLF,PairOptions) end, CRLF, PairOptions)),
+    SourcePattern = <<".">>,
+    TripleOptions = [global,unicode,{offset,1}],
+    Pr("global_triple_error_source", global_error_source(
+         fun() -> global_tail(<<195,169>>,SourcePattern,TripleOptions) end,
+         SourcePattern, TripleOptions)),
     {ok, BsrMP} = re:compile(<<"a">>,[bsr_anycrlf]),
     Pr("compiled_bsr_conflict", Bg(fun() -> re:run(<<"a">>,BsrMP,[bsr_unicode]) end)),
     Pr("compiled_bsr_same", re:run(<<"a">>,BsrMP,[bsr_anycrlf])),
@@ -177,6 +187,23 @@ main(_) ->
     Pr("replace_empty_global", re:replace(<<"abc">>,<<"a*">>,<<"X">>,[global,{return,binary}])),
     %% optional-pcre2-cases
     halt(0).
+
+global_tail(Subject, Pattern, Options) ->
+    re:run(Subject, Pattern, Options).
+
+global_non_tail(Subject, Pattern, Options, Kept) ->
+    Before = self(),
+    Result = global_tail(Subject, Pattern, Options),
+    true = erlang:garbage_collect(),
+    {Before =:= self(), Result, Kept}.
+
+global_error_source(F, Pattern, Options) ->
+    try F() of
+        Value -> {unexpected_success,Value}
+    catch
+        error:badarg:[{re,run,[_,ShownPattern,ShownOptions],_}|_] ->
+            {ShownPattern =:= Pattern, ShownOptions =:= Options}
+    end.
 "#;
 
 #[cfg(feature = "c-pcre2")]
@@ -260,6 +287,9 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
         "compiled_anchored_offset={match,[{3,3}]}",
         "compiled_newline_conflict=badarg",
         "compiled_newline_same={match,[{0,1}]}",
+        "global_tail_cp={true,{match,[[{0,1}],[{2,1}]]},",
+        "global_pair_error_source={true,true}",
+        "global_triple_error_source={true,true}",
         "compiled_bsr_conflict=badarg",
         "compiled_bsr_same={match,[{0,1}]}",
         "unique_compile_option=badarg",

@@ -1634,26 +1634,27 @@ fn captures_nothing(spec: &CaptureSpec) -> bool {
 /// the search position. The leftmost match is the only candidate that can
 /// satisfy it -- if the leftmost match starts later, no match begins at the
 /// search position at all -- so testing its start is exact rather than an
-/// approximation. `text` already starts at the run's `{offset, N}`, so position
-/// zero is that search position.
+/// approximation. The original subject remains intact for anchors and
+/// lookbehind; `start` is the translated run offset in that subject.
 fn find_match<'t>(
     regex: &Regex,
     text: &'t str,
+    start: usize,
     notempty: bool,
     anchored: bool,
 ) -> Option<Captures<'t>> {
     if anchored {
-        let caps = regex.captures(text).ok().flatten()?;
+        let caps = regex.captures_from_pos(text, start).ok().flatten()?;
         let m = caps.get(0)?;
-        if m.start() != 0 || (notempty && m.start() == m.end()) {
+        if m.start() != start || (notempty && m.start() == m.end()) {
             return None;
         }
         return Some(caps);
     }
     if !notempty {
-        return regex.captures(text).ok().flatten();
+        return regex.captures_from_pos(text, start).ok().flatten();
     }
-    let mut pos = 0usize;
+    let mut pos = start;
     loop {
         match regex.captures_from_pos(text, pos).ok().flatten() {
             None => return None,
@@ -1983,8 +1984,10 @@ pub fn bif_re_run_2_selected<'call>(
 
 /// Match with capture, offset and global options. `re:replace` and `re:split`
 /// execute the loaded OTP wrappers and consume this same matching boundary.
-/// Input and result construction yield in bounded slices; engine work runs in
-/// the runtime's blocking worker pool. A runtime is required for engine work.
+/// Global matching enters the loaded `re:grun/3` helper, which calls the same
+/// single-match engine for each step. Input and result construction yield in
+/// bounded slices; engine work runs in the runtime's blocking worker pool.
+/// A runtime is required for engine work.
 
 #[dreamvm_bif_macro::bif(module = "re", name = "run", arity = 3, cost = 10)]
 pub fn bif_re_run_3_selected<'call>(

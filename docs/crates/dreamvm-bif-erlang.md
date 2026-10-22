@@ -2595,6 +2595,17 @@ destroying the program outside the registry lock. Selected `compile`, `import`, 
 apply resolution; there are no native replacement wrappers or reference-word
 lookup tables.
 
+Global `run` transfers the native invocation to the loaded `re:grun/3` export
+after option and pattern admission. Compiled inputs preserve the original MP
+and `{Options, false}`. Source inputs compile once through the existing worker,
+publish the same VM-local MP, and preserve `{Options, NeedClean, OriginalRE}`.
+The real helper owns global recursion, zero-length progress, capture rewriting
+and the public `re:run` error frame. Each `internal_run` performs one primitive
+match. Production engines do not retain a second global walker; their raw
+adapter oracle keeps its reference walker only under test configuration.
+Single-match scan receipts begin at the actual requested offset, so a later
+global step does not charge the already-scanned subject prefix again.
+
 Compiled patterns retain match-time `anchored`, offset, `notbol`, and `noteol`
 behavior. Runtime newline and BSR settings must agree with the compiled
 pattern; a conflicting convention or compile-only option raises `badarg`.
