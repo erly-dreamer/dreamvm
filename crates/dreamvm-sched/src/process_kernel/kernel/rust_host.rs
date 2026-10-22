@@ -2534,11 +2534,7 @@ impl ProcessKernel {
                  mut heap_scope,
                  mut store_roots|
                  -> Result<
-                    Option<(
-                        dreamvm_process::PreparedResidentSignalDelivery,
-                        dreamvm_process::SelectedIntrospectSourceRetirement,
-                        bool,
-                    )>,
+                    Option<SelectedIntrospectCompletion>,
                     SelectedIntrospectTargetBuildFailure,
                 > {
                     let Some((items, observed_status)) = process
@@ -2562,7 +2558,7 @@ impl ProcessKernel {
                         );
                         let request = process.rare_mut().pending_introspect.remove(0);
                         let (reply, source) = request.select_trace_info(snapshot);
-                        return Ok(Some((reply, source, false)));
+                        return Ok(Some(SelectedIntrospectCompletion::new(reply, source)));
                     }
                     let mut parsed =
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
@@ -2650,9 +2646,9 @@ impl ProcessKernel {
                         &mut heap_scope, term_lease, atom_table, build_plan, pins,
                     )?;
                     let request = process.rare_mut().pending_introspect.remove(0);
-                    let completion = request.select_result(detached);
+                    let completion = SelectedIntrospectCompletion::from_result(request, detached);
                     process.clear_selected_taskless_introspect_source();
-                    Ok(Some((completion.0, completion.1, retirement_incident)))
+                    Ok(Some(completion.with_retirement_incident(retirement_incident)))
                 },
             );
         let restored = lease.restore_origin();
@@ -2667,9 +2663,7 @@ impl ProcessKernel {
             }
         };
         let completion = match transaction {
-            Ok(Some((reply, source, incident))) => Some(
-                SelectedIntrospectCompletion::new(reply, source).with_retirement_incident(incident),
-            ),
+            Ok(Some(completion)) => Some(completion),
             Ok(None) => None,
             Err(failure) => {
                 return if restored.is_err() {
@@ -2679,6 +2673,9 @@ impl ProcessKernel {
                 };
             }
         };
+        let completion = completion
+            .map(|completion| self.prepare_selected_introspect_completion(pid, completion))
+            .transpose()?;
         let settled = completion
             .map(|completion| {
                 self.with_resident_owner(|owner| {

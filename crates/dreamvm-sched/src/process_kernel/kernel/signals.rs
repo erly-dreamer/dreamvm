@@ -3791,6 +3791,16 @@ impl ProcessKernel {
                     let _ = self.publish_pending_trap(pid);
                 }
 
+                Signal::ImplicitReceiveMarker { reference } => {
+                    let words = reference
+                        .ids()
+                        .try_into()
+                        .expect("an implicit receive retains its original VM-minted reference");
+                    self.with_resident_mut(pid, |process| {
+                        process.inbox.apply_required_recv_marker(words);
+                    });
+                }
+
                 Signal::PrimitivePortConnectGrant { grant } => {
                     #[cfg(feature = "beam")]
                     if let Some(deliveries) = deliveries {

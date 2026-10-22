@@ -3973,7 +3973,7 @@ pub(crate) struct SelectedCallTraceEvaluationHolderOwnerFlight {
     pending_emission: Option<SelectedCallTracePendingEmission>,
     meta_callback: Option<Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>>,
     meta_probe_accepted: bool,
-    armed_return_trace: Option<Box<ReturnTraceMark>>,
+    armed_return_trace: Option<ReturnAttachmentBox>,
     arguments_source: crate::resident_owner_transfer::Flight<Option<SelectedCallTraceSource>>,
     exact_inputs:
         crate::resident_owner_transfer::Flight<Option<selected_call_trace::SourceRequest>>,

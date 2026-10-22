@@ -1653,24 +1653,23 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     }
 
     let native_started = std::time::Instant::now();
-    let workspace =
-        match Task::try_prepare_lexical_semantic_workspace_slot(workspace_slot) {
-            Ok(workspace) => workspace,
-            Err(_) => {
-                // Admission failed before native entry. Keep the dispatcher at the
-                // callee and let ordinary bytecode handle this call.
-                return run_dispatcher_with_native_term_entry(
-                    dispatcher,
-                    Some(executor),
-                    None,
-                    parked_native_callers,
-                    epoch,
-                    trace_generation,
-                    identity_runtime_owner,
-                    quiet_refill,
-                );
-            }
-        };
+    let workspace = match Task::try_prepare_lexical_semantic_workspace_slot(workspace_slot) {
+        Ok(workspace) => workspace,
+        Err(_) => {
+            // Admission failed before native entry. Keep the dispatcher at the
+            // callee and let ordinary bytecode handle this call.
+            return run_dispatcher_with_native_term_entry(
+                dispatcher,
+                Some(executor),
+                None,
+                parked_native_callers,
+                epoch,
+                trace_generation,
+                identity_runtime_owner,
+                quiet_refill,
+            );
+        }
+    };
 
     dispatcher.with_native_term_entry_lexical(
         workspace,
@@ -5036,11 +5035,7 @@ impl Scheduler {
 
         let interp = process
             .with_selected_fiber_bootstrap_term_scope(|scope| {
-                ProcessImpl::new_selected_fiber_bootstrap_in_term_scope(
-                    pid.clone(),
-                    scope,
-                    token,
-                )
+                ProcessImpl::new_selected_fiber_bootstrap_in_term_scope(pid.clone(), scope, token)
             })
             .map_err(|_| DirectSpawnError::SystemLimit)?
             .map_err(|_| DirectSpawnError::SystemLimit)?;
@@ -5362,9 +5357,8 @@ impl Scheduler {
             None
         };
 
-        let mut interp = process.with_initial_term_scope(|scope| {
-            ProcessImpl::new_in_term_scope(pid.clone(), scope)
-        });
+        let mut interp = process
+            .with_initial_term_scope(|scope| ProcessImpl::new_in_term_scope(pid.clone(), scope));
         let mut arguments = Some(arguments);
         if argument_count != 0 {
             let atom_table = self.kernel.state().atom_table();
@@ -12432,6 +12426,36 @@ impl Scheduler {
                 Err(error) => panic!("resident Store dequeue failed: {error:?}"),
             };
 
+            // The target request cannot be retired or its continuation run
+            // until its detached result has acquired ordinary message roots.
+            // Refusal restores the same first request before later lifecycle
+            // effects, without publishing a partial reply.
+            if let Some((pid, completion)) = selected_introspect_retirement.borrow_mut().take() {
+                match self
+                    .kernel
+                    .prepare_selected_introspect_completion(&pid, completion)
+                {
+                    Ok(completion) => {
+                        let settled = self.kernel.with_resident_owner(|owner| {
+                            crate::process_kernel::commit_selected_introspect_completion(
+                                owner, completion,
+                            )
+                        });
+                        if let Err(incident) = settled {
+                            self.terminate_process_immediately_with_incident(
+                                &pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                        }
+                    }
+                    Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Retry) => {
+                        self.nominate_selected_resident_service(&pid, 0);
+                    }
+                    Err(_) => unreachable!("off-lease result promotion only refuses storage"),
+                }
+            }
+
             // Frame materialization and crossed-frame cancellation only mark
             // the original parked controls. Take each owner through the Task,
             // restore that short task loan, then retire its executable lease.
@@ -12623,19 +12647,6 @@ impl Scheduler {
 
             if let Some(pid) = selected_signal_service.borrow_mut().take() {
                 self.nominate_selected_resident_service(&pid, 0);
-            }
-
-            if let Some((pid, completion)) = selected_introspect_retirement.borrow_mut().take() {
-                let settled = self.kernel.with_resident_owner(|owner| {
-                    crate::process_kernel::commit_selected_introspect_completion(owner, completion)
-                });
-                if let Err(incident) = settled {
-                    self.terminate_process_immediately_with_incident(
-                        &pid,
-                        ExitReason::SystemLimit,
-                        incident,
-                    );
-                }
             }
 
             let completed = crate::PendingSelectedCompletedSlot {

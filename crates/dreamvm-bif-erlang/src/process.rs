@@ -3283,13 +3283,41 @@ fn selected_process_info_key_is_valid(key: TermRef<'_>) -> Result<bool, ()> {
     .ok_or(())?
 }
 
+// OTP pi_args[] decides whether even a missing target enters send_signal.
+fn selected_process_info_force_signal(key: &str) -> bool {
+    matches!(
+        key,
+        "current_function"
+            | "messages"
+            | "links"
+            | "monitors"
+            | "monitored_by"
+            | "dictionary"
+            | "memory"
+            | "binary"
+            | "backtrace"
+            | "total_heap_size"
+            | "suspending"
+            | "current_location"
+            | "current_stacktrace"
+            | "magic_ref"
+            | "label"
+    )
+}
+
 fn selected_process_info_request(
     args: BifArgs<'_>,
-) -> Result<(SelectedIntrospectRequest, u32), ()> {
+) -> Result<(SelectedIntrospectRequest, u32, bool), ()> {
     args.with_term_ref(1, |key| {
         if let Some(atom) = key.as_atom().map_err(|_| ())? {
             return selected_process_info_atom_request(&atom)
-                .map(|request| (request, 1))
+                .map(|request| {
+                    (
+                        request,
+                        1,
+                        selected_process_info_force_signal(atom.as_str()),
+                    )
+                })
                 .ok_or(());
         }
         if key.tuple_arity().map_err(|_| ())? == Some(2) {
@@ -3304,10 +3332,11 @@ fn selected_process_info_request(
                     request_argument: 1,
                     tuple_element: 1,
                 })
-                .map(|request| (request, 1))
+                .map(|request| (request, 1, true))
                 .ok_or(());
         }
 
+        let mut force_signal = false;
         let mut valid = true;
         let mut projection_failed = false;
         let mut charged_items = 0u32;
@@ -3321,6 +3350,7 @@ fn selected_process_info_request(
                                 valid = false;
                                 return false;
                             }
+                            force_signal |= selected_process_info_force_signal(atom.as_str());
                             // OTP caches each ordinary atom key's value in
                             // part_res[ix]. Duplicates reuse that one billed
                             // process_info_aux call.
@@ -3332,6 +3362,7 @@ fn selected_process_info_request(
                         }
                         Ok(None) => match selected_process_info_key_is_valid(item) {
                             Ok(true) => {
+                                force_signal = true;
                                 // Tuple2 dictionary keys bypass part_res and
                                 // call process_info_aux for every occurrence.
                                 charged_items = charged_items.saturating_add(1);
@@ -3369,33 +3400,10 @@ fn selected_process_info_request(
                 request_argument: 1,
             },
             charged_items,
+            force_signal,
         ))
     })
     .map_err(|_| ())?
-}
-
-fn selected_process_info_trap<'call>(
-    wait: dreamvm_resources::ResidentIntrospectReplyWait,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
-        match wait.await {
-            dreamvm_resources::ResidentIntrospectResult::Undefined => {
-                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
-                    |builder| {
-                        let value = builder.atom(Atom::known("undefined"))?;
-                        builder.select_result(value)
-                    },
-                ))
-            }
-            dreamvm_resources::ResidentIntrospectResult::DebuggerContextUnavailable
-            | dreamvm_resources::ResidentIntrospectResult::TraceInfo(_) => {
-                panic!("a process-info request receives only its own result purpose")
-            }
-            dreamvm_resources::ResidentIntrospectResult::Term(value) => {
-                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_detached(value))
-            }
-        }
-    }))
 }
 
 /// `erlang:process_info/2` reads one process-information item or an ordered list.
@@ -3436,7 +3444,7 @@ fn bif_process_info_selected<'call>(
                 .expect("a rejected PID projection leaves the terminal available");
         }
     };
-    let (request, items) = match selected_process_info_request(args) {
+    let (request, items, force_signal) = match selected_process_info_request(args) {
         Ok(request) => request,
         Err(()) => {
             return call
@@ -3457,20 +3465,18 @@ fn bif_process_info_selected<'call>(
                     .expect("a rejected undefined build leaves the exception terminal available")
             });
     }
-    let wait = match process.select_introspection(target, request, items) {
-        Ok(wait) => wait,
-        Err(()) => {
-            return call
-                .raise(ExceptionSpec::RustPanic)
-                .expect("a rejected introspection effect leaves the terminal available");
-        }
-    };
-    // The direct self consumer settles this effect's item and observed-work
-    // receipt after its snapshot. Foreign requests use signal transport:
-    // OTP-29.0.5 erl_bif_info.c::send_signal bypasses caller BUMP_REDS, and
-    // erl_proc_sig_queue.c::handle_process_info bills target signal service.
-    // The foreign reply therefore returns only its value, not a caller bill.
-    selected_process_info_trap(wait)
+    let outcome = call
+        .return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("a refused query marker leaves its exception terminal")
+        });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_process_info(target, request, items, force_signal)
+            .expect("one canonical process-info call selects one effect");
+    }
+    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -3534,19 +3540,23 @@ fn bif_process_info_1_selected<'call>(
                     .expect("a rejected undefined build leaves the exception terminal available")
             });
     }
-    let wait = match process.select_introspection(
-        target,
-        SelectedIntrospectRequest::DefaultList,
-        PROCESS_INFO_DEFAULT_KEYS.len() as u32,
-    ) {
-        Ok(wait) => wait,
-        Err(()) => {
-            return call
-                .raise(ExceptionSpec::RustPanic)
-                .expect("a rejected introspection effect leaves the terminal available");
-        }
-    };
-    selected_process_info_trap(wait)
+    let outcome = call
+        .return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("a refused query marker leaves its exception terminal")
+        });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_process_info(
+                target,
+                SelectedIntrospectRequest::DefaultList,
+                PROCESS_INFO_DEFAULT_KEYS.len() as u32,
+                true,
+            )
+            .expect("one canonical process-info call selects one effect");
+    }
+    outcome
 }
 
 // ---------------------------------------------------------------------------

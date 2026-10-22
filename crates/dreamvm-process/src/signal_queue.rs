@@ -211,6 +211,9 @@ pub enum ResidentSignalExitOrigin {
     reason = "prepared reply receipts retain their exact owners without a second fallible allocation"
 )]
 pub enum Signal {
+    /// Ordered save-end boundary for a canonical implicit reply receive.
+    #[doc(hidden)]
+    ImplicitReceiveMarker { reference: Ref },
     /// An exit signal sent directly via `erlang:exit/2` or propagated from
     /// a dying linked process.
     ///
@@ -690,6 +693,9 @@ impl Signal {
     /// the owning inbox.
     pub(crate) fn assert_detached_root_contract(&self) {
         match self {
+            Self::ImplicitReceiveMarker { reference } => {
+                let _: &Ref = reference;
+            }
             Self::Exit {
                 from,
                 origin,
@@ -922,6 +928,7 @@ impl Signal {
             | Self::Unlink { .. }
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
+            | Self::ImplicitReceiveMarker { .. }
             | Self::InternalSystemTask { .. }
             | Self::PersistentTermRelease { .. }
             | Self::GroupLeaderRequest { .. }
@@ -1048,6 +1055,7 @@ impl Signal {
             | Self::Unlink { .. }
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
+            | Self::ImplicitReceiveMarker { .. }
             | Self::InternalSystemTask { .. }
             | Self::PersistentTermRelease { .. }
             | Self::GroupLeaderRequest { .. }

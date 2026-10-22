@@ -3816,6 +3816,15 @@ impl Inbox {
                 final_state
             }
             SchedulerResidentInboxPostcommitKind::Signal { credit, mut signal } => {
+                let implicit_marker = match signal.as_ref() {
+                    Signal::ImplicitReceiveMarker { reference } => Some(
+                        reference
+                            .ids()
+                            .try_into()
+                            .expect("an implicit receive uses its original VM-minted reference"),
+                    ),
+                    _ => None,
+                };
                 if let Some(service) = &self.seq_trace_generation {
                     match signal.as_mut() {
                         Signal::AliasMsg { token, .. } => {
@@ -3829,6 +3838,9 @@ impl Inbox {
                     }
                 }
                 self.entries.push_back(InboxEntry::Signal(signal));
+                if let Some(reference) = implicit_marker {
+                    self.record_required_recv_marker(reference);
+                }
                 let final_state = credit.final_state;
                 credit.reservation.finish();
                 final_state

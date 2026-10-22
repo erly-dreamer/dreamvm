@@ -1011,6 +1011,16 @@ pub enum RecvMarkerState {
         /// Internal reference words bound to this marker slot.
         ref_words: [u32; 3],
     },
+    /// An implicit reply receive whose ordered Arrival marker is not installed.
+    RequiredPending {
+        /// Original VM-minted reference shared with the reply and helper.
+        ref_words: [u32; 3],
+    },
+    /// The same implicit receive, with exact Inbox watermarks installed.
+    RequiredReady {
+        /// The same protected binding at its installed FIFO position.
+        ref_words: [u32; 3],
+    },
 }
 
 /// One entry in the selective receive marker table.
@@ -1035,6 +1045,36 @@ pub struct RecvMarkerTable {
     pub next_token: i64,
     /// Monotonic counter for allocation ordering.
     pub next_alloc_order: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecvMarkerTableBox(Box<[RecvMarkerTable; 1]>);
+
+impl RecvMarkerTableBox {
+    fn try_new() -> Result<Self, ()> {
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| ())?;
+        if storage.capacity() != 1 {
+            return Err(());
+        }
+        storage.push(RecvMarkerTable::default());
+        Ok(Self(storage.into_boxed_slice().try_into().unwrap_or_else(
+            |_| unreachable!("one marker table retains its admitted storage"),
+        )))
+    }
+}
+
+impl core::ops::Deref for RecvMarkerTableBox {
+    type Target = RecvMarkerTable;
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl core::ops::DerefMut for RecvMarkerTableBox {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,7 +1171,7 @@ pub struct Inbox {
     /// Fragment words of on-heap messages currently waiting in the inbox.
     queued_on_heap_fragment_words: u32,
     /// Selective receive marker table (OTP parity optimization), lazily boxed on first non-empty reservation.
-    recv_markers: Option<Box<RecvMarkerTable>>,
+    recv_markers: Option<RecvMarkerTableBox>,
 }
 
 impl Inbox {
@@ -2089,6 +2129,20 @@ impl Inbox {
         Ok(Some(candidate))
     }
 
+    /// Qualify the current BEAM save cursor without exposing its payload.
+    /// The interpreter uses this only after an implicit receive has changed
+    /// that cursor, before its original terminal resumes.
+    #[doc(hidden)]
+    pub fn current_beam_receive_candidate(
+        &self,
+    ) -> Result<Option<ResidentReceiveCandidate>, ResidentReceiveCandidateRejection> {
+        let candidate = self.next_resident_receive_candidate()?;
+        Ok(candidate.map(|mut candidate| {
+            candidate.role = ResidentReceiveCandidateRole::BeamMatch;
+            candidate
+        }))
+    }
+
     /// Validate the original seat before its required self-signal Service.
     #[doc(hidden)]
     pub fn validate_receive_candidate_before_self_signal_drain(
@@ -2308,9 +2362,14 @@ impl Inbox {
         if self.entries.is_empty() && self.priority_messages.is_empty() {
             return None;
         }
+        self.reserve_recv_marker_slot()
+    }
 
-        // Pick first free slot, or evict slot with minimum alloc_order (LRU reuse).
-        let recv_markers = self.recv_markers.get_or_insert_with(Box::default);
+    fn reserve_recv_marker_slot(&mut self) -> Option<i64> {
+        if self.recv_markers.is_none() {
+            self.recv_markers = Some(RecvMarkerTableBox::try_new().ok()?);
+        }
+        let recv_markers = self.recv_markers.as_mut()?;
         let slot_idx = if let Some(idx) = recv_markers
             .slots
             .iter()
@@ -2322,9 +2381,15 @@ impl Inbox {
                 .slots
                 .iter()
                 .enumerate()
+                .filter(|(_, slot)| {
+                    !matches!(
+                        slot.state,
+                        RecvMarkerState::RequiredPending { .. }
+                            | RecvMarkerState::RequiredReady { .. }
+                    )
+                })
                 .min_by_key(|(_, slot)| slot.alloc_order)
-                .map(|(idx, _)| idx)
-                .unwrap_or(0)
+                .map(|(idx, _)| idx)?
         };
 
         recv_markers.next_token = recv_markers.next_token.wrapping_add(1);
@@ -2344,6 +2409,56 @@ impl Inbox {
         };
 
         Some(token)
+    }
+
+    /// Reserve the existing marker owner for one implicit reply receive.
+    ///
+    /// Required bindings cannot be evicted by compiler marker reservations.
+    /// Refusal occurs before the target request becomes visible.
+    #[doc(hidden)]
+    pub fn reserve_required_recv_marker(&mut self, ref_words: [u32; 3]) -> bool {
+        let Some(token) = self.reserve_recv_marker_slot() else {
+            return false;
+        };
+        self.bind_recv_marker(token, Some(ref_words));
+        let table = self
+            .recv_markers
+            .as_mut()
+            .expect("reservation retains its table");
+        let slot = table.slots.iter_mut().find(|slot| {
+            matches!(slot.state, RecvMarkerState::Bound { ref_words: words } if words == ref_words)
+        }).expect("a fresh implicit reference retains its exact binding");
+        slot.state = RecvMarkerState::RequiredPending { ref_words };
+        true
+    }
+
+    pub(super) fn record_required_recv_marker(&mut self, ref_words: [u32; 3]) {
+        let Some(table) = self.recv_markers.as_mut() else {
+            return;
+        };
+        let Some(slot) = table.slots.iter_mut().find(|slot| {
+            matches!(slot.state, RecvMarkerState::RequiredPending { ref_words: words } if words == ref_words)
+        }) else { return; };
+        // Capture this marker's installed position, not a later fold's tail.
+        slot.ordinary_watermark = self.entries.len();
+        slot.priority_watermark = self.priority_messages.len();
+        slot.state = RecvMarkerState::RequiredReady { ref_words };
+    }
+
+    /// Apply only the exact still-live implicit marker, then release its slot.
+    /// A marker canceled before target admission is inert when it later folds.
+    #[doc(hidden)]
+    pub fn apply_required_recv_marker(&mut self, ref_words: [u32; 3]) -> bool {
+        let Some(table) = self.recv_markers.as_mut() else {
+            return false;
+        };
+        let Some(slot) = table.slots.iter_mut().find(|slot| {
+            matches!(slot.state, RecvMarkerState::RequiredReady { ref_words: words } if words == ref_words)
+        }) else { return false; };
+        self.save_ptr = slot.ordinary_watermark.min(self.entries.len());
+        self.priority_save_ptr = slot.priority_watermark.min(self.priority_messages.len());
+        *slot = RecvMarkerSlot::default();
+        true
     }
 
     /// Bind a reserved receive marker token to an internal reference identity.
@@ -2401,7 +2516,11 @@ impl Inbox {
         };
         if let Some(words) = ref_words {
             for slot in &mut recv_markers.slots {
-                if matches!(slot.state, RecvMarkerState::Bound { ref_words: w } if w == words) {
+                if matches!(slot.state,
+                    RecvMarkerState::Bound { ref_words: w }
+                    | RecvMarkerState::RequiredPending { ref_words: w }
+                    | RecvMarkerState::RequiredReady { ref_words: w } if w == words)
+                {
                     *slot = RecvMarkerSlot::default();
                 }
             }
@@ -2442,7 +2561,12 @@ impl Inbox {
             return;
         };
         for slot in &mut recv_markers.slots {
-            if !matches!(slot.state, RecvMarkerState::Free) && index <= slot.ordinary_watermark {
+            let precedes_boundary = if matches!(slot.state, RecvMarkerState::RequiredReady { .. }) {
+                index < slot.ordinary_watermark
+            } else {
+                index <= slot.ordinary_watermark
+            };
+            if !matches!(slot.state, RecvMarkerState::Free) && precedes_boundary {
                 slot.ordinary_watermark += 1;
             }
         }
@@ -2500,7 +2624,7 @@ impl Inbox {
         let _: &mut u64 = removals;
         let _: &mut u32 = received_fragment_words;
         let _: &mut u32 = queued_on_heap_fragment_words;
-        let _: &mut Option<Box<RecvMarkerTable>> = recv_markers;
+        let _: &mut Option<RecvMarkerTableBox> = recv_markers;
         let _: fn(&Signal) = Signal::assert_detached_root_contract;
         let mut visited_roots = 0usize;
         let mut pending_roots = 0usize;

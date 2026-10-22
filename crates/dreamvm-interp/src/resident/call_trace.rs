@@ -390,7 +390,7 @@ pub(crate) struct SelectedCallTraceEvaluationHolder {
     pub(crate) pending_emission: Option<SelectedCallTracePendingEmission>,
     pub(crate) meta_callback: Option<Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>>,
     pub(crate) meta_probe_accepted: bool,
-    pub(crate) armed_return_trace: Option<Box<ReturnTraceMark>>,
+    pub(crate) armed_return_trace: Option<ReturnAttachmentBox>,
     pub(crate) arguments_source: Option<SelectedCallTraceSource>,
     pub(crate) exact_inputs: Option<selected_call_trace::SourceRequest>,
     pub(crate) source_cache: selected_call_trace::SourceCache,

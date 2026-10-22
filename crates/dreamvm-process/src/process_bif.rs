@@ -982,6 +982,14 @@ pub enum SelectedProcessBifEffect {
         /// Valid depth or the target-ordered invalid-operation sentinel.
         save_calls: Option<usize>,
     },
+    /// Execute canonical process-info under its real BEAM consumer.
+    ProcessInfo {
+        target: Pid,
+        request: SelectedIntrospectRequest,
+        item_reductions: u32,
+        /// OTP enters send_signal before target lookup for these keys.
+        force_signal: bool,
+    },
     /// Queue one ordered process-introspection request or deliver the
     /// immediate `undefined` fallback.
     Introspection {
@@ -2374,6 +2382,32 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(wait)
     }
 
+    /// Select the canonical synchronous marker without allocating a future.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn select_process_info(
+        &mut self,
+        target: Pid,
+        request: SelectedIntrospectRequest,
+        item_reductions: u32,
+        force_signal: bool,
+    ) -> Result<(), ()> {
+        if self.effect.is_some()
+            || target
+                .local_parts(self.residents.identity_domain())
+                .is_none()
+        {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::ProcessInfo {
+            target,
+            request,
+            item_reductions,
+            force_signal,
+        });
+        Ok(())
+    }
+
     /// Stage one ordered selected process-introspection request.
     ///
     /// `items` may retain immutable request values, but never a resident word.
@@ -3226,6 +3260,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::ProcessFlag(_)
                     | SelectedProcessBifEffect::ProcessFlagRequest { .. }
+                    | SelectedProcessBifEffect::ProcessInfo { .. }
                     | SelectedProcessBifEffect::SystemFlag(_)
                     | SelectedProcessBifEffect::SystemInfo(_)
                     | SelectedProcessBifEffect::NativeInfo(_)

@@ -265,17 +265,20 @@ impl ProcessImpl {
         request: &ResidentReceiveRemovalRequest,
         read: impl for<'candidate> FnOnce(&'candidate dreamvm_process::ResidentReceiveCandidate) -> R,
     ) -> Result<R, ResidentReceiveFailure> {
-        let holder = self
-            .resident_receive_candidate
-            .as_ref()
-            .ok_or(ResidentReceiveFailure::StaleCandidate)?;
-        if holder.candidate.generation() != request.generation
-            || holder.selection_ip != request.selection_ip
+        let Some(crate::ResidentReceiveCandidateHolder::Selected {
+            candidate,
+            selection_ip,
+        }) = self.resident_receive_candidate.as_ref()
+        else {
+            return Err(ResidentReceiveFailure::StaleCandidate);
+        };
+        if candidate.generation() != request.generation
+            || *selection_ip != request.selection_ip
             || request.resume_ip != self.ip
         {
             return Err(ResidentReceiveFailure::StaleCandidate);
         }
-        Ok(read(&holder.candidate))
+        Ok(read(candidate))
     }
 
     /// Finish one trace-settled selected receive exactly once.
@@ -287,11 +290,12 @@ impl ProcessImpl {
             .resume_ip
             .checked_add(1)
             .expect("a live remove_message instruction has one successor slot");
-        let holder = self
-            .resident_receive_candidate
-            .take()
-            .expect("a prevalidated selected receive retains its candidate barrier");
-        assert_eq!(holder.selection_ip, request.selection_ip);
+        let Some(crate::ResidentReceiveCandidateHolder::Selected { selection_ip, .. }) =
+            self.resident_receive_candidate.take()
+        else {
+            unreachable!("a prevalidated selected receive retains its candidate barrier");
+        };
+        assert_eq!(selection_ip, request.selection_ip);
         self.ip = next_ip;
     }
 
@@ -307,8 +311,10 @@ impl ProcessImpl {
         &self,
         inbox: &dreamvm_process::Inbox,
     ) -> Result<(), dreamvm_process::ResidentReceiveCandidateRejection> {
-        if let Some(holder) = &self.resident_receive_candidate {
-            inbox.validate_receive_candidate_before_self_signal_drain(&holder.candidate)?;
+        if let Some(crate::ResidentReceiveCandidateHolder::Selected { candidate, .. }) =
+            &self.resident_receive_candidate
+        {
+            inbox.validate_receive_candidate_before_self_signal_drain(candidate)?;
         }
         Ok(())
     }
@@ -319,8 +325,10 @@ impl ProcessImpl {
         &mut self,
         inbox: &mut dreamvm_process::Inbox,
     ) -> Result<(), dreamvm_process::ResidentReceiveCandidateRejection> {
-        if let Some(holder) = &mut self.resident_receive_candidate {
-            inbox.refresh_receive_candidate_after_self_signal_drain(&mut holder.candidate)?;
+        if let Some(crate::ResidentReceiveCandidateHolder::Selected { candidate, .. }) =
+            &mut self.resident_receive_candidate
+        {
+            inbox.refresh_receive_candidate_after_self_signal_drain(candidate)?;
         }
         Ok(())
     }
@@ -329,7 +337,19 @@ impl ProcessImpl {
     #[doc(hidden)]
     #[must_use]
     pub fn has_active_resident_receive_candidate(&self) -> bool {
-        self.resident_receive_candidate.is_some()
+        matches!(
+            self.resident_receive_candidate,
+            Some(crate::ResidentReceiveCandidateHolder::Selected { .. })
+        )
+    }
+
+    /// Retain the one current BEAM cursor after an implicit query receive.
+    ///
+    /// This replaces only the scalar selection barrier. Its old matched word
+    /// remains in the ordinary register and Inbox root inventories.
+    #[doc(hidden)]
+    pub fn authorize_current_receive_cursor(&mut self) {
+        self.resident_receive_candidate = Some(crate::ResidentReceiveCandidateHolder::Current);
     }
 
     /// Validate one SelectVal request before entering the complete root scope.

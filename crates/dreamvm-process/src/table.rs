@@ -3508,6 +3508,21 @@ impl PreparedResidentSignalDelivery {
         batch.select_trace_info_result(snapshot);
     }
 
+    /// Whether this request returns through the caller's real BEAM receive.
+    #[doc(hidden)]
+    pub fn is_process_info_message(&self) -> bool {
+        matches!(&self.batch, PreparedResidentDeliveryBatch::SystemTaskReply(batch) if batch.is_process_info())
+    }
+
+    /// Select the same-backing ordinary reply after detached promotion.
+    #[doc(hidden)]
+    pub fn select_process_info_message(&mut self, result: OwnedTerm) {
+        let PreparedResidentDeliveryBatch::SystemTaskReply(batch) = &mut self.batch else {
+            unreachable!("the canonical query retains its ordinary reply")
+        };
+        batch.select_process_info_result(result);
+    }
+
     /// Select one served introspection result immediately before publication.
     #[doc(hidden)]
     pub fn select_introspect_result(&mut self, result: dreamvm_term::DetachedTerm) {
@@ -4436,6 +4451,31 @@ impl PreparedResidentDeliveryRoute {
             route: self.0,
             batch: PreparedResidentDeliveryBatch::SystemTaskReply(batch),
         })
+    }
+
+    /// Prepare the ordinary `{Ref, Value}` reply before request visibility.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_process_info_reply(
+        self,
+        reference: dreamvm_term::Ref,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch =
+            crate::inbox::PreparedResidentSystemTaskReplyBatch::try_process_info(reference)?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::SystemTaskReply(batch),
+        })
+    }
+
+    /// Place the implicit receive boundary in the caller's original FIFO.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_implicit_receive_marker(
+        self,
+        reference: dreamvm_term::Ref,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        self.prepare_identity_unit(crate::Signal::ImplicitReceiveMarker { reference })
     }
 
     /// Bind one destination-built selected call trace to this stable route.
@@ -8133,11 +8173,34 @@ fn commit_prepared_resident_signal_delivery_after_source(
     owner: &mut impl ResidentOwner,
     delivery: PreparedResidentSignalDelivery,
 ) -> std::thread::Result<bool> {
-    let PreparedResidentSignalDelivery { route, batch } = delivery;
+    let PreparedResidentSignalDelivery { route, mut batch } = delivery;
     let route = match route {
         PreparedResidentDeliveryTarget::Routed(route) => route,
         PreparedResidentDeliveryTarget::OwnerLocal(target) => {
-            return match owner.commit_owner_local_arrival(&target, batch.into_owner_local()) {
+            let prepared_storage = match &mut batch {
+                PreparedResidentDeliveryBatch::SystemTaskReply(batch) => {
+                    batch.take_owner_local_storage()
+                }
+                _ => None,
+            };
+            let publication = if let Some(storage) = prepared_storage {
+                match owner.prepare_owner_local_arrival(&target) {
+                    Ok(Some(prepared)) => owner.commit_prepared_owner_local_arrival(
+                        prepared,
+                        batch.into_owner_local(),
+                        &mut Some(storage),
+                    ),
+                    // The resident action index was admitted with the target.
+                    // A closed caller retires this already complete reply.
+                    Ok(None) => Ok(crate::OwnerLocalArrivalCommit::Rejected(
+                        batch.into_owner_local(),
+                    )),
+                    Err(()) => panic!("an admitted reply retains its resident action slot"),
+                }
+            } else {
+                owner.commit_owner_local_arrival(&target, batch.into_owner_local())
+            };
+            return match publication {
                 Ok(crate::OwnerLocalArrivalCommit::Accepted) => Ok(true),
                 Ok(crate::OwnerLocalArrivalCommit::Rejected(batch)) => {
                     let mut first = None;
@@ -8431,7 +8494,8 @@ pub fn commit_prepared_resident_literal_release_with<O: ResidentOwner>(
     }
 }
 
-fn commit_prepared_rootless_signal_delivery_with<O: ResidentOwner>(
+#[doc(hidden)]
+pub fn commit_prepared_rootless_signal_delivery_with<O: ResidentOwner>(
     owner: &mut O,
     delivery: PreparedResidentSignalDelivery,
     permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,

@@ -542,6 +542,9 @@ pub enum ResidentStagedSignal {
     reason = "the move-only staged protocol retains its complete admitted owner inline"
 )]
 pub(super) enum StagedSignalKind {
+    ImplicitReceiveMarker {
+        reference: Ref,
+    },
     Monitor {
         ref_id: Ref,
         by: dreamvm_term::Pid,
@@ -663,6 +666,9 @@ pub(super) enum StagedSignalKind {
 impl StagedSignalKind {
     fn assert_detached_root_contract(&self) {
         match self {
+            Self::ImplicitReceiveMarker { reference } => {
+                let _: &Ref = reference;
+            }
             Self::Monitor {
                 ref_id,
                 by,
@@ -815,6 +821,9 @@ impl StagedSignal {
     #[doc(hidden)]
     pub fn into_resident_signal(self) -> ResidentStagedSignal {
         match self.0 {
+            StagedSignalKind::ImplicitReceiveMarker { reference } => {
+                ResidentStagedSignal::Identity(Signal::ImplicitReceiveMarker { reference })
+            }
             StagedSignalKind::Resident(recipe) => ResidentStagedSignal::Recipe(recipe),
             StagedSignalKind::ResetSeqTrace { reply } => {
                 ResidentStagedSignal::Identity(Signal::ResetSeqTrace { reply })
@@ -948,6 +957,9 @@ impl StagedSignal {
     /// signals require a typed detached cohort and destination installation.
     pub(super) fn from_identity_signal(signal: Signal) -> Self {
         Self(match signal {
+            Signal::ImplicitReceiveMarker { reference } => {
+                StagedSignalKind::ImplicitReceiveMarker { reference }
+            }
             Signal::Monitor {
                 ref_id,
                 by,

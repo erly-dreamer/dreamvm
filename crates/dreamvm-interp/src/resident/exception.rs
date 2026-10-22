@@ -2290,8 +2290,9 @@ impl ProcessImpl {
                     break;
                 }
                 if return_frame
-                    .return_trace
+                    .return_attachment
                     .as_ref()
+                    .and_then(|attachment| attachment.trace.as_ref())
                     .is_some_and(|mark| mark.native_origin.is_some())
                 {
                     continue;
@@ -2391,7 +2392,12 @@ impl ProcessImpl {
         let uncaught = matches!(&target, ResidentExceptionUnwindTarget::Uncaught);
         let trace_mark_count = self.call_stack[trace_start..]
             .iter()
-            .filter_map(|frame| frame.return_trace.as_ref())
+            .filter_map(|frame| {
+                frame
+                    .return_attachment
+                    .as_ref()
+                    .and_then(|attachment| attachment.trace.as_ref())
+            })
             .flat_map(|mark| mark.routes.iter())
             .filter(|route| route.exception && route.mark.is_some())
             .count();
@@ -2579,7 +2585,11 @@ impl ProcessImpl {
         // reconstructing their generation, route, MFA, or timestamp.
         for frame_index in (trace_start..self.call_stack.len()).rev() {
             let frame = &mut self.call_stack[frame_index];
-            if let Some(mark) = frame.return_trace.as_mut() {
+            if let Some(mark) = frame
+                .return_attachment
+                .as_mut()
+                .and_then(|attachment| attachment.trace.as_mut())
+            {
                 for (route_index, route) in mark.routes.iter_mut().enumerate().rev() {
                     if route.exception
                         && let Some(mark) = route.mark.take()
@@ -2658,7 +2668,12 @@ impl ProcessImpl {
                     || self
                         .call_stack
                         .get(pending.frame_index)
-                        .and_then(|frame| frame.return_trace.as_ref())
+                        .and_then(|frame| {
+                            frame
+                                .return_attachment
+                                .as_ref()
+                                .and_then(|attachment| attachment.trace.as_ref())
+                        })
                         .and_then(|mark| mark.routes.get(pending.route_index))
                         .is_none_or(|route| !route.exception || route.mark.is_some())
             })
@@ -2667,8 +2682,9 @@ impl ProcessImpl {
         }
         for pending in request.exception_trace_marks {
             self.call_stack[pending.frame_index]
-                .return_trace
+                .return_attachment
                 .as_mut()
+                .and_then(|attachment| attachment.trace.as_mut())
                 .expect("a validated exception mark retains its exact frame")
                 .routes[pending.route_index]
                 .mark = Some(pending.mark);
@@ -2773,14 +2789,19 @@ impl ProcessImpl {
         self.gates.expire_debugger_x_context();
         if self.call_stack[crossed_depth..].iter().any(|frame| {
             frame
-                .return_trace
+                .return_attachment
                 .as_ref()
+                .and_then(|attachment| attachment.trace.as_ref())
                 .is_some_and(|mark| !mark.profile_returns.is_empty())
         }) {
             let vm = dreamvm_bif_erlang::vm_registries::current_vm()
                 .expect("profiled exception commit retains its exact running VM");
             for frame in self.call_stack[crossed_depth..].iter_mut().rev() {
-                if let Some(mark) = frame.return_trace.as_mut() {
+                if let Some(mark) = frame
+                    .return_attachment
+                    .as_mut()
+                    .and_then(|attachment| attachment.trace.as_mut())
+                {
                     dreamvm_bif_erlang::trace::restore_selected_call_profiles(
                         &vm,
                         &self.pid,
@@ -2902,6 +2923,15 @@ impl ProcessImpl {
     /// Publish one atomically installed exception into the empty resident slot.
     #[doc(hidden)]
     pub fn install_resident_exception(&mut self, exception: ResidentException) {
+        // A helper's returned receive cursor cannot authorize a handler's
+        // terminal instruction. Ordinary selected receive seats retain their
+        // existing exception and retirement behavior.
+        if matches!(
+            self.resident_receive_candidate,
+            Some(ResidentReceiveCandidateHolder::Current)
+        ) {
+            self.resident_receive_candidate = None;
+        }
         assert!(
             self.exception.is_none(),
             "resident exception publication cannot overwrite a live holder"

@@ -486,8 +486,19 @@ pub(crate) enum SelectedIntrospectTargetBuildFailure {
 pub(crate) struct SelectedIntrospectCompletion {
     pub(crate) retirement_incident: bool,
     pub(crate) display_output: Option<Vec<u8>>,
-    pub(crate) reply: dreamvm_process::PreparedResidentSignalDelivery,
-    pub(crate) source: dreamvm_process::SelectedIntrospectSourceRetirement,
+    body: SelectedIntrospectCompletionBody,
+}
+
+#[cfg(feature = "beam")]
+enum SelectedIntrospectCompletionBody {
+    Ready {
+        reply: dreamvm_process::PreparedResidentSignalDelivery,
+        source: dreamvm_process::SelectedIntrospectSourceRetirement,
+    },
+    Snapshot {
+        request: dreamvm_process::PendingIntrospect,
+        result: dreamvm_term::DetachedTerm,
+    },
 }
 
 #[cfg(feature = "beam")]
@@ -497,11 +508,59 @@ impl SelectedIntrospectCompletion {
         source: dreamvm_process::SelectedIntrospectSourceRetirement,
     ) -> Self {
         Self {
-            reply,
-            source,
+            body: SelectedIntrospectCompletionBody::Ready { reply, source },
             display_output: None,
             retirement_incident: false,
         }
+    }
+
+    pub(crate) fn from_result(
+        request: dreamvm_process::PendingIntrospect,
+        result: dreamvm_term::DetachedTerm,
+    ) -> Self {
+        if request.reply.is_process_info_message() {
+            Self {
+                body: SelectedIntrospectCompletionBody::Snapshot { request, result },
+                display_output: None,
+                retirement_incident: false,
+            }
+        } else {
+            let (reply, source) = request.select_result(result);
+            Self::new(reply, source)
+        }
+    }
+
+    // Promotion preserves the Fragment backing. Its root-capability allocation
+    // and any failure retirement run only after all target loans are restored.
+    // The original request remains available until that allocation succeeds.
+    pub(crate) fn promote(self) -> Result<Self, dreamvm_process::PendingIntrospect> {
+        let Self {
+            body,
+            display_output,
+            retirement_incident,
+        } = self;
+        let body = match body {
+            SelectedIntrospectCompletionBody::Ready { reply, source } => {
+                SelectedIntrospectCompletionBody::Ready { reply, source }
+            }
+            SelectedIntrospectCompletionBody::Snapshot {
+                mut request,
+                result,
+            } => {
+                let result = match result.into_owned() {
+                    Ok(result) => result,
+                    Err(_) => return Err(request),
+                };
+                request.reply.select_process_info_message(result);
+                let (reply, source) = request.into_selected_reply();
+                SelectedIntrospectCompletionBody::Ready { reply, source }
+            }
+        };
+        Ok(Self {
+            body,
+            display_output,
+            retirement_incident,
+        })
     }
 
     pub(crate) fn with_retirement_incident(mut self, incident: bool) -> Self {
@@ -880,11 +939,13 @@ pub(crate) fn commit_selected_introspect_completion(
     completion: SelectedIntrospectCompletion,
 ) -> std::thread::Result<()> {
     let SelectedIntrospectCompletion {
-        reply,
-        source,
+        body,
         display_output,
         retirement_incident,
     } = completion;
+    let SelectedIntrospectCompletionBody::Ready { reply, source } = body else {
+        unreachable!("snapshot promotion precedes every reply/source terminal")
+    };
     let mut first = None;
     retain_first_panic(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

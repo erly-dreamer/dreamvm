@@ -2339,28 +2339,13 @@ pub struct ReturnFrame {
     caller_stack_words: usize,
     /// Highest restorable Y extent in this frame and the frames below it.
     retained_y_ceiling: usize,
-    /// Return-trace arming for the CALLEE this frame returns from.
+    /// Optional cold state belonging to this exact return continuation.
     ///
-    /// `Some(mark)` when a `call`-trace match spec for the callee MFA ran the
-    /// `{return_trace}` or `{exception_trace}` action: on `Return`, the
-    /// interpreter emits `{trace, Pid, return_from, {M,F,Arity}, RetVal}` (and,
-    /// for an exception unwinding through this frame, `{trace, Pid,
-    /// exception_from, {M,F,Arity}, {Class,Value}}`). `None` for ordinary
-    /// (untraced) frames -- zero overhead.
-    ///
-    /// OTP: the `return_trace` / `exception_trace` continuation pointers BEAM
-    /// pushes on the stack, counted by `p->return_trace_frames`
-    /// (`erl_trace.c:1062`, `erts_trace_return`).
-    ///
-    /// Boxed: a `ReturnTraceMark` carries two `String`s plus a `Pid` (~80B
-    /// inline), which would dominate `ReturnFrame`'s size. The mark is `None`
-    /// for every untraced call -- i.e. the entire compute-bound hot path
-    /// (`fib`/`sieve` push/pop one `ReturnFrame` per non-tail call). Boxing
-    /// keeps the common-case frame pointer-sized so a non-traced recursive
-    /// call pushes/pops ~40B instead of ~112B; the box allocates only on the
-    /// rare traced-call path. Same trade-off `Exception` makes for its rare
-    /// optional fields.
-    return_trace: Option<Box<ReturnTraceMark>>,
+    /// Actual trace routes and an accepted native-to-BEAM await may coexist.
+    /// An untraced ordinary call retains `None`; an untraced await retains only
+    /// its successful-return obligation. The pointer stays one machine word,
+    /// so ordinary recursion does not pay for cold trace or query metadata.
+    return_attachment: Option<ReturnAttachmentBox>,
     /// Exact selected ETS fold parked behind this apply-fun barrier.
     ///
     /// The call-stack position supplies the matching depth. The generation
@@ -2399,6 +2384,74 @@ impl ReturnFrame {
         self.return_module
             .as_ref()
             .map(ExecutionModuleOwner::activated_module)
+    }
+}
+
+/// Cold continuation attached to one exact call-return frame.
+///
+/// Ordinary untraced calls retain no allocation. Actual trace data and the
+/// completion of a native-to-BEAM await share this original frame attachment;
+/// an await without tracing does not acquire a trace origin or trace routes.
+#[derive(Debug)]
+pub struct ReturnAttachment {
+    trace: Option<ReturnTraceMark>,
+    await_result: Option<u32>,
+}
+
+impl ReturnAttachment {
+    fn traced(trace: ReturnTraceMark) -> Self {
+        Self {
+            trace: Some(trace),
+            await_result: None,
+        }
+    }
+}
+
+/// One allocation for the optional cold state of an exact return frame.
+#[derive(Debug)]
+#[repr(transparent)]
+pub struct ReturnAttachmentBox(Box<[ReturnAttachment; 1]>);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<ReturnAttachmentBox>>() == core::mem::size_of::<usize>());
+
+impl ReturnAttachmentBox {
+    fn traced(trace: ReturnTraceMark) -> Self {
+        Self(Box::new([ReturnAttachment::traced(trace)]))
+    }
+
+    fn try_await_result(reductions: u32) -> Result<Self, ()> {
+        let mut attachment = Self::try_empty()?;
+        attachment.await_result = Some(reductions);
+        Ok(attachment)
+    }
+
+    fn try_empty() -> Result<Self, ()> {
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| ())?;
+        if storage.capacity() != 1 {
+            return Err(());
+        }
+        storage.push(ReturnAttachment {
+            trace: None,
+            await_result: None,
+        });
+        Ok(Self(storage.into_boxed_slice().try_into().unwrap_or_else(
+            |_| unreachable!("one reserved return attachment"),
+        )))
+    }
+}
+
+impl core::ops::Deref for ReturnAttachmentBox {
+    type Target = ReturnAttachment;
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl core::ops::DerefMut for ReturnAttachmentBox {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
     }
 }
 
@@ -3086,6 +3139,17 @@ pub struct PreparedResidentDemonitorFlush {
     multi: AtomIndex,
 }
 
+/// Allocation-complete code and return continuation for a foreign query.
+#[doc(hidden)]
+pub struct PreparedResidentProcessInfoAwait {
+    owner: ExecutionModuleOwner,
+    entry_ip: usize,
+    attachment: ReturnAttachmentBox,
+    frame_depth: usize,
+    existing_frame: Option<usize>,
+    native_trace_frame: Option<usize>,
+}
+
 /// Prepared activated OTP connection fallback for one monitor-node call.
 #[doc(hidden)]
 pub struct PreparedResidentMonitorNodeFallback {
@@ -3369,9 +3433,14 @@ impl ResidentReceiveRemovalRequest {
     }
 }
 
-struct ResidentReceiveCandidateHolder {
-    candidate: dreamvm_process::ResidentReceiveCandidate,
-    selection_ip: usize,
+enum ResidentReceiveCandidateHolder {
+    Selected {
+        candidate: dreamvm_process::ResidentReceiveCandidate,
+        selection_ip: usize,
+    },
+    /// A real implicit receive has reset the one BEAM cursor. The next
+    /// original terminal qualifies that current cursor, never an outer seat.
+    Current,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6332,8 +6401,9 @@ impl ProcessImpl {
             self.native_local_call.retained_stack_caller_banks += 1;
         }
         if frame
-            .return_trace
+            .return_attachment
             .as_ref()
+            .and_then(|attachment| attachment.trace.as_ref())
             .is_some_and(|mark| mark.native_origin.is_some())
         {
             self.native_local_call.native_return_trace_frames += 1;
@@ -6368,8 +6438,9 @@ impl ProcessImpl {
                 .expect("retained_stack_caller_banks underflow");
         }
         if frame
-            .return_trace
+            .return_attachment
             .as_ref()
+            .and_then(|attachment| attachment.trace.as_ref())
             .is_some_and(|mark| mark.native_origin.is_some())
         {
             self.native_local_call.native_return_trace_frames = self
@@ -9268,8 +9339,9 @@ impl ProcessImpl {
             }
             if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL
                 || frame
-                    .return_trace
+                    .return_attachment
                     .as_ref()
+                    .and_then(|attachment| attachment.trace.as_ref())
                     .is_some_and(|mark| mark.native_origin.is_some())
             {
                 continue;
@@ -11080,7 +11152,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 return_module: Some(caller),
                 caller_y_top: self.process.y_top,
                 caller_stack_words: self.process.stack_words,
-                return_trace,
+                return_attachment: return_trace,
 
                 resident_ets_fold: None,
                 retained_y_ceiling: 0,
@@ -11282,7 +11354,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     return_module: Some(caller),
                     caller_y_top: self.process.y_top,
                     caller_stack_words: self.process.stack_words,
-                    return_trace,
+                    return_attachment: return_trace,
                     resident_ets_fold: None,
                     retained_y_ceiling: 0,
                     debugger_saved_x: None,
@@ -11422,7 +11494,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     return_module: Some(caller),
                     caller_y_top: self.process.y_top,
                     caller_stack_words: self.process.stack_words,
-                    return_trace: None,
+                    return_attachment: None,
 
                     resident_ets_fold: None,
                     retained_y_ceiling: 0,
@@ -11552,7 +11624,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     return_module: Some(caller),
                     caller_y_top: self.process.y_top,
                     caller_stack_words: self.process.stack_words,
-                    return_trace: None,
+                    return_attachment: None,
 
                     resident_ets_fold: None,
                     retained_y_ceiling: 0,
@@ -12680,11 +12752,16 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// OTP collapses return-to frames only for the same trace session.
     fn selected_tail_chain_has_return_to(call_stack: &[ReturnFrame], session_id: u64) -> bool {
         for frame in call_stack.iter().rev() {
-            if frame.return_trace.as_ref().is_some_and(|mark| {
-                mark.routes
-                    .iter()
-                    .any(|route| route.session_id == session_id && route.return_to)
-            }) {
+            if frame
+                .return_attachment
+                .as_ref()
+                .and_then(|attachment| attachment.trace.as_ref())
+                .is_some_and(|mark| {
+                    mark.routes
+                        .iter()
+                        .any(|route| route.session_id == session_id && route.return_to)
+                })
+            {
                 return true;
             }
             if frame.return_ip != TAIL_TRACE_RETURN_SENTINEL
@@ -12719,11 +12796,12 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// A normal native result reached its exact caller CP. The frame retains
     /// all frozen event authority while X0 remains under the full inventory.
     fn selected_native_trace_completion_ready(&self, ip: usize) -> bool {
-        let frame_mark = self
-            .process
-            .call_stack
-            .last()
-            .and_then(|frame| frame.return_trace.as_ref());
+        let frame_mark = self.process.call_stack.last().and_then(|frame| {
+            frame
+                .return_attachment
+                .as_ref()
+                .and_then(|attachment| attachment.trace.as_ref())
+        });
         let pending_mark = self
             .process
             .selected_call_trace
@@ -12732,7 +12810,8 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 matches!(holder.purpose, SelectedCallTracePurpose::Return { frame_depth, .. }
                 if frame_depth == self.process.call_stack.len())
             })
-            .and_then(|holder| holder.armed_return_trace.as_ref());
+            .and_then(|holder| holder.armed_return_trace.as_ref())
+            .and_then(|attachment| attachment.trace.as_ref());
         frame_mark
             .or(pending_mark)
             .and_then(|mark| mark.native_origin.as_ref())
@@ -12758,7 +12837,12 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             .process
             .call_stack
             .last()
-            .and_then(|frame| frame.return_trace.as_ref())
+            .and_then(|frame| {
+                frame
+                    .return_attachment
+                    .as_ref()
+                    .and_then(|attachment| attachment.trace.as_ref())
+            })
             .is_some_and(|mark| {
                 mark.routes
                     .iter()
@@ -12782,12 +12866,12 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
             }
         } else {
-            let Some(mark) = self
-                .process
-                .call_stack
-                .last()
-                .and_then(|frame| frame.return_trace.as_ref())
-            else {
+            let Some(mark) = self.process.call_stack.last().and_then(|frame| {
+                frame
+                    .return_attachment
+                    .as_ref()
+                    .and_then(|attachment| attachment.trace.as_ref())
+            }) else {
                 return Ok(());
             };
             if !mark
@@ -12858,14 +12942,46 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 .next_selected_call_trace_generation
                 .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
             let slot = SelectedCallTraceEvaluationOwner::reserve(self.process.ip)?;
+            // The existing trace holder retires actual trace data off-lease.
+            // Keep an independent await terminal on its exact frame while
+            // that holder emits or retries. Reserve before moving either role.
+            let mut split_trace = if self
+                .process
+                .call_stack
+                .last()
+                .and_then(|frame| frame.return_attachment.as_ref())
+                .is_some_and(|attachment| attachment.await_result.is_some())
+            {
+                Some(ReturnAttachmentBox::try_empty().map_err(|_| {
+                    InterpError::SelectedTraceSemanticService {
+                        resume_ip: self.process.ip,
+                        allocation_retry: true,
+                    }
+                })?)
+            } else {
+                None
+            };
             // All admission checks precede the move of the frame's sole marks.
-            let mark = self
+            let mut mark = self
                 .process
                 .call_stack
                 .last_mut()
-                .and_then(|frame| frame.return_trace.take())
+                .and_then(|frame| frame.return_attachment.take())
                 .expect("return admission retains the exact frame marks");
-            if mark.native_origin.is_some() {
+            if let Some(mut trace) = split_trace.take() {
+                trace.trace = mark.trace.take();
+                self.process
+                    .call_stack
+                    .last_mut()
+                    .expect("return admission retains the exact frame")
+                    .return_attachment = Some(mark);
+                mark = trace;
+            }
+            if mark
+                .trace
+                .as_ref()
+                .is_some_and(|trace| trace.native_origin.is_some())
+            {
                 self.process.native_local_call.native_return_trace_frames = self
                     .process
                     .native_local_call
@@ -12940,7 +13056,10 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             let marks = holder
                 .armed_return_trace
                 .as_ref()
-                .expect("pending return owns its frame marks");
+                .expect("pending return owns its frame marks")
+                .trace
+                .as_ref()
+                .expect("a pending trace owns real trace state");
             if holder.next_route == marks.routes.len() {
                 // Dropping the canonical source happens outside any transaction.
                 if let Some(origin) = marks.native_origin.as_ref()
@@ -12966,6 +13085,9 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     .armed_return_trace
                     .as_mut()
                     .expect("completed return retains its mark")
+                    .trace
+                    .as_mut()
+                    .expect("a pending trace owns real trace state")
                     .profile_returns;
                 dreamvm_bif_erlang::trace::restore_selected_call_profiles(
                     vm,
@@ -13064,7 +13186,22 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         self.selected_return_trace_preflight()?;
         match self.process.pop_return_frame() {
             Some(mut frame) => {
-                if let Some(mark) = frame.return_trace.as_mut() {
+                if let Some(reductions) = frame
+                    .return_attachment
+                    .as_mut()
+                    .and_then(|attachment| attachment.await_result.take())
+                {
+                    // Only a successful helper Return consumes the original
+                    // wrapper. Exception truncation drops this same frame
+                    // through pop_return_frame without paying the obligation.
+                    self.process.charge_reductions(reductions);
+                    self.process.authorize_current_receive_cursor();
+                }
+                if let Some(mark) = frame
+                    .return_attachment
+                    .as_mut()
+                    .and_then(|attachment| attachment.trace.as_mut())
+                {
                     if !mark.profile_returns.is_empty() {
                         let vm = self
                             .proc_ctx
@@ -13184,7 +13321,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 // the callee, fired now) and `return_to` (for the caller, fired
                 // after the module switch below). Bound once so both consumers
                 // share it.
-                let _return_mark = frame.return_trace;
+                let _return_mark = frame.return_attachment;
 
                 let native_caller = frame.native_caller.take();
                 // Cross-module return: switch self.cur_module back to the caller's module.
@@ -13427,7 +13564,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         request.reply_body(SelectedTraceBodyOutcome {
                             emit: true,
                             result_slot: None,
-                            return_trace: exception_trace,
+                            return_attachment: exception_trace,
                             exception_trace,
                             silent: None,
                             flag_actions: Vec::new().into_boxed_slice(),
@@ -13516,8 +13653,9 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         for frame in self.process.call_stack.iter().rev() {
             if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL
                 || frame
-                    .return_trace
+                    .return_attachment
                     .as_ref()
+                    .and_then(|attachment| attachment.trace.as_ref())
                     .is_some_and(|mark| mark.native_origin.is_some())
             {
                 continue;
@@ -13575,7 +13713,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         callee_module: &ExecutionModuleDispatchBorrow,
         target_ip: usize,
         tail_call: bool,
-    ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
+    ) -> Result<Option<ReturnAttachmentBox>, InterpError> {
         self.selected_call_trace_preflight_surface(callee_module, target_ip, tail_call, false)
     }
 
@@ -13676,7 +13814,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         target_ip: usize,
         tail_call: bool,
         include_global: bool,
-    ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
+    ) -> Result<Option<ReturnAttachmentBox>, InterpError> {
         // The idle gate comes first: an untraced call is the ordinary case and
         // needs no function lookup. `target_ip` is an export entry the loader
         // resolved, so the lookup below cannot miss for it; the assertion keeps
@@ -13713,8 +13851,9 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
                 if depth + 1 != self.process.call_stack.len()
                     || frame
-                        .return_trace
+                        .return_attachment
                         .as_ref()
+                        .and_then(|attachment| attachment.trace.as_ref())
                         .and_then(|mark| mark.native_origin.as_ref())
                         .is_none_or(|origin| origin.generation != entry.generation)
                 {
@@ -13724,9 +13863,12 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     .process
                     .pop_return_frame()
                     .expect("validated entry retains its native trace frame")
-                    .return_trace;
+                    .return_attachment;
                 if let Some(mark) = mark.as_mut() {
-                    mark.native_origin = None;
+                    mark.trace
+                        .as_mut()
+                        .expect("a prepared trace owns its state")
+                        .native_origin = None;
                 }
                 mark
             } else {
@@ -14057,7 +14199,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         include_global: bool,
         tail_call: bool,
         record_saved_entry: bool,
-    ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
+    ) -> Result<Option<ReturnAttachmentBox>, InterpError> {
         let (module, name, arity) = callee;
         if let Some(holder) = self.process.selected_call_trace.as_ref() {
             if !matches!(holder.purpose, SelectedCallTracePurpose::Entry)
@@ -14106,7 +14248,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         allocation_retry: true,
                     }
                 })?;
-                let mut mark = Box::new(ReturnTraceMark {
+                let mut mark = ReturnAttachmentBox::traced(ReturnTraceMark {
                     routes: Vec::new(),
                     profile_returns: Vec::new(),
                     native_origin: None,
@@ -14117,7 +14259,10 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     .process
                     .next_selected_call_trace_generation
                     .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
-                mark.profile_returns = dreamvm_bif_erlang::trace::admit_selected_call_profiles(
+                mark.trace
+                    .as_mut()
+                    .expect("a prepared trace owns its state")
+                    .profile_returns = dreamvm_bif_erlang::trace::admit_selected_call_profiles(
                     vm,
                     &self.process.pid,
                     self.process.trace_flags,
@@ -14144,7 +14289,11 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 if record_saved_entry {
                     self.record_saved_call_entry(&module, &name, arity);
                 }
-                return Ok((!mark.profile_returns.is_empty()).then_some(mark));
+                return Ok((mark
+                    .trace
+                    .as_ref()
+                    .is_some_and(|trace| !trace.profile_returns.is_empty()))
+                .then_some(mark));
             }
             // Every admission retains original Args once. A body or another
             // process can clear arity-only before an eventual event emits.
@@ -14235,7 +14384,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     pending_emission: None,
                     meta_callback: None,
                     meta_probe_accepted: false,
-                    armed_return_trace: Some(Box::new(ReturnTraceMark {
+                    armed_return_trace: Some(ReturnAttachmentBox::traced(ReturnTraceMark {
                         routes: terminal_routes,
                         profile_returns: Vec::new(),
                         native_origin: None,
@@ -14325,7 +14474,11 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         ResidentCodeMutationRetirement::MetaCallback(owner),
                     );
                 }
-                if let Some(mark) = holder.armed_return_trace.as_mut() {
+                if let Some(mark) = holder
+                    .armed_return_trace
+                    .as_mut()
+                    .and_then(|a| a.trace.as_mut())
+                {
                     mark.profile_returns = profiles;
                 }
                 let mark = holder.armed_return_trace.take();
@@ -14334,9 +14487,11 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 self.process.retain_resident_code_mutation_retirement(
                     ResidentCodeMutationRetirement::CallTraceHolder(retirement),
                 );
-                return Ok(
-                    mark.filter(|mark| !mark.routes.is_empty() || !mark.profile_returns.is_empty())
-                );
+                return Ok(mark.filter(|mark| {
+                    mark.trace.as_ref().is_some_and(|trace| {
+                        !trace.routes.is_empty() || !trace.profile_returns.is_empty()
+                    })
+                }));
             }
 
             let route = &holder.routes[holder.next_route];
@@ -14426,7 +14581,10 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 let terminal = holder
                     .armed_return_trace
                     .as_mut()
-                    .expect("entry admission reserves terminal route storage");
+                    .expect("entry admission reserves terminal route storage")
+                    .trace
+                    .as_mut()
+                    .expect("a pending trace owns real trace state");
                 debug_assert!(terminal.routes.len() < terminal.routes.capacity());
                 terminal.routes.push(SelectedReturnTraceRoute {
                     purpose: route_purpose,
@@ -14586,7 +14744,12 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     .process
                     .call_stack
                     .get(depth)
-                    .and_then(|frame| frame.return_trace.as_ref())
+                    .and_then(|frame| {
+                        frame
+                            .return_attachment
+                            .as_ref()
+                            .and_then(|attachment| attachment.trace.as_ref())
+                    })
                     .and_then(|mark| mark.native_origin.as_ref())
                     .is_none_or(|origin| origin.generation != entry.generation)
             {
@@ -14636,7 +14799,10 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         let prior_depth = self.process.call_stack.len();
         if let Some(mark) = mark.as_mut() {
             self.process.gates.note_native_return_trace();
-            mark.native_origin = Some(SelectedNativeTraceOrigin {
+            mark.trace
+                .as_mut()
+                .expect("a prepared trace owns its state")
+                .native_origin = Some(SelectedNativeTraceOrigin {
                 generation,
                 owner: self.cur_module.owner().catch_owner(),
                 ip,
@@ -14653,7 +14819,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 return_module: Some(self.cur_module.owner().shared_execution_handle()),
                 caller_y_top: self.process.y_top,
                 caller_stack_words: self.process.stack_words,
-                return_trace: mark,
+                return_attachment: mark,
                 resident_ets_fold: None,
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
@@ -14722,7 +14888,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             return_module: None,
             caller_y_top: self.process.y_top,
             caller_stack_words: self.process.stack_words,
-            return_trace: return_trace_mark,
+            return_attachment: return_trace_mark,
 
             resident_ets_fold: None,
             retained_y_ceiling: 0,
@@ -16517,7 +16683,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 return_module: Some(caller),
                 caller_y_top: self.process.y_top,
                 caller_stack_words: self.process.stack_words,
-                return_trace: None,
+                return_attachment: None,
                 resident_ets_fold: None,
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
@@ -16642,7 +16808,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 return_module,
                 caller_y_top: self.process.y_top,
                 caller_stack_words: self.process.stack_words,
-                return_trace: None,
+                return_attachment: None,
 
                 resident_ets_fold: None,
                 retained_y_ceiling: 0,
@@ -19237,7 +19403,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         match self.process.pop_return_frame() {
                             Some(frame)
                                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
-                                    || frame.return_trace.is_some() =>
+                                    || frame.return_attachment.is_some() =>
                             {
                                 self.process.push_return_frame(frame);
                                 self.process.resume_via_sentinel_return = true;
@@ -19568,7 +19734,8 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         }
         match self.process.pop_return_frame() {
             Some(frame)
-                if frame.return_ip == APPLY_FUN_RETURN_SENTINEL || frame.return_trace.is_some() =>
+                if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
+                    || frame.return_attachment.is_some() =>
             {
                 self.trap_terminating_sentinel(frame, future)
             }
@@ -19686,7 +19853,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         prepared: Option<(
             &NativeLocalCallEntryRequest,
             selected_native_entry::NativeLocalCallEntryCommit,
-            Option<Box<ReturnTraceMark>>,
+            Option<ReturnAttachmentBox>,
         )>,
     ) -> Result<DispatchStep, InterpError> {
         // Consume the named preflight's synthetic frame before installing the
@@ -19735,7 +19902,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             return_module: Some(caller),
             caller_y_top: self.process.y_top,
             caller_stack_words: self.process.stack_words,
-            return_trace,
+            return_attachment: return_trace,
             resident_ets_fold: None,
             retained_y_ceiling: 0,
             debugger_saved_x: None,
@@ -21029,9 +21196,10 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         }
 
         {
-            if self.process.resident_receive_candidate.is_some() {
+            if self.process.has_active_resident_receive_candidate() {
                 return Err(ResidentReceiveFailure::StaleCandidate.into());
             }
+            self.process.resident_receive_candidate = None;
             let Some(ctx) = self.proc_ctx.as_mut() else {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
                 return Ok(DispatchStep::Continue);
@@ -21056,10 +21224,11 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 candidate.is_some()
             );
             if let Some(candidate) = candidate {
-                self.process.resident_receive_candidate = Some(ResidentReceiveCandidateHolder {
-                    candidate,
-                    selection_ip: self.process.ip,
-                });
+                self.process.resident_receive_candidate =
+                    Some(ResidentReceiveCandidateHolder::Selected {
+                        candidate,
+                        selection_ip: self.process.ip,
+                    });
                 self.process.ip += 1;
             } else if *fail == Label::NO_FAIL {
                 return Err(InterpError::GuardFailedNoBranch);
@@ -21080,16 +21249,17 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         let _ = module;
 
         {
-            let holder = self
-                .process
-                .resident_receive_candidate
-                .as_ref()
-                .ok_or(ResidentReceiveFailure::StaleCandidate)?;
+            self.qualify_implicit_receive_cursor()?;
+            let Some(ResidentReceiveCandidateHolder::Selected { candidate, .. }) =
+                self.process.resident_receive_candidate.as_ref()
+            else {
+                return Err(ResidentReceiveFailure::StaleCandidate.into());
+            };
             let Some(ctx) = self.proc_ctx.as_mut() else {
                 return Err(ResidentReceiveFailure::StaleCandidate.into());
             };
             ctx.resident_ops
-                .advance_exact_current_receive_candidate(&holder.candidate)
+                .advance_exact_current_receive_candidate(candidate)
                 .map_err(|_| ResidentReceiveFailure::MailboxChanged)?;
             self.process.resident_receive_candidate = None;
             self.process.charge_reductions(1);
@@ -21102,14 +21272,17 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// Opcode helper for [`Instruction::RemoveMessage`].
     fn op_remove_message(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let holder = self
-            .process
-            .resident_receive_candidate
-            .as_ref()
-            .ok_or(ResidentReceiveFailure::StaleCandidate)?;
+        self.qualify_implicit_receive_cursor()?;
+        let Some(ResidentReceiveCandidateHolder::Selected {
+            candidate,
+            selection_ip,
+        }) = self.process.resident_receive_candidate.as_ref()
+        else {
+            return Err(ResidentReceiveFailure::StaleCandidate.into());
+        };
         let request = ResidentReceiveRemovalRequest {
-            generation: holder.candidate.generation(),
-            selection_ip: holder.selection_ip,
+            generation: candidate.generation(),
+            selection_ip: *selection_ip,
             resume_ip: self.process.ip,
             _thread_bound: core::marker::PhantomData,
         };
@@ -21122,7 +21295,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
             let removed = ctx
                 .resident_ops
-                .try_remove_tokenless_current_receive(&holder.candidate);
+                .try_remove_tokenless_current_receive(candidate);
             if removed {
                 self.process.finish_resident_receive_removal(request);
                 if let Some(term_ctx) = ctx.term_context {
@@ -21139,6 +21312,28 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             }
         }
         Err(InterpError::ResidentReceiveRemovalRequested { request })
+    }
+
+    fn qualify_implicit_receive_cursor(&mut self) -> Result<(), InterpError> {
+        if !matches!(
+            self.process.resident_receive_candidate,
+            Some(ResidentReceiveCandidateHolder::Current)
+        ) {
+            return Ok(());
+        }
+        let candidate = self
+            .proc_ctx
+            .as_ref()
+            .ok_or(ResidentReceiveFailure::StaleCandidate)?
+            .resident_ops
+            .qualify_exact_current_beam_receive_cursor()
+            .map_err(|_| ResidentReceiveFailure::MailboxChanged)?
+            .ok_or(ResidentReceiveFailure::StaleCandidate)?;
+        self.process.resident_receive_candidate = Some(ResidentReceiveCandidateHolder::Selected {
+            candidate,
+            selection_ip: self.process.ip,
+        });
+        Ok(())
     }
 
     fn op_wait(
@@ -22021,7 +22216,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         return_module,
                         caller_y_top: self.process.y_top,
                         caller_stack_words: self.process.stack_words,
-                        return_trace: None,
+                        return_attachment: None,
 
                         resident_ets_fold: None,
                         retained_y_ceiling: 0,
@@ -22197,7 +22392,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 return_module,
                 caller_y_top: self.process.y_top,
                 caller_stack_words: self.process.stack_words,
-                return_trace: return_trace_mark,
+                return_attachment: return_trace_mark,
 
                 resident_ets_fold: None,
                 retained_y_ceiling: 0,
@@ -22265,13 +22460,18 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     /// sentinel and stamps the real caller frame below it. When the
     /// `return_to` collapse leaves nothing to emit, no frame is pushed at all,
     /// which is what OTP does for such a tail call too.
-    fn push_tail_trace_return_frame(&mut self, mark: Option<Box<ReturnTraceMark>>) {
-        let Some(mut mark) = mark else {
+    fn push_tail_trace_return_frame(&mut self, mark: Option<ReturnAttachmentBox>) {
+        let Some(mut attachment) = mark else {
             return;
         };
         // OTP `return_to` collapse across a stacked (cross-module) tail chain:
         // suppress a duplicate `return_to` when the chain already carries one,
         // and push no frame if nothing is left to emit.
+
+        let mark = attachment
+            .trace
+            .as_mut()
+            .expect("a prepared tail trace owns its state");
 
         // A canonical BIF's surviving native origin owns its normal return
         // inside this tail caller. It must precede the outer caller's return.
@@ -22310,7 +22510,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             return_module: None,
             caller_y_top: self.process.y_top,
             caller_stack_words: self.process.stack_words,
-            return_trace: Some(mark),
+            return_attachment: Some(attachment),
 
             resident_ets_fold: None,
             retained_y_ceiling: 0,
@@ -22411,7 +22611,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                             return_module: Some(caller),
                             caller_y_top: self.process.y_top,
                             caller_stack_words: self.process.stack_words,
-                            return_trace,
+                            return_attachment: return_trace,
 
                             resident_ets_fold: None,
                             retained_y_ceiling: 0,

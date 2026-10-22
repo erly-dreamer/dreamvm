@@ -92,12 +92,32 @@ pub const NET_KERNEL_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_net_ke
 // caller's `atom_table` + `bif_table` references.
 // ---------------------------------------------------------------------------
 
+static ERTS_INTERNAL_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static NATIVE_APPLY_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static BOOT_DRIVER_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static DREAM_LOG_HANDLER_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static USER_IO_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static DIST_AC_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static NET_KERNEL_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
+
+fn erts_internal_repr() -> &'static dreamvm_loader::ModuleRepr {
+    ERTS_INTERNAL_REPR
+        .get_or_init(|| {
+            let mut module = dreamvm_loader::parse_beam(include_bytes!(
+                "../../../dreamvm-test-fixtures/fixtures/otp/erts_internal.beam"
+            ))
+            .expect("pinned erts_internal.beam must parse");
+            // The original ERTS preloaded source has no executable line origin.
+            module.line_table = None;
+            for function in &mut module.functions {
+                for instruction in &mut function.instructions {
+                    instruction.location = None;
+                }
+            }
+            Arc::new(module)
+        })
+        .as_ref()
+}
 
 fn native_apply_repr() -> &'static dreamvm_loader::ModuleRepr {
     NATIVE_APPLY_REPR
@@ -187,6 +207,9 @@ fn user_io_repr() -> &'static dreamvm_loader::ModuleRepr {
 pub fn preload_dream_fixtures(bif_table: &BifTable) -> Vec<Arc<DreamModule>> {
     preload_embedded_modules(
         &[
+            // The real OTP await_result receive is required by canonical
+            // foreign process_info even in a bare BEAM composition.
+            ("erts_internal", erts_internal_repr()),
             ("dreamvm_boot_driver", boot_driver_repr()),
             // Real tail-call coordinates for original-pid native apply entry.
             ("dreamvm_native_apply", native_apply_repr()),

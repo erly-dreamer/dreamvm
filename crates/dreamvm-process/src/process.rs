@@ -836,6 +836,22 @@ pub struct PendingIntrospect {
 }
 
 impl PendingIntrospect {
+    /// Split an already promoted ordinary result from its original source.
+    #[doc(hidden)]
+    pub fn into_selected_reply(
+        self,
+    ) -> (
+        crate::PreparedResidentSignalDelivery,
+        crate::SelectedIntrospectSourceRetirement,
+    ) {
+        let Self {
+            items,
+            reply,
+            observed_status: _,
+        } = self;
+        crate::inbox::RetiredSelectedIntrospectRequest::new(reply, items).into_reply_and_source()
+    }
+
     /// Select the successful result and split its completion from the retained
     /// request source.
     ///

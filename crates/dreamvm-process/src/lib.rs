@@ -466,10 +466,10 @@ pub use table::{
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,
     commit_prepared_resident_link_delivery_with, commit_prepared_resident_literal_release_with,
     commit_prepared_resident_message_delivery_with, commit_prepared_resident_port_exit,
-    commit_prepared_resident_signal_delivery, commit_prepared_selected_owner_exit_lifecycle,
-    commit_selected_owner_exit, contain_prepared_selected_owner_exit,
-    enqueue_prepared_time_offset_delivery, prepare_selected_owner_exit,
-    prepare_time_offset_delivery, settle_retired_staged_relationships,
+    commit_prepared_resident_signal_delivery, commit_prepared_rootless_signal_delivery_with,
+    commit_prepared_selected_owner_exit_lifecycle, commit_selected_owner_exit,
+    contain_prepared_selected_owner_exit, enqueue_prepared_time_offset_delivery,
+    prepare_selected_owner_exit, prepare_time_offset_delivery, settle_retired_staged_relationships,
 };
 
 #[doc(hidden)]

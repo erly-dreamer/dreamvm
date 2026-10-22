@@ -706,7 +706,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     return_module: Some(caller),
                     caller_y_top: self.process.y_top,
                     caller_stack_words: self.process.stack_words,
-                    return_trace,
+                    return_attachment: return_trace,
 
                     resident_ets_fold: None,
                     retained_y_ceiling: 0,

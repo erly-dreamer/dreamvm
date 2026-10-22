@@ -843,6 +843,192 @@ impl ProcessImpl {
         self.direct_tail_return_after_yielding = false;
     }
 
+    /// Reserve the real OTP await helper and its original caller continuation.
+    /// No request or helper argument is published by this preparation.
+    #[doc(hidden)]
+    pub fn prepare_direct_process_info_await(
+        &mut self,
+        call: &ResidentProcessBifCall,
+        process_table: &ProcessBifTable,
+    ) -> Result<PreparedResidentProcessInfoAwait, ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(call)?;
+        if call.destination != Register::X(0)
+            || !matches!(
+                call.site,
+                ResidentStatelessBifSite::CallExt
+                    | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::NifStartBifIntercept
+            )
+            || self.direct_tail_return_pending
+            || self.direct_tail_return_after_yielding
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let module = AtomIndex::pack(Atom::known("erts_internal"), 0, 0);
+        let target = self
+            .module_table
+            .as_ref()
+            .and_then(|modules| modules.get(&module))
+            .cloned()
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        let owner = ExecutionModuleOwner::activated(target);
+        let entry_ip = owner
+            .dispatch_borrow()
+            .resolve_exported_function(&Atom::known("await_result"), 1)
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        let native_trace_frame = self
+            .gates
+            .selected_completed_call_trace_entry()
+            .as_ref()
+            .filter(|entry| {
+                entry.ip == call.resume_ip
+                    && entry.owner.same_owner(
+                        self.dispatch_module
+                            .as_ref()
+                            .expect("a validated call retains its dispatch owner"),
+                    )
+                    && entry.tail == call.tail
+            })
+            .and_then(|entry| entry.trace_frame_depth);
+        if let Some(index) = native_trace_frame {
+            let frame = self
+                .call_stack
+                .get(index)
+                .filter(|_| index + 1 == self.call_stack.len())
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            if frame
+                .return_attachment
+                .as_ref()
+                .and_then(|a| a.trace.as_ref())
+                .and_then(|mark| mark.native_origin.as_ref())
+                .is_none()
+            {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            }
+        }
+        let existing_frame = if call.tail {
+            self.call_stack.len().checked_sub(1)
+        } else {
+            native_trace_frame
+        };
+        if existing_frame
+            .and_then(|index| self.call_stack[index].return_attachment.as_ref())
+            .is_some_and(|attachment| attachment.await_result.is_some())
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        if existing_frame.is_none() {
+            self.try_reserve_return_frames(1)
+                .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+        }
+        if !call.tail && call.continuation_ip.is_none() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let attachment =
+            ReturnAttachmentBox::try_await_result(call.heavy_tail_return_reductions(process_table))
+                .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+        Ok(PreparedResidentProcessInfoAwait {
+            owner,
+            entry_ip,
+            attachment,
+            frame_depth: self.call_stack.len(),
+            existing_frame,
+            native_trace_frame,
+        })
+    }
+
+    /// Enter `erts_internal:await_result/1` after its request is accepted.
+    /// The real helper owns receive fetch/wait/removal and its normal Return.
+    #[doc(hidden)]
+    pub fn finish_direct_process_info_await(
+        &mut self,
+        call: ResidentProcessBifCall,
+        mut prepared: PreparedResidentProcessInfoAwait,
+        reference: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(&call)?;
+        if self.call_stack.len() != prepared.frame_depth {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        self.clear_materialized_process_bif_holder(&call)?;
+        if let Some(index) = prepared.native_trace_frame {
+            let mark = self.call_stack[index]
+                .return_attachment
+                .as_mut()
+                .and_then(|a| a.trace.as_mut())
+                .expect("prepared native trace frame retains its real mark");
+            mark.native_origin = None;
+            self.native_local_call.native_return_trace_frames = self
+                .native_local_call
+                .native_return_trace_frames
+                .checked_sub(1)
+                .expect("the original native trace origin is consumed once");
+        }
+        *self.gates.selected_completed_call_trace_entry_mut() = None;
+        self.gates.clear_paid_call_source();
+        let owner_record = Arc::clone(&prepared.owner.record);
+        let mut caller = Some(
+            self.dispatch_module
+                .replace(prepared.owner)
+                .expect("a validated direct query retains its dispatch owner"),
+        );
+        if call.tail {
+            if let Some(frame) = self
+                .call_stack
+                .iter_mut()
+                .rev()
+                .find(|frame| frame.return_ip != TAIL_TRACE_RETURN_SENTINEL)
+                && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
+                && frame.return_module.is_none()
+            {
+                frame.return_module = caller.take();
+            }
+        }
+        if let Some(index) = prepared.existing_frame {
+            let frame = &mut self.call_stack[index];
+            if let Some(attachment) = frame.return_attachment.as_mut() {
+                attachment.await_result = prepared.attachment.await_result.take();
+            } else {
+                frame.return_attachment = Some(prepared.attachment);
+            }
+        } else {
+            self.push_return_frame(ReturnFrame {
+                return_ip: if call.tail {
+                    APPLY_FUN_RETURN_SENTINEL
+                } else {
+                    call.continuation_ip
+                        .expect("prepared non-tail continuation")
+                },
+                return_module: if call.tail { None } else { caller.take() },
+                caller_y_top: self.y_top,
+                caller_stack_words: self.stack_words,
+                retained_y_ceiling: 0,
+                return_attachment: Some(prepared.attachment),
+                resident_ets_fold: None,
+                debugger_saved_x: None,
+                native_caller: None,
+            });
+        }
+        reference.publish_into(&mut self.x_regs[0]);
+        self.abort_resident_receive_candidate();
+        self.gc_live_hint = None;
+        self.ip = prepared.entry_ip;
+        // OTP's trap reaches the real helper's i_test_yield prologue. Its
+        // entry is distinct from both the helper Return and heavy wrapper's
+        // deallocate_return; a rejected request never reaches this terminal.
+        self.charge_reductions(StandardCost::cost(&Instruction::Call {
+            arity: 1,
+            label: Label::NO_FAIL,
+        }));
+        *self.gates.admitted_beam_call_entry_mut() = Some(AdmittedBeamCallEntry {
+            owner: owner_record,
+            ip: prepared.entry_ip,
+            arity: 1,
+            hooks: AdmittedBeamEntryHooks::None,
+        });
+        Ok(())
+    }
+
     /// Reserve OTP's flush receive before a demonitor effect can publish.
     #[doc(hidden)]
     pub fn prepare_direct_demonitor_flush(
@@ -933,7 +1119,7 @@ impl ProcessImpl {
                 return_module: Some(caller),
                 caller_y_top: self.y_top,
                 caller_stack_words: self.stack_words,
-                return_trace: None,
+                return_attachment: None,
                 resident_ets_fold: None,
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
@@ -1040,7 +1226,7 @@ impl ProcessImpl {
                 return_module: Some(caller),
                 caller_y_top: self.y_top,
                 caller_stack_words: self.stack_words,
-                return_trace: None,
+                return_attachment: None,
                 resident_ets_fold: None,
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,

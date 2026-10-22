@@ -9,6 +9,32 @@ enum ParkedLiteralCopyOutcome {
 }
 
 impl ProcessKernel {
+    /// Promote the served canonical result off all target leases. A refused
+    /// root capability restores the exact first request before target service
+    /// can resume any later instruction or ordered request.
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_selected_introspect_completion(
+        &mut self,
+        pid: &DreamPid,
+        completion: SelectedIntrospectCompletion,
+    ) -> Result<SelectedIntrospectCompletion, SelectedIntrospectTargetBuildFailure> {
+        match completion.promote() {
+            Ok(completion) => Ok(completion),
+            Err(request) => {
+                self.with_resident_mut(pid, |process| {
+                    let pending = &mut process.rare_mut().pending_introspect;
+                    assert!(
+                        pending.len() < pending.capacity(),
+                        "removing the first request reserves its exact retry position"
+                    );
+                    pending.insert(0, request);
+                })
+                .expect("a served target remains resident until its off-lease terminal");
+                Err(SelectedIntrospectTargetBuildFailure::Retry)
+            }
+        }
+    }
+
     /// Import one owned trap result into its exact parked BEAM resident.
     ///
     /// The resident stays withdrawn while the owned source, complete running
@@ -2012,11 +2038,7 @@ impl ProcessKernel {
                  mut heap_scope,
                  store_roots|
                  -> Result<
-                    Option<(
-                        dreamvm_process::PreparedResidentSignalDelivery,
-                        dreamvm_process::SelectedIntrospectSourceRetirement,
-                        bool,
-                    )>,
+                    Option<SelectedIntrospectCompletion>,
                     SelectedIntrospectTargetBuildFailure,
                 > {
                     let Some((items, observed_status)) = process
@@ -2040,7 +2062,7 @@ impl ProcessKernel {
                         );
                         let request = process.rare_mut().pending_introspect.remove(0);
                         let (reply, source) = request.select_trace_info(snapshot);
-                        return Ok(Some((reply, source, false)));
+                        return Ok(Some(SelectedIntrospectCompletion::new(reply, source)));
                     }
                     let mut parsed =
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
@@ -2115,9 +2137,9 @@ impl ProcessKernel {
                         &mut heap_scope, term_lease, atom_table, build_plan, pins,
                     )?;
                     let request = process.rare_mut().pending_introspect.remove(0);
-                    let completion = request.select_result(detached);
+                    let completion = SelectedIntrospectCompletion::from_result(request, detached);
                     process.clear_selected_taskless_introspect_source();
-                    Ok(Some((completion.0, completion.1, retirement_incident)))
+                    Ok(Some(completion.with_retirement_incident(retirement_incident)))
                 },
             );
         let restored = lease.restore_origin();
@@ -2132,9 +2154,7 @@ impl ProcessKernel {
             }
         };
         let completion = match transaction {
-            Ok(Some((reply, source, incident))) => Some(
-                SelectedIntrospectCompletion::new(reply, source).with_retirement_incident(incident),
-            ),
+            Ok(Some(completion)) => Some(completion),
             Ok(None) => None,
             Err(failure) => {
                 return if restored.is_err() {
@@ -2144,6 +2164,9 @@ impl ProcessKernel {
                 };
             }
         };
+        let completion = completion
+            .map(|completion| self.prepare_selected_introspect_completion(pid, completion))
+            .transpose()?;
         self.retire_marked_native_callers(pid)
             .map_err(SelectedIntrospectTargetBuildFailure::Contained)?;
         let settled = completion
@@ -2214,7 +2237,7 @@ impl ProcessKernel {
                         );
                         let request = resident.process_mut().rare_mut().pending_introspect.remove(0);
                         let (reply, source) = request.select_trace_info(snapshot);
-                        return Ok(Some((reply, source, None, false)));
+                        return Ok(Some(SelectedIntrospectCompletion::new(reply, source)));
                     }
                     if !task.interp.has_resident_introspect_source()
                         && let Some(source) = items.selected_owned_source()
@@ -2362,7 +2385,7 @@ impl ProcessKernel {
                             let request = resident.process_mut().rare_mut().pending_introspect.remove(0);
                             let (reply, source) = request.select_debugger_context_unavailable();
                             task.interp.clear_resident_introspect_source();
-                            return Ok(Some((reply, source, None, false)));
+                            return Ok(Some(SelectedIntrospectCompletion::new(reply, source)));
                         }
                         Err(_) => return Err(SelectedIntrospectTargetBuildFailure::Fatal),
                     };
@@ -2408,19 +2431,15 @@ impl ProcessKernel {
                         .rare_mut()
                         .pending_introspect
                         .remove(0);
-                    let (reply, source) = request.select_result(detached);
+                    let completion = SelectedIntrospectCompletion::from_result(request, detached);
                     task.interp.clear_resident_introspect_source();
-                    Ok(Some((reply, source, display_output, retirement_incident)))
+                    Ok(Some(completion.with_display_output(display_output).with_retirement_incident(retirement_incident)))
                 },
             )
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
         let restored = lease.restore_origin();
         let completion = match transaction {
-            Ok(Some((reply, source, output, incident))) => Some(
-                SelectedIntrospectCompletion::new(reply, source)
-                    .with_display_output(output)
-                    .with_retirement_incident(incident),
-            ),
+            Ok(Some(completion)) => Some(completion),
             Ok(None) => None,
             Err(failure) => {
                 return if restored.is_err() {
@@ -2432,24 +2451,8 @@ impl ProcessKernel {
         };
         if restored.is_err() {
             let mut first = None;
-            if let Some(SelectedIntrospectCompletion {
-                reply,
-                source,
-                display_output,
-                retirement_incident,
-            }) = completion
-            {
-                retain_first_panic(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        report_running_resident_stateless_build_retirement(
-                            retirement_incident,
-                            "introspect-reply",
-                        );
-                    })),
-                    &mut first,
-                );
-                retain_first_panic(source.retire(), &mut first);
-                if let Some(incident) = retire_selected_send_values((reply, display_output)) {
+            if let Some(completion) = completion {
+                if let Some(incident) = retire_selected_send_values(completion) {
                     retain_first_panic(Err(incident), &mut first);
                 }
             }
@@ -2458,6 +2461,9 @@ impl ProcessKernel {
                 None => SelectedIntrospectTargetBuildFailure::Fatal,
             });
         }
+        let completion = completion
+            .map(|completion| self.prepare_selected_introspect_completion(pid, completion))
+            .transpose()?;
         let settled = completion
             .map(|completion| {
                 self.with_resident_owner(|owner| {

@@ -1934,7 +1934,7 @@ fn catch_y_ceiling_tracks_nonmonotonic_push_pop_and_clear() {
         return_module: None,
         caller_y_top: 5,
         caller_stack_words: 0,
-        return_trace: None,
+        return_attachment: None,
         resident_ets_fold: None,
         retained_y_ceiling: 0,
         debugger_saved_x: None,
@@ -4724,7 +4724,7 @@ fn selected_pdict_tail_replay_restores_the_exact_caller_owner() {
         return_module: Some(outer_owner),
         caller_y_top: 0,
         caller_stack_words: 0,
-        return_trace: None,
+        return_attachment: None,
         resident_ets_fold: None,
         retained_y_ceiling: 0,
         debugger_saved_x: None,
@@ -10991,7 +10991,7 @@ fn deep_recursion_call_stack_counters_and_scrub_o1() {
             return_module: None,
             caller_y_top: 0,
             caller_stack_words: 0,
-            return_trace: None,
+            return_attachment: None,
             resident_ets_fold: None,
             retained_y_ceiling: 0,
             debugger_saved_x: None,
@@ -11037,7 +11037,7 @@ fn native_caller_and_trace_counters_sync() {
         return_module: None,
         caller_y_top: 0,
         caller_stack_words: 0,
-        return_trace: None,
+        return_attachment: None,
         resident_ets_fold: None,
         retained_y_ceiling: 0,
         debugger_saved_x: None,
@@ -11066,7 +11066,7 @@ fn native_caller_and_trace_counters_sync() {
         return_module: None,
         caller_y_top: 0,
         caller_stack_words: 0,
-        return_trace: None,
+        return_attachment: None,
         resident_ets_fold: None,
         retained_y_ceiling: 0,
         debugger_saved_x: None,
@@ -11088,7 +11088,7 @@ fn native_caller_and_trace_counters_sync() {
         dreamvm_ir::LabelOffsets::new(),
     );
     let owner = ExecutionModuleOwner::activated(module);
-    let trace_mark = Box::new(ReturnTraceMark::new_for_native_trace_test(
+    let trace_mark = ReturnAttachmentBox::traced(ReturnTraceMark::new_for_native_trace_test(
         owner.catch_owner(),
     ));
 
@@ -11097,7 +11097,7 @@ fn native_caller_and_trace_counters_sync() {
         return_module: None,
         caller_y_top: 0,
         caller_stack_words: 0,
-        return_trace: Some(trace_mark),
+        return_attachment: Some(trace_mark),
         resident_ets_fold: None,
         retained_y_ceiling: 0,
         debugger_saved_x: None,
@@ -11111,10 +11111,57 @@ fn native_caller_and_trace_counters_sync() {
     );
 
     let popped = process.pop_return_frame().unwrap();
-    assert!(popped.return_trace.is_some());
+    assert!(popped.return_attachment.is_some());
     assert_eq!(process.native_local_call.native_return_trace_frames, 0);
     assert_eq!(
         process.dispatch_obligations() & dispatch_gates::NATIVE_RETURN_TRACE,
         0
     );
+}
+
+#[test]
+fn await_return_attachment_pays_only_the_committed_return() {
+    for reductions in [0, 1] {
+        let mut process = make_process();
+        process.fcalls = 100;
+        let frame = || ReturnFrame {
+            return_ip: APPLY_FUN_RETURN_SENTINEL,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            retained_y_ceiling: 0,
+            return_attachment: Some(ReturnAttachmentBox::try_await_result(reductions).unwrap()),
+            resident_ets_fold: None,
+            debugger_saved_x: None,
+            native_caller: None,
+        };
+        process.push_return_frame(frame());
+        assert_eq!(process.native_local_call.native_return_trace_frames, 0);
+        process.truncate_return_frames(0);
+        assert_eq!(process.fcalls, 100, "unwind abandons the wrapper");
+        assert!(process.resident_receive_candidate.is_none());
+
+        process.push_return_frame(frame());
+        let module = activated_empty_test_module(
+            "await_return_attachment",
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let bifs = BifTable::new();
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, None);
+        assert!(matches!(dispatcher.op_return(), Ok(DispatchStep::Halt)));
+        assert_eq!(dispatcher.process.fcalls, 100 - reductions as i32);
+        assert!(matches!(
+            dispatcher.process.resident_receive_candidate,
+            Some(ResidentReceiveCandidateHolder::Current)
+        ));
+        assert!(dispatcher.process.call_stack.is_empty());
+        assert_eq!(
+            dispatcher
+                .process
+                .native_local_call
+                .native_return_trace_frames,
+            0
+        );
+    }
 }

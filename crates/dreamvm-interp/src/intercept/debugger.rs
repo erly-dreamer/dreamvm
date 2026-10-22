@@ -20,7 +20,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             .as_mut()
             .filter(|bank| bank.entry_pending)
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
-        frame.return_trace = mark;
+        frame.return_attachment = mark;
         bank.entry_pending = false;
         Ok(DispatchStep::Continue)
     }
@@ -164,7 +164,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             return_module: Some(caller),
             caller_y_top,
             caller_stack_words,
-            return_trace: None,
+            return_attachment: None,
             resident_ets_fold: None,
             native_caller: None,
             retained_y_ceiling: 0,
@@ -695,7 +695,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 return_module: Some(caller),
                 caller_y_top: self.process.y_top,
                 caller_stack_words: self.process.stack_words,
-                return_trace: None,
+                return_attachment: None,
 
                 resident_ets_fold: None,
                 retained_y_ceiling: 0,

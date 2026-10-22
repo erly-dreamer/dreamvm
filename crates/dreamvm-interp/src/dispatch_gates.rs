@@ -267,6 +267,7 @@ impl ProcessImpl {
                 .selected_call_trace
                 .as_ref()
                 .and_then(|holder| holder.armed_return_trace.as_ref())
+                .and_then(|attachment| attachment.trace.as_ref())
                 .is_some_and(|mark| mark.native_origin.is_some());
         if native_return_trace {
             bits |= NATIVE_RETURN_TRACE;

@@ -197,6 +197,21 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
+    /// Qualify the current BEAM cursor after a completed implicit receive.
+    /// This lends no payload and changes neither cursor nor message.
+    #[doc(hidden)]
+    pub fn qualify_exact_current_beam_receive_cursor(
+        &self,
+    ) -> Result<Option<crate::ResidentReceiveCandidate>, crate::ResidentReceiveCandidateRejection>
+    {
+        self.read_current_process(|process| {
+            process
+                .ok_or(crate::ResidentReceiveCandidateRejection::Stale)?
+                .inbox
+                .current_beam_receive_candidate()
+        })
+    }
+
     /// Advance past one exact selected receive candidate without allocation.
     #[doc(hidden)]
     pub fn advance_exact_current_receive_candidate(
@@ -663,6 +678,14 @@ impl<'a> ResidentOps<'a> {
     /// Reserve a receive marker slot at current watermarks on the current process.
     pub fn reserve_exact_current_recv_marker(&mut self) -> Option<i64> {
         self.write_current_process(|process| process.and_then(|p| p.inbox.reserve_recv_marker()))
+    }
+
+    /// Reserve the exact Ref for a required implicit query receive.
+    #[doc(hidden)]
+    pub fn reserve_exact_current_required_recv_marker(&mut self, ref_words: [u32; 3]) -> bool {
+        self.write_current_process(|process| {
+            process.is_some_and(|process| process.inbox.reserve_required_recv_marker(ref_words))
+        })
     }
 
     /// Bind a reserved receive marker token to reference words on the current process.

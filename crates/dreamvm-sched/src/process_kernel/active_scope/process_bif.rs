@@ -1748,17 +1748,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let (invocation, effect) = match (invocation, effect) {
             (
-                ResidentStatelessBifInvocation::Trap(future),
-                Some(dreamvm_process::SelectedProcessBifEffect::Introspection {
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::ProcessInfo {
                     target,
-                    requester,
-                    observe_self_as_running: true,
                     request,
                     item_reductions,
-                    ack,
+                    force_signal,
                 }),
-            ) if target == self.process().pid
-                && requester == target
+            ) if atom.as_str() == "ok"
+                && retained_pins.is_empty()
                 && process_table
                     .entry_view(call.bif().slot())
                     .is_some_and(|entry| {
@@ -1768,18 +1769,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             && matches!(entry.arity, 1 | 2)
                     }) =>
             {
-                // No request or reply has been published. These rootless
-                // channel ends hold no user result or detached source.
-                drop(future);
-                drop(ack);
-                return self.settle_running_self_process_info(
+                if target == self.process().pid {
+                    return self.settle_running_self_process_info(
+                        task,
+                        heap_scope,
+                        process_table,
+                        port_table,
+                        call,
+                        request,
+                        item_reductions,
+                    );
+                }
+                return self.settle_running_foreign_process_info(
                     task,
                     heap_scope,
                     process_table,
-                    port_table,
                     call,
+                    target,
                     request,
-                    item_reductions,
+                    force_signal,
                 );
             }
             (invocation, Some(dreamvm_process::SelectedProcessBifEffect::Apply(mut request))) => {
@@ -2768,6 +2776,297 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
+    fn detach_running_introspect_items(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: &dreamvm_interp::ResidentProcessBifCall,
+        request: dreamvm_process::SelectedIntrospectRequest,
+    ) -> Result<dreamvm_resources::IntrospectItems, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+        Ok(match request {
+            dreamvm_process::SelectedIntrospectRequest::Debugger(query) => {
+                dreamvm_resources::IntrospectItems::Debugger(query)
+            }
+            dreamvm_process::SelectedIntrospectRequest::TraceInfo { session } => {
+                dreamvm_resources::IntrospectItems::TraceInfo { session }
+            }
+            dreamvm_process::SelectedIntrospectRequest::DefaultList => {
+                dreamvm_resources::IntrospectItems::DefaultList
+            }
+            dreamvm_process::SelectedIntrospectRequest::CurrentStacktrace => {
+                dreamvm_resources::IntrospectItems::CurrentStacktrace
+            }
+            dreamvm_process::SelectedIntrospectRequest::Dictionary => {
+                dreamvm_resources::IntrospectItems::Dictionary
+            }
+            dreamvm_process::SelectedIntrospectRequest::StackSize => {
+                dreamvm_resources::IntrospectItems::StackSize
+            }
+            dreamvm_process::SelectedIntrospectRequest::CatchLevel => {
+                dreamvm_resources::IntrospectItems::CatchLevel
+            }
+            dreamvm_process::SelectedIntrospectRequest::Label => {
+                dreamvm_resources::IntrospectItems::Label
+            }
+            dreamvm_process::SelectedIntrospectRequest::Backtrace => {
+                dreamvm_resources::IntrospectItems::Backtrace
+            }
+            dreamvm_process::SelectedIntrospectRequest::ProcessDisplay => {
+                dreamvm_resources::IntrospectItems::ProcessDisplay
+            }
+            dreamvm_process::SelectedIntrospectRequest::CurrentFunction => {
+                dreamvm_resources::IntrospectItems::CurrentFunction
+            }
+            dreamvm_process::SelectedIntrospectRequest::CurrentLocation => {
+                dreamvm_resources::IntrospectItems::CurrentLocation
+            }
+            dreamvm_process::SelectedIntrospectRequest::GcInfo => {
+                dreamvm_resources::IntrospectItems::GcInfo
+            }
+            dreamvm_process::SelectedIntrospectRequest::DictionaryKey {
+                request_argument,
+                tuple_element,
+            } => {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan = RootCountPlan::running(
+                    self.process(),
+                    &task.interp,
+                    x_extent,
+                    y_extent,
+                    task.parked_apply_task(),
+                );
+                let key = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            inventory.detach_direct_process_bif_tuple_element(
+                                heap_scope,
+                                term_lease,
+                                call,
+                                request_argument,
+                                tuple_element,
+                            )
+                        },
+                    )
+                    .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                dreamvm_resources::IntrospectItems::DictionaryKey(key)
+            }
+            dreamvm_process::SelectedIntrospectRequest::KeyList { request_argument } => {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan = RootCountPlan::running(
+                    self.process(),
+                    &task.interp,
+                    x_extent,
+                    y_extent,
+                    task.parked_apply_task(),
+                );
+                let owned = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            inventory.detach_direct_process_bif_argument(
+                                heap_scope,
+                                term_lease,
+                                call,
+                                request_argument,
+                            )
+                        },
+                    )
+                    .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                dreamvm_resources::IntrospectItems::KeyList(owned)
+            }
+            dreamvm_process::SelectedIntrospectRequest::OwnerRead { request_argument } => {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan = RootCountPlan::running(
+                    self.process(),
+                    &task.interp,
+                    x_extent,
+                    y_extent,
+                    task.parked_apply_task(),
+                );
+                let owned = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            inventory.detach_direct_process_bif_argument(
+                                heap_scope,
+                                term_lease,
+                                call,
+                                request_argument,
+                            )
+                        },
+                    )
+                    .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                dreamvm_resources::IntrospectItems::OwnerRead(owned)
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_running_foreign_process_info(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        target: dreamvm_term::Pid,
+        request: dreamvm_process::SelectedIntrospectRequest,
+        force_signal: bool,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::PreparedResidentLinkDeliveryCommit as Commit;
+        let target_route = self
+            .context
+            .state
+            .prepare_resident_delivery_route(&target)
+            .map_err(|_| Failure::HolderAllocation)?;
+        if target_route.is_none() {
+            return self.finish_running_missing_process_info(task, heap_scope, call, force_signal);
+        }
+        // Every fallible caller continuation and marker reservation precedes
+        // both ordered publication and target visibility.
+        let prepared = task
+            .interp
+            .prepare_direct_process_info_await(&call, process_table)?;
+        let reference = self.context.state.mint_ref();
+        let words: [u32; 3] = reference
+            .ids()
+            .try_into()
+            .expect("the VM mints three-word ordinary references");
+        let caller = self.process().pid.clone();
+        let marker = self
+            .context
+            .state
+            .prepare_resident_delivery_route(&caller)
+            .map_err(|_| Failure::HolderAllocation)?
+            .ok_or(Failure::Dispatch)?
+            .prepare_implicit_receive_marker(reference.clone())
+            .map_err(|_| Failure::HolderAllocation)?;
+        let reply = self
+            .context
+            .state
+            .prepare_transferable_resident_delivery_route(&caller)
+            .map_err(|_| Failure::HolderAllocation)?
+            .ok_or(Failure::Dispatch)?
+            .prepare_process_info_reply(reference.clone())
+            .map_err(|_| Failure::HolderAllocation)?;
+        let items = self.detach_running_introspect_items(task, heap_scope, &call, request)?;
+        let delivery = target_route
+            .expect("a present route remains the selected original owner")
+            .prepare_introspect_request(items, reply, false)
+            .map_err(|_| Failure::HolderAllocation)?;
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let reference = builder.reference(reference)?;
+            builder.select_result(reference)
+        })
+        .map_err(|_| Failure::TerminalInstall)?;
+        let RunningResidentStatelessBuild {
+            built,
+            retirement_incident,
+        } = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+        let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
+        if !self.process_mut().inbox.reserve_required_recv_marker(words) {
+            return Err(Failure::HolderAllocation);
+        }
+        let marker_commit = dreamvm_process::commit_prepared_rootless_signal_delivery_with(
+            &mut self.context,
+            marker,
+            None,
+            |_| {},
+        );
+        match marker_commit {
+            Ok(Commit::Settled) => {}
+            Ok(Commit::Rejected(_) | Commit::Retry(_) | Commit::Revoked(_)) => {
+                self.process_mut()
+                    .inbox
+                    .clear_recv_marker(Some(words), None);
+                return Err(Failure::HolderAllocation);
+            }
+            Err(incident) => {
+                self.process_mut()
+                    .inbox
+                    .clear_recv_marker(Some(words), None);
+                retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
+                return Ok(
+                    RunningSelectedProcessBifSettlement::PostpublicationIncident(containment),
+                );
+            }
+        }
+        let accepted = dreamvm_process::commit_prepared_rootless_signal_delivery_with(
+            &mut self.context,
+            delivery,
+            None,
+            |_| {},
+        );
+        match accepted {
+            Ok(Commit::Settled) => {
+                task.interp
+                    .finish_direct_process_info_await(call, prepared, built)?;
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident,
+                    "process-info-ref",
+                );
+                Ok(RunningSelectedProcessBifSettlement::Continue)
+            }
+            Ok(Commit::Rejected(_)) => {
+                self.process_mut()
+                    .inbox
+                    .clear_recv_marker(Some(words), None);
+                self.finish_running_missing_process_info(task, heap_scope, call, true)
+            }
+            Ok(Commit::Retry(_) | Commit::Revoked(_)) => {
+                self.process_mut()
+                    .inbox
+                    .clear_recv_marker(Some(words), None);
+                Err(Failure::HolderAllocation)
+            }
+            Err(incident) => {
+                self.process_mut()
+                    .inbox
+                    .clear_recv_marker(Some(words), None);
+                retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
+                Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
+            }
+        }
+    }
+
+    fn finish_running_missing_process_info(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        reset_save: bool,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        let atom = self
+            .context
+            .state
+            .atom_table()
+            .intern("undefined")
+            .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
+        task.interp
+            .prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
+        if reset_save {
+            self.process_mut().inbox.reset_save();
+            task.interp.authorize_current_receive_cursor();
+        }
+        task.interp
+            .finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     fn prepare_running_selected_process_bif_effect(
         &mut self,
         task: &mut crate::Task,
@@ -2789,6 +3088,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | dreamvm_process::SelectedProcessBifEffect::SelfGc { .. }
             | dreamvm_process::SelectedProcessBifEffect::ProcessFlag(_)
             | dreamvm_process::SelectedProcessBifEffect::ProcessFlagRequest { .. }
+            | dreamvm_process::SelectedProcessBifEffect::ProcessInfo { .. }
             | dreamvm_process::SelectedProcessBifEffect::SystemFlag(_)
             | dreamvm_process::SelectedProcessBifEffect::SystemInfo(_)
             | dreamvm_process::SelectedProcessBifEffect::NativeInfo(_)
@@ -3447,132 +3747,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let reply = reply_route
                     .prepare_introspect_reply(ack)
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                let items = match request {
-                    dreamvm_process::SelectedIntrospectRequest::Debugger(query) => {
-                        dreamvm_resources::IntrospectItems::Debugger(query)
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::TraceInfo { session } => {
-                        dreamvm_resources::IntrospectItems::TraceInfo { session }
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::DefaultList => {
-                        dreamvm_resources::IntrospectItems::DefaultList
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::CurrentStacktrace => {
-                        dreamvm_resources::IntrospectItems::CurrentStacktrace
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::Dictionary => {
-                        dreamvm_resources::IntrospectItems::Dictionary
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::StackSize => {
-                        dreamvm_resources::IntrospectItems::StackSize
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::CatchLevel => {
-                        dreamvm_resources::IntrospectItems::CatchLevel
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::Label => {
-                        dreamvm_resources::IntrospectItems::Label
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::Backtrace => {
-                        dreamvm_resources::IntrospectItems::Backtrace
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::ProcessDisplay => {
-                        dreamvm_resources::IntrospectItems::ProcessDisplay
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::CurrentFunction => {
-                        dreamvm_resources::IntrospectItems::CurrentFunction
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::CurrentLocation => {
-                        dreamvm_resources::IntrospectItems::CurrentLocation
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::GcInfo => {
-                        dreamvm_resources::IntrospectItems::GcInfo
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::DictionaryKey {
-                        request_argument,
-                        tuple_element,
-                    } => {
-                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                        let root_plan = RootCountPlan::running(
-                            self.process(),
-                            &task.interp,
-                            x_extent,
-                            y_extent,
-                            task.parked_apply_task(),
-                        );
-                        let key = self
-                            .with_running_root_inventory(
-                                task,
-                                x_extent,
-                                y_extent,
-                                root_plan,
-                                |term_lease, inventory| {
-                                    inventory.detach_direct_process_bif_tuple_element(
-                                        heap_scope,
-                                        term_lease,
-                                        call,
-                                        request_argument,
-                                        tuple_element,
-                                    )
-                                },
-                            )
-                            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
-                        dreamvm_resources::IntrospectItems::DictionaryKey(key)
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::KeyList { request_argument } => {
-                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                        let root_plan = RootCountPlan::running(
-                            self.process(),
-                            &task.interp,
-                            x_extent,
-                            y_extent,
-                            task.parked_apply_task(),
-                        );
-                        let owned = self
-                            .with_running_root_inventory(
-                                task,
-                                x_extent,
-                                y_extent,
-                                root_plan,
-                                |term_lease, inventory| {
-                                    inventory.detach_direct_process_bif_argument(
-                                        heap_scope,
-                                        term_lease,
-                                        call,
-                                        request_argument,
-                                    )
-                                },
-                            )
-                            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
-                        dreamvm_resources::IntrospectItems::KeyList(owned)
-                    }
-                    dreamvm_process::SelectedIntrospectRequest::OwnerRead { request_argument } => {
-                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                        let root_plan = RootCountPlan::running(
-                            self.process(),
-                            &task.interp,
-                            x_extent,
-                            y_extent,
-                            task.parked_apply_task(),
-                        );
-                        let owned = self
-                            .with_running_root_inventory(
-                                task,
-                                x_extent,
-                                y_extent,
-                                root_plan,
-                                |term_lease, inventory| {
-                                    inventory.detach_direct_process_bif_argument(
-                                        heap_scope,
-                                        term_lease,
-                                        call,
-                                        request_argument,
-                                    )
-                                },
-                            )
-                            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
-                        dreamvm_resources::IntrospectItems::OwnerRead(owned)
-                    }
-                };
+                let items =
+                    self.detach_running_introspect_items(task, heap_scope, call, request)?;
+
                 match request_route {
                     Some(route) => Ok(PreparedSelectedProcessBifEffect {
                         request: Some(

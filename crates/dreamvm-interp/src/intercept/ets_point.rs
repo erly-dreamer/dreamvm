@@ -1599,7 +1599,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         return_module: Some(self.cur_module.owner().shared_execution_handle()),
                         caller_y_top: self.process.y_top,
                         caller_stack_words: self.process.stack_words,
-                        return_trace: None,
+                        return_attachment: None,
                         resident_ets_fold: Some(sentinel),
                         retained_y_ceiling: 0,
                         debugger_saved_x: None,

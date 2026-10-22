@@ -18,6 +18,10 @@ pub(super) enum ResidentSystemTaskReplyResult {
         reference: dreamvm_term::Ref,
         previous: Option<usize>,
     },
+    ProcessInfo {
+        reference: dreamvm_term::Ref,
+        defined: bool,
+    },
 }
 
 /// Canonical retained role for system-task or asynchronous suspension replies.
@@ -37,6 +41,10 @@ pub enum ResidentSystemTaskReplyRecipe {
         reference: dreamvm_term::Ref,
         previous: Option<usize>,
         inputs: Option<std::sync::Arc<dreamvm_term::OwnedTermCohort>>,
+    },
+    ProcessInfo {
+        reference: dreamvm_term::Ref,
+        value: Option<OwnedTerm>,
     },
 }
 
@@ -2593,6 +2601,7 @@ impl std::fmt::Debug for ResidentSystemTaskReplyRecipe {
             Self::SystemTask { .. } => "SystemTaskReply",
             Self::SuspensionTag { .. } => "SuspensionTagReply",
             Self::ProcessFlag { .. } => "ProcessFlagReply",
+            Self::ProcessInfo { .. } => "ProcessInfoReply",
         })
     }
 }
@@ -2644,8 +2653,8 @@ impl ResidentSystemTaskReplyRecipe {
             Self::SystemTask { request_id, .. } | Self::SuspensionTag { request_id, .. } => {
                 request_id
             }
-            Self::ProcessFlag { .. } => {
-                unreachable!("a rootless flag reply has no owned request identifier")
+            Self::ProcessFlag { .. } | Self::ProcessInfo { .. } => {
+                unreachable!("a reference reply has no owned request identifier")
             }
         }
     }
@@ -2654,6 +2663,14 @@ impl ResidentSystemTaskReplyRecipe {
         self,
     ) -> Result<ResidentSystemTaskReplyPreparedParts, PreparationFailure<Self>> {
         let (tag, result, roots_len) = match &self {
+            Self::ProcessInfo { reference, value } => (
+                erly_symbols::Atom::known("system"),
+                ResidentSystemTaskReplyResult::ProcessInfo {
+                    reference: reference.clone(),
+                    defined: value.is_some(),
+                },
+                usize::from(value.is_some()),
+            ),
             Self::SystemTask { tag, result, .. } => (
                 tag.clone(),
                 ResidentSystemTaskReplyResult::SystemTask(*result),
@@ -2685,6 +2702,19 @@ impl ResidentSystemTaskReplyRecipe {
         };
         let plan = match PreparedTermBuildPlan::build(roots_len, |builder, roots| {
             let reply = match &result {
+                ResidentSystemTaskReplyResult::ProcessInfo { reference, defined } => {
+                    let reference = builder.reference(reference.clone())?;
+                    let value = if *defined {
+                        builder.existing(
+                            roots
+                                .get(0)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?
+                    } else {
+                        builder.atom(erly_symbols::Atom::known("undefined"))?
+                    };
+                    builder.tuple(&[reference, value])?
+                }
                 ResidentSystemTaskReplyResult::ProcessFlag {
                     reference,
                     previous,
@@ -2737,6 +2767,7 @@ impl ResidentSystemTaskReplyRecipe {
                 request_ids.push(request_id)
             }
             Self::ProcessFlag { .. } => {}
+            Self::ProcessInfo { value, .. } => request_ids.extend(value),
         }
         Ok((request_ids, plan, tag, result))
     }
@@ -2748,6 +2779,16 @@ impl ResidentSystemTaskReplyRecipe {
     ) -> Self {
         let mut request_ids = request_id.into_iter();
         let recipe = match result {
+            ResidentSystemTaskReplyResult::ProcessInfo { reference, defined } => {
+                Self::ProcessInfo {
+                    reference,
+                    value: defined.then(|| {
+                        request_ids
+                            .next()
+                            .expect("a defined process-info reply retains its result")
+                    }),
+                }
+            }
             ResidentSystemTaskReplyResult::ProcessFlag {
                 reference,
                 previous,

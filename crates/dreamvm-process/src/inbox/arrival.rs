@@ -1033,6 +1033,9 @@ pub enum PreparedResidentPortExitReason<'reason> {
 pub struct PreparedResidentSystemTaskReplyBatch {
     entry: Option<StagedEntry>,
     batch: PreparedOwnedBatch<StagedEntry>,
+    // Canonical process-info default replies must remain publishable after
+    // target teardown, when allocating a fresh local claim is too late.
+    owner_local_storage: Option<PreparedOwnerLocalArrivalStorage>,
 }
 
 /// One allocation-complete call-trace entry awaiting arrival admission.
@@ -1409,6 +1412,7 @@ impl PreparedResidentSystemTaskReplyBatch {
         Ok(Self {
             entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)),
             batch,
+            owner_local_storage: None,
         })
     }
 
@@ -1432,6 +1436,7 @@ impl PreparedResidentSystemTaskReplyBatch {
         Ok(Self {
             entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)),
             batch,
+            owner_local_storage: None,
         })
     }
 
@@ -1458,7 +1463,47 @@ impl PreparedResidentSystemTaskReplyBatch {
         Ok(Self {
             entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)),
             batch,
+            owner_local_storage: None,
         })
+    }
+
+    pub(crate) fn try_process_info(reference: dreamvm_term::Ref) -> Result<Self, ()> {
+        let batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
+        let storage = PreparedOwnerLocalArrivalStorage::try_new().map_err(|_| ())?;
+        Ok(Self {
+            entry: Some(StagedEntry::ResidentSystemTaskReply(
+                ResidentSystemTaskReplyRecipe::ProcessInfo {
+                    reference,
+                    value: None,
+                },
+            )),
+            batch,
+            owner_local_storage: Some(storage),
+        })
+    }
+
+    pub(crate) fn is_process_info(&self) -> bool {
+        matches!(
+            self.entry.as_ref(),
+            Some(StagedEntry::ResidentSystemTaskReply(
+                ResidentSystemTaskReplyRecipe::ProcessInfo { .. }
+            ))
+        )
+    }
+
+    pub(crate) fn select_process_info_result(&mut self, result: OwnedTerm) {
+        let Some(StagedEntry::ResidentSystemTaskReply(
+            ResidentSystemTaskReplyRecipe::ProcessInfo { value, .. },
+        )) = self.entry.as_mut()
+        else {
+            unreachable!("a process-info reply retains its original ordinary message purpose")
+        };
+        assert!(value.is_none());
+        *value = Some(result);
+    }
+
+    pub(crate) fn take_owner_local_storage(&mut self) -> Option<PreparedOwnerLocalArrivalStorage> {
+        self.owner_local_storage.take()
     }
 
     pub(crate) fn retain_process_flag_inputs(

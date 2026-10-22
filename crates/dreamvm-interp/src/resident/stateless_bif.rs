@@ -2577,7 +2577,7 @@ impl ProcessImpl {
             match self.pop_return_frame() {
                 Some(frame)
                     if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
-                        || frame.return_trace.is_some() =>
+                        || frame.return_attachment.is_some() =>
                 {
                     self.push_return_frame(frame);
                     self.resume_via_sentinel_return = true;

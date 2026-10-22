@@ -251,10 +251,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             pins,
         )?;
         let request = self.process_mut().rare_mut().pending_introspect.remove(0);
-        let (reply, source) = request.select_result(detached);
+        let completion = SelectedIntrospectCompletion::from_result(request, detached);
         task.interp.clear_resident_introspect_source();
         Ok(Some(
-            SelectedIntrospectCompletion::new(reply, source)
+            completion
                 .with_display_output(display_output)
                 .with_retirement_incident(retirement_incident),
         ))
