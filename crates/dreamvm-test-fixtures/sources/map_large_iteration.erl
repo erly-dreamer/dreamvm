@@ -103,7 +103,7 @@ iterator_receipts() ->
     {Pid, Ref} = spawn_opt(
                    fun() ->
                            Results = [iterator_receipt(N, Mode)
-                                      || N <- [0, 32, 33, 96],
+                                      || N <- [0, 32, 33, 96, 256],
                                          Mode <- [unordered, list, ordered]],
                            Parent ! {self(), Results}
                    end,
@@ -128,9 +128,12 @@ iterator_receipt(N, Mode) ->
                    end,
     {garbage_collection, GcBefore} = process_info(self(), garbage_collection),
     {minor_gcs, 0} = lists:keyfind(minor_gcs, 1, GcBefore),
+    erlang:yield(),
     {Control, ok} = iterator_measure(fun() -> ok end),
+    erlang:yield(),
     {Entry, Raw} = iterator_measure(
                      fun() -> erts_internal:map_next(Path, Map, Type) end),
+    erlang:yield(),
     {Drain, Rows} = iterator_measure(
                       fun() ->
                               case Mode of
