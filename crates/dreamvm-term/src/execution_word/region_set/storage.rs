@@ -7234,6 +7234,18 @@ impl<'owner> LiveB5Source<'owner> {
                 .then_some((origin, root));
         }
         let entries = fragment.detached_module_literal_origins();
+        // Direct scans win for small origin vectors; measured imports cross
+        // over to binary search above this bound without another index.
+        const DIRECT_SCAN_ORIGIN_LIMIT: usize = 64;
+        if entries.len() <= DIRECT_SCAN_ORIGIN_LIMIT {
+            return entries
+                .iter()
+                .find(|entry| {
+                    entry.detached_root == root.root_location()
+                        && fragment.can_borrow_literal_origin(&entry.origin)
+                })
+                .map(|entry| (&entry.origin, entry.source_root));
+        }
         let index = entries
             .binary_search_by_key(&root.root_location().same_backing_selector(), |entry| {
                 entry.detached_root.same_backing_selector()
