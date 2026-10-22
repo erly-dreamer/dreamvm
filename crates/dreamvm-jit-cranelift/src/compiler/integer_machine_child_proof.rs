@@ -2510,8 +2510,7 @@ mod tests {
                         opcode: Opcode::Band,
                         args,
                     } = function.dfg.insts[inst]
-                        && constant(function, args[1])
-                            == Some(dreamvm_term::fixnum::TAG_MASK as u64)
+                        && constant(function, args[1]) == Some(dreamvm_term::fixnum::TAG_MASK)
                     {
                         assert_eq!(
                             function.dfg.insts[definition(function, args[0]).unwrap()].opcode(),
