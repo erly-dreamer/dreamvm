@@ -2982,16 +2982,18 @@ mod self_signal_drain_tests {
         assert_eq!(
             scheduler.kernel.with_resident_mut(&pid, |process| {
                 assert_eq!(process.status, ProcessStatus::Waiting);
-                let mut signals = process.inbox.signal_iter();
-                assert!(matches!(
-                    signals.next(),
-                    Some(dreamvm_process::Signal::UnlinkAck { from, id: 1 }) if from == &pid
-                ));
-                assert!(matches!(
-                    signals.next(),
-                    Some(dreamvm_process::Signal::Link { from, .. }) if from == &peer
-                ));
-                assert!(signals.next().is_none());
+                {
+                    let mut signals = process.inbox.signal_iter();
+                    assert!(matches!(
+                        signals.next(),
+                        Some(dreamvm_process::Signal::UnlinkAck { from, id: 1 }) if from == &pid
+                    ));
+                    assert!(matches!(
+                        signals.next(),
+                        Some(dreamvm_process::Signal::Link { from, .. }) if from == &peer
+                    ));
+                    assert!(signals.next().is_none());
+                }
                 assert!(
                     !process
                         .rare_opt()
