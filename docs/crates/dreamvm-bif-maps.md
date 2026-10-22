@@ -79,9 +79,9 @@ comparison used by `maps:to_list/1`. Key and value lists therefore retain
 the same association order as that function. The map, association roots,
 accumulator, and cursor stay in the existing root slab between slices.
 No alternate map owner is constructed. Enumeration follows its own pinned
-YCF authority: flat-map helpers have no body debit; large-map helpers consume
-one unit before each association body and one before their explicit return,
-at 15 units per reduction. Private slices retain the current logical grant
+YCF authority: flat-map helpers have no body debit; the generated large-map
+helpers consume one unit before each association body at 15 units per
+reduction. Their nonrecursive generator mode adds no terminal-return unit. Private slices retain the current logical grant
 and fractional units. At exhaustion the already-consumed body remains pending
 across a true public trap, and only that trap reacquires a new grant.
 

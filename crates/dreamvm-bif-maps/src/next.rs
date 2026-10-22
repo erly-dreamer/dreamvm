@@ -130,7 +130,6 @@ enum Phase {
     Convert,
     Build,
     Enumerate,
-    EnumerationReturn,
     Collect,
     Sort,
     SiftChild,
@@ -238,6 +237,9 @@ impl Next {
         let allowance = self
             .allowance
             .expect("the current YCF invocation has a grant");
+        // OTP-29.0.5 builds hashmap_keys/values with YCF -f: only the
+        // association loop consumes units. Recursive auto-yield's terminal
+        // return instrumentation does not apply to these generated helpers.
         self.enumeration_units += 1;
         if self.enumeration_units >= u64::from(allowance) * 15 {
             // YCF decrements before its <=0 test. The selected phase already
@@ -717,12 +719,6 @@ impl YieldingBifContinuation for Next {
                         return Ok(step);
                     }
                 }
-                Phase::EnumerationReturn => {
-                    self.phase = Phase::Finish;
-                    if let Some(step) = self.consume_enumeration_unit() {
-                        return Ok(step);
-                    }
-                }
                 Phase::NextKey => {
                     if self.wanted.is_none() {
                         match context.pop_list_root(self.path)? {
@@ -816,11 +812,7 @@ impl YieldingBifContinuation for Next {
                     self.clear_pair(context)?;
                     if self.large {
                         if self.emit == self.emit_end {
-                            self.phase = if self.enumeration.is_some() {
-                                Phase::EnumerationReturn
-                            } else {
-                                Phase::Finish
-                            };
+                            self.phase = Phase::Finish;
                             continue;
                         }
                         self.emit -= 1;
