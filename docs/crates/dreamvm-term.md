@@ -2242,6 +2242,13 @@ qualified hash schedule coordinates and packed low/high integer limbs.
 Inverse paths select full-hash collision-node boundaries, so a continuation
 does not require a wider collision-member ordinal or a second map owner.
 
+The test-observability binary-key witness borrows actual receiver keys from
+the Store and resident-overlay collision routes. It returns only stored and
+recomputed semantic hashes and their exact-equality result. Candidate bounds
+apply before key reads; Flat maps admit their complete bounded scan and have
+no stored route hashes. This witness retains no key owner and does not rely
+on the resident-only map-entry visitor for a Store-backed map.
+
 `otp_internal_hash.rs` implements the ERTS 29.0.5 internal hash stream for
 qualified scalar and compound sources. Immediates (small integers, atoms,
 nil, local pids and ports) take the `ihash_mix64(tagged)` fast path. Other

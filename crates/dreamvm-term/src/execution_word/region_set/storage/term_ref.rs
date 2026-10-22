@@ -4679,6 +4679,125 @@ impl<'owner> RegionSetTermRef<'owner> {
         }
     }
 
+    /// Observe exact binary-key collision facts from this original map.
+    ///
+    /// The result contains stored hashes (absent for Flat maps), recomputed
+    /// semantic hashes, and exact equality of the actual borrowed keys.
+    /// No key, backing owner, or source coordinate leaves this read.
+    ///
+    /// `candidate_limit` bounds each combined Store and overlay collision
+    /// bucket, or the complete Flat map scan, before inspecting candidates.
+    ///
+    /// # Errors
+    /// Returns a lookup limit or the ordinary source projection rejection.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the diagnostic returns only paired scalar hash and equality facts"
+    )]
+    pub fn snapshot_binary_map_key_pair(
+        &self,
+        left: &[u8],
+        right: &[u8],
+        candidate_limit: usize,
+    ) -> Result<Option<([Option<u64>; 2], [u64; 2], bool)>, RegionSetMapLookupRejection> {
+        let socket = SocketMessageSource {
+            live: self.semantic_source().map_err(map_live_semantic_rejection)?,
+        };
+        let SemanticValue::Object(map) = socket.root_value().map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } =
+            socket.object_header(map).map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        let find = |bytes: &[u8]| -> Result<
+            Option<(Option<u64>, SemanticBinary<'_>)>,
+            RegionSetMapLookupRejection,
+        > {
+            let key = LexicalMapKey::Binary(bytes);
+            let matched = |value| match value {
+                SemanticValue::Scalar(SemanticScalar::Binary(binary))
+                    if key.matches(&SemanticValue::Scalar(SemanticScalar::Binary(binary))) =>
+                {
+                    Some(binary)
+                }
+                _ => None,
+            };
+            if let SocketMessageObject::Live(LiveSemanticObject::Resident(
+                LiveResidentSemanticObject::Descriptor(reference),
+            )) = map
+                && reference.kind == DescriptorRecordKind::HamtMap
+            {
+                let descriptor = socket.live.owner.project_hamt_descriptor(reference)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let hash = MapKeyHash64::from_raw(hash_scalar(
+                    &FixedMapKeyState, &key.scalar(), &mut SemanticWork::default(),
+                ).map_err(map_live_semantic_rejection)?);
+                let base = descriptor.store.borrowed_candidates(hash)
+                    .map_err(map_live_semantic_rejection)?;
+                let overlay = descriptor.origins.map.borrowed_candidates(hash)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let count = base.len().checked_add(overlay.len())
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                if count > candidate_limit {
+                    return Err(RegionSetMapLookupRejection::Limit {
+                        pair_count: count, limit: candidate_limit,
+                    });
+                }
+                for index in 0..overlay.len() {
+                    let entry = overlay.get(index)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let value = socket.origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)
+                        .map_err(map_live_semantic_rejection)?;
+                    if let Some(binary) = matched(value) {
+                        return Ok(Some((Some(entry.hash().get()), binary)));
+                    }
+                }
+                for index in 0..base.len() {
+                    let entry = base.get(index)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let value = socket.persistent_value(entry.key())
+                        .map_err(map_live_semantic_rejection)?;
+                    if let Some(binary) = matched(value) {
+                        return Ok(Some((Some(entry.hash().get()), binary)));
+                    }
+                }
+                return Ok(None);
+            }
+            if pair_count > candidate_limit {
+                return Err(RegionSetMapLookupRejection::Limit {
+                    pair_count, limit: candidate_limit,
+                });
+            }
+            for index in 0..pair_count {
+                let value = socket.object_field_value(map, index)
+                    .map_err(map_live_semantic_rejection)?;
+                if let Some(binary) = matched(value) {
+                    return Ok(Some((None, binary)));
+                }
+            }
+            Ok(None)
+        };
+        let Some((left_stored, left)) = find(left)? else { return Ok(None) };
+        let Some((right_stored, right)) = find(right)? else { return Ok(None) };
+        let left = SemanticScalar::Binary(left);
+        let right = SemanticScalar::Binary(right);
+        let hashes = [
+            hash_scalar(&FixedMapKeyState, &left, &mut SemanticWork::default())
+                .map_err(map_live_semantic_rejection)?,
+            hash_scalar(&FixedMapKeyState, &right, &mut SemanticWork::default())
+                .map_err(map_live_semantic_rejection)?,
+        ];
+        Ok(Some((
+            [left_stored, right_stored], hashes,
+            scalar_equal_with(&left, &right, SemanticEquality::Exact),
+        )))
+    }
+
     /// Observe the immutable Store and live overlay population of this root.
     ///
     /// Returns `None` for a non-HAMT root. Counts borrow the original checked

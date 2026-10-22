@@ -119,51 +119,47 @@ fn check_partition_and_appends(
             terms
                 .with_term_ref(dictionary[0].1, &mut |map| {
                     partition = map.snapshot_store_partition().unwrap();
-                    let mut collision_a = None;
-                    let mut collision_b = None;
-                    let a = [0_u8; 16];
-                    let mut b = [0_u8; 16];
-                    b[..8].copy_from_slice(&1_u64.to_be_bytes());
-                    b[8..].copy_from_slice(&13273473002673812088_u64.to_be_bytes());
-                    let count = map
-                        .visit_map_entries(|key, value| {
-                            if keys == "inline" {
-                                assert!(key.as_small().is_some());
-                                assert!(value.as_small().is_some());
-                            }
-                            if keys == "collision" {
-                                let bytes = key
-                                    .as_binary_bytes()
-                                    .unwrap()
-                                    .expect("collision binary key");
-                                if bytes == a {
-                                    collision_a = Some(key.exact_hash().unwrap());
-                                    map.visit_map_entries(|other, _| {
-                                        if other.as_binary_bytes().unwrap().as_deref() == Some(b.as_slice()) {
-                                            assert!(
-                                                !key.exact_equal(&other).unwrap(),
-                                                "retained collision keys are unequal"
-                                            );
-                                        }
-                                        true
-                                    })
-                                    .unwrap();
-                                }
-                                if bytes == b {
-                                    collision_b = Some(key.exact_hash().unwrap());
-                                }
-                            }
-                            true
-                        })
-                        .unwrap();
-                    assert_eq!(count, Some(size));
+                    let dreamvm_term::RegionSetBoundedMapProjection::Pairs(pairs) =
+                        map.bounded_map_pairs(size, 0).unwrap()
+                    else {
+                        panic!(
+                            "the original map must project its complete Store/overlay population"
+                        );
+                    };
+                    assert_eq!(pairs.len(), size);
+                    if keys == "inline" {
+                        assert!(pairs.iter().all(|(key, value)| matches!(
+                            (key, value),
+                            (
+                                dreamvm_term::LexicalBoundedMapField::Small(_),
+                                dreamvm_term::LexicalBoundedMapField::Small(_)
+                            )
+                        )));
+                    }
                     if keys == "collision" {
-                        assert_ne!(a, b, "the retained binary keys are unequal");
-                        assert!(collision_a.is_some() && collision_b.is_some());
+                        let a = [0_u8; 16];
+                        let mut b = [0_u8; 16];
+                        b[..8].copy_from_slice(&1_u64.to_be_bytes());
+                        b[8..].copy_from_slice(&13273473002673812088_u64.to_be_bytes());
+                        let (stored, recomputed, equal) = map
+                            .snapshot_binary_map_key_pair(&a, &b, size)
+                            .unwrap()
+                            .expect("both actual collision keys remain in the receiver map");
+                        assert!(!equal, "the actual retained collision keys are unequal");
                         assert_eq!(
-                            collision_a, collision_b,
+                            recomputed[0], recomputed[1],
                             "actual retained root keys share exact_hash"
                         );
+                        for (stored, recomputed) in stored.into_iter().zip(recomputed) {
+                            if let Some(stored) = stored {
+                                assert_eq!(
+                                    stored, recomputed,
+                                    "the stored route hash matches the actual retained key"
+                                );
+                            } else {
+                                assert!(partition.is_none(), "only Flat keys lack stored hashes");
+                            }
+                        }
                     }
                 })
                 .unwrap();
@@ -357,7 +353,7 @@ fn proof_with_partition_and_retained(
                     .unwrap();
             }
             eprintln!(
-                "snapshot_receiver builder={builder} size={size} retained_cells={retained_cells}"
+                "snapshot_receiver builder={builder} keys={keys} size={size} retained_cells={retained_cells}"
             );
             wait_stage(&mut scheduler, &pid, 0, kind, deadline);
             #[cfg(feature = "test-observability")]
