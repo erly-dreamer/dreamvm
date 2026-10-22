@@ -163,7 +163,10 @@ iterator_receipt(N, Mode) ->
     {garbage_collection, GcAfter} = process_info(self(), garbage_collection),
     MinorGcs = lists:keyfind(minor_gcs, 1, GcAfter),
     Pairs = lists:sort(Rows),
-    case Mode of ordered -> Pairs = Rows; _ -> ok end,
+    %% Tuple-chain draining returns its reverse accumulator directly. Keep
+    %% lists:reverse outside the map traversal invoice: OTP's on-heap reverse
+    %% and DREAM's current reverse use different independent work rates.
+    case Mode of ordered -> Pairs = lists:reverse(Rows); _ -> ok end,
     Batch = case Mode of
                 list -> receipt_list_batch(Raw, Map);
                 _ -> receipt_iterator_batch(Raw, [])
@@ -204,7 +207,7 @@ receipt_drain_iterator({K, V, Next}, Acc) ->
 receipt_drain_iterator([Path | Map], Acc) when is_map(Map) ->
     receipt_drain_iterator(erts_internal:map_next(Path, Map, iterator), Acc);
 receipt_drain_iterator(none, Acc) ->
-    lists:reverse(Acc).
+    Acc.
 
 %% Large-map enumeration follows OTP-29.0.5's generated YCF driver, not the
 %% map_next batch invoice. Values deliberately differ from keys.
