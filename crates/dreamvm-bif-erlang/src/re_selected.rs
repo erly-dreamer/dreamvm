@@ -1393,7 +1393,8 @@ impl RegexJob {
                             self.options.run.noteol,
                             true,
                             self.options.run.anchored
-                                || (self.options.run.notempty_atstart && !self.options.run.notempty),
+                                || (self.options.run.notempty_atstart
+                                    && !self.options.run.notempty),
                             |nonempty| {
                                 execute(
                                     engine,
@@ -1447,7 +1448,8 @@ impl RegexJob {
             Ok(engine) => {
                 let nonempty = if self.options.run.notempty || self.options.run.notempty_atstart {
                     flags.notempty = true;
-                    flags.anchored |= self.options.run.notempty_atstart && !self.options.run.notempty;
+                    flags.anchored |=
+                        self.options.run.notempty_atstart && !self.options.run.notempty;
                     match super::compile_engine(&text, &flags) {
                         Ok(engine) => Some(engine),
                         Err(error) if error.never_matches() => None,

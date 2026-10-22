@@ -155,7 +155,11 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
         // Validate the original body before wrapping it in our group.
         let mut original_flags = flags.clone();
         original_flags.anchored = false;
-        drop(builder.build(&prepare_pattern(&native_pattern, &original_flags)).map_err(from_pcre2)?);
+        drop(
+            builder
+                .build(&prepare_pattern(&native_pattern, &original_flags))
+                .map_err(from_pcre2)?,
+        );
     }
     let regex = builder.build(&prepared).map_err(from_pcre2)?;
 
@@ -437,9 +441,7 @@ fn first_match(
         spans_at(prog, subject, locs, start)?
     };
     if opts.notempty_atstart && !opts.notempty && spans[0] == Some((start, start)) {
-        if let Some(retry) = nonempty
-            .and_then(|prog| spans_at(prog, subject, locs, start))
-        {
+        if let Some(retry) = nonempty.and_then(|prog| spans_at(prog, subject, locs, start)) {
             return Some(retry);
         }
         if opts.anchored {

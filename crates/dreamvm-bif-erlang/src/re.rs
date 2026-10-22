@@ -1671,8 +1671,8 @@ fn find_match<'t>(
     if options.notempty_atstart && !options.notempty {
         let matched = caps.get(0)?;
         if matched.start() == start && matched.end() == start {
-            if let Some(retry) = nonempty
-                .and_then(|regex| regex.captures_from_pos(text, start).ok().flatten())
+            if let Some(retry) =
+                nonempty.and_then(|regex| regex.captures_from_pos(text, start).ok().flatten())
             {
                 return Some(retry);
             }
