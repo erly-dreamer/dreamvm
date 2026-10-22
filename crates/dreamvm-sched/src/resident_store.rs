@@ -10878,7 +10878,6 @@ impl<'store> RunLease<'store> {
     }
 
     #[cfg(test)]
-    #[cfg(test)]
     pub(crate) fn request_self_gc(&mut self) {
         self.body_mut().pending_self_gc = true;
     }
@@ -10900,7 +10899,7 @@ impl<'store> RunLease<'store> {
 
     #[cfg(test)]
     pub(crate) fn request_self_signal_drain(&mut self) {
-        let body = self.body_mut();
+        let body: &mut ResidentBodyContents = self.body_mut();
         body.required_inbox_prefix.request(&mut body.process);
     }
 
