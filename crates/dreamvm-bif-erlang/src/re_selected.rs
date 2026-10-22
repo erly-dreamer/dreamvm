@@ -1682,6 +1682,12 @@ fn run_fancy(
     // Production global calls transfer to the loaded re:grun/3 before a worker.
     #[cfg(test)]
     if options.global {
+        // This raw walker serves only the flag-free committed engine oracle.
+        // The real CLI differential exercises nonempty modes through re:grun.
+        assert!(
+            !options.notempty && !options.notempty_atstart,
+            "global nonempty modes require the real re:grun helper"
+        );
         let mut output = Vec::new();
         let mut matched = false;
         let mut position = start;
@@ -1701,14 +1707,12 @@ fn run_fancy(
                 break;
             }
             let empty = full.start() == full.end();
-            if !(empty && options.notempty) {
-                matched = true;
-                if !super::captures_nothing(&spec) {
-                    output
-                        .try_reserve(1)
-                        .map_err(|_| WorkerFailure::SystemLimit)?;
-                    output.push(make_captures(&caps)?);
-                }
+            matched = true;
+            if !super::captures_nothing(&spec) {
+                output
+                    .try_reserve(1)
+                    .map_err(|_| WorkerFailure::SystemLimit)?;
+                output.push(make_captures(&caps)?);
             }
             if empty {
                 let Some(next) = subject.text[full.end()..].chars().next() else {

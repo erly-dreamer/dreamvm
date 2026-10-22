@@ -265,7 +265,7 @@ fn leading_metadata(mut source: &str, flags: &CompileFlags) -> (bool, Option<New
             "NUL" => newline = None,
             "UCP" | "NOTEMPTY" | "NOTEMPTY_ATSTART" | "NO_AUTO_POSSESS" | "NO_DOTSTAR_ANCHOR"
             | "NO_JIT" | "NO_START_OPT" | "CASELESS_RESTRICT" | "TURKISH_CASING"
-            | "BSR_ANYCRLF" | "BSR_UNICODE" | "NOTEMPTY" | "NOTEMPTY_ATSTART" => {}
+            | "BSR_ANYCRLF" | "BSR_UNICODE" => {}
             limit
                 if [
                     "LIMIT_HEAP=",
@@ -451,6 +451,12 @@ pub(super) fn run_selected(
     let mut locs = prog.regex.capture_locations();
     #[cfg(test)]
     if opts.global {
+        // This raw walker serves only the flag-free committed engine oracle.
+        // The real CLI differential exercises nonempty modes through re:grun.
+        assert!(
+            !opts.notempty && !opts.notempty_atstart,
+            "global nonempty modes require the real re:grun helper"
+        );
         let mut output = Vec::new();
         let mut matched = false;
         let mut pos = opts.offset;
@@ -464,15 +470,13 @@ pub(super) fn run_selected(
                 break;
             }
             let empty = start == end;
-            if !(empty && opts.notempty) {
-                matched = true;
-                if !super::captures_nothing(&spec) {
-                    let captures = build_captures(&spans, prog, &spec, opts)?;
-                    output
-                        .try_reserve(1)
-                        .map_err(|_| WorkerFailure::SystemLimit)?;
-                    output.push(captures);
-                }
+            matched = true;
+            if !super::captures_nothing(&spec) {
+                let captures = build_captures(&spans, prog, &spec, opts)?;
+                output
+                    .try_reserve(1)
+                    .map_err(|_| WorkerFailure::SystemLimit)?;
+                output.push(captures);
             }
             if empty {
                 match next_char_pos(subject, subject_str, end, prog.unicode) {
