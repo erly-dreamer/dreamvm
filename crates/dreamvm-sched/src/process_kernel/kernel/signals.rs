@@ -2069,17 +2069,18 @@ impl ProcessKernel {
         // selected receive coordinate until its original task commits removal.
         // Front direct kill keeps the preceding scalar path.
         #[cfg(feature = "beam")]
-        let required_signal_service = self
-            .residents
-            .resident_required_inbox_prefix(resident_pid)
-            .ok()
-            .flatten()
-            .is_some_and(|prefix| {
-                matches!(
-                    prefix,
-                    crate::resident_store::RequiredInboxPrefix::Draining { .. }
-                ) && prefix.folds_signals()
-            });
+        let required_signal_service = matches!(
+            self.residents
+                .resident_required_inbox_prefix(resident_pid)
+                .ok()
+                .flatten(),
+            Some(crate::resident_store::RequiredInboxPrefix::Draining {
+                reason: crate::resident_store::RequiredInboxPrefixReason::SelfSignals
+                    | crate::resident_store::RequiredInboxPrefixReason::PrivateSignals
+                    | crate::resident_store::RequiredInboxPrefixReason::ControlSignals,
+                ..
+            })
+        );
         #[cfg(feature = "beam")]
         if self
             .with_beam_task(pid, |task| {
