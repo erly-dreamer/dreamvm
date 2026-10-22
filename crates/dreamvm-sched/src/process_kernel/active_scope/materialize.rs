@@ -1614,11 +1614,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
         let lease = self.context.state.term_domain_lease();
-        let progress = task.interp.drive_get_map_elements_settlement(
-            &mut request,
-            &term_context,
-            lease,
-        );
+        let progress =
+            task.interp
+                .drive_get_map_elements_settlement(&mut request, &term_context, lease);
         let action = match progress {
             Ok(Progress::Action(action)) => action,
             Ok(Progress::BoundReached) => {

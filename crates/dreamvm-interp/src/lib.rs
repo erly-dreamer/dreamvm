@@ -250,11 +250,10 @@ use resident::lexical::{
 pub use resident::map::{
     GetMapElementsFailureSettlement, GetMapElementsSemanticRootAdmission,
     GetMapElementsSettlementAction, GetMapElementsSettlementFailure,
-    GetMapElementsSettlementProgress,
-    GetMapElementsSettlementRequest, MapUpdateActivatedOperandAdmission,
-    MapUpdateFailureSettlement, MapUpdateSemanticRootAdmission, MapUpdateSettlementAction,
-    MapUpdateSettlementFailure, MapUpdateSettlementProgress, MapUpdateSettlementRequest,
-    ResidentMapUpdateOperation,
+    GetMapElementsSettlementProgress, GetMapElementsSettlementRequest,
+    MapUpdateActivatedOperandAdmission, MapUpdateFailureSettlement, MapUpdateSemanticRootAdmission,
+    MapUpdateSettlementAction, MapUpdateSettlementFailure, MapUpdateSettlementProgress,
+    MapUpdateSettlementRequest, ResidentMapUpdateOperation,
 };
 use resident::map::{
     GetMapElementsOpcodeProgress, MapUpdateSemanticRootFulfillmentState,
