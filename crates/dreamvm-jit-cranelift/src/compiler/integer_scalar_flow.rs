@@ -117,19 +117,30 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
                     && constant(function, args[1]) == Some(u64::from(dreamvm_term::fixnum::TAG_SHIFT)))
         });
         if payload {
-            let guard = function.layout.last_inst(parent.block)?;
-            let [accepted, deopt] = small_word_branch(function, guard, saved)?;
-            if accepted != dispatch
-                || cfg
-                    .pred_iter(dispatch)
-                    .map(|pred| pred.inst)
-                    .collect::<BTreeSet<_>>()
-                    != BTreeSet::from([guard])
-                || !draft.exits.iter().any(|exit| {
-                    exit.block == deopt && exit.source == parent.source && exit.exit as u32 == 3
-                })
-            {
-                return None;
+            // Runtime custody preserves this body's own parent prefix. Check
+            // its actual stores encode Small words before admitting untagging.
+            for pushed in &draft.parents {
+                let word = function.dfg.inst_args(pushed.term_store)[0];
+                let InstructionData::Binary {
+                    opcode: Opcode::Bor,
+                    args,
+                } = function.dfg.insts[definition(function, word)?]
+                else {
+                    return None;
+                };
+                if constant(function, args[1]) != Some(dreamvm_term::fixnum::SMALL_TAG) {
+                    return None;
+                }
+                let InstructionData::Binary {
+                    opcode: Opcode::Ishl,
+                    args,
+                } = function.dfg.insts[definition(function, args[0])?]
+                else {
+                    return None;
+                };
+                if constant(function, args[1]) != Some(u64::from(dreamvm_term::fixnum::TAG_SHIFT)) {
+                    return None;
+                }
             }
         }
         insert(

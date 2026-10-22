@@ -7027,24 +7027,14 @@ mod tests {
         feature = "integer-machine-child-jit"
     ))]
     #[test]
-    fn real_scheduler_scalar_parent_preserves_opaque_y_before_return() {
+    fn real_scheduler_guard_free_call_matches_interpreter_debits() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;
-        let big = |value: u64| {
-            Term::BigInt(erly_etf::BigInt {
-                sign: erly_etf::Sign::Positive,
-                digits: value.to_le_bytes().to_vec(),
-            })
-        };
-        let run = |native: bool, plain_call: bool| {
+        let run = |native: bool| {
             let mut bifs = BifTable::new();
             bifs.extend_process_bif_resolver();
             let module = lowered_fixture_module("jit_machine_child", &bifs);
-            let head = erly_symbols::Atom::known(if plain_call {
-                "plain_call"
-            } else {
-                "scalar_parent"
-            });
+            let head = erly_symbols::Atom::known("plain_call");
             let entry_ip = module.resolve_exported_function(&head, 1).unwrap();
             let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
                 panic!("committed source");
@@ -7065,28 +7055,6 @@ mod tests {
                     &bifs,
                     declaration(plan.limits()),
                 );
-                if let NativeTextRequest::Bypass(reason) = &request {
-                    let function = module.function_at_ip(entry_ip).unwrap();
-                    let error = PreparedIntegerTextArtifactBuild::prepare(
-                        &module,
-                        function,
-                        &bifs,
-                        plan.runtime().clone(),
-                    )
-                    .err();
-                    let lowering = crate::compiler::lower_execution_word_integer_body(
-                        &module,
-                        function,
-                        &bifs,
-                        cranelift_codegen::isa::CallConv::SystemV,
-                    )
-                    .err();
-                    let instructions =
-                        &module.instructions[module.function_instruction_range(function).unwrap()];
-                    panic!(
-                        "saved-parent control {head} at {entry_ip}: admission {reason:?}, preparation {error:?}, lowering {lowering:?}; selected instructions {instructions:?}"
-                    );
-                }
                 let waiter = pending(request);
                 assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
                 provider = Some(service);
@@ -7108,23 +7076,9 @@ mod tests {
             let activated = scheduler
                 .activate_portable_module(Arc::clone(&module))
                 .unwrap();
-            let function = scheduler
-                .atom_table()
-                .intern(if plain_call {
-                    "plain_call_entry"
-                } else {
-                    "scalar_parent"
-                })
-                .unwrap();
+            let function = scheduler.atom_table().intern("plain_call_entry").unwrap();
             let entry = scheduler
-                .prepare_selected_direct_entry(
-                    function,
-                    &[if plain_call {
-                        Term::SmallInteger(7)
-                    } else {
-                        big(dreamvm_term::fixnum::FIXNUM_MAX as u64 + 2)
-                    }],
-                )
+                .prepare_selected_direct_entry(function, &[Term::SmallInteger(7)])
                 .unwrap();
             let pid = scheduler
                 .try_spawn_activated_boot_driver(activated, entry)
@@ -7141,37 +7095,22 @@ mod tests {
                         break;
                     }
                     RunResult::Exception(owner, error) if owner == pid => {
-                        panic!("scalar parent: {error:?}")
+                        panic!("guard-free Call: {error:?}")
                     }
                     _ => {}
                 }
             }
-            let result = result.expect("bounded actual saved-parent run");
+            let result = result.expect("bounded actual guard-free Call run");
             let reductions = scheduler.vm_registries().runtime_metrics.reductions_total() - before;
             let counts = execution_word_invocation::observation::snapshot();
-            if let Some((stopped, parents, opaque)) = counts.parent_return_stop {
-                assert_eq!(
-                    stopped.function.entry,
-                    module.function_at_ip(entry_ip).unwrap().entry
-                );
-                assert!(matches!(
-                    module.instructions[stopped.offset.index()],
-                    dreamvm_ir::Instruction::Return
-                ));
-                assert_eq!(parents, 2, "both original boxed Y parents remain unpopped");
-                assert!(
-                    opaque,
-                    "actual top saved Y remains a non-Small canonical word"
-                );
-            }
             if let Some(service) = provider.and_then(|provider| provider.upgrade()) {
                 service.close();
                 await_closed(&service);
             }
             (result, reductions, counts)
         };
-        let called = run(true, true);
-        let called_control = run(false, true);
+        let called = run(true);
+        let called_control = run(false);
         assert_eq!(called.0, Term::SmallInteger(0));
         assert_eq!(called.0, called_control.0);
         assert_eq!(
@@ -7184,30 +7123,7 @@ mod tests {
             called.2
         );
         assert_eq!(called.2.exits, [1, 0, 0, 0, 0]);
-        let native = run(true, false);
-        let control = run(false, false);
-        assert_eq!(
-            native.0,
-            big(dreamvm_term::fixnum::FIXNUM_MAX as u64 * 3 + 3)
-        );
-        assert_eq!(
-            native.0, control.0,
-            "opaque parent values survive exact interpreter reconstruction"
-        );
-        assert_eq!(
-            native.1, control.1,
-            "the already-paid Return is charged once"
-        );
-        assert!(
-            native.2.parent_return_stop.is_some(),
-            "actual sourced Return deopt: {:?}",
-            native.2
-        );
-        assert_eq!(
-            native.2.exits[4], 0,
-            "numeric mismatch never replays Refused"
-        );
-        assert_eq!(control.2.calls, 0);
+        assert_eq!(called_control.2.calls, 0);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

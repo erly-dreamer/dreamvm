@@ -2059,28 +2059,6 @@ fn execute(
         reductions,
         observed_epoch: scratch.metadata[1],
     };
-    #[cfg(all(test, feature = "integer-machine-child-jit"))]
-    if status == 3
-        && frame.parent_count != 0
-        && matches!(
-            module.instructions.get(site.source().offset.index()),
-            Some(Instruction::Return)
-        )
-    {
-        let opaque = loan
-            .with_integer_bank(|bank| {
-                execution_word_proof().execution_bits(bank.parents[frame.parent_count - 1].y0)
-                    & dreamvm_term::fixnum::TAG_MASK
-                    != dreamvm_term::fixnum::SMALL_TAG
-            })
-            .map_err(|_| ())?;
-        observation::record_parent_return_stop(
-            module.metadata.source_identity,
-            frame.source,
-            frame.parent_count,
-            opaque,
-        );
-    }
     if (status == 1 && quiet_enabled) || private_deopt {
         let stack_words = loan
             .private_stack_words_before_instruction(&frame, site)
@@ -2344,7 +2322,6 @@ pub(super) mod observation {
     use super::*;
     #[derive(Clone, Copy, Debug)]
     pub(in crate::native_code_service) struct Counts {
-        pub parent_return_stop: Option<(dreamvm_ir::InstructionSource, usize, bool)>,
         pub entered_child_stop: Option<(u32, dreamvm_ir::InstructionSource)>,
         pub calls: u64,
         pub term_calls: u64,
@@ -2378,7 +2355,7 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,prepared_head:None,opaque_identity:None,counts:Counts{parent_return_stop:None,entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
+            source:None,capacity:256,term_head:None,prepared_head:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -2389,7 +2366,6 @@ pub(super) mod observation {
             prepared_head: None,
             opaque_identity: None,
             counts: Counts {
-                parent_return_stop: None,
                 entered_child_stop: None,
                 calls: 0,
                 term_calls: 0,
@@ -2436,20 +2412,6 @@ pub(super) mod observation {
         let mut watch = WATCH.get();
         watch.counts.entered_child_stop = Some((status, source));
         WATCH.set(watch);
-    }
-
-    #[cfg(feature = "integer-machine-child-jit")]
-    pub(super) fn record_parent_return_stop(
-        module: BeamSourceIdentity,
-        source: dreamvm_ir::InstructionSource,
-        parents: usize,
-        opaque: bool,
-    ) {
-        let mut watch = WATCH.get();
-        if matches!(module, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source) {
-            watch.counts.parent_return_stop = Some((source, parents, opaque));
-            WATCH.set(watch);
-        }
     }
 
     pub(super) fn record_opaque_return(evidence: Option<bool>) {

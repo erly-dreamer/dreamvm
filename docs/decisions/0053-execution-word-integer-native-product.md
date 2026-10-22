@@ -102,9 +102,10 @@ The existing body selection retains payload SSA for pure scalar groups;
 bodies requiring opaque term transport retain tagged SSA. A payload body's
 fresh or reload input guard deopts before its actual instruction on a
 non-Small word, copying the unchanged canonical bank rather than partially
-unpacked SSA. Restoring an opaque saved Y word also deopts at the actual
-Return source before popping its parent. These cold exits preserve the
-current budget and parent count, including any already-paid Return debit.
+unpacked SSA. Payload parent stores encode Small words; native reentry keeps
+that same body's parent prefix. Ordinary bytecode ancestors remain outside
+the native bank, and bodies carrying opaque parents use tagged SSA. Cold
+input exits preserve the current budget and parent count.
 Ordinary Refused remains an unchanged input or selector
 failure, never an expected numeric mismatch after a caller pays entry.
 The completed consumer closes every predecessor of the structural entry

@@ -2654,63 +2654,68 @@ mod tests {
     }
 
     #[test]
-    fn opaque_saved_parent_deopts_before_the_successful_pop() {
-        for mutation in 0..3 {
+    fn payload_parent_encoding_and_pop_state_are_independent() {
+        for mutation in 0..4 {
             let (mut draft, identity) = draft("fib", "fib");
             assert!(verify_body(&draft, identity).is_some());
             let parent = &draft.parent_restores[0];
-            let function = &draft.context.func;
-            let saved = function.dfg.inst_results(parent.term_load)[0];
-            let guard = function.layout.last_inst(parent.block).unwrap();
-            let [_, deopt] = small_word_branch(function, guard, saved).unwrap();
-            let exit = draft.exits.iter().find(|exit| exit.block == deopt).unwrap();
-            assert_eq!(exit.source, parent.source);
-            assert_eq!(exit.exit as u32, 3);
+            let source = parent.source;
+            let term_load = parent.term_load;
             match mutation {
-                0 => {
+                0 | 3 => {
                     let function = &mut draft.context.func;
-                    let bypass = FuncCursor::new(function)
-                        .at_inst(guard)
-                        .ins()
-                        .iconst(cranelift_codegen::ir::types::I8, 1);
-                    function.dfg.inst_args_mut(guard)[0] = bypass;
+                    let packed = definition(function, draft.parents[0].saved_word).unwrap();
+                    let inst = if mutation == 0 {
+                        packed
+                    } else {
+                        definition(function, function.dfg.inst_args(packed)[0]).unwrap()
+                    };
+                    let wrong = FuncCursor::new(function).at_inst(inst).ins().iconst(
+                        I64,
+                        if mutation == 0 {
+                            dreamvm_term::fixnum::NIL_WORD as i64
+                        } else {
+                            2
+                        },
+                    );
+                    function.dfg.inst_args_mut(inst)[1] = wrong;
                 }
                 1 => {
-                    draft.parent_restores[0].dispatch_branch = parent.term_load;
+                    draft.parent_restores[0].dispatch_branch = term_load;
                 }
                 _ => {
+                    let exit = draft
+                        .exits
+                        .iter()
+                        .find(|exit| exit.source == source && exit.exit as u32 != 0)
+                        .unwrap();
                     let store = exit
                         .scalar_stores
                         .iter()
                         .find(|(offset, _)| *offset == 24)
                         .unwrap()
                         .1;
-                    let InstructionData::Load { arg: address, .. } =
-                        function.dfg.insts[parent.term_load]
-                    else {
-                        unreachable!()
-                    };
-                    let InstructionData::Binary {
-                        opcode: Opcode::Iadd,
-                        args,
-                    } = function.dfg.insts[definition(function, address).unwrap()]
-                    else {
-                        unreachable!()
-                    };
-                    let InstructionData::Binary {
-                        opcode: Opcode::Imul,
-                        args,
-                    } = function.dfg.insts[definition(function, args[1]).unwrap()]
-                    else {
-                        unreachable!()
-                    };
-                    let index = args[0];
-                    draft.context.func.dfg.inst_args_mut(store)[0] = index;
+                    let function = &mut draft.context.func;
+                    let original = function.dfg.inst_args(store)[0];
+                    let popped = FuncCursor::new(function)
+                        .at_inst(store)
+                        .ins()
+                        .iadd_imm(original, -1);
+                    function.dfg.inst_args_mut(store)[0] = popped;
                 }
             }
             assert!(
+                draft.before_instruction_schema().is_ok(),
+                "mutation retains semantic packet: {mutation}"
+            );
+            cranelift_codegen::verify_function(
+                &draft.context.func,
+                &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+            )
+            .expect("parent mutation retains valid CLIF");
+            assert!(
                 verify_body(&draft, identity).is_none(),
-                "parent pop mutation {mutation}"
+                "parent mutation {mutation}"
             );
         }
     }

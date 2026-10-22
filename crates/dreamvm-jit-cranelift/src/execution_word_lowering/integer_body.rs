@@ -1624,26 +1624,13 @@ pub(crate) fn lower_integer_body(
                 let coordinate = builder.ins().load(I64, MemFlagsData::new(), address, 8);
                 let coordinate_load = builder.func.dfg.value_def(coordinate).unwrap_inst();
                 let restore_block = builder.current_block().expect("parent restore block");
-                #[cfg(feature = "integer-machine-child-jit")]
-                if !variables.tagged_words {
-                    // A canonical interpreter-created parent may carry an
-                    // opaque Y0. Keep that parent unpopped on the cold path.
-                    let tag = builder.ins().band_imm(saved, TAG_MASK as i64);
-                    let small = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
-                    let accepted = builder.create_block();
-                    let deopt = exit_block(
-                        &mut builder,
-                        site,
-                        IntegerBodyExit::Deopt,
-                        &mut pending_exits,
-                    )?;
-                    builder.ins().brif(small, accepted, &[], deopt, &[]);
-                    switch_to_block(&mut builder, accepted, &variables);
-                }
                 builder.def_var(variables.parent_count, count);
                 let saved = if variables.tagged_words {
                     saved
                 } else {
+                    // This body's parent stores encode Small words. Native
+                    // reentry preserves that prefix; bytecode ancestors are
+                    // outside this invocation's parent bank.
                     builder.ins().sshr_imm(saved, i64::from(TAG_SHIFT))
                 };
                 builder.def_var(variables.y[0], saved);
