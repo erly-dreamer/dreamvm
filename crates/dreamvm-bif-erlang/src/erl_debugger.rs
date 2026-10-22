@@ -157,7 +157,7 @@ fn inspect_suspended<'call>(
                     },
                 ))
             }
-            dreamvm_resources::ResidentIntrospectResult::Term { value, .. } => {
+            dreamvm_resources::ResidentIntrospectResult::Term(value) => {
                 dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_detached(value))
             }
             dreamvm_resources::ResidentIntrospectResult::TraceInfo(_) => {

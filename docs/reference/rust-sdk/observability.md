@@ -70,13 +70,14 @@ not a Rust stack or Rust heap profiler.
 
 `process_info/2` returns `undefined` after the process exits, as it does for any
 other pid.
-For a live target, each distinct atom key contributes one reduction to the
+For self queries, each distinct atom key contributes one reduction to the
 request. Repeating an atom key in a list reuses that result; each
 `{dictionary, Key}` tuple is evaluated and charged separately. An empty key
 list adds no item charge. Collection-valued items add work according to the
 number of returned entries. Sensitive message and dictionary results omit
 that collection work. Memory observations also account for inspecting the
-message queue.
+message queue. Exact reduction accounting for foreign queries remains
+unsupported; their value and ordering behavior is preserved.
 
 To inspect the current BEAM call stack of another local process, use
 `process_info(Pid, current_stacktrace)`. Its frame limit is the VM-wide

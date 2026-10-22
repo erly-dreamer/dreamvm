@@ -1723,18 +1723,14 @@ impl PreparedResidentSignalBatch {
 
     /// Replace the default-`undefined` introspection reply with the unique
     /// detached snapshot selected by target service.
-    pub(crate) fn select_introspect_result(
-        &mut self,
-        result: dreamvm_term::DetachedTerm,
-        work_reductions: u32,
-    ) {
+    pub(crate) fn select_introspect_result(&mut self, result: dreamvm_term::DetachedTerm) {
         let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
             unreachable!("a prepared introspection reply retains one identity signal")
         };
         let StagedSignalKind::IntrospectReply { fence } = &mut signal.0 else {
             unreachable!("a prepared introspection reply retains its exact fence")
         };
-        fence.select_result(result, work_reductions);
+        fence.select_result(result);
     }
 
     pub(crate) fn owns_selected_owner_exit_reason(&self) -> bool {

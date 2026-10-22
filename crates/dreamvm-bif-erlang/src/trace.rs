@@ -4489,7 +4489,7 @@ impl YieldingBifContinuation for SelectedTraceInfoSeed {
                     return Ok(YieldingBifStep::Complete { reductions: 1 });
                 }
                 dreamvm_resources::ResidentIntrospectResult::DebuggerContextUnavailable
-                | dreamvm_resources::ResidentIntrospectResult::Term { .. } => {
+                | dreamvm_resources::ResidentIntrospectResult::Term(_) => {
                     return Err(YieldingResumeFailure::BackendInvariant);
                 }
             });

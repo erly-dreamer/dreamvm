@@ -157,74 +157,107 @@ self_query_contract_worker() ->
      {AllReceipt, AllSnapshot - AllBefore},
      {ListReceipt, ListSnapshot - ListBefore}, Badarg}.
 
-%% Populate every cardinality-bearing item beyond its first four entries.
-%% Result validation and GC observations stay outside the receipt intervals.
+%% Exercise the collection-charge floors and retain each original measured
+%% counter. Result checks and GC observations stay outside the intervals.
 populated_query_contract() ->
     self_query_worker(fun populated_query_worker/0).
 
 populated_query_worker() ->
-    populate_query_data(),
-    Owner = self(),
-    Peers = [spawn_link(fun() ->
-                           erlang:monitor(process, Owner),
-                           Owner ! {population_ready, self()},
-                           receive population_stop -> ok end
-                       end) || _ <- lists:seq(1, 4)],
-    lists:foreach(fun(Pid) ->
-                      erlang:monitor(process, Pid),
-                      receive {population_ready, Pid} -> ok end,
-                      true = erlang:suspend_process(Pid)
-                  end, Peers),
     {garbage_collection, GcBefore} = erlang:process_info(self(), garbage_collection),
     MinorGcs = lists:keyfind(minor_gcs, 1, GcBefore),
-    {AllReceipt, AllBefore, All} = self_query_measure(fun self_query_all_tail/0),
-    {reductions, AllSnapshot} = lists:keyfind(reductions, 1, All),
-    4 = length(element(2, lists:keyfind(links, 1, All))),
-    8 = length(element(2, lists:keyfind(dictionary, 1, All))),
-    4 = length(element(2, lists:keyfind(suspending, 1, All))),
-    {message_queue_len, 8} = lists:keyfind(message_queue_len, 1, All),
-    Keys = [messages, messages, links, monitors, monitored_by, suspending,
-            dictionary, dictionary, memory, total_heap_size, magic_ref,
-            {dictionary, {population, 1}}, {dictionary, {population, 1}}, reductions],
-    Populated = populated_query_receipt(Keys, false),
+    {Three, Peers3} = populated_query_stage(1, 3, []),
+    {Four, Peers4} = populated_query_stage(4, 4, Peers3),
+    {Eight, Peers8} = populated_query_stage(5, 8, Peers4),
+    Keys = populated_query_keys(),
     false = process_flag(sensitive, true),
-    Sensitive = populated_query_receipt(Keys, true),
+    Sensitive = populated_query_receipt(Keys, 8, true),
     true = process_flag(sensitive, false),
     on_heap = process_flag(message_queue_data, off_heap),
-    OffHeap = populated_query_receipt(Keys, false),
+    OffHeap = populated_query_receipt(Keys, 8, false),
     off_heap = process_flag(message_queue_data, on_heap),
-    Foreign = populated_foreign_receipts(),
+    Clamp = populated_query_clamp(),
+    Foreign = populated_foreign_values(),
     {garbage_collection, GcAfter} = erlang:process_info(self(), garbage_collection),
     MinorGcs = lists:keyfind(minor_gcs, 1, GcAfter),
     lists:foreach(fun(Pid) ->
                       true = erlang:resume_process(Pid),
                       Pid ! population_stop
-                  end, Peers),
-    {populated_queries, {AllReceipt, AllSnapshot - AllBefore},
-     Populated, Sensitive, OffHeap, Foreign}.
+                  end, Peers8),
+    {populated_queries, Three, Four, Eight, Sensitive, OffHeap, Clamp, Foreign}.
 
-populate_query_data() ->
+populated_query_stage(From, To, Peers) ->
+    populate_query_data(From, To),
+    Owner = self(),
+    NewPeers = [spawn_link(fun() ->
+                              %% The worker's parent already monitors it.
+                              %% Omit one peer monitor to keep every count To.
+                              case I of
+                                  1 -> ok;
+                                  _ -> erlang:monitor(process, Owner)
+                              end,
+                              Owner ! {population_ready, self()},
+                              receive population_stop -> ok end
+                          end) || I <- lists:seq(From, To)],
+    lists:foreach(fun(Pid) ->
+                      erlang:monitor(process, Pid),
+                      receive {population_ready, Pid} -> ok end,
+                      true = erlang:suspend_process(Pid)
+                  end, NewPeers),
+    {AllReceipt, AllBefore, All} = self_query_measure(fun self_query_all_tail/0),
+    {reductions, AllSnapshot} = lists:keyfind(reductions, 1, All),
+    To = length(element(2, lists:keyfind(links, 1, All))),
+    To = length(element(2, lists:keyfind(dictionary, 1, All))),
+    To = length(element(2, lists:keyfind(suspending, 1, All))),
+    {message_queue_len, To} = lists:keyfind(message_queue_len, 1, All),
+    Listed = populated_query_receipt(populated_query_keys(), To, false),
+    {{{AllReceipt, AllSnapshot - AllBefore}, Listed}, Peers ++ NewPeers}.
+
+populate_query_data(From, To) ->
     lists:foreach(fun(I) ->
                       put({population, I}, {value, I}),
                       self() ! {population_message, I}
-                  end, lists:seq(1, 8)).
+                  end, lists:seq(From, To)).
 
-populated_query_receipt(Keys, Sensitive) ->
+populated_query_keys() ->
+    [messages, messages, links, monitors, monitored_by, suspending,
+     dictionary, dictionary, memory, total_heap_size, magic_ref,
+     {dictionary, {population, 1}}, {dictionary, {population, 1}}, reductions].
+
+populated_query_receipt(Keys, Count, Sensitive) ->
     {Receipt, Before, Result} = self_query_measure(fun() -> self_query_tail(Keys) end),
     {reductions, Snapshot} = lists:keyfind(reductions, 1, Result),
-    ExpectedCount = case Sensitive of true -> 0; false -> 8 end,
+    ExpectedCount = case Sensitive of true -> 0; false -> Count end,
     ExpectedCount = length(element(2, lists:keyfind(messages, 1, Result))),
     ExpectedCount = length(element(2, lists:keyfind(dictionary, 1, Result))),
-    4 = length(element(2, lists:keyfind(links, 1, Result))),
-    4 = length(element(2, lists:keyfind(monitors, 1, Result))),
-    5 = length(element(2, lists:keyfind(monitored_by, 1, Result))),
-    4 = length(element(2, lists:keyfind(suspending, 1, Result))),
+    Count = length(element(2, lists:keyfind(links, 1, Result))),
+    Count = length(element(2, lists:keyfind(monitors, 1, Result))),
+    Count = length(element(2, lists:keyfind(monitored_by, 1, Result))),
+    Count = length(element(2, lists:keyfind(suspending, 1, Result))),
     {Receipt, Snapshot - Before}.
 
-populated_foreign_receipts() ->
+populated_query_clamp() ->
+    lists:foreach(fun(I) -> put({population, I}, {value, I}) end,
+                  lists:seq(9, 1024)),
+    %% Each bump is independently valid on both engines. A fresh turn and
+    %% these debits leave less allowance than the dictionary's actual work.
+    erlang:yield(),
+    true = erlang:bump_reductions(2000),
+    true = erlang:bump_reductions(1900),
+    {reductions, Before} = erlang:process_info(self(), reductions),
+    [{dictionary, Dictionary}, {reductions, Snapshot}] =
+        erlang:process_info(self(), [dictionary, reductions]),
+    {reductions, After} = erlang:process_info(self(), reductions),
+    1024 = length(Dictionary),
+    {After - Before, Snapshot - Before}.
+
+%% OTP forces these populated keys through its process-info signal path.
+%% That path bills target signal service, not a universal caller item invoice.
+%% Preserve the foreign values, duplicate order and original transport here;
+%% its separate service-accounting boundary is not this self-query receipt.
+populated_foreign_values() ->
     Parent = self(),
     {Target, Ref} = spawn_opt(fun() ->
-        populate_query_data(),
+        populate_query_data(1, 8),
         {garbage_collection, GcBefore} = erlang:process_info(self(), garbage_collection),
         MinorGcs = lists:keyfind(minor_gcs, 1, GcBefore),
         Parent ! {population_target_ready, self()},
@@ -234,21 +267,21 @@ populated_foreign_receipts() ->
         Parent ! {population_target_stopped, self()}
     end, [monitor, {min_heap_size, 1000000}, {min_bin_vheap_size, 1000000}]),
     receive {population_target_ready, Target} -> ok end,
-    {AllReceipt, _, All} = self_query_measure(fun() -> erlang:process_info(Target) end),
+    All = erlang:process_info(Target),
     8 = length(element(2, lists:keyfind(dictionary, 1, All))),
     {message_queue_len, 8} = lists:keyfind(message_queue_len, 1, All),
-    {ListReceipt, _, Result} = self_query_measure(fun() ->
-        erlang:process_info(Target, [messages, messages, dictionary, dictionary,
-                                    memory, total_heap_size, magic_ref])
-    end),
-    8 = length(element(2, lists:keyfind(messages, 1, Result))),
-    8 = length(element(2, lists:keyfind(dictionary, 1, Result))),
+    [{messages, Messages}, {messages, Messages},
+     {dictionary, Dictionary}, {dictionary, Dictionary}] =
+        erlang:process_info(Target, [messages, messages, dictionary, dictionary]),
+    Messages = [{population_message, I} || I <- lists:seq(1, 8)],
+    ExpectedDictionary = [{{population, I}, {value, I}} || I <- lists:seq(1, 8)],
+    ExpectedDictionary = lists:sort(Dictionary),
     Target ! population_stop,
     receive
         {population_target_stopped, Target} -> ok;
         {'DOWN', Ref, process, Target, Reason} -> erlang:error({population_target, Reason})
     end,
-    {AllReceipt, ListReceipt}.
+    {foreign_values, Messages, ExpectedDictionary}.
 
 self_query_receive_probe() ->
     self() ! first,

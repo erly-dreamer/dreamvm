@@ -1723,12 +1723,7 @@ pub enum ResidentIntrospectResult {
     /// Its original suspension and execution state remain unchanged.
     DebuggerContextUnavailable,
     /// The target served one snapshot and detached it from its process heap.
-    Term {
-        /// Unique detached snapshot built by the observed target.
-        value: DetachedTerm,
-        /// Actual collection work observed while preparing this snapshot.
-        work_reductions: u32,
-    },
+    Term(DetachedTerm),
     /// Immutable trace state containing no process word or registry handle.
     TraceInfo(Result<ResidentTraceInfoSnapshot, ResidentTraceInfoFailure>),
 }
@@ -1739,7 +1734,7 @@ impl ResidentIntrospectResult {
     pub fn into_detached(self) -> Option<DetachedTerm> {
         match self {
             Self::Undefined | Self::DebuggerContextUnavailable | Self::TraceInfo(_) => None,
-            Self::Term { value, .. } => Some(value),
+            Self::Term(value) => Some(value),
         }
     }
 }
@@ -1817,11 +1812,8 @@ pub struct ResidentIntrospectReplyFence {
 
 impl ResidentIntrospectReplyFence {
     /// Select the served target result before stable reply publication.
-    pub fn select_result(&mut self, value: DetachedTerm, work_reductions: u32) {
-        self.result = ResidentIntrospectResult::Term {
-            value,
-            work_reductions,
-        };
+    pub fn select_result(&mut self, result: DetachedTerm) {
+        self.result = ResidentIntrospectResult::Term(result);
     }
 
     /// Refuse only this debugger query without retiring its suspended target.
@@ -1861,7 +1853,7 @@ impl std::fmt::Debug for ResidentIntrospectReplyFence {
             .debug_struct("ResidentIntrospectReplyFence")
             .field(
                 "served",
-                &matches!(self.result, ResidentIntrospectResult::Term { .. }),
+                &matches!(self.result, ResidentIntrospectResult::Term(_)),
             )
             .field("armed", &self.armed)
             .finish_non_exhaustive()

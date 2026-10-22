@@ -1249,7 +1249,7 @@ metadata, live sequential tokens, and hibernated current-function metadata.
 Named-monitor origin evidence remains until its selected producer supports
 name targets; it is not replaced by the PID-monitor shape test.
 
-Both arities apply their item receipt after snapshot capture. The `/1`
+Canonical self queries apply their item receipt after snapshot capture. The `/1`
 descriptor adds no fixed precharge; its canonical default-key list also names
 its item receipt. `/2` bills each distinct atom key once and each dictionary
 tuple occurrence independently. Shared target preparation also records
@@ -1261,13 +1261,21 @@ adds that fee only for an on-heap queue. `magic_ref` adds its fixed body cost.
 Each atom's work is counted once even when its result appears repeatedly.
 
 The direct self consumer clamps the combined item and collection receipt to
-its current allowance. A foreign reply carries the collection receipt beside
-its existing detached value and combines it with the caller's retained item
-receipt after snapshot capture. Its resumed-caller allowance boundary remains
-under qualification. OTP-29.0.5 `erl_bif_info.c::process_info_bif` applies
-`BUMP_REDS` after `erts_process_info`; the `reductions` item therefore excludes
-the query's own item charge. Snapshot, plan and result installation reuse the
-existing root inventory and direct process-BIF return/retirement conventions.
+its current allowance. OTP-29.0.5 `erl_bif_info.c::process_info_bif` applies
+`BUMP_REDS` after `erts_process_info`; the self `reductions` item therefore
+excludes the query's own item charge. Snapshot, plan and result installation
+reuse the existing root inventory and direct process-BIF return/retirement
+conventions.
+
+Foreign transport keeps its existing value-only reply and caller item debit;
+its accounting is not qualified as exact. OTP's forced-signal path bypasses
+the caller's `BUMP_REDS`. Instead `erl_proc_sig_queue.c::handle_process_info`
+bills the target's signal service from the observed work and sends only the
+value. Its fast-lock path can instead bill the caller. DREAM always serves
+foreign requests through target ingress, including completion before the
+target opens a turn, so importing the self receipt into its caller or
+clamping against a parked task's expired allowance would invent accounting.
+Closing that target-service boundary requires its existing service owner.
 
 Selected process exit resolves its trace destination from the explicit
 `VmRegistries` owned by the scheduler. Route priority remains custom module,

@@ -3510,15 +3510,11 @@ impl PreparedResidentSignalDelivery {
 
     /// Select one served introspection result immediately before publication.
     #[doc(hidden)]
-    pub fn select_introspect_result(
-        &mut self,
-        result: dreamvm_term::DetachedTerm,
-        work_reductions: u32,
-    ) {
+    pub fn select_introspect_result(&mut self, result: dreamvm_term::DetachedTerm) {
         let PreparedResidentDeliveryBatch::Signal(batch) = &mut self.batch else {
             unreachable!("a prepared introspection reply retains one identity signal")
         };
-        batch.select_introspect_result(result, work_reductions);
+        batch.select_introspect_result(result);
     }
 
     fn owns_selected_exit_trace_reason(&self) -> bool {

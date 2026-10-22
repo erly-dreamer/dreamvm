@@ -5,11 +5,6 @@ limit scalars through the existing introspection request. They retain no
 process word, register bank or target heap. The original target and requester
 routes keep their existing once-only admission and reply retirement.
 
-A served introspection reply carries its detached value and the scalar
-collection work observed by the target's existing snapshot preparation. The
-original requester combines that evidence with its retained item receipt;
-the reply fence neither computes a budget nor owns reduction accounting.
-
 The closed introspection result distinguishes an unauthored debugger context
 from a retired target's default reply. Its source-free refusal reaches only
 the original debugger requester and retains the same reply retirement path.

@@ -2096,7 +2096,7 @@ impl ProcessKernel {
                         )
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     pins.extend(process_pins);
-                    let (build_plan, work_reductions) = if matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay) {
+                    let (build_plan, _work_reductions) = if matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay) {
                         prepare_selected_process_display_plan("badarg").map(|plan| (plan, 0))
                     } else {
                         prepare_selected_introspect_plan(
@@ -2115,7 +2115,7 @@ impl ProcessKernel {
                         &mut heap_scope, term_lease, atom_table, build_plan, pins,
                     )?;
                     let request = process.rare_mut().pending_introspect.remove(0);
-                    let completion = request.select_result(detached, work_reductions);
+                    let completion = request.select_result(detached);
                     process.clear_selected_taskless_introspect_source();
                     Ok(Some((completion.0, completion.1, retirement_incident)))
                 },
@@ -2385,7 +2385,7 @@ impl ProcessKernel {
                     pins.extend(process_pins);
                     let display_output = matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay)
                         .then(|| std::mem::take(&mut execution.backtrace));
-                    let (build_plan, work_reductions) = if display_output.is_some() {
+                    let (build_plan, _work_reductions) = if display_output.is_some() {
                         prepare_selected_process_display_plan("true").map(|plan| (plan, 0))
                     } else {
                         prepare_selected_introspect_plan(
@@ -2408,7 +2408,7 @@ impl ProcessKernel {
                         .rare_mut()
                         .pending_introspect
                         .remove(0);
-                    let (reply, source) = request.select_result(detached, work_reductions);
+                    let (reply, source) = request.select_result(detached);
                     task.interp.clear_resident_introspect_source();
                     Ok(Some((reply, source, display_output, retirement_incident)))
                 },

@@ -230,7 +230,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 _ => SelectedIntrospectTargetBuildFailure::Fatal,
             })?;
-        let Some((plan, pins, display_output, work_reductions)) = prepared else {
+        // OTP's forced-signal path bills target signal service, not the
+        // requester's resumed BIF. Keep the existing foreign reply value-only;
+        // that service-accounting boundary is separate from direct self work.
+        let Some((plan, pins, display_output, _work_reductions)) = prepared else {
             let request = self.process_mut().rare_mut().pending_introspect.remove(0);
             let (reply, source) = request.select_debugger_context_unavailable();
             task.interp.clear_resident_introspect_source();
@@ -244,7 +247,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             pins,
         )?;
         let request = self.process_mut().rare_mut().pending_introspect.remove(0);
-        let (reply, source) = request.select_result(detached, work_reductions);
+        let (reply, source) = request.select_result(detached);
         task.interp.clear_resident_introspect_source();
         Ok(Some(
             SelectedIntrospectCompletion::new(reply, source)

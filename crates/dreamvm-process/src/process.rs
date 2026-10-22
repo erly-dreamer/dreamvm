@@ -847,7 +847,6 @@ impl PendingIntrospect {
     pub fn select_result(
         self,
         result: dreamvm_term::DetachedTerm,
-        work_reductions: u32,
     ) -> (
         crate::PreparedResidentSignalDelivery,
         crate::SelectedIntrospectSourceRetirement,
@@ -857,7 +856,7 @@ impl PendingIntrospect {
             mut reply,
             observed_status: _,
         } = self;
-        reply.select_introspect_result(result, work_reductions);
+        reply.select_introspect_result(result);
         crate::inbox::RetiredSelectedIntrospectRequest::new(reply, items).into_reply_and_source()
     }
 
