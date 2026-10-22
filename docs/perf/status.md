@@ -8,6 +8,14 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [construction and subtraction root-order cuts](runs/root-order-consumers-2026-10-22.md)
+use 10.637% and 82.279% less whole-CLI CPU on their nested-key commands,
+with 12.183% and 85.969% fewer instructions. Independent short-control
+confirmations remain consistent with neutral CPU. The unchanged reduction
+corpus produces identical baseline/candidate rows, including an existing
+`re_split` allowance failure. Iterator ordering remains open; these bounded
+results establish neither original-benchmark recovery nor memory savings.
+
 The [broad native machine-child transport](runs/native-machine-child-transport-2026-10-22.md)
 is rejected as a default for all integer entries. The original cross-module
 command uses 26.375% less CPU in the initial run, but Fibonacci costs 27.962%
@@ -19,14 +27,14 @@ The selected [printer root-order cut](runs/printer-root-order-2026-10-21.md)
 uses 5.190% less whole-CLI CPU on the deep-key command. The stable-output
 control costs +1.143% initially and +1.136% in independent confirmation; that
 small regression is accepted for the simpler canonical comparison boundary.
-No whole-runtime or memory-saving claim is made; map/list ordering remains open.
+No whole-runtime or memory-saving claim is made; iterator ordering remains open.
 
 The [bounded Hybrid schedule merge](runs/hybrid-schedule-merge-2026-10-21.md)
 is rejected against its frozen System/global optimized-libtest baseline.
 Every initial component command costs more CPU; separate confirmations retain
 +2.468% to +20.518% costs. The candidate adds index scratch and changes metadata
 allocation geometry, with overlapping RSS ranges and no memory-saving claim.
-The map/list ordering finding stays open. This is no ordinary CLI, printer,
+The iterator ordering finding stays open. This is no ordinary CLI, printer,
 Jemalloc or whole-runtime result.
 
 The [retained ETF input candidate](runs/retained-etf-decode-input-2026-10-21.md)
