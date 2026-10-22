@@ -1284,6 +1284,29 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Select one physical union terminal without importing its associations.
+    fn select_map_iteration_run(
+        &mut self,
+        map: YieldingRootId,
+        path: [u64; 2],
+        reverse: bool,
+    ) -> Result<Option<dreamvm_term::PreparedResidentMapIterationRun>, YieldingResumeFailure> {
+        let _ = (map, path, reverse);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Transfer one retained map seat into one selected physical-entry snapshot.
+    fn open_map_iteration_entry(
+        &mut self,
+        map: YieldingRootId,
+        run: &dreamvm_term::PreparedResidentMapIterationRun,
+        overlay: bool,
+        member: usize,
+    ) -> Result<YieldingMapSnapshotId, YieldingResumeFailure> {
+        let _ = (map, run, overlay, member);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Build one canonical map from retained key-value roots and replace the
     /// target. Success consumes every pair root; rejection preserves them.
     fn install_canonical_map(
@@ -2432,6 +2455,43 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.destination
             .open_map_snapshot(map, direction, role, order)
+    }
+
+    /// Select one physical terminal of the retained map's base/overlay union.
+    ///
+    /// The result retains only checked logical coordinates. `None` rejects an
+    /// invalid packed path; no association has been imported or consumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context, map root, or projection is unavailable.
+    pub fn select_map_iteration_run(
+        &mut self,
+        map: YieldingRootId,
+        path: [u64; 2],
+        reverse: bool,
+    ) -> Result<Option<dreamvm_term::PreparedResidentMapIterationRun>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.select_map_iteration_run(map, path, reverse)
+    }
+
+    /// Transfer a retained map seat into one selected association snapshot.
+    ///
+    /// The ordinary snapshot transaction owns imports, collection refresh and
+    /// retirement. An unsuccessful open leaves the seat with the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selection is stale or snapshot storage refuses.
+    pub fn open_map_iteration_entry(
+        &mut self,
+        map: YieldingRootId,
+        run: &dreamvm_term::PreparedResidentMapIterationRun,
+        overlay: bool,
+        member: usize,
+    ) -> Result<YieldingMapSnapshotId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.open_map_iteration_entry(map, run, overlay, member)
     }
 
     /// Replace one retained target with a canonical map.

@@ -22,7 +22,9 @@ use erly_symbols::Atom;
 use smallvec::SmallVec;
 
 mod map_iteration_path;
+mod union_iteration;
 pub use map_iteration_path::{SelectedMapIterationPath, SelectedMapIterationPathStep};
+pub(crate) use union_iteration::{OtpHamtIterationEntryCheckpoint, select_union_iteration};
 
 #[cfg(test)]
 std::thread_local! {
@@ -1493,6 +1495,7 @@ pub(crate) struct OtpHamtMap<K, V> {
 /// appear as hash-stream nodes.
 enum OtpHamtHashNodeKind<'a, K, V> {
     HeadBitmap {
+        bitmap: u16,
         size: usize,
         children: &'a [Child<K, V>],
     },
@@ -1544,6 +1547,15 @@ impl<K, V> Clone for OtpHamtHashChild<'_, K, V> {
 }
 
 impl<'a, K, V> OtpHamtHashNode<'a, K, V> {
+    fn bitmap(self) -> u16 {
+        match self.0 {
+            OtpHamtHashNodeKind::HeadBitmap { bitmap, .. } => bitmap,
+            OtpHamtHashNodeKind::HeadArray16 { .. } => FULL_BITMAP,
+            OtpHamtHashNodeKind::Bitmap(node) => node.bitmap,
+            OtpHamtHashNodeKind::Collision(_) => 0,
+        }
+    }
+
     pub(crate) fn tag(self) -> OtpHamtHashNodeTag {
         match self.0 {
             OtpHamtHashNodeKind::HeadBitmap { size, .. } => OtpHamtHashNodeTag::HeadBitmap { size },
@@ -1637,6 +1649,7 @@ impl<K, V> OtpHamtMap<K, V> {
         self.root.as_deref().map(|head| {
             OtpHamtHashNode(match head {
                 HeadNode::Bitmap(node) => OtpHamtHashNodeKind::HeadBitmap {
+                    bitmap: node.bitmap,
                     size: self.len,
                     children: &node.children,
                 },
@@ -2103,10 +2116,35 @@ impl<K, V> OtpHamtMap<K, V> {
     /// Resolve one opaque physical checkpoint without cloning node or entry owners.
     pub(crate) fn entry_from_checkpoint(
         &self,
-        checkpoint: OtpHamtCursorCheckpoint,
+        checkpoint: impl Into<OtpHamtEntryCheckpoint>,
     ) -> Result<&Entry<K, V>, OtpHamtResumeError> {
+        let checkpoint = match checkpoint.into() {
+            OtpHamtEntryCheckpoint::Cursor(checkpoint) => checkpoint,
+            OtpHamtEntryCheckpoint::Selected(checkpoint) => {
+                return self.iteration_entry_from_selected(checkpoint);
+            }
+        };
         let checkpoint = checkpoint.decode()?;
-        if self.len != checkpoint.expected_len {
+        self.entry_at_route(
+            checkpoint.direction,
+            checkpoint.kind,
+            checkpoint.route_depth,
+            checkpoint.expected_len,
+            checkpoint.packed_path,
+            checkpoint.collision_ordinal,
+        )
+    }
+
+    fn entry_at_route(
+        &self,
+        direction: IterDirection,
+        kind: CursorCheckpointKind,
+        route_depth: usize,
+        expected_len: usize,
+        packed_path: u64,
+        collision_ordinal: usize,
+    ) -> Result<&Entry<K, V>, OtpHamtResumeError> {
+        if self.len != expected_len {
             return Err(OtpHamtResumeError::InvalidCheckpoint(
                 "checkpoint map length does not match the supplied map",
             ));
@@ -2119,12 +2157,12 @@ impl<K, V> OtpHamtMap<K, V> {
             ))?;
         let mut container = CursorContainerRef::Head(root);
         let mut internal_depth = 0_usize;
-        for level in 0..checkpoint.route_depth {
-            let ordinal = ((checkpoint.packed_path >> (level * BITS_PER_LEVEL as usize))
-                & (FANOUT as u64 - 1)) as usize;
-            let step = cursor_transition(container, ordinal, internal_depth, checkpoint.direction)
+        for level in 0..route_depth {
+            let ordinal =
+                ((packed_path >> (level * BITS_PER_LEVEL as usize)) & (FANOUT as u64 - 1)) as usize;
+            let step = cursor_transition(container, ordinal, internal_depth, direction)
                 .map_err(CursorCoreError::resumed)?;
-            let final_route_level = level + 1 == checkpoint.route_depth;
+            let final_route_level = level + 1 == route_depth;
             if !final_route_level {
                 match step {
                     CursorTransitionRef::Bitmap(node, depth) => {
@@ -2141,10 +2179,10 @@ impl<K, V> OtpHamtMap<K, V> {
                 }
                 continue;
             }
-            return match (checkpoint.kind, step) {
+            return match (kind, step) {
                 (CursorCheckpointKind::Direct, CursorTransitionRef::Entry(entry)) => Ok(entry),
                 (CursorCheckpointKind::Collision, CursorTransitionRef::Collision(collision)) => {
-                    if checkpoint.collision_ordinal >= collision.entries.len() {
+                    if collision_ordinal >= collision.entries.len() {
                         return Err(OtpHamtResumeError::InvalidCheckpoint(
                             "checkpoint collision ordinal is absent",
                         ));
@@ -2153,8 +2191,8 @@ impl<K, V> OtpHamtMap<K, V> {
                         .map_err(OtpHamtResumeError::Invariant)?;
                     let mut iter = CollisionSequenceIter::new(
                         &collision.entries,
-                        checkpoint.direction,
-                        checkpoint.collision_ordinal,
+                        direction,
+                        collision_ordinal,
                     )
                     .map_err(|_| {
                         OtpHamtResumeError::Invariant(
@@ -6638,6 +6676,23 @@ const CURSOR_CHECKPOINT_DEPTH_MASK: u64 = 0x1f << CURSOR_CHECKPOINT_DEPTH_SHIFT;
 const CURSOR_CHECKPOINT_LOW_MASK: u64 = CURSOR_CHECKPOINT_DIRECTION_BIT
     | CURSOR_CHECKPOINT_COLLISION_BIT
     | CURSOR_CHECKPOINT_DEPTH_MASK;
+
+/// A direct entry selection, distinct from sequential cursor progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OtpHamtEntryCheckpoint {
+    Cursor(OtpHamtCursorCheckpoint),
+    Selected(OtpHamtIterationEntryCheckpoint),
+}
+impl From<OtpHamtCursorCheckpoint> for OtpHamtEntryCheckpoint {
+    fn from(value: OtpHamtCursorCheckpoint) -> Self {
+        Self::Cursor(value)
+    }
+}
+impl From<OtpHamtIterationEntryCheckpoint> for OtpHamtEntryCheckpoint {
+    fn from(value: OtpHamtIterationEntryCheckpoint) -> Self {
+        Self::Selected(value)
+    }
+}
 
 /// Opaque physical position for one current entry in an immutable HAMT.
 ///

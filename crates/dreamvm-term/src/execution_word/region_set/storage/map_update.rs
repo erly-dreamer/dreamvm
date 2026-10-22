@@ -4,6 +4,95 @@
 
 use super::*;
 
+impl PreparedMapUpdateHybridEntryCheckpoint {
+    pub(super) fn is_selected_iteration(self) -> bool {
+        matches!(
+            self,
+            Self::Base(PersistentMapSnapshotCheckpoint::SelectedHamt(_))
+                | Self::Overlay(crate::otp_hamt::OtpHamtEntryCheckpoint::Selected(_))
+        )
+    }
+}
+
+impl PreparedMapUpdateHybridSchedule {
+    fn is_selected_iteration(&self) -> bool {
+        self.requester == PreparedMapUpdateSemanticTaskTarget::Snapshot
+            && self.entries.len() == 1
+            && self.entries[0].checkpoint.is_selected_iteration()
+    }
+}
+
+impl PreparedMapUpdateCandidateSemanticWorkspace {
+    /// Configure one selected entry under the retained original map version.
+    /// Capacity refusal leaves this workspace clear and the run unchanged.
+    ///
+    /// # Errors
+    /// Rejects a nonempty workspace, an invalid member, or allocation refusal.
+    #[doc(hidden)]
+    pub fn configure_resident_map_iteration_entry(
+        &mut self,
+        generation: u64,
+        source_role: usize,
+        run: &PreparedResidentMapIterationRun,
+        overlay: bool,
+        member: usize,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        if !self.is_clear() {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        let (selected, len) = if overlay {
+            (run.overlay, run.overlay_len)
+        } else {
+            (run.base, run.base_len)
+        };
+        let checkpoint = selected
+            .filter(|_| member < len)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+            .with_member(member);
+        let checkpoint = if overlay {
+            PreparedMapUpdateHybridEntryCheckpoint::Overlay(checkpoint.into())
+        } else {
+            PreparedMapUpdateHybridEntryCheckpoint::Base(
+                PersistentMapSnapshotCheckpoint::SelectedHamt(checkpoint),
+            )
+        };
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(1)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+        self.hybrid_schedules
+            .try_reserve(1)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+        self.hybrid_schedule_indices
+            .try_reserve(1)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+        self.cancellation_bindings
+            .try_reserve(1)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+        entries.push(PreparedMapUpdateHybridScheduleEntry {
+            checkpoint,
+            key_role: None,
+            value_role: None,
+        });
+        self.hybrid_schedules.push(PreparedMapUpdateHybridSchedule {
+            parent_role: source_role,
+            requester: PreparedMapUpdateSemanticTaskTarget::Snapshot,
+            version: run.version.clone(),
+            entries,
+            state: PreparedMapUpdateHybridScheduleState::ReadyUnordered,
+            mode: PreparedMapUpdateHybridScheduleMode::UnorderedHash,
+            bindings: PersistentSemanticPlanBindingSession::new(),
+            order_semantic: PreparedLexicalSemanticWorkspace::new(),
+        });
+        self.hybrid_schedule_indices.insert(source_role, 0);
+        self.receipt_update_generation = Some(generation);
+        self.receipt_source = Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(
+            source_role,
+        ));
+        Ok(())
+    }
+}
+
 impl PreparedMapUpdateCandidateRouteReport {
     #[must_use]
     pub const fn overlay_candidates(self) -> usize {
@@ -1129,7 +1218,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             }
             PreparedMapUpdateHybridScheduleState::ReadyOrdered
             | PreparedMapUpdateHybridScheduleState::ReadyUnordered => {
-                if schedule.entries.len() != schedule.version.logical_len {
+                if schedule.entries.len() != schedule.version.logical_len
+                    && !schedule.is_selected_iteration()
+                {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 }
             }
@@ -1480,6 +1571,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             .get_mut(schedule_index)
             .filter(|schedule| schedule.parent_role == parent_role)
             .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+        if schedule.is_selected_iteration() {
+            schedule.version.rebind_after_collection(descriptor)?;
+        }
         if !schedule.version.matches(descriptor) {
             return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
         }
@@ -1624,7 +1718,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
                     }
                     schedule.entries.push(PreparedMapUpdateHybridScheduleEntry {
-                        checkpoint: PreparedMapUpdateHybridEntryCheckpoint::Overlay(checkpoint),
+                        checkpoint: PreparedMapUpdateHybridEntryCheckpoint::Overlay(
+                            checkpoint.into(),
+                        ),
                         key_role: None,
                         value_role: None,
                     });
@@ -2911,7 +3007,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             let PreparedMapUpdateHybridEntryCheckpoint::Overlay(_) = checkpoint else {
                 return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
             };
-            if *pair_count != version.logical_len || *pair >= *pair_count {
+            if (*pair_count != version.logical_len
+                && !(*pair_count == 1 && checkpoint.is_selected_iteration()))
+                || *pair >= *pair_count
+            {
                 return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
             }
             let entry = self
@@ -2960,7 +3059,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 let PreparedMapUpdateHybridEntryCheckpoint::Overlay(_) = checkpoint else {
                     return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
                 };
-                if *pair_count != version.logical_len || *pair >= *pair_count {
+                if (*pair_count != version.logical_len
+                    && !(*pair_count == 1 && checkpoint.is_selected_iteration()))
+                    || *pair >= *pair_count
+                {
                     return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
                 }
                 let field = match side {

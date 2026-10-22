@@ -4739,6 +4739,40 @@ pub enum PreparedResidentMapSnapshotOrder {
     ExactKey,
 }
 
+/// Source-free terminal run selected from a retained resident map root.
+///
+/// This retains only logical weak version receipts and selected coordinates.
+/// The caller keeps the original map root and requalifies it before import.
+#[doc(hidden)]
+pub struct PreparedResidentMapIterationRun {
+    version: PreparedMapUpdateHybridVersion,
+    base: Option<crate::otp_hamt::OtpHamtIterationEntryCheckpoint>,
+    overlay: Option<crate::otp_hamt::OtpHamtIterationEntryCheckpoint>,
+    base_len: usize,
+    overlay_len: usize,
+    member: usize,
+    next_path: Option<[u64; 2]>,
+    stored_hash: u64,
+}
+
+impl PreparedResidentMapIterationRun {
+    pub const fn base_len(&self) -> usize {
+        self.base_len
+    }
+    pub const fn overlay_len(&self) -> usize {
+        self.overlay_len
+    }
+    pub const fn member(&self) -> usize {
+        self.member
+    }
+    pub const fn next_path(&self) -> Option<[u64; 2]> {
+        self.next_path
+    }
+    pub const fn stored_hash(&self) -> u64 {
+        self.stored_hash
+    }
+}
+
 /// Source-free entry for one resident map snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
@@ -4850,7 +4884,7 @@ enum PreparedMapUpdateHybridEntrySide {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedMapUpdateHybridEntryCheckpoint {
     Base(PersistentMapSnapshotCheckpoint),
-    Overlay(OtpHamtCursorCheckpoint),
+    Overlay(crate::otp_hamt::OtpHamtEntryCheckpoint),
 }
 
 #[derive(Clone)]

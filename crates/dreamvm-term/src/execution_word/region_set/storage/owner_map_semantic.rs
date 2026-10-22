@@ -4480,7 +4480,10 @@ impl RegionSetOwner {
                 if *parent_role != source_role {
                     return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
                 }
-                if *pair_count != version.logical_len || *pair >= *pair_count {
+                if (*pair_count != version.logical_len
+                    && !(*pair_count == 1 && checkpoint.is_selected_iteration()))
+                    || *pair >= *pair_count
+                {
                     return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
                 }
                 let PreparedMapUpdateHybridEntryCheckpoint::Overlay(checkpoint) = checkpoint else {

@@ -3881,6 +3881,61 @@ impl ProcessImpl {
             .map(Some)
     }
 
+    /// Borrow one checked union terminal from the original retained map root.
+    #[doc(hidden)]
+    pub fn select_resident_yielding_map_iteration_run(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        map: dreamvm_error::YieldingRootId,
+        path: [u64; 2],
+        reverse: bool,
+    ) -> Result<Option<dreamvm_term::PreparedResidentMapIterationRun>, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let wrapper = self.yielding_bif.as_ref().ok_or(Failure::InvalidRoot)?;
+        let word = wrapper.roots.word(map)?;
+        scope.with_term_ref(word, |term| term.prepare_map_iteration_run(path, reverse))
+            .map_err(|_| Failure::Projection)?
+            .map_err(|rejection| match rejection {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => Failure::Allocation,
+                _ => Failure::Projection,
+            })
+    }
+
+    /// Bind one selected physical association to the existing snapshot owner.
+    /// Failure restores the unopened map seat without releasing its root.
+    #[doc(hidden)]
+    pub fn open_resident_yielding_map_iteration_entry(
+        &mut self,
+        map: dreamvm_error::YieldingRootId,
+        run: &dreamvm_term::PreparedResidentMapIterationRun,
+        overlay: bool,
+        member: usize,
+    ) -> Result<dreamvm_error::YieldingMapSnapshotId, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        wrapper.roots.validate(map)?;
+        let snapshot = wrapper.map_snapshots.open(
+            map,
+            dreamvm_error::YieldingMapSnapshotDirection::Forward,
+            dreamvm_error::YieldingMapSnapshotRole::Association,
+            dreamvm_error::YieldingMapSnapshotOrder::Representation,
+        )?;
+        let index = wrapper.map_snapshots.validate(snapshot)?;
+        let slot = &mut wrapper.map_snapshots.slots[index];
+        let configured = slot.semantics.configure_resident_map_iteration_entry(
+            slot.generation.get(), 0, run, overlay, member,
+        );
+        if let Err(rejection) = configured {
+            let returned = wrapper.map_snapshots.retire(snapshot)?;
+            debug_assert_eq!(returned, map);
+            return Err(match rejection {
+                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation => Failure::Allocation,
+                _ => Failure::Projection,
+            });
+        }
+        Ok(snapshot)
+    }
+
     /// Advance the source-free schedule for one resident yielding snapshot.
     #[doc(hidden)]
     pub fn start_or_resume_resident_yielding_map_snapshot(

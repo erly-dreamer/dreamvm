@@ -7269,3 +7269,251 @@ fn retained_binary_pair_has_equal_full_hash_and_distinct_exact_order() {
         .unwrap();
     owner.close();
 }
+
+#[test]
+fn selected_union_snapshot_rebinds_pending_overlay_roots_and_run_after_collection() {
+    let domain = Domain::new();
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let capability = qualification.lexical_semantic_capability();
+    let store = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            (100..133)
+                .map(|n| (persistent_small(n), persistent_small(n + 1)))
+                .collect(),
+        )
+        .unwrap(),
+    );
+    let overlay_hash = store
+        .map_update_hash_for_test(&persistent_small(7))
+        .unwrap();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
+                ResidentMapOriginDescriptor::new([
+                    ExecutionWord::small(7).unwrap(),
+                    ExecutionWord::small(70).unwrap(),
+                ]),
+            ))]
+            .into_boxed_slice(),
+            hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
+                Arc::clone(&store),
+                1,
+                1,
+                overlay_hash,
+            )]
+            .into_boxed_slice(),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+    let mut roots = vec![external_word(2)];
+    let mut path = [0; 2];
+    let run = loop {
+        let run = owner
+            .with_owner_term_ref(roots[0], |term| {
+                term.prepare_map_iteration_run(path, false)
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap();
+        if run.overlay_len() != 0 {
+            break run;
+        }
+        path = run.next_path().expect("the overlay key is in the union");
+    };
+    assert_eq!(run.stored_hash(), overlay_hash);
+    let store_edges = Arc::strong_count(&store);
+    for collect in [true, false] {
+        let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        assert_eq!(
+            workspace.configure_resident_map_iteration_entry(211, 0, &run, true, 1),
+            Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
+        );
+        assert!(workspace.is_clear());
+        workspace
+            .configure_resident_map_iteration_entry(211, 0, &run, true, 0)
+            .unwrap();
+        let mut rejected_bind = false;
+        let mut collected = !collect;
+        let PreparedResidentMapSnapshotProgress::Ready {
+            entry, has_more, ..
+        } = finish_resident_snapshot_entry_for_test(
+            &mut owner,
+            &domain.lease,
+            &capability,
+            211,
+            &mut workspace,
+            &mut roots,
+            0,
+            RegionSetPersistentMapSnapshotDirection::Forward,
+            RegionSetPersistentMapSnapshotRole::Association,
+            PreparedResidentMapSnapshotOrder::Representation,
+            &mut rejected_bind,
+            &mut collected,
+        )
+        else {
+            panic!("one selected overlay entry must become ready");
+        };
+        assert!(!has_more);
+        assert!(collected && rejected_bind);
+        assert_eq!(
+            roots[entry.key_role().unwrap()].decode(),
+            Ok(DecodedExecutionWord::Small(7))
+        );
+        assert_eq!(
+            roots[entry.value_role().unwrap()].decode(),
+            Ok(DecodedExecutionWord::Small(70))
+        );
+        assert!(matches!(
+            finish_resident_snapshot_entry_for_test(
+                &mut owner,
+                &domain.lease,
+                &capability,
+                211,
+                &mut workspace,
+                &mut roots,
+                1,
+                RegionSetPersistentMapSnapshotDirection::Forward,
+                RegionSetPersistentMapSnapshotRole::Association,
+                PreparedResidentMapSnapshotOrder::Representation,
+                &mut rejected_bind,
+                &mut collected,
+            ),
+            PreparedResidentMapSnapshotProgress::End { .. }
+        ));
+        workspace.clear();
+        assert!(workspace.is_clear());
+        roots.truncate(1);
+    }
+    assert_eq!(
+        Arc::strong_count(&store),
+        store_edges,
+        "run and cancelled workspaces retain no Store owner"
+    );
+    drop(run);
+    owner.close();
+}
+
+#[test]
+fn selected_union_stored_compound_hash_matches_retained_key_in_base_and_overlay() {
+    let domain = Domain::new();
+    let child = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![
+                (persistent_small(2), persistent_small(20)),
+                (persistent_small(1), persistent_small(10)),
+            ],
+        )
+        .unwrap(),
+    );
+    let nested = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(
+        Arc::clone(&child),
+    ));
+    for overlay in [false, true] {
+        let mut pairs: Vec<_> = (100..132)
+            .map(|n| (persistent_small(n), persistent_small(n + 1)))
+            .collect();
+        if !overlay {
+            pairs.push((nested.clone(), persistent_small(99)));
+        }
+        let parent = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap(),
+        );
+        let hash = parent.map_update_hash_for_test(&nested).unwrap();
+        let parent_descriptor = if overlay {
+            hybrid_hamt_descriptor_for_store_origin_hash(Arc::clone(&parent), 2, 1, hash)
+        } else {
+            hamt_descriptor_for_store(&parent, 2)
+        };
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
+                    ResidentMapOriginDescriptor::new([
+                        external_word(2),
+                        ExecutionWord::small(99).unwrap(),
+                    ]),
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: vec![hamt_descriptor_for_store(&child, 1), parent_descriptor]
+                    .into_boxed_slice(),
+                descriptor_capacity: 3,
+            },
+        )
+        .unwrap();
+        let retained_hash = owner
+            .with_owner_term_ref(external_word(2), |term| term.exact_hash().unwrap())
+            .unwrap();
+        assert_eq!(hash, retained_hash);
+        let mut path = [0; 2];
+        let selected = loop {
+            let run = owner
+                .with_owner_term_ref(external_word(3), |term| {
+                    term.prepare_map_iteration_run(path, false)
+                        .unwrap()
+                        .unwrap()
+                })
+                .unwrap();
+            if run.stored_hash() == retained_hash {
+                break run;
+            }
+            path = run.next_path().expect("the nested-map key is in the union");
+        };
+        assert_eq!(selected.base_len(), usize::from(!overlay));
+        assert_eq!(selected.overlay_len(), usize::from(overlay));
+        if !overlay {
+            let descriptor = owner.map_update_hamt_descriptor(external_word(3)).unwrap();
+            let checkpoint = selected.base.unwrap();
+            let PersistentMapSnapshotBorrowedSelection::Selected {
+                key,
+                value,
+                checkpoint: observed,
+                ..
+            } = descriptor
+                .store
+                .iteration_selected_entry(checkpoint)
+                .unwrap()
+            else {
+                panic!("a selected base checkpoint must project directly");
+            };
+            assert_eq!(
+                observed,
+                PersistentMapSnapshotCheckpoint::SelectedHamt(checkpoint)
+            );
+            assert_eq!(
+                descriptor.store.map_update_hash_for_test(key).unwrap(),
+                retained_hash
+            );
+            assert_eq!(value.as_inline().unwrap().as_small(), Some(99));
+            assert!(matches!(
+                descriptor
+                    .store
+                    .prepare_representation_snapshot_import(
+                        observed,
+                        PersistentMapSnapshotDirection::Forward,
+                        PersistentMapSnapshotRole::Association,
+                    )
+                    .unwrap(),
+                PersistentMapSnapshotSelection::Selected {
+                    has_more: false,
+                    ..
+                }
+            ));
+        }
+        owner.close();
+    }
+}

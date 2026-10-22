@@ -26,6 +26,18 @@ prepare-result-publish-unlock-retire sequence.
 
 # `dreamvm-term`
 
+Large unordered map iteration decodes packed child ranks over the OR-union of
+its retained Store base and resident overlay. A singleton side descends
+virtually while its peer still branches; full-hash collisions retain all
+routing levels before their member digit. The original map root owns both
+sides. Run envelopes carry only weak logical versions and selected coordinates,
+which are rederived under each current reader after collection. A selected
+entry uses the existing complete-root snapshot import and publication
+transaction, with no sequential-prefix or work-receipt claim. Selected Store
+entries project directly even when the base retains a Flat lineage. This is a
+maintainer-private traversal algorithm; public iterator paths and billing keep
+their existing contracts.
+
 Temporary RegionSet transactions move the complete existing owner through a
 private allocation-free `with_owned` boundary. Success, refusal and failure
 restore the whole returned owner before the caller resumes. The borrowed

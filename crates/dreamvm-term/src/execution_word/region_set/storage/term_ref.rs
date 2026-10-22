@@ -3746,6 +3746,75 @@ impl<'owner> RegionSetTermRef<'owner> {
         .map(|window| window.is_some())
     }
 
+    /// Select one existing base/overlay union leaf under this map loan.
+    ///
+    /// The original map root must remain retained until every selected entry
+    /// is published. Invalid packed child ranks return `None`.
+    ///
+    /// # Errors
+    /// Rejects malformed owner storage or a non-HAMT map root.
+    #[doc(hidden)]
+    pub fn prepare_map_iteration_run(
+        &self,
+        path: [u64; 2],
+        reverse: bool,
+    ) -> Result<Option<PreparedResidentMapIterationRun>, RegionSetTermProjectionRejection> {
+        self.with_published_source(|source| {
+            let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+            let DecodedExecutionWord::External(reference) =
+                self.word.decode().map_err(|_| malformed())?
+            else {
+                return Err(malformed());
+            };
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| malformed())?;
+            if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+                return Err(malformed());
+            }
+            let slot = NonZeroU32::new(reference.owner_slot()).ok_or_else(malformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(slot, Some(source))
+                .map_err(|_| malformed())?;
+            if qualified.kind != DescriptorRecordKind::HamtMap {
+                return Err(malformed());
+            }
+            let descriptor = self
+                .owner
+                .project_hamt_descriptor_in_source(qualified, Some(source))
+                .map_err(|_| malformed())?;
+            descriptor
+                .validate_vm(source.marker())
+                .map_err(|_| malformed())?;
+            let Ok(selected) = crate::otp_hamt::select_union_iteration(
+                descriptor.store.iteration_routing_map(),
+                &descriptor.origins.map,
+                path,
+                reverse,
+            ) else {
+                return Ok(None);
+            };
+            let stored_hash = selected
+                .base
+                .entry(0)
+                .map(|entry| entry.hash().get())
+                .or_else(|| selected.overlay.entry(0).map(|entry| entry.hash().get()))
+                .ok_or_else(malformed)?;
+            Ok(Some(PreparedResidentMapIterationRun {
+                version: PreparedMapUpdateHybridVersion::new(descriptor)
+                    .map_err(map_live_semantic_rejection)?,
+                base: selected.base.checkpoint(0),
+                overlay: selected.overlay.checkpoint(0),
+                base_len: selected.base.len(),
+                overlay_len: selected.overlay.len(),
+                member: selected.member,
+                next_path: selected.next,
+                stored_hash,
+            }))
+        })
+    }
+
     /// Hash this lexical root under the same exact law used by resident
     /// equality buckets.
     ///
@@ -4661,7 +4730,12 @@ impl<'owner> RegionSetTermRef<'owner> {
         )>,
         RegionSetTermProjectionRejection,
     > {
-        if role == RegionSetPersistentMapSnapshotRole::Association {
+        if role == RegionSetPersistentMapSnapshotRole::Association
+            || matches!(
+                checkpoint.inner,
+                PersistentMapSnapshotCheckpoint::SelectedHamt(_)
+            )
+        {
             return Ok(None);
         }
         // Qualification and decoding are charged even when selection refuses.
@@ -4698,6 +4772,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 }
                 // Ready Store entries retain normalized current-entry checkpoints.
                 PersistentMapSnapshotCheckpoint::Initial
+                | PersistentMapSnapshotCheckpoint::SelectedHamt(_)
                 | PersistentMapSnapshotCheckpoint::Complete { .. } => {
                     return Err(malformed());
                 }

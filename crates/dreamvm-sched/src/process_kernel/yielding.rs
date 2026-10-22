@@ -3068,6 +3068,27 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         )
     }
 
+    fn select_map_iteration_run(
+        &mut self,
+        map: dreamvm_error::YieldingRootId,
+        path: [u64; 2],
+        reverse: bool,
+    ) -> Result<Option<dreamvm_term::PreparedResidentMapIterationRun>, dreamvm_error::YieldingResumeFailure> {
+        self.task.interp.select_resident_yielding_map_iteration_run(
+            self.heap_scope, map, path, reverse,
+        )
+    }
+
+    fn open_map_iteration_entry(
+        &mut self,
+        map: dreamvm_error::YieldingRootId,
+        run: &dreamvm_term::PreparedResidentMapIterationRun,
+        overlay: bool,
+        member: usize,
+    ) -> Result<dreamvm_error::YieldingMapSnapshotId, dreamvm_error::YieldingResumeFailure> {
+        self.task.interp.open_resident_yielding_map_iteration_entry(map, run, overlay, member)
+    }
+
     fn install_canonical_map(
         &mut self,
         target: dreamvm_error::YieldingRootId,
