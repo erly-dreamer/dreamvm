@@ -1706,7 +1706,8 @@ fn foreign_process_info_receive_helper_resets_caller_save_pointer() {
         .expect("parse the complete foreign receive oracle result");
         assert_eq!(oracle, expected, "{driver}: pinned OTP value and order");
 
-        let mut vm = dreamvm::Vm::new();
+        let mut scheduler = Scheduler::new(AtomTable::default(), fixture_bif_table())
+            .expect("qualified foreign receive test VM clock");
         for fixture in [
             "otp/erlang",
             "otp/erts_internal",
@@ -1715,12 +1716,14 @@ fn foreign_process_info_receive_helper_resets_caller_save_pointer() {
             probe,
             driver,
         ] {
-            vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(fixture))
-                .unwrap_or_else(|error| panic!("{fixture}: load receive fixture: {error}"));
+            let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+                .unwrap_or_else(|error| panic!("{fixture}: parse receive fixture: {error}"));
+            let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+                .unwrap_or_else(|error| panic!("{fixture}: lower receive fixture: {error}"));
+            scheduler
+                .activate_portable_module(Arc::new(module))
+                .unwrap_or_else(|error| panic!("{fixture}: activate receive fixture: {error}"));
         }
-        let mut scheduler = vm
-            .build_persistent_scheduler()
-            .expect("build foreign receive scheduler");
         let module = scheduler.atom_table().intern(driver).expect("driver atom");
         let owner = scheduler
             .acquire_current_dispatch_module(&module)
