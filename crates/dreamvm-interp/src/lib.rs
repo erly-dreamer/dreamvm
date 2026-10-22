@@ -9842,6 +9842,22 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             self.save_dispatch_module();
             return Err(InterpError::ResidentExceptionUnwindRequested { request });
         }
+        if self
+            .process
+            .gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| holder.target == ResidentBifTarget::RegexGlobalTrap)
+        {
+            match self.enter_regex_global_trap() {
+                Ok(DispatchStep::Continue) => {}
+                Ok(step) => return self.finalize_step(step),
+                Err(error) => {
+                    self.save_dispatch_module();
+                    return Err(error);
+                }
+            }
+        }
         // Top-level trapping-tail-call termination (one-shot). A trapping BIF
         // tail-called as the last expression of a top-level function parked with
         // this flag armed (empty call stack -> no frame to resume into). The
@@ -11155,6 +11171,94 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         }
         self.process.ip = entry_ip;
         Ok(DispatchStep::Continue)
+    }
+
+    /// Complete the native regex trap through the ordinary export admission.
+    /// Its arguments and advanced caller continuation remain in the existing
+    /// stateless holder while code loading or trace expressions suspend entry.
+    fn enter_regex_global_trap(&mut self) -> Result<DispatchStep, InterpError> {
+        let holder = self
+            .process
+            .gates
+            .resident_stateless_bif()
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.target != ResidentBifTarget::RegexGlobalTrap
+            || holder.resume_ip != self.process.ip
+            || !holder
+                .owner
+                .same_dispatch_owner(&self.cur_module.owner().dispatch_borrow())
+            || holder.arguments.len() != 3
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        }
+        let tail = holder.tail;
+        self.process.x_regs[..3].copy_from_slice(&holder.arguments);
+        // Named preflight may temporarily attach a genuine native trace mark;
+        // reserve both that frame and the committed helper frame beforehand.
+        self.process
+            .try_reserve_return_frames(2)
+            .map_err(|_| InterpError::Yielded {
+                resume_ip: self.process.ip,
+            })?;
+        let atoms = self
+            .proc_ctx
+            .as_deref()
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?
+            .atom_table;
+        let module = atoms
+            .intern("re")
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        let function = atoms
+            .intern("grun")
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        let (target_owner, entry_ip) =
+            self.resolve_runtime_user_mfa(module.clone(), function.clone(), 3, tail)?;
+        self.selected_named_call_trace_preflight(
+            module.atom(),
+            function.atom(),
+            3,
+            tail,
+            self.process.save_calls_depth.is_some(),
+        )?;
+        let mark =
+            self.selected_call_trace_preflight(&target_owner.dispatch_borrow(), entry_ip, tail)?;
+        if tail {
+            self.enter_tail_module(target_owner);
+            self.push_tail_trace_return_frame(mark);
+        } else {
+            let caller = self.cur_module.replace(target_owner);
+            self.process.push_return_frame(ReturnFrame {
+                return_ip: self.process.ip,
+                return_module: Some(caller),
+                caller_y_top: self.process.y_top,
+                caller_stack_words: self.process.stack_words,
+                return_attachment: mark,
+                resident_ets_fold: None,
+                retained_y_ceiling: 0,
+                debugger_saved_x: None,
+                native_caller: None,
+            });
+        }
+        self.process.ip = entry_ip;
+        self.process.terminate_on_resume = false;
+        self.process.resume_via_sentinel_return = false;
+        let holder = self
+            .process
+            .gates
+            .resident_stateless_bif_mut()
+            .take()
+            .expect("qualified regex trap retains its arguments through entry");
+        self.process.retire_stateless_owner(holder);
+        // OTP's bif_export_trap enters the real function prologue, whose
+        // i_test_yield spends one call reduction before executing the helper.
+        self.process.gc_live_hint = None;
+        self.process
+            .charge_reductions(StandardCost::cost(&Instruction::Call {
+                arity: 3,
+                label: Label::NO_FAIL,
+            }));
+        self.finish_resolved_beam_entry(3, entry_ip, None)
     }
 
     /// Resolve a runtime-selected bridge before consuming the original call's

@@ -1218,6 +1218,28 @@ impl ProcessImpl {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_resident_regex_global_trap(
+        &mut self,
+        owner: ExecutionModuleDispatchBorrow,
+    ) -> Result<(), InterpError> {
+        // Native admission already advances the original CP. Only retained
+        // sentinel and top-level terminals still require a tail entry.
+        let tail = self.resume_via_sentinel_return || self.terminate_on_resume;
+        self.prepare_resident_bif_x_prefix(
+            ResidentBifTarget::RegexGlobalTrap,
+            if tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            },
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            3,
+        )
+    }
+
     fn prepare_resident_bif_x_prefix(
         &mut self,
         target: ResidentBifTarget,

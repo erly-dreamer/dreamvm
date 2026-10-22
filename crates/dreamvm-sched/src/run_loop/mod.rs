@@ -7991,17 +7991,6 @@ impl Scheduler {
                                         resume_start.map(|start| start.elapsed()),
                                     );
                                 }
-                                Ok(crate::process_kernel::RunningYieldingSlice::Dispatch(
-                                    error,
-                                )) => {
-                                    break (
-                                        Err(error),
-                                        slot.take_default_message_wakes(),
-                                        slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
-                                        resume_start.map(|start| start.elapsed()),
-                                    );
-                                }
                                 Ok(crate::process_kernel::RunningYieldingSlice::Complete {
                                     dist_spawn,
                                 }) => {

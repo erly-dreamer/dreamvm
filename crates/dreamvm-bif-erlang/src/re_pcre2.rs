@@ -432,7 +432,7 @@ fn first_match(
 /// performed by the same selected continuation as the Rust engine.
 pub(super) fn run_selected(
     prog: &Pcre2Program,
-    subject: &Arc<[u8]>,
+    subject: &[u8],
     subject_str: Option<&str>,
     opts: &RunOptions,
     count: Option<i64>,

@@ -702,6 +702,28 @@ enum ImportValidation {
     Complete,
 }
 
+/// Actual immutable worker input. Binary subjects keep their original lease;
+/// converted iodata keeps the one buffer produced by its bounded traversal.
+#[derive(Clone)]
+enum SubjectBytes {
+    Retained(dreamvm_term::RetainedBinaryRange),
+    Copied(Arc<[u8]>),
+}
+impl Default for SubjectBytes {
+    fn default() -> Self {
+        Self::Copied(Arc::from([]))
+    }
+}
+impl std::ops::Deref for SubjectBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Retained(range) => range.bytes(),
+            Self::Copied(bytes) => bytes,
+        }
+    }
+}
+
 struct InputContinuation {
     operation: Operation,
     arguments: Vec<YieldingRootId>,
@@ -710,7 +732,7 @@ struct InputContinuation {
     options: Options,
     parser: Option<OptionParser>,
     input: Option<ByteInput>,
-    subject: Option<Vec<u8>>,
+    subject: Option<SubjectBytes>,
     validate_subject_unicode: bool,
     first: bool,
     global_options_ready: bool,
@@ -956,27 +978,32 @@ impl InputContinuation {
                     );
                     self.validate_subject_unicode = self.first
                         && unicode
-                        && (!binary
-                            || (matches!(self.options.run.capture_type, CaptureType::List)
-                                && !self.options.run.global));
-                    self.input = Some(ByteInput::new(context, self.arguments[0], unicode)?)
+                        && (!binary || matches!(self.options.run.capture_type, CaptureType::List));
+                    if binary {
+                        let source = context
+                            .etf_iovec_binary_source(self.arguments[0])?
+                            .ok_or(YieldingResumeFailure::Projection)?;
+                        let range =
+                            dreamvm_term::RetainedBinaryRange::try_from_prepared_source(source)
+                                .map_err(|_| YieldingResumeFailure::Build)?;
+                        self.subject = Some(SubjectBytes::Retained(range));
+                    } else {
+                        self.input = Some(ByteInput::new(context, self.arguments[0], unicode)?);
+                    }
                 }
-                match self
-                    .input
-                    .as_mut()
-                    .expect("subject input exists")
-                    .advance(context, work)?
-                {
-                    Some(true) => {
-                        self.subject = Some(
-                            self.input
+                if let Some(input) = self.input.as_mut() {
+                    match input.advance(context, work)? {
+                        Some(true) => {
+                            let bytes = self
+                                .input
                                 .take()
                                 .expect("completed subject remains present")
-                                .bytes,
-                        )
+                                .bytes;
+                            self.subject = Some(SubjectBytes::Copied(bytes.into()));
+                        }
+                        Some(false) => self.failure = Some(WorkerFailure::Badarg),
+                        None => {}
                     }
-                    Some(false) => self.failure = Some(WorkerFailure::Badarg),
-                    None => {}
                 }
             }
             let needs_source = matches!(self.pattern, PatternInput::Inline);
@@ -1214,7 +1241,7 @@ enum WorkerResult {
     },
     Run {
         result: RunResult,
-        subject: Option<Arc<[u8]>>,
+        subject: Option<SubjectBytes>,
         subject_len: usize,
         start: usize,
         unicode: bool,
@@ -1227,7 +1254,7 @@ struct RegexJob {
     vm: Arc<crate::VmRegistries>,
     pattern: PatternInput,
     options: Options,
-    subject: Vec<u8>,
+    subject: SubjectBytes,
     validate_subject_unicode: bool,
     source: Vec<u8>,
 }
@@ -1282,7 +1309,7 @@ impl RegexJob {
         {
             return Err(WorkerFailure::Badarg);
         }
-        let subject: Arc<[u8]> = self.subject.into();
+        let subject = self.subject;
         let output_unicode = match &self.pattern {
             PatternInput::Compiled(input) if self.options.run.global => input.unicode_metadata == 1,
             _ => unicode,
@@ -1469,7 +1496,7 @@ pub(super) fn capture_capacity(count: Option<i64>) -> Option<usize> {
 
 fn run_engine(
     engine: &Engine,
-    subject: &Arc<[u8]>,
+    subject: &[u8],
     subject_str: Option<&str>,
     unicode: bool,
     options: &RunOptions,
@@ -1486,13 +1513,13 @@ fn run_engine(
 
 fn run_fancy(
     regex: &fancy_regex::Regex,
-    bytes: &Arc<[u8]>,
+    bytes: &[u8],
     subject_str: Option<&str>,
     unicode: bool,
     options: &RunOptions,
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
-    let raw = bytes.as_ref();
+    let raw = bytes;
     let (text, remap) = if unicode {
         let text = if let Some(s) = subject_str {
             s.get(options.offset..).ok_or(WorkerFailure::Badarg)?;
@@ -2033,11 +2060,13 @@ impl ResultContinuation {
                                             "error"
                                         },
                                     ))?;
-                                    let rest = builder.shared_binary_window(
-                                        subject.clone().expect("subject present for list captures"),
-                                        end,
-                                        captured_end - end,
-                                    )?;
+                                    let rest = match subject.as_ref().expect("subject present for list captures") {
+                                        SubjectBytes::Copied(bytes) => builder.shared_binary_window(bytes.clone(), end, captured_end - end)?,
+                                        SubjectBytes::Retained(range) => builder.retained_binary_range(
+                                            &range.checked_byte_subrange(end, captured_end - end)
+                                                .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                                        )?,
+                                    };
                                     builder.tuple(&[tag, list, rest])?
                                 } else {
                                     list
@@ -2070,13 +2099,13 @@ impl ResultContinuation {
                                     }
                                     CaptureType::Binary => {
                                         let (start, end) = capture.span.unwrap_or((0, 0));
-                                        builder.shared_binary_window(
-                                            subject
-                                                .clone()
-                                                .expect("subject present for binary captures"),
-                                            start,
-                                            end - start,
-                                        )?
+                                        match subject.as_ref().expect("subject present for binary captures") {
+                                            SubjectBytes::Copied(bytes) => builder.shared_binary_window(bytes.clone(), start, end - start)?,
+                                            SubjectBytes::Retained(range) => builder.retained_binary_range(
+                                                &range.checked_byte_subrange(start, end - start)
+                                                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                                            )?,
+                                        }
                                     }
                                     CaptureType::List => {
                                         unreachable!("list capture handled above")

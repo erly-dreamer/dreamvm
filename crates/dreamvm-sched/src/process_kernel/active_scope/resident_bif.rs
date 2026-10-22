@@ -98,22 +98,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         ) = (&step, terminal)
         {
             task.interp.charge_resident_yielding_reductions(*reductions);
-            let entered = task.interp.enter_resident_yielding_beam_tail_call(*request);
+            let prepared = task
+                .interp
+                .prepare_resident_yielding_beam_tail_call(*request);
             if matches!(
-                &entered,
-                Ok(Some(dreamvm_interp::InterpError::ModuleNotLoaded { .. }))
-            ) || matches!(
-                &entered,
+                &prepared,
                 Err(dreamvm_error::YieldingResumeFailure::Allocation
                     | dreamvm_error::YieldingResumeFailure::Build
                     | dreamvm_error::YieldingResumeFailure::RootInventory)
             ) {
                 task.interp
                     .restore_resident_yielding_continuation(continuation)?;
-                return match entered {
-                    Ok(Some(error)) => Ok(RunningYieldingSlice::Dispatch(error)),
-                    _ => Ok(RunningYieldingSlice::Yielded),
-                };
+                return Ok(RunningYieldingSlice::Yielded);
             }
             task.interp.retire_resident_yielding_body(
                 heap_scope,
@@ -121,11 +117,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 continuation,
             )?;
             task.interp.retire_resident_yielding_bif();
-            return match entered {
-                Ok(None) => Ok(RunningYieldingSlice::BeamEntered),
-                Ok(Some(error)) => Ok(RunningYieldingSlice::Dispatch(error)),
-                Err(error) => Err(error),
-            };
+            prepared?;
+            return Ok(RunningYieldingSlice::BeamEntered);
         }
         let mut continuation = Some(continuation);
         if !matches!(
@@ -4127,7 +4120,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             | dreamvm_interp::ResidentBifTarget::BinaryMatch
                             | dreamvm_interp::ResidentBifTarget::ReleaseInstallMismatch
                             | dreamvm_interp::ResidentBifTarget::ErlDebuggerBreakpointVerdict
-                            | dreamvm_interp::ResidentBifTarget::ErlDebuggerRerouteArgs => {
+                            | dreamvm_interp::ResidentBifTarget::ErlDebuggerRerouteArgs
+                            | dreamvm_interp::ResidentBifTarget::RegexGlobalTrap => {
                                 return Err(ResidentStatelessBifFailure::Dispatch);
                             }
                         };

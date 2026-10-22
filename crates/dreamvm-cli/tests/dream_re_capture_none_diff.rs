@@ -153,6 +153,7 @@ main(_) ->
     Pr("compiled_anchored_offset", re:run(<<"ABCabcdABC">>,AnchoredMP,[anchored,{offset,3}])),
     Pr("compiled_newline_conflict", Bg(fun() -> re:run(<<"a">>,CRLF,[{newline,lf}]) end)),
     Pr("compiled_newline_same", re:run(<<"a">>,CRLF,[{newline,anycrlf}])),
+    Pr("global_export_entry", global_export_entry()),
     Pr("global_tail_cp", global_non_tail(<<"aba">>, <<"a">>, [global],
                                          #{kept => [<<"original-root">>]})),
     PairOptions = [global,{newline,lf}],
@@ -196,6 +197,32 @@ global_non_tail(Subject, Pattern, Options, Kept) ->
     Result = global_tail(Subject, Pattern, Options),
     true = erlang:garbage_collect(),
     {Before =:= self(), Result, Kept}.
+
+global_export_entry() ->
+    Parent = self(),
+    Tracer = spawn(fun() -> global_trace_collector(Parent, 0, 0) end),
+    _ = process_flag(save_calls, 1024),
+    1 = erlang:trace_pattern({re,grun,3}, [{'_',[],[{return_trace}]}], []),
+    1 = erlang:trace(self(), true, [call,{tracer,Tracer}]),
+    {match,[[{0,1}],[{2,1}]]} = global_tail(<<"aba">>, <<"a">>, [global]),
+    {last_calls, Calls} = process_info(self(), last_calls),
+    1 = erlang:trace(self(), false, [call]),
+    1 = erlang:trace_pattern({re,grun,3}, false, []),
+    Delivered = erlang:trace_delivered(self()),
+    receive {trace_delivered,_,Delivered} -> ok end,
+    Tracer ! collect,
+    Trace = receive {global_trace,Tracer,Counts} -> Counts end,
+    _ = process_flag(save_calls, 0),
+    {length([ok || {re,grun,3} <- Calls]), Trace}.
+
+global_trace_collector(Parent, Calls, Returns) ->
+    receive
+        {trace,Parent,call,{re,grun,_}} ->
+            global_trace_collector(Parent, Calls+1, Returns);
+        {trace,Parent,return_from,{re,grun,3},_} ->
+            global_trace_collector(Parent, Calls, Returns+1);
+        collect -> Parent ! {global_trace,self(),{Calls,Returns}}
+    end.
 
 global_error_source(F, Pattern, Options) ->
     try F() of
@@ -288,6 +315,7 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
         "compiled_newline_conflict=badarg",
         "compiled_newline_same={match,[{0,1}]}",
         "global_tail_cp={true,{match,[[{0,1}],[{2,1}]]},",
+        "global_export_entry={1,{1,1}}",
         "global_pair_error_source={true,true}",
         "global_triple_error_source={true,true}",
         "compiled_bsr_conflict=badarg",

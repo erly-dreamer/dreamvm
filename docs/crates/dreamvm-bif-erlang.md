@@ -2604,7 +2604,12 @@ and the public `re:run` error frame. Each `internal_run` performs one primitive
 match. Production engines do not retain a second global walker; their raw
 adapter oracle keeps its reference walker only under test configuration.
 Single-match scan receipts begin at the actual requested offset, so a later
-global step does not charge the already-scanned subject prefix again.
+global step does not charge the already-scanned subject prefix again. Binary
+subjects retain their qualified immutable backing and exact window through the
+worker and capture builder. Only iodata requires the bounded conversion buffer.
+Repeated helper calls do not recopy an unchanged binary subject. Run and
+internal-run entries use the ordinary one-call baseline from OTP's light-BIF
+dispatch; the selected continuation retains its separate actual-work receipt.
 
 Compiled patterns retain match-time `anchored`, offset, `notbol`, and `noteol`
 behavior. Runtime newline and BSR settings must agree with the compiled

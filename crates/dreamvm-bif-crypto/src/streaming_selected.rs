@@ -469,7 +469,8 @@ impl YieldingBifContinuation for XofContinuation {
                         YieldingBifStep::BudgetExhausted { .. }
                         | YieldingBifStep::Trap { .. }
                         | YieldingBifStep::DisplayStringTrap { .. }
-                        | YieldingBifStep::RegexTrap { .. } => {
+                        | YieldingBifStep::RegexTrap { .. }
+                        | YieldingBifStep::BeamTailCall { .. } => {
                             return Err(YieldingResumeFailure::BackendInvariant);
                         }
                     }

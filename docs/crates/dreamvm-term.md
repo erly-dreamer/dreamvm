@@ -381,6 +381,11 @@ state. Shared placement data and mixed destination root-binding preparation
 remain with the parent kernel's checked admission and installation. The child
 forbids unsafe code and preserves existing exports and evidence paths.
 
+Selected regex workers can turn an already qualified immutable binary source
+into the existing retained-range authority. Checked normalization preserves
+its exact window and backing lifetime outside the heap lease; capture builders
+publish checked subranges through the same range consumer.
+
 Safe binary-match source, cursor and extraction operations live in the
 `execution_word/region_set/storage/binary_match.rs` child with unsafe code
 forbidden. The parent storage kernel retains typed descriptors, checked owner

@@ -2198,7 +2198,8 @@ impl SelectedEtfContinuation {
             },
             YieldingBifStep::BudgetExhausted { .. }
             | YieldingBifStep::DisplayStringTrap { .. }
-            | YieldingBifStep::RegexTrap { .. } => {
+            | YieldingBifStep::RegexTrap { .. }
+            | YieldingBifStep::BeamTailCall { .. } => {
                 return Err(YieldingResumeFailure::BackendInvariant);
             }
         })

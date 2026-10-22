@@ -50,6 +50,8 @@ pub enum ResidentBifTarget {
     CompatibilityBuild,
     /// One runtime debugger event envelope awaiting deferred delivery.
     RuntimeDebuggerNotify,
+    /// Completed native regex work awaiting ordinary `re:grun/3` entry.
+    RegexGlobalTrap,
     /// One loaded local closure awaiting resident construction.
     MakeFun3,
     /// One `put_list` or `put_tuple` result awaiting resident construction.
@@ -73,6 +75,7 @@ impl ResidentBifTarget {
             Self::InitConfigFd { set: false } => Some(("init", "get_configfd", 1)),
             Self::InitConfigFd { set: true } => Some(("init", "set_configfd", 2)),
             Self::CodeAtomicLoad => Some(("code", "atomic_load", 1)),
+            Self::RegexGlobalTrap => Some(("re", "grun", 3)),
             Self::SystemInfoSequentialTracer => Some(("erlang", "system_info", 1)),
             Self::SystemLoggerSwap => Some(("erlang", "system_flag", 2)),
             Self::NetKernelStartStopResult => Some(("net_kernel", "stop", 0)),
@@ -1704,7 +1707,8 @@ impl ProcessImpl {
                 | ResidentBifTarget::CodeAtomicLoad
                 | ResidentBifTarget::ProcessDictionary { .. }
                 | ResidentBifTarget::SystemLoggerSwap
-                | ResidentBifTarget::InlineProcessBif(_) => {
+                | ResidentBifTarget::InlineProcessBif(_)
+                | ResidentBifTarget::RegexGlobalTrap => {
                     unreachable!("only resident compatibility targets enter this branch")
                 }
             };

@@ -8,6 +8,19 @@
 
 use super::*;
 
+impl RetainedBinaryRange {
+    /// Retain an already qualified immutable binary source and its exact window.
+    ///
+    /// # Errors
+    /// Returns checked extent, allocation or backing-owner admission refusal.
+    #[doc(hidden)]
+    pub fn try_from_prepared_source(
+        source: PreparedResidentBinaryMatchSource,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        Self::from_source(RetainedBinaryRangeOrigin::Source, source)
+    }
+}
+
 pub(super) enum BinaryMatchLease<'source> {
     Owned(ResidentBinaryLeaseDescriptor),
     Borrowed(&'source ResidentBinaryLeaseDescriptor),

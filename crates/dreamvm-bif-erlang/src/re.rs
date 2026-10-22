@@ -1974,7 +1974,7 @@ pub fn bif_re_import_1_selected<'call>(
 /// original subject bytes. Compiled Unicode metadata controls charlist input;
 /// byte-mode patterns interpret every subject byte independently.
 
-#[dreamvm_bif_macro::bif(module = "re", name = "run", arity = 2, cost = 10)]
+#[dreamvm_bif_macro::bif(module = "re", name = "run", arity = 2, cost = 1)]
 pub fn bif_re_run_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1989,7 +1989,7 @@ pub fn bif_re_run_2_selected<'call>(
 /// bounded slices; engine work runs in the runtime's blocking worker pool.
 /// A runtime is required for engine work.
 
-#[dreamvm_bif_macro::bif(module = "re", name = "run", arity = 3, cost = 10)]
+#[dreamvm_bif_macro::bif(module = "re", name = "run", arity = 3, cost = 1)]
 pub fn bif_re_run_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -2002,7 +2002,7 @@ pub fn bif_re_run_3_selected<'call>(
 /// Invalid booleans or options raise `badarg`; matching uses the same live
 /// compiled program as `re:run/3`.
 
-#[dreamvm_bif_macro::bif(module = "re", name = "internal_run", arity = 4, cost = 10)]
+#[dreamvm_bif_macro::bif(module = "re", name = "internal_run", arity = 4, cost = 1)]
 pub fn bif_re_internal_run_4_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
