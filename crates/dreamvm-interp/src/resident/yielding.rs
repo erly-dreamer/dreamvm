@@ -876,7 +876,19 @@ impl ProcessImpl {
             .expect("validated native caller")
             .dispatch_borrow();
         self.prepare_resident_regex_global_trap(owner)
-            .map_err(|_| Failure::RootInventory)
+            .map_err(|error| match error {
+                InterpError::StatelessBifDispatchFailed(
+                    ResidentStatelessBifFailure::HolderAllocation
+                    | ResidentStatelessBifFailure::DestinationReservation,
+                ) => Failure::Allocation,
+                InterpError::StatelessBifDispatchFailed(
+                    ResidentStatelessBifFailure::RootInventory,
+                ) => Failure::RootInventory,
+                InterpError::StatelessBifDispatchFailed(
+                    ResidentStatelessBifFailure::GenerationExhausted,
+                ) => Failure::GenerationExhausted,
+                _ => Failure::BackendInvariant,
+            })
     }
 
     /// Admit one selected yielding continuation from the exact live X-argument

@@ -972,14 +972,14 @@ impl InputContinuation {
             };
             if !self.operation.compiles() && !global && self.subject.is_none() {
                 if self.input.is_none() {
-                    let binary = matches!(
-                        context.etf_term_class(self.arguments[0])?,
-                        LexicalTermClass::Binary { .. }
-                    );
+                    let class = context.etf_term_class(self.arguments[0])?;
+                    let binary = matches!(class, LexicalTermClass::Binary { .. });
                     self.validate_subject_unicode = self.first
                         && unicode
                         && (!binary || matches!(self.options.run.capture_type, CaptureType::List));
-                    if binary {
+                    if matches!(class, LexicalTermClass::Binary { bit_len } if bit_len % 8 != 0) {
+                        self.failure = Some(WorkerFailure::Badarg);
+                    } else if binary {
                         let source = context
                             .etf_iovec_binary_source(self.arguments[0])?
                             .ok_or(YieldingResumeFailure::Projection)?;
@@ -1196,6 +1196,9 @@ fn global_call(
     ready: &mut bool,
     reductions: u32,
 ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    // The first transfer attempt reports completed native work. Reservation
+    // retries retain this same tuple and cannot spend that receipt again.
+    let reductions = if *ready { 0 } else { reductions };
     if !*ready {
         context.replace_root(
             tuple,

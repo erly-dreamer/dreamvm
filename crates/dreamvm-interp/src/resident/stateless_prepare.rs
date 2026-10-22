@@ -1217,7 +1217,6 @@ impl ProcessImpl {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_resident_regex_global_trap(
         &mut self,
         owner: ExecutionModuleDispatchBorrow,
@@ -1225,7 +1224,7 @@ impl ProcessImpl {
         // Native admission already advances the original CP. Only retained
         // sentinel and top-level terminals still require a tail entry.
         let tail = self.resume_via_sentinel_return || self.terminate_on_resume;
-        self.prepare_resident_bif_x_prefix(
+        let result = self.prepare_resident_bif_x_prefix(
             ResidentBifTarget::RegexGlobalTrap,
             if tail {
                 ResidentStatelessBifSite::CallExtOnly
@@ -1237,9 +1236,24 @@ impl ProcessImpl {
             tail,
             owner,
             3,
-        )
+        );
+        match result {
+            // Ordinary opcode preparation returns its published request as a
+            // scheduler boundary. This caller is already scheduler-owned and
+            // retains that exact holder for the next Dispatcher entry.
+            Err(InterpError::StatelessBifDispatchRequested { request }) => {
+                if request.target != ResidentBifTarget::RegexGlobalTrap {
+                    return Err(ResidentStatelessBifFailure::StaleRequest.into());
+                }
+                self.validate_resident_stateless_bif_request(&request)?;
+                Ok(())
+            }
+            Ok(()) => Err(ResidentStatelessBifFailure::StaleRequest.into()),
+            Err(error) => Err(error),
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_resident_bif_x_prefix(
         &mut self,
         target: ResidentBifTarget,
