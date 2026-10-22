@@ -6,6 +6,8 @@ use crate::process_kernel::*;
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Finish an admitted self query without issuing a request to its own
     /// mailbox or granting another scheduler slot.
+    // Keep the original call and parsed request beside their scoped owners.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn settle_running_self_process_info(
         &mut self,
         task: &mut crate::Task,

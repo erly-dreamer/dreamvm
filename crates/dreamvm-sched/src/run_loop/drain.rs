@@ -2192,10 +2192,10 @@ impl Scheduler {
                 observed.retry.kind,
                 crate::resident_store::PendingResidentServiceKind::LexicalSemantic
                     | crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
-            ) && !receive_arrival_pending
-                && !self.kernel.has_required_self_signal_drain(pid)
-                && !(self.kernel.resident_has_staged_high_priority_signal(pid)
-                    || self.kernel.resident_has_staged_system_task_request(pid))
+            ) && !(receive_arrival_pending
+                || self.kernel.has_required_self_signal_drain(pid)
+                || self.kernel.resident_has_staged_high_priority_signal(pid)
+                || self.kernel.resident_has_staged_system_task_request(pid))
             {
                 if self.wake_lexical_semantic_service(pid) {
                     let _ = self.kernel.complete_pending_resident_service(&observed);
