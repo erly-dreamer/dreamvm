@@ -77,10 +77,12 @@ tuple or heap build is needed for this holder change; refusal keeps the exact
 signal placeholder and roots available for retry.
 
 Successful interpreter instructions select one pending owner-local action
-through the original resident backend. The selection consumes self-GC before
-system-task yield before self-signal drain, leaving later requests pending.
-Nonpreemptible execution retains both yield requests. Ordinary and inline
-stateless completion use the same postlude; no shadow flag or queue is added.
+through the original resident backend. Selection consumes self-GC before
+system-task yield, leaving later requests pending. Required self-signal drain
+survives dispatcher entry and action selection; only its completed service
+clears the obligation. Nonpreemptible execution retains both yield requests.
+Ordinary and inline stateless completion use the same postlude; no shadow flag
+or queue is added.
 
 Owned signal batches attempt the same nonmoving inbox import as ordinary
 owned messages. A fit commits only vacant tail storage before the original

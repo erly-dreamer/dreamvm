@@ -7,6 +7,25 @@ ordinary BEAM and interpreter-only compositions retain their existing feature
 boundaries. Unsupported or refused admission preserves canonical dispatch.
 This introduces no alternate process, generation, collection or observer owner.
 
+Required self-signal work remains on its original resident through Dispatcher
+reentry. Service captures the accepted Arrival prefix once and retains the
+same claim through retry, consuming only committed fronts from that fixed
+count. At its frontier it leaves later arrivals staged instead of probing for
+empty ingress. Ordinary Action and active-send intake defer while this purpose
+is live. Installed prefix folds and trace/build holders settle before Service
+acknowledges completion and resumes the original task. Direct kill retains its
+existing terminal precedence.
+
+A BEAM receive match keeps its original lane and seat through this required
+service. Drain-before-scan excludes earlier signal placeholders; later prefix
+folds can advance the inbox generation but cannot remove that message. Service
+refreshes the original scalar coordinate and restores its priority save pointer
+before the original receive terminal runs. Fresh scans remain priority-first;
+native bounded detach still invalidates its scan when a new preferred lane
+arrives. No message is removed or reselected to service self process-info.
+Pinned OTP uses `pi_maybe_flush_signals` and a `FROM_ID` flush in
+`erl_bif_info.c` and `erl_proc_sig_queue.c` for this same self-observation duty.
+
 Pending BEAM activation reserves its final Task allocation before consuming
 the spawn intent or importing child arguments. Reservation refusal restores
 the same pending seat for retry. Successful activation fills that exact

@@ -9731,16 +9731,19 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         // only the MFA form overrides its current function and stacktrace.
         self.process.hibernate_park = None;
 
-        // Defensive: clear any stale `pending_self_gc` one-shot at slot entry.
-        // The flag is table-global, set fresh by a self-GC BIF DURING this slot
-        // and drained on the immediate yield. The only way it could survive a
-        // slot boundary is a non-preemptible nested context that armed it and
-        // then ended the slot before the outer preemptible loop drained it; in
-        // that case the per-process GC request already drove the GC, so
-        // the leftover one-shot is spurious. Clearing it here keeps it from
-        // firing a no-op yield on the next process to run.
+        // GC and system-task requests have their existing slot-entry cleanup.
+        // Required self-signal work belongs to the original resident and must
+        // survive Dispatcher reentry until its Service acknowledges completion.
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
             ctx.resident_ops.clear_slot_entry_one_shots();
+            // A selected BIF can return directly to this Dispatcher without
+            // running an instruction postlude. Its committed self signal must
+            // settle before even the next instruction or native continuation.
+            if ctx.resident_ops.take_instruction_action(false)
+                == dreamvm_process::ResidentInstructionAction::DrainSignals
+            {
+                return Err(InterpError::ResidentSignalServiceBoundary);
+            }
         }
 
         // Resume one bounded slice of process-owned native CPU work before
@@ -10761,11 +10764,11 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         if self_signal_drain {
             self.process.ip = *ip;
             self.process.fcalls = *fcalls;
-            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx)?;
-            }
+            // The exact owner, not a transient pending-signal observation,
+            // acknowledges this obligation after its bounded prefix settles.
+            return Err(InterpError::ResidentSignalServiceBoundary);
         }
-        Ok(self_signal_drain)
+        Ok(false)
     }
 
     /// Save the current module into the process's `dispatch_module` field

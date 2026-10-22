@@ -6897,6 +6897,7 @@ impl Scheduler {
                     if !retained_load_binary_barrier
                         && (!gc_source_frozen || terminal_signal_pending)
                         && (terminal_signal_pending
+                            || active_kernel.has_required_self_signal_drain()
                             || !task.interp.has_active_resident_receive_candidate())
                         && (terminal_signal_pending
                             || !task.interp.has_unadmitted_native_external_call())
@@ -6904,7 +6905,8 @@ impl Scheduler {
                             active_kernel.process().has_pending_control_signals()
                         } else {
                             active_kernel.process().has_pending_signals()
-                        }) || active_kernel.has_current_staged_arrival())
+                        }) || active_kernel.has_current_staged_arrival()
+                            || active_kernel.has_required_self_signal_drain())
                     {
                         let process = active_kernel.process_mut();
                         process.status = ProcessStatus::Waiting;

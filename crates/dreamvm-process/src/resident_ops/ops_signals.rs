@@ -301,9 +301,10 @@ impl<'a> ResidentOps<'a> {
         self.backend.has_pending_resident_actions()
     }
 
-    /// Consume the next original owner-local instruction action.
+    /// Select the next original owner-local instruction action.
     /// GC precedes system tasks, which precede signal drain. A yield consumes
-    /// neither a later system-task request nor a later signal request.
+    /// neither a later system-task request nor a later signal request. Selected
+    /// self-signal work remains pending until its original Service completes.
     #[doc(hidden)]
     pub fn take_instruction_action(&mut self, preemptible: bool) -> ResidentInstructionAction {
         self.backend.take_instruction_action(preemptible)

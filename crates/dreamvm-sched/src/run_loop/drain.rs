@@ -1115,6 +1115,23 @@ impl Scheduler {
         if !self.kernel.settle_suspension_timer_release(pid) {
             return false;
         }
+        if self.kernel.has_required_self_signal_drain(pid) {
+            let _ = self.kernel.drain_selected_signals_with_progress(
+                pid,
+                &mut self.io.port_table,
+                &self.env.socket_delivery_registry,
+                trace_progress,
+            );
+            if self.kernel.resident_has_pending_owner_exit(pid)
+                || !self.kernel.resident_is_alive(pid)
+            {
+                return true;
+            }
+            if !self.kernel.complete_required_self_signal_drain(pid) {
+                return false;
+            }
+            return self.wake_lexical_semantic_service(pid);
+        }
         if self
             .kernel
             .with_beam_task(pid, |task| {
@@ -2176,6 +2193,7 @@ impl Scheduler {
                 crate::resident_store::PendingResidentServiceKind::LexicalSemantic
                     | crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
             ) && !receive_arrival_pending
+                && !self.kernel.has_required_self_signal_drain(pid)
                 && !(self.kernel.resident_has_staged_high_priority_signal(pid)
                     || self.kernel.resident_has_staged_system_task_request(pid))
             {
@@ -2224,14 +2242,17 @@ impl Scheduler {
                     self.service_selected_parked_system_tasks(pid)
                 }
             } else {
-                match self
-                    .kernel
-                    .drain_selected_resident_staging_with_tracer_context(
-                        pid,
-                        Some(&mut self.io.port_table),
-                        &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
-                        self.id.0,
-                    ) {
+                match self.kernel.drain_selected_resident_staging_with_intent(
+                    pid,
+                    Some(&mut self.io.port_table),
+                    if self.kernel.has_required_self_signal_drain(pid) {
+                        crate::process_kernel::ResidentStagedDrainIntent::SelfSignalDrain
+                    } else {
+                        crate::process_kernel::ResidentStagedDrainIntent::Service
+                    },
+                    Some(&crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env)),
+                    Some(self.id.0),
+                ) {
                     crate::process_kernel::ResidentStagedDrainOutcome::Missing => true,
                     crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
                     | crate::process_kernel::ResidentStagedDrainOutcome::Parked => false,

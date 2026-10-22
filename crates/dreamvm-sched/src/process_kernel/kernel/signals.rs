@@ -1915,6 +1915,59 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_required_self_signal_drain(&self, pid: &DreamPid) -> bool {
+        self.residents
+            .resident_self_signal_drain(pid)
+            .ok()
+            .flatten()
+            .is_some_and(|(pending, _)| pending)
+    }
+
+    #[cfg(feature = "beam")]
+    fn is_draining_required_self_signals(&self, pid: &DreamPid) -> bool {
+        self.residents
+            .resident_self_signal_drain(pid)
+            .ok()
+            .flatten()
+            .is_some_and(|(_, draining)| draining)
+    }
+
+    /// Complete the original obligation only after its fixed intake and all
+    /// installed signal sources settle. The retained task keeps the same seat.
+    #[cfg(feature = "beam")]
+    pub(crate) fn complete_required_self_signal_drain(&mut self, pid: &DreamPid) -> bool {
+        if self.resident_has_pending_relationship_trace(pid) {
+            return false;
+        }
+        let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else {
+            return false;
+        };
+        let completed = lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _roots, mut resident) = scope.into_parts();
+                if !resident.self_signal_drain_frontier_reached()
+                    || resident.process().has_pending_signals()
+                    || resident.process().has_deferred_message_builders()
+                    || resident.process().has_selected_receive_trace_holder()
+                {
+                    return false;
+                }
+                task.interp
+                    .refresh_receive_candidate_after_self_signal_drain(
+                        &mut resident.process_mut().inbox,
+                    )
+                    .expect("required signal folds preserve the original selected receive seat");
+                resident.complete_self_signal_drain();
+                true
+            })
+            .unwrap_or(false);
+        lease
+            .restore_origin()
+            .expect("self-signal completion restores its original resident");
+        completed
+    }
+
     fn drive_next_selected_signal_fold(
         &mut self,
         pid: &DreamPid,
@@ -1954,6 +2007,7 @@ impl ProcessKernel {
                 task.interp.has_active_resident_receive_candidate()
             })
             .unwrap_or(false)
+            && !self.is_draining_required_self_signals(resident_pid)
         {
             return SelectedSignalFoldService::Retry;
         }
@@ -2483,6 +2537,7 @@ impl ProcessKernel {
                     task.interp.has_active_resident_receive_candidate()
                 })
                 .unwrap_or(false)
+                && !self.is_draining_required_self_signals(&resident_pid)
                 && !self
                     .with_resident(pid, |process| {
                         process.inbox.front_has_high_priority_signal(encode_fenced)

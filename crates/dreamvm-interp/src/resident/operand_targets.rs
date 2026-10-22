@@ -301,6 +301,30 @@ impl ProcessImpl {
         self.resident_receive_candidate = None;
     }
 
+    /// Check the original selected seat before required self-signal service.
+    #[doc(hidden)]
+    pub fn validate_receive_candidate_before_self_signal_drain(
+        &self,
+        inbox: &dreamvm_process::Inbox,
+    ) -> Result<(), dreamvm_process::ResidentReceiveCandidateRejection> {
+        if let Some(holder) = &self.resident_receive_candidate {
+            inbox.validate_receive_candidate_before_self_signal_drain(&holder.candidate)?;
+        }
+        Ok(())
+    }
+
+    /// Refresh the same scalar seat after its required prefix settles.
+    #[doc(hidden)]
+    pub fn refresh_receive_candidate_after_self_signal_drain(
+        &mut self,
+        inbox: &mut dreamvm_process::Inbox,
+    ) -> Result<(), dreamvm_process::ResidentReceiveCandidateRejection> {
+        if let Some(holder) = &mut self.resident_receive_candidate {
+            inbox.refresh_receive_candidate_after_self_signal_drain(&mut holder.candidate)?;
+        }
+        Ok(())
+    }
+
     /// Whether ordinary ingress must remain behind one active receive scan.
     #[doc(hidden)]
     #[must_use]

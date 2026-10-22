@@ -1976,11 +1976,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(run(lease, scope))
     }
 
+    pub(crate) fn has_required_self_signal_drain(&self) -> bool {
+        self.context.residents.has_self_signal_drain()
+    }
+
     fn drain_current_selected_staging(
         &mut self,
         task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> ActiveSelectedStagingDrain {
+        if self.context.residents.has_self_signal_drain() {
+            return ActiveSelectedStagingDrain::Parked {
+                preclose_panic: None,
+            };
+        }
         match self.service_current_selected_receive_trace(heap_scope) {
             Ok(true) => {}
             Ok(false) => {

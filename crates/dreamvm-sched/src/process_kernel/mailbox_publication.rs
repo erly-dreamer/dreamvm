@@ -115,6 +115,8 @@ pub(crate) enum SelectedInboundChannelAliasPublication {
 #[derive(Clone, Copy)]
 pub(crate) enum ResidentStagedDrainIntent {
     Service,
+    #[cfg(feature = "beam")]
+    SelfSignalDrain,
     OwnerExit,
     #[cfg(feature = "beam")]
     RetainedLoadBinaryControl,

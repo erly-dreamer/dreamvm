@@ -573,13 +573,23 @@ pub enum ResidentInboxMsgToken {
 /// nonrepeating receive generation. It cannot expose the payload or live trace
 /// label and cannot remove an entry by itself. An active interpreter task or
 /// bounded native detach retains it; every inbox terminal revalidates the
-/// complete coordinate before changing a cursor or entry.
+/// complete coordinate before changing a cursor or entry. The role preserves
+/// BEAM match custody while native detach retains fresh priority-first checks.
 #[derive(Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct ResidentReceiveCandidate {
     lane: ResidentReceiveLane,
     index: usize,
     generation: core::num::NonZeroU64,
+    /// The BEAM interpreter retains its match across required self service.
+    /// Native scan candidates still requalify priority-first on every turn.
+    role: ResidentReceiveCandidateRole,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResidentReceiveCandidateRole {
+    BeamMatch,
+    NativeScan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2020,6 +2030,7 @@ impl Inbox {
             lane,
             index,
             generation,
+            role: ResidentReceiveCandidateRole::BeamMatch,
         }))
     }
 
@@ -2043,6 +2054,7 @@ impl Inbox {
             lane,
             index,
             generation,
+            role: ResidentReceiveCandidateRole::NativeScan,
         };
         self.validate_resident_receive_candidate(&candidate)?;
         Ok(candidate)
@@ -2071,9 +2083,57 @@ impl Inbox {
             lane,
             index,
             generation,
+            role: ResidentReceiveCandidateRole::NativeScan,
         };
         self.validate_resident_receive_candidate(&candidate)?;
         Ok(Some(candidate))
+    }
+
+    /// Validate the original seat before its required self-signal Service.
+    #[doc(hidden)]
+    pub fn validate_receive_candidate_before_self_signal_drain(
+        &self,
+        candidate: &ResidentReceiveCandidate,
+    ) -> Result<(), ResidentReceiveCandidateRejection> {
+        self.validate_resident_receive_candidate(candidate)
+            .map(|_| ())
+    }
+
+    /// Requalify that same seat after the required signal prefix settles.
+    ///
+    /// LoopRec drains signals before selecting. During this Service only tail
+    /// arrivals and their original signal placeholders may change the inbox;
+    /// neither can remove or precede the original selected message. Priority
+    /// publication may reset its scan pointer, so restore the held priority
+    /// seat rather than nominating a different message. The scheduler retains
+    /// the original task and forbids all other mailbox consumers throughout.
+    #[doc(hidden)]
+    pub fn refresh_receive_candidate_after_self_signal_drain(
+        &mut self,
+        candidate: &mut ResidentReceiveCandidate,
+    ) -> Result<(), ResidentReceiveCandidateRejection> {
+        if candidate.role != ResidentReceiveCandidateRole::BeamMatch {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        let entry = match candidate.lane {
+            ResidentReceiveLane::Priority => self.priority_messages.get(candidate.index),
+            ResidentReceiveLane::Ordinary => self.entries.get(candidate.index),
+        };
+        if !matches!(entry, Some(InboxEntry::Message { .. })) {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        if candidate.lane == ResidentReceiveLane::Ordinary
+            && self.first_message_index_from(self.save_ptr) != Some(candidate.index)
+        {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        let generation = self.receive_generation()?;
+        if candidate.lane == ResidentReceiveLane::Priority {
+            self.priority_save_ptr = candidate.index;
+        }
+        candidate.generation = generation;
+        self.validate_resident_receive_candidate(candidate)
+            .map(|_| ())
     }
 
     /// Advance past one exact selected receive candidate without allocating.
@@ -3644,3 +3704,6 @@ fn liveness_reply_slots(signal: &Signal) -> usize {
 mod migration_tests;
 #[cfg(test)]
 mod recv_marker_tests;
+
+#[cfg(test)]
+mod self_signal_drain_tests;

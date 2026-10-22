@@ -3869,7 +3869,19 @@ impl Inbox {
         if self.receive_generation()? != candidate.generation {
             return Err(ResidentReceiveCandidateRejection::Stale);
         }
-        let current = if self.priority_save_ptr < self.priority_messages.len() {
+        // Priority-first chooses a fresh candidate. A retained candidate keeps
+        // its original lane even when later priority traffic becomes visible.
+        // Advancing that lane still invalidates its previous coordinate.
+        let current = if candidate.role == ResidentReceiveCandidateRole::BeamMatch {
+            match candidate.lane {
+                ResidentReceiveLane::Priority => {
+                    Some((ResidentReceiveLane::Priority, self.priority_save_ptr))
+                }
+                ResidentReceiveLane::Ordinary => self
+                    .first_message_index_from(self.save_ptr)
+                    .map(|index| (ResidentReceiveLane::Ordinary, index)),
+            }
+        } else if self.priority_save_ptr < self.priority_messages.len() {
             Some((ResidentReceiveLane::Priority, self.priority_save_ptr))
         } else {
             self.first_message_index_from(self.save_ptr)

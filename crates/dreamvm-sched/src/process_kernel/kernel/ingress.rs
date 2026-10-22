@@ -297,6 +297,17 @@ impl ProcessKernel {
         context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
         scheduler_id: Option<u32>,
     ) -> ResidentStagedDrainOutcome {
+        // Only the original Service may advance a required self prefix.
+        // Action, Port-order and active intake leave that same claim untouched.
+        if self.has_required_self_signal_drain(target)
+            && !matches!(
+                intent,
+                ResidentStagedDrainIntent::SelfSignalDrain | ResidentStagedDrainIntent::OwnerExit
+            )
+            && !self.resident_has_staged_high_priority_signal(target)
+        {
+            return ResidentStagedDrainOutcome::Parked;
+        }
         let frozen_gc = self.gc_source_is_frozen(target);
         if frozen_gc {
             let terminal = matches!(intent, ResidentStagedDrainIntent::OwnerExit)
@@ -403,7 +414,32 @@ impl ProcessKernel {
                         .with_active_beam(|scope| {
                             let (task, mut heap_scope, mut store_roots, mut resident) =
                                 scope.into_parts();
+                            if matches!(intent, ResidentStagedDrainIntent::SelfSignalDrain) {
+                                assert!(resident.has_self_signal_drain(),
+                                    "required self intake retains its original resident obligation");
+                                // No permitted fold precedes this original validation.
+                                // A later turn keeps the same fixed count.
+                                if resident.self_signal_drain_requested() {
+                                    task.interp.validate_receive_candidate_before_self_signal_drain(
+                                        &resident.process().inbox,
+                                    ).expect("required self service begins at the original receive seat");
+                                    let owner = resident.process_mut().take_arrival_owner_claim();
+                                    let staged_left = owner.as_ref().map_or(0, |owner| owner.pending_len());
+                                    if let Some(owner) = owner {
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                    }
+                                    resident.begin_self_signal_drain(staged_left);
+                                }
+                                if resident.self_signal_drain_frontier_reached() {
+                                    return ResidentStagedDrainTransaction::Drained { retirement_incident: false };
+                                }
+                                if resident.process().has_pending_signals() {
+                                    return ResidentStagedDrainTransaction::SignalBoundary { retirement_incident: false };
+                                }
+                            }
                             let Some(owner) = resident.process_mut().take_arrival_owner_claim() else {
+                                assert!(!matches!(intent, ResidentStagedDrainIntent::SelfSignalDrain),
+                                    "an unfinished required prefix retains the same arrival claim");
                                 if resident.has_current_pending_action() {
                                     resident.complete_current_pending_action();
                                 }
@@ -418,7 +454,15 @@ impl ProcessKernel {
                             let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
                             let mut retirement_incident = false;
                             loop {
+                                if matches!(intent, ResidentStagedDrainIntent::SelfSignalDrain)
+                                    && resident.self_signal_drain_frontier_reached()
+                                {
+                                    resident.process_mut().restore_arrival_owner_claim(drain.into_owner_claim());
+                                    break ResidentStagedDrainTransaction::Drained { retirement_incident };
+                                }
                                 let Some(front) = drain.claim_front() else {
+                                    assert!(!matches!(intent, ResidentStagedDrainIntent::SelfSignalDrain),
+                                        "a positive required prefix cannot become empty before commit");
                                     if resident.has_current_pending_action() {
                                         resident.complete_current_pending_action();
                                     }
@@ -438,7 +482,7 @@ impl ProcessKernel {
                                         break ResidentStagedDrainTransaction::Parked;
                                     }
                                 };
-                                let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service | ResidentStagedDrainIntent::SelfSignalDrain)
                                     && front
                                     .is_signal()
                                     && !matches!(
@@ -447,15 +491,28 @@ impl ProcessKernel {
                                     );
                                 let front = if heap_scope.is_encode_fenced() && !front.is_rootless_identity() {
                                     let front = match resident.process_mut().admit_fenced_staged_signal_fold(front) {
-                                        Ok(()) => break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident },
+                                        Ok(()) => {
+                                            resident.commit_self_signal_drain_front();
+                                            break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident };
+                                        },
                                         Err(front) => front,
                                     };
                                     let front = match resident.process_mut().admit_fenced_staged_system_task(front) {
-                                        Ok(obsolete_failure) => break ResidentStagedDrainTransaction::OwnedSystemTaskAccepted { obsolete_failure },
+                                        Ok(obsolete_failure) => {
+                                            resident.commit_self_signal_drain_front();
+                                            break ResidentStagedDrainTransaction::OwnedSystemTaskAccepted { obsolete_failure };
+                                        },
                                         Err(front) => front,
                                     };
                                     match resident.process_mut().admit_fenced_staged_message(front, routes) {
-                                        Ok(()) => continue,
+                                        Ok(()) => {
+                                            resident.commit_self_signal_drain_front();
+                                            if matches!(intent, ResidentStagedDrainIntent::SelfSignalDrain) {
+                                                // Fenced publication returns the exact claim to Process.
+                                                break ResidentStagedDrainTransaction::Drained { retirement_incident };
+                                            }
+                                            continue;
+                                        },
                                         Err(front) => {
                                             resident.process_mut().restore_arrival_owner_claim(front.restore_and_take_owner_claim());
                                             break ResidentStagedDrainTransaction::Parked;
@@ -472,6 +529,7 @@ impl ProcessKernel {
                                     dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
                                         let (source, owner) = front.discard_and_take_owner_claim();
                                         resident.process_mut().restore_arrival_owner_claim(owner);
+                                        resident.commit_self_signal_drain_front();
                                         break ResidentStagedDrainTransaction::Discarded { source };
                                     }
                                     dreamvm_process::ResidentStagedFrontPreparation::Retry(
@@ -557,11 +615,17 @@ impl ProcessKernel {
                                         if let Some(receive_trace) = receive_trace {
                                             resident.process_mut().install_selected_receive_trace_holder(receive_trace);
                                             let owner = transaction.commit_and_take_owner_claim();
+                                            resident.commit_self_signal_drain_front();
                                             resident.process_mut().restore_arrival_owner_claim(owner);
                                             break ResidentStagedDrainTransaction::Parked;
                                         }
                                         if signal_boundary {
                                             let owner = transaction.commit_and_take_owner_claim();
+                                            resident.commit_self_signal_drain_front();
+                                            if matches!(intent, ResidentStagedDrainIntent::SelfSignalDrain) {
+                                                resident.process_mut().restore_arrival_owner_claim(owner);
+                                                break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident };
+                                            }
                                             let mut suffix = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
                                             let retained = suffix.claim_front().map(|front| front.restore_and_take_owner_claim());
                                             if let Some(owner) = retained {
@@ -577,6 +641,7 @@ impl ProcessKernel {
                                             };
                                         }
                                         transaction.commit();
+                                        resident.commit_self_signal_drain_front();
                                     }
                                     Err((failure, system_task_failure)) => {
                                         match recover_running_resident_inbox_front(failure) {
@@ -657,7 +722,7 @@ impl ProcessKernel {
                                             );
                                         }
                                     };
-                                    let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                    let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service | ResidentStagedDrainIntent::SelfSignalDrain)
                                     && front
                                         .is_signal()
                                         && !matches!(
@@ -915,7 +980,7 @@ impl ProcessKernel {
                                             },
                                         );
                                     };
-                                    let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                    let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service | ResidentStagedDrainIntent::SelfSignalDrain)
                                         && front.is_signal()
                                         && !matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited);
                                     let front = match front
@@ -2643,5 +2708,128 @@ impl ProcessKernel {
             }
             self.state.route_control_to_home(home, signal)
         }
+    }
+}
+
+#[cfg(all(test, feature = "beam"))]
+mod self_signal_drain_tests {
+    use super::*;
+
+    #[test]
+    fn required_self_signal_prefix_retains_later_arrival_and_original_claim() {
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+        let beam =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("receive_self_probe"))
+                .unwrap();
+        let module =
+            dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .unwrap();
+        let pid = scheduler.spawn_activated_module(
+            module,
+            crate::EntryPoint {
+                function: scheduler.atom_table().intern("run").unwrap(),
+                args: Vec::new(),
+            },
+            dreamvm_process::SpawnOpts::default(),
+        );
+
+        let append = |kernel: &mut ProcessKernel, id| {
+            let delivery = kernel
+                .state
+                .prepare_resident_delivery_route(&pid)
+                .unwrap()
+                .unwrap()
+                .prepare_dist_unlink_ack(pid.clone(), id)
+                .unwrap_or_else(|_| panic!("prepare original signal"));
+            kernel.with_resident_owner(|owner| {
+                assert!(
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                        .unwrap()
+                );
+            });
+        };
+        append(&mut scheduler.kernel, 1);
+        let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .with_active_beam(|scope| {
+                let (_, _, _, mut resident) = scope.into_parts();
+                resident.request_self_signal_drain();
+            })
+            .unwrap();
+        lease.restore_origin().unwrap();
+
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging_with_intent(
+                    &pid,
+                    None,
+                    ResidentStagedDrainIntent::SelfSignalDrain,
+                    None,
+                    None,
+                ),
+            ResidentStagedDrainOutcome::SignalBoundary { .. }
+        ));
+        assert!(scheduler.kernel.has_required_self_signal_drain(&pid));
+        assert!(
+            !scheduler.kernel.complete_required_self_signal_drain(&pid),
+            "publishing the original signal is not completing its fold"
+        );
+
+        append(&mut scheduler.kernel, 2);
+        assert!(
+            matches!(
+                scheduler.kernel.drain_selected_resident_staging(&pid, None),
+                ResidentStagedDrainOutcome::Parked
+            ),
+            "ordinary intake cannot bypass the fixed prefix"
+        );
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging_with_intent(
+                    &pid,
+                    None,
+                    ResidentStagedDrainIntent::SelfSignalDrain,
+                    None,
+                    None,
+                ),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        let staged = scheduler.kernel.with_resident_mut(&pid, |process| {
+            let owner = process
+                .take_arrival_owner_claim()
+                .expect("zero does not probe or retire the original claim");
+            let staged = owner.pending_len();
+            // A refused front keeps the same source and does not affect the
+            // required prefix's already completed intake.
+            let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+            let front = drain.claim_front().expect("the later suffix remains");
+            process.restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+            staged
+        });
+        assert_eq!(staged, Some(1));
+        assert!(
+            scheduler
+                .kernel
+                .drain_native_process_signals_without_service(&pid)
+        );
+        assert!(scheduler.kernel.complete_required_self_signal_drain(&pid));
+        assert!(!scheduler.kernel.has_required_self_signal_drain(&pid));
+        assert_eq!(
+            scheduler.kernel.with_resident_mut(&pid, |process| {
+                assert!(!process.has_pending_signals());
+                let owner = process.take_arrival_owner_claim().unwrap();
+                let left = owner.pending_len();
+                process.restore_arrival_owner_claim(owner);
+                left
+            }),
+            Some(1),
+            "later external work is retained without an arbitrary flush"
+        );
     }
 }

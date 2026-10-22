@@ -374,6 +374,13 @@ impl ArrivalOwnerClaim {
         self.inspect_state(|state| state.accepted != state.observed)
     }
 
+    /// Exact accepted prefix still retained by this sole consumer.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.inspect_state(ArrivalIngressState::retained_len)
+    }
+
     /// Accepted messages not yet folded by the resident owner.
     #[must_use]
     pub fn pending_message_len(&self) -> usize {

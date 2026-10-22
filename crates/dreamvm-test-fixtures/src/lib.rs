@@ -568,6 +568,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Selective-receive marker opcodes.
     // Pinned assembly calls self process_info before consuming its receive candidate.
     "receive_self_probe",
+    "receive_self_exit_probe",
+    "receive_self_signal_driver",
     "recv_marker_test",
     "init_get_argument_probe",
     "map_ops_test",

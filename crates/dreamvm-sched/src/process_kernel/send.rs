@@ -421,8 +421,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     if resident.process().has_selected_seq_trace_token() || resident.has_current_pending_action() {
         return Outcome::Miss;
     }
-    if context.residents.take_self_signal_drain() {
-        context.residents.request_self_signal_drain();
+    if context.residents.has_self_signal_drain() {
         return Outcome::Miss;
     }
     let alias_owner;
@@ -689,8 +688,7 @@ fn try_dispatcher_relationship(
     if current.has_current_pending_action() || current.process().has_selected_seq_trace_token() {
         return Outcome::Miss;
     }
-    if context.residents.take_self_signal_drain() {
-        context.residents.request_self_signal_drain();
+    if context.residents.has_self_signal_drain() {
         return Outcome::Miss;
     }
     let target = match effect {

@@ -345,9 +345,9 @@ impl ResidentAccess<'_> {
         }
     }
 
-    pub(crate) fn take_self_signal_drain(&mut self) -> bool {
+    pub(crate) fn has_self_signal_drain(&self) -> bool {
         match self {
-            Self::Current(lease) => lease.take_self_signal_drain(),
+            Self::Current(lease) => lease.has_self_signal_drain(),
             Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
         }
     }
@@ -1289,7 +1289,6 @@ impl ResidentCallbackContext<'_, '_> {
         let lease = &mut self.residents;
         let _ = lease.take_self_gc();
         let _ = lease.take_self_system_task();
-        let _ = lease.take_self_signal_drain();
     }
 
     fn record_dist_spawn_cleanup(
@@ -1983,7 +1982,7 @@ impl ResidentCallbackContext<'_, '_> {
         if preemptible && (self.residents.take_self_gc() || self.residents.take_self_system_task())
         {
             ResidentInstructionAction::Yield
-        } else if self.residents.take_self_signal_drain() {
+        } else if self.residents.has_self_signal_drain() {
             ResidentInstructionAction::DrainSignals
         } else {
             ResidentInstructionAction::Continue

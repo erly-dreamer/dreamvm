@@ -1021,6 +1021,34 @@ impl ResidentExecution {
     }
 }
 
+/// Progress of the original resident's required self-signal prefix.
+/// The fixed count excludes arrivals accepted after Service begins. No
+/// bytecode producer runs while that same Service retains the obligation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelfSignalDrain {
+    Idle,
+    Requested,
+    #[cfg(any(feature = "beam", test))]
+    Draining {
+        staged_left: usize,
+    },
+}
+
+impl SelfSignalDrain {
+    fn is_pending(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn request(&mut self) {
+        #[cfg(any(feature = "beam", test))]
+        assert!(
+            !matches!(self, Self::Draining { .. }),
+            "a self-signal producer cannot execute inside its retained Service"
+        );
+        *self = Self::Requested;
+    }
+}
+
 /// Complete resident payload owned by one stable slot.
 pub(crate) struct ResidentBody {
     contents: Option<ResidentBodyContents>,
@@ -1080,7 +1108,7 @@ pub(crate) struct ResidentBodyContents {
     pub(crate) startup_cleanup: Option<ExactChildCleanup>,
     pending_self_gc: bool,
     pending_self_system_task: bool,
-    pending_self_signal_drain: bool,
+    pending_self_signal_drain: SelfSignalDrain,
     /// Move-only scheduler attachment half of one selected owner-exit retry.
     pub(crate) pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
     /// Coalesced stable-ingress and selected system-task retry nomination.
@@ -1324,7 +1352,7 @@ impl ResidentBody {
         let _: &Option<ExactChildCleanup> = startup_cleanup;
         let _: &bool = pending_self_gc;
         let _: &bool = pending_self_system_task;
-        let _: &bool = pending_self_signal_drain;
+        let _: &SelfSignalDrain = pending_self_signal_drain;
 
         let _: &Option<crate::process_kernel::PendingSelectedResidentTerminal> = pending_owner_exit;
 
@@ -1402,7 +1430,7 @@ impl ResidentBody {
                     startup_cleanup,
                     pending_self_gc: false,
                     pending_self_system_task: false,
-                    pending_self_signal_drain: false,
+                    pending_self_signal_drain: SelfSignalDrain::Idle,
 
                     pending_owner_exit: None,
 
@@ -1613,7 +1641,7 @@ pub(crate) struct ResidentBodyOwnerOriginalMetadata {
     startup_cleanup: Option<ExactChildCleanup>,
     pending_self_gc: bool,
     pending_self_system_task: bool,
-    pending_self_signal_drain: bool,
+    pending_self_signal_drain: SelfSignalDrain,
     pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
     pending_service: Option<PendingResidentServiceRetry>,
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
@@ -1630,7 +1658,7 @@ pub(crate) struct ResidentBodyOwnerMetadata {
     startup_cleanup: Option<ExactChildCleanup>,
     pending_self_gc: bool,
     pending_self_system_task: bool,
-    pending_self_signal_drain: bool,
+    pending_self_signal_drain: SelfSignalDrain,
     pending_service: Option<PendingResidentServiceRetry>,
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
     terminals: crate::process_kernel::ResidentBodyTerminalsFlight,
@@ -5816,6 +5844,21 @@ impl ResidentStore {
         Ok(Some(read(&body.process)))
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn resident_self_signal_drain(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<(bool, bool)>, ResidentSeatError> {
+        let Some(address) = self.live_observation_address(pid)? else {
+            return Ok(None);
+        };
+        let state = self.resident_body(address).pending_self_signal_drain;
+        Ok(Some((
+            state.is_pending(),
+            matches!(state, SelfSignalDrain::Draining { .. }),
+        )))
+    }
+
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn resident_execution_kind(
         &self,
@@ -9558,7 +9601,7 @@ impl<'store> RunLease<'store> {
         let _: &Option<ExactChildCleanup> = startup_cleanup;
         let _: &bool = pending_self_gc;
         let _: &bool = pending_self_system_task;
-        let _: &bool = pending_self_signal_drain;
+        let _: &SelfSignalDrain = pending_self_signal_drain;
 
         let _: &Option<PendingResidentServiceRetry> = pending_service;
         #[cfg(feature = "beam")]
@@ -10808,12 +10851,12 @@ impl<'store> RunLease<'store> {
 
     #[cfg(test)]
     pub(crate) fn request_self_signal_drain(&mut self) {
-        self.body_mut().pending_self_signal_drain = true;
+        self.body_mut().pending_self_signal_drain.request();
     }
 
-    #[cfg(test)]
-    pub(crate) fn take_self_signal_drain(&mut self) -> bool {
-        std::mem::take(&mut self.body_mut().pending_self_signal_drain)
+    #[cfg(any(feature = "beam", test))]
+    pub(crate) fn has_self_signal_drain(&self) -> bool {
+        self.body().pending_self_signal_drain.is_pending()
     }
 
     /// Visit one exact peer while retaining the current resident lease.
@@ -11264,7 +11307,7 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     startup_cleanup: &'scope mut Option<ExactChildCleanup>,
     pending_self_gc: &'scope mut bool,
     pending_self_system_task: &'scope mut bool,
-    pending_self_signal_drain: &'scope mut bool,
+    pending_self_signal_drain: &'scope mut SelfSignalDrain,
 
     pending_service: &'scope mut Option<PendingResidentServiceRetry>,
     process: &'scope mut Process,
@@ -11490,7 +11533,7 @@ impl ActiveBeamResidentScope<'_> {
             || self.store.queued_count() != 0
             || *self.pending_self_gc
             || *self.pending_self_system_task
-            || *self.pending_self_signal_drain
+            || self.pending_self_signal_drain.is_pending()
             || self.pending_service.is_some()
             || self.has_current_pending_action()
         {
@@ -11821,11 +11864,46 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     pub(crate) fn request_self_signal_drain(&mut self) {
-        *self.pending_self_signal_drain = true;
+        self.pending_self_signal_drain.request();
     }
 
-    pub(crate) fn take_self_signal_drain(&mut self) -> bool {
-        std::mem::take(self.pending_self_signal_drain)
+    pub(crate) fn has_self_signal_drain(&self) -> bool {
+        self.pending_self_signal_drain.is_pending()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn begin_self_signal_drain(&mut self, staged_left: usize) {
+        if matches!(self.pending_self_signal_drain, SelfSignalDrain::Requested) {
+            *self.pending_self_signal_drain = SelfSignalDrain::Draining { staged_left };
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn self_signal_drain_requested(&self) -> bool {
+        matches!(self.pending_self_signal_drain, SelfSignalDrain::Requested)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn self_signal_drain_frontier_reached(&self) -> bool {
+        matches!(
+            self.pending_self_signal_drain,
+            SelfSignalDrain::Draining { staged_left: 0 }
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn commit_self_signal_drain_front(&mut self) {
+        if let SelfSignalDrain::Draining { staged_left } = self.pending_self_signal_drain {
+            *staged_left = staged_left
+                .checked_sub(1)
+                .expect("one required arrival front belongs to the captured prefix");
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn complete_self_signal_drain(&mut self) {
+        assert!(self.self_signal_drain_frontier_reached());
+        *self.pending_self_signal_drain = SelfSignalDrain::Idle;
     }
 
     pub(crate) fn with_peer_process_address_mut<R>(
@@ -11895,7 +11973,7 @@ impl ActiveBeamResidentScope<'_> {
                 }
                 _ => None,
             };
-            let front_publication_ready = matches!(
+            let front_publication_ready = !peer.pending_self_signal_drain.is_pending() && matches!(
                 &peer.execution,
                 ResidentExecution::Active(ActiveExecution::Beam(task))
                     if !task.as_ref().interp.has_active_resident_receive_candidate()
@@ -11954,7 +12032,8 @@ impl ActiveBeamResidentScope<'_> {
             ResidentExecution::Active(ActiveExecution::Beam(task)) => Some(task.interp.stack_words),
             _ => None,
         };
-        let ready = !pending_special
+        let ready = !body.pending_self_signal_drain.is_pending()
+            && !pending_special
             && action.insert
             && action.address == address
             && action.kind == PendingResidentKind::Action
@@ -15539,7 +15618,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_owned_self_effects_are_consumed_once_under_the_lease() {
+    fn resident_owned_self_effects_keep_required_signal_work_through_reentry() {
         let mut fixture = Fixture::new();
         let (_, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
         let mut lease = fixture.store.lease(address).expect("live resident");
@@ -15548,10 +15627,28 @@ mod tests {
         lease.request_self_signal_drain();
         assert!(lease.take_self_gc());
         assert!(lease.take_self_system_task());
-        assert!(lease.take_self_signal_drain());
+        assert!(lease.has_self_signal_drain());
         assert!(!lease.take_self_gc());
         assert!(!lease.take_self_system_task());
-        assert!(!lease.take_self_signal_drain());
+        lease
+            .restore_origin()
+            .expect("retain the original resident");
+        let mut lease = fixture
+            .store
+            .lease(address)
+            .expect("the same resident reenters");
+        assert!(lease.has_self_signal_drain());
+        lease.body_mut().pending_self_signal_drain = SelfSignalDrain::Draining { staged_left: 0 };
+        lease
+            .restore_origin()
+            .expect("retain the original completion purpose");
+        let mut lease = fixture
+            .store
+            .lease(address)
+            .expect("the same Service resumes");
+        assert!(lease.has_self_signal_drain());
+        lease.body_mut().pending_self_signal_drain = SelfSignalDrain::Idle;
+        assert!(!lease.has_self_signal_drain());
         lease.finish_parked();
     }
 

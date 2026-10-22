@@ -87,6 +87,10 @@ pub(crate) fn finish_selected_staged_action_lease(
     if !action_owned {
         return lease.restore_origin();
     }
+    if lease.has_self_signal_drain() {
+        lease.retain_immediate_general_service();
+        return lease.restore_origin();
+    }
     match transaction {
         ResidentStagedDrainTransaction::Parked
         | ResidentStagedDrainTransaction::Discarded { .. }
