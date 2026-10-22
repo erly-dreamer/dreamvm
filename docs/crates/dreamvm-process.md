@@ -1289,10 +1289,14 @@ the target imports it into the task or taskless resident holder. The pending
 request also retains the exact request-position `ProcessStatus`, including
 trap, hibernate, and suspension distinctions, while scheduler service may use
 a temporary running state. A lexical self request carries a rootless override
-through the same resident signal so `process_info(self(), status)` observes
-`running` rather than the caller's transport-induced trap state. Its reply
-fence starts with `undefined` and may be replaced by one move-only
-`DetachedTerm`; only caller-ingress folding completes the wait. Fiber multicall
+for retained transported requests. Canonical `process_info` self calls
+settle directly through their original retained call and running-owner snapshot
+builder, so they observe `running` without a transport-induced trap. Foreign
+requests retain their ordered signal and reply fence. The fence starts with
+`undefined` and may be replaced by one move-only `DetachedTerm`; only
+caller-ingress folding completes the wait. The existing introspection effect
+also carries the producer's completed item receipt for direct self settlement;
+it is neither a scheduler allowance nor a second query owner. Fiber multicall
 replies and server-down reasons are detached while parked. Eval results,
 raised reason and stacktrace values, bad-fun operands, and callable argument
 cohorts use `OwnedTerm` or `OwnedTermCohort` when they must survive without a

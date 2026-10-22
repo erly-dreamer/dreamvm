@@ -127,8 +127,21 @@ pub const PROCESS_FLAG_COST: u32 = 1;
 /// Fixed reduction cost for `erlang:process_info/2`; item work is charged by
 /// the selected body after validating its request.
 pub const PROCESS_INFO_COST: u32 = 0;
-/// Reduction cost for `erlang:process_info/1` (all-keys form -- more expensive).
-pub const PROCESS_INFO_1_COST: u32 = 4;
+/// Fixed descriptor cost for `erlang:process_info/1`.
+///
+/// OTP-29.0.5 erl_bif_info.c::process_info_bif applies BUMP_REDS after
+/// erts_process_info has captured its values. The default keys below own the
+/// eventual item receipt; no fixed debit precedes the reductions snapshot.
+pub const PROCESS_INFO_1_COST: u32 = 0;
+
+/// Default process-info keys selected by OTP's pi_1_keys array.
+#[doc(hidden)]
+pub const PROCESS_INFO_DEFAULT_KEYS: &[&str] = &[
+    "registered_name", "current_function", "initial_call", "status",
+    "message_queue_len", "links", "dictionary", "trap_exit", "error_handler",
+    "priority", "group_leader", "total_heap_size", "heap_size", "stack_size",
+    "reductions", "garbage_collection", "suspending",
+];
 /// Reduction cost for `erlang:function_exported/3`.
 pub const FUNCTION_EXPORTED_COST: u32 = 1;
 /// Reduction cost for `erlang:cancel_timer/2`.
@@ -3384,6 +3397,8 @@ fn selected_process_info_trap<'call>(
 /// Dead local processes and stale local PIDs return `undefined`. Unsupported
 /// keys, improper lists, non-PIDs, and PIDs from another node raise `badarg`.
 /// Keys are validated before checking whether a local target still exists.
+/// Self queries retain the caller's current reduction budget. Requested values,
+/// including `reductions`, are captured before the query's item work is charged.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif`.
 #[bif(
@@ -3433,7 +3448,7 @@ fn bif_process_info_selected<'call>(
                     .expect("a rejected undefined build leaves the exception terminal available")
             });
     }
-    let wait = match process.select_introspection(target, request) {
+    let wait = match process.select_introspection(target, request, items) {
         Ok(wait) => wait,
         Err(()) => {
             return call
@@ -3474,7 +3489,7 @@ fn bif_process_info_selected<'call>(
     module = "erlang",
     name = "process_info",
     arity = 1,
-    cost = 4,
+    cost = 0,
     wants_process = true
 )]
 fn bif_process_info_1_selected<'call>(
@@ -3509,7 +3524,7 @@ fn bif_process_info_1_selected<'call>(
                     .expect("a rejected undefined build leaves the exception terminal available")
             });
     }
-    let wait = match process.select_introspection(target, SelectedIntrospectRequest::DefaultList) {
+    let wait = match process.select_introspection(target, SelectedIntrospectRequest::DefaultList, PROCESS_INFO_DEFAULT_KEYS.len() as u32) {
         Ok(wait) => wait,
         Err(()) => {
             return call
@@ -3517,7 +3532,7 @@ fn bif_process_info_1_selected<'call>(
                 .expect("a rejected introspection effect leaves the terminal available");
         }
     };
-    selected_process_info_trap(wait, 0)
+    selected_process_info_trap(wait, PROCESS_INFO_DEFAULT_KEYS.len() as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -6383,7 +6398,7 @@ fn bif_process_display_selected<'call>(
                     .expect("a refused display result retains its exception terminal")
             });
     };
-    let wait = match process.select_introspection(target, SelectedIntrospectRequest::ProcessDisplay)
+    let wait = match process.select_introspection(target, SelectedIntrospectRequest::ProcessDisplay, 0)
     {
         Ok(wait) => wait,
         Err(()) => {

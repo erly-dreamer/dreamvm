@@ -1230,9 +1230,13 @@ The effect retains argument ordinals until the scheduler installs the caller's
 trap, then detaches any arbitrary dictionary key or key-list role under the
 same running inventory and publishes the ordered target request. Target
 service constructs one detached result directly from saved process and
-execution state. Self-inspection uses the same ordered transport with a
-rootless lexical override, so `process_info(self(), status)` reports `running`
-while the caller awaits its reply. List requests preserve order and duplicates
+execution state. Canonical self-inspection keeps the original retained call
+and builds its result from that same snapshot and plan preparation under the
+running owner, without a request/reply round trip or fresh reduction grant.
+The original producer's instruction postlude retains its existing self-signal
+drain obligation. Self queries add no generic external-signal fold, preserve an
+active receive candidate, and never consume or advance its unread message.
+List requests preserve order and duplicates
 and always wrap absent registered names. The default `/1` key list omits an
 absent registered name. The owning-Term callback, interpreter self/cross
 intercepts, per-key reexport, scheduler owner-side fallback, and their covered
@@ -1242,6 +1246,16 @@ remote PID distinctions, GC metadata, accumulated reductions, monitor owner
 metadata, live sequential tokens, and hibernated current-function metadata.
 Named-monitor origin evidence remains until its selected producer supports
 name targets; it is not replaced by the PID-monitor shape test.
+
+Both arities apply their item receipt after snapshot capture. The `/1`
+descriptor adds no fixed precharge; its canonical default-key list also names
+its item receipt. `/2` bills each distinct atom key once and each dictionary
+tuple occurrence independently. The direct self consumer and foreign reply
+future retain the same producer-authored scalar receipt. This follows
+OTP-29.0.5 `erl_bif_info.c::process_info_bif`, whose `BUMP_REDS` follows
+`erts_process_info`; the `reductions` item therefore excludes the query's own
+item charge. Snapshot, plan and result installation reuse the existing root
+inventory and direct process-BIF return/retirement conventions.
 
 Selected process exit resolves its trace destination from the explicit
 `VmRegistries` owned by the scheduler. Route priority remains custom module,

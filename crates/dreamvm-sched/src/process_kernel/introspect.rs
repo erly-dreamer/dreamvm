@@ -318,25 +318,7 @@ pub(crate) fn parse_taskless_selected_introspect_request(
         IntrospectItems::Debugger(_) => false,
         IntrospectItems::TraceInfo { .. } => return Err(()),
         IntrospectItems::DefaultList => {
-            for name in [
-                "registered_name",
-                "current_function",
-                "initial_call",
-                "status",
-                "message_queue_len",
-                "links",
-                "dictionary",
-                "trap_exit",
-                "error_handler",
-                "priority",
-                "group_leader",
-                "total_heap_size",
-                "heap_size",
-                "stack_size",
-                "reductions",
-                "garbage_collection",
-                "suspending",
-            ] {
+            for &name in dreamvm_bif_erlang::process::PROCESS_INFO_DEFAULT_KEYS {
                 push_static(name);
             }
             true

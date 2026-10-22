@@ -129,6 +129,7 @@ fn inspect_suspended<'call>(
     let wait = match process.select_introspection(
         target,
         dreamvm_process::SelectedIntrospectRequest::Debugger(query),
+        0,
     ) {
         Ok(wait) => wait,
         Err(()) => {

@@ -4,6 +4,50 @@ use crate::process_kernel::*;
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
+    /// Finish an admitted self query without issuing a request to its own
+    /// mailbox or granting another scheduler slot.
+    pub(crate) fn settle_running_self_process_info(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_bifs: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &dreamvm_port::PortTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        request: dreamvm_process::SelectedIntrospectRequest,
+        item_reductions: u32,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        // Self-origin signal producers retain their original instruction
+        // postlude drain. Do not turn an unrelated external signal into a
+        // query-owned fold or disturb an active selective-receive candidate.
+        let parsed = task.interp.parse_direct_process_info_request(heap_scope, &call, &request)?;
+        let current_slot_spent = task.interp.current_slot_reductions();
+        let prepared = self.prepare_running_selected_introspect_plan(
+            process_bifs,
+            task,
+            heap_scope,
+            Some(port_table),
+            current_slot_spent,
+            &ProcessStatus::Running,
+            parsed,
+            false,
+        ).map_err(|failure| match failure {
+            SelectedIntrospectTargetBuildFailure::Retry => Failure::HolderAllocation,
+            SelectedIntrospectTargetBuildFailure::Fatal => Failure::TerminalInstall,
+            SelectedIntrospectTargetBuildFailure::Contained(_) => Failure::TerminalInstall,
+        })?;
+        let (plan, pins, display) = prepared.ok_or(Failure::TerminalInstall)?;
+        debug_assert!(display.is_none());
+        let built = self.build_running_resident_stateless_term(task, heap_scope, plan, pins)?;
+        // OTP-29.0.5 erl_bif_info.c::process_info_bif builds its snapshot
+        // before BUMP_REDS, whose debit clamps at the current allowance.
+        let allowance = u32::try_from(task.interp.fcalls.max(0)).unwrap_or(u32::MAX);
+        task.interp.charge_resident_yielding_reductions(item_reductions.min(allowance));
+        task.interp.finish_direct_process_bif_return_build(call, built.built)?;
+        report_running_resident_stateless_build_retirement(built.retirement_incident, "self-process-info");
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     /// Import the front selected introspection request role into its target.
     ///
     /// The immutable source remains on the parked request until the import
@@ -158,10 +202,57 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         self.import_running_selected_introspect_source(task, heap_scope)
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
-        let mut parsed = task
+        let parsed = task
             .interp
             .parse_selected_introspect_request(heap_scope, &items)
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+        let prepared = self.prepare_running_selected_introspect_plan(
+            process_bifs,
+            task,
+            heap_scope,
+            port_table,
+            current_slot_spent,
+            &observed_status,
+            parsed,
+            matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay),
+        )?;
+        let Some((plan, pins, display_output)) = prepared else {
+            let request = self.process_mut().rare_mut().pending_introspect.remove(0);
+            let (reply, source) = request.select_debugger_context_unavailable();
+            task.interp.clear_resident_introspect_source();
+            return Ok(Some(SelectedIntrospectCompletion::new(reply, source)));
+        };
+        let (detached, retirement_incident) = build_selected_introspect_result(
+            heap_scope,
+            self.context.state.term_domain_lease(),
+            self.context.state.atom_table(),
+            plan,
+            pins,
+        )?;
+        let request = self.process_mut().rare_mut().pending_introspect.remove(0);
+        let (reply, source) = request.select_result(detached);
+        task.interp.clear_resident_introspect_source();
+        Ok(Some(
+            SelectedIntrospectCompletion::new(reply, source)
+                .with_display_output(display_output)
+                .with_retirement_incident(retirement_incident),
+        ))
+    }
+
+    /// Prepare the same target snapshot and result plan for direct self calls
+    /// and ordered foreign requests. The caller retains its original source.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prepare_running_selected_introspect_plan(
+        &mut self,
+        process_bifs: &dreamvm_bif_erlang::ProcessBifTable,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: Option<&dreamvm_port::PortTable>,
+        current_slot_spent: u64,
+        observed_status: &ProcessStatus,
+        mut parsed: dreamvm_interp::SelectedIntrospectParsedRequest,
+        display: bool,
+    ) -> Result<Option<(PreparedTermBuildPlan, Vec<RegionSetPinnedTerm>, Option<Vec<u8>>)>, SelectedIntrospectTargetBuildFailure> {
         let heap_observation =
             if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(
                 &parsed,
@@ -204,7 +295,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
         let mut process_snapshot = self.process().selected_process_info_snapshot_fields_at(
             heap_observation,
-            &observed_status,
+            observed_status,
             selected_process_info_fields(&parsed),
         );
         // OTP adds the running slice to the stored tally for process_info.
@@ -235,10 +326,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         ) {
             Ok(snapshot) => snapshot,
             Err(dreamvm_interp::ResidentStatelessBifFailure::DebuggerContextUnavailable) => {
-                let request = self.process_mut().rare_mut().pending_introspect.remove(0);
-                let (reply, source) = request.select_debugger_context_unavailable();
-                task.interp.clear_resident_introspect_source();
-                return Ok(Some(SelectedIntrospectCompletion::new(reply, source)));
+                return Ok(None);
             }
             Err(_) => return Err(SelectedIntrospectTargetBuildFailure::Fatal),
         };
@@ -256,8 +344,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         pins.extend(process_pins);
         let registered_name = self.context.state.registered_name(&process_snapshot.pid);
         let local_node = self.context.state.local_node();
-        let display_output = matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay)
-            .then(|| std::mem::take(&mut execution_snapshot.backtrace));
+        let display_output = display.then(|| std::mem::take(&mut execution_snapshot.backtrace));
         let plan = if display_output.is_some() {
             prepare_selected_process_display_plan("true")
         } else {
@@ -273,21 +360,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             )
         }
         .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
-        let (detached, retirement_incident) = build_selected_introspect_result(
-            heap_scope,
-            self.context.state.term_domain_lease(),
-            self.context.state.atom_table(),
-            plan,
-            pins,
-        )?;
-        let request = self.process_mut().rare_mut().pending_introspect.remove(0);
-        let (reply, source) = request.select_result(detached);
-        task.interp.clear_resident_introspect_source();
-        Ok(Some(
-            SelectedIntrospectCompletion::new(reply, source)
-                .with_display_output(display_output)
-                .with_retirement_incident(retirement_incident),
-        ))
+        Ok(Some((plan, pins, display_output)))
     }
 
     /// Replace a local timer-access placeholder with its exact synchronous

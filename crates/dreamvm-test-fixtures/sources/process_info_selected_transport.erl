@@ -39,7 +39,7 @@
 %% scheduler and pass its pid as ReadyTo or ReplyTo; its exit value is the first
 %% message it receives.
 -module(process_info_selected_transport).
--export([target/1, marker/3, probe/3, probe_tail/2, self_status/1,
+-export([target/1, marker/3, probe/3, probe_tail/2, self_status/1, self_query_contract/0, self_query_receive_probe/0,
          probe_with_prequeued_marker/4, killer/2,
          request_then_kill/3, kill_then_request/3, hibernated_target/1,
          hibernated_target_resume/1, suspend_then_probe/3,
@@ -97,6 +97,62 @@ self_status(ReplyTo) ->
     Envelope = {self_status_reply, self(), Singleton, Listed},
     ReplyTo ! Envelope,
     Envelope.
+
+%% A direct self query retains its current slot, and captures reductions
+%% before applying its item debit. Validation runs outside measured calls.
+self_query_contract() ->
+    put(self_query_key, {retained, [one, two, three]}),
+    self() ! self_query_first,
+    self() ! self_query_second,
+    {messages, [self_query_first, self_query_second]} =
+        erlang:process_info(self(), messages),
+    {message_queue_len, 2} = erlang:process_info(self(), message_queue_len),
+    {status, running} = self_query_tail(status),
+    {AllReceipt, AllBefore, All} = self_query_measure(fun self_query_all_tail/0),
+    {reductions, AllSnapshot} = lists:keyfind(reductions, 1, All),
+    {dictionary, Dictionary} = lists:keyfind(dictionary, 1, All),
+    {self_query_key, {retained, [one, two, three]}} =
+        lists:keyfind(self_query_key, 1, Dictionary),
+    Keys = [status, status, {dictionary, self_query_key},
+            {dictionary, self_query_key}, reductions],
+    {ListReceipt, ListBefore, Listed} = self_query_measure(
+        fun() -> self_query_tail(Keys) end),
+    [{status, running}, {status, running},
+     {{dictionary, self_query_key}, {retained, [one, two, three]}},
+     {{dictionary, self_query_key}, {retained, [one, two, three]}},
+     {reductions, ListSnapshot}] = Listed,
+    false = process_flag(sensitive, true),
+    [{messages, []}, {message_queue_len, 0}, {dictionary, []}] =
+        erlang:process_info(self(), [messages, message_queue_len, dictionary]),
+    {message_queue_len, 2} = erlang:process_info(self(), message_queue_len),
+    true = process_flag(sensitive, false),
+    Badarg = try erlang:process_info(self(), [status | invalid_tail]) of
+                 _ -> unexpected_success
+             catch error:badarg -> badarg end,
+    badarg = Badarg,
+    receive self_query_first -> ok end,
+    receive self_query_second -> ok end,
+    erase(self_query_key),
+    {self_queries, [Key || {Key, _} <- All],
+     {AllReceipt, AllSnapshot - AllBefore},
+     {ListReceipt, ListSnapshot - ListBefore}, Badarg}.
+
+self_query_receive_probe() ->
+    self() ! first,
+    self() ! second,
+    receive_self_probe:run().
+
+self_query_all_tail() ->
+    erlang:process_info(self()).
+
+self_query_tail(Keys) ->
+    erlang:process_info(self(), Keys).
+
+self_query_measure(F) ->
+    {reductions, Before} = erlang:process_info(self(), reductions),
+    Result = F(),
+    {reductions, After} = erlang:process_info(self(), reductions),
+    {After - Before, Before, Result}.
 
 probe_with_prequeued_marker(ReplyTo, Target, Items, Marker) ->
     Queued = {caller_marker, Marker},

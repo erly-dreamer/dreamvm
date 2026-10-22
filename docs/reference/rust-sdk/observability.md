@@ -31,6 +31,12 @@ These fields describe the BEAM-visible process. In particular, `memory`,
 `heap_size`, and `stack_size` cover VM-managed storage. They do not include
 memory owned by the Rust service, its async task, or its OS thread.
 
+A BEAM process inspecting itself with `process_info(self(), Items)` reads its
+current state within the current reduction budget. Both `process_info/1` and
+`process_info/2` capture the requested values before charging the query's item
+work. Repeated atom keys in a list share one item charge; repeated dictionary
+lookups each perform their own work.
+
 `reductions` includes BEAM call entry and completed body work. Dictionary
 operations add no fixed body surcharge. Their entry follows the actual call
 route: an ordinary direct light BIF pays its entry, while a heavy BIF or an

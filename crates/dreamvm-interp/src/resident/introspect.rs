@@ -160,6 +160,23 @@ pub enum SelectedIntrospectParsedKey {
     DictionaryLookup { key_pin: usize },
 }
 
+// Parsing shape only; both callers retain their existing resident source owner.
+#[derive(Clone, Copy)]
+enum SelectedIntrospectShape {
+    Debugger(dreamvm_resources::DebuggerInspection),
+    DefaultList,
+    Named(&'static str),
+    DictionaryKey,
+    OwnerRead,
+    KeyList,
+}
+
+impl SelectedIntrospectShape {
+    fn needs_source(self) -> bool {
+        matches!(self, Self::DictionaryKey | Self::OwnerRead | Self::KeyList)
+    }
+}
+
 /// Target-local parsed process-info request and its exact transient pins.
 #[doc(hidden)]
 pub struct SelectedIntrospectParsedRequest {
@@ -783,7 +800,83 @@ impl ProcessImpl {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         items: &dreamvm_resources::IntrospectItems,
     ) -> Result<SelectedIntrospectParsedRequest, ResidentStatelessBifFailure> {
-        use dreamvm_resources::IntrospectItems;
+        use dreamvm_resources::IntrospectItems as Items;
+        let shape = match items {
+            Items::Debugger(query) => SelectedIntrospectShape::Debugger(*query),
+            Items::TraceInfo { .. } => return Err(ResidentStatelessBifFailure::TerminalInstall),
+            Items::DefaultList => SelectedIntrospectShape::DefaultList,
+            Items::CurrentStacktrace => SelectedIntrospectShape::Named("current_stacktrace"),
+            Items::Dictionary => SelectedIntrospectShape::Named("dictionary"),
+            Items::StackSize => SelectedIntrospectShape::Named("stack_size"),
+            Items::CatchLevel => SelectedIntrospectShape::Named("catchlevel"),
+            Items::Label => SelectedIntrospectShape::Named("label"),
+            Items::Backtrace | Items::ProcessDisplay => SelectedIntrospectShape::Named("backtrace"),
+            Items::CurrentFunction => SelectedIntrospectShape::Named("current_function"),
+            Items::CurrentLocation => SelectedIntrospectShape::Named("current_location"),
+            Items::GcInfo => SelectedIntrospectShape::Named("garbage_collection_info"),
+            Items::DictionaryKey(_) => SelectedIntrospectShape::DictionaryKey,
+            Items::OwnerRead(_) => SelectedIntrospectShape::OwnerRead,
+            Items::KeyList(_) => SelectedIntrospectShape::KeyList,
+        };
+        if shape.needs_source() {
+            self.with_resident_introspect_source(scope, |source| {
+                Self::parse_selected_introspect_shape(shape, Some(source))
+            })?
+        } else {
+            Self::parse_selected_introspect_shape(shape, None)
+        }
+    }
+
+    /// Parse a self query directly from its original retained call arguments.
+    #[doc(hidden)]
+    pub fn parse_direct_process_info_request(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: &ResidentProcessBifCall,
+        request: &dreamvm_process::SelectedIntrospectRequest,
+    ) -> Result<SelectedIntrospectParsedRequest, ResidentStatelessBifFailure> {
+        use dreamvm_process::SelectedIntrospectRequest as Request;
+        let (shape, argument, element) = match request {
+            Request::DefaultList => (SelectedIntrospectShape::DefaultList, None, None),
+            Request::CurrentStacktrace => (SelectedIntrospectShape::Named("current_stacktrace"), None, None),
+            Request::Dictionary => (SelectedIntrospectShape::Named("dictionary"), None, None),
+            Request::StackSize => (SelectedIntrospectShape::Named("stack_size"), None, None),
+            Request::CatchLevel => (SelectedIntrospectShape::Named("catchlevel"), None, None),
+            Request::Label => (SelectedIntrospectShape::Named("label"), None, None),
+            Request::Backtrace => (SelectedIntrospectShape::Named("backtrace"), None, None),
+            Request::CurrentFunction => (SelectedIntrospectShape::Named("current_function"), None, None),
+            Request::CurrentLocation => (SelectedIntrospectShape::Named("current_location"), None, None),
+            Request::GcInfo => (SelectedIntrospectShape::Named("garbage_collection_info"), None, None),
+            Request::DictionaryKey { request_argument, tuple_element } => (
+                SelectedIntrospectShape::DictionaryKey, Some(*request_argument), Some(*tuple_element),
+            ),
+            Request::OwnerRead { request_argument } => (SelectedIntrospectShape::OwnerRead, Some(*request_argument), None),
+            Request::KeyList { request_argument } => (SelectedIntrospectShape::KeyList, Some(*request_argument), None),
+            Request::Debugger(_) | Request::TraceInfo { .. } | Request::ProcessDisplay => {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+        };
+        self.validate_direct_process_bif_call(call)?;
+        let Some(argument) = argument else {
+            return Self::parse_selected_introspect_shape(shape, None);
+        };
+        let word = self.direct_process_bif_argument_word(call, argument)?;
+        scope.with_term_ref(word, |source| {
+            if let Some(element) = element {
+                source.with_tuple_element(element, |key| {
+                    Self::parse_selected_introspect_shape(shape, Some(key))
+                }).map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?
+            } else {
+                Self::parse_selected_introspect_shape(shape, Some(source))
+            }
+        }).map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+    }
+
+    fn parse_selected_introspect_shape(
+        shape: SelectedIntrospectShape,
+        source: Option<dreamvm_term::RegionSetTermRef<'_>>,
+    ) -> Result<SelectedIntrospectParsedRequest, ResidentStatelessBifFailure> {
         use dreamvm_term::{RegionSetListItem, RegionSetListVisit};
 
         let atom = |name: &'static str| erly_symbols::Atom::known(name);
@@ -792,93 +885,37 @@ impl ProcessImpl {
         let mut push_static = |name| {
             keys.push(SelectedIntrospectParsedKey::Atom(atom(name)));
         };
-        let omit_absent_registered_name = matches!(items, IntrospectItems::DefaultList);
-        let list_form = match items {
-            IntrospectItems::Debugger(_) => false,
-            IntrospectItems::TraceInfo { .. } => {
-                return Err(ResidentStatelessBifFailure::TerminalInstall);
-            }
-            IntrospectItems::DefaultList => {
-                for name in [
-                    "registered_name",
-                    "current_function",
-                    "initial_call",
-                    "status",
-                    "message_queue_len",
-                    "links",
-                    "dictionary",
-                    "trap_exit",
-                    "error_handler",
-                    "priority",
-                    "group_leader",
-                    "total_heap_size",
-                    "heap_size",
-                    "stack_size",
-                    "reductions",
-                    "garbage_collection",
-                    "suspending",
-                ] {
+        let omit_absent_registered_name = matches!(shape, SelectedIntrospectShape::DefaultList);
+        let list_form = match shape {
+            SelectedIntrospectShape::Debugger(_) => false,
+            SelectedIntrospectShape::DefaultList => {
+                for &name in dreamvm_bif_erlang::process::PROCESS_INFO_DEFAULT_KEYS {
                     push_static(name);
                 }
                 true
             }
-            IntrospectItems::CurrentStacktrace => {
-                push_static("current_stacktrace");
+            SelectedIntrospectShape::Named(name) => {
+                push_static(name);
                 false
             }
-            IntrospectItems::Dictionary => {
-                push_static("dictionary");
-                false
-            }
-            IntrospectItems::StackSize => {
-                push_static("stack_size");
-                false
-            }
-            IntrospectItems::CatchLevel => {
-                push_static("catchlevel");
-                false
-            }
-            IntrospectItems::Label => {
-                push_static("label");
-                false
-            }
-            IntrospectItems::Backtrace | IntrospectItems::ProcessDisplay => {
-                push_static("backtrace");
-                false
-            }
-            IntrospectItems::CurrentFunction => {
-                push_static("current_function");
-                false
-            }
-            IntrospectItems::CurrentLocation => {
-                push_static("current_location");
-                false
-            }
-            IntrospectItems::GcInfo => {
-                push_static("garbage_collection_info");
-                false
-            }
-            IntrospectItems::DictionaryKey(_) => {
-                let pin = self
-                    .with_resident_introspect_source(scope, |source| source.pin())?
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            SelectedIntrospectShape::DictionaryKey => {
+                let pin = source.ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                    .pin().map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 pins.push(pin);
                 keys.push(SelectedIntrospectParsedKey::DictionaryLookup { key_pin: 0 });
                 false
             }
-            IntrospectItems::OwnerRead(_) => {
-                let name = self
-                    .with_resident_introspect_source(scope, |source| source.as_atom())?
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            SelectedIntrospectShape::OwnerRead => {
+                let name = source.ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                    .as_atom().map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let name = name.ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
                 keys.push(SelectedIntrospectParsedKey::Atom(name));
                 false
             }
-            IntrospectItems::KeyList(_) => {
+            SelectedIntrospectShape::KeyList => {
                 let mut rejected = false;
-                let visit = self
-                    .with_resident_introspect_source(scope, |source| {
-                        source.visit_list(usize::MAX, |item| {
+                let visit = source.ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                    .visit_list(usize::MAX, |item| {
                             let RegionSetListItem::Element(item) = item else {
                                 rejected = true;
                                 return false;
@@ -922,10 +959,7 @@ impl ProcessImpl {
                                     false
                                 }
                             }
-                        })
-                    })
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    }).map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
                     return Err(ResidentStatelessBifFailure::TerminalInstall);
                 }
@@ -937,8 +971,8 @@ impl ProcessImpl {
             pins,
             list_form,
             omit_absent_registered_name,
-            debugger: match items {
-                IntrospectItems::Debugger(query) => Some(*query),
+            debugger: match shape {
+                SelectedIntrospectShape::Debugger(query) => Some(query),
                 _ => None,
             },
         })

@@ -994,6 +994,8 @@ pub enum SelectedProcessBifEffect {
         observe_self_as_running: bool,
         /// Closed lexical recipe detached only after terminal validation.
         request: SelectedIntrospectRequest,
+        /// Completed item receipt applied after capturing the target snapshot.
+        item_reductions: u32,
         /// One-shot reply authority retained until caller-ingress completion.
         ack: dreamvm_resources::ResidentIntrospectReplyAck,
     },
@@ -2385,6 +2387,7 @@ impl<'resident> ProcessBifContext<'resident> {
         &mut self,
         target: Pid,
         request: SelectedIntrospectRequest,
+        item_reductions: u32,
     ) -> Result<dreamvm_resources::ResidentIntrospectReplyWait, ()> {
         let Some(requester) = self.residents.current_pid().cloned() else {
             return Err(());
@@ -2405,6 +2408,7 @@ impl<'resident> ProcessBifContext<'resident> {
             requester,
             observe_self_as_running,
             request,
+            item_reductions,
             ack,
         });
         Ok(wait)

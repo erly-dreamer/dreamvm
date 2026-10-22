@@ -1747,6 +1747,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
+            (
+                ResidentStatelessBifInvocation::Trap(future),
+                Some(dreamvm_process::SelectedProcessBifEffect::Introspection {
+                    target,
+                    requester,
+                    observe_self_as_running: true,
+                    request,
+                    item_reductions,
+                    ack,
+                }),
+            ) if target == self.process().pid
+                && requester == target
+                && process_table.entry_view(call.bif().slot()).is_some_and(|entry| {
+                    entry.native_impl == "dreamvm-bif-erlang"
+                        && entry.module == "erlang"
+                        && entry.function == "process_info"
+                        && matches!(entry.arity, 1 | 2)
+                }) => {
+                // No request or reply has been published. These rootless
+                // channel ends hold no user result or detached source.
+                drop(future);
+                drop(ack);
+                return self.settle_running_self_process_info(
+                    task, heap_scope, process_table, port_table, call, request, item_reductions,
+                );
+            }
             (invocation, Some(dreamvm_process::SelectedProcessBifEffect::Apply(mut request))) => {
                 let marker_matches = matches!(invocation,
                     ResidentStatelessBifInvocation::Synchronous {
@@ -3377,6 +3403,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 requester,
                 observe_self_as_running,
                 request,
+                item_reductions: _,
                 ack,
             } => {
                 let request_route = self
