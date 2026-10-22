@@ -14274,8 +14274,9 @@ enum SocketMessageObject<'source> {
     Persistent(SocketPersistentObject<'source>),
 }
 
-/// A lexical, borrow-only graph join for the socket message grammar. Unlike
-/// the yielding semantic workspace, it never constructs a forest or root set.
+/// A lexical, borrow-only graph join for complete resident and persistent
+/// reads, including socket message grammar and exact hashing. Unlike the
+/// yielding semantic workspace, it never constructs a forest or root set.
 struct SocketMessageSource<'source> {
     live: LiveRegionSemanticSource<'source>,
 }

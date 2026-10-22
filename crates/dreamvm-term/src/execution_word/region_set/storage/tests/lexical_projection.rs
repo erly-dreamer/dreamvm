@@ -316,6 +316,73 @@ fn live_semantic_source_preserves_numeric_relations_and_hamt_hash_parity() {
 }
 
 #[test]
+fn synchronous_hash_joins_hybrid_fields_at_root_and_below_flat_map() {
+    let domain = Domain::new();
+    let detached = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![
+                (persistent_small(1), persistent_small(10)),
+                (persistent_small(8), persistent_small(80)),
+            ],
+        )
+        .unwrap(),
+    );
+    let nested = |map| {
+        Some(ResidentDescriptorInput::FlatMap(
+            ResidentFlatMapDescriptor::new(
+                1,
+                FlatMapPhysicalOrder::CanonicalAtBuild,
+                vec![ExecutionWord::small(0).unwrap(), external_word(map)].into_boxed_slice(),
+            )
+            .unwrap(),
+        ))
+    };
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(ResidentDescriptorInput::MapOrigin(
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::small(8).unwrap(),
+                        ExecutionWord::small(80).unwrap(),
+                    ]),
+                )),
+                nested(2),
+                nested(3),
+            ]
+            .into_boxed_slice(),
+            hamt_descriptors: vec![
+                hybrid_hamt_descriptor_for_origin(&domain, 1, 1),
+                hamt_descriptor_for_store(&detached, 2),
+            ]
+            .into_boxed_slice(),
+            descriptor_capacity: 5,
+        },
+    )
+    .unwrap();
+    for (hybrid, detached) in [(2, 3), (4, 5)] {
+        owner
+            .with_owner_term_ref_pair(
+                external_word(hybrid),
+                external_word(detached),
+                |left, right| {
+                    assert!(left.exact_equal(&right).unwrap());
+                    assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
+                    assert_eq!(
+                        left.exact_hash_with_limit(0),
+                        Err(RegionSetTermProjectionRejection::Allocation)
+                    );
+                },
+            )
+            .unwrap();
+    }
+    owner.close();
+}
+
+#[test]
 fn select_val_scalar_exact_comparison_is_allocation_free_and_otp_exact() {
     let domain = Domain::new();
     let owner = RegionSetOwner::build(

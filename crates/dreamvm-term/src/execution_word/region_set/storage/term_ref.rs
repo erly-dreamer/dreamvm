@@ -3840,7 +3840,11 @@ impl<'owner> RegionSetTermRef<'owner> {
         configured_known_payload_bytes: usize,
     ) -> Result<u64, RegionSetTermProjectionRejection> {
         let operation = PreparedSemanticOperation::try_prepare_with_limit(
-            |_budget| self.semantic_source(),
+            |_budget| {
+                Ok(SocketMessageSource {
+                    live: self.semantic_source()?,
+                })
+            },
             configured_known_payload_bytes,
         )
         .map_err(map_live_semantic_rejection)?;

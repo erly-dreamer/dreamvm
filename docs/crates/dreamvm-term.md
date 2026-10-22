@@ -392,6 +392,14 @@ forbidden. The parent storage kernel retains typed descriptors, checked owner
 admission, match-context installation and the shared preparation values. Existing
 public reexports and evidence modules keep their paths.
 
+Synchronous exact hashing uses the existing borrowed resident/persistent
+semantic graph join also used by exact equality. It reads every Hybrid map's
+Store base and resident overlay, including maps nested in retained keys.
+Imported compound keys therefore obey the same hash law as resident and
+immutable values. The original workspace budget, mixer, error mapping and
+lexical owner lifetime remain unchanged; no graph copy or rooted schedule is
+constructed for this synchronous read.
+
 The storage kernel and its flat children under
 `execution_word/region_set/storage/` forbid unsafe code. `storage.rs` retains
 shared data definitions, installation and relocation, and session custody:
