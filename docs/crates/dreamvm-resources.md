@@ -34,6 +34,10 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 `dreamvm-resources` is the sans-I/O home for native resource lifecycles and
 small pieces of VM-owned coordination state that several higher layers share.
 It contains no scheduler, socket implementation, process heap, or direct I/O.
+Source-free native message recipes share one tuple construction policy for
+direct destination builds and the existing deferred receiver's single-message
+result tuple. Socket registry notices retain that original recipe after
+canonical Arrival admission; caller-free cleanup retains the native inbox.
 Canonical message, reason, inet-control, and process-group carriers are
 ordinary source paths. There is no term-storage composition selector.
 Native trap admission captures the current allocation accounting context. Each

@@ -607,9 +607,36 @@ exact result under the resumed destination. Generic ready results use the
 shared `resume::return_build` adapter, and abandoned I/O returns
 `{error,closed}` through the fixed-arity `resume::return_tuple` adapter. The
 blocking-worker `system_limit` exception remains a dedicated semantic recipe.
-Modern socket registry transitions
-and select or abort notifications carry typed reference and atom recipes
-through the native inbox. Cancellation uses the recipe publication identity,
+Modern socket registry transitions from selected callbacks prepare their
+source-free reference recipe and exact registered-name destination before
+mutating the descriptor. Publication follows that mutation through the
+canonical Arrival transaction before the callback returns, preserving the
+caller's ordering with later ordinary sends on the same or another scheduler.
+The receiver builds the original notification under its complete resident
+roots; encoding fences use the existing deferred-message placeholder. Missing
+or closed registry recipients consume the same prepared no-delivery outcome.
+Successful open, accept, peeloff, close, registry enabling and transfer to a
+dead controller retain their rootless callback result across destination retry,
+without replaying the resource mutation. Close and dead-controller transfer
+claim the existing closing flag while holding the descriptor state lock; that
+same lock gates cleanup's claim and excludes later enabling. The original
+registry option remains unchanged in both a live closing descriptor and its
+closed identity snapshot, matching OTP's post-close `use_registry` getter.
+Only the caller or cleanup owner that wins the closing claim emits the delete.
+The selected caller publishes its saved delete even if owner-exit wins
+physical slot removal. A socket outside the registry prepares no registry delivery. Accept and
+SCTP peeloff mint their private child identity and preadmit the optional Add
+before the syscall can consume a connection or detach an association. The
+existing descriptor state lock keeps inherited registry selection coherent
+with concurrent enabling and close. Would-block and host-error returns retire
+the unused preparation without publication. Descriptor adoption also prepares
+the optional Add before changing a caller-owned nonduplicated descriptor to
+nonblocking mode. Pure integer-range validation keeps its original argument
+and ordinary build path.
+Cleanup without a caller retains the per-VM native inbox with no selected
+calling-process ordering contract. Direct off-slot unit
+consumers retain that same inbox path. Select and abort notifications continue
+to carry typed reference and atom recipes through the native inbox. Cancellation uses the recipe publication identity,
 preserving the exact queued notification and FIFO promotion order. Classic
 `prim_inet:async_accept/2` carries only listener and accepted resource
 identities, a reference scalar, or an error atom. The scheduler builds every

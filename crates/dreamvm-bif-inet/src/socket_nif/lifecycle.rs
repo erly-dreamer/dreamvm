@@ -15,14 +15,11 @@ use super::*;
 /// (no `socket_stop` callback wait).
 ///
 /// OTP: `prim_socket.erl` `close/1` -> `nif_close/1`.
-pub(super) fn retire_socket_slot(registry: &PrimSocketRegistry, key: Option<RefKey>) -> bool {
-    let mut notified = false;
-    if let Some(key) = key
-        && let Some(slot) = registry.remove(&key)
-    {
-        // OTP retains CLOSING when finalize_close adds CLOSED. Keep that
-        // phase on this descriptor before cancelling its pending operations.
-        slot.closing.store(true, Ordering::Release);
+pub(super) fn retire_socket_slot(registry: &PrimSocketRegistry, key: RefKey) {
+    if let Some(slot) = registry.remove(&key) {
+        // The selected caller already owns the registry transition under the
+        // descriptor lock. Cleanup cannot create a second notification.
+        assert!(slot.closing.load(Ordering::Acquire));
         stop_all_select(&slot.pending_accept, &slot.registry.socket_ref, true);
         reset_operation_queue(&slot.accept_queue);
         stop_all_select(&slot.pending_connect, &slot.registry.socket_ref, true);
@@ -37,16 +34,7 @@ pub(super) fn retire_socket_slot(registry: &PrimSocketRegistry, key: Option<RefK
             .expect("active sendfile poisoned")
             .take();
         close_slot_state(&slot);
-        if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
-            notify_socket_registry(
-                &slot.registry.registry_inbox,
-                "del",
-                &slot.registry.socket_ref,
-            );
-            notified = true;
-        }
     }
-    notified
 }
 
 /// OTP's private shutdown leaf applies a directional half-close to the live
@@ -339,6 +327,14 @@ pub fn bif_ps_nif_open_4_selected<'call>(
         owner,
         SockState::Raw(socket),
     ));
+    let notification = if use_registry {
+        match prepare_socket_registry_notification(call, &inbox, true, &reference) {
+            Ok(notification) => Some(notification),
+            Err(exception) => return selected_socket_raise(call, exception),
+        }
+    } else {
+        None
+    };
     let returned = reference.clone();
     let outcome = match call.return_built(args, &[], move |builder| {
         let ok = builder.atom(Atom::known("ok"))?;
@@ -353,8 +349,8 @@ pub fn bif_ps_nif_open_4_selected<'call>(
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
         registry.insert(words, slot);
-        if use_registry {
-            notify_socket_registry(&inbox, "add", &reference);
+        if let Some(notification) = notification {
+            notification.commit(call);
         }
     }
     outcome
@@ -461,6 +457,22 @@ pub fn bif_ps_nif_open_2_selected<'call>(
     let listening = socket_descriptor::integer_option(fd, libc::SO_ACCEPTCONN)
         .ok()
         .is_some_and(|value| value != 0);
+    let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+    let reference = registry
+        .identity_domain
+        .mint_ref(words)
+        .expect("socket reference words satisfy OTP bounds");
+    let owner = async_bif::owning_pid_attribution()
+        .filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
+    let inbox = native_message_inbox::current_or_fallback();
+    let notification = if use_registry {
+        match prepare_socket_registry_notification(call, &inbox, true, &reference) {
+            Ok(notification) => Some(notification),
+            Err(exception) => return selected_socket_raise(call, exception),
+        }
+    } else {
+        None
+    };
     let state = if duplicate {
         let descriptor = match socket_descriptor::duplicate(fd) {
             Ok(descriptor) => descriptor,
@@ -487,14 +499,6 @@ pub fn bif_ps_nif_open_2_selected<'call>(
             listening,
         }
     };
-    let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-    let reference = registry
-        .identity_domain
-        .mint_ref(words)
-        .expect("socket reference words satisfy OTP bounds");
-    let owner = async_bif::owning_pid_attribution()
-        .filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
-    let inbox = native_message_inbox::current_or_fallback();
     let mut slot = Slot::new(
         SocketRegistryEntry::new(reference.clone(), Arc::clone(&inbox), use_registry),
         domain,
@@ -525,8 +529,8 @@ pub fn bif_ps_nif_open_2_selected<'call>(
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
         registry.insert(words, Arc::new(slot));
-        if use_registry {
-            notify_socket_registry(&inbox, "add", &reference);
+        if let Some(notification) = notification {
+            notification.commit(call);
         }
     }
     outcome
@@ -574,6 +578,34 @@ pub fn bif_ps_nif_close_1_selected<'call>(
         Ok(key) => key,
         Err(exception) => return selected_socket_raise(call, exception),
     };
+    let Some(slot) = registry.get(&key) else {
+        return call
+            .return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            });
+    };
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if slot.closing.load(Ordering::Acquire) {
+        return call
+            .return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            });
+    }
+    let notification = if slot.registry.use_registry.load(Ordering::Acquire) {
+        match prepare_socket_registry_notification(
+            call,
+            &slot.registry.registry_inbox,
+            false,
+            &slot.registry.socket_ref,
+        ) {
+            Ok(notification) => Some(notification),
+            Err(exception) => return selected_socket_raise(call, exception),
+        }
+    } else {
+        None
+    };
     let outcome = match call.return_atom(args, Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(failure) => {
@@ -581,7 +613,19 @@ pub fn bif_ps_nif_close_1_selected<'call>(
         }
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-        retire_socket_slot(&registry, Some(key));
+        // This state lock also gates registry enabling and cleanup's close
+        // claim. Keep the semantic option unchanged, including for live
+        // closing observations and the later closed identity snapshot.
+        slot.closing.store(true, Ordering::Release);
+        assert_eq!(
+            slot.registry.use_registry.load(Ordering::Acquire),
+            notification.is_some()
+        );
+        drop(state);
+        retire_socket_slot(&registry, key);
+        if let Some(notification) = notification {
+            notification.commit(call);
+        }
     }
     outcome
 }
@@ -914,6 +958,31 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
         None
     };
 
+    let accept_state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*accept_state, SockState::Closed) || slot.closing.load(Ordering::Acquire) {
+        drop(accept_state);
+        complete_operation(&slot.accept_queue, &slot.pending_accept, owner.as_ref());
+        return selected_open_result(call, args, "error", "closed");
+    }
+    let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+    let reference = registry
+        .identity_domain
+        .mint_ref(words)
+        .expect("socket reference words satisfy OTP bounds");
+    let use_registry = slot.registry.use_registry.load(Ordering::Acquire);
+    let inbox = Arc::clone(&slot.registry.registry_inbox);
+    let notification = if use_registry {
+        match prepare_socket_registry_notification(call, &inbox, true, &reference) {
+            Ok(notification) => Some(notification),
+            Err(exception) => {
+                drop(accept_state);
+                complete_operation(&slot.accept_queue, &slot.pending_accept, owner.as_ref());
+                return selected_socket_raise(call, exception);
+            }
+        }
+    } else {
+        None
+    };
     slot.counters
         .lock()
         .expect("socket counters poisoned")
@@ -939,19 +1008,13 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
             }
         }
     };
+    drop(accept_state);
     match attempt {
         AcceptNow::Ready(stream) => {
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
                 .acc_success += 1;
-            let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-            let reference = registry
-                .identity_domain
-                .mint_ref(words)
-                .expect("socket reference words satisfy OTP bounds");
-            let use_registry = slot.registry.use_registry.load(Ordering::Acquire);
-            let inbox = Arc::clone(&slot.registry.registry_inbox);
             let accepted_owner = owner
                 .as_ref()
                 .filter(|pid| pid.local_parts(&registry.identity_domain).is_some())
@@ -1006,8 +1069,8 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
             };
             if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
                 registry.insert(words, accepted);
-                if use_registry {
-                    notify_socket_registry(&inbox, "add", &reference);
+                if let Some(notification) = notification {
+                    notification.commit(call);
                 }
             }
             complete_operation(&slot.accept_queue, &slot.pending_accept, owner.as_ref());
@@ -1977,20 +2040,36 @@ pub(super) fn selected_peeloff<'call>(
         return selected_open_result(call, args, "error", "closed");
     };
     let state = slot.state.lock().expect("slot lock");
-    if matches!(&*state, SockState::Closed) {
+    if matches!(&*state, SockState::Closed) || slot.closing.load(Ordering::Acquire) {
         return selected_open_result(call, args, "error", "closed");
     }
-    drop(state);
+    let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+    let reference = registry
+        .identity_domain
+        .mint_ref(words)
+        .expect("socket reference words satisfy OTP bounds");
+    let use_registry = slot.registry.use_registry.load(Ordering::Acquire);
+    let inbox = Arc::clone(&slot.registry.registry_inbox);
+    let notification = if use_registry {
+        match prepare_socket_registry_notification(call, &inbox, true, &reference) {
+            Ok(notification) => Some(notification),
+            Err(exception) => return selected_socket_raise(call, exception),
+        }
+    } else {
+        None
+    };
 
     let mut buf = [0u8; 8];
     buf[0..4].copy_from_slice(&assoc_id.to_ne_bytes());
     buf[4..8].copy_from_slice(&0_i32.to_ne_bytes());
-    match crate::raw_sockopt::raw_getsockopt_into_ordinal(
+    let attempt = crate::raw_sockopt::raw_getsockopt_into_ordinal(
         slot.primary_fd,
         libc::IPPROTO_SCTP,
         102,
         &mut buf,
-    ) {
+    );
+    drop(state);
+    match attempt {
         Err(error) => selected_open_result(call, args, "error", io_reason(&error)),
         Ok(_) => {
             let new_fd = i32::from_ne_bytes(buf[4..8].try_into().unwrap());
@@ -2011,13 +2090,6 @@ pub(super) fn selected_peeloff<'call>(
                 }
             };
             let stream = ModernStream::Tcp(stream);
-            let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-            let reference = registry
-                .identity_domain
-                .mint_ref(words)
-                .expect("socket reference words satisfy OTP bounds");
-            let use_registry = slot.registry.use_registry.load(Ordering::Acquire);
-            let inbox = Arc::clone(&slot.registry.registry_inbox);
             let owner = async_bif::owning_pid_attribution()
                 .filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
             let inherited = {
@@ -2065,8 +2137,8 @@ pub(super) fn selected_peeloff<'call>(
             };
             if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
                 registry.insert(words, peeled);
-                if use_registry {
-                    notify_socket_registry(&inbox, "add", &reference);
+                if let Some(notification) = notification {
+                    notification.commit(call);
                 }
             }
             outcome

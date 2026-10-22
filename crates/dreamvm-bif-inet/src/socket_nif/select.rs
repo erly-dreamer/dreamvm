@@ -387,6 +387,15 @@ pub(super) fn stop_queue_on_controller_exit(
 /// exit. This also serves a transfer to a PID observed dead while the
 /// registry lock is held. The caller retains the closed identity first.
 pub(super) fn close_slot_after_controller_exit(slot: &Slot) {
+    let notify_registry = {
+        // A selected close or dead-controller transfer claims this same flag
+        // under the descriptor lock before releasing its prepared Del. The
+        // cleanup winner alone emits a caller-free notice. The option itself
+        // remains observable after close (OTP esock_getopt_otp_use_registry).
+        let _state = slot.state.lock().expect("socket slot poisoned");
+        !slot.closing.swap(true, Ordering::AcqRel)
+            && slot.registry.use_registry.load(Ordering::Acquire)
+    };
     stop_queue_on_controller_exit(
         &slot.accept_queue,
         &slot.pending_accept,
@@ -410,7 +419,7 @@ pub(super) fn close_slot_after_controller_exit(slot: &Slot) {
         .expect("active sendfile poisoned")
         .take();
     close_slot_state(slot);
-    if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
+    if notify_registry {
         notify_socket_registry(
             &slot.registry.registry_inbox,
             "del",

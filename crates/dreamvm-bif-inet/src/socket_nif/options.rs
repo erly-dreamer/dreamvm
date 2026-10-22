@@ -195,7 +195,7 @@ pub(super) fn selected_set_controller<'call>(
         return selected_open_result(call, args, "error", "closed");
     }
     let state = slot.state.lock().expect("socket slot poisoned");
-    if matches!(&*state, SockState::Closed) {
+    if matches!(&*state, SockState::Closed) || slot.closing.load(Ordering::Acquire) {
         return selected_open_result(call, args, "error", "closed");
     }
     let mut owner = slot.owner.lock().expect("socket owner poisoned");
@@ -211,13 +211,37 @@ pub(super) fn selected_set_controller<'call>(
     // A dead-before-transfer target closes here; a death after this read
     // waits for this lock and closes the newly published controller instead.
     let target_alive = process_liveness(&target);
+    let notification = if !target_alive && slot.registry.use_registry.load(Ordering::Acquire) {
+        match prepare_socket_registry_notification(
+            call,
+            &slot.registry.registry_inbox,
+            false,
+            &slot.registry.socket_ref,
+        ) {
+            Ok(notification) => Some(notification),
+            Err(exception) => return selected_socket_raise(call, exception),
+        }
+    } else {
+        None
+    };
     let outcome = call
         .return_atom(args, Atom::known("ok"))
         .unwrap_or_else(|failure| {
             selected_socket_raise(call, selected_socket_install_failure(failure))
         });
-    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) && target_alive {
-        *owner = Some(target);
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        if target_alive {
+            *owner = Some(target);
+        } else {
+            // The existing closing flag owns the one-shot notification.
+            // Preserve the semantic registry option for closing observations
+            // and the closed snapshot, as OTP does after descriptor close.
+            slot.closing.store(true, Ordering::Release);
+            assert_eq!(
+                slot.registry.use_registry.load(Ordering::Acquire),
+                notification.is_some()
+            );
+        }
     }
     drop(owner);
     drop(state);
@@ -238,6 +262,9 @@ pub(super) fn selected_set_controller<'call>(
     drop(slots);
     if let Some(dead_slot) = dead_slot {
         close_slot_after_controller_exit(&dead_slot);
+        if let Some(notification) = notification {
+            notification.commit(call);
+        }
     }
     outcome
 }

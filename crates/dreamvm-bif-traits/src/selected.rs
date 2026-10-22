@@ -2008,6 +2008,28 @@ pub enum NativeCallRetirementIncidentRejection {
     AlreadyRetained(Box<dyn core::any::Any + Send>),
 }
 
+/// Loan-free preparation and publication of one socket registry notification.
+/// Preparation reserves the original destination before socket mutation. Commit
+/// admits the prepared message into Arrival before the caller can resume.
+#[doc(hidden)]
+pub trait NativeSocketRegistrySender {
+    /// Prepare one add (`true`) or delete (`false`) notification.
+    ///
+    /// # Errors
+    /// Refusal leaves the socket unchanged and publishes no notification.
+    fn prepare(
+        &mut self,
+        add: bool,
+        socket: dreamvm_term::Ref,
+    ) -> Result<(), NativeCallBackendRejection>;
+    /// Publish the original allocation-complete notification exactly once.
+    ///
+    /// # Errors
+    /// Returns an exact publication incident for the original call's existing
+    /// postlease containment seat, without replacing its staged result.
+    fn commit(&mut self) -> std::thread::Result<()>;
+}
+
 /// Erased implementation seam for unpublished return and exception terminals.
 ///
 /// Implementations stage into owner-minted private holders. Publication occurs
@@ -2016,6 +2038,12 @@ pub enum NativeCallRetirementIncidentRejection {
 /// caller can install the mapped exception as the only terminal.
 #[doc(hidden)]
 pub trait NativeCallBackend {
+    /// The original scheduler's loan-free socket registry producer.
+    #[doc(hidden)]
+    fn socket_registry_sender(&mut self) -> Option<&mut dyn NativeSocketRegistrySender> {
+        None
+    }
+
     /// Admit one exact trace-session row into this call's original cleanup seat.
     ///
     /// # Errors
@@ -2168,6 +2196,12 @@ pub struct NativeCall<'call> {
 }
 
 impl<'call> NativeCall<'call> {
+    /// Borrow the current scheduler's source-free socket registry producer.
+    #[doc(hidden)]
+    pub fn socket_registry_sender(&mut self) -> Option<&mut dyn NativeSocketRegistrySender> {
+        self.backend.socket_registry_sender()
+    }
+
     /// Join one private terminal backend to the same brand as [`BifArgs`].
     #[doc(hidden)]
     #[must_use]

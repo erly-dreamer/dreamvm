@@ -177,7 +177,8 @@ use registry::{
     OTP_SEND_CTRL_BUFFER_SIZE_DEFAULT, OperationQueue, RefKey, SelectNotification,
     SelectQueuedMessage, SelectRegistration, SelectRegistrationState, Slot, SockDomain, SockState,
     SockType, SocketOrigin, SocketRegistryEntry, StreamState, current_prim_socket_registry,
-    notify_socket_registry, select_abort_reason, select_closed,
+    notify_socket_registry, prepare_socket_registry_notification, select_abort_reason,
+    select_closed,
 };
 pub use registry::{
     PrimSocketRegistry, clear_current_prim_socket_registry, set_current_prim_socket_registry,

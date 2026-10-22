@@ -1403,6 +1403,53 @@ impl PrevalidatedResidentInboxPublication {
         };
         let mut fragment_words = 0usize;
         let retirement_incident = match source {
+            ResidentStagedMessageSource::NativeRecipe(recipe) => {
+                let source = ResidentStagedMessageSource::NativeRecipe(recipe.clone());
+                let prepared_plan = match recipe.prepare_plan() {
+                    Ok(plan) => plan,
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                        return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                            failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                            message: restore_prevalidated_message(
+                                credit, source, token, priority, from,
+                            ),
+                        });
+                    }
+                    Err(_) => {
+                        return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+                    }
+                };
+                let mut roots = Some(Vec::new());
+                let mut plan = Some(prepared_plan);
+                let installer = match heap.prepare_guarded_owned_term_term_build(
+                    lease, &mut roots, &mut plan,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()), admit,
+                ) {
+                    Ok(installer) => installer,
+                    Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(failure)) => {
+                        return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                            failure: ResidentInboxPublicationRetry::Inventory(failure),
+                            message: restore_prevalidated_message(credit, source, token, priority, from),
+                        });
+                    }
+                    Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
+                        | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
+                        return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                            failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
+                                ResidentInboxPublicationRetry::EncodeFenced
+                            } else { ResidentInboxPublicationRetry::RootScratchAllocation },
+                            message: restore_prevalidated_message(credit, source, token, priority, from),
+                        });
+                    }
+                    Err(_) => return Err(ResidentInboxPublicationInstallFailure::MessagePreparation),
+                };
+                let commit = installer
+                    .install()
+                    .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                built.publish_into(&mut payload);
+                retirement_incident
+            }
             ResidentStagedMessageSource::SameOwner(_) => {
                 if !matches!(token, ResidentInboxMsgToken::Nil)
                     || heap.with_term_ref(payload, |_| ()).is_err()

@@ -5707,6 +5707,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                 table,
                 Some(prepared_atom),
                 Some(prepared_scope),
+                None,
             )
         }
         .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;

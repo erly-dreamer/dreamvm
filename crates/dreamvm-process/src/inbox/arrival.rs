@@ -2178,7 +2178,11 @@ impl GuardedResidentStagedFront<'_> {
         let Some(StagedEntry::ResidentMessage(message)) = self.entry.as_ref() else {
             return None;
         };
-        matches!(message.source, ResidentStagedMessageSource::Owned(_)).then_some((
+        matches!(
+            message.source,
+            ResidentStagedMessageSource::Owned(_) | ResidentStagedMessageSource::NativeRecipe(_)
+        )
+        .then_some((
             message.priority,
             matches!(message.token, ResidentStagedSeqTrace::Live(_)),
         ))

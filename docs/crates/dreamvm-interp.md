@@ -343,6 +343,13 @@ the canonical small integer range. It reads the source before writing an
 aliased destination. Larger positions and activated operands retain the
 canonical selected build path; no context cursor is mutated.
 
+Selected socket open, accept, peeloff, close and registry-option callbacks
+retain their rootless successful result under the original once-only terminal.
+Their source-free registry sender is lent only by the scheduler-owned callback
+path, so inline context dispatch declines those rows. Pure integer-range
+validation retains its argument-based result under the ordinary build path;
+no descriptor mutation precedes that result.
+
 A source-selected non-tail counters add can invoke its original stateless
 body against a pre-admitted fixed atom and X0 destination. The body retains
 canonical argument/resource validation, cost evaluation and atomic update.

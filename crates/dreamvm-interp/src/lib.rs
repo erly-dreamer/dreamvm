@@ -19617,6 +19617,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 self.bif_table,
                 Some(atom.clone()),
                 prepared_scope,
+                None,
             )
         })?;
         if let Some(incident) = retirement_incident {

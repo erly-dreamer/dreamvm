@@ -366,6 +366,25 @@ impl OwnedMessageBuildRecipe {
     /// Materialize this host DTO as one destination-scoped semantic plan.
     #[doc(hidden)]
     pub fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        self.prepare_message_plan(false)
+    }
+
+    /// Build a source-free native message as the existing deferred receiver's
+    /// one-message result tuple. This shares the direct publication recipe.
+    ///
+    /// # Errors
+    /// Refuses plan storage or a recipe requiring an owned input role.
+    #[doc(hidden)]
+    pub fn prepare_deferred_message_plan(
+        self,
+    ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        self.prepare_message_plan(true)
+    }
+
+    fn prepare_message_plan(
+        self,
+        deferred: bool,
+    ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
         PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -427,6 +446,11 @@ impl OwnedMessageBuildRecipe {
                 Self::PrimTtySelect { .. } => {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
+            };
+            let result = if deferred {
+                builder.tuple(&[result])?
+            } else {
+                result
             };
             builder.select_result(result)
         })

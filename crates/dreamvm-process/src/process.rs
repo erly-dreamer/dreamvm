@@ -4186,6 +4186,7 @@ impl DeferredMessageEntry {
 enum DeferredMessageRecipe {
     Signal(ResidentSignalFoldSnapshot),
     Message,
+    NativeRecipe(dreamvm_resources::OwnedMessageBuildRecipe),
 }
 
 struct DeferredSignalMessageBuilder {
@@ -4229,6 +4230,14 @@ impl dreamvm_error::DeferredMessageBuilder for DeferredSignalMessageBuilder {
                 .map(|plan| ResidentSignalFoldMessagePlan { plan, root_count })
                 .map_err(|_| ())
             }
+            DeferredMessageRecipe::NativeRecipe(recipe) => recipe
+                .clone()
+                .prepare_deferred_message_plan()
+                .map(|plan| ResidentSignalFoldMessagePlan {
+                    plan,
+                    root_count: 0,
+                })
+                .map_err(|_| ()),
             DeferredMessageRecipe::Signal(snapshot) => snapshot
                 .clone()
                 .prepare_message_plan_with_label(output_label),
@@ -7580,7 +7589,11 @@ impl Process {
         let Ok(publication) = self.inbox.prepare_deferred_owned_arrival(id, priority) else {
             return Err(front);
         };
-        let (roles, purpose, from) = front.take_owned_message().into_deferred_message_parts();
+        let (roles, purpose, from, registry) =
+            front.take_owned_message().into_deferred_message_parts();
+        if let Some(recipe) = registry {
+            builder.recipe = DeferredMessageRecipe::NativeRecipe(recipe);
+        }
         let DeferredSignalMessageRoots::Owned {
             roles: destination, ..
         } = &mut builder.roots

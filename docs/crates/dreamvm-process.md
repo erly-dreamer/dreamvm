@@ -1401,6 +1401,17 @@ complete root inventories; fiber and Rust-host holders consume the same
 rootless identity terminal and park at a rooted front. The claim nominates one
 exact resident `Action` rather than publishing a second wake authority.
 
+Selected socket registry notices enter that same Arrival FIFO as source-free
+native recipes. The original native message recipe supplies both ordinary
+receiver builds and the one-message tuple used by the existing deferred
+placeholder. The recipe carries no resident word, preserves the sender PID
+and receiver sequential-trace policy, and remains at its original position
+through root, storage or receive-trace refusal. The native callback reserves
+its exact delivery before descriptor mutation and commits before returning.
+Routes-disabled publication also reserves its original local Action and claim
+backing before mutation. Accepted Arrival ownership survives caller exit;
+receiver exit retains ordinary no-delivery semantics.
+
 A still-private selected Fiber Eval child has a narrower construction proof.
 `SelectedFiberEvalFreshRootAuthority` is minted only while the reserved process
 is `Created` and its complete process root census is empty. Its HRTB terminal

@@ -438,7 +438,7 @@ fn set_registry<'call>(
     slot: &Slot,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let state = slot.state.lock().expect("socket slot poisoned");
-    if matches!(&*state, SockState::Closed) {
+    if matches!(&*state, SockState::Closed) || slot.closing.load(Ordering::Acquire) {
         return selected_open_result(call, args, "error", "closed");
     }
     match selected_socket_atom_arg(args, 3) {
@@ -446,6 +446,19 @@ fn set_registry<'call>(
         Ok(_) => return selected_open_result(call, args, "invalid", "value"),
         Err(exception) => return selected_socket_raise(call, exception),
     }
+    let notification = if !slot.registry.use_registry.load(Ordering::Acquire) {
+        match prepare_socket_registry_notification(
+            call,
+            &slot.registry.registry_inbox,
+            true,
+            &slot.registry.socket_ref,
+        ) {
+            Ok(notification) => Some(notification),
+            Err(exception) => return selected_socket_raise(call, exception),
+        }
+    } else {
+        None
+    };
     let outcome = call
         .return_atom(args, Atom::known("ok"))
         .unwrap_or_else(|failure| {
@@ -454,11 +467,9 @@ fn set_registry<'call>(
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_))
         && !slot.registry.use_registry.swap(true, Ordering::AcqRel)
     {
-        notify_socket_registry(
-            &slot.registry.registry_inbox,
-            "add",
-            &slot.registry.socket_ref,
-        );
+        notification
+            .expect("the descriptor lock protects registry enabling")
+            .commit(call);
     }
     drop(state);
     outcome

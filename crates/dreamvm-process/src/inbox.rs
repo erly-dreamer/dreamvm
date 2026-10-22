@@ -790,6 +790,7 @@ pub struct ResidentStagedMessage {
 enum ResidentStagedMessageSource {
     Owned(Vec<dreamvm_term::OwnedTerm>),
     SameOwner(SameOwnerInboxArrival),
+    NativeRecipe(dreamvm_resources::OwnedMessageBuildRecipe),
 }
 
 #[derive(Debug)]
@@ -800,6 +801,31 @@ pub(crate) enum ResidentStagedSeqTrace {
 }
 
 impl ResidentStagedMessage {
+    /// Retain a source-free native socket registry message at its original
+    /// Arrival position. The receiver builds it under its complete roots.
+    #[doc(hidden)]
+    pub fn socket_registry(
+        add: bool,
+        socket: dreamvm_term::Ref,
+        from: dreamvm_resources::SelectedMessageFrom,
+    ) -> Self {
+        Self {
+            source: ResidentStagedMessageSource::NativeRecipe(
+                dreamvm_resources::OwnedMessageBuildRecipe::SocketRegistry {
+                    action: if add {
+                        dreamvm_resources::SocketRegistryAction::Add
+                    } else {
+                        dreamvm_resources::SocketRegistryAction::Delete
+                    },
+                    socket,
+                },
+            ),
+            token: ResidentStagedSeqTrace::Preserve,
+            priority: false,
+            from,
+        }
+    }
+
     /// Retain one selected system payload without changing the receiver token.
     ///
     /// VM-generated messages such as OS-signal notifications have no sending
@@ -868,11 +894,16 @@ impl ResidentStagedMessage {
         Vec<OwnedTerm>,
         ResidentStagedSeqTrace,
         dreamvm_resources::SelectedMessageFrom,
+        Option<dreamvm_resources::OwnedMessageBuildRecipe>,
     ) {
-        let ResidentStagedMessageSource::Owned(roles) = self.source else {
-            unreachable!("an owned deferred arrival retains its detached original input")
+        let (roles, registry) = match self.source {
+            ResidentStagedMessageSource::Owned(roles) => (roles, None),
+            ResidentStagedMessageSource::NativeRecipe(recipe) => (Vec::new(), Some(recipe)),
+            ResidentStagedMessageSource::SameOwner(_) => {
+                unreachable!("a deferred arrival owns its original input")
+            }
         };
-        (roles, self.token, self.from)
+        (roles, self.token, self.from, registry)
     }
 
     /// Borrow OTP's exact message origin while this source remains staged.

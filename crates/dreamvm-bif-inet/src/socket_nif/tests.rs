@@ -85,9 +85,37 @@ impl TermScopeBackend for SocketTestArguments<'_, '_> {
 struct SocketTestTerminal {
     build: Option<PreparedTermBuildPlan>,
     exception: Option<ExceptionSpec>,
+    refusing_registry_sender: Option<RefusingSocketRegistrySender>,
+}
+
+struct RefusingSocketRegistrySender {
+    consultations: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl dreamvm_bif_traits::NativeSocketRegistrySender for RefusingSocketRegistrySender {
+    fn prepare(
+        &mut self,
+        _add: bool,
+        _socket: dreamvm_term::Ref,
+    ) -> Result<(), NativeCallBackendRejection> {
+        Err(NativeCallBackendRejection::Allocation)
+    }
+
+    fn commit(&mut self) -> std::thread::Result<()> {
+        panic!("a refusing sender cannot have a prepared notification")
+    }
 }
 
 impl NativeCallBackend for SocketTestTerminal {
+    fn socket_registry_sender(
+        &mut self,
+    ) -> Option<&mut dyn dreamvm_bif_traits::NativeSocketRegistrySender> {
+        self.refusing_registry_sender.as_mut().map(|sender| {
+            sender.consultations.fetch_add(1, Ordering::Relaxed);
+            sender as &mut dyn dreamvm_bif_traits::NativeSocketRegistrySender
+        })
+    }
+
     fn retain_pin(
         &mut self,
         _value: RegionSetPinnedTerm,
@@ -385,6 +413,18 @@ fn selected_socket_test_call_in_domain(
         BifArgs<'call>,
     ) -> dreamvm_bif_traits::NativeOutcome<'call>,
 ) -> SocketTestReply {
+    selected_socket_test_call_with_terminal(lease, plans, SocketTestTerminal::default(), body)
+}
+
+fn selected_socket_test_call_with_terminal(
+    lease: &dreamvm_term::SchedulerTermLease,
+    plans: Vec<PreparedTermBuildPlan>,
+    mut terminal: SocketTestTerminal,
+    body: impl for<'call> FnOnce(
+        &mut NativeCall<'call>,
+        BifArgs<'call>,
+    ) -> dreamvm_bif_traits::NativeOutcome<'call>,
+) -> SocketTestReply {
     let mut heap = ProcessHeap::new_in_term_domain(lease).expect("test heap");
     let mut words: Vec<ExecutionWord> = Vec::new();
     for plan in plans {
@@ -417,7 +457,6 @@ fn selected_socket_test_call_in_domain(
         built.into_parts().0.publish_into(&mut word);
         words.push(word);
     }
-    let mut terminal = SocketTestTerminal::default();
     let yielding = heap.with_term_scope(|mut scope| {
         let brand = NativeCallBrand::new();
         let arguments = SocketTestArguments {
@@ -2897,6 +2936,58 @@ fn modern_socket_options_stay_in_their_vm_registry() {
 }
 
 #[test]
+fn hidden_socket_close_does_not_consult_a_refusing_registry_sender() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let _enter = runtime.enter();
+    let registry = Arc::new(PrimSocketRegistry::new(
+        dreamvm_term::VmIdentityDomain::new(),
+    ));
+    let inbox = Arc::new(NativeMessageInbox::new());
+    set_current_prim_socket_registry(Arc::clone(&registry));
+    native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+    let socket = selected_test_open(&registry, false);
+    let key = selected_test_key(&socket);
+    let consultations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reply = SOCKET_TEST_TERM_DOMAINS.with(|domains| {
+        let domains = domains.borrow();
+        let fixture = domains
+            .iter()
+            .find(|fixture| fixture.domain.same_vm(&registry.identity_domain))
+            .expect("open installed the socket term domain");
+        selected_socket_test_call_with_terminal(
+            &fixture.lease,
+            vec![socket_test_plan(socket.clone())],
+            SocketTestTerminal {
+                refusing_registry_sender: Some(RefusingSocketRegistrySender {
+                    consultations: Arc::clone(&consultations),
+                }),
+                ..SocketTestTerminal::default()
+            },
+            bif_ps_nif_close_1_selected_shim,
+        )
+    });
+    assert_eq!(reply, SocketTestReply::Atom("ok".into()));
+    assert_eq!(consultations.load(Ordering::Relaxed), 0);
+    assert!(registry.get(&key).is_none(), "close removes the live slot");
+    assert!(inbox.is_empty(), "hidden close emits no registry notice");
+    let option = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.small(1010)?;
+        builder.select_result(value)
+    })
+    .expect("registry option plan");
+    assert_eq!(
+        selected_socket_test_call(
+            &registry,
+            vec![socket_test_plan(socket), socket_test_atom("otp"), option],
+            bif_ps_nif_getopt_3_selected_shim,
+        ),
+        SocketTestReply::Boolean(false)
+    );
+    native_message_inbox::clear_current_inbox();
+    clear_current_prim_socket_registry();
+}
+
+#[test]
 fn use_registry_activation_is_idempotent_and_emits_one_lifecycle_pair() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let _enter = runtime.enter();
@@ -2967,11 +3058,26 @@ fn use_registry_activation_is_idempotent_and_emits_one_lifecycle_pair() {
     );
     assert_eq!(inbox.len(), 1, "repeat activation emits no duplicate");
 
+    let slot = registry
+        .get(&selected_test_key(&socket))
+        .expect("live registry-enabled slot");
     assert_eq!(
-        selected_test_close(&registry, socket),
+        selected_test_close(&registry, socket.clone()),
         SocketTestReply::Atom("ok".to_owned())
     );
     assert_eq!(inbox.len(), 2, "close emits the matching delete");
+    assert!(
+        slot.registry.use_registry.load(Ordering::Acquire),
+        "closing preserves the semantic option in the original descriptor"
+    );
+    assert_eq!(
+        selected_socket_test_call(
+            &registry,
+            vec![socket_test_plan(socket), socket_test_atom("otp"), option()],
+            bif_ps_nif_getopt_3_selected_shim,
+        ),
+        SocketTestReply::Boolean(true)
+    );
     native_message_inbox::clear_current_inbox();
     clear_current_prim_socket_registry();
 }

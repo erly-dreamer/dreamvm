@@ -3031,6 +3031,62 @@ fn dream_socket_registry_filters_and_monitors_match_otp() {
     );
 }
 
+/// A failed controller monitor closes an unselected descriptor synchronously.
+/// OTP's esock_setopt_otp_ctrl_proc calls essio_down_ctrl, whose direct close
+/// publishes the registry delete before the same caller can send its request.
+#[test]
+fn dream_socket_dead_controller_registry_delete_matches_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.5");
+        return;
+    };
+    let script = write_probe(
+        "dream-socket-dead-controller-registry",
+        r#"#!/usr/bin/env escript
+%%! -noshell +S 2
+main(_) ->
+    {Dead, Death} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Death, process, Dead, normal} -> ok
+    after 1000 -> error(controller_did_not_exit)
+    end,
+    {ok, Socket = {'$socket', SockRef}} = socket:open(inet, dgram, udp),
+    Monitor = socket:monitor(Socket),
+    ok = prim_socket:setopt(SockRef, {otp, controlling_process}, Dead),
+    Listed = lists:member(Socket, socket:which_sockets()),
+    ClosedMonitor = socket:monitor(Socket),
+    Closed = receive
+        {'DOWN', Monitor, socket, Socket, Reason} -> Reason
+    after 1000 -> timeout
+    end,
+    ClosedAgain = receive
+        {'DOWN', ClosedMonitor, socket, Socket, Reason2} -> Reason2
+    after 1000 -> timeout
+    end,
+    DeadControllerOption = socket:getopt(Socket, {otp, use_registry}),
+    {ok, ExplicitClose} = socket:open(inet, dgram, udp),
+    ok = socket:close(ExplicitClose),
+    ExplicitCloseOption = socket:getopt(ExplicitClose, {otp, use_registry}),
+    io:format("dead_controller_registry=~0p~n",
+              [{Listed, Closed, ClosedAgain,
+                socket:cancel_monitor(Monitor),
+                socket:cancel_monitor(ClosedMonitor),
+                ExplicitCloseOption, DeadControllerOption}]),
+    halt(0).
+"#,
+    );
+    let otp = otp_line(&otp_root, &script, "dead_controller_registry=");
+    let dream = dream_line(&script, "dead_controller_registry=");
+    assert_eq!(
+        otp.as_deref(),
+        Some("dead_controller_registry={false,closed,closed,false,false,{ok,true},{ok,true}}"),
+        "sanity: OTP 29.0.5 dead-controller registry contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "dead-controller registry delete diverged from OTP"
+    );
+}
+
 /// Availability follows the native implementation; capability flags remain
 /// truthful when OTP tracing and namespace switching are unavailable.
 #[test]

@@ -3393,7 +3393,76 @@ pub struct PreparedResidentSignalDelivery {
     batch: PreparedResidentDeliveryBatch,
 }
 
+/// One source-free message with its original owner-local allocation admitted.
+/// Routed messages retain their existing route, producer and wake transaction.
+#[doc(hidden)]
+#[must_use = "a prepared source-free message must commit or retire"]
+pub struct PreparedResidentSourceFreeMessageDelivery<Local> {
+    delivery: PreparedResidentSignalDelivery,
+    local: Option<(Local, Option<crate::PreparedOwnerLocalArrivalStorage>)>,
+}
+
+impl<Local> PreparedResidentSourceFreeMessageDelivery<Local> {
+    /// Commit the original message after its producer has accepted the effect.
+    ///
+    /// # Errors
+    /// Returns an exact postpublication incident for the original caller owner.
+    #[doc(hidden)]
+    pub fn commit(
+        self,
+        owner: &mut impl ResidentOwner<PreparedOwnerLocalArrival = Local>,
+    ) -> std::thread::Result<bool> {
+        let Self { delivery, local } = self;
+        let Some((prepared, mut storage)) = local else {
+            return commit_prepared_resident_signal_delivery(owner, delivery);
+        };
+        let PreparedResidentSignalDelivery { route: _, batch } = delivery;
+        let batch = batch.into_owner_local();
+        match owner.commit_prepared_owner_local_arrival(prepared, batch, &mut storage)? {
+            crate::OwnerLocalArrivalCommit::Accepted => Ok(true),
+            crate::OwnerLocalArrivalCommit::Rejected(batch) => {
+                drop(batch);
+                Ok(false)
+            }
+        }
+    }
+}
+
 impl PreparedResidentSignalDelivery {
+    /// Admit owner-local action and storage before a source-free native effect.
+    /// A vanished recipient returns `None` without publication. Routed targets
+    /// retain their existing allocation-complete preparation unchanged.
+    ///
+    /// # Errors
+    /// Refuses capacity before the source effect can run.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the native producer maps pre-effect storage refusal to its original terminal"
+    )]
+    pub fn prepare_source_free_message_commit<O: ResidentOwner>(
+        self,
+        owner: &mut O,
+    ) -> Result<Option<PreparedResidentSourceFreeMessageDelivery<O::PreparedOwnerLocalArrival>>, ()>
+    {
+        assert!(
+            matches!(self.batch, PreparedResidentDeliveryBatch::Message(_)),
+            "source-free preadmission owns one message"
+        );
+        let local = if let PreparedResidentDeliveryTarget::OwnerLocal(target) = &self.route {
+            let storage = crate::PreparedOwnerLocalArrivalStorage::try_new().map_err(|_| ())?;
+            let Some(prepared) = owner.prepare_owner_local_arrival(target)? else {
+                return Ok(None);
+            };
+            Some((prepared, Some(storage)))
+        } else {
+            None
+        };
+        Ok(Some(PreparedResidentSourceFreeMessageDelivery {
+            delivery: self,
+            local,
+        }))
+    }
     /// Borrow the exact PID of this original admitted delivery target.
     #[doc(hidden)]
     #[must_use]

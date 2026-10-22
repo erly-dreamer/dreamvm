@@ -33,12 +33,13 @@ use super::*;
 // prim_socket_nif.c` (`esock_mk_socket_msg` -> `{'$socket', Socket, Tag, Info}`,
 // `esock_mk_socket` -> `{'$socket', SockRef}`).
 
-/// Notify OTP's per-VM `socket_registry` process of a live-handle transition.
+/// Queue a registry transition from cleanup without a selected calling process.
 ///
-/// The pinned native implementation sends exactly
-/// `{'$socket', add|del, {'$socket', SockRef}}`. DREAM queues that term through
-/// the per-VM native-message inbox; the scheduler resolves the registered name
-/// against its own process table before mailbox delivery.
+/// OTP sends `{'$socket', add|del, {'$socket', SockRef}}` through enif_send
+/// (`prim_socket_nif.c::esock_send_reg_add_msg` and `esock_send_reg_del_msg`). Selected
+/// callbacks use the prepared Arrival producer below so later caller sends
+/// cannot overtake the notification. Cleanup and direct off-slot tests retain
+/// the per-VM destination-owned inbox.
 pub(super) fn notify_socket_registry(
     inbox: &NativeMessageInbox,
     tag: &str,
@@ -72,6 +73,75 @@ pub(super) fn notify_socket_registry(
                 from,
             ),
         );
+    }
+}
+
+/// One notification prepared before a selected callback mutates its socket.
+/// Off-slot unit consumers keep their original per-VM inbox owner.
+pub(super) enum PreparedSocketRegistryNotification {
+    Selected,
+    OffSlot {
+        inbox: Arc<NativeMessageInbox>,
+        add: bool,
+        socket: dreamvm_term::Ref,
+    },
+}
+
+pub(super) fn prepare_socket_registry_notification(
+    call: &mut NativeCall<'_>,
+    inbox: &Arc<NativeMessageInbox>,
+    add: bool,
+    socket: &dreamvm_term::Ref,
+) -> Result<PreparedSocketRegistryNotification, ExceptionSpec> {
+    if let Some(sender) = call.socket_registry_sender() {
+        sender
+            .prepare(add, socket.clone())
+            .map_err(|failure| match failure {
+                dreamvm_bif_traits::NativeCallBackendRejection::Allocation => {
+                    ExceptionSpec::SystemLimit
+                }
+                dreamvm_bif_traits::NativeCallBackendRejection::Invariant => {
+                    ExceptionSpec::RustPanic
+                }
+            })?;
+        Ok(PreparedSocketRegistryNotification::Selected)
+    } else {
+        Ok(PreparedSocketRegistryNotification::OffSlot {
+            inbox: Arc::clone(inbox),
+            add,
+            socket: socket.clone(),
+        })
+    }
+}
+
+impl PreparedSocketRegistryNotification {
+    pub(super) fn commit(self, call: &mut NativeCall<'_>) {
+        match self {
+            Self::Selected => {
+                let published = call
+                    .socket_registry_sender()
+                    .expect("a selected notification retains its original sender")
+                    .commit();
+                if let Err(incident) = published {
+                    match call.retain_retirement_incident(incident) {
+                        Ok(()) => {}
+                        Err(dreamvm_bif_traits::NativeCallRetirementIncidentRejection::Unsupported(incident)) => {
+                            std::panic::resume_unwind(incident);
+                        }
+                        Err(dreamvm_bif_traits::NativeCallRetirementIncidentRejection::AlreadyRetained(incident)) => {
+                            // Preserve the original first incident. A secondary
+                            // payload finalizer never replaces it.
+                            if let Err(replacement) = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| drop(incident)),
+                            ) { std::mem::forget(replacement); }
+                        }
+                    }
+                }
+            }
+            Self::OffSlot { inbox, add, socket } => {
+                notify_socket_registry(&inbox, if add { "add" } else { "del" }, &socket)
+            }
+        }
     }
 }
 
@@ -333,14 +403,14 @@ pub(super) struct SocketRegistryEntry {
     /// The bare reference used to reconstruct this socket's public handle for
     /// registry deletion during owner-exit cleanup.
     pub(super) socket_ref: dreamvm_term::Ref,
-    /// Per-VM native ingress captured when the descriptor is created. Accepted
-    /// sockets can be registered from a Tokio worker, where no scheduler
-    /// thread-local is installed, so lifecycle delivery must not rediscover a
-    /// fallback inbox there.
+    /// Per-VM native ingress captured when the descriptor is created. Cleanup
+    /// without a selected caller keeps this original VM ingress rather than
+    /// rediscovering a thread-local fallback. Selected callbacks borrow their
+    /// scheduler's prepared Arrival producer.
     pub(super) registry_inbox: Arc<NativeMessageInbox>,
-    /// Whether this descriptor currently participates in OTP's public socket
-    /// registry. It can transition only from false to true via
-    /// `{otp,use_registry}`.
+    /// OTP's semantic registry option. It can transition only from false to
+    /// true via `{otp,use_registry}` and remains observable after close. The
+    /// existing closing flag separately owns the one-shot delete notice.
     pub(super) use_registry: AtomicBool,
 }
 
@@ -812,7 +882,6 @@ impl PrimSocketRegistry {
     pub(super) fn remove(&self, key: &RefKey) -> Option<Arc<Slot>> {
         let mut slots = self.slots.lock().expect("prim_socket registry poisoned");
         let slot = slots.get(key)?;
-        slot.closing.store(true, Ordering::Release);
         self.retain_closed_slot(*key, slot);
         slots.remove(key)
     }

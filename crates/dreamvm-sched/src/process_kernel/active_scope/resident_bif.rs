@@ -2,6 +2,75 @@
 
 use crate::process_kernel::*;
 
+/// One lexical lifecycle notification. It lends no task or heap capability.
+#[cfg(feature = "beam")]
+struct RunningSocketRegistrySender<'borrow, 'scope> {
+    context: &'borrow mut ResidentCallbackContext<'scope, 'scope>,
+    from: dreamvm_term::Pid,
+    prepared: Option<
+        Option<
+            dreamvm_process::PreparedResidentSourceFreeMessageDelivery<
+                crate::resident_store::PreparedPendingResident,
+            >,
+        >,
+    >,
+}
+
+#[cfg(feature = "beam")]
+impl dreamvm_bif_traits::NativeSocketRegistrySender for RunningSocketRegistrySender<'_, '_> {
+    fn prepare(
+        &mut self,
+        add: bool,
+        socket: dreamvm_term::Ref,
+    ) -> Result<(), dreamvm_bif_traits::NativeCallBackendRejection> {
+        use dreamvm_bif_traits::NativeCallBackendRejection as Rejection;
+        if self.prepared.is_some() {
+            return Err(Rejection::Invariant);
+        }
+        let name = AtomIndex::pack(erly_symbols::Atom::known("socket_registry"), 0, 0);
+        let Some(dreamvm_process::RegName::Pid(target)) =
+            self.context.state.process_services().whereis_name(&name)
+        else {
+            self.prepared = Some(None);
+            return Ok(());
+        };
+        let Some(route) = self
+            .context
+            .state
+            .prepare_resident_delivery_route(&target)
+            .map_err(|_| Rejection::Allocation)?
+        else {
+            self.prepared = Some(None);
+            return Ok(());
+        };
+        let message = dreamvm_process::ResidentStagedMessage::socket_registry(
+            add,
+            socket,
+            dreamvm_resources::SelectedMessageFrom::Process(self.from.clone()),
+        );
+        let delivery = route
+            .prepare_user_message(message)
+            .map_err(|_| Rejection::Allocation)?;
+        self.prepared = Some(
+            delivery
+                .prepare_source_free_message_commit(self.context)
+                .map_err(|_| Rejection::Allocation)?,
+        );
+        Ok(())
+    }
+
+    fn commit(&mut self) -> std::thread::Result<()> {
+        if let Some(delivery) = self
+            .prepared
+            .take()
+            .expect("one prepared lifecycle message")
+        {
+            delivery.commit(self.context)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Resume one selected CPU continuation while its process remains
@@ -3226,7 +3295,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             request.target(),
             dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
         );
-        let once_only_resource_bif = match request.target() {
+        let mut once_only_resource_bif = match request.target() {
             dreamvm_interp::ResidentBifTarget::Stateless(bif) => {
                 table.selected_once_only_resource_bif(bif)
             }
@@ -3664,11 +3733,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Some(invocation) => invocation,
                         None => task
                             .interp
-                            .invoke_resident_stateless_bif(
+                            .invoke_resident_stateless_bif_with_registry_sender(
                                 target,
                                 heap_scope,
                                 table,
                                 prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+                                Some(&mut RunningSocketRegistrySender {
+                                    from: self.process().pid.clone(),
+                                    context: &mut self.context,
+                                    prepared: None,
+                                }),
                             )
                             .map_err(|failure| {
                                 if once_only_map_size_badmap {
@@ -3731,6 +3805,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         } = invocation
                     {
                         match terminal {
+                            ResidentStatelessBifStagedTerminal::ReturnBuild {
+                                arguments,
+                                pins,
+                                plan,
+                            } if !arguments.is_empty()
+                                && matches!(request.target(), dreamvm_interp::ResidentBifTarget::Stateless(bif)
+                                        if table.selected_socket_registry_bif(bif)) =>
+                            {
+                                // The integer-range result is pure validation.
+                                // Resource mutation success has a rootless DTO.
+                                once_only_resource_bif = false;
+                                ResidentStatelessBifInvocation::Synchronous {
+                                    terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
+                                        arguments,
+                                        pins,
+                                        plan,
+                                    },
+                                    retained_pins,
+                                }
+                            }
                             ResidentStatelessBifStagedTerminal::ReturnAtom(atom) => {
                                 ResidentStatelessBifInvocation::Synchronous {
                                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),

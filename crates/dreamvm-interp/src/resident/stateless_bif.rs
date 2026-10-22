@@ -623,7 +623,8 @@ pub(crate) type TraceSessionSourceSlots<'a> = (
     &'a mut Option<Box<dyn core::any::Any + Send>>,
 );
 
-pub(crate) struct ResidentStatelessBifCallBackend<'call> {
+pub(crate) struct ResidentStatelessBifCallBackend<'call, 'sender> {
+    socket_registry_sender: Option<&'sender mut dyn dreamvm_bif_traits::NativeSocketRegistrySender>,
     pub(crate) direct_retirement: Option<&'call mut Option<ResidentCodeMutationRetirement>>,
     trace_session_retirement:
         Option<&'call mut Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>>,
@@ -635,9 +636,10 @@ pub(crate) struct ResidentStatelessBifCallBackend<'call> {
     next_handle_slot: usize,
 }
 
-impl<'call> ResidentStatelessBifCallBackend<'call> {
+impl<'call, 'sender> ResidentStatelessBifCallBackend<'call, 'sender> {
     pub(crate) fn new(direct_fixed_atoms: bool) -> Self {
         Self {
+            socket_registry_sender: None,
             direct_retirement: None,
             trace_session_retirement: None,
             retirement_incident: None,
@@ -657,6 +659,7 @@ impl<'call> ResidentStatelessBifCallBackend<'call> {
         >,
     ) -> Self {
         Self {
+            socket_registry_sender: None,
             direct_retirement: None,
             trace_session_retirement: Some(trace_session_retirement),
             retirement_incident: Some(retirement_incident),
@@ -669,7 +672,7 @@ impl<'call> ResidentStatelessBifCallBackend<'call> {
     }
 }
 
-impl ResidentStatelessBifCallBackend<'_> {
+impl ResidentStatelessBifCallBackend<'_, '_> {
     fn direct_trace_sources_mut(&mut self) -> Option<TraceSessionSourceSlots<'_>> {
         match self.direct_retirement.as_deref_mut()?.as_mut()? {
             ResidentCodeMutationRetirement::Stateless(sources) => Some(sources.trace_sources_mut()),
@@ -681,7 +684,16 @@ impl ResidentStatelessBifCallBackend<'_> {
     }
 }
 
-impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
+impl NativeCallBackend for ResidentStatelessBifCallBackend<'_, '_> {
+    fn socket_registry_sender(
+        &mut self,
+    ) -> Option<&mut dyn dreamvm_bif_traits::NativeSocketRegistrySender> {
+        match self.socket_registry_sender.as_mut() {
+            Some(sender) => Some(&mut **sender),
+            None => None,
+        }
+    }
+
     fn prepare_trace_session_retirements(
         &mut self,
         count: usize,
@@ -1497,6 +1509,25 @@ impl ProcessImpl {
         table: &dreamvm_bif_erlang::BifTable,
         prepared_fixed_atom: Option<erly_symbols::Atom>,
     ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
+        self.invoke_resident_stateless_bif_with_registry_sender(
+            target,
+            scope,
+            table,
+            prepared_fixed_atom,
+            None,
+        )
+    }
+
+    /// Invoke the original body with its source-free socket lifecycle producer.
+    #[doc(hidden)]
+    pub fn invoke_resident_stateless_bif_with_registry_sender(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+        prepared_fixed_atom: Option<erly_symbols::Atom>,
+        socket_registry_sender: Option<&mut dyn dreamvm_bif_traits::NativeSocketRegistrySender>,
+    ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
         let Self { gates, fcalls, .. } = self;
         let holder = gates
             .resident_stateless_bif_mut()
@@ -1740,6 +1771,7 @@ impl ProcessImpl {
             table,
             prepared_fixed_atom,
             None,
+            socket_registry_sender,
         )
     }
 
@@ -1760,6 +1792,7 @@ impl ProcessImpl {
         table: &dreamvm_bif_erlang::BifTable,
         prepared_fixed_atom: Option<erly_symbols::Atom>,
         mut prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
+        socket_registry_sender: Option<&mut dyn dreamvm_bif_traits::NativeSocketRegistrySender>,
     ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
         let brand = NativeCallBrand::new();
         let term_scope = TermScope::from_backend(&brand, term_backend);
@@ -1831,6 +1864,7 @@ impl ProcessImpl {
             retirement_incident,
             trace_session_retirement,
         );
+        call_backend.socket_registry_sender = socket_registry_sender;
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let prepared_dispatch = if site == ResidentStatelessBifSite::CallExt
             && let Some(scope) = prepared_scope.as_deref_mut()
@@ -2028,6 +2062,7 @@ impl ProcessImpl {
                             table,
                             prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
                             prepared_scope,
+                            None,
                         )
                     })
                 }))
@@ -2071,6 +2106,7 @@ impl ProcessImpl {
                     &term_backend,
                     table,
                     prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+                    None,
                     None,
                 )
             })?

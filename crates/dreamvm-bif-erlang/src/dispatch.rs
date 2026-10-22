@@ -1140,8 +1140,14 @@ impl BifTable {
                 || (entry.module == "prim_buffer" && entry.function == "skip" && entry.arity == 2)
                 || (entry.module == "prim_buffer" && entry.function == "unlock" && entry.arity == 1)
                 || (entry.module == "prim_socket"
-                    && entry.function == "nif_setopt"
-                    && entry.arity == 5)
+                    && matches!(
+                        (entry.function, entry.arity),
+                        ("nif_setopt", 5)
+                            | ("nif_open", 2 | 4)
+                            | ("nif_accept", 2)
+                            | ("nif_close", 1)
+                            | ("nif_peeloff", 2)
+                    ))
                 || (entry.module == "erts_internal"
                     && entry.function == "trace_session_destroy"
                     && entry.arity == 1)
@@ -1156,6 +1162,22 @@ impl BifTable {
                             | ("compare_exchange", 4)
                             | ("info", 1)
                     ))
+        })
+    }
+
+    /// Socket lifecycle rows whose accepted resource mutation cannot replay.
+    #[doc(hidden)]
+    pub fn selected_socket_registry_bif(&self, bif: BifRef) -> bool {
+        self.entry_view(bif).is_some_and(|entry| {
+            entry.module == "prim_socket"
+                && matches!(
+                    (entry.function, entry.arity),
+                    ("nif_setopt", 5)
+                        | ("nif_open", 2 | 4)
+                        | ("nif_accept", 2)
+                        | ("nif_close", 1)
+                        | ("nif_peeloff", 2)
+                )
         })
     }
 

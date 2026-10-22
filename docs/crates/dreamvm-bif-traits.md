@@ -138,6 +138,15 @@ owner; `NativeOutcome` carries the selected installed terminal, trap future,
 yielding start, or mailbox-await start. This crate never schedules or publishes
 one of those effects itself.
 
+Selected socket lifecycle callbacks can additionally borrow the scheduler's
+source-free registry sender through that same backend. Preparation admits the
+exact registered destination, canonical Arrival batch and owner-local action
+storage before descriptor mutation. Commit publishes after mutation without
+borrowing the Task or caller heap. The sender loan ends with the original
+callback; it is neither retained by a future nor exposed as a general send API.
+A publication incident returns to the call's original retirement-incident seat.
+Unsupported off-slot test backends retain their existing native inbox producer.
+
 Return-build installation transfers the already admitted scalar pin-ordinal
 buffer into its backend in exact root order. The original backend still owns
 the actual pinned terms across acceptance or refusal. The interpreter admits
