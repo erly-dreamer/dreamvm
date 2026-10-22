@@ -2916,6 +2916,15 @@ claim those responses. Table fixation still needs a selected leaf.
   an execution gap.
 - The default regex backend cannot execute the PCRE2-only constructs named
   above; builds that need those constructs enable `c-pcre2`.
+- Pinned OTP 29.0.5 returns `{match,[{2,1}]}` for a pattern `b` compiled
+  with `firstline` and run against `<<"a\nb">>` with `{offset,2}`. The DREAM
+  probe for that unanchored call has not run. Source inspection finds an
+  absolute newline lookbehind in the Rust backend, while pinned
+  `pcre2_match.c` limits candidate starts through the first newline following
+  the requested offset, including a start at that newline. Moving this
+  restriction into a shared adapter must preserve the original candidate
+  position even when `\K` changes the reported capture start. Anchored calls
+  suppress FIRSTLINE through the existing compiled-variant cache.
 
 Confirmed parity defects are fixed immediately. Cross-cutting unfinished work
 belongs in the [backlog](../process/backlog.md), not in a per-release diary in

@@ -297,7 +297,7 @@ fn compile_engine(pattern_str: &str, flags: &CompileFlags) -> Result<Engine, Reg
     }
 }
 
-/// One `(notbol, noteol, notempty)` variant. `None` records an engine-proven
+/// One `(notbol, noteol, notempty, anchored)` variant. `None` records an engine-proven
 /// impossible nonempty match; `Err` records a refused variant.
 type VariantProgram = Result<Option<Arc<Engine>>, ()>;
 
@@ -318,10 +318,10 @@ pub(crate) struct CompiledRegex {
     source: String,
     flags: CompileFlags,
     /// Programs derived from `source` for match-time flags, built once and
-    /// reused. The all-false key is `engine` itself and is never stored.
+    /// reused. Flags matching the original engine reuse it directly.
     /// `Err` records a variant that would not compile, so a pattern
     /// whose rewrite the backend rejects is not recompiled on every call.
-    variants: Mutex<HashMap<(bool, bool, bool), VariantProgram>>,
+    variants: Mutex<HashMap<(bool, bool, bool, bool), VariantProgram>>,
 }
 
 impl CompiledRegex {
@@ -342,12 +342,18 @@ impl CompiledRegex {
         notbol: bool,
         noteol: bool,
         notempty: bool,
+        anchored: bool,
         f: impl FnOnce(Option<&Engine>) -> R,
     ) -> Result<R, selected::WorkerFailure> {
-        if !notbol && !noteol && !notempty {
+        // Anchoring changes the engine only when it suppresses FIRSTLINE.
+        // The primitive match guard owns anchoring at the requested offset.
+        let anchored = self.flags.firstline && (anchored || self.flags.anchored);
+        if !notbol && !noteol && !notempty
+            && anchored == (self.flags.firstline && self.flags.anchored)
+        {
             return Ok(f(Some(&self.engine)));
         }
-        let key = (notbol, noteol, notempty);
+        let key = (notbol, noteol, notempty, anchored);
         let cached = {
             let mut table = self.variants.lock().expect("re variant table poisoned");
             if !table.contains_key(&key) {
@@ -362,6 +368,7 @@ impl CompiledRegex {
                 flags.notbol = notbol;
                 flags.noteol = noteol;
                 flags.notempty = notempty;
+                flags.anchored |= anchored;
                 let compiled = match compile_engine(&self.source, &flags) {
                     Ok(engine) => Ok(Some(Arc::new(engine))),
                     Err(error) if error.never_matches() => Ok(None),

@@ -1383,6 +1383,7 @@ impl RegexJob {
                 self.options.run.notbol,
                 self.options.run.noteol,
                 false,
+                self.options.run.anchored,
                 |engine| {
                     let engine = engine.expect("ordinary match variants retain their engine");
                     let unicode = engine.unicode(program.flags.unicode);
@@ -1391,6 +1392,7 @@ impl RegexJob {
                             self.options.run.notbol,
                             self.options.run.noteol,
                             true,
+                            self.options.run.anchored,
                             |nonempty| {
                                 execute(
                                     engine,
