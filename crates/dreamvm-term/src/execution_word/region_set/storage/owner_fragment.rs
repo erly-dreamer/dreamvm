@@ -4,6 +4,99 @@
 
 use super::*;
 
+// A selected Store association already has two qualified input roles and one
+// complete-inventory accumulator. Reuse the ordinary imported term builder's
+// sealed tuple/cons graph only for a fitting nonmoving append. The snapshot
+// output plan remains the replacement authority on every miss.
+fn prepare_snapshot_fused_build(
+    snapshot: &PersistentMapSnapshotBuildPlan,
+) -> Option<(Box<[PreparedImportedTermBuildRole]>, PreparedTermBuild)> {
+    fn imported_role(root: &PersistentMapPairBuildRoot) -> Option<PreparedImportedTermBuildRole> {
+        match root {
+            PersistentMapPairBuildRoot::Fragment { source, root } => {
+                Some(PreparedImportedTermBuildRole::SharedRoot {
+                    source: *source,
+                    root: *root,
+                })
+            }
+            PersistentMapPairBuildRoot::Inline(word) => {
+                let inline = match word.decode().ok()? {
+                    DecodedExecutionWord::Small(value) => DetachedInlineTerm::Small(value),
+                    DecodedExecutionWord::Atom(index) => DetachedInlineTerm::Atom(
+                        crate::atom_registry::resolve(index)?.atom_index().clone(),
+                    ),
+                    DecodedExecutionWord::EmptyTuple => DetachedInlineTerm::EmptyTuple,
+                    DecodedExecutionWord::Nil => DetachedInlineTerm::Nil,
+                    _ => return None,
+                };
+                Some(PreparedImportedTermBuildRole::Inline(inline))
+            }
+        }
+    }
+
+    let imported_count = match &snapshot.role {
+        PersistentMapSnapshotBuildRole::Association {
+            key: PersistentMapPairBuildRoot::Inline(_),
+            value: PersistentMapPairBuildRoot::Inline(_),
+        }
+        | PersistentMapSnapshotBuildRole::Root(PersistentMapPairBuildRoot::Inline(_)) => {
+            return None;
+        }
+        PersistentMapSnapshotBuildRole::Association { .. } => 2,
+        PersistentMapSnapshotBuildRole::Root(_) => 1,
+    };
+    let plan = PreparedTermBuildPlan::build(imported_count + 1, |builder, roots| {
+        let accumulator = builder.existing(roots.get(0).expect("one accumulator root"))?;
+        let head = match &snapshot.role {
+            PersistentMapSnapshotBuildRole::Association { .. } => {
+                let key = builder.existing(roots.get(1).expect("one key role"))?;
+                let value = builder.existing(roots.get(2).expect("one value role"))?;
+                builder.tuple(&[key, value])?
+            }
+            PersistentMapSnapshotBuildRole::Root(_) => {
+                builder.existing(roots.get(1).expect("one selected root"))?
+            }
+        };
+        let result = builder.cons(head, accumulator)?;
+        builder.select_result(result)
+    })
+    .ok()?;
+    let mut ordinals = Vec::new();
+    ordinals.try_reserve_exact(1).ok()?;
+    if !has_exact_capacity(&ordinals, 1) {
+        return None;
+    }
+    ordinals.push(snapshot.accumulator_root_ordinal);
+    let ordinals = finish_exact_box(ordinals, 1).ok()?;
+    let plan = plan
+        .prepare_with_root_binding(
+            |_| -> Result<AtomIndex, core::convert::Infallible> {
+                unreachable!("the snapshot recipe contains no atom literals")
+            },
+            PreparedTermBuildRootBinding::ExistingThenImported {
+                ordinals,
+                imported: imported_count,
+            },
+        )
+        .ok()?;
+    if plan.direct_words != snapshot.direct_words() || plan.cold_descriptors != 0 {
+        return None;
+    }
+    let mut roles = Vec::new();
+    roles.try_reserve_exact(imported_count).ok()?;
+    if !has_exact_capacity(&roles, imported_count) {
+        return None;
+    }
+    match &snapshot.role {
+        PersistentMapSnapshotBuildRole::Association { key, value } => {
+            roles.push(imported_role(key)?);
+            roles.push(imported_role(value)?);
+        }
+        PersistentMapSnapshotBuildRole::Root(root) => roles.push(imported_role(root)?),
+    }
+    Some((finish_exact_box(roles, imported_count).ok()?, plan))
+}
+
 impl RegionSetOwner {
     /// Start detaching one complete same-owner root cohort into a VM-local Fragment.
     ///
@@ -1443,7 +1536,10 @@ impl RegionSetOwner {
             })
     }
 
-    fn is_fused_term_build_fragment_graph(plan: &FragmentCopyPlan) -> bool {
+    fn is_fused_term_build_fragment_graph(
+        plan: &FragmentCopyPlan,
+        allow_inline_binary: bool,
+    ) -> bool {
         plan.descriptor_inputs.iter().all(|input| {
             matches!(
                 input,
@@ -1452,12 +1548,16 @@ impl RegionSetOwner {
                         ResidentDescriptorInput::Pid(_) | ResidentDescriptorInput::Ref(_)
                     ))
             )
-        }) && plan.binary_inputs.iter().all(Option::is_none)
-            && plan.direct_starts.len() == plan.direct_words
-            && plan.objects().iter().all(|object| {
+        }) && plan.binary_inputs.iter().all(|binary| {
+            binary.as_ref().is_none_or(|binary| {
+                allow_inline_binary
+                    && matches!(binary, fragment_copy::PreparedFragmentBinary::Inline { .. })
+            })
+        }) && plan.direct_starts.len() == plan.direct_words
+            && plan.objects().iter().enumerate().all(|(index, object)| {
                 object.reused.is_some()
                     || (object.binary_lease_slot.is_none()
-                        && matches!(
+                        && (matches!(
                             (object.root.shape(), object.placement),
                             (
                                 FragmentObjectShape::Tuple,
@@ -1478,7 +1578,21 @@ impl RegionSetOwner {
                                 FragmentObjectShape::Pid | FragmentObjectShape::Ref,
                                 FragmentCopyPlacement::Cold { .. }
                             )
-                        ))
+                        ) || (allow_inline_binary
+                            && matches!(
+                                (object.root.shape(), object.placement),
+                                (
+                                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary,
+                                    FragmentCopyPlacement::Direct {
+                                        kind: DirectKind::Boxed,
+                                        ..
+                                    }
+                                )
+                            )
+                            && matches!(
+                                plan.binary_inputs.get(index),
+                                Some(Some(fragment_copy::PreparedFragmentBinary::Inline { .. }))
+                            ))))
             })
     }
 
@@ -2081,8 +2195,35 @@ impl RegionSetOwner {
                 true
             }
         };
+        let allow_inline_binary = matches!(
+            output_plan,
+            MultiFragmentOutputPlan::PersistentMapSnapshot(_)
+        );
+        let mut snapshot_build = if imported_append_allowed
+            && next_direct <= source.descriptor.young_capacity
+            && next_descriptor <= source.descriptor.cold_capacity
+            && plans
+                .iter()
+                .all(|plan| Self::is_fused_term_build_fragment_graph(plan, allow_inline_binary))
+        {
+            match &*output_plan {
+                MultiFragmentOutputPlan::PersistentMapSnapshot(snapshot) => {
+                    prepare_snapshot_fused_build(snapshot)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let imported_build = match output_plan {
+            MultiFragmentOutputPlan::ImportedTermBuild { roles, plan } => Some((&roles[..], plan)),
+            MultiFragmentOutputPlan::PersistentMapSnapshot(_) => snapshot_build
+                .as_mut()
+                .map(|(roles, plan)| (&roles[..], plan)),
+            _ => None,
+        };
         if imported_append_allowed
-            && let MultiFragmentOutputPlan::ImportedTermBuild { roles, plan } = output_plan
+            && let Some((roles, plan)) = imported_build
             && plan.cohort_outputs.is_none()
             && plan.active_writable_alias.is_none()
             && plan.nodes.iter().all(|node| {
@@ -2097,7 +2238,9 @@ impl RegionSetOwner {
             })
             && next_direct <= source.descriptor.young_capacity
             && next_descriptor <= source.descriptor.cold_capacity
-            && plans.iter().all(Self::is_fused_term_build_fragment_graph)
+            && plans
+                .iter()
+                .all(|plan| Self::is_fused_term_build_fragment_graph(plan, allow_inline_binary))
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
                 &source,
                 &plans,

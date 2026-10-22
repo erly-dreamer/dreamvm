@@ -1,9 +1,11 @@
 Store snapshot Associations append to the checked young tail when both
-resolved fields are inline and five words fit. The same complete-root
-transaction and cons writer publish the tuple-plus-cons extent last.
-Capacity, noninline inputs and selected fault points retain the existing
-replacement path; checkpoints, ordering and logical billing remain with
-the consumer. Ordinary copied maps normalize to resident overlays. Original
+resolved fields are inline and five words fit. Eligible compound fields
+reuse the existing imported tuple-and-cons tail transaction after exact
+root, shape and capacity checks. The complete-root transaction publishes
+the tuple-plus-cons extent last. Capacity, unsupported imported shapes and
+selected fault points retain the existing replacement path and binary
+accounting; checkpoints, ordering and logical billing remain with the
+consumer. Ordinary copied maps normalize to resident overlays. Original
 persistent values delivered through native ingress can retain Store bases,
 so source qualification follows the actual receiver graph.
 

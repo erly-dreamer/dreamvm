@@ -3556,15 +3556,29 @@ fn snapshot_association_tail_exact_fit_is_atomic_and_survives_collection() {
 fn snapshot_association_step_preserves_fallback_fault_and_complete_roots() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
-    for (free_words, compound, inject_fault) in [
-        (4, false, false),
-        (5, false, false),
-        (8, false, false),
-        (8, true, false),
-        (8, false, true),
+    for (free_words, compound, inline_binary, inject_fault) in [
+        (4, false, false, false),
+        (5, false, false, false),
+        (8, false, false, false),
+        (6, true, false, false),
+        (7, true, false, false),
+        (8, true, false, false),
+        (8, false, true, false),
+        (9, false, true, false),
+        (8, false, false, true),
+        (8, true, false, true),
+        (9, false, true, true),
     ] {
         let value = if compound {
             fragments.tuple_root(&[77]).0
+        } else if inline_binary {
+            let shared = fragments
+                .sealed_inline_binary(ObjectKind::Binary, 32, &[0x0102_0304_0000_0000])
+                .into_shared()
+                .unwrap();
+            let group = shared.publish_roots().unwrap();
+            drop(shared);
+            PersistentRoot::from_fragment_group(group, 0).unwrap()
         } else {
             persistent_small(77)
         };
@@ -3640,13 +3654,22 @@ fn snapshot_association_step_preserves_fallback_fault_and_complete_roots() {
             ),
             (13, 19)
         );
-        let appended = commit.rewritten_existing_roots.is_none();
-        assert_eq!(appended, free_words >= 5 && !compound);
+        let appended = owner_projection_state(&owner).base_address == before.base_address;
+        let required = if compound {
+            7
+        } else if inline_binary {
+            9
+        } else {
+            5
+        };
+        assert_eq!(appended, free_words >= required);
         if appended {
-            assert_eq!(
-                owner_projection_state(&owner).base_address,
-                before.base_address
-            );
+            if compound || inline_binary {
+                assert_eq!(
+                    commit.rewritten_existing_roots.as_deref(),
+                    Some(roots.as_ref())
+                );
+            }
             assert_eq!(roots[2], retained);
         }
         if let Some(rewritten) = commit.rewritten_existing_roots {
@@ -3680,7 +3703,12 @@ fn snapshot_association_step_preserves_fallback_fault_and_complete_roots() {
                 );
                 tuple
                     .with_tuple_element(1, |value| {
-                        if compound {
+                        if inline_binary {
+                            assert_eq!(value.bitstring_bit_len().unwrap(), Some(32));
+                            let mut bytes = [0; 4];
+                            assert!(value.copy_binary_window(0, &mut bytes).unwrap());
+                            assert_eq!(bytes, [1, 2, 3, 4]);
+                        } else if compound {
                             assert_eq!(
                                 value
                                     .with_tuple_element(0, |value| value.as_small())
