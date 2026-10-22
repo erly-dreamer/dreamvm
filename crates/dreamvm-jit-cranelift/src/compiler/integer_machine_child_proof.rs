@@ -145,6 +145,7 @@ fn last_store(
 }
 fn has_guard(
     function: &Function,
+    cfg: &ControlFlowGraph,
     dom: &DominatorTree,
     call: Inst,
     fallback: Block,
@@ -189,6 +190,7 @@ fn has_guard(
                 )
                 && !cycle_bypasses(
                     function,
+                    cfg,
                     call,
                     function
                         .layout
@@ -197,8 +199,7 @@ fn has_guard(
                 )
         })
 }
-fn cycle_bypasses(function: &Function, call: Inst, guard: Block) -> bool {
-    let cfg = ControlFlowGraph::with_function(function);
+fn cycle_bypasses(function: &Function, cfg: &ControlFlowGraph, call: Inst, guard: Block) -> bool {
     let Some(start) = function.layout.inst_block(call) else {
         return true;
     };
@@ -329,6 +330,7 @@ fn parent_guard(
         && dom.dominates(accepted, access, &function.layout)
         && !cycle_bypasses(
             function,
+            cfg,
             access,
             function.layout.inst_block(branch).expect("attached branch"),
         )
@@ -671,6 +673,7 @@ fn verify_body_memory(
                 if write
                     || !has_guard(
                         function,
+                        &cfg,
                         &dom,
                         inst,
                         child.fallback,
@@ -710,6 +713,7 @@ fn verify_body_memory(
                     offset == 0
                         && defined_after_call(
                             function,
+                            &dom,
                             child.call,
                             function.dfg.inst_results(inst)[0],
                         )
@@ -1388,6 +1392,7 @@ fn verify_call(
     let guard = |condition, left, right, immediate| {
         has_guard(
             function,
+            &cfg,
             &dom,
             call,
             fallback.block,
@@ -1409,7 +1414,12 @@ fn verify_call(
     let entered_load = definition(function, entered_state)?;
     if !guard(IntCC::Equal, entered_state, None, Some(0))
         || !dom.dominates(entered_load, call, &function.layout)
-        || cycle_bypasses(function, call, function.layout.inst_block(entered_load)?)
+        || cycle_bypasses(
+            function,
+            &cfg,
+            call,
+            function.layout.inst_block(entered_load)?,
+        )
     {
         return None;
     }
@@ -1471,7 +1481,7 @@ fn verify_call(
             (same(function, arg, params[7])
                 && function.dfg.value_type(value) == I64
                 && dom.dominates(inst, call, &function.layout)
-                && !cycle_bypasses(function, call, function.layout.inst_block(inst)?)
+                && !cycle_bypasses(function, &cfg, call, function.layout.inst_block(inst)?)
                 && guard(IntCC::Equal, value, Some(epoch), None))
             .then_some(value)
         })?;
@@ -1484,6 +1494,7 @@ fn verify_call(
                 if same(function, arg, optional)
                     && !has_guard(
                         function,
+                        &cfg,
                         &dom,
                         inst,
                         fallback.block,
@@ -1628,6 +1639,7 @@ fn verify_call(
     let mut writes = writes.into_inner();
     let (escaped, status_store, success, returned_reductions) = verify_return(
         function,
+        &dom,
         call,
         receipt,
         x,
@@ -1661,19 +1673,18 @@ fn verify_call(
     ))
 }
 
-fn defined_after_call(function: &Function, call: Inst, value: Value) -> bool {
+fn defined_after_call(function: &Function, dom: &DominatorTree, call: Inst, value: Value) -> bool {
     let ValueDef::Result(definition, _) =
         function.dfg.value_def(function.dfg.resolve_aliases(value))
     else {
         return false;
     };
-    let cfg = ControlFlowGraph::with_function(function);
-    let dom = DominatorTree::with_function(function, &cfg);
     definition != call && dom.dominates(call, definition, &function.layout)
 }
 
 fn verify_return(
     function: &Function,
+    dom: &DominatorTree,
     call: Inst,
     receipt: Value,
     child_x: Value,
@@ -1743,14 +1754,14 @@ fn verify_return(
     let (result_store, result) = last_store(function, returned, params[0], 0)?;
     writes.insert(result_store);
     if !same(function, loaded(function, result, 0)?, child_x)
-        || !defined_after_call(function, call, result)
+        || !defined_after_call(function, dom, call, result)
     {
         return None;
     }
     let (remaining_store, remaining) = last_store(function, returned, params[4], 0)?;
     writes.insert(remaining_store);
     if !same(function, loaded(function, remaining, 0)?, child_metadata)
-        || !defined_after_call(function, call, remaining)
+        || !defined_after_call(function, dom, call, remaining)
     {
         return None;
     }
@@ -1759,7 +1770,7 @@ fn verify_return(
     let (remaining_store, remaining) = last_store(function, escaped, params[4], 0)?;
     writes.insert(remaining_store);
     if !same(function, loaded(function, remaining, 0)?, child_metadata)
-        || !defined_after_call(function, call, remaining)
+        || !defined_after_call(function, dom, call, remaining)
         || !same(function, remaining, actual_remaining)
     {
         return None;
