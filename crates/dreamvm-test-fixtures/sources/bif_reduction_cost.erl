@@ -329,9 +329,9 @@ erlang_subtract_oracle() ->
     Receipts = [erlang_subtract_fresh(L, R) || {L, R} <- Cases],
     Tail = lists:duplicate(33, tail),
     {Receipts,
-     erlang_subtract_same([keep, x | Tail], [x], Tail),
+     erlang_subtract_same([keep, x | Tail], [x], 2),
      erlang_subtract_same([keep | lists:seq(1,17)] ++ Tail,
-                         lists:seq(1,17), Tail)}.
+                         lists:seq(1,17), 18)}.
 
 erlang_subtract_fresh(L, R) ->
     Parent = self(),
@@ -350,16 +350,17 @@ erlang_subtract_fresh(L, R) ->
 
 %% Inspect sharing inside the receiver. Exporting a mailbox snapshot would
 %% copy its graph and could not establish identity in the process heap.
-erlang_subtract_same(L, R, Tail) ->
+erlang_subtract_same(L, R, Skip) ->
     Parent = self(),
     Pid = spawn(fun() ->
         receive
-            {Left, Right, Suffix} ->
+            {Left, Right, PrefixLength} ->
+                Suffix = lists:nthtail(PrefixLength, Left),
                 Result = erlang:subtract(Left, Right),
                 Parent ! {self(), erts_debug:same(tl(Result), Suffix)}
         end
     end),
-    Pid ! {L, R, Tail},
+    Pid ! {L, R, Skip},
     receive {Pid, Same} -> Same end.
 
 %% Exercise a large lists:reverse/1 through the real scheduler while a sibling
