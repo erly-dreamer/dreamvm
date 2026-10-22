@@ -1464,10 +1464,9 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
             0,
         ));
     }
-    // Pattern rewrites are applied in order: no_auto_capture first (on the
-    // original source), then anchoring prefixes, then ungreedy, then
-    // PCRE-quirks translation last -- matching `the selected compiler`'s ordering so
-    // inline and pre-compiled patterns are byte-for-byte equivalent.
+    // Pattern rewrites apply no_auto_capture to the original source, then
+    // line-anchor suppression, firstline, ungreedy and PCRE-quirks translation.
+    // Inline and precompiled patterns share this order.
     let mut pat: Cow<'_, str> = if flags.no_auto_capture {
         Cow::Owned(rewrite_no_auto_capture(pattern_str))
     } else {
@@ -1485,6 +1484,7 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
         ));
     }
     if flags.firstline && !flags.anchored {
+        // OTP 29.0.5 pcre2_match.c enables FIRSTLINE only for unanchored searches.
         // PCRE2 `firstline` (OTP re.erl:197): "an unanchored pattern is
         // required to match before or at the first newline in the subject
         // string, though the matched text may continue over the newline."

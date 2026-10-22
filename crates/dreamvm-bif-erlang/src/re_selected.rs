@@ -1392,11 +1392,23 @@ impl RegexJob {
                             self.options.run.noteol,
                             true,
                             |nonempty| {
-                                execute(engine, nonempty, unicode, Some(input.captures), &self.options.run)
+                                execute(
+                                    engine,
+                                    nonempty,
+                                    unicode,
+                                    Some(input.captures),
+                                    &self.options.run,
+                                )
                             },
                         )?
                     } else {
-                        execute(engine, None, unicode, Some(input.captures), &self.options.run)
+                        execute(
+                            engine,
+                            None,
+                            unicode,
+                            Some(input.captures),
+                            &self.options.run,
+                        )
                     }
                 },
             )?;
