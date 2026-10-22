@@ -991,7 +991,7 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                         assert!(probe.root_order_calls > 0);
                     }
                     if !refuse_order_once {
-                        assert!(probe.root_equality_calls > 0);
+                        assert!(probe.root_order_calls > 0);
                     }
                     assert!(!probe.root_refuse_hash_once);
                 } else {

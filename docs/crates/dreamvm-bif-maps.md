@@ -58,7 +58,8 @@ transaction. Only a full-hash collision terminal needs retained-root exact-key
 sorting; singleton terminals use their stored routing hash without rehashing.
 Physical Flat maps retain representation-order snapshots and the existing
 hash-route/exact-collision reconstruction, including valid large Flat maps.
-Ordered/custom-key iteration and small enumeration retain exact-key snapshots.
+Small enumeration retains exact-key snapshots. Ordered/custom-key iteration
+uses representation snapshots followed by exact sorting of retained rows.
 The owning `map_snapshot` consumer uses real committed BEAM builders and
 traversals. Its separate original-root source-kind and collection laws qualify
 physical representation without adding a map owner, cache or production

@@ -630,11 +630,10 @@ impl YieldingBifContinuation for Next {
                             YieldingMapSnapshotRole::Association,
                         )
                     };
-                    // Large unordered producers already order all rows by
-                    // routing hash and exact collision keys in Collect/Sort.
-                    // Keep the complete association schedule in representation
-                    // order instead of sorting the same keys beforehand.
-                    let order = if self.large && !self.ordered {
+                    // Collect/Sort orders large unordered rows by routing hash
+                    // and ordered rows by exact keys. Keep their source schedule
+                    // in representation order instead of sorting keys twice.
+                    let order = if self.large || self.ordered {
                         YieldingMapSnapshotOrder::Representation
                     } else {
                         YieldingMapSnapshotOrder::ExactKey
