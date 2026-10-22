@@ -1606,18 +1606,6 @@ pub(crate) fn lower_integer_body(
                 builder.ins().return_(&[status]);
                 switch_to_block(&mut builder, restore, &variables);
                 let count = builder.ins().iadd_imm(count, -1);
-                #[cfg(feature = "integer-machine-child-jit")]
-                {
-                    let bounded =
-                        builder
-                            .ins()
-                            .icmp(IntCC::UnsignedLessThan, count, inputs.capacity);
-                    let accepted = builder.create_block();
-                    builder
-                        .ins()
-                        .brif(bounded, accepted, &[], defensive_refused, &[]);
-                    switch_to_block(&mut builder, accepted, &variables);
-                }
                 let address = record_address(&mut builder, inputs.parents, count);
                 let saved = builder.ins().load(I64, MemFlagsData::new(), address, 0);
                 let term_load = builder.func.dfg.value_def(saved).unwrap_inst();

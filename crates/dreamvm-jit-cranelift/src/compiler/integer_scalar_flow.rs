@@ -109,6 +109,48 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
         {
             return None;
         }
+        let index = record_index(function, address)?;
+        let InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args,
+        } = function.dfg.insts[definition(function, index)?]
+        else {
+            return None;
+        };
+        if constant(function, args[1]) != Some(u64::MAX) {
+            return None;
+        }
+        let old_count = args[0];
+        // The entry and every guarded push preserve count <= capacity.
+        // Both actual pop reads must take this positive-count edge each time;
+        // the transfer below separately joins old_count to the current SSA.
+        let positive = function.layout.blocks().any(|block| {
+            let Some(branch) = function.layout.last_inst(block) else {
+                return false;
+            };
+            let InstructionData::Brif { arg, .. } = function.dfg.insts[branch] else {
+                return false;
+            };
+            let Some(compare) = definition(function, arg) else {
+                return false;
+            };
+            let InstructionData::IntCompare {
+                opcode: Opcode::Icmp,
+                cond: IntCC::NotEqual,
+                args,
+            } = function.dfg.insts[compare]
+            else {
+                return false;
+            };
+            same(function, args[0], old_count)
+                && constant(function, args[1]) == Some(0)
+                && [parent.term_load, parent.coordinate_load]
+                    .into_iter()
+                    .all(|load| parent_guard(function, &cfg, &dom, branch, load))
+        });
+        if !positive {
+            return None;
+        }
         let dispatch = function.layout.inst_block(parent.dispatch_branch)?;
         let saved = *function.dfg.inst_results(parent.term_load).first()?;
         let payload = function.layout.block_insts(dispatch).any(|inst| {
@@ -143,10 +185,7 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
                 }
             }
         }
-        insert(
-            parent.dispatch_branch,
-            Event::Pop(record_index(function, address)?),
-        )?;
+        insert(parent.dispatch_branch, Event::Pop(index))?;
     }
     for site in &draft.publications {
         insert(site.reload_reductions, Event::Reload(0))?;
@@ -305,7 +344,7 @@ pub(super) fn verify(
     draft: &IntegerBodyDraft,
     params: &[Value],
     child: Option<&ChildMemory>,
-) -> Option<()> {
+) -> Option<BTreeSet<Inst>> {
     let function = &draft.context.func;
     let entry = function.layout.blocks().next()?;
     if draft.scalar_entries.len() != function.layout.blocks().count()
@@ -371,5 +410,15 @@ pub(super) fn verify(
         });
         transfer(draft, params, &events, block, incoming, true)?;
     }
-    Some(())
+    // These accesses use current_count - 1 under current_count != 0. Exact
+    // SSA transitions and metadata validity above close the induction; the
+    // memory consumer still qualifies entry domination and every guarded
+    // push, as well as the actual address, width and record offsets.
+    Some(
+        draft
+            .parent_restores
+            .iter()
+            .flat_map(|parent| [parent.term_load, parent.coordinate_load])
+            .collect(),
+    )
 }

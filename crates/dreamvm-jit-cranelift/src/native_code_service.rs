@@ -4502,6 +4502,24 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "integer-machine-child-jit")]
+    #[test]
+    fn real_scheduler_fib_native_parent_boundaries() {
+        for (n, capacity, deopts) in [(2, 1, false), (2, 0, true), (0, 0, false)] {
+            // The helper checks the original real fixture's exact result.
+            let counts = real_scheduler_fib_native(n, capacity, false);
+            assert!(counts.calls > 0, "actual native entry: {counts:?}");
+            assert_eq!(counts.exits[4], 0, "no invalid refusal: {counts:?}");
+            if deopts {
+                assert!(counts.exits[3] > 0, "zero-capacity push deopts: {counts:?}");
+            } else {
+                assert!(counts.exits[0] > 0, "actual native return: {counts:?}");
+                assert_eq!(counts.exits[3], 0, "bounded pop or leaf return: {counts:?}");
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_short_external_leaf_preserves_normal_tail_and_deopt() {

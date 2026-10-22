@@ -106,6 +106,15 @@ unpacked SSA. Payload parent stores encode Small words; native reentry keeps
 that same body's parent prefix. Ordinary bytecode ancestors remain outside
 the native bank, and bodies carrying opaque parents use tagged SSA. Cold
 input exits preserve the current budget and parent count.
+The completed consumer proves parent pop bounds inductively instead of
+rechecking capacity on every return. Its actual accepted entry bounds the
+count by capacity and capacity by the hard maximum. Every push takes its
+strict capacity guard before incrementing; every pop takes the exclusive
+positive-count edge before reading the record at exactly count minus one.
+The consumer qualifies both reads, their entry domination and absence of a
+guard-bypassing cycle. Exact SSA edges and metadata provenance preserve that
+same count across canonical reload and synchronous child return. Unreachable
+parent reads cannot supply their own entry bound.
 Ordinary Refused remains an unchanged input or selector
 failure, never an expected numeric mismatch after a caller pays entry.
 The completed consumer closes every predecessor of the structural entry

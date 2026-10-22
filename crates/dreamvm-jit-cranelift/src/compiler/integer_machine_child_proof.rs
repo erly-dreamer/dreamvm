@@ -311,15 +311,61 @@ fn comparison(
     })
 }
 
-/// Both parent operations use exactly parents + index * 16. A dominating
-/// unsigned bound proves that address without a general alias/range engine.
+/// Taking the true edge must be the only way to enter its accepted block.
+/// Dominating the block alone would also admit a rejected edge routed there.
+fn parent_guard(
+    function: &Function,
+    cfg: &ControlFlowGraph,
+    dom: &DominatorTree,
+    branch: Inst,
+    access: Inst,
+) -> bool {
+    let InstructionData::Brif { blocks, .. } = function.dfg.insts[branch] else {
+        return false;
+    };
+    let accepted = blocks[0].block(&function.dfg.value_lists);
+    accepted != blocks[1].block(&function.dfg.value_lists)
+        && cfg.pred_iter(accepted).all(|pred| pred.inst == branch)
+        && dom.dominates(branch, access, &function.layout)
+        && dom.dominates(accepted, access, &function.layout)
+        && !cycle_bypasses(
+            function,
+            access,
+            function.layout.inst_block(branch).expect("attached branch"),
+        )
+}
+
+/// Both parent operations use exactly parents + index * 16. Pushes retain
+/// their unsigned bound; scalar flow proves pops from the bounded current
+/// count and its positive-count edge. No general alias/range engine is used.
 fn parent_address(
     function: &Function,
+    cfg: &ControlFlowGraph,
     dom: &DominatorTree,
     access: Inst,
     address: Value,
     params: &[Value],
+    bounded_pop: bool,
 ) -> bool {
+    let Some(entry) = function.layout.blocks().next() else {
+        return false;
+    };
+    let Some(bounds) = function.layout.last_inst(entry) else {
+        return false;
+    };
+    let InstructionData::Brif { blocks, .. } = function.dfg.insts[bounds] else {
+        return false;
+    };
+    // An unreachable induction cycle cannot establish its own entry bound.
+    if !dom.dominates(bounds, access, &function.layout)
+        || !dom.dominates(
+            blocks[0].block(&function.dfg.value_lists),
+            access,
+            &function.layout,
+        )
+    {
+        return false;
+    }
     let Some(add) = definition(function, address) else {
         return false;
     };
@@ -347,26 +393,19 @@ fn parent_address(
         return false;
     }
     let index = args[0];
+    if bounded_pop {
+        return true;
+    }
     function
         .layout
         .blocks()
         .flat_map(|block| function.layout.block_insts(block))
         .any(|branch| {
-            let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else {
+            let InstructionData::Brif { arg, .. } = function.dfg.insts[branch] else {
                 return false;
             };
             comparison(function, arg, IntCC::UnsignedLessThan, index, params[3])
-                && dom.dominates(branch, access, &function.layout)
-                && dom.dominates(
-                    blocks[0].block(&function.dfg.value_lists),
-                    access,
-                    &function.layout,
-                )
-                && !cycle_bypasses(
-                    function,
-                    access,
-                    function.layout.inst_block(branch).expect("attached branch"),
-                )
+                && parent_guard(function, cfg, dom, branch, access)
         })
 }
 
@@ -509,6 +548,7 @@ fn verify_body_memory(
     draft: &IntegerBodyDraft,
     params: &[Value],
     child: Option<&ChildMemory>,
+    bounded_pops: &BTreeSet<Inst>,
 ) -> Option<()> {
     let function = &draft.context.func;
     let cfg = ControlFlowGraph::with_function(function);
@@ -602,7 +642,17 @@ fn verify_body_memory(
             return None;
         }
         if parent_accesses.contains(&inst) {
-            if ![0, 8].contains(&offset) || !parent_address(function, &dom, inst, base, params) {
+            if ![0, 8].contains(&offset)
+                || !parent_address(
+                    function,
+                    &cfg,
+                    &dom,
+                    inst,
+                    base,
+                    params,
+                    bounded_pops.contains(&inst),
+                )
+            {
                 return None;
             }
             continue;
@@ -1132,8 +1182,8 @@ pub(crate) fn verify_body(
         }
         _ => return None,
     }
-    scalar_flow::verify(draft, params, child_memory.as_ref())?;
-    verify_body_memory(draft, params, child_memory.as_ref())?;
+    let bounded_pops = scalar_flow::verify(draft, params, child_memory.as_ref())?;
+    verify_body_memory(draft, params, child_memory.as_ref(), &bounded_pops)?;
     for index in 0..function.dfg.num_insts() {
         let inst = Inst::from_u32(u32::try_from(index).ok()?);
         if function.dfg.insts[inst].opcode() == Opcode::Return && !returns.contains(&inst) {
@@ -2090,6 +2140,7 @@ pub(crate) fn verify_entry(
 mod tests {
     use super::*;
     use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    use cranelift_codegen::ir::types::I8;
     use cranelift_codegen::ir::{InstBuilder, MemFlagsData};
 
     fn draft(fixture: &str, head: &str) -> (IntegerBodyDraft, NativeFunctionIdentity) {
@@ -2717,6 +2768,255 @@ mod tests {
                 verify_body(&draft, identity).is_none(),
                 "parent mutation {mutation}"
             );
+        }
+    }
+
+    #[test]
+    fn parent_induction_requires_original_entry_bounds() {
+        for mutation in 0..4 {
+            let (mut draft, identity) = draft("fib", "fib");
+            assert!(verify_body(&draft, identity).is_some());
+            let function = &mut draft.context.func;
+            let entry = function.layout.blocks().next().unwrap();
+            let params = function.dfg.block_params(entry).to_vec();
+            let branch = function.layout.last_inst(entry).unwrap();
+            let bounded = definition(function, function.dfg.inst_args(branch)[0]).unwrap();
+            let condition = function.dfg.inst_args(bounded)[usize::from(mutation >= 2)];
+            let compare = definition(function, condition).unwrap();
+            if mutation % 2 == 0 {
+                let InstructionData::IntCompare { cond, .. } = &mut function.dfg.insts[compare]
+                else {
+                    unreachable!()
+                };
+                *cond = IntCC::UnsignedGreaterThanOrEqual;
+            } else {
+                let value = if mutation == 1 {
+                    FuncCursor::new(function)
+                        .at_inst(compare)
+                        .ins()
+                        .iconst(I64, -1)
+                } else {
+                    params[9]
+                };
+                function.dfg.inst_args_mut(compare)[1] = value;
+            }
+            cranelift_codegen::verify_function(
+                function,
+                &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+            )
+            .expect("entry-bound mutation retains valid CLIF");
+            assert!(
+                verify_body(&draft, identity).is_none(),
+                "mutation {mutation}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_induction_requires_strict_push_guard_and_exact_increment() {
+        for mutation in 0..4 {
+            let (mut draft, identity) = draft("fib", "fib");
+            assert!(verify_body(&draft, identity).is_some());
+            let update = draft.parents[0].count_update;
+            let function = &mut draft.context.func;
+            let entry = function.layout.blocks().next().unwrap();
+            let capacity = function.dfg.block_params(entry)[3];
+            let count = function.dfg.inst_args(update)[0];
+            let branch = function
+                .layout
+                .blocks()
+                .filter_map(|block| function.layout.last_inst(block))
+                .find(|branch| {
+                    matches!(function.dfg.insts[*branch], InstructionData::Brif { arg, .. }
+                        if comparison(function, arg, IntCC::UnsignedLessThan, count, capacity))
+                })
+                .unwrap();
+            match mutation {
+                0 => {
+                    let compare = definition(function, function.dfg.inst_args(branch)[0]).unwrap();
+                    let InstructionData::IntCompare { cond, .. } = &mut function.dfg.insts[compare]
+                    else {
+                        unreachable!()
+                    };
+                    *cond = IntCC::UnsignedLessThanOrEqual;
+                }
+                1 => {
+                    let wrong = FuncCursor::new(function)
+                        .at_inst(update)
+                        .ins()
+                        .iconst(I64, 2);
+                    function.dfg.inst_args_mut(update)[1] = wrong;
+                }
+                2 => {
+                    let InstructionData::Brif { blocks, .. } = &mut function.dfg.insts[branch]
+                    else {
+                        unreachable!()
+                    };
+                    blocks[1] = blocks[0];
+                }
+                _ => {
+                    let always = FuncCursor::new(function)
+                        .at_inst(branch)
+                        .ins()
+                        .iconst(I8, 1);
+                    function.dfg.inst_args_mut(branch)[0] = always;
+                }
+            }
+            cranelift_codegen::verify_function(
+                function,
+                &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+            )
+            .expect("push mutation retains valid CLIF");
+            assert!(
+                verify_body(&draft, identity).is_none(),
+                "mutation {mutation}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_pop_requires_positive_current_count_and_exact_decrement() {
+        for mutation in 0..7 {
+            let (mut draft, identity) = draft("fib", "fib");
+            assert!(verify_body(&draft, identity).is_some());
+            let parent = &draft.parent_restores[0];
+            let loads = [parent.term_load, parent.coordinate_load];
+            let function = &mut draft.context.func;
+            let address = definition(function, function.dfg.inst_args(loads[0])[0]).unwrap();
+            let scale = definition(function, function.dfg.inst_args(address)[1]).unwrap();
+            let index = function.dfg.inst_args(scale)[0];
+            let decrement = definition(function, index).unwrap();
+            let count = function.dfg.inst_args(decrement)[0];
+            let branch = function
+                .layout
+                .blocks()
+                .filter_map(|block| function.layout.last_inst(block))
+                .find(|branch| {
+                    matches!(function.dfg.insts[*branch], InstructionData::Brif { arg, .. }
+                        if compared_constant(function, arg, IntCC::NotEqual, count, 0))
+                })
+                .unwrap();
+            match mutation {
+                0 => {
+                    let compare = definition(function, function.dfg.inst_args(branch)[0]).unwrap();
+                    let InstructionData::IntCompare { cond, .. } = &mut function.dfg.insts[compare]
+                    else {
+                        unreachable!()
+                    };
+                    *cond = IntCC::Equal;
+                }
+                1 => {
+                    let always = FuncCursor::new(function)
+                        .at_inst(branch)
+                        .ins()
+                        .iconst(I8, 1);
+                    function.dfg.inst_args_mut(branch)[0] = always;
+                }
+                2 => {
+                    let InstructionData::Brif { blocks, .. } = &mut function.dfg.insts[branch]
+                    else {
+                        unreachable!()
+                    };
+                    blocks[1] = blocks[0];
+                }
+                3 => {
+                    let wrong = FuncCursor::new(function)
+                        .at_inst(decrement)
+                        .ins()
+                        .iconst(I64, -2);
+                    function.dfg.inst_args_mut(decrement)[1] = wrong;
+                }
+                4 => function.dfg.inst_args_mut(scale)[0] = count,
+                5 => {
+                    let entry = function.layout.blocks().next().unwrap();
+                    function.dfg.inst_args_mut(decrement)[0] = function.dfg.block_params(entry)[9];
+                }
+                _ => {
+                    // Move the real address and reads before the same guard,
+                    // and update the emitter locator to match the new layout.
+                    // Neither that locator nor valid SSA authorizes the reads.
+                    let owner = function.layout.inst_block(branch).unwrap();
+                    let count = function.dfg.resolve_aliases(count);
+                    function.dfg.inst_args_mut(decrement)[0] = count;
+                    for inst in [decrement, scale, address, loads[0], loads[1]] {
+                        function.layout.remove_inst(inst);
+                        function.layout.insert_inst(inst, branch);
+                    }
+                    draft.parent_restores[0].block = owner;
+                }
+            }
+            cranelift_codegen::verify_function(
+                function,
+                &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+            )
+            .expect("pop mutation retains valid CLIF");
+            assert!(
+                verify_body(&draft, identity).is_none(),
+                "mutation {mutation}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreachable_parent_pop_cannot_invent_an_entry_bound() {
+        let (mut draft, identity) = draft("fib", "fib");
+        assert!(verify_body(&draft, identity).is_some());
+        let load = draft.parent_restores[0].term_load;
+        let restore = draft.parent_restores[0].block;
+        let function = &mut draft.context.func;
+        let cfg = ControlFlowGraph::with_function(function);
+        let branch = cfg.pred_iter(restore).next().unwrap().inst;
+        let InstructionData::Brif { blocks, .. } = &mut function.dfg.insts[branch] else {
+            unreachable!()
+        };
+        blocks[0] = blocks[1];
+        let entry = function.layout.blocks().next().unwrap();
+        let params = function.dfg.block_params(entry);
+        let cfg = ControlFlowGraph::with_function(function);
+        let dom = DominatorTree::with_function(function, &cfg);
+        assert!(!parent_address(
+            function,
+            &cfg,
+            &dom,
+            load,
+            function.dfg.inst_args(load)[0],
+            params,
+            true,
+        ));
+        assert!(verify_body(&draft, identity).is_none());
+    }
+
+    #[test]
+    fn parent_induction_rejects_changed_reload_or_child_count() {
+        for child in [false, true] {
+            let (mut draft, identity) = if child {
+                draft("jit_callext_a", "run")
+            } else {
+                draft("fib", "fib")
+            };
+            assert!(verify_body(&draft, identity).is_some());
+            if child {
+                let function = &mut draft.context.func;
+                let entry = function.layout.blocks().next().unwrap();
+                let params = function.dfg.block_params(entry).to_vec();
+                let call = machine_call(function);
+                let (store, _) = last_store(function, call, params[4], 24).unwrap();
+                function.dfg.inst_args_mut(store)[0] = params[5];
+            } else {
+                let reload = draft.publications[0].reload_parent_count;
+                let InstructionData::Load { offset, .. } =
+                    &mut draft.context.func.dfg.insts[reload]
+                else {
+                    unreachable!()
+                };
+                *offset = 0.into();
+            }
+            cranelift_codegen::verify_function(
+                &draft.context.func,
+                &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+            )
+            .expect("count mutation retains valid CLIF");
+            assert!(verify_body(&draft, identity).is_none(), "child {child}");
         }
     }
 
