@@ -686,29 +686,43 @@ fn check_printer_root_order(refuse_order_once: bool) {
 #[cfg(feature = "test-observability")]
 #[test]
 fn real_map_construction_root_order_survives_live_collection() {
-    check_map_root_operations(false, false);
+    check_map_root_operations(None, false);
 }
 
 #[cfg(feature = "test-observability")]
 #[test]
 fn real_map_construction_root_order_allocation_is_terminal() {
-    check_map_root_operations(false, true);
+    check_map_root_operations(None, true);
 }
 
 #[cfg(feature = "test-observability")]
 #[test]
 fn real_map_iterator_root_operations_survive_live_collection() {
-    check_map_root_operations(true, false);
+    check_map_root_operations(Some("iterator_nested_hybrid"), false);
 }
 
 #[cfg(feature = "test-observability")]
 #[test]
 fn real_map_iterator_root_operations_allocation_is_terminal() {
-    check_map_root_operations(true, true);
+    check_map_root_operations(Some("iterator_nested_hybrid"), true);
 }
 
 #[cfg(feature = "test-observability")]
-fn check_map_root_operations(iterator: bool, refuse_order_once: bool) {
+#[test]
+fn real_map_iterator_binary_collision_survives_live_collection() {
+    check_map_root_operations(Some("iterator_binary_pair"), false);
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn real_map_iterator_binary_collision_allocation_is_terminal() {
+    check_map_root_operations(Some("iterator_binary_pair"), true);
+}
+
+#[cfg(feature = "test-observability")]
+fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_once: bool) {
+    let iterator = iterator_entry.is_some();
+    let binary_pair = iterator_entry == Some("iterator_binary_pair");
     use erly_etf::Term;
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
@@ -767,11 +781,7 @@ fn check_map_root_operations(iterator: bool, refuse_order_once: bool) {
                 .prepare_selected_direct_entry(
                     scheduler
                         .atom_table()
-                        .intern(if iterator {
-                            "iterator_nested_hybrid"
-                        } else {
-                            "constructor_nested_hybrid"
-                        })
+                        .intern(iterator_entry.unwrap_or("constructor_nested_hybrid"))
                         .unwrap(),
                     &[],
                 )
@@ -822,7 +832,12 @@ fn check_map_root_operations(iterator: bool, refuse_order_once: bool) {
                             gc_before = Some(scheduler.vm_registries().gc_accounting.totals().0);
                             PROBE.with(|probe| {
                                 let mut probe = probe.borrow_mut();
-                                if iterator {
+                                if binary_pair {
+                                    // Construction is complete before this iterator snapshot.
+                                    // Only subsequent full-hash tie comparisons count.
+                                    probe.root_order_calls = 0;
+                                    probe.root_refuse_order_once = refuse_order_once;
+                                } else if iterator {
                                     probe.root_refuse_hash_once = refuse_order_once;
                                 } else {
                                     probe.root_refuse_order_once = refuse_order_once;
@@ -914,6 +929,9 @@ fn check_map_root_operations(iterator: bool, refuse_order_once: bool) {
                 let probe = probe.borrow();
                 if iterator {
                     assert!(probe.root_hash_calls > 0);
+                    if binary_pair {
+                        assert!(probe.root_order_calls > 0);
+                    }
                     if !refuse_order_once {
                         assert!(probe.root_equality_calls > 0);
                     }

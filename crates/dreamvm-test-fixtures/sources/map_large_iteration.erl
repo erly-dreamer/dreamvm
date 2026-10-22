@@ -6,6 +6,7 @@
 %% continuation shape used by maps:to_list/1.
 -module(map_large_iteration).
 -export([run/0, compound_hash_iteration/0, iterator_nested_hybrid/0,
+         iterator_binary_pair/0,
          iterator_receipts/0, enumeration_receipts/0, ordinary_receipts/0,
          ordered_prefix_validation/0]).
 
@@ -94,6 +95,26 @@ iterator_nested_hybrid() ->
     Original = maps:get(First, Map),
     changed = maps:get(First, Updated),
     Expected = lists:sort(walk(Old, [])),
+    true.
+
+%% These distinct binaries share DREAM's full retained-root hash. This is
+%% not a claim about OTP's internal hash or packed iterator coordinates.
+iterator_binary_pair() ->
+    A = <<0:64, 0:64>>,
+    B = <<1:64, 13273473002673812088:64>>,
+    Pairs = [{A, first_binary}, {B, second_binary} |
+             [{I, {value, I}} || I <- lists:seq(1, 38)]],
+    Expected = lists:sort(Pairs),
+    Map = maps:from_list(Pairs),
+    Expected = lists:sort(walk(maps:iterator(Map), [])),
+    Expected = maps:to_list(maps:iterator(Map, ordered)),
+    Expected = lists:sort(maps:to_list(Map)),
+    Keys = [K || {K, _} <- Expected],
+    Keys = lists:sort(maps:keys(Map)),
+    Values = lists:sort([V || {_, V} <- Expected]),
+    Values = lists:sort(maps:values(Map)),
+    first_binary = maps:get(A, Map),
+    second_binary = maps:get(B, Map),
     true.
 
 %% Diagnostic receipts for the actual primitive, not a derived per-pair bill.
