@@ -2069,12 +2069,24 @@ impl ProcessKernel {
         // selected receive coordinate until its original task commits removal.
         // Front direct kill keeps the preceding scalar path.
         #[cfg(feature = "beam")]
+        let required_signal_service = self
+            .residents
+            .resident_required_inbox_prefix(resident_pid)
+            .ok()
+            .flatten()
+            .is_some_and(|prefix| {
+                matches!(
+                    prefix,
+                    crate::resident_store::RequiredInboxPrefix::Draining { .. }
+                ) && prefix.folds_signals()
+            });
+        #[cfg(feature = "beam")]
         if self
             .with_beam_task(pid, |task| {
                 task.interp.has_active_resident_receive_candidate()
             })
             .unwrap_or(false)
-            && !self.is_draining_required_inbox_signals(resident_pid)
+            && !required_signal_service
         {
             return SelectedSignalFoldService::Retry;
         }
