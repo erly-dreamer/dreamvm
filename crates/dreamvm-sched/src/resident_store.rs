@@ -15180,9 +15180,12 @@ mod tests {
     // OTP's `ErtsMsgQMarkers *`), which stays `None` until `recv_marker_reserve`
     // runs on a non-empty mailbox.
     //
-    // 1344 = 1296 + 48 (`Process` 824 -> 864 + alignment): `Process` added
-    // `heap_fragment_words` and `SystemTaskOwnerExitDecision` fields on `origin/main`.
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1344;
+    // The BEAM test-observability composition measures Process=896,
+    // ResidentBody=1312 and ResidentSlot=80. The explicit inner/fetched inbox
+    // segments and typed required-prefix receipt accept 48 bytes over the
+    // prior 1344-byte baseline (3.57% of store structure). This records the
+    // slot plus body cost, not whole-process PSS or a memory saving.
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1392;
 
     /// Structural density of one current resident.
     ///
