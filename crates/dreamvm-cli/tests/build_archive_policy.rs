@@ -6,9 +6,6 @@
 mod boot_image_producer;
 #[path = "../build_support.rs"]
 mod build_support;
-#[path = "../build.rs"]
-#[allow(dead_code)]
-mod source_build;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -41,7 +38,7 @@ fn source_bundle_excludes_text_and_cbor_crash_dumps() {
             b"source input",
         );
     }
-    let bytes = source_build::pack_source_workspaces(&dream, &erly).unwrap();
+    let bytes = build_support::pack_source_workspaces(&dream, &erly).unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     for prefix in ["dreamvm", "erly"] {
         assert!(archive.by_name(&format!("{prefix}/Cargo.toml")).is_ok());
