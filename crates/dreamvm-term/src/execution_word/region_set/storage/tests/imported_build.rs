@@ -8499,6 +8499,7 @@ fn measure_literal_origin_owned_import() {
         "small" => (2, 2, false),
         "medium" => (8, 16, false),
         "populated" => (8, 16, true),
+        "large" => (8, 256, true),
         _ => panic!("unknown literal import case"),
     };
     let owners = std::env::var("DREAMVM_LITERAL_IMPORT_OWNERS").unwrap_or_else(|_| "shared".into());
