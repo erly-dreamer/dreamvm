@@ -139,6 +139,8 @@ the crate a leaf in the (test-infra) dependency graph.
 Unit tests cover the port-file round trip (write then read), the
 `None` fallback on absent / malformed / zero-port files (via the
 injectable-path `read_port_file_at`), the absolute + correctly-named
-path resolution, and that `free_port` yields a non-zero port. The
+path resolution, default and relative-target fallback, absolute-target
+selection without process-environment mutation, and that `free_port` yields
+a non-zero port. The
 end-to-end start/kill lifecycle against a real `epmd` is exercised
 by `xtask preflight` itself.

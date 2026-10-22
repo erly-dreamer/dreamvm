@@ -104,8 +104,12 @@ impl std::error::Error for Error {
 /// is ignored in favour of the workspace path so two processes cannot
 /// diverge on differing cwds.
 pub fn port_file_path() -> PathBuf {
-    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(v) if PathBuf::from(&v).is_absolute() => PathBuf::from(v),
+    port_file_path_for_target(std::env::var_os("CARGO_TARGET_DIR").as_deref())
+}
+
+fn port_file_path_for_target(target: Option<&std::ffi::OsStr>) -> PathBuf {
+    let target_dir = match target {
+        Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
         _ => workspace_root().join("target"),
     };
     target_dir.join(PORT_FILE_NAME)
@@ -277,13 +281,31 @@ mod tests {
             path.file_name().and_then(|n| n.to_str()),
             Some(PORT_FILE_NAME)
         );
+    }
+
+    #[test]
+    fn port_file_path_defaults_to_workspace_target() {
         assert_eq!(
-            path.parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str()),
-            Some("target"),
-            "default (no absolute CARGO_TARGET_DIR) resolution lands in \
-             <workspace>/target"
+            port_file_path_for_target(None),
+            workspace_root().join("target").join(PORT_FILE_NAME)
+        );
+    }
+
+    #[test]
+    fn port_file_path_ignores_relative_target() {
+        assert_eq!(
+            port_file_path_for_target(Some(Path::new("custom-target").as_os_str())),
+            workspace_root().join("target").join(PORT_FILE_NAME)
+        );
+    }
+
+    #[test]
+    fn port_file_path_uses_absolute_target() {
+        let target = workspace_root().join("custom-target");
+        assert!(target.is_absolute());
+        assert_eq!(
+            port_file_path_for_target(Some(target.as_os_str())),
+            target.join(PORT_FILE_NAME)
         );
     }
 
