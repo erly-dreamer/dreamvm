@@ -143,12 +143,14 @@ sole audited seam and receives no new general unsafe permission.
 
 ### Measured boundary and remaining host consumers
 
-The matched whole-CLI comparison against the original frozen actual-main
-baseline records cross-module CPU -23.66% and instructions -30.18%,
-Fibonacci CPU +2.03% and instructions +0.308%, and nested-control
-instructions +2.014% with CPU inconclusive. These costs qualify the bounded
-capability decision, not neutral cost, noninferiority, full S4, ABI 4.0 or
-original-basket recovery. Broader ADR 0062 remains proposed.
+Select the bounded capability with an explicit tradeoff: the frozen prototype
+improves its cross-module target while controls retain costs and uncertainty.
+This is not a neutral-cost or noninferiority decision. Prototype feature
+measurements do not qualify the final ordinary default composition. The dated
+run evidence owns exact source/product identities, initial and confirmation
+phases, and numerical results; [performance status](../perf/status.md) owns
+current qualification. Full S4, ABI 4.0 and original-basket recovery remain
+open, and broader ADR 0062 remains proposed.
 
 Only already-loaded, eligible user-module CallExt targets with one closed
 child enter the linked machine path. Unsupported source, nested external

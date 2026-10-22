@@ -6,9 +6,12 @@ Status: Selected by the
 [runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
 
 Current loader, sealed artifact, bounded VM-local store, generation binding,
-and scheduled integer invocation support the ordinary default candidate.
-Invocation consumes current C1/C3 owners; integrated performance and broad
-native lifecycle acceptance remain open. Scoped term-control and other product
+and scheduled integer invocation implement the selected bounded ABI 2.1
+capability under the existing execution-word default. Retired integer ABI 2.0
+discriminant 2 rejects; other historical product encodings remain unchanged.
+Invocation consumes current C1/C3 owners. Final default performance
+qualification, broad S4 and native lifecycle acceptance remain separate open
+obligations. Scoped term-control and other product
 experiments qualify only their measured surface and do not establish general
 same-pid parent reconstruction.
 
@@ -430,9 +433,10 @@ dispatch authority.
 
 ## Documentation and activation boundary
 
-The selected integer default candidate implements actual P1 through P4 and
-scheduled invocation. Its broader acceptance remains subject to integrated
-correctness and performance recovery. The term-control producer and scoped
+The selected bounded ABI 2.1 integer default implements actual P1 through P4
+and scheduled invocation. Broader S4, native lifecycle, general same-pid
+reconstruction and original-basket recovery remain open. Final ordinary
+default qualification is separate from frozen prototype evidence. The term-control producer and scoped
 consumer do not establish machine execution; ADR 0054 governs their actual
 invocation and promotion evidence. Neither product admits the historical
 owning-term tag or changes the term schemas owned by ADR 0041.

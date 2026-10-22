@@ -72,10 +72,11 @@ loop. Retired integer ABI 2.0 and its temporary selector are removed. The
 completed-CLIF and sealed-object proofs remain required. Scoped term-control
 ABI 3.0 and prepared-effect products keep their independent contracts.
 
-Measured target CPU falls 23.66% and instructions 30.18%; Fibonacci CPU rises
-2.03% and instructions 0.308%; nested instructions rise 2.014% with CPU
-inconclusive. This is bounded capability with explicit costs, not full S4,
-ABI 4.0, neutral overhead, noninferiority or original-basket recovery.
+The capability accepts a measured cross-module gain alongside control costs
+and uncertainty. Its source selection does not qualify the final ordinary
+default composition or establish neutral overhead, noninferiority, full S4,
+ABI 4.0 or original-basket recovery. Dated performance evidence owns the exact
+products, phases and numerical observations.
 L3 is met only inside this admitted closed-child boundary. Cold/refused
 admission, multiple-source callers, children with external calls and binary/BIF
 projections retain their original host consumers. The broader L3 target and

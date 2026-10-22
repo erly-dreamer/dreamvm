@@ -8,9 +8,13 @@ deletion obligations; current activation is described by the
 
 The owning-term LegacyOwningAbi12 and per-hook publication authority are
 removed. The VM-local service, exact generation owner, artifact binding, and
-bounded integer invocation support the ordinary default candidate. Scoped
+bounded integer invocation implement the selected ABI 2.1 capability under
+the existing execution-word default. Retired integer discriminator 2 rejects;
+other historical product encodings remain unchanged. Scoped
 term-control and prepared-effect experiments qualify only their actual surface;
-general statepoints, reentry, and integrated performance remain open.
+general same-pid statepoints and reentry, broad native lifecycle, S4 and
+original-basket recovery remain open. Final default product qualification is
+separate from frozen prototype measurements.
 
 Rows naming a legacy current owner describe the inventory's capture point,
 not a live runtime or a permission to restore it. Earlier source or loader

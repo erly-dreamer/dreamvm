@@ -8,8 +8,9 @@ The selected
 defines the executable-product and generation-binding join. This crate now
 implements its closed product, persistent key, and
 opaque VM-local service-lifetime vocabulary. Concrete storage and compilation
-remain backend concerns, while later VM-local binding authorities remain
-outside this slice. One service construction now also splits a private
+remain backend concerns. Concrete VM-local binding and invocation authorities
+remain with the backend, code server and runtime. One service construction
+now also splits a private
 provenance allocation into move-only backend and code-server halves. That
 pairing is not semantic VM identity and exposes no equality, query,
 serialization, or reconstruction surface.
@@ -26,15 +27,17 @@ its backend. This crate exposes only stateless per-VM construction, immutable
 finalized plan facts, and one-way close. It exposes no store, key, artifact,
 address, binding, publication, invocation, or backend query. The code server's
 P4 generation-seal prerequisite now consumes the one-shot construction grant;
-the P4 service directory and binding-open protocol remain absent, and public
-AOT status is unchanged.
+the backend implements the P4 service directory and binding-open protocol.
+This contract crate grants no invocation authority, and public AOT status is
+unchanged.
 
 [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)
-selects `ExecutionWordIntegerMachineChildAbi21` with a distinct persistent-key branch that
-requires actual reconstruction and provider-layout fingerprints. The legacy
+selects `ExecutionWordIntegerMachineChildAbi21` with a distinct persistent-key
+branch that requires actual reconstruction and provider-layout fingerprints. The legacy
 constructor cannot create that branch, and strict decoding rejects truncated
-or retagged legacy inputs. Selection does not open runtime execution: the
-complete service binding and production RunLease invocation remain gated.
+or retagged legacy inputs. This crate does not invoke native code. The JIT
+backend selects bounded ABI 2.1 through its existing execution-word default, retaining
+the complete service binding and original production RunLease authority.
 Canonical key and manifest inspection remain passive validation surfaces.
 
 [ADR 0054](../decisions/0054-scoped-term-control-native-product.md) selects a
@@ -487,9 +490,9 @@ binding directory or artifact owner.
 ### Selected integer product identity
 
 ADR 0053 selects `ExecutionWordIntegerMachineChildAbi21`, product discriminant 10 and ABI
-2.1, independently from gated invocation. Retired integer discriminant 2 is
-rejected; no ABI 2.0 variant or layout remains selected. Artifact-key v2 keeps historical
-product bytes unchanged. Its selected integer branch requires reconstruction
+2.1, independently from invocation authority. Retired integer discriminant 2
+is rejected; no ABI 2.0 variant or layout remains selected. Artifact-key v2
+keeps other historical product encodings unchanged. Its selected integer branch requires reconstruction
 and provider-layout fingerprints immediately after the product tag, before the
 existing schema inputs. A private closed input enum distinguishes this branch
 from the historical product, which has no such fingerprint fields. The typed

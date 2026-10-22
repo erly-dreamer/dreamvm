@@ -175,14 +175,11 @@ native-host send path (compatibility analysis, S3).
 
 ### S4: native frames are real frames, and native code links natively
 
-The selected bounded ABI 2.1 integer capability admits one already-loaded
-closed user-module CallExt child under the existing execution-word default.
-Its matched target costs 23.66% less CPU and 30.18% fewer instructions;
-Fibonacci costs 2.03% more CPU and 0.308% more instructions; nested
-instructions rise 2.014% with CPU inconclusive. Unsupported, nested,
-cold/refused and binary/BIF paths retain their original host consumers.
-This is not full S4, ABI 4.0, noninferiority or original-basket recovery.
-The broader design below and ADR 0062 remain open.
+The [current bounded production boundary](../design/s4-native-frames-and-links.md#current-abi-production-boundary)
+is selected separately from the remaining S4 outcomes below. Broader linked
+calls, frame walking, helper coverage and original-basket recovery remain open
+under the proposed ADR 0062. Numerical qualification belongs in the dated
+performance evidence, not this remaining-work plan.
 
 [Outline design](../design/s4-native-frames-and-links.md). Four parts:
 in-slot continuation at budget expiry while the scheduler has nothing else

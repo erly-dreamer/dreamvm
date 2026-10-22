@@ -9,12 +9,11 @@ qualification and the sealed finished-object proof remain mandatory before
 integer text can execute. Scoped term-control ABI 3.0 and prepared-effect
 products retain their genuine consumers and independent contracts.
 
-The measured cross-module workload costs 23.66% less CPU and 30.18% fewer
-instructions, while Fibonacci costs 2.03% more CPU and 0.308% more
-instructions. Nested instructions increase 2.014%; CPU is inconclusive.
-This selects bounded capability with explicit costs, not flat overhead,
-noninferiority, full S4, ABI 4.0 or original-basket recovery. Broader native
-links and helpers remain open under ADR 0062.
+This selects bounded capability with an explicit gain/cost tradeoff. Frozen
+prototype measurements do not qualify the final ordinary default composition;
+exact products, phase qualifications and figures belong in the dated run
+evidence. Broad S4, native lifecycle, general same-pid reconstruction and
+original-basket recovery remain open under their owning contracts.
 
 Machine-child admission requires one qualified external source, a closed
 integer child, current policy/epoch, an already-loaded target and both bank
@@ -242,8 +241,8 @@ defines the closed-product and VM-generation binding contracts. The
 applies that contract and
 [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
 to the publication and binding routes. Artifact-key-v2 and typed candidate
-fallback are active. The ordinary default candidate executes qualified
-small-integer recursion through `ExecutionWordIntegerMachineChildAbi21` under ADR 0053;
+fallback are active. The existing execution-word default selects bounded ABI 2.1 integer
+recursion through `ExecutionWordIntegerMachineChildAbi21` under ADR 0053;
 unsupported regions continue in the interpreter. `LegacyOwningAbi12` remains
 recognizable as historical artifact metadata and a typed unavailable execution
 product. It grants no runtime binding or invocation authority.
@@ -269,12 +268,10 @@ admission; each later view reserves its own metadata and revalidates that
 admission against the paired service and live route. Only active invocation
 retains an ordinary callable lease. `NativeCodeService` now stores one
 generation admission owner beneath distinct exact artifact views and
-revalidates the retained admission when adding a view. The focused multi-view
-laws and independent lifetime review are pending, so this source cut is not
-qualified yet. The direct
-`execution-word-jit` feature compiles the private resident execution bridge and
-fresh paired factory. It is the bounded default candidate under ADR 0053;
-the same-source measurement is qualified and integrated acceptance is pending.
+revalidates the retained admission when adding a view. The direct
+`execution-word-jit` feature selects the bounded ABI 2.1 resident execution
+bridge and fresh paired factory under ADR 0053. Broader native lifecycle,
+same-pid reconstruction and integrated performance qualification remain open.
 `LegacyOwningAbi12` is ineligible for runtime binding.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
@@ -628,7 +625,7 @@ program could overflow the scheduler thread's machine stack.
 
 ### Unsafe boundary and compiler failure
 
-The inspection-only build forbids unsafe code. The ordinary default candidate
+The inspection-only build forbids unsafe code. The selected bounded default
 enables the narrow audited execution-word invocation bridge selected by
 ADR 0053. It has no schedulerless owning-term entry or runtime helper address
 table. Invocation requires the paired resident binding and original scheduler
@@ -1962,8 +1959,8 @@ an owned sealed artifact; it grants no invocation or generation authority.
 
 ### Selected shared artifacts and exact generation binding contract
 
-The following is the selected owner/view contract, now present in service
-source. Focused checks and independent lifetime review remain pending.
+The following selected owner/view contract is present in the service. Broader
+native lifecycle conversion retains its own qualification obligations.
 
 A shared selected owner retains the original statepoint packet and sole safely
 loaded text owner. Its physical accounting ends only after its final holder
@@ -2010,8 +2007,9 @@ transient allocation peak or authorize invocation.
 
 ### Private resident execution bridge
 
-The direct `execution-word-jit` feature is the bounded default candidate
-awaiting integrated acceptance under ADR 0053. Disabling default
+The direct `execution-word-jit` feature selects the bounded ABI 2.1 capability
+under ADR 0053. Broader native lifecycle and performance acceptance remain
+open. Disabling default
 features retains the original lifecycle-only factory and interpreter. Its fresh
 per-VM factory constructs the original lifecycle owner and a weak executor
 paired with that same service. Owned artifact hits bind without rebuilding a
@@ -2171,8 +2169,8 @@ These small lower measurements show no material regression, but no meaningful
 speedup. They qualify only the bounded readiness change and do not qualify
 native execution or default promotion.
 
-The owning default enables the selected execution bridge as the bounded
-candidate; integrated acceptance remains pending under ADR 0053. Its capability
+The owning default selects the bounded ABI 2.1 execution bridge under
+ADR 0053; broad performance and lifecycle acceptance remain open. Its capability
 observation consults the original installed weak service, supported host target,
 reserved directories, construction pairing and worker sender. Failed, closed
 or absent services do not report an available execution tier. This observation
