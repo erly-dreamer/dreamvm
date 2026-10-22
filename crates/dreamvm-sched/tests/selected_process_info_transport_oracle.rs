@@ -1658,6 +1658,68 @@ fn self_process_info_preserves_selected_receive_candidate() {
 }
 
 #[test]
+fn foreign_process_info_receive_helper_resets_caller_save_pointer() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("the pinned OTP installation is available");
+    otp.require_canonical_beam()
+        .expect("the foreign receive oracle must be C BEAM");
+    for (driver, probe, expected) in [
+        (
+            "receive_foreign_driver",
+            "receive_foreign_probe",
+            "{{matched,{messages,[target_first,target_second]},{messages,[first,second]},{messages,[second]}},{messages,[second]},{messages,[target_first,target_second]}}",
+        ),
+        (
+            "receive_foreign_skip_driver",
+            "receive_foreign_skip_probe",
+            "{{matched,{messages,[target_first,target_second]},{messages,[first,second,third]},{messages,[second,third]}},{messages,[second,third]},{messages,[target_first,target_second]}}",
+        ),
+    ] {
+        let expected = dreamvm_test_harness::parse_term_notation(expected)
+            .expect("the complete receive result is valid notation");
+        let driver_path = dreamvm_test_fixtures::fixture_path(driver).with_extension("");
+        let probe_path = dreamvm_test_fixtures::fixture_path(probe).with_extension("");
+        let eval = format!(
+            "{{module,{probe}}} = code:load_abs(\"{}\"), {{module,{driver}}} = code:load_abs(\"{}\"), io:format(\"~w~n\", [{driver}:run()]), halt().",
+            probe_path.display(),
+            driver_path.display(),
+        );
+        let output = Command::new(otp.executable("erl").expect("pinned erl executable"))
+            .args([
+                "+S", "1:1", "+A", "1", "-noshell", "-noinput", "-eval", &eval,
+            ])
+            .output()
+            .expect("run foreign-query selected-receive oracle");
+        assert!(
+            output.status.success(),
+            "{driver}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let oracle = dreamvm_test_harness::parse_term_notation(
+            String::from_utf8(output.stdout)
+                .expect("OTP notation is UTF-8")
+                .trim(),
+        )
+        .expect("parse the complete foreign receive oracle result");
+        assert_eq!(oracle, expected, "{driver}: pinned OTP value and order");
+
+        let mut harness = dreamvm_test_harness::Harness::new();
+        harness.load_fixture(probe).expect("load receive assembly");
+        harness.load_fixture(driver).expect("load receive driver");
+        let result = harness.run_scheduled_etf(driver, "run", &[]);
+        let actual = dreamvm_etf::owned_to_etf(result.expect_ok())
+            .expect("the complete receive result is portable");
+        // The skip probe selects second, but the real foreign-query helper
+        // resets save-first: the outer removal consumes first. The target's
+        // own two unread messages are unchanged in both cases.
+        assert_eq!(
+            actual, expected,
+            "{driver}: full caller/target value and order"
+        );
+    }
+}
+
+#[test]
 fn direct_self_process_info_contract_matches_pinned_otp() {
     process_info_contract_matches_pinned_otp("self_query_contract");
 }

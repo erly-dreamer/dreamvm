@@ -569,6 +569,12 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Pinned assembly calls self process_info before consuming its receive candidate.
     "receive_self_probe",
     "receive_self_exit_probe",
+    // Foreign process-info preserves target messages but its caller-side
+    // helper resets the receive save pointer before the outer removal.
+    "receive_foreign_probe",
+    "receive_foreign_driver",
+    "receive_foreign_skip_probe",
+    "receive_foreign_skip_driver",
     "receive_self_signal_driver",
     "recv_marker_test",
     "init_get_argument_probe",
