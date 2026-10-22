@@ -905,9 +905,7 @@ impl InputContinuation {
             *work += 8;
             let initialized = self.initialize(context, work)?;
             if !initialized {
-                return Ok(YieldingBifStep::Yielded {
-                    reductions: 0,
-                });
+                return Ok(YieldingBifStep::Yielded { reductions: 0 });
             }
         }
         if self.failure.is_none() && !self.options_done {
@@ -951,9 +949,7 @@ impl InputContinuation {
             if global && matches!(self.pattern, PatternInput::Compiled(_)) {
                 if self.options.run.compile_only_opt {
                     install_failure(context, WorkerFailure::Badarg)?;
-                    return Ok(YieldingBifStep::Complete {
-                        reductions: 0,
-                    });
+                    return Ok(YieldingBifStep::Complete { reductions: 0 });
                 }
                 return global_call(
                     context,
@@ -1051,9 +1047,7 @@ impl InputContinuation {
         }
         if let Some(failure) = self.failure {
             install_failure(context, failure)?;
-            return Ok(YieldingBifStep::Complete {
-                reductions: 0,
-            });
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
         }
         let ready = self.options_done
             && (matches!(self.operation, Operation::Inspect)
@@ -1062,9 +1056,7 @@ impl InputContinuation {
                     || self.subject.is_some())
                     && (!matches!(self.pattern, PatternInput::Inline) || self.source.is_some())));
         if !ready {
-            return Ok(YieldingBifStep::Yielded {
-                reductions: 0,
-            });
+            return Ok(YieldingBifStep::Yielded { reductions: 0 });
         }
         let global = self.options.run.global.then(|| GlobalRun {
             subject: self.arguments[0],
@@ -1120,9 +1112,7 @@ impl InputContinuation {
                 self.options = job.options;
                 self.subject = Some(job.subject);
                 self.source = Some(job.source);
-                return Ok(YieldingBifStep::Yielded {
-                    reductions: 0,
-                });
+                return Ok(YieldingBifStep::Yielded { reductions: 0 });
             }
         };
         Ok(YieldingBifStep::RegexTrap {
@@ -1141,14 +1131,10 @@ impl YieldingBifContinuation for InputContinuation {
         match self.resume_inner(context, &mut work) {
             Err(YieldingResumeFailure::Allocation) => {
                 self.failure = Some(WorkerFailure::SystemLimit);
-                Ok(YieldingBifStep::Yielded {
-                    reductions: 0,
-                })
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
             }
             Err(YieldingResumeFailure::Build | YieldingResumeFailure::RootInventory) => {
-                Ok(YieldingBifStep::Yielded {
-                    reductions: 0,
-                })
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
             }
             other => other,
         }
@@ -1806,7 +1792,9 @@ impl ResultContinuation {
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         if let Err(failure) = self.result {
             install_failure(context, failure)?;
-            return Ok(YieldingBifStep::Complete { reductions: *reductions });
+            return Ok(YieldingBifStep::Complete {
+                reductions: *reductions,
+            });
         }
         let result = self.result.as_ref().expect("worker failure settled above");
         if !self.scan_billed {
@@ -1876,7 +1864,9 @@ impl ResultContinuation {
                             Ok(payload) => self.payload = Some((reference, payload)),
                             Err(_) => {
                                 self.result = Err(WorkerFailure::SystemLimit);
-                                return Ok(YieldingBifStep::Yielded { reductions: *reductions });
+                                return Ok(YieldingBifStep::Yielded {
+                                    reductions: *reductions,
+                                });
                             }
                         }
                     }
@@ -2198,9 +2188,7 @@ impl YieldingBifContinuation for ResultContinuation {
                 YieldingResumeFailure::Allocation
                 | YieldingResumeFailure::Build
                 | YieldingResumeFailure::RootInventory,
-            ) => Ok(YieldingBifStep::Yielded {
-                reductions,
-            }),
+            ) => Ok(YieldingBifStep::Yielded { reductions }),
             other => other,
         }
     }
