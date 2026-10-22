@@ -5095,15 +5095,14 @@ impl SubtractContinuation {
                         .pending_right
                         .ok_or(YieldingResumeFailure::InvalidRoot)?;
                     let mut found = false;
-                    if next < self.left.len() {
-                        if let Some(left) = self.left[next] {
-                            found =
-                                context.roots_total_cmp(left, right)? == core::cmp::Ordering::Equal;
-                            if found {
-                                context.release_root(left)?;
-                                self.left[next] = None;
-                                self.remaining -= 1;
-                            }
+                    if next < self.left.len()
+                        && let Some(left) = self.left[next]
+                    {
+                        found = context.roots_total_cmp(left, right)? == core::cmp::Ordering::Equal;
+                        if found {
+                            context.release_root(left)?;
+                            self.left[next] = None;
+                            self.remaining -= 1;
                         }
                     }
                     if found || next == self.left.len() {
