@@ -16,6 +16,8 @@ use super::{
 };
 use crate::regex_registry::{RegexRegistry, SelectedRegexHandle};
 
+// Private projection/build quanta bound physical work independently of OTP
+// reductions. OTP erl_bif_re.c bills only matcher loops, not these adapters.
 const SLICE_WORK: u32 = 4096;
 
 /// Existing backend scan estimate, in subject bytes per reduction.
@@ -317,7 +319,7 @@ impl ByteInput {
                     }
                     // Copy a whole window of bytes at a time. The copy is the
                     // engine's way of handing the subject to the matcher, not
-                    // work OTP bills, so one window costs one unit however
+                    // work OTP bills, so one window uses one private unit however
                     // many bytes it carries.
                     let remaining = usize::try_from((bit_len - frame.bit_offset) / 8)
                         .map_err(|_| YieldingResumeFailure::Allocation)?;
@@ -904,7 +906,7 @@ impl InputContinuation {
             let initialized = self.initialize(context, work)?;
             if !initialized {
                 return Ok(YieldingBifStep::Yielded {
-                    reductions: work.div_ceil(8).max(1),
+                    reductions: 0,
                 });
             }
         }
@@ -950,7 +952,7 @@ impl InputContinuation {
                 if self.options.run.compile_only_opt {
                     install_failure(context, WorkerFailure::Badarg)?;
                     return Ok(YieldingBifStep::Complete {
-                        reductions: work.div_ceil(8).max(1),
+                        reductions: 0,
                     });
                 }
                 return global_call(
@@ -964,7 +966,6 @@ impl InputContinuation {
                     self.arguments[1],
                     self.result_roots[1],
                     &mut self.global_options_ready,
-                    work.div_ceil(8).max(1),
                 );
             }
             let unicode = match &self.pattern {
@@ -1051,7 +1052,7 @@ impl InputContinuation {
         if let Some(failure) = self.failure {
             install_failure(context, failure)?;
             return Ok(YieldingBifStep::Complete {
-                reductions: work.div_ceil(8).max(1),
+                reductions: 0,
             });
         }
         let ready = self.options_done
@@ -1062,7 +1063,7 @@ impl InputContinuation {
                     && (!matches!(self.pattern, PatternInput::Inline) || self.source.is_some())));
         if !ready {
             return Ok(YieldingBifStep::Yielded {
-                reductions: work.div_ceil(8).max(1),
+                reductions: 0,
             });
         }
         let global = self.options.run.global.then(|| GlobalRun {
@@ -1120,13 +1121,13 @@ impl InputContinuation {
                 self.subject = Some(job.subject);
                 self.source = Some(job.source);
                 return Ok(YieldingBifStep::Yielded {
-                    reductions: work.div_ceil(8).max(1),
+                    reductions: 0,
                 });
             }
         };
         Ok(YieldingBifStep::RegexTrap {
             future,
-            reductions: work.div_ceil(8).max(1),
+            reductions: 0,
         })
     }
 }
@@ -1141,12 +1142,12 @@ impl YieldingBifContinuation for InputContinuation {
             Err(YieldingResumeFailure::Allocation) => {
                 self.failure = Some(WorkerFailure::SystemLimit);
                 Ok(YieldingBifStep::Yielded {
-                    reductions: work.div_ceil(8).max(1),
+                    reductions: 0,
                 })
             }
             Err(YieldingResumeFailure::Build | YieldingResumeFailure::RootInventory) => {
                 Ok(YieldingBifStep::Yielded {
-                    reductions: work.div_ceil(8).max(1),
+                    reductions: 0,
                 })
             }
             other => other,
@@ -1201,11 +1202,7 @@ fn global_call(
     pattern: YieldingRootId,
     tuple: YieldingRootId,
     ready: &mut bool,
-    reductions: u32,
 ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-    // The first transfer attempt reports completed native work. Reservation
-    // retries retain this same tuple and cannot spend that receipt again.
-    let reductions = if *ready { 0 } else { reductions };
     if !*ready {
         context.replace_root(
             tuple,
@@ -1235,7 +1232,7 @@ fn global_call(
         request: dreamvm_error::YieldingBeamTailCall::RegexGlobal {
             arguments: [source.subject, pattern, tuple],
         },
-        reductions,
+        reductions: 0,
     })
 }
 enum WorkerResult {
@@ -1805,10 +1802,11 @@ impl ResultContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
         work: &mut u32,
+        reductions: &mut u32,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         if let Err(failure) = self.result {
             install_failure(context, failure)?;
-            return Ok(YieldingBifStep::Complete { reductions: 1 });
+            return Ok(YieldingBifStep::Complete { reductions: *reductions });
         }
         let result = self.result.as_ref().expect("worker failure settled above");
         if !self.scan_billed {
@@ -1835,9 +1833,8 @@ impl ResultContinuation {
                         .unwrap_or(*start)
                         .saturating_sub(*start),
                 };
-                let reductions =
+                *reductions =
                     u32::try_from(scanned / RE_SCAN_BYTES_PER_REDUCTION).unwrap_or(u32::MAX);
-                *work = work.saturating_add(reductions.saturating_mul(8));
             }
         }
         match result {
@@ -1879,7 +1876,7 @@ impl ResultContinuation {
                             Ok(payload) => self.payload = Some((reference, payload)),
                             Err(_) => {
                                 self.result = Err(WorkerFailure::SystemLimit);
-                                return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                                return Ok(YieldingBifStep::Yielded { reductions: *reductions });
                             }
                         }
                     }
@@ -1911,7 +1908,6 @@ impl ResultContinuation {
                             self.roots[0],
                             self.roots[1],
                             &mut self.global_options_ready,
-                            work.div_ceil(8).max(1),
                         );
                     }
                     context.return_term(&[], |builder, _| {
@@ -1954,7 +1950,7 @@ impl ResultContinuation {
                 }
                 if self.list_position != Some(0) {
                     return Ok(YieldingBifStep::Yielded {
-                        reductions: work.div_ceil(8).max(1),
+                        reductions: *reductions,
                     });
                 }
                 context.return_term(&[self.roots[0]], |builder, roots| {
@@ -1995,7 +1991,7 @@ impl ResultContinuation {
                 }
                 if self.capture_index > 0 {
                     return Ok(YieldingBifStep::Yielded {
-                        reductions: work.div_ceil(8).max(1),
+                        reductions: *reductions,
                     });
                 }
                 context.return_term(&[self.roots[0]], |builder, roots| {
@@ -2099,7 +2095,7 @@ impl ResultContinuation {
                         }
                         if self.list_position != Some(start) {
                             return Ok(YieldingBifStep::Yielded {
-                                reductions: work.div_ceil(8).max(1),
+                                reductions: *reductions,
                             });
                         }
                         context.replace_root(
@@ -2178,14 +2174,14 @@ impl ResultContinuation {
                 }
                 if self.capture_index > 0 {
                     return Ok(YieldingBifStep::Yielded {
-                        reductions: work.div_ceil(8).max(1),
+                        reductions: *reductions,
                     });
                 }
                 return_match(context, self.roots[1])?;
             }
         }
         Ok(YieldingBifStep::Complete {
-            reductions: work.div_ceil(8).max(1),
+            reductions: *reductions,
         })
     }
 }
@@ -2196,13 +2192,14 @@ impl YieldingBifContinuation for ResultContinuation {
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let mut work = 0;
-        match self.resume_inner(context, &mut work) {
+        let mut reductions = 0;
+        match self.resume_inner(context, &mut work, &mut reductions) {
             Err(
                 YieldingResumeFailure::Allocation
                 | YieldingResumeFailure::Build
                 | YieldingResumeFailure::RootInventory,
             ) => Ok(YieldingBifStep::Yielded {
-                reductions: work.div_ceil(8).max(1),
+                reductions,
             }),
             other => other,
         }

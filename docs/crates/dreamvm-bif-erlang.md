@@ -2610,7 +2610,11 @@ through the worker and capture builder. Short binaries, unaligned binary
 views, and iodata use the existing bounded conversion buffer. Repeated helper
 calls do not recopy a large aligned binary subject. Run and
 internal-run entries use the ordinary one-call baseline from OTP's light-BIF
-dispatch; the selected continuation retains its separate actual-work receipt.
+dispatch. Private projection, input conversion and result-build slices retain
+their existing physical bounds and cooperative yields, with no added body
+reduction receipt. OTP `erl_bif_re.c::re_run` bills only consumed matcher loops
+before `build_exec_return`; the existing backend scan estimate remains its
+separate engine receipt. The loaded helper bills its own BEAM instructions.
 
 Compiled patterns retain match-time `anchored`, offset, `notbol`, and `noteol`
 behavior. Runtime newline and BSR settings must agree with the compiled
