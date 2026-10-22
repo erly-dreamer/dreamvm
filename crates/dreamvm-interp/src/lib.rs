@@ -13564,7 +13564,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         request.reply_body(SelectedTraceBodyOutcome {
                             emit: true,
                             result_slot: None,
-                            return_attachment: exception_trace,
+                            return_trace: exception_trace,
                             exception_trace,
                             silent: None,
                             flag_actions: Vec::new().into_boxed_slice(),
