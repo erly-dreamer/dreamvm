@@ -21,7 +21,7 @@ fn run_pinned_otp(function: &str) -> Term {
     let fixture_stem = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
     let eval = format!(
         "{{module,map_large_iteration}} = code:load_abs(\"{}\"), \
-         io:format(\"~0p~n\", [map_large_iteration:{}()]), halt().",
+         io:format(\"~0w~n\", [map_large_iteration:{}()]), halt().",
         fixture_stem.display(),
         function,
     );
@@ -45,15 +45,7 @@ fn run_pinned_otp(function: &str) -> Term {
 fn selected_maps_large_compound_hash_matches_pinned_otp() {
     let expected = run_pinned_otp("compound_hash_iteration");
 
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("load map_large_iteration fixture");
-    let selected = harness
-        .run_scheduled_etf(FIXTURE, "compound_hash_iteration", &[])
-        .expect_ok();
-    let selected = dreamvm_etf::owned_to_etf(selected)
-        .expect("compound iteration result must have a portable ETF form");
+    let selected = run_selected("compound_hash_iteration");
 
     assert_eq!(
         selected, expected,
@@ -66,10 +58,16 @@ fn run_selected(function: &str) -> Term {
     harness
         .load_fixture(FIXTURE)
         .expect("load iterator fixture");
-    let result = harness
-        .run_scheduled_etf(FIXTURE, function, &[])
-        .expect_ok();
-    dreamvm_etf::owned_to_etf(result).expect("iterator fixture result has portable ETF")
+    let result = harness.run_scheduled_etf(FIXTURE, function, &[]);
+    if result.result.is_err() {
+        let (class, flags, reason, stacktrace) = result.expect_exception().into_parts();
+        panic!(
+            "{FIXTURE}:{function} raised {class:?} ({flags:?}): reason {:?}, trace {:?}",
+            dreamvm_etf::owned_to_etf(reason),
+            dreamvm_etf::owned_to_etf(stacktrace),
+        );
+    }
+    dreamvm_etf::owned_to_etf(result.expect_ok()).expect("iterator fixture result has portable ETF")
 }
 
 fn tuple(term: &Term) -> &[Term] {
