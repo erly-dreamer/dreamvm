@@ -8,6 +8,13 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The [broad native machine-child transport](runs/native-machine-child-transport-2026-10-22.md)
+is rejected as a default for all integer entries. The original cross-module
+command uses 26.375% less CPU in the initial run, but Fibonacci costs 27.962%
+more CPU and 44.466% more instructions in confirmation, with disclosed A/A drift.
+The linked-call mechanism remains under investigation with narrower placement;
+this early frozen-source result does not establish S4 completion or recovery.
+
 The selected [printer root-order cut](runs/printer-root-order-2026-10-21.md)
 uses 5.190% less whole-CLI CPU on the deep-key command. The stable-output
 control costs +1.143% initially and +1.136% in independent confirmation; that
