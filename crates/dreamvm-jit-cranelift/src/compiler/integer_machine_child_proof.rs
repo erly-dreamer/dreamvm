@@ -2546,25 +2546,47 @@ mod tests {
                 4 => {
                     let function = &mut draft.context.func;
                     let mut block = function.layout.inst_block(load).unwrap();
-                    while let InstructionData::Brif { blocks, .. } = function.dfg.insts[function.layout.last_inst(block).unwrap()] {
+                    while let InstructionData::Brif { blocks, .. } =
+                        function.dfg.insts[function.layout.last_inst(block).unwrap()]
+                    {
                         block = blocks[0].block(&function.dfg.value_lists);
                     }
                     let jump = function.layout.last_inst(block).unwrap();
                     let fresh = function.layout.inst_block(load).unwrap();
                     assert!(function.dfg.block_params(fresh).is_empty());
                     let edge = BlockCall::new(fresh, [], &mut function.dfg.value_lists);
-                    let InstructionData::Jump { destination, .. } = &mut function.dfg.insts[jump] else { unreachable!() };
+                    let InstructionData::Jump { destination, .. } = &mut function.dfg.insts[jump]
+                    else {
+                        unreachable!()
+                    };
                     *destination = edge;
-                    cranelift_codegen::verify_function(function,
-                        &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()))
-                        .expect("wrong fresh target retains valid CLIF");
+                    cranelift_codegen::verify_function(
+                        function,
+                        &cranelift_codegen::settings::Flags::new(
+                            cranelift_codegen::settings::builder(),
+                        ),
+                    )
+                    .expect("wrong fresh target retains valid CLIF");
                 }
                 _ => {
                     let function = &mut draft.context.func;
-                    let budget = function.dfg.block_params(function.layout.blocks().next().unwrap())[5];
-                    let store = draft.exits.iter().find(|exit| exit.block == deopt).unwrap()
-                        .scalar_stores.iter().find(|(offset, _)| *offset == 0).unwrap().1;
-                    let paid = FuncCursor::new(function).at_inst(store).ins().iadd_imm(budget, -1);
+                    let budget = function
+                        .dfg
+                        .block_params(function.layout.blocks().next().unwrap())[5];
+                    let store = draft
+                        .exits
+                        .iter()
+                        .find(|exit| exit.block == deopt)
+                        .unwrap()
+                        .scalar_stores
+                        .iter()
+                        .find(|(offset, _)| *offset == 0)
+                        .unwrap()
+                        .1;
+                    let paid = FuncCursor::new(function)
+                        .at_inst(store)
+                        .ins()
+                        .iadd_imm(budget, -1);
                     function.dfg.inst_args_mut(store)[0] = paid;
                 }
             }
@@ -2583,18 +2605,50 @@ mod tests {
     fn guard_free_heads_unpack_at_the_original_unpaid_label() {
         for head in ["plain_return", "plain_call"] {
             let (draft, identity) = draft("jit_machine_child", head);
-            assert!(verify_body(&draft, identity).is_some(), "guard-free head {head}");
-            let source = draft.execution.iter().find(|ir| ir.source.entry.0 == identity.entry_label())
-                .unwrap().instructions().first().unwrap().source;
+            assert!(
+                verify_body(&draft, identity).is_some(),
+                "guard-free head {head}"
+            );
+            let source = draft
+                .execution
+                .iter()
+                .find(|ir| ir.source.entry.0 == identity.entry_label())
+                .unwrap()
+                .instructions()
+                .first()
+                .unwrap()
+                .source;
             let bifs = BifTable::new();
-            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_machine_child")).unwrap();
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "jit_machine_child",
+            ))
+            .unwrap();
             let module = dreamvm_ir::lower(&beam, &bifs).unwrap();
-            assert!(matches!(module.instructions[source.offset.index()], dreamvm_ir::Instruction::Label { .. }));
-            assert!(draft.canonical_inputs.iter().any(|input| input.source == source));
-            let publication = draft.publications.iter().find(|publication| publication.source == source).unwrap();
-            assert_eq!(publication.reduction, dreamvm_native_statepoint::StatepointReductionRule::NoAdditionalCharge);
+            assert!(matches!(
+                module.instructions[source.offset.index()],
+                dreamvm_ir::Instruction::Label { .. }
+            ));
+            assert!(
+                draft
+                    .canonical_inputs
+                    .iter()
+                    .any(|input| input.source == source)
+            );
+            let publication = draft
+                .publications
+                .iter()
+                .find(|publication| publication.source == source)
+                .unwrap();
+            assert_eq!(
+                publication.reduction,
+                dreamvm_native_statepoint::StatepointReductionRule::NoAdditionalCharge
+            );
             assert!(!draft.debits.iter().any(|debit| debit.source == source));
-            let debit = draft.debits.iter().find(|debit| debit.source.function == source.function).unwrap();
+            let debit = draft
+                .debits
+                .iter()
+                .find(|debit| debit.source.function == source.function)
+                .unwrap();
             assert_ne!(debit.amount, 0);
         }
     }
