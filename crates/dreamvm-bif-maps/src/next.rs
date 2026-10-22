@@ -472,7 +472,16 @@ impl YieldingBifContinuation for Next {
                     } else {
                         YieldingMapSnapshotOrder::ExactKey
                     };
-                    self.snapshot = context.open_map_snapshot(self.map, direction, role, order)?;
+                    let map = if self.large && self.enumeration.is_none() {
+                        // A snapshot owns and releases its transferred seat at
+                        // terminal advance. Keep the seed seat for the returned
+                        // protocol tail. Open errors terminate this body, so the
+                        // wrapper retires both seats without a retry copy.
+                        context.retain_root(self.map)?
+                    } else {
+                        self.map
+                    };
+                    self.snapshot = context.open_map_snapshot(map, direction, role, order)?;
                     if self.snapshot.is_none() {
                         return Err(YieldingResumeFailure::BackendInvariant);
                     }

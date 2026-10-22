@@ -99,7 +99,11 @@ association. A complete full-hash collision node may extend that allowance witho
 changing its original invoice. The canonical trie owner encodes the next
 packed path in the same bounded scalar walk used to decode input paths.
 Iterator tails retain `[Path | Map]`; list-mode continuation headers retain
-`[Path, Map | Accumulator]`.
+`[Path, Map | Accumulator]`. Large unordered map-next keeps its original map
+seat and transfers a separately retained slab seat into the snapshot. The
+terminal snapshot advance releases only that transferred seat; protocol
+construction still has the original map seat. A failed open terminates the
+body and retires the same wrapper inventory.
 
 Ordered iterators admit only the current grant's prefix at 32 reductions per
 key, retain the untouched original key-list tail, and use the synchronous
