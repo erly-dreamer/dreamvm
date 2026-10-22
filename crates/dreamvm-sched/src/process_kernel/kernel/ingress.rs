@@ -438,18 +438,13 @@ impl ProcessKernel {
                                     task.interp.validate_receive_candidate_before_self_signal_drain(
                                         &resident.process().inbox,
                                     ).expect("required self service begins at the original receive seat");
-                                    let owner = resident.process_mut().take_arrival_owner_claim();
-                                    let staged_left = owner.as_ref().map_or(0, |owner| owner.pending_len());
-                                    if let Some(owner) = owner {
-                                        resident.process_mut().restore_arrival_owner_claim(owner);
-                                    }
-                                    resident.begin_requested_self_signal_prefix(staged_left);
+                                    resident.begin_requested_self_signal_prefix();
                                 }
                                 if resident.required_inbox_prefix_frontier_reached() {
                                     return ResidentStagedDrainTransaction::Drained { retirement_incident: false };
                                 }
                                 if resident.required_inbox_prefix_folds_signals()
-                                    && resident.process().has_pending_signals()
+                                    && resident.process().inbox.has_private_receive_signal()
                                 {
                                     return ResidentStagedDrainTransaction::SignalBoundary { retirement_incident: false };
                                 }
@@ -477,6 +472,7 @@ impl ProcessKernel {
                                     resident.process_mut().restore_arrival_owner_claim(drain.into_owner_claim());
                                     break ResidentStagedDrainTransaction::Drained { retirement_incident };
                                 }
+                                let append = resident.process().inbox.receive_append_positions();
                                 let Some(front) = drain.claim_front() else {
                                     assert!(!matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix),
                                         "a positive required prefix cannot become empty before commit");
@@ -512,7 +508,7 @@ impl ProcessKernel {
                                     let front = match resident.process_mut().admit_fenced_staged_signal_fold(front) {
                                         Ok(()) => {
                                             if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix) {
-                                                resident.commit_required_inbox_prefix_front();
+                                                resident.commit_required_inbox_prefix_front(append);
                                             }
                                             break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident };
                                         },
@@ -521,7 +517,7 @@ impl ProcessKernel {
                                     let front = match resident.process_mut().admit_fenced_staged_system_task(front) {
                                         Ok(obsolete_failure) => {
                                             if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix) {
-                                                resident.commit_required_inbox_prefix_front();
+                                                resident.commit_required_inbox_prefix_front(append);
                                             }
                                             break ResidentStagedDrainTransaction::OwnedSystemTaskAccepted { obsolete_failure };
                                         },
@@ -530,7 +526,7 @@ impl ProcessKernel {
                                     match resident.process_mut().admit_fenced_staged_message(front, routes) {
                                         Ok(()) => {
                                             if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix) {
-                                                resident.commit_required_inbox_prefix_front();
+                                                resident.commit_required_inbox_prefix_front(append);
                                                 // Fenced publication returns the exact claim to Process.
                                                 break ResidentStagedDrainTransaction::Drained { retirement_incident };
                                             }
@@ -553,7 +549,7 @@ impl ProcessKernel {
                                         let (source, owner) = front.discard_and_take_owner_claim();
                                         resident.process_mut().restore_arrival_owner_claim(owner);
                                         if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix) {
-                                            resident.commit_required_inbox_prefix_front();
+                                            resident.commit_required_inbox_prefix_front(append);
                                         }
                                         break ResidentStagedDrainTransaction::Discarded { source };
                                     }
@@ -641,7 +637,7 @@ impl ProcessKernel {
                                             resident.process_mut().install_selected_receive_trace_holder(receive_trace);
                                             let owner = transaction.commit_and_take_owner_claim();
                                             if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix) {
-                                                resident.commit_required_inbox_prefix_front();
+                                                resident.commit_required_inbox_prefix_front(append);
                                             }
                                             resident.process_mut().restore_arrival_owner_claim(owner);
                                             break ResidentStagedDrainTransaction::Parked;
@@ -649,7 +645,7 @@ impl ProcessKernel {
                                         if signal_boundary {
                                             let owner = transaction.commit_and_take_owner_claim();
                                             if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix) {
-                                                resident.commit_required_inbox_prefix_front();
+                                                resident.commit_required_inbox_prefix_front(append);
                                                 resident.process_mut().restore_arrival_owner_claim(owner);
                                                 break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident };
                                             }
@@ -669,7 +665,7 @@ impl ProcessKernel {
                                         }
                                         transaction.commit();
                                         if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix) {
-                                            resident.commit_required_inbox_prefix_front();
+                                            resident.commit_required_inbox_prefix_front(append);
                                         }
                                     }
                                     Err((failure, system_task_failure)) => {
@@ -3067,18 +3063,19 @@ mod self_signal_drain_tests {
         assert_eq!(lease.with_active_beam(|scope| {
             let (_, _, _, mut resident) = scope.into_parts();
             resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive)
-        }), Some(ResidentInboxFetchStep::Service { charge: true }));
+        }).unwrap(), ResidentInboxFetchStep::Service { charge: true });
         lease.restore_origin().unwrap();
         append(&mut scheduler.kernel, 2);
         assert!(matches!(scheduler.kernel.drain_selected_resident_staging_with_intent(
             &pid, None, ResidentStagedDrainIntent::RequiredInboxPrefix, None, None,
-        ), ResidentStagedDrainOutcome::SignalBoundary { .. }));
-        assert!(scheduler.kernel.drain_native_process_signals_without_service(&pid));
+        ), ResidentStagedDrainOutcome::Drained { .. }));
+        assert!(!scheduler.kernel.drain_native_process_signals_without_service(&pid), "fetch normalizes without folding controls");
         assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
         assert!(scheduler.kernel.required_inbox_prefix_ready(&pid));
         assert!(matches!(scheduler.kernel.drain_selected_resident_staging_with_intent(
             &pid, None, ResidentStagedDrainIntent::RequiredInboxPrefix, None, None,
         ), ResidentStagedDrainOutcome::Drained { .. }));
+        let key = dreamvm_process::LocalPidKey::validated(scheduler.kernel.state.identity_domain(), &pid).unwrap();
         let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
         lease.with_active_beam(|scope| {
             let (_, _, _, mut resident) = scope.into_parts();
@@ -3088,6 +3085,15 @@ mod self_signal_drain_tests {
             assert_eq!(resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive),
                 ResidentInboxFetchStep::Complete { charge: false }, "resuming the same opcode consumes its paid receipt");
             assert!(!resident.has_required_inbox_prefix());
+            assert!(resident.begin_current_private_signal_drain(&key, true));
+        }).unwrap();
+        lease.restore_origin().unwrap();
+        assert!(scheduler.kernel.drain_native_process_signals_without_service(&pid));
+        assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
+        let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease.with_active_beam(|scope| {
+            let (_, _, _, mut resident) = scope.into_parts();
+            assert!(!resident.begin_current_private_signal_drain(&key, false));
             assert_eq!(resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive),
                 ResidentInboxFetchStep::Service { charge: true }, "a new fetch captures the previously excluded suffix");
         }).unwrap();
@@ -3118,7 +3124,7 @@ mod self_signal_drain_tests {
         assert_eq!(lease.with_active_beam(|scope| {
             let (_, _, _, mut resident) = scope.into_parts();
             resident.begin_inbox_fetch(ResidentInboxFetchKind::Free)
-        }), Some(ResidentInboxFetchStep::Service { charge: false }));
+        }).unwrap(), ResidentInboxFetchStep::Service { charge: false });
         lease.restore_origin().unwrap();
         assert!(matches!(scheduler.kernel.drain_selected_resident_staging_with_intent(
             &pid, None, ResidentStagedDrainIntent::RequiredInboxPrefix, None, None,
@@ -3132,6 +3138,57 @@ mod self_signal_drain_tests {
             assert!(!resident.acknowledge_current_inbox_fetch(ResidentInboxFetchKind::Free));
         }).unwrap();
         lease.restore_origin().unwrap();
+    }
+
+
+    #[test]
+    fn fixed_prefix_reasons_keep_a_direct_unlink_suffix_unapplied() {
+        use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
+        for reason in 0..4 {
+            let (mut scheduler, pid) = receiver();
+            let peer = scheduler.kernel.spawn_resident(dreamvm_process::SpawnOpts::default());
+            assert!(scheduler.kernel.with_resident_ops(|ops| ops.link(&pid, &peer)));
+            let delivery = scheduler.kernel.state.prepare_resident_delivery_route(&pid).unwrap().unwrap()
+                .prepare_dist_unlink_ack(peer.clone(), 1).unwrap_or_else(|_| panic!("prepare the original fixed front"));
+            scheduler.kernel.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery).unwrap();
+            });
+            let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            lease.with_active_beam(|scope| {
+                let (_, _, _, mut resident) = scope.into_parts();
+                match reason {
+                    0 | 1 => assert!(matches!(resident.begin_inbox_fetch(if reason == 0 { ResidentInboxFetchKind::Receive } else { ResidentInboxFetchKind::Free }), ResidentInboxFetchStep::Service { .. })),
+                    2 => resident.begin_control_signal_fetch(),
+                    _ => resident.request_self_signal_drain(),
+                }
+            }).unwrap();
+            lease.restore_origin().unwrap();
+            assert!(scheduler.kernel.with_resident_ops(|ops| ops.enqueue_unlink_signal(&pid, peer.clone(), 2)));
+            let outcome = scheduler.kernel.drain_selected_resident_staging_with_intent(
+                &pid, None, ResidentStagedDrainIntent::RequiredInboxPrefix, None, None,
+            );
+            if reason < 2 {
+                assert!(matches!(outcome, ResidentStagedDrainOutcome::Drained { .. }));
+                assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
+                let key = dreamvm_process::LocalPidKey::validated(scheduler.kernel.state.identity_domain(), &pid).unwrap();
+                let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+                lease.with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    assert!(resident.acknowledge_current_inbox_fetch(if reason == 0 { ResidentInboxFetchKind::Receive } else { ResidentInboxFetchKind::Free }));
+                    assert!(resident.begin_current_private_signal_drain(&key, true));
+                }).unwrap();
+                lease.restore_origin().unwrap();
+            } else {
+                assert!(matches!(outcome, ResidentStagedDrainOutcome::SignalBoundary { .. }));
+            }
+            assert!(scheduler.kernel.drain_native_process_signals_without_service(&pid));
+            assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
+            scheduler.kernel.with_resident(&pid, |process| {
+                assert!(process.rare_opt().unwrap().links.contains(&peer), "the later unlink is not part of the fixed fold");
+                assert!(matches!(process.inbox.signal_iter().next(), Some(dreamvm_process::Signal::Unlink { id: 2, .. })));
+                assert!(!process.inbox.next_signal_is_private(false));
+            }).unwrap();
+        }
     }
 
 }

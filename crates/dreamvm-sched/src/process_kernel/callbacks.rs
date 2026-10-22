@@ -397,6 +397,14 @@ impl ResidentAccess<'_> {
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn prepare_self_snapshot(&mut self) -> bool {
+        match self {
+            Self::Current(lease) => lease.prepare_self_snapshot(),
+            Self::Unleased(_) => Self::no_leased_owner("an original self snapshot"),
+        }
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn begin_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> dreamvm_process::ResidentInboxFetchStep {
         match self {
             Self::Current(lease) => lease.begin_inbox_fetch(kind),

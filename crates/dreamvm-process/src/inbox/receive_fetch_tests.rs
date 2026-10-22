@@ -104,3 +104,56 @@ fn private_signal_fold_stays_before_an_unfetched_priority_suffix() {
     inbox.fetch_normalized_receive_prefix();
     assert_eq!(current(&inbox), Some(2));
 }
+
+
+#[test]
+fn receive_peeks_message_before_later_signal_and_stops_at_an_earlier_signal() {
+    let mut inbox = Inbox::new();
+    publish(&mut inbox, 1, false);
+    inbox.push_signal(Signal::UnlinkAck { from: test_pid(), id: 7 });
+    publish(&mut inbox, 2, false);
+    inbox.fetch_normalized_receive_prefix();
+    assert_eq!(current(&inbox), Some(1), "the earlier private message is inspected before signal service");
+    let selected = inbox.current_beam_receive_candidate().unwrap().unwrap();
+    inbox.advance_resident_receive_candidate(&selected).unwrap();
+    assert_eq!(current(&inbox), None, "the cursor does not jump over an unprocessed signal");
+    assert!(inbox.has_private_receive_signal());
+    assert!(matches!(inbox.next_signal(false), Some(Signal::UnlinkAck { id: 7, .. })));
+    assert_eq!(current(&inbox), Some(2));
+}
+
+#[test]
+fn captured_front_insertion_keeps_direct_suffix_outer_and_bound_marker_visible() {
+    for priority in [false, true] {
+        let mut inbox = Inbox::new();
+        publish(&mut inbox, 1, priority);
+        inbox.fetch_normalized_receive_prefix();
+        let marker = inbox.reserve_recv_marker().unwrap();
+        inbox.bind_recv_marker(marker, Some([9, 8, 7]));
+        publish(&mut inbox, 3, priority);
+        let append = inbox.receive_append_positions();
+        publish(&mut inbox, 2, priority);
+        inbox.fetch_published_receive_front(append);
+        assert!(inbox.use_recv_marker(Some([9, 8, 7])));
+        assert_eq!(current(&inbox), Some(2), "a front accepted after marker reservation stays visible at equality");
+        let selected = inbox.current_beam_receive_candidate().unwrap().unwrap();
+        inbox.advance_resident_receive_candidate(&selected).unwrap();
+        assert_eq!(current(&inbox), None, "the direct suffix was not reclassified by this front's publication");
+        inbox.fetch_normalized_receive_prefix();
+        assert_eq!(current(&inbox), Some(3));
+    }
+}
+
+#[test]
+fn private_deferred_lookup_excludes_the_later_builder_placeholder() {
+    let mut inbox = Inbox::new();
+    inbox.push_signal(Signal::DeferredMessage { id: 1, publication: None });
+    inbox.fetch_normalized_receive_prefix();
+    inbox.push_signal(Signal::DeferredMessage { id: 2, publication: None });
+    assert_eq!(inbox.next_private_deferred_message_signal(), Some((0, 1)));
+    assert!(inbox.has_private_deferred_message());
+    assert!(matches!(inbox.next_signal(false), Some(Signal::DeferredMessage { id: 1, .. })));
+    assert_eq!(inbox.next_private_deferred_message_signal(), None);
+    assert!(!inbox.has_private_deferred_message());
+    assert_eq!(inbox.next_deferred_message_signal(), Some((0, 2)), "the later builder still has its exact original seat");
+}

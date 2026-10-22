@@ -2285,6 +2285,12 @@ impl Inbox {
         Some((index, *id))
     }
 
+    /// Read only a deferred placeholder already admitted by the current fetch.
+    #[doc(hidden)]
+    pub fn next_private_deferred_message_signal(&self) -> Option<(usize, u64)> {
+        self.next_deferred_message_signal().filter(|(index, _)| *index < self.receive_private_end)
+    }
+
     /// Reserve the final one- or two-message replacement while the exact
     /// placeholder remains installed.
     #[doc(hidden)]

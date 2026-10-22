@@ -1643,14 +1643,79 @@ impl Inbox {
         self.priority_receive_private_end = self.priority_messages.len();
     }
 
+    /// Capture the append positions for one guarded Arrival front. This
+    /// transient coordinate is consumed before the same owner releases its loan.
+    #[doc(hidden)]
+    pub fn receive_append_positions(&self) -> (usize, usize) {
+        (self.entries.len(), self.priority_messages.len())
+    }
+
+    /// Fetch only the seat published by that captured Arrival front. A direct
+    /// outer suffix can already occupy the tail, so insert this older front at
+    /// the private end instead of fetching that suffix with a length snapshot.
+    #[doc(hidden)]
+    pub fn fetch_published_receive_front(&mut self, before: (usize, usize)) {
+        let ordinary = self.entries.len().checked_sub(before.0).expect("front publication preserves prior ordinary seats");
+        let priority = self.priority_messages.len().checked_sub(before.1).expect("front publication preserves prior priority seats");
+        assert!(ordinary + priority <= 1, "one guarded Arrival front publishes at most one Inbox seat");
+        if ordinary == 1 {
+            let index = self.receive_private_end;
+            assert!(index <= before.0);
+            let entry = self.entries.pop_back().expect("the original front appended one seat");
+            let marker = match &entry {
+                InboxEntry::Signal(signal) => match signal.as_ref() {
+                    Signal::ImplicitReceiveMarker { reference } => Some(reference.ids().try_into().expect("the marker retains its canonical reference")),
+                    _ => None,
+                },
+                InboxEntry::Message { .. } => None,
+            };
+            let signal = matches!(entry, InboxEntry::Signal(_));
+            self.entries.insert(index, entry);
+            if index < self.save_ptr { self.save_ptr += 1; }
+            if index < self.signal_floor { self.signal_floor += 1; }
+            if signal { self.signal_floor = self.signal_floor.min(index); }
+            if let Some(table) = self.recv_markers.as_mut() {
+                for slot in &mut table.slots {
+                    if !matches!(slot.state, RecvMarkerState::Free) && index < slot.ordinary_watermark {
+                        slot.ordinary_watermark += 1;
+                    }
+                }
+            }
+            self.receive_private_end += 1;
+            if let Some(reference) = marker {
+                if let Some(slot) = self.recv_markers.as_mut().and_then(|table| table.slots.iter_mut()
+                    .find(|slot| matches!(slot.state, RecvMarkerState::RequiredReady { ref_words } if ref_words == reference)))
+                {
+                    slot.ordinary_watermark = index + 1;
+                    slot.priority_watermark = self.priority_receive_private_end;
+                }
+            }
+        } else if priority == 1 {
+            let index = self.priority_receive_private_end;
+            assert!(index <= before.1);
+            let entry = self.priority_messages.pop_back().expect("the original front appended one seat");
+            self.priority_messages.insert(index, entry);
+            if index < self.priority_save_ptr { self.priority_save_ptr += 1; }
+            self.adjust_markers_for_priority_insertion(index);
+            self.priority_receive_private_end += 1;
+        }
+        self.debug_assert_signal_floor();
+    }
+
+    /// The ordinary BEAM cursor cannot pass an unprocessed private signal.
+    /// Native scanners retain their independent whole-Inbox selection law.
+    fn first_private_receive_message(&self) -> Option<usize> {
+        let index = self.save_ptr;
+        (index < self.receive_private_end && matches!(self.entries.get(index), Some(InboxEntry::Message { .. })))
+            .then_some(index)
+    }
+
     /// Whether the existing BEAM save cursor has a private message to inspect.
     /// Native mailbox scans retain their independent whole-inbox contract.
     #[doc(hidden)]
     pub fn has_private_receive_candidate(&self) -> bool {
         self.priority_save_ptr < self.priority_receive_private_end
-            || self
-                .first_message_index_from(self.save_ptr)
-                .is_some_and(|index| index < self.receive_private_end)
+            || self.first_private_receive_message().is_some()
     }
 
     /// Whether the fetched ordinary prefix still contains a signal to fold.
@@ -1666,6 +1731,14 @@ impl Inbox {
         self.entries.iter().enumerate().skip(self.signal_floor)
             .find(|(_, entry)| matches!(entry, InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced)))
             .is_some_and(|(index, _)| index < self.receive_private_end)
+    }
+
+    /// Unfinished construction inside the fetched prefix, independently of
+    /// later outer placeholders held by the same Process builder map.
+    #[doc(hidden)]
+    pub fn has_private_deferred_message(&self) -> bool {
+        self.signal_count != 0 && self.entries.iter().take(self.receive_private_end)
+            .any(|entry| matches!(entry, InboxEntry::Signal(signal) if matches!(signal.as_ref(), Signal::DeferredMessage { .. })))
     }
 
     /// Actual control service fetches its incoming prefix for free. Data
@@ -2171,8 +2244,7 @@ impl Inbox {
         let (lane, index) = if self.priority_save_ptr < self.priority_receive_private_end {
             (ResidentReceiveLane::Priority, self.priority_save_ptr)
         } else {
-            let Some(index) = self.first_message_index_from(self.save_ptr)
-                .filter(|index| *index < self.receive_private_end) else {
+            let Some(index) = self.first_private_receive_message() else {
                 return Ok(None);
             };
             (ResidentReceiveLane::Ordinary, index)

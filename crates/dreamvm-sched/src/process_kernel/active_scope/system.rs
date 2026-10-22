@@ -17,29 +17,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         call: dreamvm_interp::ResidentProcessBifCall,
         request: dreamvm_process::SelectedIntrospectRequest,
         item_reductions: u32,
+        force_signal: bool,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
-        // Do not turn unrelated external signals into a query-owned fold or
-        // disturb an active selective-receive candidate. The existing producer
-        // self-drain reentry edge is qualified separately.
-        let parsed = task
-            .interp
-            .parse_direct_process_info_request(heap_scope, &call, &request)?;
-        let current_slot_spent = task.interp.current_slot_reductions();
-        let prepared = self.prepare_running_selected_introspect_plan(
-            process_bifs,
-            task,
-            heap_scope,
-            Some(port_table),
-            current_slot_spent,
-            &ProcessStatus::Running,
-            parsed,
-            false,
-        )?;
-        let (plan, pins, display, work_reductions) = prepared.ok_or(Failure::TerminalInstall)?;
-        debug_assert!(display.is_none());
-        let built = self.build_running_resident_stateless_term(task, heap_scope, plan, pins)?;
+        // The original completion retains its free-fetch receipt until the
+        // return commits. A refused build may yield or collect without opening
+        // the snapshot to another outer suffix or invoking the provider again.
+        let prepared: Result<_, Failure> = (|| {
+            let parsed = task.interp.parse_direct_process_info_request(heap_scope, &call, &request)?;
+            let current_slot_spent = task.interp.current_slot_reductions();
+            let prepared = self.prepare_running_selected_introspect_plan(
+                process_bifs, task, heap_scope, Some(port_table), current_slot_spent,
+                &ProcessStatus::Running, parsed, false,
+            )?;
+            let (plan, pins, display, work_reductions) = prepared.ok_or(Failure::TerminalInstall)?;
+            debug_assert!(display.is_none());
+            let built = self.build_running_resident_stateless_term(task, heap_scope, plan, pins)?;
+            Ok((built, work_reductions))
+        })();
+        let (built, work_reductions) = match prepared {
+            Ok(prepared) => prepared,
+            Err(Failure::HolderAllocation | Failure::DestinationReservation | Failure::RootInventory
+                | Failure::ProcessDictionaryBuildAllocation) => {
+                let target = self.process().pid.clone();
+                task.interp.defer_direct_process_info_completion(
+                    call, target, request, item_reductions, force_signal,
+                )?;
+                return Ok(RunningSelectedProcessBifSettlement::Yield);
+            }
+            Err(failure) => return Err(failure),
+        };
         // OTP-29.0.5 erl_bif_info.c::process_info_bif builds its snapshot
         // before BUMP_REDS, whose debit clamps at the current allowance.
         let allowance = u32::try_from(task.interp.fcalls.max(0)).unwrap_or(u32::MAX);
@@ -52,6 +60,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp
             .finish_direct_process_bif_return_build(call, built.built)?;
         task.interp.charge_resident_yielding_reductions(tail_return);
+        assert!(self.context.residents.acknowledge_current_inbox_fetch(
+            dreamvm_process::ResidentInboxFetchKind::Free,
+        ), "only the successful original self snapshot consumes its receipt");
         report_running_resident_stateless_build_retirement(
             built.retirement_incident,
             "self-process-info",

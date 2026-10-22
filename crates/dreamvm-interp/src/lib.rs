@@ -9757,22 +9757,9 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             }
         }
 
-        // Active socket delivery can reserve an inbox signal slot while a
-        // large charlist payload is built in this process's mailbox residency.
-        // Drain that
-        // placeholder before any bytecode can inspect the mailbox. A bounded
-        // slice returns the internal deferred-build yield, which `run()` maps
-        // to the ordinary runnable-process continuation path.
-        let deferred_message = {
-            let fallback = &self.process.pid;
-            self.proc_ctx
-                .as_deref()
-                .is_some_and(|ctx| ctx.resident_ops.has_deferred_message_builders(fallback))
-        };
-
-        if deferred_message && let Some(ctx) = self.proc_ctx.as_deref_mut() {
-            drain_signals(ctx)?;
-        }
+        // Deferred mailbox data is served when its actual receive or snapshot
+        // consumer reaches that private signal. A global builder probe here
+        // would bypass an original opcode's completed fetch receipt.
 
         // Apply pending signals before either hibernate continuation resumes.
         // The MFA form runs arbitrary user code from an empty
@@ -21222,10 +21209,13 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             let fetched = ctx.resident_ops.acknowledge_exact_current_inbox_fetch(
                 dreamvm_process::ResidentInboxFetchKind::Receive,
             );
+            // A ready local-service receipt is acknowledged even when its
+            // fold exposed a message. Service itself is selected only when
+            // the private cursor has no earlier message to inspect.
+            if ctx.resident_ops.begin_exact_current_private_signal_drain() {
+                return Err(InterpError::ResidentSignalServiceBoundary);
+            }
             if !fetched {
-                if ctx.resident_ops.begin_exact_current_private_signal_drain() {
-                    return Err(InterpError::ResidentSignalServiceBoundary);
-                }
                 if !ctx.resident_ops.exact_current_has_private_receive_candidate() {
                     let step = ctx.resident_ops.begin_exact_current_inbox_fetch(
                         dreamvm_process::ResidentInboxFetchKind::Receive,

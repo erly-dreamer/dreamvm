@@ -1027,7 +1027,7 @@ impl ResidentExecution {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequiredInboxPrefix {
     Idle,
-    Requested,
+    Requested { staged_left: usize },
     #[cfg(any(feature = "beam", test))]
     Draining {
         reason: RequiredInboxPrefixReason,
@@ -1041,6 +1041,7 @@ pub(crate) enum RequiredInboxPrefix {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequiredInboxPrefixReason {
     SelfSignals,
+    SelfSnapshot,
     Fetch(dreamvm_process::ResidentInboxFetchKind),
     PrivateSignals,
     ControlSignals,
@@ -1071,17 +1072,21 @@ impl RequiredInboxPrefix {
     #[cfg(feature = "beam")]
     pub(crate) fn folds_signals(self) -> bool {
         !matches!(self,
-            Self::Draining { reason: RequiredInboxPrefixReason::Fetch(dreamvm_process::ResidentInboxFetchKind::Free), .. }
-                | Self::Ready(RequiredInboxPrefixReason::Fetch(dreamvm_process::ResidentInboxFetchKind::Free)))
+            Self::Draining { reason: RequiredInboxPrefixReason::Fetch(_), .. }
+                | Self::Ready(_))
     }
 
-    fn request(&mut self) {
+    fn request(&mut self, process: &mut Process) {
         #[cfg(any(feature = "beam", test))]
         assert!(
             !matches!(self, Self::Draining { .. } | Self::Ready(_)),
             "a self-signal producer cannot execute inside its retained Service"
         );
-        *self = Self::Requested;
+        let owner = process.take_arrival_owner_claim();
+        let staged_left = owner.as_ref().map_or(0, |owner| owner.pending_len());
+        if let Some(owner) = owner { process.restore_arrival_owner_claim(owner); }
+        process.inbox.fetch_normalized_receive_prefix();
+        *self = Self::Requested { staged_left };
     }
 }
 
@@ -10884,7 +10889,8 @@ impl<'store> RunLease<'store> {
 
     #[cfg(test)]
     pub(crate) fn request_self_signal_drain(&mut self) {
-        self.body_mut().required_inbox_prefix.request();
+        let body = self.body_mut();
+        body.required_inbox_prefix.request(&mut body.process);
     }
 
     #[cfg(any(feature = "beam", test))]
@@ -11897,7 +11903,7 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     pub(crate) fn request_self_signal_drain(&mut self) {
-        self.required_inbox_prefix.request();
+        self.required_inbox_prefix.request(self.process);
     }
 
     pub(crate) fn has_required_inbox_prefix(&self) -> bool {
@@ -11991,17 +11997,43 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn private_signal_drain(&self) -> bool {
-        matches!(self.required_inbox_prefix, RequiredInboxPrefix::Draining {
-            reason: RequiredInboxPrefixReason::PrivateSignals, ..
-        })
+    pub(crate) fn begin_requested_self_signal_prefix(&mut self) {
+        if let RequiredInboxPrefix::Requested { staged_left } = *self.required_inbox_prefix {
+            *self.required_inbox_prefix = RequiredInboxPrefix::Draining { reason: RequiredInboxPrefixReason::SelfSignals, staged_left };
+        }
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn begin_requested_self_signal_prefix(&mut self, staged_left: usize) {
-        if matches!(self.required_inbox_prefix, RequiredInboxPrefix::Requested) {
-            *self.required_inbox_prefix = RequiredInboxPrefix::Draining { reason: RequiredInboxPrefixReason::SelfSignals, staged_left };
-            self.process.inbox.fetch_normalized_receive_prefix();
+    pub(crate) fn prepare_self_snapshot(&mut self) -> bool {
+        use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
+        if !matches!(self.required_inbox_prefix, RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch(ResidentInboxFetchKind::Free))) {
+            match self.begin_inbox_fetch(ResidentInboxFetchKind::Free) {
+                ResidentInboxFetchStep::Complete { charge: false } => {
+                    *self.required_inbox_prefix = RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch(ResidentInboxFetchKind::Free));
+                }
+                ResidentInboxFetchStep::Service { charge: false } => return false,
+                _ => unreachable!("self snapshot fetch has no receive debit"),
+            }
+        }
+        if self.process.inbox.has_private_deferred_message() {
+            *self.required_inbox_prefix = RequiredInboxPrefix::Draining {
+                reason: RequiredInboxPrefixReason::SelfSnapshot, staged_left: 0,
+            };
+            return false;
+        }
+        true
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn required_inbox_prefix_work_complete(&self) -> bool {
+        match *self.required_inbox_prefix {
+            RequiredInboxPrefix::Ready(_) => true,
+            RequiredInboxPrefix::Draining { staged_left: 0, reason: RequiredInboxPrefixReason::Fetch(_) } => true,
+            RequiredInboxPrefix::Draining { staged_left: 0, reason: RequiredInboxPrefixReason::PrivateSignals } => {
+                self.process.inbox.has_private_receive_candidate() || !self.process.inbox.has_private_receive_signal()
+            }
+            RequiredInboxPrefix::Draining { staged_left: 0, .. } => !self.process.inbox.has_private_receive_signal(),
+            _ => false,
         }
     }
 
@@ -12017,7 +12049,7 @@ impl ActiveBeamResidentScope<'_> {
 
     #[cfg(feature = "beam")]
     pub(crate) fn self_signal_prefix_requested(&self) -> bool {
-        matches!(self.required_inbox_prefix, RequiredInboxPrefix::Requested)
+        matches!(self.required_inbox_prefix, RequiredInboxPrefix::Requested { .. })
     }
 
     #[cfg(feature = "beam")]
@@ -12029,12 +12061,12 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn commit_required_inbox_prefix_front(&mut self) {
+    pub(crate) fn commit_required_inbox_prefix_front(&mut self, append: (usize, usize)) {
         if let RequiredInboxPrefix::Draining { staged_left, .. } = self.required_inbox_prefix {
             *staged_left = staged_left
                 .checked_sub(1)
                 .expect("one required arrival front belongs to the captured prefix");
-            self.process.inbox.fetch_normalized_receive_prefix();
+            self.process.inbox.fetch_published_receive_front(append);
         }
     }
 
@@ -12049,6 +12081,8 @@ impl ActiveBeamResidentScope<'_> {
     pub(crate) fn complete_required_inbox_prefix(&mut self) {
         assert!(self.required_inbox_prefix_frontier_reached());
         *self.required_inbox_prefix = match *self.required_inbox_prefix {
+            RequiredInboxPrefix::Draining { reason: RequiredInboxPrefixReason::SelfSnapshot, .. } =>
+                RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch(dreamvm_process::ResidentInboxFetchKind::Free)),
             RequiredInboxPrefix::Draining { reason: reason @ (RequiredInboxPrefixReason::Fetch(_) | RequiredInboxPrefixReason::PrivateSignals), .. }
                 | RequiredInboxPrefix::Ready(reason) => RequiredInboxPrefix::Ready(reason),
             _ => RequiredInboxPrefix::Idle,
