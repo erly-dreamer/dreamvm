@@ -2069,7 +2069,8 @@ fn execute(
     {
         let opaque = loan
             .with_integer_bank(|bank| {
-                bank.parents[frame.parent_count - 1].y0 & dreamvm_term::fixnum::TAG_MASK
+                execution_word_proof().execution_bits(bank.parents[frame.parent_count - 1].y0)
+                    & dreamvm_term::fixnum::TAG_MASK
                     != dreamvm_term::fixnum::SMALL_TAG
             })
             .map_err(|_| ())?;
