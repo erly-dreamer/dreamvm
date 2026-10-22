@@ -281,11 +281,9 @@ fn dream_socket_sctp_matches_otp_on_this_host() {
         eprintln!(
             "NOTE: the pinned OTP 29.0.5 was built without SCTP, so this run compared \
              capability coherence and the protocol table only (DREAM reports \
-             sctp={dream_has_sctp}). This is a missing BUILD dependency, not a missing \
-             kernel: `netinet/sctp.h` and `libsctp` are absent, so esock's configure \
-             left `HAVE_SCTP` undefined. Restore the oracle with `pacman -S \
-             lksctp-tools` followed by `mise uninstall erlang@29.0.5 && mise install \
-             erlang@29.0.5`."
+             sctp={dream_has_sctp}). Full coverage requires both kernel SCTP support \
+             and a pinned OTP built with SCTP headers and libraries. See the \
+             Restore SCTP coverage entry in docs/process/backlog.md."
         );
         return;
     }

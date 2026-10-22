@@ -713,6 +713,11 @@ must identify the actual build profile and workload.
   The modern oracle cannot produce their required rows on this host. Do not
   turn those failures into skips or weaken the capability assertions.
 
+  Existing capability-dependent tests also provide reduced coverage here:
+  `dream_socket_sctp_caps_diff` compares capability coherence and the protocol
+  table, while `dream_inet_close_recv_diff` omits its SCTP receive shapes when
+  the oracle cannot run them. Passing those tests does not qualify SCTP.
+
   The host administrator must provide a matching, loaded kernel module and
   rebuild the pinned OTP with SCTP headers and libraries. Either repair alone
   is insufficient. Earlier evidence from a host with a loaded module does not

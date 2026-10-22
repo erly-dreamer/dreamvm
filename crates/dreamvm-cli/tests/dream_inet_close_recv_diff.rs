@@ -287,10 +287,9 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
         oracle.combined()
     );
 
-    // Which shapes this oracle can actually speak to. Missing SCTP verdicts are
-    // a property of how the pinned OTP was BUILT, not of the running kernel and
-    // not of DREAM, so they narrow the comparison instead of failing it. The
-    // five UDP shapes are the bulk of this probe and stay compared either way.
+    // Compare the shapes this oracle can run. SCTP requires both a capable
+    // pinned OTP build and kernel support; missing verdicts leave that coverage
+    // unqualified. The five UDP shapes remain compared either way.
     let mut compared: Vec<&str> = UDP_TAGS.to_vec();
     if SCTP_TAGS
         .iter()
@@ -301,11 +300,9 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
         eprintln!(
             "NOTE: the pinned OTP 29.0.5 printed no `gen_sctp` verdicts, so the four \
              SCTP shapes were dropped from this comparison and the five UDP shapes \
-             still ran. This is a missing BUILD dependency, not a missing kernel: \
-             `netinet/sctp.h` and `libsctp` are absent, so the classic inet driver's \
-             configure left SCTP out while the kernel still hosts it. Restore the \
-             oracle on the host with `pacman -S lksctp-tools` followed by \
-             `mise uninstall erlang@29.0.5 && mise install erlang@29.0.5`."
+             still ran. Full coverage requires both kernel SCTP support and a \
+             pinned OTP built with SCTP headers and libraries. See the Restore \
+             SCTP coverage entry in docs/process/backlog.md."
         );
     }
 
