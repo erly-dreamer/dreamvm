@@ -1481,12 +1481,34 @@ impl Scheduler {
         }
         // The FIFO fold can install a suspension hold, restore a trap wait,
         // or select exit. Wake selection must observe that committed state.
-        let Some((status, wake_eligible)) = self.kernel.with_resident(pid, |process| {
-            (process.status.clone(), process.wake_eligible())
-        }) else {
+        let semantic_resume = self
+            .kernel
+            .with_beam_task(pid, |task| {
+                task.has_active_lexical_semantic_workspace()
+                    || task.pending_resident_materialization.is_some()
+            })
+            .unwrap_or(false);
+        let Some((status, wake_eligible, receive_wake, pending_input)) =
+            self.kernel.with_resident(pid, |process| {
+                (
+                    process.status.clone(),
+                    process.wake_eligible(),
+                    process.synchronous_port_call
+                        || process.inbox.has_unscanned_message()
+                        || process.receive_timed_out.is_some(),
+                    process.has_pending_signals() || process.has_staged_arrival(),
+                )
+            })
+        else {
             return true;
         };
         match status {
+            ProcessStatus::Waiting if !receive_wake && !semantic_resume => {
+                // A system task services a blocked receive without starting a
+                // new receive_helper attempt. Typed instruction prefixes wake
+                // lexically above; later input keeps its own Service turn.
+                return !pending_input;
+            }
             // Wake-eligible: a plain `Waiting` (Category B producer) OR a
             // mailbox-aware trap (`TrapWaiting` + `trap_wants_mailbox`). The
             // guard catches the latter before the `TrapWaiting` arm below so a

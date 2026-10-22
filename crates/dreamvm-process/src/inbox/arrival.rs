@@ -2132,7 +2132,10 @@ impl GuardedResidentStagedFront<'_> {
     #[must_use]
     #[doc(hidden)]
     pub fn is_signal(&self) -> bool {
-        matches!(self.entry.as_ref(), Some(StagedEntry::Signal(_)))
+        matches!(
+            self.entry.as_ref(),
+            Some(StagedEntry::Signal(_) | StagedEntry::ResidentSystemTaskRequest { .. })
+        )
     }
 
     pub(crate) fn owned_system_task_kind(&self) -> Option<bool> {

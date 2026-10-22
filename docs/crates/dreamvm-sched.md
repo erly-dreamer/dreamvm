@@ -3272,8 +3272,10 @@ is:
   `Action` drain even when a lexical-semantic or receive-removal Service is
   pending. It does not join the high-priority signal lane. Once folded, its
   General Service purpose dominates the specialized continuation and runs the
-  accepted task before the same-IP Erlang work resumes. Direct kill remains
-  fatal-first. This follows OTP 29
+  accepted task before the same-IP Erlang work resumes. Its request carrier
+  takes the same ordered signal boundary as a plain signal, without waking a
+  blocked receive merely because the arrival drain becomes empty. Direct kill
+  remains fatal-first. This follows OTP 29
   `erts/emulator/beam/erl_process.c::request_system_task`, which uses an RPC
   signal when direct scheduling would violate signal order, and `schedule`,
   which handles incoming signals and executes queued system tasks before
@@ -3282,8 +3284,11 @@ is:
   `Waiting` at the same IP and nominates General Service. That service folds an
   already-resident Inbox signal even when no arrival claim remains. Retry keeps
   the service and the same interpreter state; fatal fold closes immediately;
-  only a drained prefix reaches the ordinary Waiting wake policy. This also
-  preserves a completed direct ProcessBIF tail latch and its dispatch owner
+  only a drained prefix reaches the ordinary Waiting wake policy. A blocked
+  receive with an exhausted cursor stays parked after control-only service.
+  New mailbox input, its fired receive timer and existing synchronous or
+  retained instruction continuations keep their actual wake authority. This
+  also preserves a completed direct ProcessBIF tail latch and its dispatch owner
   across a signal-service boundary instead of replaying the original call.
 - Process introspection adds a stricter request-position boundary. Stable
   ingress commits only the prefix through the request and restores the
@@ -3296,7 +3301,12 @@ is:
   owner-local system authority without dispatching BEAM code, and the saved
   pre-service status supplies OTP's request-for-other status correction. A
   canonical self query instead settles through its original running call.
-  Other introspection purposes retain their existing native reply consumers.
+  An accepted canonical foreign query installs its real helper continuation,
+  then yields through the ordinary slot epilogue before dispatching the helper
+  body. Its ordered SaveEnd marker settles before that body can scan the old
+  inner prefix, matching the accepted BIF trap in pinned OTP. Missing targets
+  still return directly. Other introspection purposes retain their existing
+  native reply consumers.
 - `accept_system_task` arms the resident-local self-system-task one-shot so an
   in-slot target yields to its serve boundary. The parked serve consumes that
   one-shot itself; leaking it would force a spurious yield on the next

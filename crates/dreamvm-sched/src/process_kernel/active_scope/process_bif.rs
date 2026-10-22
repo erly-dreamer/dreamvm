@@ -3025,7 +3025,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     retirement_incident,
                     "process-info-ref",
                 );
-                Ok(RunningSelectedProcessBifSettlement::Continue)
+                // OTP's accepted process_info trap schedules before dispatching
+                // await_result's body. The ordered SaveEnd marker must reach
+                // its Inbox before that helper can scan the old inner prefix.
+                Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+                    resume_ip: task.interp.ip,
+                })
             }
             Ok(Commit::Rejected(_)) => {
                 self.process_mut()
