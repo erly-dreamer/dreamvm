@@ -109,10 +109,9 @@ iterator_binary_pair() ->
     Expected = lists:sort(walk(maps:iterator(Map), [])),
     Expected = maps:to_list(maps:iterator(Map, ordered)),
     Expected = lists:sort(maps:to_list(Map)),
-    Keys = [K || {K, _} <- Expected],
-    Keys = lists:sort(maps:keys(Map)),
-    Values = lists:sort([V || {_, V} <- Expected]),
-    Values = lists:sort(maps:values(Map)),
+    Keys0 = maps:keys(Map),
+    Values0 = maps:values(Map),
+    Expected = lists:sort(lists:zip(Keys0, Values0)),
     first_binary = maps:get(A, Map),
     second_binary = maps:get(B, Map),
     true.
