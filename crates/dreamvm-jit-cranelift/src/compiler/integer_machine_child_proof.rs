@@ -497,7 +497,8 @@ fn publication_writes(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTre
             }
         }
     }
-    // Both receipts have exact original scalar provenance. The defensive
+    // Input refusal preserves the original receipt. Defensive refusal carries
+    // current scalars, independently joined to every edge by scalar flow; its
     // marker is never a resumable source or an unchanged-input refusal.
     for (refusal, defensive) in [(&draft.refusal, false), (&draft.defensive_refusal, true)] {
         for ((recorded, inst), offset) in refusal.scalar_stores.into_iter().zip([0, 8, 16, 24]) {
@@ -518,7 +519,9 @@ fn publication_writes(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTre
             {
                 return None;
             }
-            let original = match offset {
+            let expected = match offset {
+                0 if defensive => draft.scalar_entries.get(&refusal.block)?[0],
+                24 if defensive => draft.scalar_entries.get(&refusal.block)?[1],
                 0 => params[5],
                 8 => params[6],
                 16 => params[8],
@@ -528,7 +531,7 @@ fn publication_writes(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTre
                 if constant(function, args[0]) != Some(u64::MAX) {
                     return None;
                 }
-            } else if !same(function, args[0], original) {
+            } else if !same(function, args[0], expected) {
                 return None;
             }
         }
@@ -2316,6 +2319,45 @@ mod tests {
                 verify_body(&draft, identity).is_none(),
                 "refusal mutation {mutation}"
             );
+        }
+    }
+
+    #[test]
+    fn defensive_refusal_cannot_restore_entry_scalars_or_forge_current_state() {
+        for slot in 0..2 {
+            for forge_witness in [false, true] {
+                let (mut draft, identity) = draft("fib", "fib");
+                assert!(verify_body(&draft, identity).is_some());
+                let function = &draft.context.func;
+                let entry = function.layout.blocks().next().unwrap();
+                let initial = function.dfg.block_params(entry)[if slot == 0 { 5 } else { 9 }];
+                let field = if slot == 0 { 0 } else { 3 };
+                let ordinary = draft.refusal.scalar_stores[field].1;
+                let defensive = draft.defensive_refusal.scalar_stores[field].1;
+                let current = draft.scalar_entries[&draft.defensive_refusal.block][slot];
+                assert!(same(function, function.dfg.inst_args(ordinary)[0], initial));
+                assert!(same(function, function.dfg.inst_args(defensive)[0], current));
+                assert!(
+                    !same(function, current, initial),
+                    "real body work changes the scalar"
+                );
+                draft.context.func.dfg.inst_args_mut(defensive)[0] = initial;
+                if forge_witness {
+                    draft
+                        .scalar_entries
+                        .get_mut(&draft.defensive_refusal.block)
+                        .unwrap()[slot] = initial;
+                }
+                cranelift_codegen::verify_function(
+                    &draft.context.func,
+                    &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+                )
+                .expect("stale defensive scalar retains valid CLIF");
+                assert!(
+                    verify_body(&draft, identity).is_none(),
+                    "slot {slot}, forged witness {forge_witness}"
+                );
+            }
         }
     }
 

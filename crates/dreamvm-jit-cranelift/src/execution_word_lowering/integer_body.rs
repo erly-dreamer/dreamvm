@@ -1685,12 +1685,14 @@ pub(crate) fn lower_integer_body(
     #[cfg(feature = "integer-machine-child-jit")]
     let defensive_refusal = {
         switch_to_block(&mut builder, defensive_refused, &variables);
+        let remaining = builder.use_var(variables.reductions);
+        let count = builder.use_var(variables.parent_count);
         let marker = builder.ins().iconst(I64, -1);
         let scalar_stores = [
-            (reductions, METADATA_REDUCTIONS),
+            (remaining, METADATA_REDUCTIONS),
             (observed, METADATA_INTERRUPT),
             (marker, METADATA_SOURCE),
-            (parent_count, METADATA_PARENT_COUNT),
+            (count, METADATA_PARENT_COUNT),
         ]
         .map(|(value, offset)| {
             (

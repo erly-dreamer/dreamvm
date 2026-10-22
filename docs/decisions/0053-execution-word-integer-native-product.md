@@ -120,6 +120,9 @@ failure, never an expected numeric mismatch after a caller pays entry.
 The completed consumer closes every predecessor of the structural entry
 and canonical selector chain, including its final refusal fallthrough.
 Body code cannot relay an arithmetic mismatch back into that prefix.
+A defensive post-body refusal carries its actual current budget and parent
+count with an impossible source marker. It is an incident, never an
+unchanged-input refusal or a resumable publication.
 ABI 2.0 retains its existing selection and refusal behavior. Product identity
 and preparation purpose do not select competing physical policies. The
 candidate's transport cost must be measured on the matched scalar and Fib

@@ -244,7 +244,7 @@ fn transfer(
 ) -> Option<([Value; 2], [bool; 2])> {
     let function = &draft.context.func;
     let mut current = *draft.scalar_entries.get(&block)?;
-    let refusal = block == draft.refusal.block || block == draft.defensive_refusal.block;
+    let input_refusal = block == draft.refusal.block;
     for inst in function.layout.block_insts(block) {
         if let Some(event) = events.get(&inst) {
             match *event {
@@ -322,7 +322,7 @@ fn transfer(
         }
         if let InstructionData::Store { args, offset, .. } = function.dfg.insts[inst]
             && same(function, args[1], params[4])
-            && !refusal
+            && !input_refusal
         {
             let slot = match i32::from(offset) {
                 0 => Some(0),
