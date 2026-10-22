@@ -2703,9 +2703,10 @@ processes original signals before consuming the packet, and rejects a stale
 owner or IP without consuming it. Inspection of an external or resident BIF
 borrows that validated holder's admitted argument slice and target MFA
 descriptor, covering stateless, init, code, and system BIF targets. Active
-native local calls fall back to reading live registers from their integer bank,
-while the stack keeps the actual caller PC and Y slots without an invented BIF
-frame.
+native local calls read their published frozen integer bank. Its X extent ends
+after the highest live-mask bit; holes below it are canonical nil. An allocated
+unfrozen bank does not replace the ordinary register authority. The stack keeps
+the actual caller PC and Y slots without an invented BIF frame.
 
 An exhausted external, fun or apply call retains its already paid source
 through the original same-IP preparation services. The receipt owns only its

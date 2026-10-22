@@ -10624,7 +10624,8 @@ fn debugger_inspection_post_body_settlement() {
         .unwrap();
         bank.x[0] = val0;
         bank.x[1] = val1;
-        bank.live_x = 2;
+        bank.live_x = 0b0011;
+        bank.frozen = true;
         let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
         process.native_local_call.active = Some(
             crate::selected_native_entry::NativeLocalCallState::new_for_debugger_test(owner, 2),
@@ -10705,6 +10706,92 @@ fn debugger_inspection_post_body_settlement() {
         assert!(prebody.is_some());
         assert_eq!(prebody.unwrap().1.len(), 1);
     }
+}
+
+#[test]
+fn debugger_inspection_frozen_native_masks_use_register_extent() {
+    let process_bifs = ProcessBifTable::new();
+    let proof = dreamvm_term::execution_word_proof();
+    let module = minimal_module(vec![Instruction::Return]);
+    let mut process = make_process();
+    process.seed_activated_dispatch_module(&module);
+    process.x_regs[0] = proof.small(17).unwrap();
+    let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+    process.native_local_call.active = Some(
+        crate::selected_native_entry::NativeLocalCallState::new_for_debugger_test(owner, 2),
+    );
+    process.native_local_call.bank = Some(
+        crate::selected_native_entry::NativeIntegerBank::try_new(
+            4,
+            proof.nil(),
+            proof.non_value(),
+        )
+        .unwrap(),
+    );
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+    for (mask, extent) in [(0b0011, 2), (0b0101, 3), (0b1000, 4), (0b1111, 4), (0, 0)] {
+        let bank = process.native_local_call.bank.as_mut().unwrap();
+        bank.frozen = true;
+        bank.live_x = mask;
+        for (index, word) in bank.x.iter_mut().enumerate() {
+            *word = if mask & (1 << index) != 0 {
+                proof.small(40 + index as i64).unwrap()
+            } else {
+                proof.nil()
+            };
+        }
+        assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), extent);
+        heap.with_term_scope(|mut scope| {
+            let mut pins = Vec::new();
+            for index in 0..=extent {
+                process
+                    .prepare_debugger_inspection(
+                        &process_bifs,
+                        &mut scope,
+                        dreamvm_resources::DebuggerInspection::XRegister {
+                            index,
+                            maximum_words: 1024,
+                        },
+                        true,
+                        &mut pins,
+                    )
+                    .unwrap();
+                assert_eq!(pins.len(), (index + 1).min(extent));
+            }
+        });
+    }
+    let bank = process.native_local_call.bank.as_mut().unwrap();
+    bank.live_x = 0b1_0000;
+    assert!(matches!(
+        process.debugger_x_count(&process_bifs),
+        Err(ResidentStatelessBifFailure::Dispatch)
+    ));
+
+    // An allocated, unfrozen bank is not the published register authority.
+    let bank = process.native_local_call.bank.as_mut().unwrap();
+    bank.frozen = false;
+    bank.live_x = 0b1111;
+    bank.x[0] = proof.non_value();
+    assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
+    heap.with_term_scope(|mut scope| {
+        let mut pins = Vec::new();
+        process
+            .prepare_debugger_inspection(
+                &process_bifs,
+                &mut scope,
+                dreamvm_resources::DebuggerInspection::XRegister {
+                    index: 0,
+                    maximum_words: 1024,
+                },
+                true,
+                &mut pins,
+            )
+            .expect("the ordinary X0 is used instead of an unpublished bank word");
+        assert_eq!(pins.len(), 1);
+    });
 }
 
 #[test]

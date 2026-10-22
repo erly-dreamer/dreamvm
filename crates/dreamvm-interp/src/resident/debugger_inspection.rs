@@ -258,8 +258,15 @@ impl ProcessImpl {
         }
         if self.native_local_call.active.is_some()
             && let Some(bank) = self.native_local_call.bank.as_ref()
+            && bank.frozen
         {
-            return Ok(bank.live_x as usize);
+            // Frozen liveness is a mask, while the debugger names an X
+            // prefix. Holes below its highest live index are canonical nil.
+            let extent = (u8::BITS - bank.live_x.leading_zeros()) as usize;
+            if extent > bank.x.len() {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+            return Ok(extent);
         }
         if let Some((_, arguments)) = self.inspected_stateless_bif_prebody()? {
             return Ok(arguments.len());
@@ -414,6 +421,7 @@ impl ProcessImpl {
         }
         if self.native_local_call.active.is_some()
             && let Some(bank) = self.native_local_call.bank.as_ref()
+            && bank.frozen
         {
             let word = *bank
                 .x
