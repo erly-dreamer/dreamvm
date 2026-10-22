@@ -15,10 +15,11 @@ pub enum YieldingBifStep {
     /// More CPU work remains; keep the continuation on the process and put the
     /// process back on its run queue.
     Yielded { reductions: u32 },
-    /// Logical OTP work exhausts its retained invocation allowance before the
-    /// next admission. Charge the receipt, surrender any remaining physical
-    /// slot allowance without another public debit, and keep the same body
-    /// for ordinary scheduler reentry. Private work slices use `Yielded`.
+    /// A logical OTP allowance or a full private physical quantum is exhausted.
+    /// Charge the receipt, surrender any remaining physical slot allowance
+    /// without another public debit, and keep the same body for ordinary
+    /// scheduler reentry. A purely physical quantum may report zero reductions.
+    /// Shorter private work slices use `Yielded`.
     /// A consumer without a running scheduling owner must reject this step.
     BudgetExhausted { reductions: u32 },
     /// The native call atomically published its selected return or exception.

@@ -32,8 +32,8 @@
 //! (`\Q...\E`, `\g{name}`, a literal `[` inside a class, `extended`, `$`/`\Z`
 //! end-anchors, `\R`), so those rewrites are not applied here. The pattern is
 //! passed through with only: leading newline/BSR control verbs (`(*CR)` etc.),
-//! `(?U)` for `ungreedy`, `\A` for `anchored`, and the `no_auto_capture` group
-//! demotion. This minimal transform keeps the engine identical to OTP.
+//! `(?U)` for `ungreedy` and the `no_auto_capture` group demotion. Anchoring
+//! constrains each requested search offset in the shared match adapter.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -287,7 +287,7 @@ fn leading_metadata(mut source: &str, flags: &CompileFlags) -> (bool, Option<New
 }
 
 /// Build the PCRE2 source string: leading newline/BSR control verbs, then the
-/// `ungreedy`/`anchored`/`no_auto_capture` transforms, then the (otherwise
+/// `ungreedy`/`no_auto_capture` transforms, then the (otherwise
 /// untouched) user pattern. See the module note on why nothing else is rewritten.
 fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
     let mut out = String::with_capacity(pattern_str.len() + 24);
@@ -326,12 +326,6 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
     // `ungreedy` -> the inline `(?U)` option (PCRE2 native).
     if flags.swap_greed {
         out.push_str("(?U)");
-    }
-    // `anchored` -> `\A` prefix. As on the fancy path, this is exact for a single
-    // match; the `anchored`+`global` re-anchor-per-continuation edge is a
-    // documented bounded gap (the MP resource stores no match-time flags).
-    if flags.anchored {
-        out.push_str("\\A");
     }
     // `no_auto_capture` -> demote unnamed `(` to `(?:` (reuse the fancy path's
     // transform; it is engine-agnostic text surgery).

@@ -2612,13 +2612,18 @@ calls do not recopy a large aligned binary subject. Run and
 internal-run entries use the ordinary one-call baseline from OTP's light-BIF
 dispatch. Private projection, input conversion and result-build slices retain
 their existing physical bounds and cooperative yields, with no added body
-reduction receipt. OTP `erl_bif_re.c::re_run` bills only consumed matcher loops
+reduction receipt. A full private quantum surrenders the remaining physical
+slot through `BudgetExhausted`, including when its logical receipt is zero.
+OTP `erl_bif_re.c::re_run` bills only consumed matcher loops
 before `build_exec_return`; the existing backend scan estimate remains its
 separate engine receipt. The loaded helper bills its own BEAM instructions.
 
 Compiled patterns retain match-time `anchored`, offset, `notbol`, and `noteol`
-behavior. Runtime newline and BSR settings must agree with the compiled
-pattern; a conflicting convention or compile-only option raises `badarg`.
+behavior. Compiled anchoring applies at each requested search offset rather
+than adding an absolute subject-start assertion; a user-written `\A` keeps
+its absolute meaning. Runtime newline and BSR settings must agree with the
+compiled pattern; a conflicting convention or compile-only option raises
+`badarg`.
 Nonempty retries use the engines' native match rejection, so an empty first
 alternative does not hide a nonempty alternative at the same position.
 `notempty_atstart` permits later empty matches while `notempty` rejects all

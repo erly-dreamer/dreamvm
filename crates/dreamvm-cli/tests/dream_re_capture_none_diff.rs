@@ -162,6 +162,11 @@ main(_) ->
     Pr("nonempty_offset", re:run(<<"cat">>,<<>>,[notempty_atstart,{offset,2}])),
     Pr("nonempty_unicode", re:run(<<195,169,$x>>,<<"(|x)">>,[unicode,notempty_atstart])),
     Pr("anchored_global", re:run(<<"aaa">>,<<"a">>,[anchored,global,{capture,first,index}])),
+    {ok, CompiledAnchor} = re:compile(<<"a">>,[anchored]),
+    Pr("compiled_anchor_global", re:run(<<"aaa">>,CompiledAnchor,[global,{capture,first}])),
+    Pr("compiled_anchor_offset", re:run(<<"aaa">>,CompiledAnchor,[{offset,1}])),
+    {ok, AbsoluteAnchor} = re:compile(<<"\\Aa">>,[anchored]),
+    Pr("compiled_absolute_anchor", re:run(<<"aaa">>,AbsoluteAnchor,[{offset,1}])),
     Pr("firstline", re:run(<<"a\nb">>,<<"b">>,[firstline])),
     {ok, LineMP} = re:compile(<<"^a$">>),
     Pr("notbol", re:run(<<"a">>,LineMP,[notbol])),
@@ -273,6 +278,9 @@ const OPTIONAL_PROBE: &str = r#"
     Pr("pcre2_nonempty_anchored", re:run(<<"cat">>,PcreAlternative,[notempty_atstart,anchored,{offset,1}])),
     Pr("pcre2_nonempty_later_empty", re:run(<<"cat">>,PcreAlternative,[notempty_atstart])),
     Pr("pcre2_nonempty_backref", re:run(<<"xaa">>,<<"(|(a)\\2)">>,[{newline,crlf},notempty,anchored,{offset,1}])),
+    {ok, PcreAnchor} = re:compile(<<"a">>,[anchored,{newline,crlf}]),
+    Pr("pcre2_compiled_anchor_global", re:run(<<"aaa">>,PcreAnchor,[global,{capture,first}])),
+    Pr("pcre2_compiled_anchor_offset", re:run(<<"aaa">>,PcreAnchor,[{offset,1}])),
 "#;
 #[cfg(not(feature = "c-pcre2"))]
 const OPTIONAL_PROBE: &str = "";
@@ -347,6 +355,9 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
         "nonempty_offset={match,[{3,0}]}",
         "nonempty_unicode={match,[{2,0},{2,0}]}",
         "anchored_global={match,[[{0,1}],[{1,1}],[{2,1}]]}",
+        "compiled_anchor_global={match,[[{0,1}],[{1,1}],[{2,1}]]}",
+        "compiled_anchor_offset={match,[{1,1}]}",
+        "compiled_absolute_anchor=nomatch",
         "firstline=nomatch",
         "notbol=nomatch",
         "noteol=nomatch",
@@ -397,6 +408,8 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
         "pcre2_nonempty_anchored={match,[{1,2},{1,2}]}",
         "pcre2_nonempty_later_empty={match,[{1,0},{1,0}]}",
         "pcre2_nonempty_backref={match,[{1,2},{1,2},{1,1}]}",
+        "pcre2_compiled_anchor_global={match,[[{0,1}],[{1,1}],[{2,1}]]}",
+        "pcre2_compiled_anchor_offset={match,[{1,1}]}",
     ] {
         assert!(
             otp_norm.contains(expected),

@@ -151,7 +151,7 @@
 //! | `extended`            | `RegexBuilder::ignore_whitespace(true)`              |
 //! | `unicode`             | `RegexBuilder::unicode_mode(true)` (already default) |
 //! | `ungreedy`            | inline `(?U)` flag prefix (no builder setter)        |
-//! | `anchored`            | prepend `\A` to pattern (force start-of-string)      |
+//! | `anchored`            | require the current search offset at match time    |
 //! | `no_auto_capture`     | rewrite unnamed `(` to `(?:` non-capturing form      |
 //! | `firstline`           | prepend `(?<![\s\S]*\n)` (start before first newline)|
 //! | `{newline, lf}`       | default -- `\n` is the line terminator               |
@@ -499,8 +499,9 @@ struct CompileFlags {
     /// [`translate_ascii_classes`].
     ucp: bool,
     swap_greed: bool,
+    // Retained compile-time match policy, applied at each search offset.
+    anchored: bool,
     // Pattern rewrites (applied before handing the string to RegexBuilder)
-    anchored: bool,        // prepend `\A`
     no_auto_capture: bool, // rewrite unnamed `(` to `(?:`
     firstline: bool,       // prepend `(?<![\s\S]*\n)` (start before first \n)
     /// `{newline, Type}` convention. Default is `Lf` (the OTP default).
@@ -1473,8 +1474,8 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
         Cow::Borrowed(pattern_str)
     };
     // Match-time `notbol` / `noteol` (PCRE2 applies these per match; DREAM
-    // expresses them in the pattern). Before the anchoring prefixes so the
-    // `\A` / firstline lookbehind they add is never rewritten.
+    // expresses them in the pattern). Before the firstline lookbehind so
+    // the assertion it adds is never rewritten.
     if flags.notbol || flags.noteol {
         pat = Cow::Owned(translate_bol_eol(
             &pat,
@@ -1483,9 +1484,7 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
             flags.multi_line || has_inline_multiline_toggle(&pat),
         ));
     }
-    if flags.anchored {
-        pat = Cow::Owned(format!("\\A{pat}"));
-    } else if flags.firstline {
+    if flags.firstline && !flags.anchored {
         // PCRE2 `firstline` (OTP re.erl:197): "an unanchored pattern is
         // required to match before or at the first newline in the subject
         // string, though the matched text may continue over the newline."

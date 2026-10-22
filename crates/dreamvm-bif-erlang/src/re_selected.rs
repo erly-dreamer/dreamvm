@@ -1128,13 +1128,19 @@ impl YieldingBifContinuation for InputContinuation {
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let mut work = 0;
-        match self.resume_inner(context, &mut work) {
+        let step = match self.resume_inner(context, &mut work) {
             Err(YieldingResumeFailure::Allocation) => {
                 self.failure = Some(WorkerFailure::SystemLimit);
                 Ok(YieldingBifStep::Yielded { reductions: 0 })
             }
             Err(YieldingResumeFailure::Build | YieldingResumeFailure::RootInventory) => {
                 Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            other => other,
+        };
+        match step {
+            Ok(YieldingBifStep::Yielded { reductions }) if work >= SLICE_WORK => {
+                Ok(YieldingBifStep::BudgetExhausted { reductions })
             }
             other => other,
         }
@@ -1310,7 +1316,8 @@ impl RegexJob {
         let execute = |engine: &Engine,
                        nonempty: Option<&Engine>,
                        engine_unicode: bool,
-                       captures: Option<i64>| {
+                       captures: Option<i64>,
+                       options: &RunOptions| {
             let subject_str = if engine_unicode {
                 Some(std::str::from_utf8(&subject).map_err(|_| WorkerFailure::Badarg)?)
             } else {
@@ -1322,7 +1329,7 @@ impl RegexJob {
                 &subject,
                 subject_str,
                 engine_unicode,
-                &self.options.run,
+                options,
                 captures,
             )
             .map(|mut result| {
@@ -1344,7 +1351,7 @@ impl RegexJob {
                     result,
                     subject,
                     subject_len,
-                    start: self.options.run.offset,
+                    start: options.offset,
                     unicode: output_unicode,
                 }
             })
@@ -1369,6 +1376,9 @@ impl RegexJob {
             {
                 return Err(WorkerFailure::Badarg);
             }
+            // PCRE2_ANCHORED constrains each requested search offset. A
+            // compiled anchor is not an absolute subject-start assertion.
+            self.options.run.anchored |= program.flags.anchored;
             return program.with_variant(
                 self.options.run.notbol,
                 self.options.run.noteol,
@@ -1381,10 +1391,12 @@ impl RegexJob {
                             self.options.run.notbol,
                             self.options.run.noteol,
                             true,
-                            |nonempty| execute(engine, nonempty, unicode, Some(input.captures)),
+                            |nonempty| {
+                                execute(engine, nonempty, unicode, Some(input.captures), &self.options.run)
+                            },
                         )?
                     } else {
-                        execute(engine, None, unicode, Some(input.captures))
+                        execute(engine, None, unicode, Some(input.captures), &self.options.run)
                     }
                 },
             )?;
@@ -1405,7 +1417,6 @@ impl RegexJob {
         let text = decode_pattern(&self.source, unicode)?;
         let mut flags = self.options.compile;
         if !self.operation.compiles() && !self.options.run.global {
-            flags.anchored = false;
             flags.notbol = self.options.run.notbol;
             flags.noteol = self.options.run.noteol
         }
@@ -1436,6 +1447,7 @@ impl RegexJob {
                     nonempty.as_ref(),
                     engine.unicode(flags.unicode),
                     None,
+                    &self.options.run,
                 )
             }
             #[cfg(feature = "c-pcre2")]
@@ -2183,12 +2195,18 @@ impl YieldingBifContinuation for ResultContinuation {
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let mut work = 0;
         let mut reductions = 0;
-        match self.resume_inner(context, &mut work, &mut reductions) {
+        let step = match self.resume_inner(context, &mut work, &mut reductions) {
             Err(
                 YieldingResumeFailure::Allocation
                 | YieldingResumeFailure::Build
                 | YieldingResumeFailure::RootInventory,
             ) => Ok(YieldingBifStep::Yielded { reductions }),
+            other => other,
+        };
+        match step {
+            Ok(YieldingBifStep::Yielded { reductions }) if work >= SLICE_WORK => {
+                Ok(YieldingBifStep::BudgetExhausted { reductions })
+            }
             other => other,
         }
     }
