@@ -13,8 +13,11 @@ same claim through retry, consuming only committed fronts from that fixed
 count. At its frontier it leaves later arrivals staged instead of probing for
 empty ingress. Ordinary Action and active-send intake defer while this purpose
 is live. Installed prefix folds and trace/build holders settle before Service
-acknowledges completion and resumes the original task. Direct kill retains its
-existing terminal precedence.
+acknowledges completion and resumes the original task. A counted accepted
+direct kill retires only the now-unresumable task's scalar self-prefix progress
+and receive coordinate. The same resident stays parked under terminal Service
+through intake refusal, and the original FIFO settles before the kill selects
+its existing retryable exit. Conditional alias and linked exits do not qualify.
 
 A BEAM receive match keeps its original lane and seat through this required
 service. Drain-before-scan excludes earlier signal placeholders; later prefix

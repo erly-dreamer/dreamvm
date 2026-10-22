@@ -11900,6 +11900,13 @@ impl ActiveBeamResidentScope<'_> {
         }
     }
 
+    /// The original task cannot resume after a certified direct kill.
+    /// Only its scalar prefix progress retires; accepted sources keep their FIFO.
+    #[cfg(feature = "beam")]
+    pub(crate) fn cancel_self_signal_drain_for_terminal(&mut self) {
+        *self.pending_self_signal_drain = SelfSignalDrain::Idle;
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn complete_self_signal_drain(&mut self) {
         assert!(self.self_signal_drain_frontier_reached());

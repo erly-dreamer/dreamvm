@@ -6831,7 +6831,9 @@ impl Scheduler {
                 {
                     let terminal_signal_pending = {
                         let process = active_kernel.process();
-                        process.has_high_priority_signal() || process.has_pending_fatal_exit()
+                        process.has_high_priority_signal()
+                            || process.has_staged_arrival_high_priority_signal()
+                            || process.has_pending_fatal_exit()
                     };
                     if terminal_signal_pending
                         && let Some(pending) = task

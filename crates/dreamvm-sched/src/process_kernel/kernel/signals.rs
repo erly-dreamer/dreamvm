@@ -1933,6 +1933,35 @@ impl ProcessKernel {
             .is_some_and(|(_, draining)| draining)
     }
 
+    /// A counted staged direct kill cannot be ignored or withdrawn. Its
+    /// original ordered terminal Service replaces the self-prefix obligation.
+    /// Keep the task parked through intake refusal; no signal source retires.
+    #[cfg(feature = "beam")]
+    pub(crate) fn cancel_required_self_signal_drain_for_kill(&mut self, pid: &DreamPid) -> bool {
+        if !self.resident_has_staged_high_priority_signal(pid) {
+            return false;
+        }
+        let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else {
+            return false;
+        };
+        lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _roots, mut resident) = scope.into_parts();
+                task.interp.abort_resident_receive_candidate();
+                resident.cancel_self_signal_drain_for_terminal();
+            })
+            .expect("required self-signal work belongs to the original BEAM task");
+        if matches!(
+            lease.process().status,
+            ProcessStatus::Runnable | ProcessStatus::Running
+        ) {
+            lease.process_mut().status = ProcessStatus::Waiting;
+        }
+        lease.retain_immediate_general_service();
+        lease.finish_parked();
+        true
+    }
+
     /// Complete the original obligation only after its fixed intake and all
     /// installed signal sources settle. The retained task keeps the same seat.
     #[cfg(feature = "beam")]
