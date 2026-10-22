@@ -247,7 +247,8 @@ global_error_source(F, Pattern, Options) ->
     try F() of
         Value -> {unexpected_success,Value}
     catch
-        error:badarg:[{re,run,[_,ShownPattern,ShownOptions],_}|_] ->
+        error:badarg:Stacktrace ->
+            [{re,run,[_,ShownPattern,ShownOptions],_}|_] = Stacktrace,
             {ShownPattern =:= Pattern, ShownOptions =:= Options}
     end.
 "#;
