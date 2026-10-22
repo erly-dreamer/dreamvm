@@ -4739,6 +4739,17 @@ pub enum PreparedResidentMapSnapshotOrder {
     ExactKey,
 }
 
+/// Physical-route projection under one checked resident map loan.
+#[doc(hidden)]
+pub enum PreparedResidentMapIterationSelection {
+    /// A valid Flat map has no stored HAMT routes.
+    Flat,
+    /// The packed child rank lies outside the map's actual union node.
+    InvalidPath,
+    /// One terminal of the original base/overlay union.
+    Run(PreparedResidentMapIterationRun),
+}
+
 /// Source-free terminal run selected from a retained resident map root.
 ///
 /// This retains only logical weak version receipts and selected coordinates.

@@ -22,8 +22,10 @@ struct Probe {
     root_order_pid: Option<DreamPid>,
     root_order_calls: usize,
     root_hash_calls: usize,
+    root_route_calls: usize,
     root_equality_calls: usize,
     root_refuse_hash_once: bool,
+    root_refuse_route_once: bool,
     root_semantic_calls: usize,
     root_snapshots: usize,
     root_ordered_snapshots: usize,
@@ -90,6 +92,21 @@ pub(super) fn observe_iterator_equality(destination: &RunningYieldingResumeDesti
             probe.root_equality_calls += 1;
         }
     });
+}
+
+pub(super) fn observe_iterator_route(
+    destination: &RunningYieldingResumeDestination<'_, '_>,
+) -> Result<(), YieldingResumeFailure> {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.root_route_calls += 1;
+            if core::mem::take(&mut probe.root_refuse_route_once) {
+                return Err(YieldingResumeFailure::Allocation);
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn observe_printer_semantic_pair(
@@ -720,9 +737,22 @@ fn real_map_iterator_binary_collision_allocation_is_terminal() {
 }
 
 #[cfg(feature = "test-observability")]
+#[test]
+fn real_map_iterator_union_routes_survive_live_collection() {
+    check_map_root_operations(Some("iterator_routed_hybrid"), false);
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn real_map_iterator_union_routes_allocation_is_terminal() {
+    check_map_root_operations(Some("iterator_routed_hybrid"), true);
+}
+
+#[cfg(feature = "test-observability")]
 fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_once: bool) {
     let iterator = iterator_entry.is_some();
     let binary_pair = iterator_entry == Some("iterator_binary_pair");
+    let routed = iterator_entry == Some("iterator_routed_hybrid");
     use erly_etf::Term;
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
@@ -819,7 +849,9 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                     crate::RunResult::Yielded(pid) if pid == caller => {
                         let in_order = PROBE.with(|probe| {
                             let probe = probe.borrow();
-                            if iterator {
+                            if routed {
+                                probe.root_route_calls > 0
+                            } else if iterator {
                                 probe.root_snapshots > 0
                             } else {
                                 probe.root_order_calls > 1000
@@ -832,7 +864,9 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                             gc_before = Some(scheduler.vm_registries().gc_accounting.totals().0);
                             PROBE.with(|probe| {
                                 let mut probe = probe.borrow_mut();
-                                if binary_pair {
+                                if routed {
+                                    probe.root_refuse_route_once = refuse_order_once;
+                                } else if binary_pair {
                                     // Construction is complete before this iterator snapshot.
                                     // Only subsequent full-hash tie comparisons count.
                                     probe.root_order_calls = 0;
@@ -928,7 +962,13 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
             PROBE.with(|probe| {
                 let probe = probe.borrow();
                 if iterator {
-                    assert!(probe.root_hash_calls > 0);
+                    if routed {
+                        assert!(probe.root_route_calls > 0);
+                        assert_eq!(probe.root_hash_calls, 0, "stored routes need no key rehash");
+                        assert!(!probe.root_refuse_route_once);
+                    } else {
+                        assert!(probe.root_hash_calls > 0);
+                    }
                     if binary_pair {
                         assert!(probe.root_order_calls > 0);
                     }

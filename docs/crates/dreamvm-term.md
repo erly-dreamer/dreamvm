@@ -36,7 +36,10 @@ entry uses the existing complete-root snapshot import and publication
 transaction, with no sequential-prefix or work-receipt claim. Selected Store
 entries project directly even when the base retains a Flat lineage. This is a
 maintainer-private traversal algorithm; public iterator paths and billing keep
-their existing contracts.
+their existing contracts. Projection distinguishes physical Flat storage from
+an invalid packed path and a selected HAMT run. Valid Flat maps, including
+large bulk-built maps, retain the existing reconstructed-route consumer;
+malformed storage remains a separate typed projection failure.
 
 Temporary RegionSet transactions move the complete existing owner through a
 private allocation-free `with_owned` boundary. Success, refusal and failure
@@ -77,7 +80,10 @@ the qualified ETF reader sites, including resident and persistent source
 projections. Those counters distinguish metadata-only sizing from payload
 traversal; source-opening counts cannot, because one read loan shares its
 qualified source. These are functional traversal assertions, not release
-performance measurements.
+performance measurements. The same existing per-thread shared-root publication
+fault is exposed through this feature for scheduler refusal qualification.
+It exercises actual consuming Fragment promotion without a production fault
+path or a second fault owner.
 
 Canonical Small integers use OTP's signed i60 range, from `-2^59` through
 `2^59-1`. The selected three-bit word encoding retains its physical layout;

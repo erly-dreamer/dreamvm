@@ -52,9 +52,13 @@ scheduler. Applications use the loaded OTP `maps` module.
 
 The lexical inventory is unconditional; the crate exposes no migration selector.
 
-Large unordered producers request representation-order association snapshots.
-Their existing hash-route/exact-collision sort determines final associations;
-ordered/custom-key iteration and small enumeration retain exact-key snapshots.
+Large unordered producers walk the original Store/resident HAMT union by packed
+child rank. Each selected association enters through the existing snapshot
+transaction. Only a full-hash collision terminal needs retained-root exact-key
+sorting; singleton terminals use their stored routing hash without rehashing.
+Physical Flat maps retain representation-order snapshots and the existing
+hash-route/exact-collision reconstruction, including valid large Flat maps.
+Ordered/custom-key iteration and small enumeration retain exact-key snapshots.
 The owning `map_snapshot` consumer uses real committed BEAM builders and
 traversals. Its separate original-root source-kind and collection laws qualify
 physical representation without adding a map owner, cache or production
@@ -74,8 +78,8 @@ root and bypass the map transaction.
 `NativeCall` and start the same purpose-owned continuation used by
 `erts_internal:map_next/3`. Their seeds retain the actual map argument
 and empty list seats. Small maps project an exact-key snapshot; large
-maps share the bounded canonical routing-hash ordering and collision
-comparison used by `maps:to_list/1`. Key and value lists therefore retain
+maps share the canonical route traversal and collision comparison used by
+`maps:to_list/1`. Key and value lists therefore retain
 the same association order as that function. The map, association roots,
 accumulator, and cursor stay in the existing root slab between slices.
 No alternate map owner is constructed. Enumeration follows its own pinned
@@ -100,10 +104,10 @@ changing its original invoice. The canonical trie owner encodes the next
 packed path in the same bounded scalar walk used to decode input paths.
 Iterator tails retain `[Path | Map]`; list-mode continuation headers retain
 `[Path, Map | Accumulator]`. Large unordered map-next keeps its original map
-seat and transfers a separately retained slab seat into the snapshot. The
-terminal snapshot advance releases only that transferred seat; protocol
-construction still has the original map seat. A failed open terminates the
-body and retires the same wrapper inventory.
+seat and transfers a separately retained slab seat into each selected-entry
+snapshot. The terminal advance releases only that transferred seat; protocol
+construction still has the original map seat. A refused open retains its
+untransferred seat for retry. Cancellation retires the same wrapper inventory.
 
 Ordered iterators admit only the current grant's prefix at 32 reductions per
 key, retain the untouched original key-list tail, and use the synchronous
@@ -122,19 +126,25 @@ Small-map integer paths follow OTP's validation and whole-map result. Large
 map paths decode packed child indices against the same map's canonical
 DREAM trie geometry. Integer digits beyond the selected leaf are ignored;
 negative small paths use OTP's unsigned immediate payload, while negative
-bignum paths raise `badarg`. The producer obtains each retained key's hash
-through the existing synchronous retained-root exact-hash reader, including
-nested Hybrid maps. Row ordering shares the term owner's nibble route policy
-and uses retained-root total order only after a complete hash tie. These
-readers borrow the current owner for one call, retain no semantic traversal
-state, and preserve typed local scratch allocation refusal. Comparisons and
-source-free row swaps consume private slice work without public sorting
-reductions. Successful map-next traversal invoices settle only after the
+bignum paths raise `badarg`. Stored HAMT routes use the term owner's checked
+base/overlay union projection. Its source-free envelope retains a weak logical
+version, selected terminal coordinates and the next packed path, rather than a
+whole-map schedule. Collection requalifies those coordinates under the original
+retained root. The selected collision member is applied after exact-key sorting
+of the complete terminal, including keys from both sides. Key/value association
+roots move together, and list traversal reverses both node and member order.
+Physical Flat fallback obtains each retained key's hash through the existing
+synchronous retained-root exact-hash reader, including nested Hybrid maps.
+Its row ordering shares the term owner's nibble route policy. Both paths use
+retained-root total order after a complete hash tie. These readers borrow the
+current owner for one call, retain no semantic traversal state, and preserve
+typed local scratch allocation refusal. Comparisons and source-free row swaps
+consume private slice work without public sorting reductions. Successful
+map-next traversal invoices settle only after the
 admitted output is ready; private yields neither settle nor refill the
 logical grant. Enumeration billing has its separate keys/values authority.
-The path scan
-examines one scalar coordinate per step. Terms stay
-in their existing slab seats throughout hashing, ordering, path selection,
+The Flat fallback path scan examines one scalar coordinate per step. Terms stay
+in their existing slab seats throughout route selection, collision ordering
 and final construction. DREAM's internal routing hashes and default map
 iteration order are VM-local; this does not promise OTP's private hash bits
 or the same raw numeric path sequence across VM implementations.

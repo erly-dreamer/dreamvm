@@ -114,6 +114,13 @@ impl YieldingBifSeed for Seed {
             admitted: 0,
             ordered_more: false,
             enumeration_units: 0,
+            physical: false,
+            run: None,
+            run_position: 0,
+            run_admit: 0,
+            snapshot_map: None,
+            batch: Vec::new(),
+            union_more: false,
         }))
     }
 }
@@ -139,6 +146,11 @@ enum Phase {
     Tail,
     Emit,
     Finish,
+    UnionSelect,
+    UnionOpen,
+    UnionSnapshot,
+    UnionCollect,
+    UnionAdmit,
 }
 #[derive(Clone, Copy)]
 struct Row {
@@ -185,9 +197,23 @@ struct Next {
     admitted: usize,
     ordered_more: bool,
     enumeration_units: u64,
+    physical: bool,
+    run: Option<dreamvm_term::PreparedResidentMapIterationRun>,
+    run_position: usize,
+    run_admit: usize,
+    snapshot_map: Option<YieldingRootId>,
+    batch: Vec<Row>,
+    union_more: bool,
 }
 
 impl Next {
+    fn has_more(&self) -> bool {
+        if self.physical {
+            self.union_more
+        } else {
+            self.next_ordinal.is_some()
+        }
+    }
     fn badarg(
         &self,
         context: &mut YieldingResumeContext<'_>,
@@ -362,18 +388,6 @@ impl YieldingBifContinuation for Next {
                             return self.badarg(context);
                         }
                     }
-                    if self.large {
-                        if self.rows.capacity() < pairs {
-                            self.rows
-                                .try_reserve_exact(pairs - self.rows.len())
-                                .map_err(|_| YieldingResumeFailure::Allocation)?;
-                        }
-                        if self.hashes.capacity() < pairs {
-                            self.hashes
-                                .try_reserve_exact(pairs - self.hashes.len())
-                                .map_err(|_| YieldingResumeFailure::Allocation)?;
-                        }
-                    }
                     if self.list {
                         let target = if self.large {
                             self.output
@@ -392,6 +406,9 @@ impl YieldingBifContinuation for Next {
                     }
                     self.phase = if self.ordered {
                         Phase::ReverseKeys
+                    } else if self.large {
+                        self.remaining = self.quota;
+                        Phase::UnionSelect
                     } else {
                         Phase::Open
                     };
@@ -447,7 +464,157 @@ impl YieldingBifContinuation for Next {
                     self.path = self.reversed;
                     self.phase = Phase::Open;
                 }
+                Phase::UnionSelect => {
+                    use dreamvm_term::PreparedResidentMapIterationSelection as Selection;
+                    match context.select_map_iteration_run(self.map, self.path_digits, self.list)? {
+                        Selection::Flat if !self.physical => {
+                            self.phase = Phase::Open;
+                            continue;
+                        }
+                        Selection::Flat => return Err(YieldingResumeFailure::BackendInvariant),
+                        Selection::InvalidPath => return self.badarg(context),
+                        Selection::Run(run) => {
+                            let count = run
+                                .base_len()
+                                .checked_add(run.overlay_len())
+                                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                            if count == 0 || run.member() >= count {
+                                return Err(YieldingResumeFailure::BackendInvariant);
+                            }
+                            self.rows
+                                .try_reserve_exact(count)
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
+                            self.physical = true;
+                            self.run = Some(run);
+                            self.run_position = 0;
+                            self.run_admit = 0;
+                            self.phase = Phase::UnionOpen;
+                        }
+                    }
+                }
+                Phase::UnionOpen => {
+                    let run = self.run.as_ref().unwrap();
+                    if self.run_position == run.base_len() + run.overlay_len() {
+                        if self.rows.len() > 1 {
+                            // Physical insertion order can predate the exact
+                            // retained-root comparator. Sort only this one
+                            // complete collision node under current authority.
+                            self.heap_build = self.rows.len() / 2;
+                            self.heap_end = self.rows.len();
+                            self.phase = Phase::Sort;
+                        } else {
+                            self.phase = Phase::UnionAdmit;
+                        }
+                        continue;
+                    }
+                    if self.snapshot_map.is_none() {
+                        self.snapshot_map = Some(context.retain_root(self.map)?);
+                    }
+                    let overlay = self.run_position >= run.base_len();
+                    let member = if overlay {
+                        self.run_position - run.base_len()
+                    } else {
+                        self.run_position
+                    };
+                    let snapshot = context.open_map_iteration_entry(
+                        self.snapshot_map.unwrap(),
+                        run,
+                        overlay,
+                        member,
+                    )?;
+                    // Opening transfers this separate seat. A refused open
+                    // keeps it here, rather than retaining another on retry.
+                    self.snapshot_map = None;
+                    self.snapshot = Some(snapshot);
+                    self.phase = Phase::UnionSnapshot;
+                }
+                Phase::UnionSnapshot => {
+                    match context.advance_map_snapshot_batch(
+                        self.snapshot.unwrap(),
+                        self.entries,
+                        1,
+                    )? {
+                        YieldingMapSnapshotBatchStep::Pending { .. } => {
+                            return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                        }
+                        YieldingMapSnapshotBatchStep::Advanced {
+                            associations: 1,
+                            has_more: false,
+                        } => {
+                            self.snapshot = None;
+                            self.phase = Phase::UnionCollect;
+                        }
+                        _ => return Err(YieldingResumeFailure::BackendInvariant),
+                    }
+                }
+                Phase::UnionCollect => {
+                    if self.item.is_none() {
+                        match context.pop_list_root(self.entries)? {
+                            YieldingListCell::Cons { head } => self.item = Some(head),
+                            _ => return Err(YieldingResumeFailure::BackendInvariant),
+                        }
+                    }
+                    if self.key.is_none() {
+                        self.key = Some(context.retain_tuple_element(self.item.unwrap(), 0)?);
+                    }
+                    let hash = self.run.as_ref().unwrap().stored_hash();
+                    self.rows.push(Row {
+                        item: self.item.take().unwrap(),
+                        key: self.key.take().unwrap(),
+                        hash,
+                    });
+                    self.run_position += 1;
+                    self.phase = Phase::UnionOpen;
+                }
+                Phase::UnionAdmit => {
+                    let run = self.run.as_ref().unwrap();
+                    if self.run_admit < self.rows.len() {
+                        let index = if self.list {
+                            self.rows.len() - self.run_admit - 1
+                        } else {
+                            self.run_admit
+                        };
+                        let row = self.rows[index];
+                        if self.run_admit < run.member() {
+                            self.item = Some(row.item);
+                            self.key = Some(row.key);
+                            self.clear_pair(context)?;
+                        } else {
+                            self.batch
+                                .try_reserve(1)
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
+                            self.batch.push(row);
+                            // A collision extends admission without spending
+                            // a future grant. Only the original nominal quota
+                            // contributes to the public map_next bill.
+                            self.remaining = self.remaining.saturating_sub(1);
+                        }
+                        self.run_admit += 1;
+                        continue;
+                    }
+                    self.union_more = run.next_path().is_some();
+                    if let Some(next) = run.next_path() {
+                        self.path_digits = next;
+                    }
+                    self.run = None;
+                    self.rows.clear();
+                    self.phase = if self.union_more && self.remaining != 0 {
+                        Phase::UnionSelect
+                    } else {
+                        Phase::Tail
+                    };
+                }
                 Phase::Open => {
+                    // Flat storage has no retained hash trie. Preserve its
+                    // canonical reconstruction, including large bulk maps.
+                    if self.large {
+                        self.rows
+                            .try_reserve_exact(self.pair_count - self.rows.len())
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        self.hashes
+                            .try_reserve_exact(self.pair_count - self.hashes.len())
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    }
                     let (direction, role) = if !self.large
                         && let Some(role) = self.enumeration
                     {
@@ -573,15 +740,21 @@ impl YieldingBifContinuation for Next {
                     } else if self.heap_end > 1 {
                         self.heap_end -= 1;
                         self.rows.swap(0, self.heap_end);
-                        self.hashes.swap(0, self.heap_end);
+                        if !self.physical {
+                            self.hashes.swap(0, self.heap_end);
+                        }
                         self.sift = 0;
                     } else {
-                        self.path_scan = Some(dreamvm_term::SelectedMapIterationPath::new(
-                            self.path_digits,
-                            self.list,
-                            self.rows.len(),
-                        ));
-                        self.phase = Phase::Path;
+                        if self.physical {
+                            self.phase = Phase::UnionAdmit;
+                        } else {
+                            self.path_scan = Some(dreamvm_term::SelectedMapIterationPath::new(
+                                self.path_digits,
+                                self.list,
+                                self.rows.len(),
+                            ));
+                            self.phase = Phase::Path;
+                        }
                         continue;
                     }
                     self.phase = Phase::SiftChild;
@@ -613,7 +786,9 @@ impl YieldingBifContinuation for Next {
                         steps += 1;
                         if order == core::cmp::Ordering::Less {
                             self.rows.swap(self.sift, self.child);
-                            self.hashes.swap(self.sift, self.child);
+                            if !self.physical {
+                                self.hashes.swap(self.sift, self.child);
+                            }
                             self.sift = self.child;
                             steps += 1;
                         } else {
@@ -691,7 +866,7 @@ impl YieldingBifContinuation for Next {
                     }
                 },
                 Phase::Tail => {
-                    if !self.list && self.next_ordinal.is_some() {
+                    if !self.list && self.has_more() {
                         let digits = self.path_digits;
                         context.replace_root(self.output, &[self.map], |builder, roots| {
                             let map = builder.existing(roots.get(0).unwrap())?;
@@ -704,12 +879,26 @@ impl YieldingBifContinuation for Next {
                             builder.select_result(tail)
                         })?;
                     }
-                    self.emit = self.batch_end - 1;
-                    self.emit_end = self.batch_start;
+                    // A union batch is retained in traversal order. List
+                    // traversal runs backward and prepends each association;
+                    // iterator tuples instead build their forward tail first.
+                    (self.emit, self.emit_end) = if self.physical {
+                        if self.list {
+                            (0, self.batch.len() - 1)
+                        } else {
+                            (self.batch.len() - 1, 0)
+                        }
+                    } else {
+                        (self.batch_end - 1, self.batch_start)
+                    };
                     self.phase = Phase::Emit;
                 }
                 Phase::Emit => {
-                    let row = self.rows[self.emit];
+                    let row = if self.physical {
+                        self.batch[self.emit]
+                    } else {
+                        self.rows[self.emit]
+                    };
                     if self.item.is_none() {
                         self.item = Some(row.item);
                     }
@@ -824,7 +1013,11 @@ impl YieldingBifContinuation for Next {
                             self.phase = Phase::Finish;
                             continue;
                         }
-                        self.emit -= 1;
+                        if self.physical && self.list {
+                            self.emit += 1;
+                        } else {
+                            self.emit -= 1;
+                        }
                         self.phase = Phase::Emit;
                         continue;
                     }
@@ -841,7 +1034,7 @@ impl YieldingBifContinuation for Next {
                     };
                 }
                 Phase::Finish => {
-                    if self.large && self.list && self.next_ordinal.is_some() {
+                    if self.large && self.list && self.has_more() {
                         let digits = self.path_digits;
                         context.replace_root(
                             self.output,

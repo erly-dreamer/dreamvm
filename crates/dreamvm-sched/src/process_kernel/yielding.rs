@@ -3073,10 +3073,22 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         map: dreamvm_error::YieldingRootId,
         path: [u64; 2],
         reverse: bool,
-    ) -> Result<Option<dreamvm_term::PreparedResidentMapIterationRun>, dreamvm_error::YieldingResumeFailure> {
-        self.task.interp.select_resident_yielding_map_iteration_run(
-            self.heap_scope, map, path, reverse,
-        )
+    ) -> Result<
+        dreamvm_term::PreparedResidentMapIterationSelection,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        let selection = self
+            .task
+            .interp
+            .select_resident_yielding_map_iteration_run(self.heap_scope, map, path, reverse)?;
+        #[cfg(all(test, feature = "beam"))]
+        if matches!(
+            &selection,
+            dreamvm_term::PreparedResidentMapIterationSelection::Run(_)
+        ) {
+            yielding_slice_tests::observe_iterator_route(self)?;
+        }
+        Ok(selection)
     }
 
     fn open_map_iteration_entry(
@@ -3086,7 +3098,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         overlay: bool,
         member: usize,
     ) -> Result<dreamvm_error::YieldingMapSnapshotId, dreamvm_error::YieldingResumeFailure> {
-        self.task.interp.open_resident_yielding_map_iteration_entry(map, run, overlay, member)
+        self.task
+            .interp
+            .open_resident_yielding_map_iteration_entry(map, run, overlay, member)
     }
 
     fn install_canonical_map(

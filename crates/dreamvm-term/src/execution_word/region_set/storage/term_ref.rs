@@ -3749,22 +3749,26 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Select one existing base/overlay union leaf under this map loan.
     ///
     /// The original map root must remain retained until every selected entry
-    /// is published. Invalid packed child ranks return `None`.
+    /// is published. Flat storage and an invalid packed child rank are
+    /// distinct outcomes, so a valid Flat map keeps its ordinary iterator.
     ///
     /// # Errors
-    /// Rejects malformed owner storage or a non-HAMT map root.
+    /// Rejects malformed owner storage or a non-map root.
     #[doc(hidden)]
     pub fn prepare_map_iteration_run(
         &self,
         path: [u64; 2],
         reverse: bool,
-    ) -> Result<Option<PreparedResidentMapIterationRun>, RegionSetTermProjectionRejection> {
+    ) -> Result<PreparedResidentMapIterationSelection, RegionSetTermProjectionRejection> {
+        if !matches!(self.class()?, LexicalTermClass::Map { .. }) {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
         self.with_published_source(|source| {
             let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
             let DecodedExecutionWord::External(reference) =
                 self.word.decode().map_err(|_| malformed())?
             else {
-                return Err(malformed());
+                return Ok(PreparedResidentMapIterationSelection::Flat);
             };
             source
                 .validate_external(reference, RelocationWordLocation::Root(0))
@@ -3777,6 +3781,9 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .owner
                 .descriptor_reference_in_source(slot, Some(source))
                 .map_err(|_| malformed())?;
+            if qualified.kind == DescriptorRecordKind::ResidentFlatMap {
+                return Ok(PreparedResidentMapIterationSelection::Flat);
+            }
             if qualified.kind != DescriptorRecordKind::HamtMap {
                 return Err(malformed());
             }
@@ -3793,7 +3800,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 path,
                 reverse,
             ) else {
-                return Ok(None);
+                return Ok(PreparedResidentMapIterationSelection::InvalidPath);
             };
             let stored_hash = selected
                 .base
@@ -3801,17 +3808,19 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .map(|entry| entry.hash().get())
                 .or_else(|| selected.overlay.entry(0).map(|entry| entry.hash().get()))
                 .ok_or_else(malformed)?;
-            Ok(Some(PreparedResidentMapIterationRun {
-                version: PreparedMapUpdateHybridVersion::new(descriptor)
-                    .map_err(map_live_semantic_rejection)?,
-                base: selected.base.checkpoint(0),
-                overlay: selected.overlay.checkpoint(0),
-                base_len: selected.base.len(),
-                overlay_len: selected.overlay.len(),
-                member: selected.member,
-                next_path: selected.next,
-                stored_hash,
-            }))
+            Ok(PreparedResidentMapIterationSelection::Run(
+                PreparedResidentMapIterationRun {
+                    version: PreparedMapUpdateHybridVersion::new(descriptor)
+                        .map_err(map_live_semantic_rejection)?,
+                    base: selected.base.checkpoint(0),
+                    overlay: selected.overlay.checkpoint(0),
+                    base_len: selected.base.len(),
+                    overlay_len: selected.overlay.len(),
+                    member: selected.member,
+                    next_path: selected.next,
+                    stored_hash,
+                },
+            ))
         })
     }
 

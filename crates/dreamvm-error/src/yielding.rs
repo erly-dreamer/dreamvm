@@ -1290,7 +1290,7 @@ pub trait YieldingResumeDestination {
         map: YieldingRootId,
         path: [u64; 2],
         reverse: bool,
-    ) -> Result<Option<dreamvm_term::PreparedResidentMapIterationRun>, YieldingResumeFailure> {
+    ) -> Result<dreamvm_term::PreparedResidentMapIterationSelection, YieldingResumeFailure> {
         let _ = (map, path, reverse);
         Err(YieldingResumeFailure::BackendInvariant)
     }
@@ -2459,8 +2459,8 @@ impl<'resume> YieldingResumeContext<'resume> {
 
     /// Select one physical terminal of the retained map's base/overlay union.
     ///
-    /// The result retains only checked logical coordinates. `None` rejects an
-    /// invalid packed path; no association has been imported or consumed.
+    /// The result distinguishes Flat storage, an invalid packed path and one
+    /// checked run. No association has been imported or consumed.
     ///
     /// # Errors
     ///
@@ -2470,9 +2470,10 @@ impl<'resume> YieldingResumeContext<'resume> {
         map: YieldingRootId,
         path: [u64; 2],
         reverse: bool,
-    ) -> Result<Option<dreamvm_term::PreparedResidentMapIterationRun>, YieldingResumeFailure> {
+    ) -> Result<dreamvm_term::PreparedResidentMapIterationSelection, YieldingResumeFailure> {
         self.require_active()?;
-        self.destination.select_map_iteration_run(map, path, reverse)
+        self.destination
+            .select_map_iteration_run(map, path, reverse)
     }
 
     /// Transfer a retained map seat into one selected association snapshot.
@@ -2491,7 +2492,8 @@ impl<'resume> YieldingResumeContext<'resume> {
         member: usize,
     ) -> Result<YieldingMapSnapshotId, YieldingResumeFailure> {
         self.require_active()?;
-        self.destination.open_map_iteration_entry(map, run, overlay, member)
+        self.destination
+            .open_map_iteration_entry(map, run, overlay, member)
     }
 
     /// Replace one retained target with a canonical map.

@@ -3889,11 +3889,15 @@ impl ProcessImpl {
         map: dreamvm_error::YieldingRootId,
         path: [u64; 2],
         reverse: bool,
-    ) -> Result<Option<dreamvm_term::PreparedResidentMapIterationRun>, dreamvm_error::YieldingResumeFailure> {
+    ) -> Result<
+        dreamvm_term::PreparedResidentMapIterationSelection,
+        dreamvm_error::YieldingResumeFailure,
+    > {
         use dreamvm_error::YieldingResumeFailure as Failure;
         let wrapper = self.yielding_bif.as_ref().ok_or(Failure::InvalidRoot)?;
         let word = wrapper.roots.word(map)?;
-        scope.with_term_ref(word, |term| term.prepare_map_iteration_run(path, reverse))
+        scope
+            .with_term_ref(word, |term| term.prepare_map_iteration_run(path, reverse))
             .map_err(|_| Failure::Projection)?
             .map_err(|rejection| match rejection {
                 dreamvm_term::RegionSetTermProjectionRejection::Allocation => Failure::Allocation,
@@ -3923,13 +3927,19 @@ impl ProcessImpl {
         let index = wrapper.map_snapshots.validate(snapshot)?;
         let slot = &mut wrapper.map_snapshots.slots[index];
         let configured = slot.semantics.configure_resident_map_iteration_entry(
-            slot.generation.get(), 0, run, overlay, member,
+            slot.generation.get(),
+            0,
+            run,
+            overlay,
+            member,
         );
         if let Err(rejection) = configured {
             let returned = wrapper.map_snapshots.retire(snapshot)?;
             debug_assert_eq!(returned, map);
             return Err(match rejection {
-                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation => Failure::Allocation,
+                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation => {
+                    Failure::Allocation
+                }
                 _ => Failure::Projection,
             });
         }

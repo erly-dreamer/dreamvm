@@ -7271,6 +7271,60 @@ fn retained_binary_pair_has_equal_full_hash_and_distinct_exact_order() {
 }
 
 #[test]
+fn selected_union_projection_keeps_large_physical_flat_maps_on_fallback() {
+    let domain = Domain::new();
+    let sizes = [0, 32, 33, 96];
+    let descriptors = sizes
+        .into_iter()
+        .map(|pairs| {
+            Some(ResidentDescriptorInput::FlatMap(
+                ResidentFlatMapDescriptor::new(
+                    pairs,
+                    FlatMapPhysicalOrder::CanonicalAtBuild,
+                    (0..pairs)
+                        .flat_map(|key| {
+                            [
+                                ExecutionWord::small(key as i64).unwrap(),
+                                ExecutionWord::small((key + 1) as i64).unwrap(),
+                            ]
+                        })
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                )
+                .unwrap(),
+            ))
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: descriptors,
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: sizes.len(),
+        },
+    )
+    .unwrap();
+    for (index, pairs) in sizes.into_iter().enumerate() {
+        owner
+            .with_owner_term_ref(external_word(index as u32 + 1), |term| {
+                assert_eq!(term.class().unwrap(), LexicalTermClass::Map { pairs });
+                for reverse in [false, true] {
+                    assert!(matches!(
+                        term.prepare_map_iteration_run([u64::MAX; 2], reverse)
+                            .unwrap(),
+                        PreparedResidentMapIterationSelection::Flat
+                    ));
+                }
+            })
+            .unwrap();
+    }
+    owner.close();
+}
+
+#[test]
 fn selected_union_snapshot_rebinds_pending_overlay_roots_and_run_after_collection() {
     let domain = Domain::new();
     let qualification = domain
@@ -7322,9 +7376,12 @@ fn selected_union_snapshot_rebinds_pending_overlay_roots_and_run_after_collectio
     let run = loop {
         let run = owner
             .with_owner_term_ref(roots[0], |term| {
-                term.prepare_map_iteration_run(path, false)
-                    .unwrap()
-                    .unwrap()
+                let PreparedResidentMapIterationSelection::Run(run) =
+                    term.prepare_map_iteration_run(path, false).unwrap()
+                else {
+                    panic!("the selected HAMT path names a real run")
+                };
+                run
             })
             .unwrap();
         if run.overlay_len() != 0 {
@@ -7463,9 +7520,12 @@ fn selected_union_stored_compound_hash_matches_retained_key_in_base_and_overlay(
         let selected = loop {
             let run = owner
                 .with_owner_term_ref(external_word(3), |term| {
-                    term.prepare_map_iteration_run(path, false)
-                        .unwrap()
-                        .unwrap()
+                    let PreparedResidentMapIterationSelection::Run(run) =
+                        term.prepare_map_iteration_run(path, false).unwrap()
+                    else {
+                        panic!("the selected HAMT path names a real run")
+                    };
+                    run
                 })
                 .unwrap();
             if run.stored_hash() == retained_hash {
