@@ -28,9 +28,13 @@ struct Probe {
     root_refuse_route_once: bool,
     root_semantic_calls: usize,
     root_snapshots: usize,
+    #[cfg(feature = "test-observability")]
     root_map_value_calls: usize,
+    #[cfg(feature = "test-observability")]
     root_map_value_selections: usize,
+    #[cfg(feature = "test-observability")]
     root_refuse_map_value_inventory_once: bool,
+    #[cfg(feature = "test-observability")]
     root_map_value_inventory_refusals: usize,
     root_ordered_snapshots: usize,
     root_refuse_order_once: bool,
