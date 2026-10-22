@@ -168,8 +168,9 @@ proof_wait(Map, Expected, Kind, Size, Order) ->
                 merge -> lists:sort([{key(1, Kind), -1} | pairs(2, Size, Kind)]);
                 _ -> Expected
             end,
-            Wanted = lists:sort(traversal(Map, Prepared)),
-            case Operation of ordered -> Wanted = traversal(Map, ordered); _ -> ok end,
+            Actual = traversal(Map, Prepared),
+            Wanted = lists:sort(Actual),
+            case Operation of ordered -> Wanted = Actual; _ -> ok end,
             Stage = case Operation of next -> 3; keys_values -> 4; merge -> 5; ordered -> 6 end,
             put(snapshot_stage, Stage),
             proof_wait(Map, Expected, Kind, Size, Order);

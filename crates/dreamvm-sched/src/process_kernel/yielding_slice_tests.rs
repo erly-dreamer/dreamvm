@@ -776,7 +776,6 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
             };
             for name in [
                 "otp/erlang",
-                "otp/erts_internal",
                 "otp/lists",
                 "otp/maps",
                 fixture_name,
