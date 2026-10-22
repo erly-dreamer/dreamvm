@@ -570,27 +570,41 @@ main(_) ->
     p("getopt_bad_opt", fun() -> socket:getopt_native(S, {bad_level, bad_opt}, boolean) end),
     p("setopt_bad_val", fun() -> socket:setopt_native(S, {socket, reuseaddr}, bad_val) end),
     p("getopt_bad_spec", fun() -> socket:getopt_native(S, {socket, reuseaddr}, bad_spec) end),
-    p("bind_tcp", fun() -> socket:bind(S, [#{family => inet, addr => any, port => 0}], add) end),
-    p("bind_tcp_rem", fun() -> socket:bind(S, [#{family => inet, addr => any, port => 0}], remove) end),
-    p("bind_empty", fun() -> socket:bind(S, [], add) end),
     p("bind_not_list", fun() -> socket:bind(S, not_a_list, add) end),
     p("bind_bad_action", fun() -> socket:bind(S, [#{family => inet, addr => any, port => 0}], bad_action) end),
-    p("bind_bad_elem_map", fun() -> socket:bind(S, [#{family => inet, addr => {999,999,999,999}, port => 0}], add) end),
-    p("bind_bad_elem_fam", fun() -> socket:bind(S, [#{family => inet6, addr => loopback, port => 0}], add) end),
-    p("bind_bad_elem_local", fun() -> socket:bind(S, [#{family => local, path => "/tmp/x"}], add) end),
     p("bind_bad_elem_not_map", fun() -> socket:bind(S, [not_a_map], add) end),
     p("bind_improper", fun() -> socket:bind(S, [#{family => inet, addr => loopback, port => 0} | improper], add) end),
-    p("peeloff_tcp", fun() -> socket:peeloff(S, 0) end),
     p("peeloff_bad_assoc", fun() -> socket:peeloff(S, bad_assoc) end),
-    p("socknames_tcp", fun() -> socket:socknames(S, 0) end),
-    p("socknames_tcp_1", fun() -> socket:socknames(S, 1) end),
     p("socknames_bad_assoc", fun() -> socket:socknames(S, bad_assoc) end),
-    p("peernames_tcp", fun() -> socket:peernames(S, 0) end),
-    p("peernames_tcp_1", fun() -> socket:peernames(S, 1) end),
     p("peernames_bad_assoc", fun() -> socket:peernames(S, bad_assoc) end),
     socket:close(S),
     p("setopt_closed", fun() -> socket:setopt_native(S, {socket, reuseaddr}, 1) end),
     p("getopt_closed", fun() -> socket:getopt_native(S, {socket, reuseaddr}, boolean) end),
+    halt(0).
+
+p(Tag, F) ->
+    R = try F() catch Cl:E -> {caught, Cl, E} end,
+    io:format("~s|~0p~n", [Tag, R]).
+"#;
+
+/// SCTP-provider helpers exercised on TCP and closed descriptors.
+/// OTP compiles their NIF bodies only with HAVE_SCTP, before socket-kind checks.
+const SCTP_HELPER_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, S} = socket:open(inet, stream, tcp),
+    p("bind_tcp", fun() -> socket:bind(S, [#{family => inet, addr => any, port => 0}], add) end),
+    p("bind_tcp_rem", fun() -> socket:bind(S, [#{family => inet, addr => any, port => 0}], remove) end),
+    p("bind_empty", fun() -> socket:bind(S, [], add) end),
+    p("bind_bad_elem_map", fun() -> socket:bind(S, [#{family => inet, addr => {999,999,999,999}, port => 0}], add) end),
+    p("bind_bad_elem_fam", fun() -> socket:bind(S, [#{family => inet6, addr => loopback, port => 0}], add) end),
+    p("bind_bad_elem_local", fun() -> socket:bind(S, [#{family => local, path => "/tmp/x"}], add) end),
+    p("peeloff_tcp", fun() -> socket:peeloff(S, 0) end),
+    p("socknames_tcp", fun() -> socket:socknames(S, 0) end),
+    p("socknames_tcp_1", fun() -> socket:socknames(S, 1) end),
+    p("peernames_tcp", fun() -> socket:peernames(S, 0) end),
+    p("peernames_tcp_1", fun() -> socket:peernames(S, 1) end),
+    socket:close(S),
     p("bind_closed", fun() -> socket:bind(S, [#{family => inet, addr => any, port => 0}], add) end),
     p("peeloff_closed", fun() -> socket:peeloff(S, 0) end),
     p("socknames_closed", fun() -> socket:socknames(S, 0) end),
@@ -629,10 +643,11 @@ p(Tag, F) ->
     io:format("~s|~0p~n", [Tag, R]).
 "#;
 
-const NATIVE_OPS_PROBE_LINES: usize = 34;
+const NATIVE_OPS_PROBE_LINES: usize = 19;
+const SCTP_HELPER_PROBE_LINES: usize = 15;
 const MULTIHOMING_PROBE_LINES: usize = 9;
 
-/// TCP and native-option behavior runs even on hosts without SCTP.
+/// Native options and malformed wrapper arguments run even without SCTP.
 #[test]
 fn dream_socket_modern_native_ops_match_otp() {
     let otp_root =
@@ -649,6 +664,32 @@ fn dream_socket_modern_native_ops_match_otp() {
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM native socket options diverged from the pinned OTP"
+    );
+}
+
+/// Compare SCTP helper bodies on TCP even when the kernel cannot open SCTP.
+#[test]
+fn dream_socket_modern_sctp_helpers_on_tcp_match_otp() {
+    let otp_root = otp_root().expect("SCTP helper differentials require the pinned canonical OTP");
+    if !support::sctp_host_supported(
+        &otp_root,
+        support::SctpOracleApi::ModernProvider,
+        "dream_socket_modern_sctp_helpers_on_tcp_match_otp",
+    ) {
+        return;
+    }
+    let script = executable_tempfile("socket-sctp-helpers", ".escript", SCTP_HELPER_DRIVER);
+    let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    assert_eq!(
+        otp_lines.len(),
+        SCTP_HELPER_PROBE_LINES,
+        "OTP SCTP helper driver must emit every row: {}",
+        otp_lines.join("\n")
+    );
+    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM SCTP helper behavior on TCP diverged from the pinned OTP"
     );
 }
 

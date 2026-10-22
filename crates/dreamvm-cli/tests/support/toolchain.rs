@@ -202,6 +202,8 @@ pub fn run_dream_escript(otp_root: &Path, script: &Path, args: &[&str]) -> Strin
 pub enum SctpOracleApi {
     Classic,
     Modern,
+    /// Only the compiled SCTP helper bodies, without opening an SCTP socket.
+    ModernProvider,
 }
 
 /// Skip only an explicitly unavailable SCTP provider, never a failed probe.
@@ -210,6 +212,9 @@ pub fn sctp_host_supported(root: &Path, api: SctpOracleApi, test: &str) -> bool 
     let expression = match api {
         SctpOracleApi::Classic => {
             "case gen_sctp:open() of {ok,S} -> ok=gen_sctp:close(S), io:format(\"supported\"); {error,R} -> io:format(\"~p\", [{error,R}]) end, halt()."
+        }
+        SctpOracleApi::ModernProvider => {
+            "case socket:is_supported(sctp) of false -> io:format(\"otp_build_disabled\"); true -> io:format(\"supported\") end, halt()."
         }
         SctpOracleApi::Modern => {
             "case socket:is_supported(sctp) of false -> io:format(\"otp_build_disabled\"); true -> case socket:open(inet,seqpacket,sctp) of {ok,S} -> ok=socket:close(S), io:format(\"supported\"); {error,R} -> io:format(\"~p\", [{error,R}]) end end, halt()."

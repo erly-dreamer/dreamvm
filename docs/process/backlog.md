@@ -706,19 +706,27 @@ must identify the actual build profile and workload.
   `HAVE_SCTP` guard lives in `erts/emulator/nifs/common/prim_socket_nif.c`
   at tag `OTP-29.0.5`.
 
-  The affected behavior differentials explicitly skip when the pinned OTP
+  Live-SCTP behavior differentials explicitly skip when the pinned OTP
   reports no SCTP build support or an actual open reports
   `eprotonosupport`, `esocktnosupport`, or `enotsup`. Other probe failures,
   including permissions, resource exhaustion and missing pinned tools, remain
   failures. The skip notice is visible in preflight and means SCTP behavior
-  is unvalidated on that host. The affected tests are
+  is unvalidated on that host. These tests are
   `dream_gen_sctp_diff::dream_gen_sctp_matches_otp`,
   `dream_socket_modern_ops_diff::dream_socket_modern_sctp_multihoming_matches_otp`
   and `dream_socket_modern_ops_diff::dream_socket_modern_sctp_options_match_otp`.
   The modern oracle cannot produce their required rows on this host.
-  Supported hosts retain the complete behavior assertions. The independent
-  `dream_socket_modern_native_ops_match_otp` keeps every TCP/native-option row
-  running on all hosts; capability coherence tests keep running too.
+  Supported hosts retain the complete behavior assertions.
+
+  `dream_socket_modern_ops_diff::dream_socket_modern_sctp_helpers_on_tcp_match_otp`
+  separately compares SCTP helper bodies on TCP and closed descriptors.
+  OTP compiles these bodies into `notsup` stubs without `HAVE_SCTP`, so this
+  differential visibly skips only when `socket:is_supported(sctp)` is false.
+  Its qualification does not open SCTP and still runs with a compiled provider
+  when the kernel cannot open SCTP. The independent
+  `dream_socket_modern_native_ops_match_otp` keeps native options and malformed
+  arguments rejected before those helper bodies running on all hosts;
+  capability coherence tests keep running too.
 
   Existing capability-dependent tests also provide reduced coverage here:
   `dream_socket_sctp_caps_diff` compares capability coherence and the protocol

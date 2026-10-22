@@ -3491,22 +3491,19 @@ mod self_signal_drain_tests {
                     assert!(!resident.process().has_deferred_message_builders());
                     assert!(!resident.process().has_pending_signals());
                     assert_eq!(resident.process().inbox.inner_message_count(), 3);
-                    let candidate = resident
-                        .process()
-                        .inbox
-                        .current_beam_receive_candidate()
-                        .unwrap()
-                        .expect("the priority alias remains the first candidate");
-                    resident
-                        .process()
-                        .inbox
-                        .with_resident_receive_candidate_words(&candidate, |word, _| {
-                            assert_eq!(
-                                word,
-                                dreamvm_term::execution_word_proof().small(73).unwrap()
-                            );
-                        })
-                        .unwrap();
+                    {
+                        // Inspect through the public BEAM receive installer while
+                        // the inbox retains its root and no collection can run.
+                        let proof = dreamvm_term::execution_word_proof();
+                        let mut selected = proof.nil();
+                        resident
+                            .process()
+                            .inbox
+                            .install_current_resident_receive_candidate(&mut selected)
+                            .unwrap()
+                            .expect("the priority alias remains the first candidate");
+                        assert_eq!(selected, proof.small(73).unwrap());
+                    }
                     for _ in 0..2 {
                         assert!(
                             resident.prepare_self_snapshot(),

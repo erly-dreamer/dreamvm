@@ -9,8 +9,8 @@
 //!   so its trap
 //!   parks and resumes the surrounding maps continuation without running the
 //!   native body twice;
-//! - a stateless Normal registration in the direct BIF table is staged once
-//!   and returns through the same continuation path.
+//! - the loaded maps wrapper calls a stateless Normal registration directly,
+//!   executes it once synchronously, and returns the expected map.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -258,7 +258,7 @@ fn drive_dirty_admission(scheduler: &mut Scheduler, pid: &dreamvm_term::Pid) {
 }
 
 #[test]
-fn dirty_callback_parks_once_while_stateless_normal_callback_is_staged_once() {
+fn dirty_callback_parks_once_while_stateless_normal_callback_runs_once() {
     let _guard = TEST_LOCK.lock().unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -272,7 +272,7 @@ fn dirty_callback_parks_once_while_stateless_normal_callback_is_staged_once() {
     let (mut scheduler, driver) = scheduler_and_driver();
     let dirty_pid = spawn(&mut scheduler, driver.clone(), "run_dirty");
 
-    // The outer maps BIF first stages its callback without invoking the body.
+    // The real maps wrapper reaches dirty admission before the worker body runs.
     let first = scheduler.run_one();
     assert!(
         matches!(&first, RunResult::Yielded(pid) if pid == &dirty_pid),
@@ -301,12 +301,14 @@ fn dirty_callback_parks_once_while_stateless_normal_callback_is_staged_once() {
     assert_eq!(DIRTY_CALLS.load(Ordering::SeqCst), 1);
 
     let normal_pid = spawn(&mut scheduler, driver, "run_normal");
-    let normal_stage = scheduler.run_one();
+    // maps.beam invokes the external fun through ordinary CallFun. Its
+    // Normal registration completes synchronously in this first drive.
+    let normal_first = scheduler.run_one();
     assert!(
-        matches!(normal_stage, RunResult::Yielded(ref pid) if pid == &normal_pid),
-        "Normal static callback was not staged exactly once: {normal_stage:?}"
+        matches!(normal_first, RunResult::Yielded(ref pid) if pid == &normal_pid),
+        "Normal static callback must complete in its first drive: {normal_first:?}"
     );
-    assert_eq!(NORMAL_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(NORMAL_CALLS.load(Ordering::SeqCst), 1);
     loop {
         match scheduler.run_one() {
             RunResult::Exited(pid, _, value) if pid == normal_pid => {

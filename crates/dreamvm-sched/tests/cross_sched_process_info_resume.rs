@@ -273,9 +273,9 @@ fn is_atom_named(t: &Term, name: &str) -> bool {
     matches!(t, Term::Atom(a) if a.as_str() == name)
 }
 
-/// A reply drained from the scheduler inbox must be polled in that same
-/// `run_one` call. Otherwise the completed trap is left parked until an
-/// unrelated event or idle timeout drives another slot.
+/// An accepted foreign request yields with OTP's await_result continuation.
+/// A reply drained on its next requester slot must execute the tail return
+/// in that same run_one call without parking an IO-style direct trap.
 #[test]
 fn sibling_reply_resumes_the_requester_in_the_same_slot() {
     let (mut scheds, placement) = two_scheds();
@@ -298,12 +298,16 @@ fn sibling_reply_resumes_the_requester_in_the_same_slot() {
 
     let first = scheds[SCHED_P].run_one();
     assert!(
-        !matches!(first, RunResult::Exited(ref pid, _, _) if pid == &p),
-        "the requester must trap until the sibling owner answers"
+        matches!(first, RunResult::Yielded(ref pid) if pid == &p),
+        "the accepted request must yield before entering await_result, got {first:?}"
     );
     assert_eq!(
         scheds[SCHED_P].test_with_resident(&p, |process| process.status.clone()),
-        Some(dreamvm_process::ProcessStatus::TrapWaiting)
+        Some(dreamvm_process::ProcessStatus::Runnable)
+    );
+    assert!(
+        !scheds[SCHED_P].test_has_parked_direct_process_bif_trap(&p),
+        "the accepted request retains its BEAM await continuation, not an IO trap"
     );
 
     let _ = scheds[SCHED_Q].run_one();
@@ -319,7 +323,7 @@ fn sibling_reply_resumes_the_requester_in_the_same_slot() {
     );
     assert!(
         !scheds[SCHED_P].test_has_parked_direct_process_bif_trap(&p),
-        "the answered direct trap must be consumed in the same slot"
+        "the answered BEAM await must not leave a parked direct trap"
     );
 
     // Exit publication detaches the completed resident result through its

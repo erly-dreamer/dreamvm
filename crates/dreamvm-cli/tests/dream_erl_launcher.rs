@@ -99,6 +99,31 @@ fn namespaced_erl_rejects_an_unavailable_emulator_variant_clearly() {
         )));
 }
 
+// DREAM's booted logger reports the original net_sup child failure before
+// the launcher returns its EPMD error. Stock erl can fail earlier in protocol
+// startup; this asserts DREAM's supervisor graph, not identical launcher text.
+fn assert_failed_named_boot_report(stdout: &[u8], node: &str) {
+    let stdout = String::from_utf8_lossy(stdout);
+    for field in [
+        "=SUPERVISOR REPORT====",
+        "supervisor: {local,net_sup}",
+        "errorContext: start_error",
+        "nodistribution",
+        "{id,net_kernel}",
+        "{mfargs,{net_kernel,start_link,",
+        node,
+    ] {
+        assert!(
+            stdout.contains(field),
+            "missing {field:?} in failed boot: {stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("FAILED_BOOT_EVAL_RAN"),
+        "failed distribution startup must not execute user eval: {stdout}"
+    );
+}
+
 #[test]
 fn namespaced_erl_start_epmd_false_requires_an_external_daemon() {
     let listener =
@@ -106,7 +131,7 @@ fn namespaced_erl_start_epmd_false_requires_an_external_daemon() {
     let epmd_port = listener.local_addr().expect("reserved address").port();
     drop(listener);
 
-    dreamvm_cli()
+    let assertion = dreamvm_cli()
         .args([
             "erl",
             "-start_epmd",
@@ -115,14 +140,14 @@ fn namespaced_erl_start_epmd_false_requires_an_external_daemon() {
             "dream_start_epmd_false",
             "-noshell",
             "-eval",
-            "halt().",
+            "io:format(\"FAILED_BOOT_EVAL_RAN~n\"), halt().",
         ])
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .timeout(std::time::Duration::from_secs(30))
         .assert()
         .code(3)
-        .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("EPMD registration failed"));
+    assert_failed_named_boot_report(&assertion.get_output().stdout, "dream_start_epmd_false");
 }
 
 #[test]
@@ -228,7 +253,7 @@ fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
         std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve an unused EPMD port");
     let epmd_port = listener.local_addr().expect("reserved address").port();
     drop(listener);
-    dreamvm_cli()
+    let assertion = dreamvm_cli()
         .args([
             "erl",
             "-epmd",
@@ -239,15 +264,15 @@ fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
             "dream_custom_epmd_disabled",
             "-noshell",
             "-eval",
-            "halt().",
+            "io:format(\"FAILED_BOOT_EVAL_RAN~n\"), halt().",
         ])
         .env("DREAM_EPMD_MARKER", &marker)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .timeout(std::time::Duration::from_secs(30))
         .assert()
         .code(3)
-        .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("EPMD registration failed"));
+    assert_failed_named_boot_report(&assertion.get_output().stdout, "dream_custom_epmd_disabled");
     assert!(
         !marker.exists(),
         "-start_epmd false suppresses the custom startup command"
@@ -258,7 +283,7 @@ fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
     let epmd_port = listener.local_addr().expect("reserved address").port();
     drop(listener);
 
-    dreamvm_cli()
+    let assertion = dreamvm_cli()
         .args([
             "erl",
             "-epmd",
@@ -267,15 +292,15 @@ fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
             "dream_custom_epmd",
             "-noshell",
             "-eval",
-            "halt().",
+            "io:format(\"FAILED_BOOT_EVAL_RAN~n\"), halt().",
         ])
         .env("DREAM_EPMD_MARKER", &marker)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .timeout(std::time::Duration::from_secs(30))
         .assert()
         .code(3)
-        .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("EPMD registration failed"));
+    assert_failed_named_boot_report(&assertion.get_output().stdout, "dream_custom_epmd");
     assert_eq!(
         std::fs::read_to_string(marker).expect("custom EPMD command must run"),
         "started"

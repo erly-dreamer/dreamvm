@@ -1840,12 +1840,17 @@ claims that the behavior is permanently out of scope.
   private NIF counterparts `nif_bind/3`, `nif_peeloff/2`, `nif_socknames/2`, and
   `nif_peernames/2`) are intercepted and implemented directly over platform SCTP
   socket options (`SCTP_SOCKOPT_BINDX_ADD`/`REM`, `SCTP_SOCKOPT_PEELOFF`,
-  `SCTP_GET_LOCAL_ADDRS`, and `SCTP_GET_PEER_ADDRS`). They match OTP's contract,
-  parameter validation, and error shapes across live SCTP, closed, and non-SCTP
-  descriptors: `{error, enoprotoopt}` for `bind/3` on TCP/UDP, `error:badarg` for
+  `SCTP_GET_LOCAL_ADDRS`, and `SCTP_GET_PEER_ADDRS`). With OTP's SCTP provider
+  compiled in, they match its contract, parameter validation, and error shapes
+  across live SCTP, closed, and non-SCTP descriptors:
+  `{error, enoprotoopt}` for `bind/3` on TCP/UDP, `error:badarg` for
   `peeloff/2` on non-SCTP descriptors, `{error, closed}` on closed SCTP sockets,
   `{error, enotsup}` for multihoming name queries on non-SCTP sockets, and
-  `{error, ebadf}` on closed sockets.
+  `{error, ebadf}` on closed sockets. Without that provider, OTP compiles these
+  NIF bodies into `notsup` stubs even on TCP and closed descriptors. Their TCP
+  helper differential visibly excludes only a missing compiled provider; it
+  still runs if the kernel cannot open SCTP. Native socket options and malformed
+  arguments rejected by the Erlang wrapper or address encoder always compare.
 - `recvmsg`, `recvmmsg`, and `sendmsg` are implemented for datagram sockets,
   including the IPv6 ancillary-control delivery and encoding above, the `#{iov,
   ctrl, addr, flags}` message map, and the same select-handle protocol as
