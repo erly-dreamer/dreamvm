@@ -307,7 +307,9 @@ impl ProcessKernel {
                 return ResidentStagedDrainOutcome::Parked;
             }
             match intent {
-                ResidentStagedDrainIntent::RequiredInboxPrefix => ResidentStagedDrainIntent::Service,
+                ResidentStagedDrainIntent::RequiredInboxPrefix => {
+                    ResidentStagedDrainIntent::Service
+                }
                 intent => intent,
             }
         } else {
@@ -318,7 +320,8 @@ impl ProcessKernel {
         if self.has_required_inbox_prefix(target)
             && !matches!(
                 intent,
-                ResidentStagedDrainIntent::RequiredInboxPrefix | ResidentStagedDrainIntent::OwnerExit
+                ResidentStagedDrainIntent::RequiredInboxPrefix
+                    | ResidentStagedDrainIntent::OwnerExit
             )
         {
             return ResidentStagedDrainOutcome::Parked;
@@ -3052,51 +3055,103 @@ mod self_signal_drain_tests {
         use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
         let (mut scheduler, pid) = receiver();
         let append = |kernel: &mut ProcessKernel, id| {
-            let delivery = kernel.state.prepare_resident_delivery_route(&pid).unwrap().unwrap()
-                .prepare_dist_unlink_ack(pid.clone(), id).unwrap_or_else(|_| panic!("prepare original signal"));
+            let delivery = kernel
+                .state
+                .prepare_resident_delivery_route(&pid)
+                .unwrap()
+                .unwrap()
+                .prepare_dist_unlink_ack(pid.clone(), id)
+                .unwrap_or_else(|_| panic!("prepare original signal"));
             kernel.with_resident_owner(|owner| {
                 dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery).unwrap();
             });
         };
         append(&mut scheduler.kernel, 1);
         let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
-        assert_eq!(lease.with_active_beam(|scope| {
-            let (_, _, _, mut resident) = scope.into_parts();
-            resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive)
-        }).unwrap(), ResidentInboxFetchStep::Service { charge: true });
+        assert_eq!(
+            lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive)
+                })
+                .unwrap(),
+            ResidentInboxFetchStep::Service { charge: true }
+        );
         lease.restore_origin().unwrap();
         append(&mut scheduler.kernel, 2);
-        assert!(matches!(scheduler.kernel.drain_selected_resident_staging_with_intent(
-            &pid, None, ResidentStagedDrainIntent::RequiredInboxPrefix, None, None,
-        ), ResidentStagedDrainOutcome::Drained { .. }));
-        assert!(!scheduler.kernel.drain_native_process_signals_without_service(&pid), "fetch normalizes without folding controls");
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging_with_intent(
+                    &pid,
+                    None,
+                    ResidentStagedDrainIntent::RequiredInboxPrefix,
+                    None,
+                    None,
+                ),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        assert!(
+            !scheduler
+                .kernel
+                .drain_native_process_signals_without_service(&pid),
+            "fetch normalizes without folding controls"
+        );
         assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
         assert!(scheduler.kernel.required_inbox_prefix_ready(&pid));
-        assert!(matches!(scheduler.kernel.drain_selected_resident_staging_with_intent(
-            &pid, None, ResidentStagedDrainIntent::RequiredInboxPrefix, None, None,
-        ), ResidentStagedDrainOutcome::Drained { .. }));
-        let key = dreamvm_process::LocalPidKey::validated(scheduler.kernel.state.identity_domain(), &pid).unwrap();
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging_with_intent(
+                    &pid,
+                    None,
+                    ResidentStagedDrainIntent::RequiredInboxPrefix,
+                    None,
+                    None,
+                ),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        let key =
+            dreamvm_process::LocalPidKey::validated(scheduler.kernel.state.identity_domain(), &pid)
+                .unwrap();
         let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
-        lease.with_active_beam(|scope| {
-            let (_, _, _, mut resident) = scope.into_parts();
-            let owner = resident.process_mut().take_arrival_owner_claim().expect("zero retains the exact claim without probing");
-            assert_eq!(owner.pending_len(), 1);
-            resident.process_mut().restore_arrival_owner_claim(owner);
-            assert_eq!(resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive),
-                ResidentInboxFetchStep::Complete { charge: false }, "resuming the same opcode consumes its paid receipt");
-            assert!(!resident.has_required_inbox_prefix());
-            assert!(resident.begin_current_private_signal_drain(&key, true));
-        }).unwrap();
+        lease
+            .with_active_beam(|scope| {
+                let (_, _, _, mut resident) = scope.into_parts();
+                let owner = resident
+                    .process_mut()
+                    .take_arrival_owner_claim()
+                    .expect("zero retains the exact claim without probing");
+                assert_eq!(owner.pending_len(), 1);
+                resident.process_mut().restore_arrival_owner_claim(owner);
+                assert_eq!(
+                    resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive),
+                    ResidentInboxFetchStep::Complete { charge: false },
+                    "resuming the same opcode consumes its paid receipt"
+                );
+                assert!(!resident.has_required_inbox_prefix());
+                assert!(resident.begin_current_private_signal_drain(&key, true));
+            })
+            .unwrap();
         lease.restore_origin().unwrap();
-        assert!(scheduler.kernel.drain_native_process_signals_without_service(&pid));
+        assert!(
+            scheduler
+                .kernel
+                .drain_native_process_signals_without_service(&pid)
+        );
         assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
         let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
-        lease.with_active_beam(|scope| {
-            let (_, _, _, mut resident) = scope.into_parts();
-            assert!(!resident.begin_current_private_signal_drain(&key, false));
-            assert_eq!(resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive),
-                ResidentInboxFetchStep::Service { charge: true }, "a new fetch captures the previously excluded suffix");
-        }).unwrap();
+        lease
+            .with_active_beam(|scope| {
+                let (_, _, _, mut resident) = scope.into_parts();
+                assert!(!resident.begin_current_private_signal_drain(&key, false));
+                assert_eq!(
+                    resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive),
+                    ResidentInboxFetchStep::Service { charge: true },
+                    "a new fetch captures the previously excluded suffix"
+                );
+            })
+            .unwrap();
         lease.restore_origin().unwrap();
     }
 
@@ -3105,90 +3160,296 @@ mod self_signal_drain_tests {
         use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
         let (mut scheduler, pid) = receiver();
         let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
-        lease.with_active_beam(|scope| {
-            let (_, _, _, mut resident) = scope.into_parts();
-            for _ in 0..2 {
-                assert_eq!(resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive),
-                    ResidentInboxFetchStep::Complete { charge: true });
-            }
-            assert_eq!(resident.begin_inbox_fetch(ResidentInboxFetchKind::Free),
-                ResidentInboxFetchStep::Complete { charge: false });
-        }).unwrap();
+        lease
+            .with_active_beam(|scope| {
+                let (_, _, _, mut resident) = scope.into_parts();
+                for _ in 0..2 {
+                    assert_eq!(
+                        resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive),
+                        ResidentInboxFetchStep::Complete { charge: true }
+                    );
+                }
+                assert_eq!(
+                    resident.begin_inbox_fetch(ResidentInboxFetchKind::Free),
+                    ResidentInboxFetchStep::Complete { charge: false }
+                );
+            })
+            .unwrap();
         lease.restore_origin().unwrap();
-        let delivery = scheduler.kernel.state.prepare_resident_delivery_route(&pid).unwrap().unwrap()
-            .prepare_dist_unlink_ack(pid.clone(), 3).unwrap_or_else(|_| panic!("prepare original signal"));
+        let delivery = scheduler
+            .kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap()
+            .prepare_dist_unlink_ack(pid.clone(), 3)
+            .unwrap_or_else(|_| panic!("prepare original signal"));
         scheduler.kernel.with_resident_owner(|owner| {
             dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery).unwrap();
         });
         let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
-        assert_eq!(lease.with_active_beam(|scope| {
-            let (_, _, _, mut resident) = scope.into_parts();
-            resident.begin_inbox_fetch(ResidentInboxFetchKind::Free)
-        }).unwrap(), ResidentInboxFetchStep::Service { charge: false });
+        assert_eq!(
+            lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    resident.begin_inbox_fetch(ResidentInboxFetchKind::Free)
+                })
+                .unwrap(),
+            ResidentInboxFetchStep::Service { charge: false }
+        );
         lease.restore_origin().unwrap();
-        assert!(matches!(scheduler.kernel.drain_selected_resident_staging_with_intent(
-            &pid, None, ResidentStagedDrainIntent::RequiredInboxPrefix, None, None,
-        ), ResidentStagedDrainOutcome::Drained { .. }));
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging_with_intent(
+                    &pid,
+                    None,
+                    ResidentStagedDrainIntent::RequiredInboxPrefix,
+                    None,
+                    None,
+                ),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
         assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
-        assert_eq!(scheduler.kernel.with_resident(&pid, |process| process.inbox.signal_len()), Some(1));
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_resident(&pid, |process| process.inbox.signal_len()),
+            Some(1)
+        );
         let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
-        lease.with_active_beam(|scope| {
-            let (_, _, _, mut resident) = scope.into_parts();
-            assert!(resident.acknowledge_current_inbox_fetch(ResidentInboxFetchKind::Free));
-            assert!(!resident.acknowledge_current_inbox_fetch(ResidentInboxFetchKind::Free));
-        }).unwrap();
+        lease
+            .with_active_beam(|scope| {
+                let (_, _, _, mut resident) = scope.into_parts();
+                assert!(resident.acknowledge_current_inbox_fetch(ResidentInboxFetchKind::Free));
+                assert!(!resident.acknowledge_current_inbox_fetch(ResidentInboxFetchKind::Free));
+            })
+            .unwrap();
         lease.restore_origin().unwrap();
     }
-
 
     #[test]
     fn fixed_prefix_reasons_keep_a_direct_unlink_suffix_unapplied() {
         use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
         for reason in 0..4 {
             let (mut scheduler, pid) = receiver();
-            let peer = scheduler.kernel.spawn_resident(dreamvm_process::SpawnOpts::default());
-            assert!(scheduler.kernel.with_resident_ops(|ops| ops.link(&pid, &peer)));
-            let delivery = scheduler.kernel.state.prepare_resident_delivery_route(&pid).unwrap().unwrap()
-                .prepare_dist_unlink_ack(peer.clone(), 1).unwrap_or_else(|_| panic!("prepare the original fixed front"));
+            let peer = scheduler
+                .kernel
+                .spawn_resident(dreamvm_process::SpawnOpts::default());
+            assert!(
+                scheduler
+                    .kernel
+                    .with_resident_ops(|ops| ops.link(&pid, &peer))
+            );
+            let delivery = scheduler
+                .kernel
+                .state
+                .prepare_resident_delivery_route(&pid)
+                .unwrap()
+                .unwrap()
+                .prepare_dist_unlink_ack(peer.clone(), 1)
+                .unwrap_or_else(|_| panic!("prepare the original fixed front"));
             scheduler.kernel.with_resident_owner(|owner| {
                 dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery).unwrap();
             });
             let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
-            lease.with_active_beam(|scope| {
-                let (_, _, _, mut resident) = scope.into_parts();
-                match reason {
-                    0 | 1 => assert!(matches!(resident.begin_inbox_fetch(if reason == 0 { ResidentInboxFetchKind::Receive } else { ResidentInboxFetchKind::Free }), ResidentInboxFetchStep::Service { .. })),
-                    2 => resident.begin_control_signal_fetch(),
-                    _ => resident.request_self_signal_drain(),
-                }
-            }).unwrap();
-            lease.restore_origin().unwrap();
-            assert!(scheduler.kernel.with_resident_ops(|ops| ops.enqueue_unlink_signal(&pid, peer.clone(), 2)));
-            let outcome = scheduler.kernel.drain_selected_resident_staging_with_intent(
-                &pid, None, ResidentStagedDrainIntent::RequiredInboxPrefix, None, None,
-            );
-            if reason < 2 {
-                assert!(matches!(outcome, ResidentStagedDrainOutcome::Drained { .. }));
-                assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
-                let key = dreamvm_process::LocalPidKey::validated(scheduler.kernel.state.identity_domain(), &pid).unwrap();
-                let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
-                lease.with_active_beam(|scope| {
+            lease
+                .with_active_beam(|scope| {
                     let (_, _, _, mut resident) = scope.into_parts();
-                    assert!(resident.acknowledge_current_inbox_fetch(if reason == 0 { ResidentInboxFetchKind::Receive } else { ResidentInboxFetchKind::Free }));
-                    assert!(resident.begin_current_private_signal_drain(&key, true));
-                }).unwrap();
+                    match reason {
+                        0 | 1 => assert!(matches!(
+                            resident.begin_inbox_fetch(if reason == 0 {
+                                ResidentInboxFetchKind::Receive
+                            } else {
+                                ResidentInboxFetchKind::Free
+                            }),
+                            ResidentInboxFetchStep::Service { .. }
+                        )),
+                        2 => resident.begin_control_signal_fetch(),
+                        _ => resident.request_self_signal_drain(),
+                    }
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+            assert!(
+                scheduler
+                    .kernel
+                    .with_resident_ops(|ops| ops.enqueue_unlink_signal(&pid, peer.clone(), 2))
+            );
+            let outcome = scheduler
+                .kernel
+                .drain_selected_resident_staging_with_intent(
+                    &pid,
+                    None,
+                    ResidentStagedDrainIntent::RequiredInboxPrefix,
+                    None,
+                    None,
+                );
+            if reason < 2 {
+                assert!(matches!(
+                    outcome,
+                    ResidentStagedDrainOutcome::Drained { .. }
+                ));
+                assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
+                let key = dreamvm_process::LocalPidKey::validated(
+                    scheduler.kernel.state.identity_domain(),
+                    &pid,
+                )
+                .unwrap();
+                let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+                lease
+                    .with_active_beam(|scope| {
+                        let (_, _, _, mut resident) = scope.into_parts();
+                        assert!(resident.acknowledge_current_inbox_fetch(if reason == 0 {
+                            ResidentInboxFetchKind::Receive
+                        } else {
+                            ResidentInboxFetchKind::Free
+                        }));
+                        assert!(resident.begin_current_private_signal_drain(&key, true));
+                    })
+                    .unwrap();
                 lease.restore_origin().unwrap();
             } else {
-                assert!(matches!(outcome, ResidentStagedDrainOutcome::SignalBoundary { .. }));
+                assert!(matches!(
+                    outcome,
+                    ResidentStagedDrainOutcome::SignalBoundary { .. }
+                ));
             }
-            assert!(scheduler.kernel.drain_native_process_signals_without_service(&pid));
+            assert!(
+                scheduler
+                    .kernel
+                    .drain_native_process_signals_without_service(&pid)
+            );
             assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
-            scheduler.kernel.with_resident(&pid, |process| {
-                assert!(process.rare_opt().unwrap().links.contains(&peer), "the later unlink is not part of the fixed fold");
-                assert!(matches!(process.inbox.signal_iter().next(), Some(dreamvm_process::Signal::Unlink { id: 2, .. })));
-                assert!(!process.inbox.next_signal_is_private(false));
-            }).unwrap();
+            scheduler
+                .kernel
+                .with_resident(&pid, |process| {
+                    assert!(
+                        process.rare_opt().unwrap().links.contains(&peer),
+                        "the later unlink is not part of the fixed fold"
+                    );
+                    assert!(matches!(
+                        process.inbox.signal_iter().next(),
+                        Some(dreamvm_process::Signal::Unlink { id: 2, .. })
+                    ));
+                    assert!(!process.inbox.next_signal_is_private(false));
+                })
+                .unwrap();
         }
     }
 
+    #[test]
+    fn self_snapshot_builds_only_inner_data_and_retains_its_free_fetch_on_retry() {
+        use dreamvm_process::ResidentInboxFetchKind;
+        for behind_control in [false, true] {
+            let (mut scheduler, pid) = receiver();
+            let port = scheduler
+                .kernel
+                .state
+                .identity_domain()
+                .mint_port(1)
+                .unwrap();
+            if behind_control {
+                scheduler.kernel.with_resident_mut(&pid, |process| {
+                    process
+                        .inbox
+                        .push_signal(dreamvm_process::Signal::UnlinkAck {
+                            from: pid.clone(),
+                            id: 1,
+                        })
+                });
+            }
+            assert!(matches!(
+                scheduler.kernel.install_selected_http_delivery(
+                    &pid,
+                    dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                    dreamvm_resources::socket_delivery::SocketIdentity::Port(port),
+                    dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                    true,
+                ),
+                SelectedSocketDataAdmission::Installed
+            ));
+            let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    if !behind_control {
+                        assert_eq!(
+                            resident.begin_inbox_fetch(ResidentInboxFetchKind::Free),
+                            dreamvm_process::ResidentInboxFetchStep::Complete { charge: false }
+                        );
+                        resident.process_mut().inbox.push_signal(
+                            dreamvm_process::Signal::UnlinkAck {
+                                from: pid.clone(),
+                                id: 1,
+                            },
+                        );
+                    }
+                    assert_eq!(resident.prepare_self_snapshot(), behind_control);
+                    assert_eq!(resident.self_snapshot_prefix(), !behind_control);
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+            let late = scheduler
+                .kernel
+                .state
+                .prepare_resident_delivery_route(&pid)
+                .unwrap()
+                .unwrap()
+                .prepare_dist_unlink_ack(pid.clone(), 2)
+                .unwrap_or_else(|_| panic!("retain the later accepted suffix"));
+            scheduler.kernel.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, late).unwrap();
+            });
+            if !behind_control {
+                let mut completed = false;
+                for _ in 0..8 {
+                    scheduler
+                        .kernel
+                        .drain_native_process_signals_without_service(&pid);
+                    if scheduler.kernel.complete_required_inbox_prefix(&pid) {
+                        completed = true;
+                        break;
+                    }
+                }
+                assert!(completed, "the original bounded data builder must settle");
+            }
+            let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    for _ in 0..2 {
+                        assert!(
+                            resident.prepare_self_snapshot(),
+                            "a refused result build reuses its original completed fetch"
+                        );
+                        assert_eq!(
+                            resident.process().inbox.inner_message_count(),
+                            if behind_control { 0 } else { 2 }
+                        );
+                    }
+                    assert_eq!(
+                        resident.process().has_deferred_message_builders(),
+                        behind_control
+                    );
+                    assert!(
+                        matches!(
+                            resident.process().inbox.signal_iter().next(),
+                            Some(dreamvm_process::Signal::UnlinkAck { id: 1, .. })
+                        ),
+                        "self inspection does not fold the actual control"
+                    );
+                    let owner = resident.process_mut().take_arrival_owner_claim().unwrap();
+                    assert_eq!(
+                        owner.pending_len(),
+                        1,
+                        "later accepted control remains outside the original snapshot"
+                    );
+                    resident.process_mut().restore_arrival_owner_claim(owner);
+                    assert!(resident.acknowledge_current_inbox_fetch(ResidentInboxFetchKind::Free));
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+        }
+    }
 }

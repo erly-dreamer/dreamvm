@@ -1072,7 +1072,10 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     fn begin_current_private_signal_drain(&mut self, key: &LocalPidKey, pending: bool) -> bool {
-        assert!(self.get_by_local_key(key).is_some(), "private signal service names the exact resident");
+        assert!(
+            self.get_by_local_key(key).is_some(),
+            "private signal service names the exact resident"
+        );
         self.pending_self_signal_drain |= pending;
         pending
     }
@@ -1090,8 +1093,12 @@ impl ResidentSemanticBackend for ProcessTable {
         if process.has_staged_arrival() {
             return ResidentInboxFetchStep::Service { charge: false };
         }
-        process.inbox.fetch_normalized_receive_prefix();
-        ResidentInboxFetchStep::Complete { charge: kind == ResidentInboxFetchKind::Receive }
+        let bypass = process.inbox.begin_normalized_receive_fetch()
+            && process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_RECEIVE == 0;
+        process.inbox.finish_normalized_receive_fetch(bypass);
+        ResidentInboxFetchStep::Complete {
+            charge: kind == ResidentInboxFetchKind::Receive,
+        }
     }
 
     fn acknowledge_current_inbox_fetch(&mut self, _kind: ResidentInboxFetchKind) -> bool {

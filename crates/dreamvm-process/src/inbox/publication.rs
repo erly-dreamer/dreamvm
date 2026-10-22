@@ -189,6 +189,8 @@ pub(super) struct InboxPublicationSnapshot {
     pub(super) priority_save_ptr: usize,
     pub(super) receive_private_end: usize,
     pub(super) priority_receive_private_end: usize,
+    pub(super) receive_inner_end: usize,
+    pub(super) priority_receive_inner_end: usize,
     pub(super) message_counts: u64,
     pub(super) deferred_message_count: usize,
     pub(super) signal_count: usize,
@@ -219,6 +221,8 @@ impl InboxPublicationSnapshot {
             priority_save_ptr: self.priority_save_ptr,
             receive_private_end: self.receive_private_end,
             priority_receive_private_end: self.priority_receive_private_end,
+            receive_inner_end: self.receive_inner_end,
+            priority_receive_inner_end: self.priority_receive_inner_end,
             message_counts,
             deferred_message_count: self.deferred_message_count,
             signal_count: self.signal_count,
@@ -237,6 +241,8 @@ impl InboxPublicationSnapshot {
             priority_save_ptr: self.priority_save_ptr,
             receive_private_end: self.receive_private_end,
             priority_receive_private_end: self.priority_receive_private_end,
+            receive_inner_end: self.receive_inner_end,
+            priority_receive_inner_end: self.priority_receive_inner_end,
             message_counts: self.message_counts,
             deferred_message_count: self.deferred_message_count,
             signal_count,
@@ -2288,7 +2294,15 @@ impl Inbox {
     /// Read only a deferred placeholder already admitted by the current fetch.
     #[doc(hidden)]
     pub fn next_private_deferred_message_signal(&self) -> Option<(usize, u64)> {
-        self.next_deferred_message_signal().filter(|(index, _)| *index < self.receive_private_end)
+        self.next_deferred_message_signal()
+            .filter(|(index, _)| *index < self.receive_private_end)
+    }
+
+    /// Materialize only a builder already present in the logical inner queue.
+    #[doc(hidden)]
+    pub fn next_inner_deferred_message_signal(&self) -> Option<(usize, u64)> {
+        self.next_deferred_message_signal()
+            .filter(|(index, _)| *index < self.receive_inner_end)
     }
 
     /// Reserve the final one- or two-message replacement while the exact
@@ -2368,13 +2382,30 @@ impl Inbox {
                 if priority {
                     snapshot.receive_private_end - 1
                 } else {
-                    snapshot.receive_private_end.checked_add(message_count - 1).ok_or(())?
+                    snapshot
+                        .receive_private_end
+                        .checked_add(message_count - 1)
+                        .ok_or(())?
                 }
             } else {
                 snapshot.receive_private_end
             },
             priority_receive_private_end: snapshot.priority_receive_private_end
                 + usize::from(priority && index < snapshot.receive_private_end),
+            receive_inner_end: if index < snapshot.receive_inner_end {
+                if priority {
+                    snapshot.receive_inner_end - 1
+                } else {
+                    snapshot
+                        .receive_inner_end
+                        .checked_add(message_count - 1)
+                        .ok_or(())?
+                }
+            } else {
+                snapshot.receive_inner_end
+            },
+            priority_receive_inner_end: snapshot.priority_receive_inner_end
+                + usize::from(priority && index < snapshot.receive_inner_end),
             message_counts: after_counts.0,
             deferred_message_count: snapshot
                 .deferred_message_count
@@ -2492,6 +2523,8 @@ impl Inbox {
             fragment_words: 0,
         };
         if reservation.priority {
+            let inner = reservation.index < self.receive_inner_end;
+            let private = reservation.index < self.receive_private_end;
             self.entries
                 .remove(reservation.index)
                 .expect("the original placeholder remains");
@@ -2500,14 +2533,30 @@ impl Inbox {
             // original epoch restores that accepted order; no new receive marker
             // can be created while this owner's pending data blocks bytecode.
             let epoch = epoch.expect("a converted priority signal retains its publication");
+            let (start, end) = if inner {
+                (0, self.priority_receive_inner_end)
+            } else if private {
+                (
+                    self.priority_receive_inner_end,
+                    self.priority_receive_private_end,
+                )
+            } else {
+                (
+                    self.priority_receive_private_end,
+                    self.priority_messages.len(),
+                )
+            };
             let index = self
                 .priority_messages
                 .iter()
-                .position(|entry| {
+                .enumerate()
+                .take(end)
+                .skip(start)
+                .find(|(_, entry)| {
                     matches!(entry,
-                InboxEntry::Message { publication_epoch: Some(later), .. } if *later > epoch)
+                    InboxEntry::Message { publication_epoch: Some(later), .. } if *later > epoch)
                 })
-                .unwrap_or(self.priority_messages.len());
+                .map_or(end, |(index, _)| index);
             self.priority_messages.insert(index, entry);
             self.adjust_markers_for_priority_insertion(index);
         } else {
@@ -2531,6 +2580,8 @@ impl Inbox {
         self.priority_save_ptr = final_state.priority_save_ptr;
         self.receive_private_end = final_state.receive_private_end;
         self.priority_receive_private_end = final_state.priority_receive_private_end;
+        self.receive_inner_end = final_state.receive_inner_end;
+        self.priority_receive_inner_end = final_state.priority_receive_inner_end;
         self.message_counts.0 = final_state.message_counts;
         self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
@@ -2615,6 +2666,10 @@ impl Inbox {
             receive_private_end: snapshot.receive_private_end
                 - usize::from(priority && index < snapshot.receive_private_end),
             priority_receive_private_end: snapshot.priority_receive_private_end
+                + usize::from(priority && index < snapshot.receive_private_end),
+            receive_inner_end: snapshot.receive_inner_end
+                - usize::from(priority && index < snapshot.receive_inner_end),
+            priority_receive_inner_end: snapshot.priority_receive_inner_end
                 + usize::from(priority && index < snapshot.receive_private_end),
             message_counts: after_counts.0,
             deferred_message_count: snapshot.deferred_message_count,
@@ -2775,7 +2830,7 @@ impl Inbox {
             assert!(matches!(removed, InboxEntry::Signal(_)));
             self.adjust_receive_for_ordinary_removal(reservation.index);
             let index = if private {
-                self.priority_receive_private_end
+                self.priority_receive_inner_end
             } else {
                 self.priority_messages.len()
             };
@@ -2790,6 +2845,8 @@ impl Inbox {
         self.priority_save_ptr = final_state.priority_save_ptr;
         self.receive_private_end = final_state.receive_private_end;
         self.priority_receive_private_end = final_state.priority_receive_private_end;
+        self.receive_inner_end = final_state.receive_inner_end;
+        self.priority_receive_inner_end = final_state.priority_receive_inner_end;
         self.message_counts.0 = final_state.message_counts;
         self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
@@ -2842,6 +2899,8 @@ impl Inbox {
             priority_save_ptr: self.priority_save_ptr,
             receive_private_end: self.receive_private_end,
             priority_receive_private_end: self.priority_receive_private_end,
+            receive_inner_end: self.receive_inner_end,
+            priority_receive_inner_end: self.priority_receive_inner_end,
             message_counts: self.message_counts.0,
             deferred_message_count: self.deferred_message_count,
             signal_count: self.signal_count,
@@ -3191,6 +3250,8 @@ impl Inbox {
         self.priority_save_ptr = final_state.priority_save_ptr;
         self.receive_private_end = final_state.receive_private_end;
         self.priority_receive_private_end = final_state.priority_receive_private_end;
+        self.receive_inner_end = final_state.receive_inner_end;
+        self.priority_receive_inner_end = final_state.priority_receive_inner_end;
         self.message_counts.0 = final_state.message_counts;
         self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
@@ -3893,6 +3954,8 @@ impl Inbox {
         self.priority_save_ptr = final_state.priority_save_ptr;
         self.receive_private_end = final_state.receive_private_end;
         self.priority_receive_private_end = final_state.priority_receive_private_end;
+        self.receive_inner_end = final_state.receive_inner_end;
+        self.priority_receive_inner_end = final_state.priority_receive_inner_end;
         self.message_counts.0 = final_state.message_counts;
         self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
@@ -3927,10 +3990,11 @@ impl Inbox {
             return Err(ResidentReceiveCandidateRejection::Stale);
         }
         if candidate.role == ResidentReceiveCandidateRole::BeamMatch
-            && candidate.index >= match candidate.lane {
-                ResidentReceiveLane::Priority => self.priority_receive_private_end,
-                ResidentReceiveLane::Ordinary => self.receive_private_end,
-            }
+            && candidate.index
+                >= match candidate.lane {
+                    ResidentReceiveLane::Priority => self.priority_receive_inner_end,
+                    ResidentReceiveLane::Ordinary => self.receive_inner_end,
+                }
         {
             return Err(ResidentReceiveCandidateRejection::Stale);
         }

@@ -5594,8 +5594,16 @@ later suffix cannot force another fetch during retry. Private-only receive
 signal service uses the same receipt and does not import that suffix.
 Background non-local control service fetches its captured prefix for free;
 implicit receive markers and unfinished data builders do not independently
-select that control-service fetch. Normalization-only free fetch still finishes
-its admitted data builders and receive traces before acknowledging completion.
+select that control-service fetch. Fetch completion normalizes its fixed
+cohort without folding controls or waiting for middle builders. Its original
+reason retains the whole-cohort message-only bypass decision until intake is
+complete, including the existing receive-tracing guard. Handler return advances
+the Inbox inner boundary through the prelude before its next control. A direct
+self snapshot can separately finish only an inner deferred payload under the
+same prefix owner, then return to its retained free-fetch receipt. It never
+folds a middle control to expose a hidden payload. Refused result construction
+retains that receipt and the original process-BIF completion, so retry cannot
+recapture a later outer suffix or invoke the provider again.
 Certified direct kill retains terminal precedence and the original ordered
 Service through refusal, including a kill already normalized by a free fetch.
 Owner exit retires the scalar progress with its original task and sources.

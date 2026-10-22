@@ -1117,9 +1117,7 @@ impl Scheduler {
         }
         if self.kernel.has_required_inbox_prefix(pid) {
             let control_fetch = self.kernel.is_control_signal_fetch(pid);
-            if !self.kernel.required_inbox_prefix_ready(pid)
-                || self.kernel.with_resident(pid, |process| process.inbox.has_private_deferred_message()).unwrap_or(false)
-            {
+            if !self.kernel.required_inbox_prefix_ready(pid) {
                 let _ = self.kernel.drain_selected_signals_with_progress(
                     pid,
                     &mut self.io.port_table,

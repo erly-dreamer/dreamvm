@@ -969,13 +969,22 @@ impl ProcessKernel {
                             let (task, mut heap_scope, store_roots, mut resident) =
                                 scope.into_parts();
                             let prefix = resident.has_required_inbox_prefix();
-                            if prefix && (!resident.required_inbox_prefix_folds_signals()
-                                || resident.required_inbox_prefix_work_complete())
+                            if prefix
+                                && (!resident.required_inbox_prefix_folds_signals()
+                                    || resident.required_inbox_prefix_work_complete())
                             {
                                 return DeferredMessageSliceOutcome::Absent;
                             }
-                            let candidate = if prefix {
-                                resident.process().inbox.next_private_deferred_message_signal()
+                            let candidate = if resident.self_snapshot_prefix() {
+                                resident
+                                    .process()
+                                    .inbox
+                                    .next_inner_deferred_message_signal()
+                            } else if prefix {
+                                resident
+                                    .process()
+                                    .inbox
+                                    .next_private_deferred_message_signal()
                             } else {
                                 resident.process().inbox.next_deferred_message_signal()
                             };
@@ -1936,16 +1945,25 @@ impl ProcessKernel {
 
     #[cfg(feature = "beam")]
     pub(crate) fn required_inbox_prefix_ready(&self, pid: &DreamPid) -> bool {
-        self.residents.resident_required_inbox_prefix(pid).ok().flatten()
+        self.residents
+            .resident_required_inbox_prefix(pid)
+            .ok()
+            .flatten()
             .is_some_and(|state| state.is_ready())
     }
 
     #[cfg(feature = "beam")]
     pub(crate) fn is_control_signal_fetch(&self, pid: &DreamPid) -> bool {
-        matches!(self.residents.resident_required_inbox_prefix(pid).ok().flatten(),
+        matches!(
+            self.residents
+                .resident_required_inbox_prefix(pid)
+                .ok()
+                .flatten(),
             Some(crate::resident_store::RequiredInboxPrefix::Draining {
-                reason: crate::resident_store::RequiredInboxPrefixReason::ControlSignals, ..
-            }))
+                reason: crate::resident_store::RequiredInboxPrefixReason::ControlSignals,
+                ..
+            })
+        )
     }
 
     /// A counted staged or installed direct kill cannot be ignored or withdrawn.
@@ -1954,7 +1972,9 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn cancel_required_inbox_prefix_for_kill(&mut self, pid: &DreamPid) -> bool {
         if !self.resident_has_staged_high_priority_signal(pid)
-            && !self.with_resident(pid, |process| process.inbox.has_pending_direct_kill()).unwrap_or(false)
+            && !self
+                .with_resident(pid, |process| process.inbox.has_pending_direct_kill())
+                .unwrap_or(false)
         {
             return false;
         }
@@ -2508,18 +2528,36 @@ impl ProcessKernel {
     fn begin_control_signal_fetch(&mut self, pid: &DreamPid, encode_fenced: bool) {
         if self.resident_execution_kind(pid) != Some(ResidentExecutionKind::Beam)
             || self.has_required_inbox_prefix(pid)
-            || !self.with_resident(pid, |process| process.inbox.next_signal_fetches_outer_prefix(encode_fenced)).unwrap_or(false)
-            || self.with_beam_task(pid, |task| task.interp.has_active_resident_receive_candidate()).unwrap_or(false)
+            || !self
+                .with_resident(pid, |process| {
+                    process
+                        .inbox
+                        .next_signal_fetches_outer_prefix(encode_fenced)
+                })
+                .unwrap_or(false)
+            || self
+                .with_beam_task(pid, |task| {
+                    task.interp.has_active_resident_receive_candidate()
+                })
+                .unwrap_or(false)
         {
             return;
         }
-        let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else { return; };
-        let selected = lease.with_active_beam(|scope| {
-            let (_task, _heap, _roots, mut resident) = scope.into_parts();
-            resident.begin_control_signal_fetch();
-        }).is_ok();
-        if selected { lease.retain_immediate_general_service(); }
-        lease.restore_origin().expect("control fetch retains the original resident");
+        let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else {
+            return;
+        };
+        let selected = lease
+            .with_active_beam(|scope| {
+                let (_task, _heap, _roots, mut resident) = scope.into_parts();
+                resident.begin_control_signal_fetch();
+            })
+            .is_ok();
+        if selected {
+            lease.retain_immediate_general_service();
+        }
+        lease
+            .restore_origin()
+            .expect("control fetch retains the original resident");
     }
 
     pub(crate) fn drain_native_process_signals_with_service(
@@ -2571,7 +2609,9 @@ impl ProcessKernel {
         let mut progressed = false;
         #[cfg(feature = "beam")]
         if self.has_required_inbox_prefix(pid)
-            && self.with_resident(pid, |process| process.inbox.has_pending_direct_kill()).unwrap_or(false)
+            && self
+                .with_resident(pid, |process| process.inbox.has_pending_direct_kill())
+                .unwrap_or(false)
         {
             // A captured Free fetch can normalize kill before its opcode
             // acknowledges completion. Its certified terminal still vetoes
@@ -2609,11 +2649,32 @@ impl ProcessKernel {
         while let Some(encode_fenced) = self.resident_encode_fenced(pid) {
             #[cfg(feature = "beam")]
             {
-                let state = self.residents.resident_required_inbox_prefix(pid).ok().flatten();
-                if state.is_some_and(|state| state.is_ready() || (state.is_pending() && !state.folds_signals()))
-                    || (matches!(state, Some(crate::resident_store::RequiredInboxPrefix::Draining {
-                        reason: crate::resident_store::RequiredInboxPrefixReason::PrivateSignals, ..
-                    })) && self.with_resident(pid, |process| process.inbox.has_private_receive_candidate()).unwrap_or(false))
+                let state = self
+                    .residents
+                    .resident_required_inbox_prefix(pid)
+                    .ok()
+                    .flatten();
+                if state.is_some_and(|state| {
+                    state.is_ready() || (state.is_pending() && !state.folds_signals())
+                }) || (matches!(
+                    state,
+                    Some(crate::resident_store::RequiredInboxPrefix::Draining {
+                        reason: crate::resident_store::RequiredInboxPrefixReason::SelfSnapshot,
+                        ..
+                    })
+                ) && !self
+                    .with_resident(pid, |process| process.inbox.has_inner_deferred_message())
+                    .unwrap_or(false))
+                    || (matches!(
+                        state,
+                        Some(crate::resident_store::RequiredInboxPrefix::Draining {
+                            reason:
+                                crate::resident_store::RequiredInboxPrefixReason::PrivateSignals,
+                            ..
+                        })
+                    ) && self
+                        .with_resident(pid, |process| process.inbox.has_private_receive_candidate())
+                        .unwrap_or(false))
                 {
                     break;
                 }
@@ -2666,7 +2727,28 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             {
                 if self.has_required_inbox_prefix(pid)
-                    && !self.with_resident(pid, |process| process.inbox.next_signal_is_private(encode_fenced)).unwrap_or(false)
+                    && !self
+                        .with_resident(pid, |process| {
+                            process.inbox.next_signal_is_private(encode_fenced)
+                        })
+                        .unwrap_or(false)
+                {
+                    break;
+                }
+                if matches!(
+                    self.residents
+                        .resident_required_inbox_prefix(pid)
+                        .ok()
+                        .flatten(),
+                    Some(crate::resident_store::RequiredInboxPrefix::Draining {
+                        reason: crate::resident_store::RequiredInboxPrefixReason::SelfSnapshot,
+                        ..
+                    })
+                ) && !self
+                    .with_resident(pid, |process| {
+                        process.inbox.next_signal_is_inner_data(encode_fenced)
+                    })
+                    .unwrap_or(false)
                 {
                     break;
                 }
@@ -3895,6 +3977,26 @@ impl ProcessKernel {
                 }
                 _ => {}
             }
+        }
+        // OTP handle_incoming publishes the message prelude on handler
+        // return. A normalization-only fetch and a self inspection never
+        // promote middle controls or the messages still ordered behind them.
+        #[cfg(feature = "beam")]
+        if matches!(
+            self.residents
+                .resident_required_inbox_prefix(pid)
+                .ok()
+                .flatten(),
+            Some(crate::resident_store::RequiredInboxPrefix::Draining {
+                reason: crate::resident_store::RequiredInboxPrefixReason::PrivateSignals
+                    | crate::resident_store::RequiredInboxPrefixReason::SelfSignals
+                    | crate::resident_store::RequiredInboxPrefixReason::ControlSignals,
+                ..
+            })
+        ) {
+            self.with_resident_mut(pid, |process| {
+                process.inbox.promote_handled_receive_prefix()
+            });
         }
         progressed
     }

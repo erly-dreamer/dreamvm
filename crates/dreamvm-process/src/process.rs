@@ -6273,8 +6273,64 @@ impl Process {
         ),
         (),
     > {
+        self.selected_process_info_pins_view(
+            scope,
+            ordinal_base,
+            include_messages,
+            include_seq_trace,
+            false,
+        )
+    }
+
+    /// Pin only the visible inner messages for a direct self snapshot. The
+    /// complete root inventory and physical mailbox accounting remain intact.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err, clippy::type_complexity)]
+    pub fn selected_inner_process_info_pins(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        ordinal_base: usize,
+        include_messages: bool,
+        include_seq_trace: bool,
+    ) -> Result<
+        (
+            Vec<dreamvm_term::RegionSetPinnedTerm>,
+            Vec<usize>,
+            Option<SelectedProcessInfoSeqTraceSnapshot>,
+        ),
+        (),
+    > {
+        self.selected_process_info_pins_view(
+            scope,
+            ordinal_base,
+            include_messages,
+            include_seq_trace,
+            true,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn selected_process_info_pins_view(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        ordinal_base: usize,
+        include_messages: bool,
+        include_seq_trace: bool,
+        inner: bool,
+    ) -> Result<
+        (
+            Vec<dreamvm_term::RegionSetPinnedTerm>,
+            Vec<usize>,
+            Option<SelectedProcessInfoSeqTraceSnapshot>,
+        ),
+        (),
+    > {
         let message_count = if include_messages {
-            self.inbox.resident_root_counts().0
+            if inner {
+                self.inbox.inner_message_count()
+            } else {
+                self.inbox.resident_root_counts().0
+            }
         } else {
             0
         };
@@ -6286,19 +6342,26 @@ impl Process {
             .try_reserve_exact(message_count)
             .map_err(|_| ())?;
         if include_messages {
-            self.inbox.visit_roots_mut(|kind, slot| {
-                if kind == crate::InboxRootKind::Message {
-                    let ordinal = ordinal_base + pins.len();
-                    let pin = scope
-                        .with_term_ref(*slot, |value| {
-                            dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
-                        })
-                        .expect("a complete process holder visitor yields an owner-valid word")
-                        .expect("a validated process holder remains pinnable");
-                    pins.push(pin);
-                    message_pins.push(ordinal);
-                }
-            });
+            let mut pin_message = |word| {
+                let ordinal = ordinal_base + pins.len();
+                let pin = scope
+                    .with_term_ref(word, |value| {
+                        dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+                    })
+                    .expect("a complete process holder visitor yields an owner-valid word")
+                    .expect("a validated process holder remains pinnable");
+                pins.push(pin);
+                message_pins.push(ordinal);
+            };
+            if inner {
+                self.inbox.visit_inner_message_words(&mut pin_message);
+            } else {
+                self.inbox.visit_roots_mut(|kind, slot| {
+                    if kind == crate::InboxRootKind::Message {
+                        pin_message(*slot);
+                    }
+                });
+            }
         }
         let seq_trace = if include_seq_trace {
             self.flags
@@ -13348,6 +13411,52 @@ mod migration_tests {
             dreamvm_resources::SelectedTimerAccessCompletion::Async { info: false }
         ));
         assert!(receiver.take_front().is_none());
+    }
+
+    #[test]
+    fn self_message_pins_use_inner_while_complete_roots_retain_middle() {
+        let mut fixture = process_admission();
+        let admission = &mut fixture.0;
+        let proof = dreamvm_term::execution_word_proof();
+        let publish = |process: &mut Process, value| {
+            let reservation = process
+                .inbox
+                .reserve_message_insertion(crate::InboxMessageTokenPurpose::Preserve, false, 1)
+                .unwrap();
+            process
+                .inbox
+                .publish_reserved_messages(reservation, Box::new([proof.small(value).unwrap()]));
+        };
+        publish(&mut admission.process, 1);
+        admission.process.inbox.fetch_normalized_receive_prefix();
+        publish(&mut admission.process, 2);
+        admission.process.inbox.push_signal(Signal::UnlinkAck {
+            from: admission.process.pid.clone(),
+            id: 1,
+        });
+        admission.process.inbox.fetch_normalized_receive_prefix();
+        assert_eq!(admission.process.inbox.inner_message_count(), 1);
+        assert_eq!(
+            admission
+                .process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::InboxMessage),
+            2
+        );
+        admission.heap.with_term_scope(|mut scope| {
+            let (pins, messages, _) = admission
+                .process
+                .selected_inner_process_info_pins(&mut scope, 3, true, false)
+                .unwrap();
+            assert_eq!(pins.len(), 1);
+            assert_eq!(messages, vec![3]);
+            let (pins, messages, _) = admission
+                .process
+                .selected_process_info_pins(&mut scope, 3, true, false)
+                .unwrap();
+            assert_eq!(pins.len(), 2, "foreign/native full view is unchanged");
+            assert_eq!(messages, vec![3, 4]);
+        });
     }
 
     #[test]

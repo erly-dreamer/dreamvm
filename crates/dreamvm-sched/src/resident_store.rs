@@ -1027,7 +1027,9 @@ impl ResidentExecution {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequiredInboxPrefix {
     Idle,
-    Requested { staged_left: usize },
+    Requested {
+        staged_left: usize,
+    },
     #[cfg(any(feature = "beam", test))]
     Draining {
         reason: RequiredInboxPrefixReason,
@@ -1042,7 +1044,10 @@ pub(crate) enum RequiredInboxPrefix {
 pub(crate) enum RequiredInboxPrefixReason {
     SelfSignals,
     SelfSnapshot,
-    Fetch(dreamvm_process::ResidentInboxFetchKind),
+    Fetch {
+        kind: dreamvm_process::ResidentInboxFetchKind,
+        bypass_middle: bool,
+    },
     PrivateSignals,
     ControlSignals,
 }
@@ -1071,9 +1076,13 @@ impl RequiredInboxPrefix {
 
     #[cfg(feature = "beam")]
     pub(crate) fn folds_signals(self) -> bool {
-        !matches!(self,
-            Self::Draining { reason: RequiredInboxPrefixReason::Fetch(_), .. }
-                | Self::Ready(_))
+        !matches!(
+            self,
+            Self::Draining {
+                reason: RequiredInboxPrefixReason::Fetch { .. },
+                ..
+            } | Self::Ready(_)
+        )
     }
 
     fn request(&mut self, process: &mut Process) {
@@ -1084,8 +1093,10 @@ impl RequiredInboxPrefix {
         );
         let owner = process.take_arrival_owner_claim();
         let staged_left = owner.as_ref().map_or(0, |owner| owner.pending_len());
-        if let Some(owner) = owner { process.restore_arrival_owner_claim(owner); }
-        process.inbox.fetch_normalized_receive_prefix();
+        if let Some(owner) = owner {
+            process.restore_arrival_owner_claim(owner);
+        }
+        process.inbox.begin_normalized_receive_fetch();
         *self = Self::Requested { staged_left };
     }
 }
@@ -11915,9 +11926,18 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn acknowledge_current_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> bool {
-        if let RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch(ready)) = *self.required_inbox_prefix {
-            assert_eq!(ready, kind, "only the original opcode acknowledges its fetch");
+    pub(crate) fn acknowledge_current_inbox_fetch(
+        &mut self,
+        kind: dreamvm_process::ResidentInboxFetchKind,
+    ) -> bool {
+        if let RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch {
+            kind: ready, ..
+        }) = *self.required_inbox_prefix
+        {
+            assert_eq!(
+                ready, kind,
+                "only the original opcode acknowledges its fetch"
+            );
             *self.required_inbox_prefix = RequiredInboxPrefix::Idle;
             true
         } else {
@@ -11931,17 +11951,28 @@ impl ActiveBeamResidentScope<'_> {
         key: &dreamvm_process::LocalPidKey,
         kind: dreamvm_process::ResidentInboxFetchKind,
     ) -> dreamvm_process::ResidentInboxFetchStep {
-        assert_eq!(ResidentKey::from_local_key(&self.store.identity_domain, key), Some(self.address.key),
-            "an inbox fetch names its exact current resident");
+        assert_eq!(
+            ResidentKey::from_local_key(&self.store.identity_domain, key),
+            Some(self.address.key),
+            "an inbox fetch names its exact current resident"
+        );
         self.begin_inbox_fetch(kind)
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn begin_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> dreamvm_process::ResidentInboxFetchStep {
+    pub(crate) fn begin_inbox_fetch(
+        &mut self,
+        kind: dreamvm_process::ResidentInboxFetchKind,
+    ) -> dreamvm_process::ResidentInboxFetchStep {
         use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
         match *self.required_inbox_prefix {
-            RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch(ready)) => {
-                assert_eq!(ready, kind, "only the original opcode acknowledges its fetch");
+            RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch {
+                kind: ready, ..
+            }) => {
+                assert_eq!(
+                    ready, kind,
+                    "only the original opcode acknowledges its fetch"
+                );
                 *self.required_inbox_prefix = RequiredInboxPrefix::Idle;
                 ResidentInboxFetchStep::Complete { charge: false }
             }
@@ -11951,13 +11982,22 @@ impl ActiveBeamResidentScope<'_> {
                 if let Some(owner) = owner {
                     self.process.restore_arrival_owner_claim(owner);
                 }
-                self.process.inbox.fetch_normalized_receive_prefix();
+                let bypass_middle = self.process.inbox.begin_normalized_receive_fetch()
+                    && self.process.flags.effective_trace_flags()
+                        & dreamvm_trace::flags::TRACE_RECEIVE
+                        == 0;
                 let charge = kind == ResidentInboxFetchKind::Receive;
                 if staged_left == 0 {
+                    self.process
+                        .inbox
+                        .finish_normalized_receive_fetch(bypass_middle);
                     ResidentInboxFetchStep::Complete { charge }
                 } else {
                     *self.required_inbox_prefix = RequiredInboxPrefix::Draining {
-                        reason: RequiredInboxPrefixReason::Fetch(kind),
+                        reason: RequiredInboxPrefixReason::Fetch {
+                            kind,
+                            bypass_middle,
+                        },
                         staged_left,
                     };
                     ResidentInboxFetchStep::Service { charge }
@@ -11968,17 +12008,30 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn begin_current_private_signal_drain(&mut self, key: &dreamvm_process::LocalPidKey, pending: bool) -> bool {
-        assert_eq!(ResidentKey::from_local_key(&self.store.identity_domain, key), Some(self.address.key),
-            "private signal service names its exact current resident");
-        if matches!(self.required_inbox_prefix, RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::PrivateSignals)) {
+    pub(crate) fn begin_current_private_signal_drain(
+        &mut self,
+        key: &dreamvm_process::LocalPidKey,
+        pending: bool,
+    ) -> bool {
+        assert_eq!(
+            ResidentKey::from_local_key(&self.store.identity_domain, key),
+            Some(self.address.key),
+            "private signal service names its exact current resident"
+        );
+        if matches!(
+            self.required_inbox_prefix,
+            RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::PrivateSignals)
+        ) {
             *self.required_inbox_prefix = RequiredInboxPrefix::Idle;
         }
-        assert!(matches!(self.required_inbox_prefix, RequiredInboxPrefix::Idle),
-            "local signal service cannot replace retained prefix work");
+        assert!(
+            matches!(self.required_inbox_prefix, RequiredInboxPrefix::Idle),
+            "local signal service cannot replace retained prefix work"
+        );
         if pending {
             *self.required_inbox_prefix = RequiredInboxPrefix::Draining {
-                reason: RequiredInboxPrefixReason::PrivateSignals, staged_left: 0,
+                reason: RequiredInboxPrefixReason::PrivateSignals,
+                staged_left: 0,
             };
         }
         pending
@@ -11986,38 +12039,58 @@ impl ActiveBeamResidentScope<'_> {
 
     #[cfg(feature = "beam")]
     pub(crate) fn begin_control_signal_fetch(&mut self) {
-        assert!(matches!(self.required_inbox_prefix, RequiredInboxPrefix::Idle));
+        assert!(matches!(
+            self.required_inbox_prefix,
+            RequiredInboxPrefix::Idle
+        ));
         let owner = self.process.take_arrival_owner_claim();
         let staged_left = owner.as_ref().map_or(0, |owner| owner.pending_len());
-        if let Some(owner) = owner { self.process.restore_arrival_owner_claim(owner); }
-        self.process.inbox.fetch_normalized_receive_prefix();
+        if let Some(owner) = owner {
+            self.process.restore_arrival_owner_claim(owner);
+        }
+        self.process.inbox.begin_normalized_receive_fetch();
         *self.required_inbox_prefix = RequiredInboxPrefix::Draining {
-            reason: RequiredInboxPrefixReason::ControlSignals, staged_left,
+            reason: RequiredInboxPrefixReason::ControlSignals,
+            staged_left,
         };
     }
 
     #[cfg(feature = "beam")]
     pub(crate) fn begin_requested_self_signal_prefix(&mut self) {
         if let RequiredInboxPrefix::Requested { staged_left } = *self.required_inbox_prefix {
-            *self.required_inbox_prefix = RequiredInboxPrefix::Draining { reason: RequiredInboxPrefixReason::SelfSignals, staged_left };
+            *self.required_inbox_prefix = RequiredInboxPrefix::Draining {
+                reason: RequiredInboxPrefixReason::SelfSignals,
+                staged_left,
+            };
         }
     }
 
     #[cfg(feature = "beam")]
     pub(crate) fn prepare_self_snapshot(&mut self) -> bool {
         use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
-        if !matches!(self.required_inbox_prefix, RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch(ResidentInboxFetchKind::Free))) {
+        if !matches!(
+            self.required_inbox_prefix,
+            RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch {
+                kind: ResidentInboxFetchKind::Free,
+                ..
+            })
+        ) {
             match self.begin_inbox_fetch(ResidentInboxFetchKind::Free) {
                 ResidentInboxFetchStep::Complete { charge: false } => {
-                    *self.required_inbox_prefix = RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch(ResidentInboxFetchKind::Free));
+                    *self.required_inbox_prefix =
+                        RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch {
+                            kind: ResidentInboxFetchKind::Free,
+                            bypass_middle: false,
+                        });
                 }
                 ResidentInboxFetchStep::Service { charge: false } => return false,
                 _ => unreachable!("self snapshot fetch has no receive debit"),
             }
         }
-        if self.process.inbox.has_private_deferred_message() {
+        if self.process.inbox.has_inner_deferred_message() {
             *self.required_inbox_prefix = RequiredInboxPrefix::Draining {
-                reason: RequiredInboxPrefixReason::SelfSnapshot, staged_left: 0,
+                reason: RequiredInboxPrefixReason::SelfSnapshot,
+                staged_left: 0,
             };
             return false;
         }
@@ -12028,11 +12101,27 @@ impl ActiveBeamResidentScope<'_> {
     pub(crate) fn required_inbox_prefix_work_complete(&self) -> bool {
         match *self.required_inbox_prefix {
             RequiredInboxPrefix::Ready(_) => true,
-            RequiredInboxPrefix::Draining { staged_left: 0, reason: RequiredInboxPrefixReason::Fetch(_) } => true,
-            RequiredInboxPrefix::Draining { staged_left: 0, reason: RequiredInboxPrefixReason::PrivateSignals } => {
-                self.process.inbox.has_private_receive_candidate() || !self.process.inbox.has_private_receive_signal()
+            RequiredInboxPrefix::Draining {
+                staged_left: 0,
+                reason: RequiredInboxPrefixReason::Fetch { .. },
+            } => true,
+            RequiredInboxPrefix::Draining {
+                staged_left: 0,
+                reason: RequiredInboxPrefixReason::SelfSnapshot,
+            } => !self.process.inbox.has_inner_deferred_message(),
+            RequiredInboxPrefix::Draining {
+                staged_left: 0,
+                reason: RequiredInboxPrefixReason::PrivateSignals,
+            } => {
+                self.process.inbox.has_private_receive_candidate()
+                    || !self.process.inbox.has_middle_receive_entries()
+                        && !self.process.inbox.has_inner_deferred_message()
+                        && !self.process.inbox.has_private_receive_signal()
             }
-            RequiredInboxPrefix::Draining { staged_left: 0, .. } => !self.process.inbox.has_private_receive_signal(),
+            RequiredInboxPrefix::Draining { staged_left: 0, .. } => {
+                !self.process.inbox.has_private_receive_signal()
+                    && !self.process.inbox.has_middle_receive_entries()
+            }
             _ => false,
         }
     }
@@ -12043,13 +12132,27 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn self_snapshot_prefix(&self) -> bool {
+        matches!(
+            self.required_inbox_prefix,
+            RequiredInboxPrefix::Draining {
+                reason: RequiredInboxPrefixReason::SelfSnapshot,
+                ..
+            }
+        )
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn required_inbox_prefix_ready(&self) -> bool {
         self.required_inbox_prefix.is_ready()
     }
 
     #[cfg(feature = "beam")]
     pub(crate) fn self_signal_prefix_requested(&self) -> bool {
-        matches!(self.required_inbox_prefix, RequiredInboxPrefix::Requested { .. })
+        matches!(
+            self.required_inbox_prefix,
+            RequiredInboxPrefix::Requested { .. }
+        )
     }
 
     #[cfg(feature = "beam")]
@@ -12080,11 +12183,30 @@ impl ActiveBeamResidentScope<'_> {
     #[cfg(feature = "beam")]
     pub(crate) fn complete_required_inbox_prefix(&mut self) {
         assert!(self.required_inbox_prefix_frontier_reached());
+        if let RequiredInboxPrefix::Draining {
+            reason: RequiredInboxPrefixReason::Fetch { bypass_middle, .. },
+            ..
+        } = *self.required_inbox_prefix
+        {
+            self.process
+                .inbox
+                .finish_normalized_receive_fetch(bypass_middle);
+        }
         *self.required_inbox_prefix = match *self.required_inbox_prefix {
-            RequiredInboxPrefix::Draining { reason: RequiredInboxPrefixReason::SelfSnapshot, .. } =>
-                RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch(dreamvm_process::ResidentInboxFetchKind::Free)),
-            RequiredInboxPrefix::Draining { reason: reason @ (RequiredInboxPrefixReason::Fetch(_) | RequiredInboxPrefixReason::PrivateSignals), .. }
-                | RequiredInboxPrefix::Ready(reason) => RequiredInboxPrefix::Ready(reason),
+            RequiredInboxPrefix::Draining {
+                reason: RequiredInboxPrefixReason::SelfSnapshot,
+                ..
+            } => RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch {
+                kind: dreamvm_process::ResidentInboxFetchKind::Free,
+                bypass_middle: false,
+            }),
+            RequiredInboxPrefix::Draining {
+                reason:
+                    reason @ (RequiredInboxPrefixReason::Fetch { .. }
+                    | RequiredInboxPrefixReason::PrivateSignals),
+                ..
+            }
+            | RequiredInboxPrefix::Ready(reason) => RequiredInboxPrefix::Ready(reason),
             _ => RequiredInboxPrefix::Idle,
         };
     }
@@ -15821,7 +15943,10 @@ mod tests {
             .lease(address)
             .expect("the same resident reenters");
         assert!(lease.has_required_inbox_prefix());
-        lease.body_mut().required_inbox_prefix = RequiredInboxPrefix::Draining { reason: RequiredInboxPrefixReason::SelfSignals, staged_left: 0 };
+        lease.body_mut().required_inbox_prefix = RequiredInboxPrefix::Draining {
+            reason: RequiredInboxPrefixReason::SelfSignals,
+            staged_left: 0,
+        };
         lease
             .restore_origin()
             .expect("retain the original completion purpose");

@@ -21216,13 +21216,20 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 return Err(InterpError::ResidentSignalServiceBoundary);
             }
             if !fetched {
-                if !ctx.resident_ops.exact_current_has_private_receive_candidate() {
+                if !ctx
+                    .resident_ops
+                    .exact_current_has_private_receive_candidate()
+                {
                     let step = ctx.resident_ops.begin_exact_current_inbox_fetch(
                         dreamvm_process::ResidentInboxFetchKind::Receive,
                     );
                     let (charge, service) = match step {
-                        dreamvm_process::ResidentInboxFetchStep::Complete { charge } => (charge, false),
-                        dreamvm_process::ResidentInboxFetchStep::Service { charge } => (charge, true),
+                        dreamvm_process::ResidentInboxFetchStep::Complete { charge } => {
+                            (charge, false)
+                        }
+                        dreamvm_process::ResidentInboxFetchStep::Service { charge } => {
+                            (charge, true)
+                        }
                     };
                     if charge {
                         // OTP receive_helper charges each outer-queue fetch,
@@ -21233,6 +21240,11 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         return Err(InterpError::ResidentSignalServiceBoundary);
                     }
                 }
+            }
+            // An immediate fetch may have produced middle work rather than
+            // an inner message. Service it without fetching the outer suffix.
+            if ctx.resident_ops.begin_exact_current_private_signal_drain() {
+                return Err(InterpError::ResidentSignalServiceBoundary);
             }
             let target = self.process.prepared_operand_destination_slot(destination);
             let candidate = ctx
@@ -22871,9 +22883,12 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             return Ok(DispatchStep::Continue);
         };
 
-        let destination = self.process.reserve_operand_destination(*dst)
+        let destination = self
+            .process
+            .reserve_operand_destination(*dst)
             .map_err(|_| InterpError::ResidentReceiveService {
-                resume_ip: self.process.ip, allocation_retry: true,
+                resume_ip: self.process.ip,
+                allocation_retry: true,
             })?;
         fetch_inbox_for_vm_operation(ctx)?;
         let token = ctx.resident_ops.reserve_exact_current_recv_marker();
@@ -23206,12 +23221,20 @@ fn drain_signals(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
 #[allow(clippy::result_large_err)]
 fn fetch_inbox_for_vm_operation(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
     use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
-    if ctx.resident_ops.acknowledge_exact_current_inbox_fetch(ResidentInboxFetchKind::Free) {
+    if ctx
+        .resident_ops
+        .acknowledge_exact_current_inbox_fetch(ResidentInboxFetchKind::Free)
+    {
         return Ok(());
     }
-    match ctx.resident_ops.begin_exact_current_inbox_fetch(ResidentInboxFetchKind::Free) {
+    match ctx
+        .resident_ops
+        .begin_exact_current_inbox_fetch(ResidentInboxFetchKind::Free)
+    {
         ResidentInboxFetchStep::Complete { charge: false } => Ok(()),
-        ResidentInboxFetchStep::Service { charge: false } => Err(InterpError::ResidentSignalServiceBoundary),
+        ResidentInboxFetchStep::Service { charge: false } => {
+            Err(InterpError::ResidentSignalServiceBoundary)
+        }
         _ => unreachable!("a VM-operation fetch has no receive-helper debit"),
     }
 }

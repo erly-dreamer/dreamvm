@@ -25,24 +25,42 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         // return commits. A refused build may yield or collect without opening
         // the snapshot to another outer suffix or invoking the provider again.
         let prepared: Result<_, Failure> = (|| {
-            let parsed = task.interp.parse_direct_process_info_request(heap_scope, &call, &request)?;
+            let parsed = task
+                .interp
+                .parse_direct_process_info_request(heap_scope, &call, &request)?;
             let current_slot_spent = task.interp.current_slot_reductions();
             let prepared = self.prepare_running_selected_introspect_plan(
-                process_bifs, task, heap_scope, Some(port_table), current_slot_spent,
-                &ProcessStatus::Running, parsed, false,
+                process_bifs,
+                task,
+                heap_scope,
+                Some(port_table),
+                current_slot_spent,
+                &ProcessStatus::Running,
+                parsed,
+                false,
+                true,
             )?;
-            let (plan, pins, display, work_reductions) = prepared.ok_or(Failure::TerminalInstall)?;
+            let (plan, pins, display, work_reductions) =
+                prepared.ok_or(Failure::TerminalInstall)?;
             debug_assert!(display.is_none());
             let built = self.build_running_resident_stateless_term(task, heap_scope, plan, pins)?;
             Ok((built, work_reductions))
         })();
         let (built, work_reductions) = match prepared {
             Ok(prepared) => prepared,
-            Err(Failure::HolderAllocation | Failure::DestinationReservation | Failure::RootInventory
-                | Failure::ProcessDictionaryBuildAllocation) => {
+            Err(
+                Failure::HolderAllocation
+                | Failure::DestinationReservation
+                | Failure::RootInventory
+                | Failure::ProcessDictionaryBuildAllocation,
+            ) => {
                 let target = self.process().pid.clone();
                 task.interp.defer_direct_process_info_completion(
-                    call, target, request, item_reductions, force_signal,
+                    call,
+                    target,
+                    request,
+                    item_reductions,
+                    force_signal,
                 )?;
                 return Ok(RunningSelectedProcessBifSettlement::Yield);
             }
@@ -60,9 +78,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp
             .finish_direct_process_bif_return_build(call, built.built)?;
         task.interp.charge_resident_yielding_reductions(tail_return);
-        assert!(self.context.residents.acknowledge_current_inbox_fetch(
-            dreamvm_process::ResidentInboxFetchKind::Free,
-        ), "only the successful original self snapshot consumes its receipt");
+        assert!(
+            self.context
+                .residents
+                .acknowledge_current_inbox_fetch(dreamvm_process::ResidentInboxFetchKind::Free,),
+            "only the successful original self snapshot consumes its receipt"
+        );
         report_running_resident_stateless_build_retirement(
             built.retirement_incident,
             "self-process-info",
@@ -238,6 +259,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &observed_status,
                 parsed,
                 matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay),
+                false,
             )
             .map_err(|failure| match failure {
                 dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation => {
@@ -287,6 +309,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         observed_status: &ProcessStatus,
         mut parsed: dreamvm_interp::SelectedIntrospectParsedRequest,
         display: bool,
+        inner_messages: bool,
     ) -> Result<
         Option<(
             PreparedTermBuildPlan,
@@ -343,6 +366,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             observed_status,
             selected_process_info_fields(&parsed),
         );
+        if inner_messages {
+            process_snapshot.message_queue_len = self.process().inbox.inner_message_count();
+        }
         // OTP adds the running slice to the stored tally for process_info.
         // The scheduler still folds that same receipt once at slot completion.
         process_snapshot.reductions = process_snapshot
@@ -382,10 +408,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let include_seq_trace = parsed.keys.iter().any(|key| {
             matches!(key, dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "sequential_trace_token")
         });
-        let (process_pins, message_pins, seq_trace) = self
-            .process_mut()
-            .selected_process_info_pins(heap_scope, pins.len(), include_messages, include_seq_trace)
-            .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
+        let process = self.process_mut();
+        let (process_pins, message_pins, seq_trace) = if inner_messages {
+            process.selected_inner_process_info_pins(
+                heap_scope,
+                pins.len(),
+                include_messages,
+                include_seq_trace,
+            )
+        } else {
+            process.selected_process_info_pins(
+                heap_scope,
+                pins.len(),
+                include_messages,
+                include_seq_trace,
+            )
+        }
+        .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
         pins.extend(process_pins);
         let registered_name = self.context.state.registered_name(&process_snapshot.pid);
         let local_node = self.context.state.local_node();

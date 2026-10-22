@@ -87,14 +87,22 @@ retains both yield requests.
 Ordinary and inline stateless completion use the same postlude; no shadow flag
 or queue is added.
 
-Inbox ordinary and priority private ends distinguish fetched messages from an
-eagerly normalized outer suffix. They carry only lane coordinates, not another
-source or progress owner. Insertions, removals, signal conversion and bulk flush
-preserve that partition; collection does not alter it. BEAM LoopRec inspects
-only the private prefix, while native mailbox scans retain their whole-Inbox
-contract. SaveFirst resets the cursor without fetching. The implicit SaveEnd
-marker fetches only through its recorded boundary, leaving its later reply and
-alias suffix for their actual next fetch.
+Inbox ordinary and priority lanes retain fetched ends and visible inner ends.
+These distinguish inner messages, fetched middle work, and an eagerly
+normalized outer suffix without another source or operation-progress owner.
+A whole message-only cohort bypasses middle only when no middle existed and
+receive tracing is off. A mixed cohort stays in middle until signal-handler
+return promotes its message prelude before the next unhandled control, as in
+OTP-29.0.5 `erl_proc_sig_queue.c::erts_proc_sig_fetch__` and
+`erts_proc_sig_handle_incoming`. Insertions, removals, signal conversion and
+bulk flush preserve both boundaries; collection does not alter them. BEAM
+LoopRec and direct self process-info message count and pins consume the same
+inner projection. Native mailbox scans, the complete GC inventory and physical
+memory accounting retain their whole-Inbox contracts. SaveFirst resets the
+cursor without fetching. The implicit SaveEnd marker fetches only through its
+recorded boundary, leaving its later reply and alias suffix for their actual
+next fetch. An inner deferred payload can finish under the original snapshot
+receipt, but a middle control and any payload behind it remain invisible.
 
 Owned signal batches attempt the same nonmoving inbox import as ordinary
 owned messages. A fit commits only vacant tail storage before the original

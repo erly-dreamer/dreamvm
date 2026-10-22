@@ -10,7 +10,9 @@ impl<'a> ResidentOps<'a> {
         &mut self,
         kind: ResidentInboxFetchKind,
     ) -> ResidentInboxFetchStep {
-        let current = self.current.expect("an inbox fetch requires the exact current resident");
+        let current = self
+            .current
+            .expect("an inbox fetch requires the exact current resident");
         self.backend.begin_current_inbox_fetch(current.key, kind)
     }
 
@@ -23,17 +25,26 @@ impl<'a> ResidentOps<'a> {
     /// Inspect the existing BEAM cursor inside its owner-fetched prefix.
     #[doc(hidden)]
     pub fn exact_current_has_private_receive_candidate(&self) -> bool {
-        self.read_current_process(|process| process.is_some_and(|process| process.inbox.has_private_receive_candidate()))
+        self.read_current_process(|process| {
+            process.is_some_and(|process| process.inbox.has_private_receive_candidate())
+        })
     }
 
     /// Retain local signal work without fetching a later outer suffix.
     #[doc(hidden)]
     pub fn begin_exact_current_private_signal_drain(&mut self) -> bool {
-        let pending = self.read_current_process(|process| process.is_some_and(|process| {
-            !process.inbox.has_private_receive_candidate() && process.inbox.has_private_receive_signal()
-        }));
-        let current = self.current.expect("private receive service requires the exact resident");
-        self.backend.begin_current_private_signal_drain(current.key, pending)
+        let pending = self.read_current_process(|process| {
+            process.is_some_and(|process| {
+                !process.inbox.has_private_receive_candidate()
+                    && (process.inbox.has_middle_receive_entries()
+                        || process.inbox.has_private_receive_signal())
+            })
+        });
+        let current = self
+            .current
+            .expect("private receive service requires the exact resident");
+        self.backend
+            .begin_current_private_signal_drain(current.key, pending)
     }
 
     /// Try the original slot's non-suspending same-owner send consumer.

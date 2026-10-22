@@ -31,11 +31,13 @@ literal lookup or admission. Its enclosing calls and returns keep their
 ordinary charges.
 
 A receive adds four reductions when it fetches newly arrived messages, even
-when that attempt finds none. Scanning messages already fetched adds no fetch
-charge; skipping an unmatched message adds one reduction. A foreign
+when that attempt finds none. Scanning already visible private messages adds
+no fetch charge; skipping an unmatched message adds one reduction. A foreign
 `process_info` query executes the ordinary reply receive, so its caller pays
 that receive's actual fetch and scan work. A self query snapshots the running
-caller directly. Target-side information collection retains its own accounting
+caller directly and reports its currently visible private messages. Signals
+still awaiting handling do not expose messages queued behind them. Target-side
+information collection retains its own accounting
 and does not become a caller item charge.
 
 Equality comparisons (`==`, `/=`, `=:=`, and `=/=`) complete without a
