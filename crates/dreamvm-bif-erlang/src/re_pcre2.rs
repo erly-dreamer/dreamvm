@@ -498,14 +498,7 @@ pub(super) fn run_selected(
             }
         });
     }
-    let Some(spans) = first_match(
-        prog,
-        nonempty,
-        subject,
-        subject_str,
-        &mut locs,
-        opts,
-    ) else {
+    let Some(spans) = first_match(prog, nonempty, subject, subject_str, &mut locs, opts) else {
         return Ok(RunResult::Nomatch);
     };
     if opts.anchored && spans[0].is_some_and(|(start, _)| start != opts.offset) {
@@ -634,8 +627,8 @@ mod tests {
     ) {
         let program = compile(source, &flags)
             .unwrap_or_else(|_| panic!("fixture compilation failed: {source}"));
-        let result = run_selected(&program, None, subject, None, &options, None)
-            .expect("engine result");
+        let result =
+            run_selected(&program, None, subject, None, &options, None).expect("engine result");
         let capture = |capture: &Capture| {
             let span = capture.span.unwrap_or((0, 0));
             match capture.ty {

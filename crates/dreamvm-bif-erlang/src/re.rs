@@ -285,9 +285,7 @@ fn compile_engine(pattern_str: &str, flags: &CompileFlags) -> Result<Engine, Reg
         }
         match build_regex_with_flags(pattern_str, flags) {
             Ok(re) => Ok(Engine::Fancy(re)),
-            Err(error @ RegexError::Fancy(fancy_regex::Error::CompileError(
-                fancy_regex::CompileError::PatternCanNeverMatch,
-            ))) => Err(error),
+            Err(error) if error.never_matches() => Err(error),
             // fancy-regex could not build it faithfully (parse error or an honest
             // `Unsupported` reject). Retry on libpcre2 -- the C-only tail.
             Err(_) => re_pcre2::compile(pattern_str, flags).map(Engine::Pcre2),
@@ -366,9 +364,7 @@ impl CompiledRegex {
                 flags.notempty = notempty;
                 let compiled = match compile_engine(&self.source, &flags) {
                     Ok(engine) => Ok(Some(Arc::new(engine))),
-                    Err(RegexError::Fancy(fancy_regex::Error::CompileError(
-                        fancy_regex::CompileError::PatternCanNeverMatch,
-                    ))) => Ok(None),
+                    Err(error) if error.never_matches() => Ok(None),
                     #[cfg(feature = "c-pcre2")]
                     Err(RegexError::Allocation) => {
                         return Err(selected::WorkerFailure::SystemLimit);
@@ -1127,6 +1123,16 @@ enum RegexError {
     /// typed unsupported-pattern rejections.
     #[cfg(feature = "c-pcre2")]
     Pcre2(String, usize),
+}
+
+impl RegexError {
+    fn never_matches(&self) -> bool {
+        matches!(
+            self,
+            Self::Fancy(fancy_regex::Error::CompileError(error))
+                if matches!(error.as_ref(), fancy_regex::CompileError::PatternCanNeverMatch)
+        )
+    }
 }
 
 impl From<fancy_regex::Error> for RegexError {

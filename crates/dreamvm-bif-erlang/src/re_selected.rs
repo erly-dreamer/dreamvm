@@ -1440,9 +1440,7 @@ impl RegexJob {
                     flags.notempty = true;
                     match super::compile_engine(&text, &flags) {
                         Ok(engine) => Some(engine),
-                        Err(RegexError::Fancy(fancy_regex::Error::CompileError(
-                            fancy_regex::CompileError::PatternCanNeverMatch,
-                        ))) => None,
+                        Err(error) if error.never_matches() => None,
                         #[cfg(feature = "c-pcre2")]
                         Err(RegexError::Allocation) => return Err(WorkerFailure::SystemLimit),
                         Err(_) => return Err(WorkerFailure::Badarg),
@@ -1450,7 +1448,12 @@ impl RegexJob {
                 } else {
                     None
                 };
-                execute(&engine, nonempty.as_ref(), engine.unicode(flags.unicode), None)
+                execute(
+                    &engine,
+                    nonempty.as_ref(),
+                    engine.unicode(flags.unicode),
+                    None,
+                )
             }
             #[cfg(feature = "c-pcre2")]
             Err(RegexError::Allocation) => Err(WorkerFailure::SystemLimit),
@@ -1734,13 +1737,7 @@ fn run_fancy(
             }
         });
     }
-    let Some(caps) = super::find_match(
-        regex,
-        nonempty,
-        &subject.text,
-        start,
-        options,
-    ) else {
+    let Some(caps) = super::find_match(regex, nonempty, &subject.text, start, options) else {
         return Ok(RunResult::Nomatch);
     };
     if capture_capacity(count)
