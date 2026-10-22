@@ -39,13 +39,25 @@ fn fitting_send_burst_reuses_dispatcher_containment() {
                     module = Some(activated);
                 }
             }
-            let function = scheduler.atom_table().intern("run").unwrap();
+            let function = scheduler.atom_table().intern("fitting_run").unwrap();
             let entry = scheduler
                 .prepare_selected_direct_entry(function, &[Term::Integer(1), Term::Integer(128)])
                 .unwrap();
             drop(effect_counters::take());
-            let pid =
-                scheduler.spawn_activated_module(module.unwrap(), entry, SpawnOpts::default());
+            // Keep the receiver's storage comfortably above the complete
+            // 128-message burst: each work tuple needs four words, while this
+            // minimum also leaves room for launch and map-tracking work.
+            // fitting_run performs a real collection before launch, which
+            // materializes the minimum as vacant RegionSet storage. Setting
+            // the spawn policy alone does not establish a fitting tail.
+            let pid = scheduler.spawn_activated_module(
+                module.unwrap(),
+                entry,
+                SpawnOpts {
+                    min_heap_size: Some(128 * 32),
+                    ..SpawnOpts::default()
+                },
+            );
             let mut finished = false;
             for _ in 0..500_000 {
                 match scheduler.run_one() {
@@ -69,6 +81,15 @@ fn fitting_send_burst_reuses_dispatcher_containment() {
             }
             assert!(finished, "the receiver finishes its FIFO and count checks");
             let counts = effect_counters::take();
+            assert_eq!(
+                counts.fitting_sends_published, 129,
+                "all work messages and the final sentinel must fit: {counts:?}"
+            );
+            assert_eq!(
+                counts.stops_of("SelectedSendRequested"),
+                0,
+                "the complete measured burst retains its fitting capacity: {counts:?}"
+            );
             assert!(
                 counts.fitting_effect_containment_preparations > 0,
                 "{counts:?}"

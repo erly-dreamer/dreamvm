@@ -20,7 +20,14 @@
 %%     Returns the total drained (must == Producers*PerProducer) and whether
 %%     per-sender FIFO held (must == true).
 -module(soak_mailbox).
--export([run/2, producer/3]).
+-export([run/2, fitting_run/2, producer/3]).
+
+%% A fitting-send consumer sets the receiver's minimum before this entry.
+%% Collection commits real vacant storage at that minimum before any producer
+%% starts. A spawn minimum alone only establishes heap policy.
+fitting_run(Producers, PerProducer) ->
+    true = erlang:garbage_collect(),
+    run(Producers, PerProducer).
 
 run(Producers, PerProducer) when Producers > 0, PerProducer > 0 ->
     Consumer = self(),
