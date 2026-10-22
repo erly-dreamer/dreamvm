@@ -62,10 +62,11 @@ fn enabled(tag: Atom, state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> A
 fn enabled_send(tag: Atom, state: rustler::Term<'_>, _tracee: rustler::Term<'_>) -> Atom {
     let marker: Option<(LocalPid, (Atom, rustler::Term<'_>, rustler::Term<'_>))> =
         state.decode().ok();
-    if let Some((_, (mode, _, _))) = marker {
-        if mode == meta_remove() && (tag == trace_status() || tag == send()) {
-            return remove();
-        }
+    if let Some((_, (mode, _, _))) = marker
+        && mode == meta_remove()
+        && (tag == trace_status() || tag == send())
+    {
+        return remove();
     }
     if tag == send() { trace() } else { discard() }
 }
