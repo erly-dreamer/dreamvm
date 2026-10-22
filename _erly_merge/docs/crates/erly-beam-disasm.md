@@ -444,16 +444,20 @@ required at v0.1.
   in-word and past-`i64` boundaries), and a module with
   a `Line` chunk. A decode-only oracle is correct here because
   there is no encode direction (see Out of domain).
-- **Smoke tests** (`tests/disasm_smoke.rs`, 6 tests): basic smoke
-  over committed fixtures -- module decoded, instruction count > 0,
-  function defs listed. Repeated line locations additionally assert
-  exact filename text and `Arc` allocation identity. One test
+- **Smoke tests** (`tests/disasm_smoke.rs`): committed fixtures establish
+  module decoding, nonempty instructions and function definitions. Repeated
+  line locations additionally assert a shared filename value and `Arc`
+  allocation identity. One test
   patches `disasm_corpus_core.beam`'s `CInf` chunk with a `source`
   path carrying a non-ASCII code point and asserts the resolved
-  `SourceLocation.file` survives it -- OTP stores that value as a
+  `SourceLocation.file` survives it. OTP stores that value as a
   list of code points, not UTF-8 bytes. Another test changes the first
   `FunT` entry's `Index` word while keeping its table position fixed and
-  asserts both values survive independently.
+  asserts both values survive independently. Executable cases distinguish
+  metadata and header admission from tooling, retain table-reference checks
+  when types are ignored, and validate structure before instruction decoding.
+  Debug-record cases validate known roles and accept structurally valid
+  unknown kinds.
 - **Criterion benchmark.** `benches/disassemble.rs` repeatedly
   disassembles the line-bearing `disasm_corpus_core.beam` fixture.
 - **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 29 tests):
