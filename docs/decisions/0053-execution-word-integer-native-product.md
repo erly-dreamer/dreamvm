@@ -149,7 +149,7 @@ improves its cross-module target while controls retain costs and uncertainty.
 This is not a neutral-cost or noninferiority decision. Prototype feature
 measurements do not qualify the final ordinary default composition. The dated
 run evidence owns exact source/product identities, initial and confirmation
-phases, and numerical results; [performance status](../perf/status.md) owns
+phases, and numerical results; [ordinary-release qualification](../perf/runs/native-machine-child-default-2026-10-22.md) owns
 current qualification. Full S4, ABI 4.0 and original-basket recovery remain
 open, and broader ADR 0062 remains proposed.
 

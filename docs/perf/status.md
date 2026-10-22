@@ -16,12 +16,13 @@ corpus produces identical baseline/candidate rows, including an existing
 `re_split` allowance failure. Iterator ordering remains open; these bounded
 results establish neither original-benchmark recovery nor memory savings.
 
-The [broad native machine-child transport](runs/native-machine-child-transport-2026-10-22.md)
-is rejected as a default for all integer entries. The original cross-module
-command uses 26.375% less CPU in the initial run, but Fibonacci costs 27.962%
-more CPU and 44.466% more instructions in confirmation, with disclosed A/A drift.
-The linked-call mechanism remains under investigation with narrower placement;
-this early frozen-source result does not establish S4 completion or recovery.
+The selected [bounded integer machine-child capability](runs/native-machine-child-default-2026-10-22.md)
+uses 23.829% less whole-CLI CPU and 30.433% fewer instructions on the
+cross-module command. Confirmed Fibonacci and nested-call controls cost
+1.383% and 2.998% more CPU. This explicit capability tradeoff is accepted;
+broader S4, native lifecycle qualification and original-basket recovery remain
+open. The earlier [broad tagged transport](runs/native-machine-child-transport-2026-10-22.md)
+is rejected; its source and measurements do not describe the selected product.
 
 The selected [printer root-order cut](runs/printer-root-order-2026-10-21.md)
 uses 5.190% less whole-CLI CPU on the deep-key command. The stable-output

@@ -22,6 +22,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Bounded native machine-child default selected, 2026-10-22](native-machine-child-default-2026-10-22.md)
 - [Construction and subtraction root order accepted, 2026-10-22](root-order-consumers-2026-10-22.md)
 - [Broad native machine-child transport rejected, 2026-10-22](native-machine-child-transport-2026-10-22.md)
 - [Printer root-order cut accepted, 2026-10-21](printer-root-order-2026-10-21.md)
