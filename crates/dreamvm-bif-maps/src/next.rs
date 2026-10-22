@@ -113,6 +113,7 @@ impl YieldingBifSeed for Seed {
             next_ordinal: None,
             admitted: 0,
             ordered_more: false,
+            enumeration_units: 0,
         }))
     }
 }
@@ -128,6 +129,8 @@ enum Phase {
     Scan,
     Convert,
     Build,
+    Enumerate,
+    EnumerationReturn,
     Collect,
     Sort,
     SiftChild,
@@ -182,16 +185,16 @@ struct Next {
     next_ordinal: Option<usize>,
     admitted: usize,
     ordered_more: bool,
+    enumeration_units: u64,
 }
 
 impl Next {
     fn badarg(
         &self,
         context: &mut YieldingResumeContext<'_>,
-        reductions: u32,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         context.raise_badarg()?;
-        Ok(YieldingBifStep::Complete { reductions })
+        Ok(YieldingBifStep::Complete { reductions: 0 })
     }
     fn compare_rows(
         &self,
@@ -231,6 +234,20 @@ impl Next {
         }
     }
 
+    fn consume_enumeration_unit(&mut self) -> Option<YieldingBifStep> {
+        let allowance = self.allowance.expect("the current YCF invocation has a grant");
+        self.enumeration_units += 1;
+        if self.enumeration_units >= u64::from(allowance) * 15 {
+            // YCF decrements before its <=0 test. The selected phase already
+            // names the deferred body, so the consumed unit is not replayed.
+            let reductions = allowance.min((self.enumeration_units / 15) as u32);
+            self.allowance = None;
+            Some(YieldingBifStep::BudgetExhausted { reductions })
+        } else {
+            None
+        }
+    }
+
     fn clear_pair(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
@@ -249,20 +266,20 @@ impl YieldingBifContinuation for Next {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        // `steps` bounds private work. Snapshot and emitted-association
-        // debits remain separate from hashing and ordering the retained rows.
+        // `steps` bounds private work. Only the original logical invocation
+        // authorizes traversal debits or a true public trap/refill.
         if self.allowance.is_none() {
             self.allowance = Some(context.reductions_remaining()?);
+            self.enumeration_units = 0;
         }
         let mut steps: u32 = 0;
-        let mut billed = 0_u32;
         let step_limit: u32 = if self.large && self.list { 4096 } else { 256 };
         while steps < step_limit {
             steps += 1;
             match self.phase {
                 Phase::Validate => {
                     let LexicalTermClass::Map { pairs } = context.etf_term_class(self.map)? else {
-                        return self.badarg(context, billed);
+                        return self.badarg(context);
                     };
                     self.list = self.enumeration.is_some()
                         || match context.etf_term_class(self.mode)? {
@@ -274,7 +291,7 @@ impl YieldingBifContinuation for Next {
                             {
                                 false
                             }
-                            _ => return self.badarg(context, billed),
+                            _ => return self.badarg(context),
                         };
                     let path_class = context.etf_term_class(self.path)?;
                     self.ordered = !self.list
@@ -296,7 +313,7 @@ impl YieldingBifContinuation for Next {
                         if let Some(path) = context.small_integer(self.path)? {
                             if pairs <= 32 {
                                 if path < 0 || path as u64 > pairs as u64 {
-                                    return self.badarg(context, billed);
+                                    return self.badarg(context);
                                 }
                             } else {
                                 // OTP unsigned_val drops its immediate tag. DREAM's
@@ -304,7 +321,7 @@ impl YieldingBifContinuation for Next {
                                 let payload_bits = usize::BITS - 4;
                                 let minimum = -(1_i64 << (payload_bits - 1));
                                 if path < 0 && path < minimum {
-                                    return self.badarg(context, billed);
+                                    return self.badarg(context);
                                 }
                                 if path == 0 {
                                     self.quota = self.quota.min(32);
@@ -335,10 +352,10 @@ impl YieldingBifContinuation for Next {
                                     // have only sixteen routing nibbles.
                                     digits
                                 }
-                                _ => return self.badarg(context, billed),
+                                _ => return self.badarg(context),
                             };
                         } else {
-                            return self.badarg(context, billed);
+                            return self.badarg(context);
                         }
                     }
                     if self.large {
@@ -387,7 +404,7 @@ impl YieldingBifContinuation for Next {
                                 continue;
                             }
                             YieldingListCell::Cons { head } => self.wanted = Some(head),
-                            YieldingListCell::Improper => return self.badarg(context, 0),
+                            YieldingListCell::Improper => return self.badarg(context),
                         }
                     }
                     let key = self.wanted.unwrap();
@@ -409,7 +426,7 @@ impl YieldingBifContinuation for Next {
                     self.ordered_more = match context.etf_term_class(self.path)? {
                         LexicalTermClass::Nil => false,
                         LexicalTermClass::ListCell => true,
-                        _ => return self.badarg(context, 0),
+                        _ => return self.badarg(context),
                     };
                     if self.ordered_more {
                         context.replace_root(self.output, &[self.path, self.map], |builder, roots| {
@@ -460,21 +477,18 @@ impl YieldingBifContinuation for Next {
                         64,
                     )? {
                         YieldingMapSnapshotBatchStep::Pending { .. } => {
-                            return Ok(YieldingBifStep::Yielded { reductions: billed });
+                            return Ok(YieldingBifStep::Yielded { reductions: 0 });
                         }
                         YieldingMapSnapshotBatchStep::Advanced {
                             associations,
                             has_more: true,
                         } => {
                             steps = steps.saturating_add(associations.max(1) as u32);
-                            if self.enumeration.is_some() {
-                                billed = billed.saturating_add(associations as u32);
-                            }
                         }
                         YieldingMapSnapshotBatchStep::End => {
                             if self.list && !self.large {
                                 context.return_root(self.entries)?;
-                                return Ok(YieldingBifStep::Complete { reductions: billed });
+                                return Ok(YieldingBifStep::Complete { reductions: 0 });
                             }
                             self.phase = if self.ordered {
                                 Phase::NextKey
@@ -488,12 +502,9 @@ impl YieldingBifContinuation for Next {
                             associations,
                             has_more: false,
                         } => {
-                            if self.enumeration.is_some() {
-                                billed = billed.saturating_add(associations as u32);
-                            }
                             if self.list && !self.large {
                                 context.return_root(self.entries)?;
-                                return Ok(YieldingBifStep::Complete { reductions: billed });
+                                return Ok(YieldingBifStep::Complete { reductions: 0 });
                             }
                             self.phase = if self.ordered {
                                 Phase::NextKey
@@ -597,7 +608,7 @@ impl YieldingBifContinuation for Next {
                 Phase::Path => match self.path_scan.as_mut().unwrap().step(&self.hashes) {
                     dreamvm_term::SelectedMapIterationPathStep::Pending => {}
                     dreamvm_term::SelectedMapIterationPathStep::Badarg => {
-                        return self.badarg(context, billed);
+                        return self.badarg(context);
                     }
                     dreamvm_term::SelectedMapIterationPathStep::Ready { ordinal } => {
                         let count = self.quota.min(if self.list {
@@ -680,7 +691,23 @@ impl YieldingBifContinuation for Next {
                     if self.key.is_none() {
                         self.key = Some(row.key);
                     }
+                    self.phase = if self.enumeration.is_some() {
+                        Phase::Enumerate
+                    } else {
+                        Phase::Build
+                    };
+                }
+                Phase::Enumerate => {
                     self.phase = Phase::Build;
+                    if let Some(step) = self.consume_enumeration_unit() {
+                        return Ok(step);
+                    }
+                }
+                Phase::EnumerationReturn => {
+                    self.phase = Phase::Finish;
+                    if let Some(step) = self.consume_enumeration_unit() {
+                        return Ok(step);
+                    }
                 }
                 Phase::NextKey => {
                     if self.wanted.is_none() {
@@ -690,7 +717,7 @@ impl YieldingBifContinuation for Next {
                                 continue;
                             }
                             YieldingListCell::Cons { head } => self.wanted = Some(head),
-                            YieldingListCell::Improper => return self.badarg(context, billed),
+                            YieldingListCell::Improper => return self.badarg(context),
                         }
                     }
                     if self.scan.is_none() {
@@ -702,7 +729,7 @@ impl YieldingBifContinuation for Next {
                     if self.item.is_none() {
                         match context.pop_list_root(self.scan.unwrap())? {
                             YieldingListCell::Cons { head } => self.item = Some(head),
-                            YieldingListCell::Nil => return self.badarg(context, billed),
+                            YieldingListCell::Nil => return self.badarg(context),
                             YieldingListCell::Improper => {
                                 return Err(YieldingResumeFailure::BackendInvariant);
                             }
@@ -774,11 +801,12 @@ impl YieldingBifContinuation for Next {
                     )?;
                     self.clear_pair(context)?;
                     if self.large {
-                        if self.enumeration.is_some() {
-                            billed = billed.saturating_add(1);
-                        }
                         if self.emit == self.emit_end {
-                            self.phase = Phase::Finish;
+                            self.phase = if self.enumeration.is_some() {
+                                Phase::EnumerationReturn
+                            } else {
+                                Phase::Finish
+                            };
                             continue;
                         }
                         self.emit -= 1;
@@ -815,7 +843,8 @@ impl YieldingBifContinuation for Next {
                     }
                     context.return_root(self.output)?;
                     let reductions = if self.enumeration.is_some() {
-                        billed
+                        self.allowance.expect("the current YCF invocation has a grant")
+                            .min((self.enumeration_units / 15) as u32)
                     } else {
                         self.success_reductions()
                     };
@@ -823,6 +852,6 @@ impl YieldingBifContinuation for Next {
                 }
             }
         }
-        Ok(YieldingBifStep::Yielded { reductions: billed })
+        Ok(YieldingBifStep::Yielded { reductions: 0 })
     }
 }

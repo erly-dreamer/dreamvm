@@ -78,7 +78,12 @@ maps share the bounded canonical routing-hash ordering and collision
 comparison used by `maps:to_list/1`. Key and value lists therefore retain
 the same association order as that function. The map, association roots,
 accumulator, and cursor stay in the existing root slab between slices.
-No alternate map owner is constructed.
+No alternate map owner is constructed. Enumeration follows its own pinned
+YCF authority: flat-map helpers have no body debit; large-map helpers consume
+one unit before each association body and one before their explicit return,
+at 15 units per reduction. Private slices retain the current logical grant
+and fractional units. At exhaustion the already-consumed body remains pending
+across a true public trap, and only that trap reacquires a new grant.
 
 Map representation, exact key ordering, point transactions, complete
 root inventory, and list construction belong to `dreamvm-term`,
@@ -89,8 +94,8 @@ The selected `erts_internal:map_next/3` producer serves the loaded OTP
 `maps:iterator` and `maps:next` functions. Each invocation captures its original
 reduction grant once and builds one logical batch across private resident
 slices. A large unordered zero path admits at most the first 32 associations;
-subsequent paths use the original grant at four reductions per allowance
-unit. A complete full-hash collision node may extend that allowance without
+subsequent paths use the original grant at four reductions per nominal
+association. A complete full-hash collision node may extend that allowance without
 changing its original invoice. The canonical trie owner encodes the next
 packed path in the same bounded scalar walk used to decode input paths.
 Iterator tails retain `[Path | Map]`; list-mode continuation headers retain
@@ -129,6 +134,11 @@ in their existing slab seats throughout hashing, ordering, path selection,
 and final construction. DREAM's internal routing hashes and default map
 iteration order are VM-local; this does not promise OTP's private hash bits
 or the same raw numeric path sequence across VM implementations.
+
+Successful canonical stateless light-BIF tail calls pay their ordinary Return
+debit once at shared dispatch completion, independently of map traversal
+invoices. Private physical resumes and retained sentinel restoration do not
+repeat that caller debit.
 
 ## Semantics and verification
 
