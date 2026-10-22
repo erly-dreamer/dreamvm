@@ -322,5 +322,28 @@ ordered_prefix_validation() ->
                              end,
                              [lists:seq(1, 256) ++ [missing_key],
                               lists:seq(1, 256) ++ improper_tail]),
+                           %% Force atom registration order opposite to name
+                           %% order, and keep integer/float keys distinct.
+                           Z = list_to_atom("zz_map_next_lookup_atom"),
+                           A = list_to_atom("aa_map_next_lookup_atom"),
+                           Mixed = maps:from_list([{Z, z_atom}, {A, a_atom},
+                                                   {1, integer_value},
+                                                   {1.0, float_value}, {2, two}]),
+                           WantedKeys = [Z, 2, A, 1.0, 1, Z, A, 1.0, 2],
+                           lists:foreach(
+                             fun(TargetMap) ->
+                                     lists:foreach(
+                                       fun(Keys) ->
+                                               Expected = [{K, maps:get(K, TargetMap)}
+                                                           || K <- Keys],
+                                               erlang:yield(),
+                                               {Expected, none} = receipt_iterator_batch(
+                                                 erts_internal:map_next(Keys, TargetMap, iterator), [])
+                                       end, [WantedKeys, lists:reverse(WantedKeys)]),
+                                     try erts_internal:map_next([missing_key], TargetMap, iterator) of
+                                         _ -> erlang:error(missing_key_was_accepted)
+                                     catch error:badarg -> ok
+                                     end
+                             end, [Mixed, maps:merge(Map, Mixed)]),
                            true
                    end).

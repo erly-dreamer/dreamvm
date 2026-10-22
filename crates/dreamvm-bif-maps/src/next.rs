@@ -2,10 +2,10 @@
 
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
-    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingEquality,
-    YieldingListCell, YieldingMapSnapshotBatchStep, YieldingMapSnapshotDirection,
-    YieldingMapSnapshotId, YieldingMapSnapshotOrder, YieldingMapSnapshotRole,
-    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingMapSnapshotBatchStep, YieldingMapSnapshotDirection, YieldingMapSnapshotId,
+    YieldingMapSnapshotOrder, YieldingMapSnapshotRole, YieldingResumeContext,
+    YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 use dreamvm_term::LexicalTermClass;
 
@@ -89,7 +89,6 @@ impl YieldingBifSeed for Seed {
             ordered: false,
             snapshot: None,
             wanted: None,
-            scan: None,
             item: None,
             key: None,
             value: None,
@@ -172,7 +171,6 @@ struct Next {
     ordered: bool,
     snapshot: Option<YieldingMapSnapshotId>,
     wanted: Option<YieldingRootId>,
-    scan: Option<YieldingRootId>,
     item: Option<YieldingRootId>,
     key: Option<YieldingRootId>,
     value: Option<YieldingRootId>,
@@ -607,10 +605,12 @@ impl YieldingBifContinuation for Next {
                 Phase::Open => {
                     // Flat storage has no retained hash trie. Preserve its
                     // canonical reconstruction, including large bulk maps.
-                    if self.large {
+                    if self.large || self.ordered {
                         self.rows
                             .try_reserve_exact(self.pair_count - self.rows.len())
                             .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    }
+                    if self.large {
                         self.hashes
                             .try_reserve_exact(self.pair_count - self.hashes.len())
                             .map_err(|_| YieldingResumeFailure::Allocation)?;
@@ -674,9 +674,7 @@ impl YieldingBifContinuation for Next {
                                 context.return_root(self.entries)?;
                                 return Ok(YieldingBifStep::Complete { reductions: 0 });
                             }
-                            self.phase = if self.ordered {
-                                Phase::NextKey
-                            } else if self.large {
+                            self.phase = if self.ordered || self.large {
                                 Phase::Collect
                             } else {
                                 Phase::Convert
@@ -690,9 +688,7 @@ impl YieldingBifContinuation for Next {
                                 context.return_root(self.entries)?;
                                 return Ok(YieldingBifStep::Complete { reductions: 0 });
                             }
-                            self.phase = if self.ordered {
-                                Phase::NextKey
-                            } else if self.large {
+                            self.phase = if self.ordered || self.large {
                                 Phase::Collect
                             } else {
                                 Phase::Convert
@@ -722,7 +718,11 @@ impl YieldingBifContinuation for Next {
                         self.key = Some(context.retain_tuple_element(self.item.unwrap(), 0)?);
                     }
                     let key = self.key.unwrap();
-                    let hash = context.root_hash(key)?;
+                    let hash = if self.ordered {
+                        0
+                    } else {
+                        context.root_hash(key)?
+                    };
                     if self.rows.len() >= self.pair_count {
                         return Err(YieldingResumeFailure::BackendInvariant);
                     }
@@ -731,7 +731,9 @@ impl YieldingBifContinuation for Next {
                         key: self.key.take().unwrap(),
                         hash,
                     });
-                    self.hashes.push(hash);
+                    if !self.ordered {
+                        self.hashes.push(hash);
+                    }
                 }
                 Phase::Sort => {
                     if self.heap_build > 0 {
@@ -740,12 +742,14 @@ impl YieldingBifContinuation for Next {
                     } else if self.heap_end > 1 {
                         self.heap_end -= 1;
                         self.rows.swap(0, self.heap_end);
-                        if !self.physical {
+                        if !self.physical && !self.ordered {
                             self.hashes.swap(0, self.heap_end);
                         }
                         self.sift = 0;
                     } else {
-                        if self.physical {
+                        if self.ordered {
+                            self.phase = Phase::NextKey;
+                        } else if self.physical {
                             self.phase = Phase::UnionAdmit;
                         } else {
                             self.path_scan = Some(dreamvm_term::SelectedMapIterationPath::new(
@@ -761,8 +765,8 @@ impl YieldingBifContinuation for Next {
                 }
                 Phase::SiftChild => {
                     // Heap construction and extraction move only source-free
-                    // IDs. Comparisons and swaps consume private slice work,
-                    // not public reductions for OTP's stored HAMT traversal.
+                    // IDs. Comparisons and swaps consume private slice work;
+                    // the logical invocation retains its traversal invoice.
                     while steps < step_limit {
                         let Some(left) = self.sift.checked_mul(2).and_then(|n| n.checked_add(1))
                         else {
@@ -786,7 +790,7 @@ impl YieldingBifContinuation for Next {
                         steps += 1;
                         if order == core::cmp::Ordering::Less {
                             self.rows.swap(self.sift, self.child);
-                            if !self.physical {
+                            if !self.physical && !self.ordered {
                                 self.hashes.swap(self.sift, self.child);
                             }
                             self.sift = self.child;
@@ -928,32 +932,28 @@ impl YieldingBifContinuation for Next {
                             YieldingListCell::Improper => return self.badarg(context),
                         }
                     }
-                    if self.scan.is_none() {
-                        self.scan = Some(context.retain_root(self.entries)?);
-                    }
+                    self.emit = 0;
+                    self.emit_end = self.rows.len();
                     self.phase = Phase::Scan;
                 }
                 Phase::Scan => {
-                    if self.item.is_none() {
-                        match context.pop_list_root(self.scan.unwrap())? {
-                            YieldingListCell::Cons { head } => self.item = Some(head),
-                            YieldingListCell::Nil => return self.badarg(context),
-                            YieldingListCell::Improper => {
-                                return Err(YieldingResumeFailure::BackendInvariant);
-                            }
+                    if self.emit == self.emit_end {
+                        return self.badarg(context);
+                    }
+                    let midpoint = self.emit + (self.emit_end - self.emit) / 2;
+                    let row = self.rows[midpoint];
+                    // The shared row sort establishes exact total key order,
+                    // including Flat snapshots with atom-registry root order.
+                    match context.roots_total_cmp(self.wanted.unwrap(), row.key)? {
+                        core::cmp::Ordering::Less => self.emit_end = midpoint,
+                        core::cmp::Ordering::Greater => self.emit = midpoint + 1,
+                        core::cmp::Ordering::Equal => {
+                            // Build releases its current pair. Retain separate
+                            // slab seats so repeated/custom keys can reuse rows.
+                            self.item = Some(context.retain_root(row.item)?);
+                            self.key = Some(context.retain_root(row.key)?);
+                            self.phase = Phase::Build;
                         }
-                    }
-                    if self.key.is_none() {
-                        self.key = Some(context.retain_tuple_element(self.item.unwrap(), 0)?);
-                    }
-                    if context.roots_equal(
-                        self.wanted.unwrap(),
-                        self.key.unwrap(),
-                        YieldingEquality::Exact,
-                    )? {
-                        self.phase = Phase::Build;
-                    } else {
-                        self.clear_pair(context)?;
                     }
                 }
                 Phase::Convert => {
@@ -1023,9 +1023,6 @@ impl YieldingBifContinuation for Next {
                     }
                     if let Some(wanted) = self.wanted.take() {
                         context.release_root(wanted)?;
-                    }
-                    if let Some(scan) = self.scan.take() {
-                        context.release_root(scan)?;
                     }
                     self.phase = if self.ordered {
                         Phase::NextKey

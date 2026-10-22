@@ -110,8 +110,13 @@ construction still has the original map seat. A refused open retains its
 untransferred seat for retry. Cancellation retires the same wrapper inventory.
 
 Ordered iterators admit only the current grant's prefix at 32 reductions per
-key, retain the untouched original key-list tail, and use the synchronous
-retained-root exact equality reader to find each admitted association.
+key and retain the untouched original key-list tail. Their existing
+association snapshot fills retained row and key seats once. The shared bounded
+row sort establishes exact total key order, including physical Flat maps whose
+root atoms use registry order. Each admitted key then uses bounded binary
+lookup with the synchronous retained-root exact total comparator. The selected
+pair receives separate slab seats before result construction releases its
+current pair, so duplicate and custom key lists retain every original row.
 Missing keys beyond that prefix remain unexamined until a later invocation.
 An improper admitted tail or a missing admitted key raises `badarg` without
 publishing a partial result or charging successful traversal work. A partial
