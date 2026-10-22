@@ -29,9 +29,9 @@ scalar_run(N, Acc) when is_integer(N), N > 0 ->
 
 %% Bytecode builds boxed Y parents before the child reaches the Small bank.
 %% The native child's Return must leave those opaque parents unpopped.
-scalar_parent(N) when is_integer(N), N > 576460752303423487 ->
-    scalar_parent(N - 1) + N;
-scalar_parent(N) -> N.
+scalar_parent(N) when N =:= 576460752303423487 -> N;
+scalar_parent(N) when is_integer(N) ->
+    scalar_parent(N - 1) + N.
 
 %% Even guard-free heads have their original unpaid entry Label before the
 %% charged Return or Call. The cold bank guard stops at that genuine Label.
