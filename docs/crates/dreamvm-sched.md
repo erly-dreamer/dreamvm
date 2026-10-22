@@ -4883,7 +4883,14 @@ controller order. The runtime keeps schedulers, timers, and I/O driving while
 stop signals and replies flow, and joins scheduler threads only after the
 managed application tree exits or the bounded drain reaches its deadline. The
 scheduler reports `NodeTerminated` when application-controller policy takes the
-node down. A direct hook and master-signal path remains only for deliberately
+node down. Boot execution retains the first node-down reason while draining
+runnable teardown and logger work before sealing VM publication. Pending
+autoload, ownership transfer, native continuations, and traps may complete
+during that drain. The existing boot liveness allowance bounds elapsed time
+from the first node-down verdict, including continuously runnable work and
+owner-action retries; an explicitly smaller slot budget also limits the drain.
+This bound does not wait for unrelated timers or idle external capabilities.
+A direct hook and master-signal path remains only for deliberately
 minimal runtimes without an application controller. The primary shutdown
 driver checks application-master liveness through the VM-wide live-pid set, so
 a master resident on a sibling cannot make an idle primary look finished. The

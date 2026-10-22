@@ -1244,6 +1244,7 @@ fn drive_until_exit(
     let mut mscheduler_wait_ms_total: u64 = 0;
     let mut retry_sleep_ms_total: u64 = 0;
     let mut observed_node_waiter = None;
+    let mut node_termination: Option<(OwnedTerm, std::time::Instant)> = None;
 
     // This drive loop may already run inside an async runtime, so it cannot use
     // the scheduler's `block_on`-based I/O park. Register an `unpark` callback
@@ -1257,10 +1258,19 @@ fn drive_until_exit(
         }));
     for _ in 0..budget {
         let result = loop {
+            // Share boot's existing liveness allowance with the terminal
+            // drain. Check every turn, including owner-action retries, so
+            // continuously runnable work cannot withhold the final error.
+            if node_termination.as_ref().is_some_and(|(_, started)| {
+                started.elapsed() >= std::time::Duration::from_millis(retry_sleep_budget_ms)
+            }) {
+                scheduler.begin_vm_shutdown();
+                return DriveOutcome::NodeDown(node_termination.take().unwrap().0);
+            }
             if let Some(hook) = progress_hook.as_deref_mut() {
                 hook(scheduler.scheduler_mut());
             }
-            let result = scheduler.run_one();
+            let result = scheduler.run_one_before_vm_close();
             if matches!(
                 result,
                 RunResult::ResidentActionWait(_)
@@ -1272,6 +1282,39 @@ fn drive_until_exit(
             }
             break result;
         };
+
+        // A node-down verdict is final, but its original logger and teardown
+        // work still needs ordinary code loading and term publication. Keep
+        // the first reason and seal only after that work drains. OTP init's
+        // terminate/3 likewise lets logger_simple_h finish before crash/2.
+        if let RunResult::NodeTerminated(reason) = &result {
+            node_termination.get_or_insert_with(|| (reason.clone(), std::time::Instant::now()));
+            continue;
+        }
+        if node_termination.is_some() && !matches!(result, RunResult::HaltRequested(_)) {
+            match result {
+                RunResult::Drained => {
+                    if scheduler.has_active_autoload()
+                        || scheduler.owner_transfer_pending()
+                        || scheduler.selected_native_continuation_pending()
+                        || scheduler.has_trap_waiting_resident()
+                    {
+                        scheduler.park_for_io_public(MSCHEDULER_POLL_INTERVAL_MS);
+                        continue;
+                    }
+                    scheduler.begin_vm_shutdown();
+                    return DriveOutcome::NodeDown(node_termination.take().unwrap().0);
+                }
+                RunResult::ProcessCapacityWait(_) => {
+                    // Capacity may never be released during terminal cleanup.
+                    // Keep the original pending admission for the next turn,
+                    // but do not await its epoch beyond the drain deadline.
+                    scheduler.park_for_io_public(MSCHEDULER_POLL_INTERVAL_MS);
+                }
+                _ => {}
+            }
+            continue;
+        }
 
         match result {
             RunResult::ProcessCapacityWait(wait) => {
@@ -1297,14 +1340,15 @@ fn drive_until_exit(
             RunResult::Exception(pid, err) if pid == *target => {
                 return DriveOutcome::Crashed(format!("{err:?}"));
             }
-            RunResult::NodeTerminated(reason) => {
-                return DriveOutcome::NodeDown(reason);
-            }
+            RunResult::NodeTerminated(_) => unreachable!("node termination is retained above"),
             RunResult::HaltRequested(code) => {
                 // A halt during the boot script is the normal exit path for
                 // `-noshell -eval 'halt().'` and `-s init stop`. Surface it
                 // as a typed outcome so callers can treat it as a clean exit
                 // rather than a boot failure.
+                if !scheduler.has_pending_init_stop() {
+                    scheduler.begin_vm_shutdown();
+                }
                 return DriveOutcome::HaltRequested(code);
             }
             RunResult::Drained => {
@@ -1409,6 +1453,10 @@ fn drive_until_exit(
                 continue;
             }
         }
+    }
+    if let Some((reason, _)) = node_termination {
+        scheduler.begin_vm_shutdown();
+        return DriveOutcome::NodeDown(reason);
     }
     DriveOutcome::BudgetExceeded
 }

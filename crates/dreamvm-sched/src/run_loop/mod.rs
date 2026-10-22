@@ -4141,6 +4141,14 @@ impl SchedulerDriveContext<'_> {
         result
     }
 
+    /// Drive resident cleanup before the owning loop seals VM publication.
+    ///
+    /// The caller owns terminal outcomes and must call `begin_vm_shutdown`
+    /// before returning a node termination or immediate halt to its owner.
+    pub(crate) fn run_one_before_vm_close(&mut self) -> RunResult {
+        self.scheduler.run_one_slot(true)
+    }
+
     /// Borrow the same scheduler for service callbacks or shutdown work.
     pub fn scheduler_mut(&mut self) -> &mut Scheduler {
         self.scheduler

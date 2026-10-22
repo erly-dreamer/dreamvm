@@ -95,6 +95,10 @@ handshakes can then progress while the remaining applications start. An EPMD
 entry alone does not mean application startup has finished. Use the node's
 readiness endpoint when a caller needs the applications to be ready too.
 
+If distribution startup fails during boot, DREAM retains the startup error
+and allows pending supervisor reports to run before closing the VM, within
+the boot shutdown bound.
+
 ## Configure keepalive ticks
 
 On an unnamed node, choose the tick time and intensity when starting
