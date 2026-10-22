@@ -108,6 +108,14 @@ charge accumulates in the same context and is consumed by the scheduler for
 the exact resumed process, including installation refusal or recipe unwind.
 Future polling carries no thread-local process cost.
 
+A successful-return receipt uses `resume::with_return_reductions` on the
+genuine operation's recipe. Its existing terminal latch controls charging,
+including unwind after a published result. Refusal preserves the actual retry
+recipe and unspent receipt in the same wrapper allocation. Cancellation drops
+that original recipe; a synthetic close and its retries cannot inherit the
+abandoned operation's Return. Zero adds no wrapper allocation. The unconditional
+completed-work adapter retains its existing failure and unwind semantics.
+
 
 `YieldingBifStart` admits a scalar or host-owned `YieldingBifSeed` and binds
 its declared source values to opaque `YieldingRootId` values. The interpreter

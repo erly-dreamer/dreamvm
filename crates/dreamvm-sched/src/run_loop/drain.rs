@@ -17159,13 +17159,6 @@ impl Scheduler {
         pid: &DreamPid,
         completion: TrapCompletion,
     ) -> SelectedTrapCompletionSettlement {
-        let tail_return = self
-            .kernel
-            .with_beam_task(pid, |task| {
-                task.interp
-                    .parked_heavy_tail_return_reductions(&self.env.bifs.process_bif_table)
-            })
-            .unwrap_or(0);
         let module_activation_wake = self
             .kernel
             .with_beam_task(pid, |task| {
@@ -17181,15 +17174,9 @@ impl Scheduler {
         let mut context = ResumeContext::new(&mut destination);
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recipe.resume(&mut context)));
-        let mut extra_reductions = context.take_reductions();
+        let extra_reductions = context.take_reductions();
         let terminal = context.into_terminal();
         let _ = destination;
-        if terminal == ResumeContextTerminal::Returned {
-            // The original call's heavy wrapper consumes its Return only
-            // after successful result publication. A refusal or raised
-            // terminal cannot acquire that successful continuation fee.
-            extra_reductions = extra_reductions.saturating_add(tail_return);
-        }
         if extra_reductions != 0 {
             let scaled = extra_reductions
                 .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)

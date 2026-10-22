@@ -25,18 +25,6 @@ impl ResidentProcessBifCall {
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
 impl ProcessImpl {
-    /// Inspect the original parked call before consuming its reply recipe.
-    /// Only a successful Returned terminal may settle this wrapper receipt.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn parked_heavy_tail_return_reductions(&self, table: &ProcessBifTable) -> u32 {
-        self.parked_direct_process_bif_trap
-            .as_ref()
-            .filter(|holder| holder.stage == ParkedResidentProcessBifTrapStage::Awaiting)
-            .filter(|holder| self.validate_direct_process_bif_call(&holder.call).is_ok())
-            .map_or(0, |holder| holder.call.heavy_tail_return_reductions(table))
-    }
-
     /// Invoke one selected process BIF directly at its lexical instruction.
     ///
     /// Arguments are borrowed from either the existing X-register prefix or

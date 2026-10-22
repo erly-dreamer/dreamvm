@@ -35,6 +35,70 @@ pub fn with_reductions(
     Box::new(ChargedRecipe { recipe, reductions })
 }
 
+struct ReturnedCharge<'charge, 'resume> {
+    context: &'charge mut ResumeContext<'resume>,
+    reductions: u32,
+}
+
+impl Drop for ReturnedCharge<'_, '_> {
+    fn drop(&mut self) {
+        if self.context.terminal == crate::ResumeContextTerminal::Returned {
+            self.context.charge_reductions(self.reductions);
+        }
+    }
+}
+
+struct ReturnedChargedRecipe {
+    recipe: Option<Box<dyn ResumeRecipe + Send>>,
+    reductions: u32,
+}
+
+impl ResumeRecipe for ReturnedChargedRecipe {
+    fn resume(
+        mut self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let recipe = self.recipe.take().expect("one original recipe per attempt");
+        let charge = ReturnedCharge {
+            context,
+            reductions: self.reductions,
+        };
+        match recipe.resume(&mut *charge.context) {
+            Ok(ResumeDisposition {
+                kind: crate::ResumeDispositionKind::Retry(recipe),
+            }) => {
+                // Keep the exact retry and the original unspent receipt in
+                // this same allocation. No failed attempt pays for Return.
+                self.recipe = Some(recipe);
+                Ok(ResumeDisposition::retry(self))
+            }
+            outcome => outcome,
+        }
+    }
+}
+
+/// Carry an original operation's normal-return receipt through its recipe.
+///
+/// Only a committed return pays this receipt, including an unwind after
+/// publication. Resource refusal retains the actual retry recipe and unspent
+/// receipt; a raise or cancellation adds no normal-return charge. Attach this
+/// adapter to the genuine operation, before a synthetic close can replace it.
+/// Zero returns the original box without another allocation.
+#[inline]
+#[must_use]
+pub fn with_return_reductions(
+    recipe: Box<dyn ResumeRecipe + Send>,
+    reductions: u32,
+) -> Box<dyn ResumeRecipe + Send> {
+    if reductions == 0 {
+        return recipe;
+    }
+    Box::new(ReturnedChargedRecipe {
+        recipe: Some(recipe),
+        reductions,
+    })
+}
+
 struct DestinationBuildRecipe<Build>(Build);
 
 impl<Build> ResumeRecipe for DestinationBuildRecipe<Build>
@@ -483,5 +547,180 @@ mod tests {
         assert_eq!(context.take_reductions(), u32::MAX);
         assert_eq!(context.take_reductions(), 0);
         assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
+    }
+
+    struct RetryingReturn {
+        attempts: Arc<AtomicUsize>,
+        _source: DropWitness,
+    }
+
+    impl ResumeRecipe for RetryingReturn {
+        fn resume(
+            self: Box<Self>,
+            context: &mut ResumeContext<'_>,
+        ) -> Result<ResumeDisposition, ResumeFailure> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            context.return_term_or_retry(self, |builder, roots| {
+                assert!(roots.is_empty());
+                let value = builder.nil()?;
+                builder.select_result(value)
+            })
+        }
+    }
+
+    struct RetryingClosed;
+
+    impl ResumeRecipe for RetryingClosed {
+        fn resume(
+            self: Box<Self>,
+            context: &mut ResumeContext<'_>,
+        ) -> Result<ResumeDisposition, ResumeFailure> {
+            context.return_term_or_retry(self, |builder, roots| {
+                assert!(roots.is_empty());
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let closed = builder.atom(erly_symbols::Atom::known("closed"))?;
+                let value = builder.tuple(&[error, closed])?;
+                builder.select_result(value)
+            })
+        }
+    }
+
+    #[test]
+    fn return_receipt_retries_original_recipe_without_spending_or_reallocating() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut recipe = with_return_reductions(
+            Box::new(RetryingReturn {
+                attempts: Arc::clone(&attempts),
+                _source: DropWitness(Arc::clone(&drops)),
+            }),
+            23,
+        );
+        let allocation = (&*recipe as *const dyn ResumeRecipe) as *const ();
+        let mut destination = Destination {
+            reject: true,
+            ..Destination::default()
+        };
+        for _ in 0..2 {
+            let mut context = ResumeContext::new(&mut destination);
+            let retry = recipe.resume(&mut context).unwrap();
+            assert!(retry.retrying());
+            assert_eq!(context.take_reductions(), 0);
+            assert_eq!(context.into_terminal(), ResumeContextTerminal::Unattempted);
+            recipe = retry.into_retry().unwrap();
+            assert_eq!(
+                (&*recipe as *const dyn ResumeRecipe) as *const (),
+                allocation
+            );
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+        }
+        destination.reject = false;
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(recipe.resume(&mut context).unwrap().returned());
+        assert_eq!(context.take_reductions(), 23);
+        assert_eq!(context.take_reductions(), 0);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cancelled_original_receipt_cannot_transfer_to_synthetic_close_retry() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let original = with_return_reductions(
+            Box::new(RetryingReturn {
+                attempts: Arc::clone(&attempts),
+                _source: DropWitness(Arc::clone(&drops)),
+            }),
+            23,
+        );
+        let mut destination = Destination {
+            reject: true,
+            ..Destination::default()
+        };
+        let mut context = ResumeContext::new(&mut destination);
+        let original_retry = original.resume(&mut context).unwrap().into_retry().unwrap();
+        assert_eq!(context.take_reductions(), 0);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Unattempted);
+        drop(original_retry);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        let mut context = ResumeContext::new(&mut destination);
+        let synthetic_retry = Box::new(RetryingClosed)
+            .resume(&mut context)
+            .unwrap()
+            .into_retry()
+            .unwrap();
+        assert_eq!(context.take_reductions(), 0);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Unattempted);
+        destination.reject = false;
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(synthetic_retry.resume(&mut context).unwrap().returned());
+        assert_eq!(context.take_reductions(), 0);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    struct PanicAfterReturn;
+
+    impl ResumeRecipe for PanicAfterReturn {
+        fn resume(
+            self: Box<Self>,
+            context: &mut ResumeContext<'_>,
+        ) -> Result<ResumeDisposition, ResumeFailure> {
+            let _returned = context.return_owned_term(OwnedTerm::portable_nil())?;
+            panic!("after publication")
+        }
+    }
+
+    #[test]
+    fn return_receipt_uses_committed_latch_during_unwind_and_excludes_raise() {
+        let mut destination = Destination::default();
+        let mut context = ResumeContext::new(&mut destination);
+        let raised = with_return_reductions(raise_owned(exception()), 23);
+        assert!(raised.resume(&mut context).unwrap().raised());
+        assert_eq!(context.take_reductions(), 0);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Raised);
+        let mut context = ResumeContext::new(&mut destination);
+        let failed = with_return_reductions(return_build(|_| panic!("before publication")), 23);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                failed.resume(&mut context)
+            }))
+            .is_err()
+        );
+        assert_eq!(context.take_reductions(), 0);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
+        let mut context = ResumeContext::new(&mut destination);
+        let returned = with_return_reductions(Box::new(PanicAfterReturn), 23);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                returned.resume(&mut context)
+            }))
+            .is_err()
+        );
+        assert_eq!(context.take_reductions(), 23);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+    }
+
+    #[test]
+    fn return_receipt_zero_preserves_box_and_combines_with_completed_work() {
+        let recipe = return_owned(OwnedTerm::portable_nil());
+        let allocation = (&*recipe as *const dyn ResumeRecipe) as *const ();
+        let recipe = with_return_reductions(recipe, 0);
+        assert_eq!(
+            (&*recipe as *const dyn ResumeRecipe) as *const (),
+            allocation
+        );
+        let mut destination = Destination::default();
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(
+            with_return_reductions(with_reductions(recipe, u32::MAX), 23)
+                .resume(&mut context)
+                .unwrap()
+                .returned()
+        );
+        assert_eq!(context.take_reductions(), u32::MAX);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
     }
 }

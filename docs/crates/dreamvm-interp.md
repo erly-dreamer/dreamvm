@@ -45,10 +45,12 @@ emits the next actual send attempt. Accepted writes are never replayed.
 A canonical heavy BIF invoked by an authored external tail call retains its
 wrapper Return receipt separately from body work. Its original process-call
 metadata qualifies that debit after successful result publication. Running
-self introspection and successful parked completion use that qualification.
-Non-tail and inline calls, synthetic native entries and
-custom providers acquire no wrapper debit. A pending tail-return flag alone
-carries control flow and cannot bill an already paid native Return again.
+self introspection uses the original call; asynchronous admission attaches the
+receipt only to its genuine future's recipe. Refusal retains that recipe's
+unspent receipt, and a synthetic close cannot inherit it after cancellation.
+Non-tail and inline calls, synthetic native entries and custom providers
+acquire no wrapper debit. A pending tail-return flag alone carries control
+flow and cannot bill an already paid native Return again.
 
 Fixed BIF opcodes resolved through a process-provider alias retain the original
 inline call owner during scheduler settlement. Exact replay validation precedes

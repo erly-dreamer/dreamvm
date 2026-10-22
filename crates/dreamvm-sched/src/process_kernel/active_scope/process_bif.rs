@@ -2311,6 +2311,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
             ResidentStatelessBifInvocation::Trap(future) => {
+                let tail_return = call.heavy_tail_return_reductions(process_table);
+                let future: dreamvm_process::TrapFuture = if tail_return == 0 {
+                    future
+                } else {
+                    // Only the genuine future owns the original wrapper
+                    // Return. A later InterruptedTrapClosed recipe does not.
+                    Box::pin(async move {
+                        let dreamvm_error::TrapCompletion::Resume(recipe) = future.await;
+                        dreamvm_error::TrapCompletion::Resume(
+                            dreamvm_error::resume::with_return_reductions(recipe, tail_return),
+                        )
+                    })
+                };
                 Ok(RunningSelectedProcessBifSettlement::Trap {
                     call,
                     future,

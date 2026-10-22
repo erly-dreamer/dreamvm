@@ -10283,7 +10283,7 @@ fn debugger_inspection_apply_bif_prebody() {
 }
 
 #[test]
-fn heavy_tail_return_receipt_requires_original_call_and_unsettled_reply() {
+fn heavy_tail_return_receipt_requires_authored_heavy_call() {
     let table = ProcessBifTable::new();
     let index = table
         .lookup("erlang", "process_info", 1)
@@ -10318,23 +10318,11 @@ fn heavy_tail_return_receipt_requires_original_call_and_unsettled_reply() {
         assert_eq!(call.heavy_tail_return_reductions(&table), 0);
     }
     call.site = ResidentStatelessBifSite::CallExtOnly;
-    process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
-        call,
-        stage: ParkedResidentProcessBifTrapStage::Awaiting,
-        fallback: None,
-    });
-    assert_eq!(process.parked_heavy_tail_return_reductions(&table), 1);
-    process
-        .parked_direct_process_bif_trap
-        .as_mut()
-        .unwrap()
-        .stage = ParkedResidentProcessBifTrapStage::Returned;
-    assert_eq!(process.parked_heavy_tail_return_reductions(&table), 0);
-    process.parked_direct_process_bif_trap = None;
-    // A paid native Return can arm the same control-only flag. It cannot
-    // supply an absent original process-BIF call or acquire another debit.
-    process.direct_tail_return_pending = true;
-    assert_eq!(process.parked_heavy_tail_return_reductions(&table), 0);
+    call.bif = table
+        .lookup("erlang", "is_process_alive", 1)
+        .and_then(|index| table.selected_index(index))
+        .unwrap();
+    assert_eq!(call.heavy_tail_return_reductions(&table), 0);
 }
 
 #[test]
