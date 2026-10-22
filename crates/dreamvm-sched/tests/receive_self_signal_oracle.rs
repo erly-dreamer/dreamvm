@@ -40,6 +40,6 @@ fn self_exit_flush_preserves_original_receive_candidate() {
     let result = harness.run_scheduled_etf("receive_self_signal_driver", "run", &[]);
     assert_eq!(
         dreamvm_etf::owned_to_etf(result.expect_ok()).unwrap(),
-        erly_etf::Term::Atom("ok".into())
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok"))
     );
 }
