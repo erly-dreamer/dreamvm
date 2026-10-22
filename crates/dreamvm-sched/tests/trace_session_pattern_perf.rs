@@ -154,8 +154,8 @@ fn background_wildcard_session_does_not_slow_untraced_calls() {
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table).expect("scheduler");
 
-    for name in ["otp/erlang"] {
-        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+    {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
             .expect("parse dependency");
         let m = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
             .expect("lower dependency");

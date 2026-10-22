@@ -9506,9 +9506,10 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
-        for name in ["otp/erlang"] {
-            let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
-                .expect("parse pinned purge wrapper");
+        {
+            let repr =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+                    .expect("parse pinned purge wrapper");
             let module =
                 dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
                     .expect("lower pinned purge wrapper");
@@ -9688,9 +9689,10 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
-        for name in ["otp/erlang"] {
-            let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
-                .expect("parse pinned purge wrapper");
+        {
+            let repr =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+                    .expect("parse pinned purge wrapper");
             let module =
                 dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
                     .expect("lower pinned purge wrapper");
@@ -9855,9 +9857,10 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
-        for name in ["otp/erlang"] {
-            let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
-                .expect("parse pinned purge wrapper");
+        {
+            let repr =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+                    .expect("parse pinned purge wrapper");
             let module =
                 dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
                     .expect("lower pinned purge wrapper");
@@ -10061,8 +10064,8 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
-        for name in ["otp/erlang"] {
-            let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+        {
+            let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
                 .expect("parse pinned tracing wrapper");
             let module =
                 dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())

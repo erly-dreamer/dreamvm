@@ -88,9 +88,10 @@ fn run_checked_probe_with_fault(
     if module_name == "eep76_priority_msg_test"
         || matches!(entry, "self_heap_gc" | "self_offheap_gc")
     {
-        for dependency in ["otp/erlang"] {
-            let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(dependency))
-                .unwrap();
+        {
+            let repr =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+                    .unwrap();
             let lowered = lower(&repr, table.as_ref()).unwrap();
             scheduler
                 .activate_portable_module(Arc::new(lowered))

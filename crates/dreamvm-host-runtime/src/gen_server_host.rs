@@ -344,11 +344,31 @@ mod bridge_accounting_tests {
     fn withdrawn_generation_joins_kill_before_its_hook_with_a_live_mailbox() {
         use futures_util::FutureExt;
 
-        let (mut table, pid, effects, _host_op_rx) = resident_effects_fixture();
+        struct GenerationOwner;
+
+        impl RustProcess for GenerationOwner {
+            fn handle_message_owned(&mut self, _message: dreamvm_term::OwnedTerm) {}
+        }
+
+        let mut kernel = dreamvm_sched::ProcessKernel::new();
+        let pid = kernel
+            .admit_root_rust_host(
+                GenerationOwner,
+                dreamvm_sched::RootRustHostConfig::new(
+                    dreamvm_process::SpawnOpts::default(),
+                    "gen_server",
+                ),
+            )
+            .expect("admit the generation owner");
+        let effects = dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+            kernel.host_op_sender(),
+            pid.clone(),
+        )
+        .expect("bind the admitted generation");
         let (mut bridge, inbound) = SupervisedGenServer::new();
-        // Withdraw through the existing owner so table teardown retains its
-        // complete claim discipline. The bridge has not published its hook.
-        table.remove_process_halted(&pid);
+        // Retire the generation through its kernel owner while the lifecycle
+        // hook under test remains pending on the independent inbound bridge.
+        kernel.terminate_process(&pid, dreamvm_process::ExitReason::Kill);
         assert!(!effects.has_live_generation());
         assert!(inbound.mailbox.ensure_live().is_ok());
         assert!(

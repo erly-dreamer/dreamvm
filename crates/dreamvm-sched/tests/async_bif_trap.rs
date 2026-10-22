@@ -95,8 +95,8 @@ fn activate_otp_wrappers(scheduler: &mut Scheduler) {
     for ebin in otp.ebin_dirs().expect("pinned OTP library paths") {
         scheduler.code_path_mut().add_pathz(ebin);
     }
-    for fixture in ["otp/erlang"] {
-        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+    {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
             .expect("parse pinned OTP wrappers");
         let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
             .expect("lower pinned OTP wrappers");

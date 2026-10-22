@@ -68,12 +68,10 @@ fn single_finalization_preserves_two_tagged_clock_monitors() {
         None,
         clock,
     );
-    for wrapper in ["otp/erlang"] {
-        install(
-            &mut scheduler,
-            dreamvm_test_fixtures::fixture_bytes(wrapper),
-        );
-    }
+    install(
+        &mut scheduler,
+        dreamvm_test_fixtures::fixture_bytes("otp/erlang"),
+    );
     let module = install(&mut scheduler, bytes);
     let run = scheduler.atom_table().intern("run").expect("run atom");
     let entry = scheduler

@@ -55,8 +55,8 @@ fn selected_bifs() -> BifTable {
 }
 
 fn activate_cpc_wrappers(scheduler: &mut Scheduler) {
-    for name in ["otp/erlang"] {
-        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+    {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
             .expect("parse committed CPC wrapper");
         let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
             .expect("lower CPC wrapper with selected process providers");

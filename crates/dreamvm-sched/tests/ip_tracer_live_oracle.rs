@@ -75,8 +75,8 @@ fn send_trace_streams_to_ip_tracer_client() {
         Scheduler::new(AtomTable::default(), bif_table).expect("qualified test VM clock");
     // port_connect/2 is an OTP wrapper over the private internal NIF. Run
     // those real modules rather than relying on a deleted public duplicate.
-    for name in ["otp/erlang"] {
-        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+    {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
             .expect("parse pinned Port lifecycle dependency");
         let dependency = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
             .expect("lower pinned Port lifecycle dependency");
