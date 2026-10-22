@@ -1137,6 +1137,20 @@ impl GetMapElementsSettlementRequest {
     }
 }
 
+/// One finite map-query drive under the current term lender.
+#[doc(hidden)]
+#[must_use = "map progress must settle or retain its original stop"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the original move-only action must escape without allocating"
+)]
+pub enum GetMapElementsSettlementProgress {
+    /// One original action needs publication or canonical service.
+    Action(GetMapElementsSettlementAction),
+    /// Uncharged stage transitions reach the bounded drive limit.
+    BoundReached,
+}
+
 /// One bounded semantic action for the current GetMapElements pair.
 #[doc(hidden)]
 #[must_use = "a GetMapElements semantic action must settle or retire"]
@@ -1499,6 +1513,35 @@ impl ProcessImpl {
             return Err(GetMapElementsSettlementFailure::StaleRequest);
         }
         Ok(())
+    }
+
+    /// Consume successful private stages within the current open slot.
+    /// Already-produced opcode progress is consumed exactly once. Allocation
+    /// refusal and exhausted reduction budgets retain their original stop.
+    ///
+    /// # Errors
+    /// Returns the original driver's allocation or qualification refusal.
+    #[doc(hidden)]
+    pub fn drive_get_map_elements_settlement(
+        &mut self,
+        request: &mut GetMapElementsSettlementRequest,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<GetMapElementsSettlementProgress, GetMapElementsSettlementFailure> {
+        let mut prepared = request.take_prepared_opcode_progress();
+        for _ in 0..128 {
+            let action = match prepared.take() {
+                Some(progress) => progress?,
+                None => self.start_or_resume_get_map_elements_settlement(request, terms, lease)?,
+            };
+            match action {
+                GetMapElementsSettlementAction::Service {
+                    allocation_retry: false,
+                } if self.fcalls > 0 => {}
+                action => return Ok(GetMapElementsSettlementProgress::Action(action)),
+            }
+        }
+        Ok(GetMapElementsSettlementProgress::BoundReached)
     }
 
     /// Drive one bounded rooted membership read for GetMapElements.

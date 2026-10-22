@@ -3085,6 +3085,12 @@ retain the original per-pair IP, opcode debit and failure schedule. A moving
 selection stays in its original inventoried holder. Service, semantic child
 admission and refusal hand off their already-produced source-free progress with
 the original request, so scheduler settlement does not repeat work or debit.
+Scheduler settlement consumes successful nonallocation service stages in the
+same open slot, within the original private work budget and a finite transition
+bound. Allocation refusal and exhausted work budgets preserve their service
+boundary. Reaching the transition bound retains the opcode for re-entry in the
+same slot. An absent lazy lexical workspace admits inline queries only when no
+retained lexical identity exists; existing workspace barriers remain closed.
 Other map-query BIFs retain their existing owning settlement.
 
 GetMapElements validates every key and destination when the original batch is admitted. On each instruction re-entry it validates the current key and destination, then validates that prepared destination again immediately before publication. A stale current coordinate returns the existing typed refusal with the holder, cursor, instruction position, and already-published prefix intact. Future coordinates are checked when their pair becomes current. Other map-query BIFs continue to validate their full destination set at settlement.

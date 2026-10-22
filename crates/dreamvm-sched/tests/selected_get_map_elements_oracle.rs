@@ -9286,7 +9286,7 @@ fn selected_early_service_finish_folds_base_reductions_once() {
     let mut scenario = Scenario::new(FIXTURE);
     let key = wide_integer_map(4_096);
     let map = EtfTerm::Map(vec![(key.clone(), etf_atom("first"))]);
-    let entry = scenario.spawn("flat_gc_replace", vec![map, key]);
+    let entry = scenario.spawn("early_service_gc_replace", vec![map, key]);
     let metrics = scenario.scheduler.vm_registries().runtime_metrics.clone();
     let before = metrics.reductions_total();
 

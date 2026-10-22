@@ -22,6 +22,7 @@
     map_update_effective_operands_fixed_work/1,
     flat_promote/3,
     flat_gc_replace/2,
+    early_service_gc_replace/2,
     gc_overlay/2,
     gc_requester/1,
     hd_result/1,
@@ -216,6 +217,10 @@ flat_promote(Map, FirstKey, EqualKey) ->
 %% A resident Flat map containing a compound Hybrid key forces bounded exact
 %% membership and ordering work. The selected scheduler oracle interrupts that
 %% work with major collections before the update may settle.
+early_service_gc_replace(Map, EqualKey) ->
+    Ready = id(Map),
+    flat_gc_replace(Ready, EqualKey).
+
 flat_gc_replace(Map, EqualKey) ->
     Updated = id(Map#{EqualKey => second}),
     #{EqualKey := Value} = Updated,

@@ -56,7 +56,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         .cur_module
                         .activated_module()
                         .belongs_to_vm(ctx.services.identity_domain())
-                    && ctx.lexical_semantics.as_ref().is_some_and(|semantic| {
+                    && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
                         semantic.workspace.is_clear()
                             && !semantic.workspace.has_instruction_barrier()
                     })
