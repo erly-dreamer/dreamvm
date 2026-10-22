@@ -177,19 +177,17 @@ fn check_partition_and_appends(
     lease.restore_origin().unwrap();
     let successful = partition.1.checked_sub(*previous_appends).unwrap();
     let populations = if operation == "ordered" {
-        // The loaded maps:iterator/2 first traverses maps:keys/1, then each
-        // ordered map_next batch opens an original-map association snapshot.
-        // Count those actual full snapshots with the existing receiver probe.
-        // Flat keys enumeration is itself one counted full snapshot; the
-        // large HAMT keys run is a separate population without such a snapshot.
-        let snapshots = yielding_slice_tests::take_receiver_map_snapshot_count(pid);
+        // The loaded maps:iterator/2 traverses keys once and map_next selects
+        // each requested value through the original rooted map. Count both
+        // producer paths on this receiver, not a rebuilt equivalent map.
+        let (snapshots, selections) = yielding_slice_tests::take_receiver_map_snapshot_count(pid);
         let keys_run = usize::from(size > 32 && partition.0.is_some());
-        assert!(
-            snapshots > 0,
-            "ordered iteration snapshots its original map"
+        assert_eq!(
+            selections, size,
+            "each ordered key selects its source value"
         );
-        // This bounds appends per input population, not the number or cost of
-        // ordered batches. Their production algorithm is unchanged here.
+        // Flat keys enumeration is one counted full snapshot. Large HAMT
+        // keys enumerate a separate physical population instead.
         snapshots.checked_add(keys_run).unwrap()
     } else if operation == "merge" || (operation == "keys_values" && size > 32) {
         2

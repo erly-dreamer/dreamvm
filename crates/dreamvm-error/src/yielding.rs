@@ -355,6 +355,17 @@ pub enum YieldingSemanticPurpose {
     TotalOrder,
     /// Canonical DREAM exact-key hash of the retained left operand.
     ExactHash,
+    /// Exact map value selected by the retained map and key roots.
+    MapValue,
+}
+
+/// Progress of one exact map value read into a retained destination root.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapValueStep {
+    Pending,
+    Missing,
+    Found,
 }
 
 /// Completed result of one yielding semantic pair operation.
@@ -1281,6 +1292,18 @@ pub trait YieldingResumeDestination {
         order: YieldingMapSnapshotOrder,
     ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
         let _ = (map, direction, role, order);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Select one value from the retained map by the exact retained key.
+    /// A pending or missing selection leaves `target` unchanged.
+    fn select_map_value(
+        &mut self,
+        map: YieldingRootId,
+        key: YieldingRootId,
+        target: YieldingRootId,
+    ) -> Result<YieldingMapValueStep, YieldingResumeFailure> {
+        let _ = (map, key, target);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -2455,6 +2478,20 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.destination
             .open_map_snapshot(map, direction, role, order)
+    }
+
+    /// Select one exact map value without changing the original key root.
+    ///
+    /// # Errors
+    /// Returns a destination refusal without publishing into `target`.
+    pub fn select_map_value(
+        &mut self,
+        map: YieldingRootId,
+        key: YieldingRootId,
+        target: YieldingRootId,
+    ) -> Result<YieldingMapValueStep, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.select_map_value(map, key, target)
     }
 
     /// Select one physical terminal of the retained map's base/overlay union.

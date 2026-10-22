@@ -345,5 +345,21 @@ ordered_prefix_validation() ->
                                      catch error:badarg -> ok
                                      end
                              end, [Mixed, maps:merge(Map, Mixed)]),
+                           %% A custom key can be equal to the stored head
+                           %% while retaining a distinct live BEAM identity.
+                           %% OTP's map_next returns the requested key.
+                           Stored = {identity_key, lists:seq(1, 5)},
+                           Requested = {identity_key, lists:seq(1, 5)},
+                           true = Stored =:= Requested,
+                           false = erts_debug:same(Stored, Requested),
+                           IdentityFlat = #{Stored => chosen_value},
+                           lists:foreach(
+                             fun(TargetMap) ->
+                                     {[{Selected, chosen_value}], none} =
+                                         receipt_iterator_batch(
+                                           erts_internal:map_next(
+                                             [Requested], TargetMap, iterator), []),
+                                     true = erts_debug:same(Requested, Selected)
+                             end, [IdentityFlat, maps:merge(Map, IdentityFlat)]),
                            true
                    end).

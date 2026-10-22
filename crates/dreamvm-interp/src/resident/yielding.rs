@@ -2739,6 +2739,7 @@ impl ProcessImpl {
         let right_word = wrapper.roots.word(right)?;
 
         match purpose {
+            dreamvm_error::YieldingSemanticPurpose::MapValue => Ok(None),
             dreamvm_error::YieldingSemanticPurpose::TotalOrder
             | dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
                 let order = scope
@@ -2958,7 +2959,12 @@ impl ProcessImpl {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_error::YieldingResumeFailure,
     > {
-        if purpose == dreamvm_error::YieldingSemanticPurpose::ExactHash || work_budget == 0 {
+        if matches!(
+            purpose,
+            dreamvm_error::YieldingSemanticPurpose::ExactHash
+                | dreamvm_error::YieldingSemanticPurpose::MapValue
+        ) || work_budget == 0
+        {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
         let module = self
@@ -3000,6 +3006,9 @@ impl ProcessImpl {
             }
             dreamvm_error::YieldingSemanticPurpose::TotalOrder => {
                 PreparedLexicalSemanticPurpose::TotalOrder
+            }
+            dreamvm_error::YieldingSemanticPurpose::MapValue => {
+                unreachable!("map value selection uses its rooted query")
             }
             dreamvm_error::YieldingSemanticPurpose::ExactHash => {
                 unreachable!("hash remains on its rooted operation path")
@@ -3075,6 +3084,125 @@ impl ProcessImpl {
             &capability,
             allow_root_reservation,
         )
+    }
+
+    /// Advance the existing yielding pair as one exact map point query.
+    #[doc(hidden)]
+    pub fn start_or_resume_resident_yielding_map_value(
+        &mut self,
+        loan: &mut dreamvm_term::RegionSetSemanticPairLoan<'_>,
+        lease: &SchedulerTermLease,
+        map: dreamvm_error::YieldingRootId,
+        key: dreamvm_error::YieldingRootId,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankStep,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        self.start_or_resume_resident_yielding_semantic_pair_with_root_bank_loan(
+            loan,
+            lease,
+            map,
+            key,
+            dreamvm_error::YieldingSemanticPurpose::MapValue,
+            work_budget,
+            |_| true,
+        )
+    }
+
+    /// Qualify the destination before a point-query install can move roots.
+    #[doc(hidden)]
+    pub fn validate_resident_yielding_map_value_target(
+        &self,
+        map: dreamvm_error::YieldingRootId,
+        key: dreamvm_error::YieldingRootId,
+        target: dreamvm_error::YieldingRootId,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let wrapper = self.yielding_bif.as_ref().ok_or(Failure::InvalidRoot)?;
+        if wrapper.continuation.is_some() || target == map || target == key {
+            return Err(Failure::InvalidRoot);
+        }
+        wrapper.roots.validate(map)?;
+        wrapper.roots.validate(key)?;
+        wrapper.roots.validate(target)?;
+        Ok(())
+    }
+
+    /// Complete a found point query under its original map/key roots.
+    #[doc(hidden)]
+    pub fn take_resident_yielding_map_value_selection(
+        &mut self,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &SchedulerTermLease,
+        map: dreamvm_error::YieldingRootId,
+        key: dreamvm_error::YieldingRootId,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        use dreamvm_error::{YieldingResumeFailure as Failure, YieldingSemanticPurpose};
+        let module = self
+            .dispatch_module
+            .as_ref()
+            .map(ExecutionModuleOwner::activated_module)
+            .or(self.module.as_deref())
+            .ok_or(Failure::Projection)?;
+        let capability = module.lexical_semantic_capability();
+        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        if wrapper.continuation.is_some()
+            || wrapper.semantic_pair.identity != Some((map, key, YieldingSemanticPurpose::MapValue))
+            || wrapper.semantic_pair.semantic_root_admission.is_some()
+        {
+            return Err(Failure::InvalidRoot);
+        }
+        let map_word = wrapper.roots.word(map)?;
+        let key_word = wrapper.roots.word(key)?;
+        let base = [map_word, key_word];
+        let selection = terms.finish_map_update_get_map_elements_selection(
+            lease,
+            wrapper.roots.wrapper_generation().get(),
+            &mut wrapper.semantic_pair.semantics,
+            PreparedMapUpdateResidentRootSet::new(&base, &wrapper.semantic_pair.semantic_roots),
+            &capability,
+            PreparedLexicalSemanticOperandRef::Resident(map_word),
+            Some(0),
+            None,
+        );
+        if selection.is_err() {
+            wrapper.semantic_pair.clear();
+        }
+        selection.map_err(|_| Failure::Projection)
+    }
+
+    /// Publish one installed value after the point query has retired.
+    #[doc(hidden)]
+    pub fn publish_resident_yielding_map_value(
+        &mut self,
+        map: dreamvm_error::YieldingRootId,
+        key: dreamvm_error::YieldingRootId,
+        target: dreamvm_error::YieldingRootId,
+        values: dreamvm_gc::ProcessBuiltTermCohort,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        if wrapper.continuation.is_some()
+            || wrapper.semantic_pair.identity.is_some()
+            || target == map
+            || target == key
+            || values.len() != 1
+        {
+            return Err(Failure::InvalidRoot);
+        }
+        wrapper.roots.validate(map)?;
+        wrapper.roots.validate(key)?;
+        let slot = wrapper.roots.word_mut(target)?;
+        values
+            .into_values()
+            .next()
+            .ok_or(Failure::BackendInvariant)?
+            .publish_into(slot);
+        Ok(())
     }
 
     /// Reserve one yielding semantic-pair descendant-root placeholder.

@@ -59,7 +59,7 @@ sorting; singleton terminals use their stored routing hash without rehashing.
 Physical Flat maps retain representation-order snapshots and the existing
 hash-route/exact-collision reconstruction, including valid large Flat maps.
 Small enumeration retains exact-key snapshots. Ordered/custom-key iteration
-uses representation snapshots followed by exact sorting of retained rows.
+uses the existing resident exact-key point transaction for each admitted key.
 The owning `map_snapshot` consumer uses real committed BEAM builders and
 traversals. Its separate original-root source-kind and collection laws qualify
 physical representation without adding a map owner, cache or production
@@ -112,12 +112,11 @@ untransferred seat for retry. Cancellation retires the same wrapper inventory.
 
 Ordered iterators admit only the current grant's prefix at 32 reductions per
 key and retain the untouched original key-list tail. Their existing
-association snapshot fills retained row and key seats once. The shared bounded
-row sort establishes exact total key order, including physical Flat maps whose
-root atoms use registry order. Each admitted key then uses bounded binary
-lookup with the synchronous retained-root exact total comparator. The selected
-pair receives separate slab seats before result construction releases its
-current pair, so duplicate and custom key lists retain every original row.
+semantic-pair workspace selects each admitted key directly from the original
+map through the resident point transaction. The selected value installs under
+the complete root inventory, while the original requested key supplies the
+result tuple. Duplicate and custom key lists therefore preserve each input
+key's identity without retaining or sorting the map's associations.
 Missing keys beyond that prefix remain unexamined until a later invocation.
 An improper admitted tail or a missing admitted key raises `badarg` without
 publishing a partial result or charging successful traversal work. A partial
@@ -125,8 +124,8 @@ ordered result consumes the original logical grant; a final result clamps
 its admitted-key debit to that grant. List mode
 prepends the associations to the supplied list tail. All intermediate lists,
 keys, values, and output tuples stay in the existing yielding root slab;
-snapshot advancement and result construction retain their current atomic
-retry contracts.
+point selection and result construction retain their current atomic retry
+contracts.
 
 Small-map integer paths follow OTP's validation and whole-map result. Large
 map paths decode packed child indices against the same map's canonical

@@ -3068,6 +3068,163 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         )
     }
 
+    fn select_map_value(
+        &mut self,
+        map: dreamvm_error::YieldingRootId,
+        key: dreamvm_error::YieldingRootId,
+        target: dreamvm_error::YieldingRootId,
+    ) -> Result<dreamvm_error::YieldingMapValueStep, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::{YieldingMapValueStep as Step, YieldingResumeFailure as Failure};
+        use dreamvm_term::PreparedMapUpdateCandidateSemanticProgress as Progress;
+
+        self.task
+            .interp
+            .validate_resident_yielding_map_value_target(map, key, target)?;
+
+        let progress = {
+            let lease = self.resident.context.state.term_domain_lease();
+            self.heap_scope.with_yielding_semantic_pair_loan(|loan| {
+                self.task
+                    .interp
+                    .start_or_resume_resident_yielding_map_value(loan, lease, map, key, 64)
+            })
+        };
+        let progress = match progress {
+            Ok(progress) => progress,
+            Err(Failure::Allocation) => return Ok(Step::Pending),
+            Err(failure) => return Err(failure),
+        };
+        let mut reserve = |reservation| match self
+            .task
+            .interp
+            .reserve_resident_yielding_semantic_pair(reservation)
+        {
+            Ok(()) | Err(Failure::Allocation) => Ok(Step::Pending),
+            Err(failure) => Err(failure),
+        };
+        match progress.progress {
+            Progress::Pending { .. } => return Ok(Step::Pending),
+            Progress::NeedPairCapacity { .. } => {
+                return reserve(dreamvm_interp::YieldingSemanticPairReservation::Pair);
+            }
+            Progress::NeedHashCapacity { .. } => {
+                return reserve(dreamvm_interp::YieldingSemanticPairReservation::Hash);
+            }
+            Progress::NeedBindingCapacity { .. } => {
+                return reserve(dreamvm_interp::YieldingSemanticPairReservation::Binding);
+            }
+            Progress::NeedResidentIdentityCapacity { .. } => {
+                return reserve(dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity);
+            }
+            Progress::NeedHybridScheduleCapacity { .. } => {
+                return reserve(dreamvm_interp::YieldingSemanticPairReservation::Schedule);
+            }
+            Progress::RetireDuplicateResidentRoot {
+                duplicate_role,
+                canonical_role,
+                ..
+            } => {
+                self.task
+                    .interp
+                    .retire_resident_yielding_semantic_pair_duplicate_root(
+                        duplicate_role,
+                        canonical_role,
+                    )?;
+                return Ok(Step::Pending);
+            }
+            Progress::ReadyMembership { selected: None, .. }
+            | Progress::ReadyRoutedMembership { found: false, .. } => {
+                self.task.interp.finish_resident_yielding_semantic_pair()?;
+                return Ok(Step::Missing);
+            }
+            Progress::ReadyMembership {
+                selected: Some(_), ..
+            }
+            | Progress::ReadyRoutedMembership { found: true, .. } => {}
+            Progress::NeedResidentSemanticRoot { .. }
+            | Progress::NeedResidentSemanticRootPair { .. }
+            | Progress::Ready { .. }
+            | Progress::ReadyHash { .. }
+            | Progress::ReadyOrder { .. } => return Err(Failure::BackendInvariant),
+        }
+
+        let selection = {
+            let terms = dreamvm_process::ProcessTermContext::new(self.heap_scope);
+            self.task
+                .interp
+                .take_resident_yielding_map_value_selection(
+                    &terms,
+                    self.resident.context.state.term_domain_lease(),
+                    map,
+                    key,
+                )?
+        };
+        // The selection owns its qualified value. Retire the semantic pair
+        // before a moving install can refresh unrelated live workspaces.
+        self.task.interp.finish_resident_yielding_semantic_pair()?;
+        let authority = self
+            .task
+            .interp
+            .current_dispatch_literal_semantic_authority()
+            .ok_or(Failure::Projection)?;
+        let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(
+            self.resident.process(),
+            &self.task.interp,
+            x_extent,
+            y_extent,
+            self.task.parked_apply_task(),
+        );
+        let atom_table = self.resident.context.state.arc_atom_table();
+        let installed = authority
+            .consume(|capability| {
+                self.resident.with_running_root_inventory(
+                    self.task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let result = self.heap_scope.install_get_map_elements_selection(
+                            term_lease,
+                            selection,
+                            &capability,
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        drop(retained_zero_roots);
+                        result
+                    },
+                )
+            })
+            .map_err(|_| Failure::RootInventory)?;
+        let installed = match installed {
+            Ok(installed) => installed,
+            Err(
+                dreamvm_gc::ProcessRegionPersistentMapPairFailure::RootScratchAllocationFailure,
+            )
+            | Err(dreamvm_gc::ProcessRegionPersistentMapPairFailure::Install(
+                dreamvm_term::RegionSetPersistentMapPairFailure {
+                    rejection: dreamvm_term::RegionSetPersistentMapPairRejection::Allocation,
+                    retirement_incident: false,
+                },
+            )) => return Ok(Step::Pending),
+            Err(_) => return Err(Failure::RootInventory),
+        };
+        self.task
+            .interp
+            .publish_resident_yielding_map_value(map, key, target, installed)?;
+        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+        yielding_slice_tests::observe_map_value_selection(self);
+        Ok(Step::Found)
+    }
+
     fn select_map_iteration_run(
         &mut self,
         map: dreamvm_error::YieldingRootId,

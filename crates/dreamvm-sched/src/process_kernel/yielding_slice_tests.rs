@@ -28,6 +28,7 @@ struct Probe {
     root_refuse_route_once: bool,
     root_semantic_calls: usize,
     root_snapshots: usize,
+    root_map_value_selections: usize,
     root_ordered_snapshots: usize,
     root_refuse_order_once: bool,
     subtract: Option<SubtractProbe>,
@@ -127,16 +128,30 @@ pub(super) fn begin_receiver_map_snapshot_count(pid: &DreamPid) {
         assert!(probe.root_order_pid.is_none());
         probe.root_order_pid = Some(pid.clone());
         probe.root_snapshots = 0;
+        probe.root_map_value_selections = 0;
     });
 }
 
 #[cfg(feature = "test-observability")]
-pub(super) fn take_receiver_map_snapshot_count(pid: &DreamPid) -> usize {
+pub(super) fn take_receiver_map_snapshot_count(pid: &DreamPid) -> (usize, usize) {
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
         assert_eq!(probe.root_order_pid.take().as_ref(), Some(pid));
-        core::mem::take(&mut probe.root_snapshots)
+        (
+            core::mem::take(&mut probe.root_snapshots),
+            core::mem::take(&mut probe.root_map_value_selections),
+        )
     })
+}
+
+#[cfg(feature = "test-observability")]
+pub(super) fn observe_map_value_selection(destination: &RunningYieldingResumeDestination<'_, '_>) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.root_map_value_selections += 1;
+        }
+    });
 }
 
 pub(super) fn observe_printer_snapshot(

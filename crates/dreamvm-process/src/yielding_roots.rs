@@ -820,6 +820,9 @@ impl ResidentYieldingSemanticPair {
             dreamvm_error::YieldingSemanticPurpose::TotalOrder => {
                 PreparedLexicalSemanticPurpose::TotalOrder
             }
+            dreamvm_error::YieldingSemanticPurpose::MapValue => {
+                PreparedLexicalSemanticPurpose::GetMapElements
+            }
             dreamvm_error::YieldingSemanticPurpose::ExactHash => {
                 unreachable!("hash remains on its rooted operation path")
             }
