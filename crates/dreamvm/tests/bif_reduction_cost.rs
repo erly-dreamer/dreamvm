@@ -582,8 +582,14 @@ fn erlang_subtraction_phase_receipts_and_suffix_identity_match_pinned_otp() {
         .collect::<Vec<_>>();
     let expected = erly_etf::decode_with_prefix(&etf).expect("decode OTP subtraction oracle ETF");
     let expected_fields = tuple(&expected);
-    assert!(bool_atom(&expected_fields[1]), "OTP reuses the small-RHS suffix");
-    assert!(bool_atom(&expected_fields[2]), "OTP reuses the set-sweep suffix");
+    assert!(
+        bool_atom(&expected_fields[1]),
+        "OTP reuses the small-RHS suffix"
+    );
+    assert!(
+        bool_atom(&expected_fields[2]),
+        "OTP reuses the set-sweep suffix"
+    );
 
     let mut vm = build_vm();
     let actual = run(&mut vm, "erlang_subtract_oracle");

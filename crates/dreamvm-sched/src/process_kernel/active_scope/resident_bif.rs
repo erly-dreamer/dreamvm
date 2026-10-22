@@ -34,7 +34,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } else if subtract_root_tests::targets_subtract(&destination) {
                 subtract_root_tests::resume_observing_roots(continuation.as_mut(), &mut destination)
             } else if yielding_slice_tests::targets_erlang_subtract(&destination) {
-                yielding_slice_tests::resume_erlang_subtract(continuation.as_mut(), &mut destination)
+                yielding_slice_tests::resume_erlang_subtract(
+                    continuation.as_mut(),
+                    &mut destination,
+                )
             } else if yielding_slice_tests::targets_map_from_list(&destination) {
                 yielding_slice_tests::resume_reporting_no_work(
                     continuation.as_mut(),
@@ -107,8 +110,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         );
         match (step, terminal) {
             (
-                Ok(dreamvm_error::YieldingBifStep::Yielded { reductions }
-                    | dreamvm_error::YieldingBifStep::BudgetExhausted { reductions }),
+                Ok(
+                    dreamvm_error::YieldingBifStep::Yielded { reductions }
+                    | dreamvm_error::YieldingBifStep::BudgetExhausted { reductions },
+                ),
                 dreamvm_error::YieldingResumeTerminal::Active,
             ) => {
                 task.interp.charge_resident_yielding_reductions(reductions);
