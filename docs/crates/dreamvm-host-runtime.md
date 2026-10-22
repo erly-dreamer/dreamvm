@@ -35,6 +35,11 @@ a BEAM receive preserves the original `killed` monitor and call reasons,
 suppresses that continuation, and retires its capture before VM shutdown.
 The actual application restarts its service and fences the logger proxy to
 prove that no proc_lib crash event names the killed process.
+Plain and hibernating service drives join the original inbound lifecycle
+publication after effect closure when their exact directory generation is
+withdrawn. A disconnected lane with a still-live generation retains its
+ordinary shutdown fallback. Sticky cancellation retires state without a
+terminate callback; an orderly terminal uses its exact queued reason.
 
 Serialized typed and raw service actions can retain an owned local fun in
 state, invoke it after a distinct module reload and suspend beneath a linked

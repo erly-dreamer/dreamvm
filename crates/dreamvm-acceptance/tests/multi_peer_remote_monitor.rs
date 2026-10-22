@@ -192,15 +192,7 @@ impl MonitorNode {
             .expect("listen and register");
         let observations = Arc::new(Mutex::new(Vec::new()));
         let mut scheduler = scheduler;
-        // demonitor(..., [flush]) enters the actual OTP bytecode helper.
-        let repr =
-            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erts_internal"))
-                .expect("committed erts_internal wrapper");
-        let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
-            .expect("lower erts_internal wrapper");
-        scheduler
-            .activate_portable_module(Arc::new(module))
-            .expect("activate exact flush helper owner");
+        // Scheduler construction installs the canonical pinned flush helper.
         let observer = scheduler
             .admit_root_rust_host(
                 Observer(Arc::clone(&observations)),

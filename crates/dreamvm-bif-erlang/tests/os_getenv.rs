@@ -76,7 +76,7 @@ fn call_os(
     for path in otp.ebin_dirs().expect("actual OTP code paths") {
         scheduler.code_path_mut().add_pathz(path);
     }
-    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+    for name in ["otp/erlang", "otp/lists"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse actual command dependency");
         let portable =

@@ -82,7 +82,7 @@ fn run_dream_two_home() -> EtfTerm {
     for scheduler in &mut schedulers {
         // Demonitor's optional flush receive is the genuine preloaded body,
         // including the sibling cancellation path exercised by this fixture.
-        for name in ["otp/erlang", "otp/erts_internal"] {
+        for name in ["otp/erlang"] {
             let repr =
                 dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
             let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();

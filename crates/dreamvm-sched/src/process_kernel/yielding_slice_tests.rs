@@ -22,6 +22,7 @@ struct Probe {
     root_order_pid: Option<DreamPid>,
     root_order_calls: usize,
     root_hash_calls: usize,
+    root_map_next_hash_calls: usize,
     root_route_calls: usize,
     root_equality_calls: usize,
     root_refuse_hash_once: bool,
@@ -85,6 +86,24 @@ pub(super) fn observe_iterator_hash(
         let mut probe = probe.borrow_mut();
         if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
             probe.root_hash_calls += 1;
+            if destination
+                .task
+                .interp
+                .resident_yielding_bif_origin()
+                .and_then(|(bif, _)| {
+                    destination
+                        .task
+                        .interp
+                        .bif_table
+                        .as_deref()?
+                        .entry_view(bif)
+                })
+                .is_some_and(|entry| {
+                    entry.module == "erts_internal" && entry.function == "map_next"
+                })
+            {
+                probe.root_map_next_hash_calls += 1;
+            }
             if core::mem::take(&mut probe.root_refuse_hash_once) {
                 return Err(YieldingResumeFailure::Allocation);
             }
@@ -582,6 +601,16 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                         break dreamvm_etf::owned_to_etf(value).unwrap();
                     }
                     crate::RunResult::Exception(pid, failure) => {
+                        if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                            &failure
+                        {
+                            panic!(
+                                "fixture {pid:?} raised {:?}: {:?}, stack {:?}",
+                                exception.class(),
+                                dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                                dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                            );
+                        }
                         panic!("fixture {pid:?}: {failure:?}")
                     }
                     crate::RunResult::Drained => scheduler.park_for_io_public(1),
@@ -642,12 +671,7 @@ fn check_printer_root_order(refuse_order_once: bool) {
             bifs.extend_process_bif_resolver();
             let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
             let mut fixture = None;
-            for name in [
-                "otp/erlang",
-                "otp/erts_internal",
-                "otp/lists",
-                "term_printer_private_work",
-            ] {
+            for name in ["otp/erlang", "otp/lists", "term_printer_private_work"] {
                 let parsed =
                     dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
                 let lowered =
@@ -1045,7 +1069,15 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                         assert!(!probe.root_refuse_map_value_inventory_once);
                     } else if routed {
                         assert!(probe.root_route_calls > 0);
-                        assert_eq!(probe.root_hash_calls, 0, "stored routes need no key rehash");
+                        assert_eq!(
+                            probe.root_map_next_hash_calls, 0,
+                            "stored map_next routes need no key rehash"
+                        );
+                        if !refuse_order_once {
+                            // keys/values and ordered iterator keys retain the
+                            // full-enumeration snapshot hash consumer.
+                            assert!(probe.root_hash_calls > 0);
+                        }
                         assert!(!probe.root_refuse_route_once);
                     } else {
                         assert!(probe.root_hash_calls > 0);

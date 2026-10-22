@@ -1186,6 +1186,7 @@ impl ProcessImpl {
                     .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
             }
             ResidentStatelessBifSite::CallExtOnly
+            | ResidentStatelessBifSite::TailApply
             | ResidentStatelessBifSite::NifStartBifIntercept => {
                 if !call.tail || call.continuation_ip.is_some() {
                     return Err(ResidentStatelessBifFailure::StaleRequest);

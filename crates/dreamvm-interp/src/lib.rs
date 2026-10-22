@@ -9068,6 +9068,19 @@ impl DispatchSite {
         }
     }
 
+    /// Preserve the original tail instruction through BIF suspension.
+    /// OTP-29.0.5 jit/x86/ops.tab lowers tail apply to i_apply*_only;
+    /// instr_fun.cpp jumps to the export without executing Return.
+    fn resident_bif_site(self) -> ResidentStatelessBifSite {
+        if !self.is_tail() {
+            ResidentStatelessBifSite::CallExt
+        } else if self.is_direct() {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::TailApply
+        }
+    }
+
     fn is_direct(self) -> bool {
         matches!(self, DispatchSite::CallExt | DispatchSite::CallExtOnly)
     }
@@ -18242,11 +18255,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         arity,
                         DispatchOutcome::ProcessBif,
                     );
-                    let selected_site = if is_tail {
-                        ResidentStatelessBifSite::CallExtOnly
-                    } else {
-                        ResidentStatelessBifSite::CallExt
-                    };
+                    let selected_site = site.resident_bif_site();
                     let fallback = self.call_prebody_stop_due().then(|| ProcessBifMfaFallback {
                         module: AtomIndex::pack(module.clone(), 0, 0),
                         function: AtomIndex::pack(function.clone(), 0, 0),
@@ -19415,6 +19424,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                             Ok(DispatchStep::Continue)
                         }
                         ResidentStatelessBifSite::CallExtOnly
+                        | ResidentStatelessBifSite::TailApply
                         | ResidentStatelessBifSite::NifStartBifIntercept => {
                             debug_assert!(holder.tail);
                             if let ResidentBifTarget::Stateless(bif) = holder.target {
@@ -19460,6 +19470,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 ResidentStatelessBifTerminal::Trap(future) => match holder.site {
                     ResidentStatelessBifSite::CallExt
                     | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::TailApply
                     | ResidentStatelessBifSite::NifStartBifIntercept => {
                         self.bif_trap_step(future, holder.tail)
                     }
@@ -19658,11 +19669,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             dest_arity,
             DispatchOutcome::Bif,
         );
-        let selected_site = if is_tail {
-            ResidentStatelessBifSite::CallExtOnly
-        } else {
-            ResidentStatelessBifSite::CallExt
-        };
+        let selected_site = site.resident_bif_site();
         if arg_count == 3
             && module_name == "counters"
             && func_name == "add"

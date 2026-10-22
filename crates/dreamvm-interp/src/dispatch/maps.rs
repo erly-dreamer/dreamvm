@@ -192,7 +192,10 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             return Ok(None);
         };
         self.process.write_process_word(destination, word)?;
-        if site == ResidentStatelessBifSite::CallExtOnly {
+        if matches!(
+            site,
+            ResidentStatelessBifSite::CallExtOnly | ResidentStatelessBifSite::TailApply
+        ) {
             self.tail_return_step().map(Some)
         } else {
             self.process.ip += 1;
@@ -442,7 +445,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             _ => return Err(ResidentStatelessBifFailure::Dispatch.into()),
         };
         let bif_tail = match site {
-            ResidentStatelessBifSite::CallExtOnly => true,
+            ResidentStatelessBifSite::CallExtOnly | ResidentStatelessBifSite::TailApply => true,
             ResidentStatelessBifSite::CallExt
             | ResidentStatelessBifSite::Bif
             | ResidentStatelessBifSite::GcBif => false,
@@ -800,7 +803,9 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             }
-            ResidentStatelessBifSite::CallExtOnly => self.tail_return_step(),
+            ResidentStatelessBifSite::CallExtOnly | ResidentStatelessBifSite::TailApply => {
+                self.tail_return_step()
+            }
             ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
@@ -859,15 +864,20 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         pairs: &[(Operand, Register)],
     ) -> Result<(), InterpError> {
         // A fitting read needs no retained operation holder or destination
-        // heap build. Every key is decided before any destination is written,
-        // so a refusal leaves the registers exactly as the engine expects.
+        // heap build. Read before writing to preserve the original map across
+        // destination aliases and leave an undecided query untouched. A known
+        // miss still publishes its matched prefix before taking the fail edge.
         if !pairs.is_empty() && pairs.len() <= 32 && self.inline_map_query_admitted() {
             let mut answers = [self.process.nil_word; 32];
+            let mut matched = 0;
             let mut decided = true;
             let mut missing = false;
             for (ordinal, (key, _)) in pairs.iter().enumerate() {
                 match self.inline_map_query(source, key)? {
-                    Some(ResidentInlineMapQuery::Present(Some(word))) => answers[ordinal] = word,
+                    Some(ResidentInlineMapQuery::Present(Some(word))) => {
+                        answers[ordinal] = word;
+                        matched += 1;
+                    }
                     Some(ResidentInlineMapQuery::Absent) => {
                         missing = true;
                         break;
@@ -879,15 +889,16 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 }
             }
             if decided && (!missing || fail != Label::NO_FAIL) {
-                if missing {
-                    self.process.ip = resolve_label(&self.cur_module, fail)?;
+                let next_ip = if missing {
+                    resolve_label(&self.cur_module, fail)?
                 } else {
-                    for (ordinal, (_, destination)) in pairs.iter().enumerate() {
-                        self.process
-                            .write_process_word(*destination, answers[ordinal])?;
-                    }
-                    self.process.ip += 1;
+                    self.process.ip + 1
+                };
+                for (ordinal, (_, destination)) in pairs[..matched].iter().enumerate() {
+                    self.process
+                        .write_process_word(*destination, answers[ordinal])?;
                 }
+                self.process.ip = next_ip;
                 return Ok(());
             }
         }

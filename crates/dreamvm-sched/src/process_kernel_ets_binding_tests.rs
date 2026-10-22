@@ -21,7 +21,6 @@ fn scheduler() -> crate::Scheduler {
     let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
     for name in [
         "otp/erlang",
-        "otp/erts_internal",
         "otp/lists",
         "otp/ets",
         "ets_binding_scope_probe",

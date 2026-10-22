@@ -1312,7 +1312,9 @@ persistent_unread_bare_target(P) -> true=garbage_collect(),P!{ready,self()},
  P!{report,self(),A,B,{erts_debug:same(A,B),erts_debug:same(element(2,A),element(2,B))}},
  receive stop->{A,B} after 5000->error(stop) end.
 persistent_unread_bare_info(T)->{garbage_collection_info,I}=process_info(T,garbage_collection_info),I.
-persistent_unread_bare_wait(T,M,D)->I=persistent_unread_bare_info(T),{memory,N}=process_info(T,memory),case N>=M of true->I;false->true=erlang:monotonic_time(millisecond)<D,erlang:yield(),persistent_unread_bare_wait(T,M,D)end.
+%% Observe async-copy memory readiness before sampling the returned GC info.
+%% Otherwise copying between the two requests can leave that snapshot stale.
+persistent_unread_bare_wait(T,M,D)->{memory,N}=process_info(T,memory),I=persistent_unread_bare_info(T),case N>=M of true->I;false->true=erlang:monotonic_time(millisecond)<D,erlang:yield(),persistent_unread_bare_wait(T,M,D)end.
 persistent_unread_bare_events(T,R,A,D)->receive {trace,T,X,_}->persistent_unread_bare_events(T,R,[X|A],D);{trace_delivered,T,R}->lists:reverse(A) after 5000->error(trace)end.
 
 %% Nested BinRef occurrences retain payload bytes but get distinct carriers.

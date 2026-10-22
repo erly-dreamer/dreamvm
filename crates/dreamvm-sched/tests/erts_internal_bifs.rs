@@ -57,7 +57,7 @@ fn drive_caller(dir: &Path, caller: &str, debugger_enabled: bool) -> Term {
     bifs.extend_process_bif_resolver();
     let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     sched.vm_registries().set_debugger_enabled(debugger_enabled);
-    for name in ["otp/erlang", "otp/erts_internal"] {
+    for name in ["otp/erlang"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse actual purge dependency");
         let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())

@@ -67,7 +67,7 @@ fn run_fixture() -> EtfTerm {
     let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     // Public trace/3 delegates through the pinned internal wrapper. Load its
     // real dependency so validation reaches the native boundary.
-    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+    for name in ["otp/erlang", "otp/lists"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse actual trace readback dependency");
         let dependency = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())

@@ -59,8 +59,6 @@
 //! manual bisection.
 #![cfg(acceptance)]
 
-use std::time::Duration;
-
 mod harness;
 
 use dreamvm_acceptance::ws::scrape_lv_tokens_from_html;

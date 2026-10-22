@@ -452,6 +452,13 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .env("LANG", "C.UTF-8")
         .output()
         .expect("spawn modern socket operations driver");
+    assert!(
+        out.status.success(),
+        "{} modern socket driver failed: stdout:{} stderr:{}",
+        bin.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|line| {
@@ -548,8 +555,8 @@ fn dream_rejects_unencodable_sifflags_where_otp_crashes() {
     );
 }
 
-/// The multihoming and native-options driver.
-const MULTIHOMING_AND_NATIVE_OPS_DRIVER: &str = r#"#!/usr/bin/env escript
+/// Independent TCP and native-options behavior.
+const NATIVE_OPS_DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
     {ok, S} = socket:open(inet, stream, tcp),
@@ -588,6 +595,17 @@ main(_) ->
     p("peeloff_closed", fun() -> socket:peeloff(S, 0) end),
     p("socknames_closed", fun() -> socket:socknames(S, 0) end),
     p("peernames_closed", fun() -> socket:peernames(S, 0) end),
+    halt(0).
+
+p(Tag, F) ->
+    R = try F() catch Cl:E -> {caught, Cl, E} end,
+    io:format("~s|~0p~n", [Tag, R]).
+"#;
+
+/// SCTP-only multihoming behavior.
+const MULTIHOMING_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
     {ok, SCTP} = socket:open(inet, seqpacket, sctp),
     p("bind_sctp_add", fun() -> socket:bind(SCTP, [#{family => inet, addr => loopback, port => 0}], add) end),
     p("socknames_sctp", fun() ->
@@ -611,28 +629,50 @@ p(Tag, F) ->
     io:format("~s|~0p~n", [Tag, R]).
 "#;
 
-const MULTIHOMING_AND_NATIVE_PROBE_LINES: usize = 43;
+const NATIVE_OPS_PROBE_LINES: usize = 34;
+const MULTIHOMING_PROBE_LINES: usize = 9;
+
+/// TCP and native-option behavior runs even on hosts without SCTP.
+#[test]
+fn dream_socket_modern_native_ops_match_otp() {
+    let otp_root =
+        otp_root().expect("native socket differentials require the pinned canonical OTP");
+    let script = executable_tempfile("socket-native-ops", ".escript", NATIVE_OPS_DRIVER);
+    let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    assert_eq!(
+        otp_lines.len(),
+        NATIVE_OPS_PROBE_LINES,
+        "OTP native-options driver must emit every row: {}",
+        otp_lines.join("\n")
+    );
+    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM native socket options diverged from the pinned OTP"
+    );
+}
 
 /// Modern `socket` multihoming entry points (`bind/3`, `peeloff/2`, `socknames/2`,
-/// `peernames/2`) and native options (`setopt_native/3`, `getopt_native/3`) produce
+/// `peernames/2`) produce
 /// byte-identical results on DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).
 #[test]
-fn dream_socket_modern_multihoming_and_native_ops_match_otp() {
-    let Some(otp_root) = otp_root() else {
+fn dream_socket_modern_sctp_multihoming_matches_otp() {
+    let otp_root = otp_root().expect("SCTP differentials require the pinned canonical OTP");
+    if !support::sctp_host_supported(
+        &otp_root,
+        support::SctpOracleApi::Modern,
+        "dream_socket_modern_sctp_multihoming_matches_otp",
+    ) {
         return;
-    };
-    let script = executable_tempfile(
-        "socket-multihoming-native-ops",
-        ".escript",
-        MULTIHOMING_AND_NATIVE_OPS_DRIVER,
-    );
+    }
+    let script = executable_tempfile("socket-sctp-multihoming", ".escript", MULTIHOMING_DRIVER);
 
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert_eq!(
         otp_lines.len(),
-        MULTIHOMING_AND_NATIVE_PROBE_LINES,
-        "sanity: OTP 29.0.5 multihoming/native-ops driver emitted {} lines (want \
-         {MULTIHOMING_AND_NATIVE_PROBE_LINES}); output:\n{}",
+        MULTIHOMING_PROBE_LINES,
+        "sanity: OTP 29.0.5 SCTP multihoming driver emitted {} lines (want \
+         {MULTIHOMING_PROBE_LINES}); output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
@@ -640,7 +680,7 @@ fn dream_socket_modern_multihoming_and_native_ops_match_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM's modern socket multihoming and native ops diverged from OTP 29.0.5"
+        "DREAM's modern socket SCTP multihoming diverged from OTP 29.0.5"
     );
 }
 
@@ -735,9 +775,14 @@ const SCTP_OPTIONS_PROBE_LINES: usize = 63;
 /// results on DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).
 #[test]
 fn dream_socket_modern_sctp_options_match_otp() {
-    let Some(otp_root) = otp_root() else {
+    let otp_root = otp_root().expect("SCTP differentials require the pinned canonical OTP");
+    if !support::sctp_host_supported(
+        &otp_root,
+        support::SctpOracleApi::Modern,
+        "dream_socket_modern_sctp_options_match_otp",
+    ) {
         return;
-    };
+    }
     let script = executable_tempfile("socket-sctp-options", ".escript", SCTP_OPTIONS_DRIVER);
 
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);

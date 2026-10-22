@@ -9506,7 +9506,7 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
-        for name in ["otp/erlang", "otp/erts_internal"] {
+        for name in ["otp/erlang"] {
             let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
                 .expect("parse pinned purge wrapper");
             let module =
@@ -9688,7 +9688,7 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
-        for name in ["otp/erlang", "otp/erts_internal"] {
+        for name in ["otp/erlang"] {
             let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
                 .expect("parse pinned purge wrapper");
             let module =
@@ -9855,7 +9855,7 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
-        for name in ["otp/erlang", "otp/erts_internal"] {
+        for name in ["otp/erlang"] {
             let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
                 .expect("parse pinned purge wrapper");
             let module =
@@ -10061,7 +10061,7 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
-        for name in ["otp/erlang", "otp/erts_internal"] {
+        for name in ["otp/erlang"] {
             let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
                 .expect("parse pinned tracing wrapper");
             let module =

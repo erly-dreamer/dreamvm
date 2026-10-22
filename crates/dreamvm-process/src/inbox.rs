@@ -3902,6 +3902,17 @@ impl Inbox {
             .count()
     }
 
+    /// Inspect only controls inside the owner's already captured fetch.
+    pub(crate) fn private_signal_iter(&self) -> impl Iterator<Item = &Signal> {
+        self.entries
+            .iter()
+            .take(self.receive_private_end)
+            .filter_map(|entry| match entry {
+                InboxEntry::Signal(signal) => Some(signal.as_ref()),
+                InboxEntry::Message { .. } => None,
+            })
+    }
+
     /// Iterate signals in original arrival order. Read-only; does not consume.
     pub fn signal_iter(&self) -> impl Iterator<Item = &Signal> {
         let entries = self.entries.iter();

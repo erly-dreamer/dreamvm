@@ -2076,6 +2076,7 @@ impl ProcessKernel {
                 .flatten(),
             Some(crate::resident_store::RequiredInboxPrefix::Draining {
                 reason: crate::resident_store::RequiredInboxPrefixReason::SelfSignals
+                    | crate::resident_store::RequiredInboxPrefixReason::SelfSignalSnapshot
                     | crate::resident_store::RequiredInboxPrefixReason::PrivateSignals
                     | crate::resident_store::RequiredInboxPrefixReason::ControlSignals,
                 ..
@@ -2678,16 +2679,6 @@ impl ProcessKernel {
                 ) && !self
                     .with_resident(pid, |process| process.inbox.has_inner_deferred_message())
                     .unwrap_or(false))
-                    || (matches!(
-                        state,
-                        Some(crate::resident_store::RequiredInboxPrefix::Draining {
-                            reason:
-                                crate::resident_store::RequiredInboxPrefixReason::PrivateSignals,
-                            ..
-                        })
-                    ) && self
-                        .with_resident(pid, |process| process.inbox.has_private_receive_candidate())
-                        .unwrap_or(false))
                 {
                     break;
                 }
@@ -3992,8 +3983,8 @@ impl ProcessKernel {
             }
         }
         // OTP handle_incoming publishes the message prelude on handler
-        // return. A normalization-only fetch and a self inspection never
-        // promote middle controls or the messages still ordered behind them.
+        // return. A normalization-only fetch and data-only self inspection
+        // leave middle controls and their ordered suffix unpromoted.
         #[cfg(feature = "beam")]
         if matches!(
             self.residents
@@ -4002,6 +3993,7 @@ impl ProcessKernel {
                 .flatten(),
             Some(crate::resident_store::RequiredInboxPrefix::Draining {
                 reason: crate::resident_store::RequiredInboxPrefixReason::PrivateSignals
+                    | crate::resident_store::RequiredInboxPrefixReason::SelfSignalSnapshot
                     | crate::resident_store::RequiredInboxPrefixReason::SelfSignals
                     | crate::resident_store::RequiredInboxPrefixReason::ControlSignals,
                 ..

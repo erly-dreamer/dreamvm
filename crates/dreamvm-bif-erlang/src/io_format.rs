@@ -137,11 +137,11 @@ impl HostSinkContinuation {
         if self.offset < length {
             return Ok(YieldingBifStep::Yielded { reductions });
         }
-        let bytes = std::mem::take(&mut self.bytes);
-        let device = self.device;
-        let future = Box::pin(async move {
-            let completed = tokio::task::spawn_blocking(move || {
-                let cooked = crate::prim_tty::cook_stdout_nl(&bytes);
+        let source = (self.device, std::mem::take(&mut self.bytes));
+        let future = match dreamvm_resources::native_trap::trap_blocking_resume_future_with_source(
+            source,
+            |(device, bytes), _cancel| {
+                let cooked = crate::prim_tty::cook_stdout_nl(bytes);
                 match device {
                     HostSinkDevice::Stdout => {
                         let _ = std::io::stdout().write_all(&cooked);
@@ -150,11 +150,19 @@ impl HostSinkContinuation {
                         let _ = std::io::stderr().write_all(&cooked);
                     }
                 }
-            })
-            .await
-            .is_ok();
-            dreamvm_error::TrapCompletion::Resume(Box::new(HostSinkResumeRecipe { completed }))
-        });
+            },
+            |reply, _source| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+                Box::new(HostSinkResumeRecipe {
+                    completed: reply.is_some(),
+                })
+            },
+        ) {
+            Ok(future) => future,
+            Err((_error, (_device, bytes))) => {
+                self.bytes = bytes;
+                return Ok(YieldingBifStep::Yielded { reductions });
+            }
+        };
         Ok(YieldingBifStep::Trap { future, reductions })
     }
 }

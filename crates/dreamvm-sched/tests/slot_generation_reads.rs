@@ -33,7 +33,6 @@ fn custody_counts(module_name: &str, rounds: i32) -> (u64, u64) {
     let mut entry_module = None;
     for name in [
         "otp/erlang",
-        "otp/erts_internal",
         "otp/gen_server",
         "otp/gen",
         "otp/proc_lib",

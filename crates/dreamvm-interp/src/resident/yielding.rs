@@ -849,6 +849,7 @@ impl ProcessImpl {
                 origin.site,
                 ResidentStatelessBifSite::CallExt
                     | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::TailApply
                     | ResidentStatelessBifSite::NifStartBifIntercept
             )
             || !self
@@ -4692,6 +4693,7 @@ impl ProcessImpl {
             ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => return None,
             ResidentStatelessBifSite::CallExt
             | ResidentStatelessBifSite::CallExtOnly
+            | ResidentStatelessBifSite::TailApply
             | ResidentStatelessBifSite::NifStartBifIntercept => {}
         }
         let entry = self

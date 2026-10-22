@@ -104,7 +104,6 @@ fn actual_final_slot_retains_charged_incomplete_steps_until_full_result() {
     let mut module = None;
     for bytes in [
         include_bytes!("../../../dreamvm-test-fixtures/fixtures/otp/erlang.beam").as_slice(),
-        include_bytes!("../../../dreamvm-test-fixtures/fixtures/otp/erts_internal.beam").as_slice(),
         include_bytes!("../../../dreamvm-test-fixtures/fixtures/otp/lists.beam").as_slice(),
         include_bytes!("../../../dreamvm-test-fixtures/fixtures/otp/ets.beam").as_slice(),
         include_bytes!("../../../dreamvm-test-fixtures/fixtures/ets_slot_rank_perf.beam")

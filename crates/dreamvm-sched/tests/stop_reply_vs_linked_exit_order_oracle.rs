@@ -49,7 +49,7 @@ fn stop_reply_vs_linked_exit_order_matches_otp() {
     bifs.extend_process_bif_resolver();
     let mut sched =
         Scheduler::new(AtomTable::default(), bifs.clone()).expect("qualified test VM clock");
-    for name in ["otp/erlang", "otp/erts_internal"] {
+    for name in ["otp/erlang"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse pinned process wrapper");
         let module = lower(&repr, &bifs).expect("lower pinned process wrapper");

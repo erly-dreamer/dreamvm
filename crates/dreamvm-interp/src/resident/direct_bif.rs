@@ -125,6 +125,7 @@ impl ProcessImpl {
                     call.site,
                     ResidentStatelessBifSite::CallExt
                         | ResidentStatelessBifSite::CallExtOnly
+                        | ResidentStatelessBifSite::TailApply
                         | ResidentStatelessBifSite::Bif
                         | ResidentStatelessBifSite::GcBif
                 ) {
@@ -300,6 +301,7 @@ impl ProcessImpl {
                 call.site,
                 ResidentStatelessBifSite::CallExt
                     | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::TailApply
                     | ResidentStatelessBifSite::Bif
                     | ResidentStatelessBifSite::GcBif
                     | ResidentStatelessBifSite::NifStartBifIntercept
@@ -885,6 +887,7 @@ impl ProcessImpl {
                 call.site,
                 ResidentStatelessBifSite::CallExt
                     | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::TailApply
                     | ResidentStatelessBifSite::NifStartBifIntercept
             )
             || self.direct_tail_return_pending
@@ -1069,6 +1072,7 @@ impl ProcessImpl {
                 call.site,
                 ResidentStatelessBifSite::CallExt
                     | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::TailApply
                     | ResidentStatelessBifSite::NifStartBifIntercept
             )
             || self.direct_tail_return_pending
@@ -1186,6 +1190,7 @@ impl ProcessImpl {
                 call.site,
                 ResidentStatelessBifSite::CallExt
                     | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::TailApply
                     | ResidentStatelessBifSite::NifStartBifIntercept
             )
             || self.direct_tail_return_pending
@@ -1402,6 +1407,7 @@ impl ProcessImpl {
                 Err(ResidentStatelessBifFailure::StaleRequest)
             }
             ResidentStatelessBifSite::CallExtOnly
+            | ResidentStatelessBifSite::TailApply
             | ResidentStatelessBifSite::NifStartBifIntercept
                 if !call.tail
                     || call.continuation_ip.is_some()
@@ -1445,7 +1451,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentStatelessBifFailure> {
         let retire_x = matches!(
             call.site,
-            ResidentStatelessBifSite::CallExt | ResidentStatelessBifSite::CallExtOnly
+            ResidentStatelessBifSite::CallExt
+                | ResidentStatelessBifSite::CallExtOnly
+                | ResidentStatelessBifSite::TailApply
         ) && call.destination == Register::X(0)
             && call.materialized_target.is_none();
         self.finish_direct_process_bif_return_atom(scope, call, atom)?;
@@ -1531,6 +1539,7 @@ impl ProcessImpl {
         let site_is_valid = match call.site {
             ResidentStatelessBifSite::CallExt => !call.tail && call.destination == Register::X(0),
             ResidentStatelessBifSite::CallExtOnly
+            | ResidentStatelessBifSite::TailApply
             | ResidentStatelessBifSite::NifStartBifIntercept => {
                 call.tail && call.destination == Register::X(0)
             }

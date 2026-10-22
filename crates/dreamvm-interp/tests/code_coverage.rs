@@ -56,13 +56,7 @@ impl PersistentRunner {
         if let Some(mode) = coverage_mode {
             sched.vm_registries().set_coverage_mode(mode);
         }
-        for fixture in [
-            "otp/erlang",
-            "otp/erts_internal",
-            "otp/lists",
-            "otp/maps",
-            "otp/code",
-        ] {
+        for fixture in ["otp/erlang", "otp/lists", "otp/maps", "otp/code"] {
             let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
             let repr = dreamvm_loader::parse_beam(bytes).expect("parse fixture");
             let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())

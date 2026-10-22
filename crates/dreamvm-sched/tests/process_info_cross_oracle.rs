@@ -58,7 +58,7 @@ fn run_fixture_on_beam_stack(fixture_name: &str, function: &str) -> Term {
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
     let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
-    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+    for name in ["otp/erlang", "otp/lists"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse pinned snapshot dependency");
         let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())

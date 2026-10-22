@@ -16,7 +16,7 @@ fn explicit_running_process_gc_records_verified_root_composition() {
     let mut scheduler =
         Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let mut entry_owner = None;
-    for name in ["otp/erlang", "otp/erts_internal", "observed_gc"] {
+    for name in ["otp/erlang", "observed_gc"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse real GC fixture or wrapper");
         let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())

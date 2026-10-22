@@ -1044,6 +1044,7 @@ pub(crate) enum RequiredInboxPrefix {
 pub(crate) enum RequiredInboxPrefixReason {
     SelfSignals,
     SelfSnapshot,
+    SelfSignalSnapshot,
     Fetch {
         kind: dreamvm_process::ResidentInboxFetchKind,
         bypass_middle: bool,
@@ -12086,6 +12087,15 @@ impl ActiveBeamResidentScope<'_> {
                 _ => unreachable!("self snapshot fetch has no receive debit"),
             }
         }
+        // OTP pi_maybe_flush_signals uses a FROM_ID flush for self signals.
+        // Select it from the completed fixed fetch, never from a send effect.
+        if self.process.has_private_self_alias_signal() {
+            *self.required_inbox_prefix = RequiredInboxPrefix::Draining {
+                reason: RequiredInboxPrefixReason::SelfSignalSnapshot,
+                staged_left: 0,
+            };
+            return false;
+        }
         if self.process.inbox.has_inner_deferred_message() {
             *self.required_inbox_prefix = RequiredInboxPrefix::Draining {
                 reason: RequiredInboxPrefixReason::SelfSnapshot,
@@ -12112,10 +12122,9 @@ impl ActiveBeamResidentScope<'_> {
                 staged_left: 0,
                 reason: RequiredInboxPrefixReason::PrivateSignals,
             } => {
-                self.process.inbox.has_private_receive_candidate()
-                    || !self.process.inbox.has_middle_receive_entries()
-                        && !self.process.inbox.has_inner_deferred_message()
-                        && !self.process.inbox.has_private_receive_signal()
+                !self.process.inbox.has_middle_receive_entries()
+                    && !self.process.inbox.has_inner_deferred_message()
+                    && !self.process.inbox.has_private_receive_signal()
             }
             RequiredInboxPrefix::Draining { staged_left: 0, .. } => {
                 !self.process.inbox.has_private_receive_signal()
@@ -12193,7 +12202,9 @@ impl ActiveBeamResidentScope<'_> {
         }
         *self.required_inbox_prefix = match *self.required_inbox_prefix {
             RequiredInboxPrefix::Draining {
-                reason: RequiredInboxPrefixReason::SelfSnapshot,
+                reason:
+                    RequiredInboxPrefixReason::SelfSnapshot
+                    | RequiredInboxPrefixReason::SelfSignalSnapshot,
                 ..
             } => RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::Fetch {
                 kind: dreamvm_process::ResidentInboxFetchKind::Free,

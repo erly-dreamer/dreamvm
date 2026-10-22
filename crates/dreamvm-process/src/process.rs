@@ -7675,6 +7675,31 @@ impl Process {
             })
     }
 
+    /// Whether the captured inbox prefix retains an alias sent by this process.
+    /// A selected fold keeps the same obligation at its exact marker generation.
+    #[doc(hidden)]
+    pub fn has_private_self_alias_signal(&self) -> bool {
+        let retained = self.resident_signal_fold_request().filter(|request| {
+            matches!(
+                self.resident_signal_fold_snapshot(*request),
+                Ok(ResidentSignalFoldSnapshot::AliasMessage {
+                    from: dreamvm_resources::SelectedMessageFrom::Process(ref from),
+                    ..
+                }) if from == &self.pid
+            )
+        });
+        self.inbox.private_signal_iter().any(|signal| match signal {
+            Signal::AliasMsg {
+                from: dreamvm_resources::SelectedMessageFrom::Process(from),
+                ..
+            } => from == &self.pid,
+            Signal::ResidentSignalFold { generation } => {
+                retained.is_some_and(|request| request.generation == *generation)
+            }
+            _ => false,
+        })
+    }
+
     /// Return the exact installed selected signal-fold generation.
     #[must_use]
     #[doc(hidden)]
@@ -13719,6 +13744,66 @@ mod migration_tests {
             !process.has_pending_fatal_exit() && !process.has_pending_trap_interrupt_exit(),
             "an alias is qualified only at the ordered fold"
         );
+    }
+
+    #[test]
+    fn self_alias_snapshot_obligation_follows_only_its_captured_marker() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let alias = process.identity_domain.mint_ref([122, 0, 0]).unwrap();
+        let word = dreamvm_term::execution_word_proof().small(73).unwrap();
+        process.push_signal(Signal::AliasMsg {
+            alias,
+            from: dreamvm_resources::SelectedMessageFrom::Process(process.pid.clone()),
+            msg: ResidentSignalRoot::unpublished(word),
+            token: ResidentInboxMsgToken::Undefined,
+            priority: true,
+        });
+        assert!(
+            !process.has_private_self_alias_signal(),
+            "outer is not captured"
+        );
+        let ResidentSignalFoldAdmission::Accepted(request) =
+            process.admit_next_resident_signal_fold(false)
+        else {
+            panic!("the exact self alias enters its original fold")
+        };
+        assert!(
+            !process.has_private_self_alias_signal(),
+            "an outer marker is still outer"
+        );
+        process.inbox.fetch_normalized_receive_prefix();
+        assert!(
+            process.has_private_self_alias_signal(),
+            "the captured marker retains its self sender"
+        );
+        assert!(process.cancel_resident_signal_fold(request));
+        assert!(
+            process.has_private_self_alias_signal(),
+            "rollback restores the same captured source"
+        );
+
+        let mut foreign_fixture = process_admission();
+        let foreign_process = foreign_fixture.0.process_mut();
+        let foreign = foreign_process.identity_domain.mint_pid(2, 0).unwrap();
+        let alias = foreign_process
+            .identity_domain
+            .mint_ref([123, 0, 0])
+            .unwrap();
+        foreign_process.push_signal(Signal::AliasMsg {
+            alias,
+            from: dreamvm_resources::SelectedMessageFrom::Process(foreign),
+            msg: ResidentSignalRoot::unpublished(word),
+            token: ResidentInboxMsgToken::Undefined,
+            priority: true,
+        });
+        foreign_process.inbox.fetch_normalized_receive_prefix();
+        assert!(!foreign_process.has_private_self_alias_signal());
+        assert!(matches!(
+            foreign_process.admit_next_resident_signal_fold(false),
+            ResidentSignalFoldAdmission::Accepted(_)
+        ));
+        assert!(!foreign_process.has_private_self_alias_signal());
     }
 
     #[test]

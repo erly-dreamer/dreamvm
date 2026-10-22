@@ -3920,13 +3920,20 @@ impl Inbox {
                 final_state
             }
             SchedulerResidentInboxPostcommitKind::Signal { credit, mut signal } => {
+                // The original marker binding supplies its typed identity.
+                // A cancelled binding stays inert without postcommit validation.
                 let implicit_marker = match signal.as_ref() {
-                    Signal::ImplicitReceiveMarker { reference } => Some(
-                        reference
-                            .ids()
-                            .try_into()
-                            .expect("an implicit receive uses its original VM-minted reference"),
-                    ),
+                    Signal::ImplicitReceiveMarker { reference } => {
+                        self.recv_markers.as_ref().and_then(|table| {
+                            table.slots.iter().find_map(|slot| {
+                                let RecvMarkerState::RequiredPending { ref_words } = slot.state
+                                else {
+                                    return None;
+                                };
+                                (reference.ids() == ref_words.as_slice()).then_some(ref_words)
+                            })
+                        })
+                    }
                     _ => None,
                 };
                 if let Some(service) = &self.seq_trace_generation {

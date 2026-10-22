@@ -437,6 +437,13 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .env("LANG", "C.UTF-8")
         .output()
         .expect("spawn gen_sctp driver");
+    assert!(
+        out.status.success(),
+        "{} SCTP driver failed: stdout:{} stderr:{}",
+        bin.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
@@ -491,118 +498,24 @@ fn comparable(lines: &[String], skip: &[&str]) -> Vec<String> {
 /// host, association notifications and all.
 #[test]
 fn dream_gen_sctp_matches_otp() {
-    let Some(otp_root) = otp_root() else {
+    let otp_root = otp_root().expect("SCTP differentials require the pinned canonical OTP");
+    if !support::sctp_host_supported(
+        &otp_root,
+        support::SctpOracleApi::Classic,
+        "dream_gen_sctp_matches_otp",
+    ) {
         return;
-    };
+    }
     let script = write_driver();
 
     let otp = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     let dream = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
 
-    // No oracle, no differential. `gen_sctp` reaches the CLASSIC inet driver,
-    // whose SCTP support is decided at configure time by whether
-    // `netinet/sctp.h` was present, so a pinned OTP built on a host without
-    // `lksctp-tools` answers `{error, eprotonosupport}` to every open no matter
-    // what the running kernel can do. Comparing DREAM against a runtime that
-    // cannot open the socket at all would measure nothing.
-    let oracle_sctp = line(&otp, "classic_sctp");
-    if oracle_sctp != "classic_sctp|true" {
-        assert_eq!(
-            line(&dream, "classic_sctp"),
-            "classic_sctp|true",
-            "DREAM must support classic SCTP"
-        );
-        assert_eq!(
-            line(&dream, "assoc_connect"),
-            "assoc_connect|{assoc_change,comm_up,0,true,true,true}",
-            "DREAM must establish SCTP association"
-        );
-        assert!(
-            line(&dream, "assoc_status").starts_with("assoc_status|{status,true,"),
-            "DREAM must return sctp_status"
-        );
-        assert!(
-            line(&dream, "assoc_primary_addr")
-                .starts_with("assoc_primary_addr|{prim,true,{127,0,0,1},true}"),
-            "DREAM must return sctp_primary_addr"
-        );
-        assert!(
-            line(&dream, "assoc_peer_addr_info")
-                .starts_with("assoc_peer_addr_info|{paddrinfo,true,{127,0,0,1},true,"),
-            "DREAM must return sctp_get_peer_addr_info"
-        );
-        assert!(
-            line(&dream, "assoc_peer_addr_params")
-                .starts_with("assoc_peer_addr_params|{paddrparams,true,{127,0,0,1},true,"),
-            "DREAM must return sctp_peer_addr_params"
-        );
-        assert!(
-            line(&dream, "assoc_set_peer_prim") == "assoc_set_peer_prim|ok"
-                || line(&dream, "assoc_set_peer_prim") == "assoc_set_peer_prim|{error,einval}",
-            "DREAM must set peer primary addr or return einval if unsupported"
-        );
-        assert_eq!(
-            line(&dream, "assoc_set_primary"),
-            "assoc_set_primary|ok",
-            "DREAM must set primary addr"
-        );
-        assert_eq!(
-            line(&dream, "connectx_init_3"),
-            "connectx_init_3|{ok,true}",
-            "DREAM must support connectx_init/3"
-        );
-        assert_eq!(
-            line(&dream, "connectx_init_4"),
-            "connectx_init_4|{ok,true}",
-            "DREAM must support connectx_init/4"
-        );
-        assert_eq!(
-            line(&dream, "connectx_init_5"),
-            "connectx_init_5|{ok,true}",
-            "DREAM must support connectx_init/5"
-        );
-        assert_eq!(
-            line(&dream, "connectx_init_3_empty"),
-            "connectx_init_3_empty|{error,badarg}",
-            "connectx_init/3 with empty addrs raises badarg"
-        );
-        assert_eq!(
-            line(&dream, "connectx_init_3_zero_ports"),
-            "connectx_init_3_zero_ports|{error,badarg}",
-            "connectx_init/3 with port 0 raises badarg"
-        );
-        assert_eq!(
-            line(&dream, "connectx_init_3_bad_opts"),
-            "connectx_init_3_bad_opts|{error,badarg}",
-            "connectx_init/3 with non-list opts raises badarg"
-        );
-        assert_eq!(
-            line(&dream, "connectx_init_4_empty"),
-            "connectx_init_4_empty|{error,einval}",
-            "connectx_init/4 with empty addrs returns {{error, einval}}"
-        );
-        assert_eq!(
-            line(&dream, "connectx_init_4_bad_port"),
-            "connectx_init_4_bad_port|{error,einval}",
-            "connectx_init/4 with negative port returns {{error, einval}}"
-        );
-        assert_eq!(
-            line(&dream, "connectx_init_4_bad_opts"),
-            "connectx_init_4_bad_opts|{error,badarg}",
-            "connectx_init/4 with non-list opts raises badarg"
-        );
-        eprintln!(
-            "NOTE: the pinned OTP 29.0.5 has no classic SCTP on this host \
-             ({oracle_sctp}), so `gen_sctp` has no oracle and this differential did \
-             not run. This is a missing BUILD dependency, not a missing kernel: \
-             `netinet/sctp.h` and `libsctp` are absent, so the inet driver's \
-             configure left SCTP out. DREAM answered `{}`. Restore the oracle on \
-             the host with `pacman -S lksctp-tools` followed by `mise uninstall \
-             erlang@29.0.5 && mise install erlang@29.0.5`.",
-            line(&dream, "classic_sctp")
-        );
-        return;
-    }
+    assert_eq!(
+        line(&otp, "classic_sctp"),
+        "classic_sctp|true",
+        "the supported SCTP oracle must still open its socket"
+    );
     assert_eq!(
         line(&dream, "classic_sctp"),
         "classic_sctp|true",

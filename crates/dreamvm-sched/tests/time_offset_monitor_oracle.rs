@@ -68,7 +68,7 @@ fn single_finalization_preserves_two_tagged_clock_monitors() {
         None,
         clock,
     );
-    for wrapper in ["otp/erlang", "otp/erts_internal"] {
+    for wrapper in ["otp/erlang"] {
         install(
             &mut scheduler,
             dreamvm_test_fixtures::fixture_bytes(wrapper),

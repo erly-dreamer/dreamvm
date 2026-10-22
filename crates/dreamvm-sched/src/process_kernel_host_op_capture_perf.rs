@@ -91,9 +91,6 @@ fn activate(scheduler: &mut crate::Scheduler, name: &str) {
             include_bytes!("../../dreamvm-test-fixtures/fixtures/trace_port_lifecycle.beam")
         }
         "otp/erlang" => include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erlang.beam"),
-        "otp/erts_internal" => {
-            include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erts_internal.beam")
-        }
         "otp/lists" => include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/lists.beam"),
         _ => panic!("unknown frozen fixture"),
     };
@@ -248,7 +245,7 @@ pub(crate) fn run_from_env() {
     if work != Work::Empty {
         activate(&mut primary, "jit_tailchain");
         if matches!(work, Work::Monitor | Work::Port | Work::PortRead) {
-            for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+            for name in ["otp/erlang", "otp/lists"] {
                 activate(&mut primary, name);
             }
             activate(

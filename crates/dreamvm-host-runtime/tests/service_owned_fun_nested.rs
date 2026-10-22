@@ -359,7 +359,6 @@ fn runtime() -> SchedulerRuntime {
         "convergence_apply_pdict",
         "otp/lists",
         "otp/erlang",
-        "otp/erts_internal",
     ] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
         let module = dreamvm_ir::lower(&repr, &dreamvm_bif_erlang::BifTable::new()).unwrap();

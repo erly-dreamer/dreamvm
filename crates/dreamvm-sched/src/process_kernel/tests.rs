@@ -764,7 +764,7 @@ fn decided_spawn_quota_refusal_survives_storage_retry_and_quota_release() {
     let mut bifs = dreamvm_bif_erlang::BifTable::new();
     bifs.extend_process_bif_resolver();
     let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
-    for fixture in ["otp/erlang", "otp/erts_internal"] {
+    for fixture in ["otp/erlang"] {
         let beam =
             dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture)).unwrap();
         let module =
@@ -2664,8 +2664,13 @@ fn stage_taskless_test_gc(
     );
     assert!(matches!(
         kernel.drain_selected_resident_staging(target, None),
-        ResidentStagedDrainOutcome::Drained { .. }
+        ResidentStagedDrainOutcome::SignalBoundary {
+            retirement_incident: false
+        }
     ));
+    assert!(kernel.resident_has_pending_service(target));
+    assert!(!kernel.resident_has_staged_ingress(target));
+    assert!(!kernel.resident_has_staged_ingress(requester));
     assert!(kernel.drain_native_process_signals_without_service(target));
     assert!(
         kernel
@@ -12111,7 +12116,7 @@ fn ordinary_and_absent_origin_demonitor_flush_run_the_original_actor_and_erts_lo
                 let mut bifs = dreamvm_bif_erlang::BifTable::new();
                 bifs.extend_process_bif_resolver();
                 let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
-                for dependency in ["otp/erlang", "otp/erts_internal"] {
+                for dependency in ["otp/erlang"] {
                     activate(&mut scheduler, dependency);
                 }
                 let module = activate(&mut scheduler, "selected_mesh_monitor");

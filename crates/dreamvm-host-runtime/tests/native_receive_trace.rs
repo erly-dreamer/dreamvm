@@ -56,7 +56,7 @@ fn scheduler_with_trace_fixture() -> Scheduler {
     // OTP's erlang:trace/3 is a loaded Erlang wrapper around the canonical
     // erts_internal:trace/3 provider. This minimal fixture scheduler supplies
     // the same pinned preloaded modules instead of assuming ambient OTP code.
-    for fixture in ["otp/erlang", "otp/erts_internal", "trace_events"] {
+    for fixture in ["otp/erlang", "trace_events"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .expect("parse committed trace wrapper or fixture");
         let module: DreamModule = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())

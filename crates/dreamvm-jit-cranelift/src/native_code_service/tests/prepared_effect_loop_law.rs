@@ -59,7 +59,7 @@ fn cold_counter_run_yields_after_effects_and_resumes_after_scope_retirement() {
     bifs.extend_process_bif_resolver();
     let plan = production_plan(&bifs);
     let module = lowered_fixture_module("subsys_counters", &bifs);
-    let pinned_modules = ["otp/erlang", "otp/erts_internal", "otp/lists", "otp/maps"]
+    let pinned_modules = ["otp/erlang", "otp/lists", "otp/maps"]
         .map(|name| (name, lowered_fixture_module(name, &bifs)));
     let source = match module.metadata.source_identity {
         BeamSourceIdentity::RawBeam(source) => source,

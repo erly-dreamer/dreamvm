@@ -109,7 +109,20 @@ fn dream_result(fixture: &str, function: &str) -> EtfTerm {
         .unwrap_or_else(|error| panic!("{fixture}.beam must load: {error}"));
     selected_value::into_etf(
         vm.run_scheduled(fixture, function, &[])
-            .unwrap_or_else(|error| panic!("{fixture}:{function} must complete on DREAM: {error}")),
+            .unwrap_or_else(|error| {
+                if let dreamvm::VmError::CallError(inner) = &error
+                    && let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                        inner.as_ref()
+                {
+                    panic!(
+                        "{fixture}:{function} raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                    );
+                }
+                panic!("{fixture}:{function} must complete on DREAM: {error}");
+            }),
     )
 }
 

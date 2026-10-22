@@ -101,7 +101,11 @@ inner projection. Native mailbox scans, the complete GC inventory and physical
 memory accounting retain their whole-Inbox contracts. SaveFirst resets the
 cursor without fetching. The implicit SaveEnd marker fetches only through its
 recorded boundary, leaving its later reply and alias suffix for their actual
-next fetch. An inner deferred payload can finish under the original snapshot
+next fetch. A captured self-origin alias signal selects the self-observation
+flush before message counting or pinning. Its exact retained fold marker
+preserves that duty through pending payload construction; alias liveness is
+still checked by the target's original fold. Under a data-only snapshot, an
+inner deferred payload can finish under the original snapshot
 receipt, but a middle control and any payload behind it remain invisible.
 
 Owned signal batches attempt the same nonmoving inbox import as ordinary

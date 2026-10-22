@@ -260,7 +260,6 @@ pub(crate) fn run_from_env() {
     let mut primary = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
     for bytes in [
         include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erlang.beam").as_slice(),
-        include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erts_internal.beam").as_slice(),
         include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/lists.beam").as_slice(),
     ] {
         activate(&mut primary, bytes);

@@ -26,7 +26,7 @@ fn runtime_scheduler() -> Scheduler {
     bifs.extend_process_bif_resolver();
     let mut scheduler =
         Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
-    for fixture in ["otp/erlang", "otp/erts_internal"] {
+    for fixture in ["otp/erlang"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .expect("parse the pinned runtime wrappers");
         let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())

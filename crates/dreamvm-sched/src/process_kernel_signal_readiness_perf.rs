@@ -329,7 +329,6 @@ pub(crate) fn run_from_env() {
                                 include_bytes!("../../dreamvm-test-fixtures/fixtures/jit_tailchain.beam").as_slice(),
                                 include_bytes!("../../dreamvm-test-fixtures/fixtures/dreamvm_native_get_state_mailbox.beam").as_slice(),
                                 include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erlang.beam").as_slice(),
-                                include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erts_internal.beam").as_slice(),
                             ] { activate(&mut scheduler, bytes); }
                         }
                         report.send((Phase::Ready, owner)).unwrap();

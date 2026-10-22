@@ -52,7 +52,7 @@ fn run_entry(entry_name: &str) -> Vec<Term> {
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     // The tracer collector calls the real lists:reverse/1 wrapper.
-    for fixture in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+    for fixture in ["otp/erlang", "otp/lists"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .expect("parse the pinned runtime wrappers");
         let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())

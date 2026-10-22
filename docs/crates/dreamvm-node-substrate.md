@@ -9,7 +9,10 @@ Trusted VM host-effect lanes retain the original System allocation context
 supplied by their process kernel. Resident effects expose that same context
 for asynchronous host work without consulting another VM's ambient scope.
 Standalone lanes retain no account; cloning a lane does not allocate or
-reattribute existing backing.
+reattribute existing backing. A resident effect lane can read whether its
+exact admitted directory generation remains live. Hosted close consumers use
+that same admission predicate to distinguish selected close from a disconnected
+scheduler lane without another lifecycle state.
 
 The original Home command request retains flat callback bytes, its arbitrary
 owned iodata source and the actual admitted driver through RECEIVE refusal.

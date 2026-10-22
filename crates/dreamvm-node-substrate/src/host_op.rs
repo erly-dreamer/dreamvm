@@ -3522,6 +3522,17 @@ impl ResidentHostEffects {
             .with_port_link_publication(&self.pid, self.generation, commit)
     }
 
+    /// Whether this lane's exact admitted generation still accepts effects.
+    ///
+    /// Selected close withdraws that generation before publishing its host
+    /// lifecycle hook. This read distinguishes that close from a disconnected
+    /// scheduler lane whose resident remains live.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_live_generation(&self) -> bool {
+        self.directory.directory_generation(&self.pid) == Some(self.generation)
+    }
+
     /// Directory generation captured by this original resident effect lane.
     /// Transport requests retain this scalar alongside the canonical PID.
     #[doc(hidden)]

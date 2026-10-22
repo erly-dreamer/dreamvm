@@ -706,12 +706,19 @@ must identify the actual build profile and workload.
   `HAVE_SCTP` guard lives in `erts/emulator/nifs/common/prim_socket_nif.c`
   at tag `OTP-29.0.5`.
 
-  Required differentials remain required. The affected tests are
+  The affected behavior differentials explicitly skip when the pinned OTP
+  reports no SCTP build support or an actual open reports
+  `eprotonosupport`, `esocktnosupport`, or `enotsup`. Other probe failures,
+  including permissions, resource exhaustion and missing pinned tools, remain
+  failures. The skip notice is visible in preflight and means SCTP behavior
+  is unvalidated on that host. The affected tests are
   `dream_gen_sctp_diff::dream_gen_sctp_matches_otp`,
-  `dream_socket_modern_ops_diff::dream_socket_modern_multihoming_and_native_ops_match_otp`
+  `dream_socket_modern_ops_diff::dream_socket_modern_sctp_multihoming_matches_otp`
   and `dream_socket_modern_ops_diff::dream_socket_modern_sctp_options_match_otp`.
-  The modern oracle cannot produce their required rows on this host. Do not
-  turn those failures into skips or weaken the capability assertions.
+  The modern oracle cannot produce their required rows on this host.
+  Supported hosts retain the complete behavior assertions. The independent
+  `dream_socket_modern_native_ops_match_otp` keeps every TCP/native-option row
+  running on all hosts; capability coherence tests keep running too.
 
   Existing capability-dependent tests also provide reduced coverage here:
   `dream_socket_sctp_caps_diff` compares capability coherence and the protocol

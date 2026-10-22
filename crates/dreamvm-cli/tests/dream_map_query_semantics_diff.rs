@@ -29,6 +29,10 @@ use support::tempdir;
 const CORPUS: &str = include_str!("support/map_query_corpus.erl");
 const MODULE: &str = "map_query_corpus";
 
+fn output_tail(output: &[u8]) -> String {
+    String::from_utf8_lossy(&output[output.len().saturating_sub(4096)..]).into_owned()
+}
+
 /// Run `Module:Function()` on OTP and on DREAM and return both stdouts.
 fn run_both(otp_root: &Path, function: &str) -> (String, String) {
     let dir = tempdir("map-query-corpus");
@@ -51,10 +55,21 @@ fn run_both(otp_root: &Path, function: &str) -> (String, String) {
         .args(["-eval", &eval])
         .output()
         .expect("run dreamvm erl");
-    (
-        String::from_utf8_lossy(&otp.stdout).into_owned(),
-        String::from_utf8_lossy(&dream.stdout).into_owned(),
-    )
+    let otp_stdout = String::from_utf8_lossy(&otp.stdout).into_owned();
+    let dream_stdout = String::from_utf8_lossy(&dream.stdout).into_owned();
+    assert!(
+        otp.status.success() && dream.status.success(),
+        "{MODULE}:{function} must complete on both engines\n\
+         OTP status: {}\nstderr tail:\n{}\nstdout tail:\n{}\n\
+         DREAM status: {}\nstderr tail:\n{}\nstdout tail:\n{}",
+        otp.status,
+        output_tail(&otp.stderr),
+        output_tail(&otp.stdout),
+        dream.status,
+        output_tail(&dream.stderr),
+        output_tail(&dream.stdout),
+    );
+    (otp_stdout, dream_stdout)
 }
 
 #[test]
@@ -79,7 +94,19 @@ fn compound_map_queries_and_equality_match_otp() {
     assert_eq!(
         otp.lines().count(),
         dream.lines().count(),
-        "OTP and DREAM printed different numbers of lines"
+        "OTP and DREAM printed different numbers of lines\n\
+         First differing rows (tail):\n{}\nOTP tail:\n{}\nDREAM tail:\n{}",
+        output_tail(
+            divergences
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+                .as_bytes(),
+        ),
+        output_tail(otp.as_bytes()),
+        output_tail(dream.as_bytes()),
     );
     assert!(
         divergences.is_empty(),

@@ -96,7 +96,7 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
         .expect("qualified test VM clock");
 
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
-    for fixture in ["otp/erlang", "otp/erts_internal"] {
+    for fixture in ["otp/erlang"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .expect("parse pinned signal wrapper");
         let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())

@@ -197,3 +197,52 @@ pub fn run_dream_escript(otp_root: &Path, script: &Path, args: &[&str]) -> Strin
         String::from_utf8_lossy(&out.stderr)
     )
 }
+
+/// The SCTP entry point a differential needs from the pinned oracle.
+pub enum SctpOracleApi {
+    Classic,
+    Modern,
+}
+
+/// Skip only an explicitly unavailable SCTP provider, never a failed probe.
+/// The exact differential name keeps the exclusion visible in nextest output.
+pub fn sctp_host_supported(root: &Path, api: SctpOracleApi, test: &str) -> bool {
+    let expression = match api {
+        SctpOracleApi::Classic => {
+            "case gen_sctp:open() of {ok,S} -> ok=gen_sctp:close(S), io:format(\"supported\"); {error,R} -> io:format(\"~p\", [{error,R}]) end, halt()."
+        }
+        SctpOracleApi::Modern => {
+            "case socket:is_supported(sctp) of false -> io:format(\"otp_build_disabled\"); true -> case socket:open(inet,seqpacket,sctp) of {ok,S} -> ok=socket:close(S), io:format(\"supported\"); {error,R} -> io:format(\"~p\", [{error,R}]) end end, halt()."
+        }
+    };
+    let mut command = Command::new(tool_bin(root, "erl"));
+    command
+        .args(["-noshell", "-eval", expression])
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_ZFLAGS")
+        .env("PATH", toolchain_path(root));
+    let output = super::run_bounded(command, super::scaled(std::time::Duration::from_secs(30)));
+    assert!(
+        !output.timed_out && output.status.success(),
+        "{test}: SCTP host probe failed (exit {}): {}",
+        output.code(),
+        output.combined()
+    );
+    match output.stdout.trim() {
+        "supported" => true,
+        reason @ ("otp_build_disabled"
+        | "{error,eprotonosupport}"
+        | "{error,esocktnosupport}"
+        | "{error,enotsup}") => {
+            eprintln!(
+                "SKIP: {test}: pinned OTP SCTP is unavailable on this host ({reason}); SCTP behavior is unvalidated"
+            );
+            false
+        }
+        result => panic!(
+            "{test}: SCTP host probe returned unexpected failure {result:?}: {}",
+            output.stderr
+        ),
+    }
+}

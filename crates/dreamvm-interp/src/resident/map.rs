@@ -2655,7 +2655,10 @@ impl ProcessImpl {
             generation,
             resume_ip: query.resume_ip,
             next_ip,
-            bif_tail: site == ResidentStatelessBifSite::CallExtOnly,
+            bif_tail: matches!(
+                site,
+                ResidentStatelessBifSite::CallExtOnly | ResidentStatelessBifSite::TailApply
+            ),
             owner: query.owner,
             operation: ResidentMapUpdateOperation::Remove,
             fail: query.fail,

@@ -191,7 +191,7 @@ fn build_sched(
         .expect("qualified test VM clock");
     // spawn_monitor/1 is the real erlang wrapper over spawn_opt/4. Monitor
     // cleanup also enters the selected erts_internal wrapper on this VM.
-    for name in ["otp/erlang", "otp/erts_internal"] {
+    for name in ["otp/erlang"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse committed OTP process wrapper");
         let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())

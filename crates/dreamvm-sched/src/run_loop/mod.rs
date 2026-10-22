@@ -14357,17 +14357,43 @@ mod suspended_signal_service_tests {
                     .expect("the task publishes without a retirement incident");
                 assert!(queued, "a live parked target accepts the system task");
             }
-            // Import the original arrival before folding its system-task signal.
-            // Keep the parked task itself stopped at its receive continuation.
+            // Capture this complete request cohort before folding it. Each
+            // signal boundary retains the original required-prefix owner.
+            let mut lease = sched.kernel.residents.lease_pid(&target).unwrap().unwrap();
+            lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    resident.begin_control_signal_fetch();
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
             for _ in ids {
-                let _ = sched.kernel.drain_selected_resident_staging(&target, None);
-                let _ = sched.kernel.drain_selected_signals_with_progress(
+                assert!(matches!(
+                    sched.kernel.drain_selected_resident_staging_with_intent(
+                        &target,
+                        None,
+                        crate::process_kernel::ResidentStagedDrainIntent::RequiredInboxPrefix,
+                        None,
+                        None,
+                    ),
+                    crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
+                        retirement_incident: false,
+                    }
+                ));
+                assert!(sched.kernel.drain_selected_signals_with_progress(
                     &target,
                     &mut sched.io.port_table,
                     &sched.env.socket_delivery_registry,
                     &mut false,
-                );
+                ));
             }
+            assert!(sched.kernel.complete_required_inbox_prefix(&target));
+            assert!(!sched.kernel.resident_has_staged_ingress(&target));
+            assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Waiting));
+            assert_eq!(
+                sched.env.vm_registries.gc_accounting.totals().0,
+                before + phase as u64
+            );
             assert_eq!(
                 sched.kernel.with_resident(&target, |process| {
                     assert_eq!(process.flags.gc_request, Some(GcRequest::Major));

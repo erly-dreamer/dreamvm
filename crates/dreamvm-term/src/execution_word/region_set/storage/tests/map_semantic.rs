@@ -5304,6 +5304,21 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
         DecodedExecutionWord::Small(20)
     );
     assert_eq!(commit.report.exported_roots, 1);
+    // A fitting selection can preserve its publication. Full collection must
+    // replace it before the old selection can exercise stale-source refusal.
+    let mut retained = commit
+        .rewritten_existing_roots
+        .expect("the selection commit retains its complete root inventory")
+        .into_vec();
+    retained.extend_from_slice(&commit.exported_roots);
+    let before_collection = owner.root_scan_identity(&domain.lease).unwrap();
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut retained)
+        .unwrap();
+    assert!(
+        !before_collection.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()),
+        "the stale-selection control replaces the original publication"
+    );
     let after = owner_projection_state(&owner);
     assert!(matches!(
         owner.try_install_resident_get_map_elements_selection(&domain.lease, stale),

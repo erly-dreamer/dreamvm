@@ -186,12 +186,7 @@ fn system_monitor_large_heap_reaches_monitor_on_another_home() {
     bifs.extend_process_bif_resolver();
     let mut primary = Scheduler::new(AtomTable::default(), bifs.clone()).unwrap();
     let mut fixture = None;
-    for name in [
-        "otp/erlang",
-        "otp/erts_internal",
-        "otp/lists",
-        "system_monitor_large_heap",
-    ] {
+    for name in ["otp/erlang", "otp/lists", "system_monitor_large_heap"] {
         let parsed =
             dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
         let module = lower(&parsed, &bifs).unwrap();

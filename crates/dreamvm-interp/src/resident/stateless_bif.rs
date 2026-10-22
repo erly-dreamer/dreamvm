@@ -10,6 +10,8 @@ pub enum ResidentStatelessBifSite {
     CallExt,
     /// Tail `call_ext_only` or `call_ext_last` dispatch.
     CallExtOnly,
+    /// Tail dynamic apply or external-fun dispatch, without a wrapper Return.
+    TailApply,
     /// Tail local NIF-entry intercept.
     NifStartBifIntercept,
     /// Inline `bif` opcode.
@@ -1040,7 +1042,9 @@ impl ProcessImpl {
         };
         if !matches!(
             holder.site,
-            ResidentStatelessBifSite::CallExt | ResidentStatelessBifSite::CallExtOnly
+            ResidentStatelessBifSite::CallExt
+                | ResidentStatelessBifSite::CallExtOnly
+                | ResidentStatelessBifSite::TailApply
         ) {
             return Ok(None);
         }
@@ -1807,6 +1811,7 @@ impl ProcessImpl {
             site,
             ResidentStatelessBifSite::CallExt
                 | ResidentStatelessBifSite::CallExtOnly
+                | ResidentStatelessBifSite::TailApply
                 | ResidentStatelessBifSite::Bif
                 | ResidentStatelessBifSite::GcBif
         ) {
@@ -1945,6 +1950,7 @@ impl ProcessImpl {
                 | ResidentStatelessBifSite::GcBif
                 | ResidentStatelessBifSite::CallExt
                 | ResidentStatelessBifSite::CallExtOnly
+                | ResidentStatelessBifSite::TailApply
         ) || table.entry_view(bif).is_none_or(|entry| {
             entry.module == "erlang"
                 && matches!(
@@ -2484,6 +2490,7 @@ impl ProcessImpl {
         let site_matches = match holder.site {
             ResidentStatelessBifSite::CallExt => !holder.tail,
             ResidentStatelessBifSite::CallExtOnly
+            | ResidentStatelessBifSite::TailApply
             | ResidentStatelessBifSite::NifStartBifIntercept => holder.tail,
             ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => false,
         };

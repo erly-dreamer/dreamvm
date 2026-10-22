@@ -1770,6 +1770,8 @@ OTP's file layout exactly:
 - `re`, `zlib_mod`, `prim_buffer`, and `prim_tty` implement stateful or
   host-facing runtime modules using explicit resources. `io_format` supplies
   VM-backed I/O leaves and the private no-TTY host sink.
+  The sink uses the VM's bounded blocking workers, including the standard-worker
+  fallback when no Tokio runtime is entered.
   The canonical byte state lives in `dreamvm-resources`; this crate owns its
   lexical BIF admissions and result publication.
   Selected `prim_buffer:new/0` installs a typed buffer resource directly in

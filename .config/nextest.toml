@@ -62,6 +62,13 @@ max-threads = 1
 [test-groups.trybuild]
 max-threads = 1
 
+# An unsupported host explicitly excludes only these SCTP behavior oracles.
+# Passing-test output must remain visible in preflight so a skip is not
+# mistaken for qualified SCTP coverage. Capability coherence still runs.
+[[profile.default.overrides]]
+filter = 'package(dreamvm-cli) & (test(=dream_gen_sctp_matches_otp) | test(=dream_socket_modern_sctp_multihoming_matches_otp) | test(=dream_socket_modern_sctp_options_match_otp))'
+success-output = "immediate"
+
 [[profile.default.overrides]]
 filter = 'package(dreamvm-cli) & (test(/generated_.*static_catalog/) | test(copied_away_generated_project_checks_with_bundled_sources))'
 test-group = 'generated-cargo-builds'

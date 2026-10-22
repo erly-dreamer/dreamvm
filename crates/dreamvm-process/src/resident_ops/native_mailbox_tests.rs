@@ -1062,6 +1062,7 @@ fn borrowed_tokenless_receive_preserves_timed_miss_and_consumes_exact_candidate(
         InboxMessageTokenPurpose::Reset,
         false,
     );
+    process.inbox.fetch_normalized_receive_prefix();
     let mut selected = dreamvm_term::execution_word_proof().nil();
     let candidate = process
         .inbox
@@ -1120,6 +1121,7 @@ fn selected_beam_receive_candidate_preserves_priority_and_ordinary_order() {
         InboxMessageTokenPurpose::Preserve,
         true,
     );
+    process.inbox.fetch_normalized_receive_prefix();
     let initial_roots = process.inbox.resident_root_counts();
 
     let mut target = proof.nil();
@@ -1186,6 +1188,7 @@ fn selected_beam_receive_rejections_preserve_candidate_and_retry_exactly() {
         )),
         false,
     );
+    process.inbox.fetch_normalized_receive_prefix();
     let before = process.inbox.native_receive_snapshot_for_test();
     let before_roots = process.inbox.resident_root_counts();
     let mut target = proof.nil();
@@ -1283,6 +1286,7 @@ fn selected_beam_receive_advance_invalidates_the_old_candidate_without_removal()
         InboxMessageTokenPurpose::Preserve,
         false,
     );
+    process.inbox.fetch_normalized_receive_prefix();
     let before = process.inbox.native_receive_snapshot_for_test();
     let before_roots = process.inbox.resident_root_counts();
     let mut target = proof.nil();

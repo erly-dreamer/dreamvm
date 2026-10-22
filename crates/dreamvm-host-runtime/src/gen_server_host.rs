@@ -114,10 +114,14 @@ impl GenServerInbound {
     async fn join_closed_terminal(&self) {
         // Closed effects can precede their queued original exit hook. Observe
         // that existing reason slot before choosing any factory disposition.
-        let mut lifecycle = self.cancel_rx.clone();
         if self.mailbox.ensure_live().is_ok() {
             return;
         }
+        self.wait_for_terminal().await;
+    }
+
+    async fn wait_for_terminal(&self) {
+        let mut lifecycle = self.cancel_rx.clone();
         loop {
             if !matches!(
                 *self.exit.lock().expect("service terminal slot poisoned"),
@@ -129,6 +133,16 @@ impl GenServerInbound {
             if lifecycle.changed().await.is_err() {
                 return;
             }
+        }
+    }
+
+    async fn join_effects_closed_terminal(&self, effects: &ResidentHostEffects) {
+        if effects.has_live_generation() {
+            // A disconnected host lane does not promise a lifecycle hook.
+            self.join_closed_terminal().await;
+        } else {
+            // Selected close withdraws the original generation before its hook.
+            self.wait_for_terminal().await;
         }
     }
 
@@ -302,6 +316,84 @@ mod bridge_accounting_tests {
             ))),
             ExitDisposition::Immediate,
         );
+    }
+
+    fn resident_effects_fixture() -> (
+        dreamvm_process::ProcessTable,
+        dreamvm_term::Pid,
+        dreamvm_node_substrate::ResidentHostEffects,
+        mpsc::Receiver<dreamvm_node_substrate::HostOp>,
+    ) {
+        let mut table =
+            dreamvm_process::ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let pid = table
+            .reserve_direct_process(dreamvm_process::SpawnOpts::default())
+            .unwrap()
+            .publish(&mut table);
+        let directory = table.pid_directory_handle();
+        let generation = directory.directory_generation(&pid).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let sender = HostOpSender::without_wake_in_domain(tx, table.identity_domain().clone())
+            .with_pid_directory(directory);
+        let effects =
+            dreamvm_node_substrate::ResidentHostEffects::bind(sender, pid.clone(), generation);
+        (table, pid, effects, rx)
+    }
+
+    #[test]
+    fn withdrawn_generation_joins_kill_before_its_hook_with_a_live_mailbox() {
+        use futures_util::FutureExt;
+
+        let (mut table, pid, effects, _host_op_rx) = resident_effects_fixture();
+        let (mut bridge, inbound) = SupervisedGenServer::new();
+        // Withdraw through the existing owner so table teardown retains its
+        // complete claim discipline. The bridge has not published its hook.
+        table.remove_process_halted(&pid);
+        assert!(!effects.has_live_generation());
+        assert!(inbound.mailbox.ensure_live().is_ok());
+        assert!(
+            inbound
+                .join_effects_closed_terminal(&effects)
+                .now_or_never()
+                .is_none(),
+            "selected close must await its original hook"
+        );
+        bridge.handle_kill();
+        assert!(
+            inbound
+                .join_effects_closed_terminal(&effects)
+                .now_or_never()
+                .is_some()
+        );
+        assert!(*inbound.cancel_rx.borrow());
+        assert!(inbound.take_exit().is_none());
+    }
+
+    #[test]
+    fn disconnected_lane_with_a_live_generation_keeps_shutdown_fallback() {
+        use futures_util::FutureExt;
+
+        let (_table, pid, effects, host_op_rx) = resident_effects_fixture();
+        let (_bridge, inbound) = SupervisedGenServer::new();
+        drop(host_op_rx);
+        let mut tx =
+            DreamSubstrateTx::with_resident(effects.clone(), Arc::new(PidGenerator::new()));
+        let mut timer = ReceiveTimeout::new();
+        assert_eq!(
+            timer.arm(&mut tx, &pid, Duration::from_millis(1)),
+            ReceiveTimeoutArm::SubstrateClosed
+        );
+        assert!(effects.has_live_generation());
+        assert!(inbound.mailbox.ensure_live().is_ok());
+        assert!(
+            inbound
+                .join_effects_closed_terminal(&effects)
+                .now_or_never()
+                .is_some(),
+            "a disconnected lane has no promised lifecycle hook"
+        );
+        assert!(!*inbound.cancel_rx.borrow());
+        assert!(inbound.take_exit().is_none());
     }
 
     #[test]
@@ -1969,6 +2061,24 @@ async fn until_untrappable_kill(
     }
 }
 
+async fn finish_closed_drive<D: HostedDriver>(
+    inbound: &GenServerInbound,
+    effects: &ResidentHostEffects,
+    tx: &mut DreamSubstrateTx,
+    pid: &DreamPid,
+    state: D::State,
+) {
+    inbound.join_effects_closed_terminal(effects).await;
+    let cancelled = *inbound.cancel_rx.borrow();
+    if cancelled {
+        crate::process_tier::retire_native_home_value(state);
+    } else if let Some(reason) = inbound.take_exit() {
+        D::terminate_from_vm_exit(tx, pid, reason, state);
+    } else {
+        D::shutdown(tx, pid, state);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_inner<D: HostedDriver>(
     inbound: GenServerInbound,
@@ -1978,14 +2088,15 @@ async fn drive_inner<D: HostedDriver>(
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
 ) {
-    let receive_effects = crate::RuntimeHostEffects::resident(wiring.effects.clone());
+    let resident_effects = wiring.effects.clone();
+    let receive_effects = crate::RuntimeHostEffects::resident(resident_effects.clone());
     let (mut tx, atom_table) = wiring.into_substrate(&pid);
     let mut timer = ReceiveTimeout::new();
 
     state = match D::started(&mut tx, &mut timer, &pid, state).await {
         Served::Continue(next) | Served::Hibernate(next) => next,
         Served::SubstrateClosed(state) => {
-            D::shutdown(&mut tx, &pid, state);
+            finish_closed_drive::<D>(&inbound, &resident_effects, &mut tx, &pid, state).await;
             return;
         }
         Served::Stopped => return,
@@ -2000,7 +2111,7 @@ async fn drive_inner<D: HostedDriver>(
             // parks on the same resident receive as a hibernated server.
             ContinueControl::Hibernate(next) => state = next,
             ContinueControl::SubstrateClosed(state) => {
-                D::shutdown(&mut tx, &pid, state);
+                finish_closed_drive::<D>(&inbound, &resident_effects, &mut tx, &pid, state).await;
                 return;
             }
             ContinueControl::Stop { reason, state } => {
@@ -2016,7 +2127,7 @@ async fn drive_inner<D: HostedDriver>(
         && timer.arm(&mut tx, &pid, Duration::from_millis(after_ms))
             == ReceiveTimeoutArm::SubstrateClosed
     {
-        D::shutdown(&mut tx, &pid, state);
+        finish_closed_drive::<D>(&inbound, &resident_effects, &mut tx, &pid, state).await;
         return;
     }
 
@@ -2071,7 +2182,8 @@ async fn drive_inner<D: HostedDriver>(
                 match served {
                     Served::Continue(next) | Served::Hibernate(next) => state = next,
                     Served::SubstrateClosed(state) => {
-                        D::shutdown(&mut tx, &pid, state);
+                        finish_closed_drive::<D>(&inbound, &resident_effects, &mut tx, &pid, state)
+                            .await;
                         return;
                     }
                     Served::Stopped => return,
@@ -2108,7 +2220,7 @@ async fn drive_inner<D: HostedDriver>(
         }
     }
 
-    D::shutdown(&mut tx, &pid, state);
+    finish_closed_drive::<D>(&inbound, &resident_effects, &mut tx, &pid, state).await;
 }
 
 /// The hibernating drive loop: [`drive`] plus an idle deadline.
@@ -2143,7 +2255,8 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
     init_continue: Option<EtfTerm>,
     hibernate_after: HibernateAfter,
 ) {
-    let receive_effects = crate::RuntimeHostEffects::resident(wiring.effects.clone());
+    let resident_effects = wiring.effects.clone();
+    let receive_effects = crate::RuntimeHostEffects::resident(resident_effects.clone());
     let (mut tx, atom_table) = wiring.into_substrate(&pid);
     let mut timer = ReceiveTimeout::new();
 
@@ -2151,7 +2264,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
         Served::Continue(next) => (next, false),
         Served::Hibernate(next) => (next, true),
         Served::SubstrateClosed(state) => {
-            D::shutdown(&mut tx, &pid, state);
+            finish_closed_drive::<D>(&inbound, &resident_effects, &mut tx, &pid, state).await;
             return;
         }
         Served::Stopped => return,
@@ -2164,7 +2277,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                 hibernate_now = true;
             }
             ContinueControl::SubstrateClosed(state) => {
-                D::shutdown(&mut tx, &pid, state);
+                finish_closed_drive::<D>(&inbound, &resident_effects, &mut tx, &pid, state).await;
                 return;
             }
             ContinueControl::Stop { reason, state } => {
@@ -2177,7 +2290,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
         && timer.arm(&mut tx, &pid, Duration::from_millis(after_ms))
             == ReceiveTimeoutArm::SubstrateClosed
     {
-        D::shutdown(&mut tx, &pid, state);
+        finish_closed_drive::<D>(&inbound, &resident_effects, &mut tx, &pid, state).await;
         return;
     }
 
@@ -2287,7 +2400,8 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                         hibernate_now = true;
                     }
                     Served::SubstrateClosed(state) => {
-                        D::shutdown(&mut tx, &pid, state);
+                        finish_closed_drive::<D>(&inbound, &resident_effects, &mut tx, &pid, state)
+                            .await;
                         return;
                     }
                     Served::Stopped => return,
@@ -2324,7 +2438,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
         }
     }
 
-    D::shutdown(&mut tx, &pid, state);
+    finish_closed_drive::<D>(&inbound, &resident_effects, &mut tx, &pid, state).await;
 }
 
 /// What [`serve_one`] leaves behind: the state to keep looping with, or nothing

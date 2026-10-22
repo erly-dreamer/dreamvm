@@ -59,7 +59,7 @@ fn run_probe() -> Term {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut harness = Harness::new();
-    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+    for name in ["otp/erlang", "otp/lists"] {
         harness
             .load_fixture(name)
             .expect("load actual OTP provider");

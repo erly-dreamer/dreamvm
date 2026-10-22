@@ -386,7 +386,6 @@ pub(crate) fn run_from_env() {
     assert_eq!(primary.env.resident_ets_registry.table_count(), 0);
     for bytes in [
         include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erlang.beam").as_slice(),
-        include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erts_internal.beam").as_slice(),
         include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/lists.beam").as_slice(),
         include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/ets.beam").as_slice(),
     ] {

@@ -3339,6 +3339,195 @@ mod self_signal_drain_tests {
     }
 
     #[test]
+    fn self_alias_snapshot_builds_captured_deferred_data_around_raw_and_retained_aliases() {
+        use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
+        for (deferred_first, retained_alias) in [(true, false), (false, false), (false, true)] {
+            let (mut scheduler, pid) = receiver();
+            let alias = scheduler.kernel.state.mint_ref();
+            assert!(
+                scheduler
+                    .kernel
+                    .state
+                    .insert_priority_alias(alias.clone(), pid.clone())
+            );
+            let port = scheduler
+                .kernel
+                .state
+                .identity_domain()
+                .mint_port(1)
+                .unwrap();
+            if deferred_first {
+                assert!(matches!(
+                    scheduler.kernel.install_selected_http_delivery(
+                        &pid,
+                        dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                        dreamvm_resources::socket_delivery::SocketIdentity::Port(port.clone()),
+                        dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                        true,
+                    ),
+                    SelectedSocketDataAdmission::Installed
+                ));
+            }
+            let recipe = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+                dreamvm_term::OwnedTerm::portable_small(73).unwrap(),
+            )
+            .into_alias_signal_with_storage(
+                alias,
+                dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+                true,
+                Vec::with_capacity(1),
+            );
+            let delivery = scheduler
+                .kernel
+                .state
+                .prepare_resident_delivery_route(&pid)
+                .unwrap()
+                .unwrap()
+                .prepare_signal_recipe(recipe)
+                .unwrap_or_else(|_| panic!("the exact self alias reserves its arrival"));
+            scheduler.kernel.with_resident_owner(|owner| {
+                assert!(
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                        .unwrap()
+                );
+            });
+            if !deferred_first {
+                assert!(matches!(
+                    scheduler.kernel.drain_selected_resident_staging(&pid, None),
+                    ResidentStagedDrainOutcome::SignalBoundary {
+                        retirement_incident: false
+                    }
+                ));
+                assert!(matches!(
+                    scheduler.kernel.install_selected_http_delivery(
+                        &pid,
+                        dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                        dreamvm_resources::socket_delivery::SocketIdentity::Port(port),
+                        dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                        true,
+                    ),
+                    SelectedSocketDataAdmission::Installed
+                ));
+            }
+            let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            let fetch = lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    resident.begin_inbox_fetch(ResidentInboxFetchKind::Free)
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+            if matches!(fetch, ResidentInboxFetchStep::Service { charge: false }) {
+                assert!(matches!(
+                    scheduler
+                        .kernel
+                        .drain_selected_resident_staging_with_intent(
+                            &pid,
+                            None,
+                            ResidentStagedDrainIntent::RequiredInboxPrefix,
+                            None,
+                            None,
+                        ),
+                    ResidentStagedDrainOutcome::Drained {
+                        retirement_incident: false
+                    }
+                ));
+                assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
+            } else {
+                assert_eq!(fetch, ResidentInboxFetchStep::Complete { charge: false });
+            }
+            let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    if retained_alias {
+                        assert!(matches!(
+                            resident
+                                .process_mut()
+                                .admit_next_resident_signal_fold(false),
+                            dreamvm_process::ResidentSignalFoldAdmission::Accepted(_)
+                        ));
+                    }
+                    assert!(resident.process().has_deferred_message_builders());
+                    assert!(!resident.prepare_self_snapshot());
+                    assert!(
+                        !resident.self_snapshot_prefix(),
+                        "self aliases use the private deferred selector"
+                    );
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+            let late = scheduler
+                .kernel
+                .state
+                .prepare_resident_delivery_route(&pid)
+                .unwrap()
+                .unwrap()
+                .prepare_dist_unlink_ack(pid.clone(), 9)
+                .unwrap_or_else(|_| panic!("the later suffix remains accepted"));
+            scheduler.kernel.with_resident_owner(|owner| {
+                assert!(
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, late).unwrap()
+                );
+            });
+            let mut completed = false;
+            for _ in 0..16 {
+                scheduler
+                    .kernel
+                    .drain_native_process_signals_without_service(&pid);
+                if scheduler.kernel.complete_required_inbox_prefix(&pid) {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(
+                completed,
+                "the captured alias and bounded deferred source both settle"
+            );
+            let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    assert!(!resident.process().has_deferred_message_builders());
+                    assert!(!resident.process().has_pending_signals());
+                    assert_eq!(resident.process().inbox.inner_message_count(), 3);
+                    let candidate = resident
+                        .process()
+                        .inbox
+                        .current_beam_receive_candidate()
+                        .unwrap()
+                        .expect("the priority alias remains the first candidate");
+                    resident
+                        .process()
+                        .inbox
+                        .with_resident_receive_candidate_words(&candidate, |word, _| {
+                            assert_eq!(
+                                word,
+                                dreamvm_term::execution_word_proof().small(73).unwrap()
+                            );
+                        })
+                        .unwrap();
+                    for _ in 0..2 {
+                        assert!(
+                            resident.prepare_self_snapshot(),
+                            "reuse the completed Free receipt"
+                        );
+                    }
+                    let owner = resident.process_mut().take_arrival_owner_claim().unwrap();
+                    assert_eq!(
+                        owner.pending_len(),
+                        1,
+                        "the later suffix is never recaptured"
+                    );
+                    resident.process_mut().restore_arrival_owner_claim(owner);
+                    assert!(resident.acknowledge_current_inbox_fetch(ResidentInboxFetchKind::Free));
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+        }
+    }
+
+    #[test]
     fn self_snapshot_builds_only_inner_data_and_retains_its_free_fetch_on_retry() {
         use dreamvm_process::ResidentInboxFetchKind;
         for behind_control in [false, true] {

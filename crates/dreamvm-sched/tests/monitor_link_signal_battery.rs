@@ -120,7 +120,7 @@ fn run_fixture_entry(function: &str, expected: &str) {
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
-    for fixture in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+    for fixture in ["otp/erlang", "otp/lists"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .expect("parse the pinned runtime wrappers");
         let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())

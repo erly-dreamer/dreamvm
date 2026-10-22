@@ -10310,6 +10310,7 @@ fn heavy_tail_return_receipt_requires_authored_heavy_call() {
     call.tail = true;
     for site in [
         ResidentStatelessBifSite::CallExt,
+        ResidentStatelessBifSite::TailApply,
         ResidentStatelessBifSite::Bif,
         ResidentStatelessBifSite::GcBif,
         ResidentStatelessBifSite::NifStartBifIntercept,
@@ -11164,4 +11165,39 @@ fn await_return_attachment_pays_only_the_committed_return() {
             0
         );
     }
+}
+
+#[test]
+fn light_tail_return_receipt_requires_authored_call_ext_only() {
+    let table = Arc::new(BifTable::new());
+    let bif = table
+        .resolve_bif(&Atom::known("erlang"), &Atom::known("monotonic_time"), 0)
+        .unwrap();
+    let mut process = make_process();
+    process.bif_table = Some(table);
+    for (site, expected) in [
+        (ResidentStatelessBifSite::CallExtOnly, 1),
+        (ResidentStatelessBifSite::NifStartBifIntercept, 1),
+        (ResidentStatelessBifSite::TailApply, 0),
+        (ResidentStatelessBifSite::CallExt, 0),
+    ] {
+        process.fcalls = 100;
+        process.charge_resident_stateless_tail_return(bif, site);
+        assert_eq!(process.fcalls, 100 - expected, "{site:?}");
+    }
+    for site in [
+        DispatchSite::ApplyLast,
+        DispatchSite::CallFunLast,
+        DispatchSite::Apply2 { is_tail: true },
+        DispatchSite::Apply3 { is_tail: true },
+    ] {
+        assert_eq!(
+            site.resident_bif_site(),
+            ResidentStatelessBifSite::TailApply
+        );
+    }
+    assert_eq!(
+        DispatchSite::CallExtOnly.resident_bif_site(),
+        ResidentStatelessBifSite::CallExtOnly,
+    );
 }
