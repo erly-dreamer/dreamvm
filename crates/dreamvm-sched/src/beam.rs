@@ -9743,7 +9743,7 @@ mod tests {
                 break;
             }
         }
-        let Some(ResidentIntrospectResult::Term(snapshot)) = snapshot else {
+        let Some(ResidentIntrospectResult::Term { value: snapshot, .. }) = snapshot else {
             panic!("activated task must publish a frame snapshot");
         };
         let snapshot = snapshot.into_owned().unwrap();

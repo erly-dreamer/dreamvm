@@ -3392,12 +3392,13 @@ fn selected_process_info_trap<'call>(
             | dreamvm_resources::ResidentIntrospectResult::TraceInfo(_) => {
                 panic!("a process-info request receives only its own result purpose")
             }
-            dreamvm_resources::ResidentIntrospectResult::Term(value) => {
-                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::with_reductions(
-                    dreamvm_error::resume::return_detached(value),
-                    item_reductions,
-                ))
-            }
+            dreamvm_resources::ResidentIntrospectResult::Term {
+                value,
+                work_reductions,
+            } => dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::with_reductions(
+                dreamvm_error::resume::return_detached(value),
+                item_reductions.saturating_add(work_reductions),
+            )),
         }
     }))
 }
@@ -3471,8 +3472,9 @@ fn bif_process_info_selected<'call>(
     };
     // OTP 29.0.5 erl_bif_info.c::erts_process_info calls process_info_aux
     // once per distinct atom index and once per dictionary tuple occurrence.
-    // An empty list costs zero. Charge only once the target confirms a
-    // result, since an absent target can be discovered after admission.
+    // The target adds process_info_aux's observed collection work to its
+    // reply. An empty list costs zero. Charge only once the target confirms
+    // a result, since an absent target can be discovered after admission.
     selected_process_info_trap(wait, items)
 }
 
@@ -6434,7 +6436,7 @@ fn bif_process_display_selected<'call>(
                     },
                 ))
             }
-            dreamvm_resources::ResidentIntrospectResult::Term(value) => {
+            dreamvm_resources::ResidentIntrospectResult::Term { value, .. } => {
                 dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_detached(value))
             }
             dreamvm_resources::ResidentIntrospectResult::DebuggerContextUnavailable

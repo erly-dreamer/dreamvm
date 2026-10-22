@@ -2631,8 +2631,8 @@ impl ProcessKernel {
                         )
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     pins.extend(process_pins);
-                    let build_plan = if matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay) {
-                        prepare_selected_process_display_plan("badarg")
+                    let (build_plan, work_reductions) = if matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay) {
+                        prepare_selected_process_display_plan("badarg").map(|plan| (plan, 0))
                     } else {
                         prepare_selected_introspect_plan(
                         parsed,
@@ -2650,7 +2650,7 @@ impl ProcessKernel {
                         &mut heap_scope, term_lease, atom_table, build_plan, pins,
                     )?;
                     let request = process.rare_mut().pending_introspect.remove(0);
-                    let completion = request.select_result(detached);
+                    let completion = request.select_result(detached, work_reductions);
                     process.clear_selected_taskless_introspect_source();
                     Ok(Some((completion.0, completion.1, retirement_incident)))
                 },

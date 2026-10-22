@@ -35,14 +35,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             parsed,
             false,
         )?;
-        let (plan, pins, display) = prepared.ok_or(Failure::TerminalInstall)?;
+        let (plan, pins, display, work_reductions) = prepared.ok_or(Failure::TerminalInstall)?;
         debug_assert!(display.is_none());
         let built = self.build_running_resident_stateless_term(task, heap_scope, plan, pins)?;
         // OTP-29.0.5 erl_bif_info.c::process_info_bif builds its snapshot
         // before BUMP_REDS, whose debit clamps at the current allowance.
         let allowance = u32::try_from(task.interp.fcalls.max(0)).unwrap_or(u32::MAX);
-        task.interp
-            .charge_resident_yielding_reductions(item_reductions.min(allowance));
+        task.interp.charge_resident_yielding_reductions(
+            item_reductions
+                .saturating_add(work_reductions)
+                .min(allowance),
+        );
         task.interp
             .finish_direct_process_bif_return_build(call, built.built)?;
         report_running_resident_stateless_build_retirement(
@@ -227,7 +230,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 _ => SelectedIntrospectTargetBuildFailure::Fatal,
             })?;
-        let Some((plan, pins, display_output)) = prepared else {
+        let Some((plan, pins, display_output, work_reductions)) = prepared else {
             let request = self.process_mut().rare_mut().pending_introspect.remove(0);
             let (reply, source) = request.select_debugger_context_unavailable();
             task.interp.clear_resident_introspect_source();
@@ -241,7 +244,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             pins,
         )?;
         let request = self.process_mut().rare_mut().pending_introspect.remove(0);
-        let (reply, source) = request.select_result(detached);
+        let (reply, source) = request.select_result(detached, work_reductions);
         task.interp.clear_resident_introspect_source();
         Ok(Some(
             SelectedIntrospectCompletion::new(reply, source)
@@ -268,6 +271,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PreparedTermBuildPlan,
             Vec<RegionSetPinnedTerm>,
             Option<Vec<u8>>,
+            u32,
         )>,
         dreamvm_interp::ResidentStatelessBifFailure,
     > {
@@ -365,8 +369,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let registered_name = self.context.state.registered_name(&process_snapshot.pid);
         let local_node = self.context.state.local_node();
         let display_output = display.then(|| std::mem::take(&mut execution_snapshot.backtrace));
-        let plan = if display_output.is_some() {
-            prepare_selected_process_display_plan("true")
+        let (plan, work_reductions) = if display_output.is_some() {
+            prepare_selected_process_display_plan("true").map(|plan| (plan, 0))
         } else {
             prepare_selected_introspect_plan(
                 parsed,
@@ -380,7 +384,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             )
         }
         .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
-        Ok(Some((plan, pins, display_output)))
+        Ok(Some((plan, pins, display_output, work_reductions)))
     }
 
     /// Replace a local timer-access placeholder with its exact synchronous

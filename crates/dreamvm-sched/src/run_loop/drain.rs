@@ -20819,7 +20819,7 @@ mod resident_locality_tests {
             "the original child must complete normally within its stage bound"
         );
         scheduler.drain_resident_signal_wakeups();
-        let Poll::Ready(ResidentIntrospectResult::Term(result)) =
+        let Poll::Ready(ResidentIntrospectResult::Term { value: result, .. }) =
             Pin::new(&mut wait).poll(&mut context)
         else {
             panic!("task-backed introspection must deliver its canonical result");

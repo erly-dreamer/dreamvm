@@ -585,16 +585,59 @@ pub(crate) fn prepare_selected_introspect_plan(
     message_pins: Vec<usize>,
     seq_trace: Option<dreamvm_process::SelectedProcessInfoSeqTraceSnapshot>,
     pin_count: usize,
-) -> Result<PreparedTermBuildPlan, ()> {
+) -> Result<(PreparedTermBuildPlan, u32), ()> {
     use dreamvm_interp::SelectedIntrospectParsedKey;
     use dreamvm_process::{ProcessPriority, SelectedProcessInfoStatus};
     use dreamvm_term::OwnedBinaryBytes;
 
     if parsed.debugger.is_some() {
         return match execution.debugger_plan {
-            Some(plan) => Ok(plan),
-            None => prepare_selected_process_display_plan("running"),
+            Some(plan) => Ok((plan, 0)),
+            None => prepare_selected_process_display_plan("running").map(|plan| (plan, 0)),
         };
+    }
+
+    // OTP-29.0.5 erl_bif_info.c::erts_process_info caches each atom item
+    // once, while dictionary tuple occurrences each pay their base item cost.
+    // process_info_aux adds these collection fees to that base after observing
+    // the target. Use the exact prepared collections, including sensitive
+    // message/dictionary masking, rather than measuring the rebuilt result.
+    let requested = |name: &str| {
+        parsed.keys.iter().any(
+            |key| matches!(key, SelectedIntrospectParsedKey::Atom(atom) if atom.as_str() == name),
+        )
+    };
+    let mut work_reductions = 0u32;
+    for (name, count) in [
+        ("messages", message_pins.len()),
+        ("links", process.links.len()),
+        (
+            "monitors",
+            process
+                .monitors
+                .len()
+                .saturating_add(process.port_monitors.len()),
+        ),
+        ("monitored_by", process.monitored_by.len()),
+        ("suspending", process.suspending.len()),
+        ("dictionary", execution.dictionary.len()),
+        ("memory", process.message_queue_len),
+        (
+            "total_heap_size",
+            if process.message_queue_data_off_heap {
+                0
+            } else {
+                process.message_queue_len
+            },
+        ),
+    ] {
+        if requested(name) {
+            work_reductions =
+                work_reductions.saturating_add(u32::try_from(count / 4).unwrap_or(u32::MAX));
+        }
+    }
+    if requested("magic_ref") {
+        work_reductions = work_reductions.saturating_add(10);
     }
 
     let dreamvm_interp::SelectedIntrospectParsedRequest {
@@ -1007,7 +1050,7 @@ pub(crate) fn prepare_selected_introspect_plan(
         builder.select_result(result)
     })
     .map_err(|_| ())?;
-    Ok(plan)
+    Ok((plan, work_reductions))
 }
 
 /// Build the same selected reply outside the observed process's heap.

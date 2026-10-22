@@ -1252,12 +1252,22 @@ name targets; it is not replaced by the PID-monitor shape test.
 Both arities apply their item receipt after snapshot capture. The `/1`
 descriptor adds no fixed precharge; its canonical default-key list also names
 its item receipt. `/2` bills each distinct atom key once and each dictionary
-tuple occurrence independently. The direct self consumer and foreign reply
-future retain the same producer-authored scalar receipt. This follows
-OTP-29.0.5 `erl_bif_info.c::process_info_bif`, whose `BUMP_REDS` follows
-`erts_process_info`; the `reductions` item therefore excludes the query's own
-item charge. Snapshot, plan and result installation reuse the existing root
-inventory and direct process-BIF return/retirement conventions.
+tuple occurrence independently. Shared target preparation also records
+collection work from its actual snapshot: one reduction per four messages,
+links, monitors, monitored-by owners, suspending owners or dictionary entries.
+Sensitive messages and dictionary entries contribute no collection work.
+`memory` charges the physical queue length divided by four; `total_heap_size`
+adds that fee only for an on-heap queue. `magic_ref` adds its fixed body cost.
+Each atom's work is counted once even when its result appears repeatedly.
+
+The direct self consumer clamps the combined item and collection receipt to
+its current allowance. A foreign reply carries the collection receipt beside
+its existing detached value and combines it with the caller's retained item
+receipt after snapshot capture. Its resumed-caller allowance boundary remains
+under qualification. OTP-29.0.5 `erl_bif_info.c::process_info_bif` applies
+`BUMP_REDS` after `erts_process_info`; the `reductions` item therefore excludes
+the query's own item charge. Snapshot, plan and result installation reuse the
+existing root inventory and direct process-BIF return/retirement conventions.
 
 Selected process exit resolves its trace destination from the explicit
 `VmRegistries` owned by the scheduler. Route priority remains custom module,

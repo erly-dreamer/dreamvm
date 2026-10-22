@@ -39,7 +39,7 @@
 %% scheduler and pass its pid as ReadyTo or ReplyTo; its exit value is the first
 %% message it receives.
 -module(process_info_selected_transport).
--export([target/1, marker/3, probe/3, probe_tail/2, self_status/1, self_query_contract/0, self_query_receive_probe/0,
+-export([target/1, marker/3, probe/3, probe_tail/2, self_status/1, self_query_contract/0, self_query_receive_probe/0, populated_query_contract/0,
          probe_with_prequeued_marker/4, killer/2,
          request_then_kill/3, kill_then_request/3, hibernated_target/1,
          hibernated_target_resume/1, suspend_then_probe/3,
@@ -101,8 +101,11 @@ self_status(ReplyTo) ->
 %% A direct self query retains its current slot, and captures reductions
 %% before applying its item debit. Validation runs outside measured calls.
 self_query_contract() ->
+    self_query_worker(fun self_query_contract_worker/0).
+
+self_query_worker(F) ->
     Parent = self(),
-    {Pid, Ref} = spawn_opt(fun() -> Parent ! {self(), self_query_contract_worker()} end,
+    {Pid, Ref} = spawn_opt(fun() -> Parent ! {self(), F()} end,
                           [monitor, {min_heap_size, 1000000},
                            {min_bin_vheap_size, 1000000}]),
     receive
@@ -153,6 +156,99 @@ self_query_contract_worker() ->
     {self_queries, [Key || {Key, _} <- All],
      {AllReceipt, AllSnapshot - AllBefore},
      {ListReceipt, ListSnapshot - ListBefore}, Badarg}.
+
+%% Populate every cardinality-bearing item beyond its first four entries.
+%% Result validation and GC observations stay outside the receipt intervals.
+populated_query_contract() ->
+    self_query_worker(fun populated_query_worker/0).
+
+populated_query_worker() ->
+    populate_query_data(),
+    Owner = self(),
+    Peers = [spawn_link(fun() ->
+                           erlang:monitor(process, Owner),
+                           Owner ! {population_ready, self()},
+                           receive population_stop -> ok end
+                       end) || _ <- lists:seq(1, 4)],
+    lists:foreach(fun(Pid) ->
+                      erlang:monitor(process, Pid),
+                      receive {population_ready, Pid} -> ok end,
+                      true = erlang:suspend_process(Pid)
+                  end, Peers),
+    {garbage_collection, GcBefore} = erlang:process_info(self(), garbage_collection),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcBefore),
+    {AllReceipt, AllBefore, All} = self_query_measure(fun self_query_all_tail/0),
+    {reductions, AllSnapshot} = lists:keyfind(reductions, 1, All),
+    4 = length(element(2, lists:keyfind(links, 1, All))),
+    8 = length(element(2, lists:keyfind(dictionary, 1, All))),
+    4 = length(element(2, lists:keyfind(suspending, 1, All))),
+    {message_queue_len, 8} = lists:keyfind(message_queue_len, 1, All),
+    Keys = [messages, messages, links, monitors, monitored_by, suspending,
+            dictionary, dictionary, memory, total_heap_size, magic_ref,
+            {dictionary, {population, 1}}, {dictionary, {population, 1}}, reductions],
+    Populated = populated_query_receipt(Keys, false),
+    false = process_flag(sensitive, true),
+    Sensitive = populated_query_receipt(Keys, true),
+    true = process_flag(sensitive, false),
+    on_heap = process_flag(message_queue_data, off_heap),
+    OffHeap = populated_query_receipt(Keys, false),
+    off_heap = process_flag(message_queue_data, on_heap),
+    Foreign = populated_foreign_receipts(),
+    {garbage_collection, GcAfter} = erlang:process_info(self(), garbage_collection),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcAfter),
+    lists:foreach(fun(Pid) ->
+                      true = erlang:resume_process(Pid),
+                      Pid ! population_stop
+                  end, Peers),
+    {populated_queries, {AllReceipt, AllSnapshot - AllBefore},
+     Populated, Sensitive, OffHeap, Foreign}.
+
+populate_query_data() ->
+    lists:foreach(fun(I) ->
+                      put({population, I}, {value, I}),
+                      self() ! {population_message, I}
+                  end, lists:seq(1, 8)).
+
+populated_query_receipt(Keys, Sensitive) ->
+    {Receipt, Before, Result} = self_query_measure(fun() -> self_query_tail(Keys) end),
+    {reductions, Snapshot} = lists:keyfind(reductions, 1, Result),
+    ExpectedCount = case Sensitive of true -> 0; false -> 8 end,
+    ExpectedCount = length(element(2, lists:keyfind(messages, 1, Result))),
+    ExpectedCount = length(element(2, lists:keyfind(dictionary, 1, Result))),
+    4 = length(element(2, lists:keyfind(links, 1, Result))),
+    4 = length(element(2, lists:keyfind(monitors, 1, Result))),
+    5 = length(element(2, lists:keyfind(monitored_by, 1, Result))),
+    4 = length(element(2, lists:keyfind(suspending, 1, Result))),
+    {Receipt, Snapshot - Before}.
+
+populated_foreign_receipts() ->
+    Parent = self(),
+    {Target, Ref} = spawn_opt(fun() ->
+        populate_query_data(),
+        {garbage_collection, GcBefore} = erlang:process_info(self(), garbage_collection),
+        MinorGcs = lists:keyfind(minor_gcs, 1, GcBefore),
+        Parent ! {population_target_ready, self()},
+        receive population_stop -> ok end,
+        {garbage_collection, GcAfter} = erlang:process_info(self(), garbage_collection),
+        MinorGcs = lists:keyfind(minor_gcs, 1, GcAfter),
+        Parent ! {population_target_stopped, self()}
+    end, [monitor, {min_heap_size, 1000000}, {min_bin_vheap_size, 1000000}]),
+    receive {population_target_ready, Target} -> ok end,
+    {AllReceipt, _, All} = self_query_measure(fun() -> erlang:process_info(Target) end),
+    8 = length(element(2, lists:keyfind(dictionary, 1, All))),
+    {message_queue_len, 8} = lists:keyfind(message_queue_len, 1, All),
+    {ListReceipt, _, Result} = self_query_measure(fun() ->
+        erlang:process_info(Target, [messages, messages, dictionary, dictionary,
+                                    memory, total_heap_size, magic_ref])
+    end),
+    8 = length(element(2, lists:keyfind(messages, 1, Result))),
+    8 = length(element(2, lists:keyfind(dictionary, 1, Result))),
+    Target ! population_stop,
+    receive
+        {population_target_stopped, Target} -> ok;
+        {'DOWN', Ref, process, Target, Reason} -> erlang:error({population_target, Reason})
+    end,
+    {AllReceipt, ListReceipt}.
 
 self_query_receive_probe() ->
     self() ! first,

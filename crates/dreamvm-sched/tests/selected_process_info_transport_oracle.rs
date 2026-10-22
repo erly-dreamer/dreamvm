@@ -1659,13 +1659,22 @@ fn self_process_info_preserves_selected_receive_candidate() {
 
 #[test]
 fn direct_self_process_info_contract_matches_pinned_otp() {
+    process_info_contract_matches_pinned_otp("self_query_contract");
+}
+
+#[test]
+fn populated_process_info_receipts_match_pinned_otp() {
+    process_info_contract_matches_pinned_otp("populated_query_contract");
+}
+
+fn process_info_contract_matches_pinned_otp(function: &str) {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("the pinned OTP installation is available");
     otp.require_canonical_beam()
         .expect("the self-query oracle must be C BEAM");
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
     let eval = format!(
-        "{{module,{FIXTURE}}} = code:load_abs(\"{}\"), io:format(\"~w~n\", [{FIXTURE}:self_query_contract()]), halt().",
+        "{{module,{FIXTURE}}} = code:load_abs(\"{}\"), io:format(\"~w~n\", [{FIXTURE}:{function}()]), halt().",
         fixture.display(),
     );
     let output = std::process::Command::new(otp.executable("erl").expect("pinned erl executable"))
@@ -1687,12 +1696,12 @@ fn direct_self_process_info_contract_matches_pinned_otp() {
     harness
         .load_fixture(FIXTURE)
         .expect("load self-query fixture");
-    let result = harness.run_scheduled_etf(FIXTURE, "self_query_contract", &[]);
+    let result = harness.run_scheduled_etf(FIXTURE, function, &[]);
     let actual =
         dreamvm_etf::owned_to_etf(result.expect_ok()).expect("self-query result is portable");
     assert_eq!(
         actual, expected,
-        "self query behavior and raw item receipts match OTP"
+        "{function} behavior and raw query receipts match OTP"
     );
 }
 

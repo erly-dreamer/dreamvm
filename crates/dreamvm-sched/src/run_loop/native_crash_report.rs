@@ -580,7 +580,7 @@ impl Neighbours {
                     }
                     Poll::Ready(result) => result,
                 };
-                let ResidentIntrospectResult::Term(source) = result else {
+                let ResidentIntrospectResult::Term { value: source, .. } = result else {
                     self.refuse_query(purpose);
                     return Ok(Progress::Advanced);
                 };
