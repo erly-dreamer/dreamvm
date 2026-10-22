@@ -2483,7 +2483,7 @@ mod tests {
     #[test]
     fn canonical_bank_deopt_needs_exact_copy_guard_and_frontier() {
         use cranelift_codegen::ir::BlockCall;
-        for mutation in 0..4 {
+        for mutation in 0..6 {
             let (mut draft, identity) = draft("jit_callext_b", "add");
             assert!(verify_body(&draft, identity).is_some());
             let input = &draft.canonical_inputs[0];
@@ -2512,7 +2512,7 @@ mod tests {
                 2 => {
                     draft.canonical_inputs.remove(0);
                 }
-                _ => {
+                3 => {
                     let function = &mut draft.context.func;
                     let block = function.layout.inst_block(load).unwrap();
                     let guard = function.layout.last_inst(block).unwrap();
@@ -2543,6 +2543,30 @@ mod tests {
                     )
                     .expect("canonical-input relay retains valid CLIF");
                 }
+                4 => {
+                    let function = &mut draft.context.func;
+                    let mut block = function.layout.inst_block(load).unwrap();
+                    while let InstructionData::Brif { blocks, .. } = function.dfg.insts[function.layout.last_inst(block).unwrap()] {
+                        block = blocks[0].block(&function.dfg.value_lists);
+                    }
+                    let jump = function.layout.last_inst(block).unwrap();
+                    let fresh = function.layout.inst_block(load).unwrap();
+                    assert!(function.dfg.block_params(fresh).is_empty());
+                    let edge = BlockCall::new(fresh, [], &mut function.dfg.value_lists);
+                    let InstructionData::Jump { destination, .. } = &mut function.dfg.insts[jump] else { unreachable!() };
+                    *destination = edge;
+                    cranelift_codegen::verify_function(function,
+                        &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()))
+                        .expect("wrong fresh target retains valid CLIF");
+                }
+                _ => {
+                    let function = &mut draft.context.func;
+                    let budget = function.dfg.block_params(function.layout.blocks().next().unwrap())[5];
+                    let store = draft.exits.iter().find(|exit| exit.block == deopt).unwrap()
+                        .scalar_stores.iter().find(|(offset, _)| *offset == 0).unwrap().1;
+                    let paid = FuncCursor::new(function).at_inst(store).ins().iadd_imm(budget, -1);
+                    function.dfg.inst_args_mut(store)[0] = paid;
+                }
             }
             assert!(
                 draft.before_instruction_schema().is_ok(),
@@ -2552,6 +2576,26 @@ mod tests {
                 verify_body(&draft, identity).is_none(),
                 "canonical input mutation {mutation}"
             );
+        }
+    }
+
+    #[test]
+    fn charged_first_heads_use_their_original_paid_body() {
+        for head in ["charged_return", "charged_call"] {
+            let (draft, identity) = draft("jit_machine_child", head);
+            assert!(verify_body(&draft, identity).is_some(), "charged head {head}");
+            assert!(draft.canonical_inputs.is_empty(), "no unpaid unpack phase at a charged source");
+            let function = &draft.context.func;
+            let params = function.dfg.block_params(function.layout.blocks().next().unwrap());
+            let cfg = ControlFlowGraph::with_function(function);
+            let fresh = verify_refusal_frontier(&draft, params, &cfg).unwrap();
+            let source = draft.execution.iter().find(|ir| ir.source.entry.0 == identity.entry_label())
+                .unwrap().instructions().first().unwrap().source;
+            let debit = draft.debits.iter().find(|debit| debit.source == source).unwrap();
+            assert_ne!(debit.amount, 0);
+            let InstructionData::Jump { destination, .. } = function.dfg.insts[function.layout.last_inst(fresh).unwrap()]
+            else { panic!("charged head accepts canonical words without unpacking") };
+            assert_eq!(destination.block(&function.dfg.value_lists), function.layout.inst_block(debit.instruction).unwrap());
         }
     }
 

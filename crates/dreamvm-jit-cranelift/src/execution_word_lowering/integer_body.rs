@@ -887,6 +887,12 @@ pub(crate) fn lower_integer_body(
             if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Nil))
     });
     #[cfg(feature = "integer-machine-child-jit")]
+    let tagged_words = tagged_words
+        // Each source has one publication debit phase. A charged entry cannot
+        // also publish an unpaid fresh-unpack failure at that same source.
+        // Keep canonical words in SSA and use its existing charged body.
+        || source_debit(&instructions[local_by_ip[&entry_ip]]) != 0;
+    #[cfg(feature = "integer-machine-child-jit")]
     if !tagged_words {
         // Fresh non-Small inputs stop at the genuine entry before any work.
         publication_sources.insert(entry_ip);
