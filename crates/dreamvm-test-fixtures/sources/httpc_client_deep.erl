@@ -1,4 +1,4 @@
-%% httpc_client_deep.erl -- DEEP differential probe of the httpc HTTP client.
+%% Deep differential probe of the httpc HTTP client.
 %%
 %% Where httpc_surface.erl proves the basic request/response surface
 %% (GET/POST/HEAD/DELETE, body_format, full_result, the sync/async shapes,
@@ -9,7 +9,7 @@
 %%   * autoredirect: 301/302/303/307/308 following, the method+body rules per
 %%     status (303 demotes POST to GET and drops the body; 307/308 preserve
 %%     both), relative-Location resolution, the no-error redirect cap (OTP does
-%%     NOT error on a redirect loop -- it surfaces the final redirect response),
+%%     NOT error on a redirect loop; it surfaces the final redirect response),
 %%     and autoredirect=false surfacing the 3xx directly.
 %%   * cookies: set_options({cookies,enabled}), a Set-Cookie response stored and
 %%     resent on the next request to the same domain (OTP's $Version=0/$Path=/
@@ -19,7 +19,7 @@
 %%     pid + stream_next/1 pull. stream_start headers keep transfer-encoding;
 %%     stream_end headers replace it with a synthesized content-length.
 %%   * async cancel: {sync,false} -> {ok, RequestId}; cancel_request/1 -> ok.
-%%   * keep-alive: two sequential requests reuse one connection (the responder's
+%%   * keep-alive: an available session reuses one connection (the responder's
 %%     per-connection counter proves it: body1="resp-0", body2="resp-1").
 %%   * profiles: inets:start(httpc, [{profile, P}]); per-profile set_options/2 +
 %%     get_options/2; httpc:request/5 against the profile.
@@ -27,8 +27,8 @@
 %%   * content-encoding: gzip -> httpc does NOT auto-decompress; the raw gzip
 %%     bytes are surfaced with content-encoding preserved.
 %%
-%% Discipline: every result is matched against the EXACT value OTP 29.0.1 /
-%% inets-9.7 produces, verified by running the same scenarios under the
+%% Discipline: every result is matched against the EXACT value OTP 29.0.5 /
+%% inets-9.7.1 produces, verified by running the same scenarios under the
 %% mise-pinned `erl`/escript before committing (see the lane oracles). A
 %% divergence makes an in-fixture pattern-match fail, crashing run/0; the Rust
 %% harness then reports the boot apply as failed and panics the test.
@@ -38,7 +38,7 @@
 %% fresh connection each time; the keep-alive route omits it and loops on the
 %% same socket so connection reuse is observable.
 %%
-%% OTP source authority: ~/github/erlang/otp/lib/inets/ (OTP 29.0.1).
+%% OTP source authority: lib/inets/ in the pinned OTP 29.0.5 source.
 -module(httpc_client_deep).
 -export([run/0]).
 
@@ -65,7 +65,7 @@ run() ->
     ok = t_stream_self(Base),
     ok = t_stream_self_once(Base),
     ok = t_async_cancel(Base),
-    ok = t_keepalive_reuse(Base),
+    ok = t_keepalive_reuse(Base, Port),
     ok = t_gzip_not_decompressed(Base),
     ok = t_get_options_defaults(),
     ok = t_profile(Base),
@@ -249,12 +249,38 @@ t_async_cancel(Base) ->
 %% responder loops on one socket with a per-connection counter, so the first
 %% body is "resp-0" and the second "resp-1". A fresh connection per request
 %% would yield "resp-0" twice.
-t_keepalive_reuse(Base) ->
+t_keepalive_reuse(Base, Port) ->
     {ok, {{"HTTP/1.1", 200, "OK"}, _H1, "resp-0"}} =
         httpc:request(get, {Base ++ "/ka", []}, [], []),
+    %% OTP 29.0.5 httpc_handler:answer_request/3 sends the response before
+    %% publishing session availability. Synchronize with that publication,
+    %% rather than assuming the handler completes before this caller runs.
+    %% which_sessions/0 exposes the tuple in httpc_internal.hrl:session.
+    Deadline = erlang:monotonic_time(millisecond) + 30000,
+    {Good, [], []} = httpc:which_sessions(),
+    [Session] = [S || S = {session, {{Host, SessionPort}, _Handler},
+                          false, http, _Socket, _SocketType, _QueueLength,
+                          keep_alive, _Available} <- Good,
+                     Host =:= "127.0.0.1", SessionPort =:= Port],
+    {session, SessionId, false, http, _, _, _, keep_alive, Available} = Session,
+    ok = wait_keepalive_available(SessionId, Available, Deadline),
     {ok, {{"HTTP/1.1", 200, "OK"}, _H2, "resp-1"}} =
         httpc:request(get, {Base ++ "/ka", []}, [], []),
     ok.
+
+%% The readiness wait shares the responder's existing 30000 ms receive bound.
+%% Retain the original handler identity so another connection cannot satisfy it.
+wait_keepalive_available(_SessionId, true, Deadline) ->
+    true = erlang:monotonic_time(millisecond) < Deadline,
+    ok;
+wait_keepalive_available(SessionId, false, Deadline) ->
+    true = erlang:monotonic_time(millisecond) < Deadline,
+    erlang:yield(),
+    {Good, [], []} = httpc:which_sessions(),
+    [Session] = [S || S = {session, Id, _, _, _, _, _, _, _} <- Good,
+                     Id =:= SessionId],
+    {session, SessionId, false, http, _, _, _, keep_alive, Available} = Session,
+    wait_keepalive_available(SessionId, Available, Deadline).
 
 %% ----------------------------------------------------------------------------
 %% gzip is not auto-decompressed.
