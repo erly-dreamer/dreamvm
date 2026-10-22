@@ -10717,16 +10717,11 @@ fn debugger_inspection_frozen_native_masks_use_register_extent() {
     process.seed_activated_dispatch_module(&module);
     process.x_regs[0] = proof.small(17).unwrap();
     let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
-    process.native_local_call.active = Some(
-        crate::selected_native_entry::NativeLocalCallState::new_for_debugger_test(owner, 2),
-    );
+    process.native_local_call.active =
+        Some(crate::selected_native_entry::NativeLocalCallState::new_for_debugger_test(owner, 2));
     process.native_local_call.bank = Some(
-        crate::selected_native_entry::NativeIntegerBank::try_new(
-            4,
-            proof.nil(),
-            proof.non_value(),
-        )
-        .unwrap(),
+        crate::selected_native_entry::NativeIntegerBank::try_new(4, proof.nil(), proof.non_value())
+            .unwrap(),
     );
     let domain = dreamvm_term::VmIdentityDomain::new();
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
@@ -10747,7 +10742,7 @@ fn debugger_inspection_frozen_native_masks_use_register_extent() {
         heap.with_term_scope(|mut scope| {
             let mut pins = Vec::new();
             for index in 0..=extent {
-                process
+                let plan = process
                     .prepare_debugger_inspection(
                         &process_bifs,
                         &mut scope,
@@ -10760,6 +10755,7 @@ fn debugger_inspection_frozen_native_masks_use_register_extent() {
                     )
                     .unwrap();
                 assert_eq!(pins.len(), (index + 1).min(extent));
+                drop(plan);
             }
         });
     }
@@ -10778,7 +10774,7 @@ fn debugger_inspection_frozen_native_masks_use_register_extent() {
     assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
     heap.with_term_scope(|mut scope| {
         let mut pins = Vec::new();
-        process
+        let plan = process
             .prepare_debugger_inspection(
                 &process_bifs,
                 &mut scope,
@@ -10791,6 +10787,7 @@ fn debugger_inspection_frozen_native_masks_use_register_extent() {
             )
             .expect("the ordinary X0 is used instead of an unpublished bank word");
         assert_eq!(pins.len(), 1);
+        drop(plan);
     });
 }
 
