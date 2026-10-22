@@ -1022,7 +1022,8 @@ pub(crate) fn lower_integer_body(
     #[cfg(feature = "integer-machine-child-jit")]
     let mut canonical_inputs = {
         let mut inputs = Vec::new();
-        inputs.try_reserve_exact(publication_sources.len() + 1)
+        inputs
+            .try_reserve_exact(publication_sources.len() + 1)
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
         inputs
     };
@@ -1031,7 +1032,8 @@ pub(crate) fn lower_integer_body(
         let deopt = builder.create_block();
         builder.set_cold_block(deopt);
         let mut loads = Vec::new();
-        loads.try_reserve_exact(head.arity as usize)
+        loads
+            .try_reserve_exact(head.arity as usize)
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
         canonical_inputs.push(IntegerBodyCanonicalInput {
             source: sites[&entry_ip].source,
@@ -1123,7 +1125,8 @@ pub(crate) fn lower_integer_body(
         #[cfg(feature = "integer-machine-child-jit")]
         if !tagged_words && !values.is_empty() {
             let loads = &mut canonical_inputs.last_mut().unwrap().loads;
-            loads.try_reserve_exact(reload_loads.len())
+            loads
+                .try_reserve_exact(reload_loads.len())
                 .map_err(|_| RecursiveCallPublicationError::Storage)?;
             loads.extend(reload_loads.iter().copied());
         }
@@ -1579,8 +1582,13 @@ pub(crate) fn lower_integer_body(
                 let done = builder.create_block();
                 builder.ins().brif(has_parent, restore, &[], done, &[]);
                 switch_to_block(&mut builder, done, &variables);
-                let (term_stores, _normalization_stores, scalar_stores) =
-                    publish(&mut builder, site, &variables, inputs, PublishedWords::Variables)?;
+                let (term_stores, _normalization_stores, scalar_stores) = publish(
+                    &mut builder,
+                    site,
+                    &variables,
+                    inputs,
+                    PublishedWords::Variables,
+                )?;
                 emitted_exits
                     .try_reserve(1)
                     .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -1624,7 +1632,10 @@ pub(crate) fn lower_integer_body(
                     let small = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
                     let accepted = builder.create_block();
                     let deopt = exit_block(
-                        &mut builder, site, IntegerBodyExit::Deopt, &mut pending_exits,
+                        &mut builder,
+                        site,
+                        IntegerBodyExit::Deopt,
+                        &mut pending_exits,
                     )?;
                     builder.ins().brif(small, accepted, &[], deopt, &[]);
                     switch_to_block(&mut builder, accepted, &variables);
@@ -1746,8 +1757,13 @@ pub(crate) fn lower_integer_body(
     builder.ins().return_(&[status]);
     for (block, site, exit) in pending_exits {
         switch_to_block(&mut builder, block, &variables);
-        let (term_stores, _normalization_stores, scalar_stores) =
-            publish(&mut builder, site, &variables, inputs, PublishedWords::Variables)?;
+        let (term_stores, _normalization_stores, scalar_stores) = publish(
+            &mut builder,
+            site,
+            &variables,
+            inputs,
+            PublishedWords::Variables,
+        )?;
         emitted_exits
             .try_reserve(1)
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -1773,9 +1789,15 @@ pub(crate) fn lower_integer_body(
         switch_to_block(&mut builder, input.deopt, &variables);
         let site = sites[&input.source.offset.index()];
         let (term_stores, normalization_stores, scalar_stores) = publish(
-            &mut builder, site, &variables, inputs, PublishedWords::CanonicalBank,
+            &mut builder,
+            site,
+            &variables,
+            inputs,
+            PublishedWords::CanonicalBank,
         )?;
-        emitted_exits.try_reserve(1).map_err(|_| RecursiveCallPublicationError::Storage)?;
+        emitted_exits
+            .try_reserve(1)
+            .map_err(|_| RecursiveCallPublicationError::Storage)?;
         emitted_exits.push(IntegerBodyEmittedExit {
             source: site.source,
             block: input.deopt,
@@ -2180,10 +2202,16 @@ fn publish(
         let word = match words {
             PublishedWords::Variables => {
                 let scalar = builder.use_var(register_variable(variables, register)?);
-                if variables.tagged_words { scalar } else { tag_small(builder, scalar) }
+                if variables.tagged_words {
+                    scalar
+                } else {
+                    tag_small(builder, scalar)
+                }
             }
             #[cfg(feature = "integer-machine-child-jit")]
-            PublishedWords::CanonicalBank => builder.ins().load(I64, MemFlagsData::new(), base, offset),
+            PublishedWords::CanonicalBank => {
+                builder.ins().load(I64, MemFlagsData::new(), base, offset)
+            }
         };
         let store = builder.ins().store(MemFlagsData::new(), word, base, offset);
         term_stores.push((value, store, word));

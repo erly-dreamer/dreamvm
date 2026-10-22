@@ -86,14 +86,25 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
         };
         let coordinate = *function.dfg.inst_results(parent.coordinate_load).first()?;
         if destination.args(&function.dfg.value_lists).count() != 1
-            || !same(function, destination.args(&function.dfg.value_lists).next()?.as_value()?, coordinate)
+            || !same(
+                function,
+                destination
+                    .args(&function.dfg.value_lists)
+                    .next()?
+                    .as_value()?,
+                coordinate,
+            )
         {
             return None;
         }
         let cfg = ControlFlowGraph::with_function(function);
         let dom = DominatorTree::with_function(function, &cfg);
         if !dom.dominates(parent.term_load, parent.dispatch_branch, &function.layout)
-            || !dom.dominates(parent.coordinate_load, parent.dispatch_branch, &function.layout)
+            || !dom.dominates(
+                parent.coordinate_load,
+                parent.dispatch_branch,
+                &function.layout,
+            )
         {
             return None;
         }
@@ -108,8 +119,14 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
             let guard = function.layout.last_inst(parent.block)?;
             let [accepted, deopt] = small_word_branch(function, guard, saved)?;
             if accepted != dispatch
-                || cfg.pred_iter(dispatch).map(|pred| pred.inst).collect::<BTreeSet<_>>() != BTreeSet::from([guard])
-                || !draft.exits.iter().any(|exit| exit.block == deopt && exit.source == parent.source && exit.exit as u32 == 3)
+                || cfg
+                    .pred_iter(dispatch)
+                    .map(|pred| pred.inst)
+                    .collect::<BTreeSet<_>>()
+                    != BTreeSet::from([guard])
+                || !draft.exits.iter().any(|exit| {
+                    exit.block == deopt && exit.source == parent.source && exit.exit as u32 == 3
+                })
             {
                 return None;
             }

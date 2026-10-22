@@ -2062,14 +2062,22 @@ fn execute(
     #[cfg(all(test, feature = "integer-machine-child-jit"))]
     if status == 3
         && frame.parent_count != 0
-        && matches!(module.instructions.get(site.source().offset.index()), Some(Instruction::Return))
+        && matches!(
+            module.instructions.get(site.source().offset.index()),
+            Some(Instruction::Return)
+        )
     {
-        let opaque = loan.with_integer_bank(|bank| {
-            bank.parents[frame.parent_count - 1].y0 & dreamvm_term::fixnum::TAG_MASK
-                != dreamvm_term::fixnum::SMALL_TAG
-        }).map_err(|_| ())?;
+        let opaque = loan
+            .with_integer_bank(|bank| {
+                bank.parents[frame.parent_count - 1].y0 & dreamvm_term::fixnum::TAG_MASK
+                    != dreamvm_term::fixnum::SMALL_TAG
+            })
+            .map_err(|_| ())?;
         observation::record_parent_return_stop(
-            module.metadata.source_identity, frame.source, frame.parent_count, opaque,
+            module.metadata.source_identity,
+            frame.source,
+            frame.parent_count,
+            opaque,
         );
     }
     if (status == 1 && quiet_enabled) || private_deopt {
