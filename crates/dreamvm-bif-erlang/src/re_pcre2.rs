@@ -329,7 +329,7 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
     // Keep the original start directives ahead of inline flags and the
     // candidate-start assertion. The metadata parser also identifies their
     // exact extent without reinterpreting ordinary control verbs.
-    let (_, _, body) = leading_metadata(pattern_str, flags);
+    let (_, newline, body) = leading_metadata(pattern_str, flags);
     out.push_str(&pattern_str[..pattern_str.len() - body.len()]);
     // `dupnames` -> the inline `(?J)` option so PCRE2 ACCEPTS duplicate named
     // groups and records each in its name table. The `pcre2` crate's builder
@@ -359,9 +359,17 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
     }
     if flags.anchored {
         // An orphan \E is ignored by PCRE2 and closes an unterminated \Q.
-        // The mode change/newline also terminate a trailing extended comment
-        // without adding a matching character outside that mode.
-        out.push_str("\\E(?x)\n)");
+        // Always enter a comment before its exact compiled newline, which
+        // PCRE2 consumes with the comment. This also keeps a NUL separator
+        // from becoming a literal matching character outside a comment.
+        out.push_str(r"\E(?x)#");
+        out.push_str(match newline {
+            Some(NewlineConvention::Lf | NewlineConvention::Any) => "\n",
+            Some(NewlineConvention::Cr) => "\r",
+            Some(NewlineConvention::CrLf | NewlineConvention::AnyCrLf) => "\r\n",
+            None => "\0",
+        });
+        out.push(')');
     }
     out
 }

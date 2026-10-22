@@ -306,6 +306,15 @@ const OPTIONAL_PROBE: &str = r#"
     Pr("pcre2_atstart_keep_alternative", re:run(<<"foobar">>,<<"(|foo\\Kbar)">>,[notempty_atstart,{newline,crlf},{capture,first}])),
     Pr("pcre2_anchored_recursion", re:run(<<"x(a(b)c)y">>,<<"\\((?:[^()]|(?R))*\\)">>,[anchored,{offset,1},{newline,crlf},{capture,first}])),
     Pr("pcre2_anchor_extended_tail", re:run(<<"foobar">>,<<"(*UTF)(*CRLF)(?x)foo\\Kbar # tail">>,[anchored])),
+    lists:foreach(fun({Name,Directive}) ->
+        TailPattern = <<Directive/binary,"(?x)foo\\Kbar # tail">>,
+        Pr(Name,re:run(<<"foobar">>,TailPattern,[anchored]))
+    end,[{"pcre2_anchor_tail_lf",<<"(*LF)">>},
+         {"pcre2_anchor_tail_cr",<<"(*CR)">>},
+         {"pcre2_anchor_tail_anycrlf",<<"(*ANYCRLF)">>},
+         {"pcre2_anchor_tail_any",<<"(*ANY)">>},
+         {"pcre2_anchor_tail_nul",<<"(*NUL)">>}]),
+    Pr("pcre2_anchor_plain_nul", re:run(<<"foobar">>,<<"(*NUL)foo\\Kbar">>,[anchored])),
     Pr("pcre2_anchor_quote_tail", re:run(<<"a.b">>,<<"(*CRLF)\\Qa.b">>,[anchored])),
     Pr("pcre2_anchor_invalid_group", Bg(fun() -> re:run(<<"a">>,<<")(">>,[anchored,{newline,crlf}]) end)),
 "#;
@@ -456,6 +465,12 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
         "pcre2_atstart_keep_alternative={match,[{3,3}]}",
         "pcre2_anchored_recursion={match,[{1,7}]}",
         "pcre2_anchor_extended_tail={match,[{3,3}]}",
+        "pcre2_anchor_tail_lf={match,[{3,3}]}",
+        "pcre2_anchor_tail_cr={match,[{3,3}]}",
+        "pcre2_anchor_tail_anycrlf={match,[{3,3}]}",
+        "pcre2_anchor_tail_any={match,[{3,3}]}",
+        "pcre2_anchor_tail_nul={match,[{3,3}]}",
+        "pcre2_anchor_plain_nul={match,[{3,3}]}",
         "pcre2_anchor_quote_tail={match,[{0,3}]}",
         "pcre2_anchor_invalid_group=badarg",
     ] {
