@@ -7066,15 +7066,25 @@ mod tests {
                     declaration(plan.limits()),
                 );
                 if let NativeTextRequest::Bypass(reason) = &request {
+                    let function = module.function_at_ip(entry_ip).unwrap();
                     let error = PreparedIntegerTextArtifactBuild::prepare(
                         &module,
-                        module.function_at_ip(entry_ip).unwrap(),
+                        function,
                         &bifs,
                         plan.runtime().clone(),
                     )
                     .err();
+                    let lowering = crate::compiler::lower_execution_word_integer_body(
+                        &module,
+                        function,
+                        &bifs,
+                        cranelift_codegen::isa::CallConv::SystemV,
+                    ).err();
+                    let instructions = &module.instructions[
+                        module.function_instruction_range(function).unwrap()
+                    ];
                     panic!(
-                        "saved-parent control {head}: admission {reason:?}, preparation {error:?}"
+                        "saved-parent control {head} at {entry_ip}: admission {reason:?}, preparation {error:?}, lowering {lowering:?}; selected instructions {instructions:?}"
                     );
                 }
                 let waiter = pending(request);
