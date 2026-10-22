@@ -235,7 +235,9 @@ impl Next {
     }
 
     fn consume_enumeration_unit(&mut self) -> Option<YieldingBifStep> {
-        let allowance = self.allowance.expect("the current YCF invocation has a grant");
+        let allowance = self
+            .allowance
+            .expect("the current YCF invocation has a grant");
         self.enumeration_units += 1;
         if self.enumeration_units >= u64::from(allowance) * 15 {
             // YCF decrements before its <=0 test. The selected phase already
@@ -429,12 +431,16 @@ impl YieldingBifContinuation for Next {
                         _ => return self.badarg(context),
                     };
                     if self.ordered_more {
-                        context.replace_root(self.output, &[self.path, self.map], |builder, roots| {
-                            let keys = builder.existing(roots.get(0).unwrap())?;
-                            let map = builder.existing(roots.get(1).unwrap())?;
-                            let tail = builder.cons(keys, map)?;
-                            builder.select_result(tail)
-                        })?;
+                        context.replace_root(
+                            self.output,
+                            &[self.path, self.map],
+                            |builder, roots| {
+                                let keys = builder.existing(roots.get(0).unwrap())?;
+                                let map = builder.existing(roots.get(1).unwrap())?;
+                                let tail = builder.cons(keys, map)?;
+                                builder.select_result(tail)
+                            },
+                        )?;
                     }
                     self.path = self.reversed;
                     self.phase = Phase::Open;
@@ -628,13 +634,15 @@ impl YieldingBifContinuation for Next {
                 Phase::Admit => {
                     // The nominal cut may not split one full-hash collision
                     // node. Each extension is one source-free physical step.
-                    if self.list && self.batch_start > 0
+                    if self.list
+                        && self.batch_start > 0
                         && self.hashes[self.batch_start] == self.hashes[self.batch_start - 1]
                     {
                         self.batch_start -= 1;
                         continue;
                     }
-                    if !self.list && self.batch_end < self.rows.len()
+                    if !self.list
+                        && self.batch_end < self.rows.len()
                         && self.hashes[self.batch_end - 1] == self.hashes[self.batch_end]
                     {
                         self.batch_end += 1;
@@ -647,7 +655,9 @@ impl YieldingBifContinuation for Next {
                     };
                     if let Some(next) = self.next_ordinal {
                         self.path_scan = Some(dreamvm_term::SelectedMapIterationPath::for_ordinal(
-                            next, self.list, self.rows.len(),
+                            next,
+                            self.list,
+                            self.rows.len(),
                         ));
                         self.phase = Phase::Encode;
                     } else {
@@ -657,7 +667,11 @@ impl YieldingBifContinuation for Next {
                 Phase::Encode => match self.path_scan.as_mut().unwrap().step(&self.hashes) {
                     dreamvm_term::SelectedMapIterationPathStep::Pending => {}
                     dreamvm_term::SelectedMapIterationPathStep::Ready { .. } => {
-                        self.path_digits = self.path_scan.as_ref().unwrap().encoded_path()
+                        self.path_digits = self
+                            .path_scan
+                            .as_ref()
+                            .unwrap()
+                            .encoded_path()
                             .ok_or(YieldingResumeFailure::BackendInvariant)?;
                         self.phase = Phase::Tail;
                     }
@@ -828,22 +842,27 @@ impl YieldingBifContinuation for Next {
                 Phase::Finish => {
                     if self.large && self.list && self.next_ordinal.is_some() {
                         let digits = self.path_digits;
-                        context.replace_root(self.output, &[self.map, self.output], |builder, roots| {
-                            let map = builder.existing(roots.get(0).unwrap())?;
-                            let output = builder.existing(roots.get(1).unwrap())?;
-                            let path = if digits[1] == 0 {
-                                builder.unsigned_integer(digits[0])?
-                            } else {
-                                builder.integer_from_magnitude(false, &digits)?
-                            };
-                            let tail = builder.cons(map, output)?;
-                            let result = builder.cons(path, tail)?;
-                            builder.select_result(result)
-                        })?;
+                        context.replace_root(
+                            self.output,
+                            &[self.map, self.output],
+                            |builder, roots| {
+                                let map = builder.existing(roots.get(0).unwrap())?;
+                                let output = builder.existing(roots.get(1).unwrap())?;
+                                let path = if digits[1] == 0 {
+                                    builder.unsigned_integer(digits[0])?
+                                } else {
+                                    builder.integer_from_magnitude(false, &digits)?
+                                };
+                                let tail = builder.cons(map, output)?;
+                                let result = builder.cons(path, tail)?;
+                                builder.select_result(result)
+                            },
+                        )?;
                     }
                     context.return_root(self.output)?;
                     let reductions = if self.enumeration.is_some() {
-                        self.allowance.expect("the current YCF invocation has a grant")
+                        self.allowance
+                            .expect("the current YCF invocation has a grant")
                             .min((self.enumeration_units / 15) as u32)
                     } else {
                         self.success_reductions()

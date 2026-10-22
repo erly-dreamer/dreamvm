@@ -6,7 +6,8 @@
 %% continuation shape used by maps:to_list/1.
 -module(map_large_iteration).
 -export([run/0, compound_hash_iteration/0, iterator_nested_hybrid/0,
-         iterator_receipts/0]).
+         iterator_receipts/0, enumeration_receipts/0, ordinary_receipts/0,
+         ordered_prefix_validation/0]).
 
 run() ->
     %% Larger than DREAM's one-turn snapshot bound so the same fixture also
@@ -99,16 +100,31 @@ iterator_nested_hybrid() ->
 %% OTP authority: OTP-29.0.5, erts/emulator/beam/erl_map.c,
 %% erts_internal_map_next_3. Keep the raw receipts and continuation terms.
 iterator_receipts() ->
+    receipt_worker(fun() ->
+                           [iterator_receipt(N, Mode)
+                            || N <- [0, 32, 33, 96, 256],
+                               Mode <- [unordered, list, ordered]]
+                   end).
+
+enumeration_receipts() ->
+    receipt_worker(fun() ->
+                           [enumeration_receipt(N, Mode)
+                            || N <- [0, 14, 15, 31, 32, 33, 43, 44, 45,
+                                     58, 59, 60, 60001],
+                               Mode <- [keys, values]]
+                   end).
+
+ordinary_receipts() ->
+    receipt_worker(fun() ->
+                           [ordinary_receipt(Mode, Input)
+                            || Mode <- [tail, non_tail], Input <- [valid, invalid]]
+                   end).
+
+receipt_worker(F) ->
     Parent = self(),
-    {Pid, Ref} = spawn_opt(
-                   fun() ->
-                           Results = [iterator_receipt(N, Mode)
-                                      || N <- [0, 32, 33, 96, 256],
-                                         Mode <- [unordered, list, ordered]],
-                           Parent ! {self(), Results}
-                   end,
-                   [monitor, {min_heap_size, 1000000},
-                    {min_bin_vheap_size, 400000000}]),
+    {Pid, Ref} = spawn_opt(fun() -> Parent ! {self(), F()} end,
+                          [monitor, {min_heap_size, 20000000},
+                           {min_bin_vheap_size, 400000000}]),
     receive
         {Pid, Results} -> Results;
         {'DOWN', Ref, process, Pid, Reason} ->
@@ -127,7 +143,7 @@ iterator_receipt(N, Mode) ->
                        list -> {0, []}
                    end,
     {garbage_collection, GcBefore} = process_info(self(), garbage_collection),
-    {minor_gcs, 0} = lists:keyfind(minor_gcs, 1, GcBefore),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcBefore),
     erlang:yield(),
     {Control, ok} = iterator_measure(fun() -> ok end),
     erlang:yield(),
@@ -145,14 +161,23 @@ iterator_receipt(N, Mode) ->
     %% Validation is outside both measured calls. The returned records keep
     %% the original order, values, invoice and path without subtraction.
     {garbage_collection, GcAfter} = process_info(self(), garbage_collection),
-    {minor_gcs, 0} = lists:keyfind(minor_gcs, 1, GcAfter),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcAfter),
     Pairs = lists:sort(Rows),
     case Mode of ordered -> Pairs = Rows; _ -> ok end,
     Batch = case Mode of
                 list -> receipt_list_batch(Raw, Map);
                 _ -> receipt_iterator_batch(Raw, [])
             end,
-    {BatchRows, _} = Batch,
+    {BatchRows, Tail} = Batch,
+    case {Mode, Tail} of
+        {ordered, none} -> ok;
+        {ordered, [Remaining | Map]} ->
+            Remaining = lists:nthtail(length(BatchRows), Path);
+        {unordered, none} -> ok;
+        {unordered, [NextPath | Map]} when is_integer(NextPath) -> ok;
+        {list, complete} -> ok;
+        {list, {path, NextPath, Map}} when is_integer(NextPath) -> ok
+    end,
     lists:foreach(fun({K, V}) -> V = maps:get(K, Map) end, BatchRows),
     BatchCount = length(BatchRows),
     BatchCount = length(lists:usort(BatchRows)),
@@ -180,3 +205,79 @@ receipt_drain_iterator([Path | Map], Acc) when is_map(Map) ->
     receipt_drain_iterator(erts_internal:map_next(Path, Map, iterator), Acc);
 receipt_drain_iterator(none, Acc) ->
     lists:reverse(Acc).
+
+%% Large-map enumeration follows OTP-29.0.5's generated YCF driver, not the
+%% map_next batch invoice. Values deliberately differ from keys.
+enumeration_receipt(N, Mode) ->
+    Keys = lists:seq(1, N),
+    Values = [{value, I} || I <- Keys],
+    Map = maps:from_list(lists:zip(Keys, Values)),
+    {F, Expected} = case Mode of
+                        keys -> {fun() -> maps:keys(Map) end, Keys};
+                        values -> {fun() -> maps:values(Map) end, Values}
+                    end,
+    {garbage_collection, GcBefore} = process_info(self(), garbage_collection),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcBefore),
+    erlang:yield(),
+    {Control, ok} = iterator_measure(fun() -> ok end),
+    erlang:yield(),
+    {Debit, Result} = iterator_measure(F),
+    {garbage_collection, GcAfter} = process_info(self(), garbage_collection),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcAfter),
+    Expected = lists:sort(Result),
+    {N, Mode, Control, Debit, Result, GcBefore, GcAfter}.
+
+%% atom_to_list is a canonical immediate stateless light BIF, not a guard
+%% tuple-size specialization. Generated call-site metadata is checked by the
+%% Rust regression before these rows qualify tail completion.
+ordinary_receipt(Mode, Input) ->
+    Arg = case Input of valid -> iterator_atom; invalid -> 42 end,
+    F = case Mode of
+            tail -> fun() -> ordinary_tail(Arg) end;
+            non_tail -> fun() -> ordinary_non_tail(Arg) end
+        end,
+    {garbage_collection, GcBefore} = process_info(self(), garbage_collection),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcBefore),
+    erlang:yield(),
+    {Control, ok} = iterator_measure(fun() -> ok end),
+    erlang:yield(),
+    {Debit, Result} = iterator_measure(
+                        fun() ->
+                                try F() of
+                                    Value -> {ok, Value}
+                                catch Class:Reason -> {Class, Reason}
+                                end
+                        end),
+    {garbage_collection, GcAfter} = process_info(self(), garbage_collection),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcAfter),
+    case {Mode, Input, Result} of
+        {tail, valid, {ok, "iterator_atom"}} -> ok;
+        {non_tail, valid, {ok, {non_tail, "iterator_atom"}}} -> ok;
+        {_, invalid, {error, badarg}} -> ok
+    end,
+    {Mode, Input, Control, Debit, Result, GcBefore, GcAfter}.
+
+ordinary_tail(Arg) -> erlang:atom_to_list(Arg).
+ordinary_non_tail(Arg) -> {non_tail, erlang:atom_to_list(Arg)}.
+
+ordered_prefix_validation() ->
+    receipt_worker(fun() ->
+                           Map = maps:from_list([{I, {value, I}}
+                                                 || I <- lists:seq(1, 256)]),
+                           lists:foreach(
+                             fun(Keys) ->
+                                     erlang:yield(),
+                                     Raw = erts_internal:map_next(Keys, Map, iterator),
+                                     {Batch, [Remaining | Map]} = receipt_iterator_batch(Raw, []),
+                                     true = length(Batch) > 0,
+                                     true = length(Batch) < 256,
+                                     Remaining = lists:nthtail(length(Batch), Keys),
+                                     try receipt_drain_iterator([Remaining | Map], []) of
+                                         _ -> erlang:error(future_key_was_accepted)
+                                     catch error:badarg -> ok
+                                     end
+                             end,
+                             [lists:seq(1, 256) ++ [missing_key],
+                              lists:seq(1, 256) ++ improper_tail]),
+                           true
+                   end).

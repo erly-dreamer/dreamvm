@@ -201,20 +201,19 @@ mod tests {
 
     #[test]
     fn selected_map_iteration_paths_round_trip_sparse_and_deep_coordinates() {
-        for mut hashes in [
-            vec![1, 4, 15, 0x14, 0x24, 0x114],
-            vec![0, 1 << 60, 2 << 60],
-        ] {
+        for mut hashes in [vec![1, 4, 15, 0x14, 0x24, 0x114], vec![0, 1 << 60, 2 << 60]] {
             hashes.sort_by_key(|hash| crate::selected_map_iteration_route_order(*hash));
             for reverse in [false, true] {
                 for ordinal in 0..hashes.len() {
-                    let mut encoded = SelectedMapIterationPath::for_ordinal(ordinal, reverse, hashes.len());
+                    let mut encoded =
+                        SelectedMapIterationPath::for_ordinal(ordinal, reverse, hashes.len());
                     assert_eq!(finish(&mut encoded, &hashes), ordinal);
                     let digits = encoded.encoded_path().unwrap();
                     let mut decoded = SelectedMapIterationPath::new(digits, reverse, hashes.len());
                     assert_eq!(finish(&mut decoded, &hashes), ordinal);
                     // Digits beyond the selected leaf remain ignored.
-                    let mut extended = SelectedMapIterationPath::new([digits[0], u64::MAX], reverse, hashes.len());
+                    let mut extended =
+                        SelectedMapIterationPath::new([digits[0], u64::MAX], reverse, hashes.len());
                     assert_eq!(finish(&mut extended, &hashes), ordinal);
                 }
             }
@@ -235,10 +234,17 @@ mod tests {
                 } else {
                     ordinal == 0 || hashes[ordinal] != hashes[ordinal - 1]
                 };
-                if !boundary { continue; }
-                let mut encoded = SelectedMapIterationPath::for_ordinal(ordinal, reverse, hashes.len());
+                if !boundary {
+                    continue;
+                }
+                let mut encoded =
+                    SelectedMapIterationPath::for_ordinal(ordinal, reverse, hashes.len());
                 assert_eq!(finish(&mut encoded, &hashes), ordinal);
-                let mut decoded = SelectedMapIterationPath::new(encoded.encoded_path().unwrap(), reverse, hashes.len());
+                let mut decoded = SelectedMapIterationPath::new(
+                    encoded.encoded_path().unwrap(),
+                    reverse,
+                    hashes.len(),
+                );
                 assert_eq!(finish(&mut decoded, &hashes), ordinal);
             }
         }
