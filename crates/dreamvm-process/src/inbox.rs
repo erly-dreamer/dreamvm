@@ -1761,7 +1761,7 @@ impl Inbox {
                 .entries
                 .pop_back()
                 .expect("the original front appended one seat");
-            let marker = match &entry {
+            let marker: Option<[u32; 3]> = match &entry {
                 InboxEntry::Signal(signal) => match signal.as_ref() {
                     Signal::ImplicitReceiveMarker { reference } => Some(
                         reference

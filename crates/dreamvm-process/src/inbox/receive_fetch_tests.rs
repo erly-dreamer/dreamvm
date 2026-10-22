@@ -423,3 +423,8 @@ fn private_deferred_lookup_excludes_the_later_builder_placeholder() {
         "the later builder still has its exact original seat"
     );
 }
+
+fn test_pid() -> dreamvm_term::Pid {
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    domain.mint_pid(1, 0).unwrap()
+}
