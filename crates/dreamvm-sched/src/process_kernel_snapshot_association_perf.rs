@@ -49,12 +49,12 @@ pub(crate) fn run_from_env(observation: dreamvm_alloc::GlobalObservation) {
     let operation = std::env::var("DREAM_SNAPSHOT_OPERATION").unwrap();
     let kind = std::env::var("DREAM_SNAPSHOT_KIND").unwrap();
     let source = std::env::var("DREAM_SNAPSHOT_SOURCE").unwrap();
-    assert!([3, 32, 33, 256, 1024].contains(&size));
+    assert!([3, 32, 33, 256, 1024, 4096].contains(&size));
     assert!((1..=16_384).contains(&rounds));
     assert!([0, 4096].contains(&retained));
-    assert!(["to_list", "next", "merge", "keys_values"].contains(&operation.as_str()));
-    assert!(["inline", "compound"].contains(&kind.as_str()));
-    assert!(["native", "ordinary"].contains(&source.as_str()));
+    assert!(["to_list", "next", "merge", "keys_values", "ordered"].contains(&operation.as_str()));
+    assert!(["inline", "compound", "collision"].contains(&kind.as_str()));
+    assert!(["native", "native_updated", "ordinary", "bulk"].contains(&source.as_str()));
 
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
@@ -84,7 +84,8 @@ pub(crate) fn run_from_env(observation: dreamvm_alloc::GlobalObservation) {
             }
             let fixture = fixture.unwrap();
             let deadline = Instant::now() + Duration::from_secs(120);
-            let native_value = if source == "native" {
+            let native = matches!(source.as_str(), "native" | "native_updated");
+            let native_value = if native {
                 let entry = scheduler.prepare_selected_direct_entry(
                     scheduler.atom_table().intern("host_publish").unwrap(),
                     &[atom(&kind), integer(size)],
@@ -96,14 +97,16 @@ pub(crate) fn run_from_env(observation: dreamvm_alloc::GlobalObservation) {
                 ).unwrap().unwrap())
             } else { None };
             let operation_argument = Term::Tuple(vec![atom(&operation), integer(retained)]);
-            let arguments = if source == "native" {
-                vec![atom(&kind), integer(size), operation_argument, integer(rounds)]
+            let arguments = if native {
+                vec![if source == "native_updated" {
+                    Term::Tuple(vec![atom(&kind), atom("updated")])
+                } else { atom(&kind) }, integer(size), operation_argument, integer(rounds)]
             } else {
-                let builder = if size > 32 { "mutated" } else { "bulk" };
+                let builder = if source == "bulk" || size <= 32 { "bulk" } else { "mutated" };
                 vec![atom(builder), atom(&kind), integer(size), operation_argument, integer(rounds)]
             };
             let entry = scheduler.prepare_selected_direct_entry(
-                scheduler.atom_table().intern(if source == "native" { "host_run" } else { "run" }).unwrap(),
+                scheduler.atom_table().intern(if native { "host_run" } else { "run" }).unwrap(),
                 &arguments,
             ).unwrap();
             let receiver = scheduler.spawn_activated_module(fixture, entry, SpawnOpts::default());
@@ -124,7 +127,14 @@ pub(crate) fn run_from_env(observation: dreamvm_alloc::GlobalObservation) {
             assert_eq!(**tail, Term::Nil);
             // run_map checks all exact associations, every repeated order and
             // the retained heap before returning this complete result.
-            println!("source={source} kind={kind} size={size} operation={operation} rounds={rounds} retained={retained}");
+            let builder = if native {
+                "native_ingress"
+            } else if source == "bulk" || size <= 32 {
+                "bulk"
+            } else {
+                "mutated"
+            };
+            println!("source={source} builder={builder} kind={kind} size={size} operation={operation} rounds={rounds} retained={retained}");
             println!("work_digest={}", size * rounds);
         }).unwrap().join().unwrap();
 }

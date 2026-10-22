@@ -6,7 +6,7 @@
 %% continuation shape used by maps:to_list/1.
 -module(map_large_iteration).
 -export([run/0, compound_hash_iteration/0, iterator_nested_hybrid/0,
-         iterator_binary_pair/0,
+         iterator_binary_pair/0, iterator_routed_hybrid/0,
          iterator_receipts/0, enumeration_receipts/0, ordinary_receipts/0,
          ordered_prefix_validation/0]).
 
@@ -114,6 +114,26 @@ iterator_binary_pair() ->
     Expected = lists:sort(lists:zip(Keys0, Values0)),
     first_binary = maps:get(A, Map),
     second_binary = maps:get(B, Map),
+    true.
+
+%% Integer construction and point updates exercise the actual stored union.
+%% Related traversals must agree on full order within each VM, independently
+%% of the VM's private hash bits. The scheduler test also checks that this
+%% path selects stored runs without calling the retained-key hash reader.
+iterator_routed_hybrid() ->
+    Base = maps:from_list([{I, {value, I}} || I <- lists:seq(1, 96)]),
+    Map = maps:put(97, {value, 97}, maps:remove(1, Base)),
+    Expected = [{I, {value, I}} || I <- lists:seq(2, 97)],
+    Rows = maps:to_list(Map),
+    Expected = lists:sort(Rows),
+    Rows = maps:to_list(maps:iterator(Map)),
+    Rows = lists:zip(maps:keys(Map), maps:values(Map)),
+    [Path, Map | Acc] = erts_internal:map_next(0, Map, []),
+    Rows = drain_list_mode(Path, Map, Acc),
+    Expected = maps:to_list(maps:iterator(Map, ordered)),
+    Updated = maps:put(2, changed, Map),
+    {value, 2} = maps:get(2, Map),
+    changed = maps:get(2, Updated),
     true.
 
 %% Diagnostic receipts for the actual primitive, not a derived per-pair bill.

@@ -26,7 +26,7 @@
 %%
 %% killer/2 and the paired ordering helpers preserve the real erlang:exit/2
 %% shape for legacy/default parity coverage. Selected exit/2 is outside the
-%% direct ProcessBIF continuation cut, whose closed and fatal tests instead
+%% direct ProcessBIF continuation cut, whose trapped and fatal tests instead
 %% inject the production exit-signal shape at the scheduler owner boundary.
 %%
 %% hibernated_target/1 and suspend_then_probe/3 cover two targets that cannot
@@ -39,7 +39,7 @@
 %% scheduler and pass its pid as ReadyTo or ReplyTo; its exit value is the first
 %% message it receives.
 -module(process_info_selected_transport).
--export([target/1, marker/3, probe/3, probe_tail/2, self_status/1, self_query_contract/0, self_query_receive_probe/0, populated_query_contract/0,
+-export([target/1, marker/3, probe/3, probe_tail/2, display_tail/1, probe_trapped_exit/2, self_status/1, self_query_contract/0, self_query_receive_probe/0, populated_query_contract/0,
          probe_with_prequeued_marker/4, killer/2,
          request_then_kill/3, kill_then_request/3, hibernated_target/1,
          hibernated_target_resume/1, suspend_then_probe/3,
@@ -78,8 +78,17 @@ probe(ReplyTo, Target, Items) ->
 probe_tail(Target, Item) ->
     erlang:process_info(Target, Item).
 
+%% Generic introspection futures remain exercised through their real provider.
+display_tail(Target) -> erts_internal:process_display(Target, backtrace).
+
+probe_trapped_exit(Target, Item) ->
+    Result = erlang:process_info(Target, Item),
+    receive
+        {'EXIT', Target, system_limit} = Exit -> {Result, Exit}
+    end.
+
 %% Force one real major collection while Target retains another ProcessBIF's
-%% parked continuation. The literal request identifier avoids the separate
+%% receive continuation. The literal request identifier avoids the separate
 %% dynamic-ID detach path and gives the Rust harness one exact expected reply.
 gc_requester(Target) ->
     ok = erts_internal:request_system_task(

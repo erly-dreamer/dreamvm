@@ -1,7 +1,7 @@
 %% Fixed-work consumer for the existing resident snapshot/iteration producer.
 %% Representation is separately qualified against source/3's original live root.
 -module(map_snapshot_perf).
--export([run/5, source/3, proof/3, host_publish/0, host_publish/2, host_receive/0, host_receive/2, host_run/4]).
+-export([run/5, source/3, proof/3, host_publish/0, host_publish/2, host_receive/0, host_receive/2, host_receive/4, host_run/4]).
 
 source(bulk, Kind, Size) ->
     maps:from_list(pairs(1, Size, Kind));
@@ -25,6 +25,9 @@ pairs(I, Size, _) when I > Size -> [];
 pairs(I, Size, Kind) -> [{key(I, Kind), value(I, Kind)} | pairs(I + 1, Size, Kind)].
 key(I, inline) -> I;
 key(I, scalar) -> I;
+key(1, collision) -> <<0:64, 0:64>>;
+key(2, collision) -> <<1:64, 13273473002673812088:64>>;
+key(I, collision) -> <<2:64, I:64>>;
 key(I, compound) -> {key, [I, I + 1], <<I:32>>}.
 value(I, inline) -> I;
 value(I, _) -> {value, I, [I, I + 1]}.
@@ -51,6 +54,7 @@ run_map(Map, Builder, Kind, Size, Operation0, Rounds) ->
         _ -> expected_pairs(Builder, Kind, Size)
     end,
     true = lists:sort(First) =:= lists:sort(Expected),
+    case Name of ordered -> First = lists:sort(Expected); _ -> ok end,
     repeat(Rounds - 1, Map, Operation, First),
     Size = map_size(Map),
     Retained = erase(snapshot_retained_heap),
@@ -58,7 +62,7 @@ run_map(Map, Builder, Kind, Size, Operation0, Rounds) ->
     cleanup(Builder),
     {Size, Rounds, First}.
 
-expected_pairs(Builder, Kind, Size) when Builder =:= persistent_updated -> [{key(1, Kind), 0} | pairs(2, Size, Kind)];
+expected_pairs(Builder, Kind, Size) when Builder =:= persistent_updated; Builder =:= native_updated -> [{key(1, Kind), 0} | pairs(2, Size, Kind)];
 expected_pairs(_, Kind, Size) -> pairs(1, Size, Kind).
 
 cleanup(Builder) when Builder =:= persistent; Builder =:= persistent_updated ->
@@ -94,6 +98,11 @@ host_publish(Kind, Size) ->
     persistent_term:put(snapshot_host_source, source(Builder, Kind, Size)),
     ok.
 
+host_run({Kind, updated}, Size, Operation, Rounds) ->
+    receive Base when is_map(Base) ->
+        Map = maps:put(key(1, Kind), 0, Base),
+        run_map(Map, native_updated, Kind, Size, Operation, Rounds)
+    end;
 host_run(Kind, Size, Operation, Rounds) ->
     receive Map when is_map(Map) ->
         run_map(Map, native_persistent, Kind, Size, Operation, Rounds)
@@ -101,13 +110,19 @@ host_run(Kind, Size, Operation, Rounds) ->
 
 host_receive() -> host_receive(33, 0).
 
-host_receive(Size, RetainedCells) ->
-    receive Map when is_map(Map) ->
+host_receive(Size, RetainedCells) -> host_receive(inline, Size, RetainedCells, original).
+
+host_receive(Kind, Size, RetainedCells, Update) ->
+    receive Base when is_map(Base) ->
+        {Map, Builder} = case Update of
+            original -> {Base, native_persistent};
+            updated -> {maps:put(key(1, Kind), 0, Base), native_updated}
+        end,
         Retained = lists:seq(1, RetainedCells),
         put(snapshot_source, Map),
         put(snapshot_stage, 0),
         receive inspect_done -> ok end,
-        proof_wait(Map, pairs(1, Size, inline), inline, Size, unchecked),
+        proof_wait(Map, lists:sort(expected_pairs(Builder, Kind, Size)), Kind, Size, unchecked),
         RetainedCells = length(Retained),
         ok
     end.
@@ -144,7 +159,7 @@ proof_wait(Map, Expected, Kind, Size, Order) ->
             put(snapshot_stage, 2),
             proof_wait(Map, Expected, Kind, Size, Order);
         {traverse, Operation} when Operation =:= next; Operation =:= keys_values;
-                                   Operation =:= merge ->
+                                   Operation =:= merge; Operation =:= ordered ->
             Prepared = case Operation of
                 merge -> {merge, maps:put(key(1, Kind), -1, Map)};
                 _ -> Operation
@@ -154,7 +169,8 @@ proof_wait(Map, Expected, Kind, Size, Order) ->
                 _ -> Expected
             end,
             Wanted = lists:sort(traversal(Map, Prepared)),
-            Stage = case Operation of next -> 3; keys_values -> 4; merge -> 5 end,
+            case Operation of ordered -> Wanted = traversal(Map, ordered); _ -> ok end,
+            Stage = case Operation of next -> 3; keys_values -> 4; merge -> 5; ordered -> 6 end,
             put(snapshot_stage, Stage),
             proof_wait(Map, Expected, Kind, Size, Order);
         stop -> erase(snapshot_source), erase(snapshot_stage),

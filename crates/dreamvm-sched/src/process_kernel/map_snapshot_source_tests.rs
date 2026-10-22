@@ -97,15 +97,16 @@ fn wait_stage(
 }
 
 #[cfg(feature = "test-observability")]
-fn check_inline_partition_and_appends(
+fn check_partition_and_appends(
     scheduler: &mut crate::Scheduler,
     pid: &DreamPid,
     size: usize,
     stage: i64,
     operation: &str,
-    expected: Option<(usize, usize)>,
+    source: (&str, Option<(usize, usize)>),
     previous_appends: &mut u64,
 ) {
+    let (keys, expected) = source;
     let (state, residents, _absence) = scheduler.kernel.split_resident_gc_owner(pid).unwrap();
     let mut lease = residents.lease_pid(pid).unwrap().unwrap();
     let partition = lease
@@ -118,19 +119,52 @@ fn check_inline_partition_and_appends(
             terms
                 .with_term_ref(dictionary[0].1, &mut |map| {
                     partition = map.snapshot_store_partition().unwrap();
-                    let dreamvm_term::RegionSetBoundedMapProjection::Pairs(pairs) =
-                        map.bounded_map_pairs(size, 0).unwrap()
-                    else {
-                        panic!("the original inline map must project every pair");
-                    };
-                    assert_eq!(pairs.len(), size);
-                    assert!(pairs.iter().all(|(key, value)| matches!(
-                        (key, value),
-                        (
-                            dreamvm_term::LexicalBoundedMapField::Small(_),
-                            dreamvm_term::LexicalBoundedMapField::Small(_)
-                        )
-                    )));
+                    let mut collision_a = None;
+                    let mut collision_b = None;
+                    let a = [0_u8; 16];
+                    let mut b = [0_u8; 16];
+                    b[..8].copy_from_slice(&1_u64.to_be_bytes());
+                    b[8..].copy_from_slice(&13273473002673812088_u64.to_be_bytes());
+                    let count = map
+                        .visit_map_entries(|key, value| {
+                            if keys == "inline" {
+                                assert!(key.as_small().is_some());
+                                assert!(value.as_small().is_some());
+                            }
+                            if keys == "collision" {
+                                let bytes = key
+                                    .as_binary_bytes()
+                                    .unwrap()
+                                    .expect("collision binary key");
+                                if bytes == a {
+                                    collision_a = Some(key.exact_hash().unwrap());
+                                    map.visit_map_entries(|other, _| {
+                                        if other.as_binary_bytes().unwrap().as_deref() == Some(&b) {
+                                            assert!(
+                                                !key.exact_equal(&other).unwrap(),
+                                                "retained collision keys are unequal"
+                                            );
+                                        }
+                                        true
+                                    })
+                                    .unwrap();
+                                }
+                                if bytes == b {
+                                    collision_b = Some(key.exact_hash().unwrap());
+                                }
+                            }
+                            true
+                        })
+                        .unwrap();
+                    assert_eq!(count, Some(size));
+                    if keys == "collision" {
+                        assert_ne!(a, b, "the retained binary keys are unequal");
+                        assert!(collision_a.is_some() && collision_b.is_some());
+                        assert_eq!(
+                            collision_a, collision_b,
+                            "actual retained root keys share exact_hash"
+                        );
+                    }
                 })
                 .unwrap();
             let appends = state
@@ -157,6 +191,10 @@ fn check_inline_partition_and_appends(
         partition.0, expected,
         "the original root retains its exact Store/overlay partition"
     );
+    if keys != "inline" {
+        *previous_appends = partition.1;
+        return;
+    }
     assert!(
         successful <= population as u64,
         "one traversal cannot append more than its input populations"
@@ -228,7 +266,8 @@ fn proof_with_partition_and_retained(
                 erly_etf::Term::Integer(size as i32),
             ];
             let fixture = fixture.unwrap();
-            let host_value = if builder == "host_persistent" {
+            let is_host = matches!(builder, "host_persistent" | "host_updated");
+            let host_value = if is_host {
                 let entry = scheduler
                     .prepare_selected_direct_entry(
                         scheduler.atom_table().intern("host_publish").unwrap(),
@@ -270,8 +309,14 @@ fn proof_with_partition_and_retained(
                 None
             };
             let host_args = [
+                args[1].clone(),
                 erly_etf::Term::Integer(size as i32),
                 erly_etf::Term::Integer(retained_cells as i32),
+                erly_etf::Term::Atom(erly_symbols::Atom::known(if builder == "host_updated" {
+                    "updated"
+                } else {
+                    "original"
+                })),
             ];
             let entry = scheduler
                 .prepare_selected_direct_entry(
@@ -291,6 +336,10 @@ fn proof_with_partition_and_retained(
                 )
                 .unwrap();
             let pid = scheduler.spawn_activated_module(fixture, entry, SpawnOpts::default());
+            #[cfg(feature = "test-observability")]
+            let observe_geometry = keys == "inline"
+                || (matches!(keys, "compound" | "collision")
+                    && (kind == Kind::Flat || _expected_partition.is_some()));
             #[cfg(feature = "test-observability")]
             let mut previous_appends = scheduler
                 .kernel
@@ -312,36 +361,32 @@ fn proof_with_partition_and_retained(
             );
             wait_stage(&mut scheduler, &pid, 0, kind, deadline);
             #[cfg(feature = "test-observability")]
-            if keys == "inline" {
-                check_inline_partition_and_appends(
+            if observe_geometry {
+                check_partition_and_appends(
                     &mut scheduler,
                     &pid,
                     size,
                     0,
-                    if builder == "host_persistent" {
-                        "receive"
-                    } else {
-                        "to_list"
-                    },
-                    _expected_partition,
+                    if is_host { "receive" } else { "to_list" },
+                    (keys, _expected_partition),
                     &mut previous_appends,
                 );
             }
-            if builder == "host_persistent" {
+            if is_host {
                 send(&mut scheduler, &pid, "inspect_done");
             }
             let collections = scheduler.vm_registries().gc_accounting.totals().0;
             send(&mut scheduler, &pid, "collect");
             wait_stage(&mut scheduler, &pid, 1, kind, deadline);
             #[cfg(feature = "test-observability")]
-            if keys == "inline" {
-                check_inline_partition_and_appends(
+            if observe_geometry {
+                check_partition_and_appends(
                     &mut scheduler,
                     &pid,
                     size,
                     1,
                     "to_list",
-                    _expected_partition,
+                    (keys, _expected_partition),
                     &mut previous_appends,
                 );
             }
@@ -354,20 +399,25 @@ fn proof_with_partition_and_retained(
             send(&mut scheduler, &pid, "traverse");
             wait_stage(&mut scheduler, &pid, 2, kind, deadline);
             #[cfg(feature = "test-observability")]
-            if keys == "inline" {
-                check_inline_partition_and_appends(
+            if observe_geometry {
+                check_partition_and_appends(
                     &mut scheduler,
                     &pid,
                     size,
                     2,
                     "to_list",
-                    _expected_partition,
+                    (keys, _expected_partition),
                     &mut previous_appends,
                 );
             }
             #[cfg(feature = "test-observability")]
-            if keys == "inline" {
-                for (operation, stage) in [("next", 3), ("keys_values", 4), ("merge", 5)] {
+            if observe_geometry {
+                for (operation, stage) in [
+                    ("next", 3),
+                    ("keys_values", 4),
+                    ("merge", 5),
+                    ("ordered", 6),
+                ] {
                     send_term(
                         &mut scheduler,
                         &pid,
@@ -379,13 +429,13 @@ fn proof_with_partition_and_retained(
                         ]),
                     );
                     wait_stage(&mut scheduler, &pid, stage, kind, deadline);
-                    check_inline_partition_and_appends(
+                    check_partition_and_appends(
                         &mut scheduler,
                         &pid,
                         size,
                         stage,
                         operation,
-                        _expected_partition,
+                        (keys, _expected_partition),
                         &mut previous_appends,
                     );
                 }
@@ -457,10 +507,16 @@ fn exact_builder_mutated_compound1024_stays_hamt() {
 #[cfg(feature = "test-observability")]
 #[test]
 fn snapshot_association_exact_live_source_partition_and_major_gc() {
-    for size in [3, 32] {
-        proof_with_partition("bulk", "inline", size, Kind::Flat, None);
+    for keys in ["inline", "compound", "collision"] {
+        for size in [3, 32, 33, 256, 1024, 4096] {
+            // Bulk construction can remain physically Flat above 32.
+            proof_with_partition("bulk", keys, size, Kind::Flat, None);
+            if size > 32 {
+                proof_with_partition("mutated", keys, size, Kind::Hamt, Some((0, size)));
+            }
+        }
     }
-    for size in [33, 256, 1024] {
+    for size in [33, 256, 1024, 4096] {
         proof_with_partition("persistent", "inline", size, Kind::Hamt, Some((0, size)));
         proof_with_partition(
             "persistent_updated",
@@ -469,23 +525,29 @@ fn snapshot_association_exact_live_source_partition_and_major_gc() {
             Kind::Hamt,
             Some((0, size)),
         );
-        proof_with_partition("mutated", "inline", size, Kind::Hamt, Some((0, size)));
     }
 }
 
 #[cfg(feature = "test-observability")]
 #[test]
 fn snapshot_association_runtime_persistent_value_native_send_preserves_store_base() {
-    for size in [33, 256, 1024] {
-        for retained_cells in [0, 4096] {
-            proof_with_partition_and_retained(
-                "host_persistent",
-                "inline",
-                size,
-                Kind::Hamt,
-                Some((size, 0)),
-                retained_cells,
-            );
+    for keys in ["inline", "compound", "collision"] {
+        for size in [33, 256, 1024, 4096] {
+            for retained_cells in [0, 4096] {
+                for (builder, partition) in [
+                    ("host_persistent", (size, 0)),
+                    ("host_updated", (size - 1, 1)),
+                ] {
+                    proof_with_partition_and_retained(
+                        builder,
+                        keys,
+                        size,
+                        Kind::Hamt,
+                        Some(partition),
+                        retained_cells,
+                    );
+                }
+            }
         }
     }
 }
