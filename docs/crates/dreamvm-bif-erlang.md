@@ -2605,15 +2605,21 @@ match. Production engines do not retain a second global walker; their raw
 adapter oracle keeps its reference walker only under test configuration.
 Single-match scan receipts begin at the actual requested offset, so a later
 global step does not charge the already-scanned subject prefix again. Binary
-subjects retain their qualified immutable backing and exact window through the
-worker and capture builder. Only iodata requires the bounded conversion buffer.
-Repeated helper calls do not recopy an unchanged binary subject. Run and
+subjects with large aligned windows retain their qualified immutable backing
+through the worker and capture builder. Short binaries, unaligned binary
+views, and iodata use the existing bounded conversion buffer. Repeated helper
+calls do not recopy a large aligned binary subject. Run and
 internal-run entries use the ordinary one-call baseline from OTP's light-BIF
 dispatch; the selected continuation retains its separate actual-work receipt.
 
 Compiled patterns retain match-time `anchored`, offset, `notbol`, and `noteol`
 behavior. Runtime newline and BSR settings must agree with the compiled
 pattern; a conflicting convention or compile-only option raises `badarg`.
+Nonempty retries use the engines' native match rejection, so an empty first
+alternative does not hide a nonempty alternative at the same position.
+`notempty_atstart` permits later empty matches while `notempty` rejects all
+empty matches. The Rust backend caches its native nonempty builder variant;
+the optional PCRE2 backend uses the native `(*NOTEMPTY)` start directive.
 The CLI regex differential compares these accepted and refused paths against
 pinned OTP, including anchored global continuations.
 

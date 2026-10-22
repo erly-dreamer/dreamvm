@@ -38,8 +38,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use std::sync::Arc;
-
 use super::selected::{Capture, RunResult, WorkerFailure};
 use pcre2::bytes::{Regex, RegexBuilder};
 
@@ -267,7 +265,7 @@ fn leading_metadata(mut source: &str, flags: &CompileFlags) -> (bool, Option<New
             "NUL" => newline = None,
             "UCP" | "NOTEMPTY" | "NOTEMPTY_ATSTART" | "NO_AUTO_POSSESS" | "NO_DOTSTAR_ANCHOR"
             | "NO_JIT" | "NO_START_OPT" | "CASELESS_RESTRICT" | "TURKISH_CASING"
-            | "BSR_ANYCRLF" | "BSR_UNICODE" => {}
+            | "BSR_ANYCRLF" | "BSR_UNICODE" | "NOTEMPTY" | "NOTEMPTY_ATSTART" => {}
             limit
                 if [
                     "LIMIT_HEAP=",
@@ -307,6 +305,13 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
     // verb for `bsr_anycrlf`.
     if flags.bsr == BsrMode::AnyCrLf {
         out.push_str("(*BSR_ANYCRLF)");
+    }
+    // The safe wrapper exposes no match-option argument. PCRE2's native
+    // start directive sets exactly PCRE2_NOTEMPTY in pcre2_match, preserving
+    // alternatives, captures and user start directives (OTP 29.0.5
+    // pcre2_compile.c::pso_list and pcre2_match.c).
+    if flags.notempty {
+        out.push_str("(*NOTEMPTY)");
     }
     // `dupnames` -> the inline `(?J)` option so PCRE2 ACCEPTS duplicate named
     // groups and records each in its name table. The `pcre2` crate's builder
@@ -396,32 +401,36 @@ fn next_char_pos(
     }
 }
 
-/// The `notempty`-aware first match at/after `start` (mirrors the fancy
-/// `find_match`): a zero-width whole-match is skipped and the scan resumes one
-/// char later until a non-empty match is found or the subject is exhausted.
+/// Let PCRE2 try nonempty alternatives before advancing the search. As on
+/// the Rust path, NOTEMPTY_ATSTART still permits an empty match later.
 fn first_match(
     prog: &Pcre2Program,
+    nonempty: Option<&Pcre2Program>,
     subject: &[u8],
     subject_str: Option<&str>,
     locs: &mut pcre2::bytes::CaptureLocations,
-    start: usize,
-    notempty: bool,
+    opts: &RunOptions,
 ) -> Option<Spans> {
-    if !notempty {
-        return spans_at(prog, subject, locs, start);
-    }
-    let mut pos = start;
-    loop {
-        let spans = spans_at(prog, subject, locs, pos)?;
-        let (s, e) = spans[0]?;
-        if s != e {
-            return Some(spans);
+    let start = opts.offset;
+    let mut spans = if opts.notempty {
+        spans_at(nonempty?, subject, locs, start)?
+    } else {
+        spans_at(prog, subject, locs, start)?
+    };
+    if opts.notempty_atstart && !opts.notempty && spans[0] == Some((start, start)) {
+        if let Some(retry) = nonempty
+            .and_then(|prog| spans_at(prog, subject, locs, start))
+            .filter(|retry| retry[0].is_some_and(|(position, _)| position == start))
+        {
+            return Some(retry);
         }
-        pos = next_char_pos(subject, subject_str, e, prog.unicode)?;
-        if pos > subject.len() {
+        if opts.anchored {
             return None;
         }
+        let next = next_char_pos(subject, subject_str, start, prog.unicode)?;
+        spans = spans_at(prog, subject, locs, next)?;
     }
+    Some(spans)
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +441,7 @@ fn first_match(
 /// performed by the same selected continuation as the Rust engine.
 pub(super) fn run_selected(
     prog: &Pcre2Program,
+    nonempty: Option<&Pcre2Program>,
     subject: &[u8],
     subject_str: Option<&str>,
     opts: &RunOptions,
@@ -486,11 +496,11 @@ pub(super) fn run_selected(
     }
     let Some(spans) = first_match(
         prog,
+        nonempty,
         subject,
         subject_str,
         &mut locs,
-        opts.offset,
-        opts.notempty,
+        opts,
     ) else {
         return Ok(RunResult::Nomatch);
     };
@@ -620,8 +630,8 @@ mod tests {
     ) {
         let program = compile(source, &flags)
             .unwrap_or_else(|_| panic!("fixture compilation failed: {source}"));
-        let result =
-            run_selected(&program, &Arc::from(subject), &options, None).expect("engine result");
+        let result = run_selected(&program, None, subject, None, &options, None)
+            .expect("engine result");
         let capture = |capture: &Capture| {
             let span = capture.span.unwrap_or((0, 0));
             match capture.ty {

@@ -16,6 +16,10 @@
 //!   `notbol` and `noteol` apply to compiled patterns. Runtime newline and
 //!   BSR conventions must agree with their compile-time settings; conflicting
 //!   conventions and compile-only options raise `badarg`.
+//! - **Nonempty matching retries alternatives at the same position.**
+//!   `re:run("cat", "(|at)", [notempty])` captures `at`. The option
+//!   `notempty_atstart` permits an empty match after the initial search offset;
+//!   global matching uses this distinction to progress through empty matches.
 //! - **Lookahead / lookbehind / backreferences / named groups work** --
 //!   the PCRE constructs OTP code in the wild exercises are supported.
 //! - **Subject is interpreted as UTF-8 when valid** (what OTP's `unicode`
@@ -281,6 +285,9 @@ fn compile_engine(pattern_str: &str, flags: &CompileFlags) -> Result<Engine, Reg
         }
         match build_regex_with_flags(pattern_str, flags) {
             Ok(re) => Ok(Engine::Fancy(re)),
+            Err(error @ RegexError::Fancy(fancy_regex::Error::CompileError(
+                fancy_regex::CompileError::PatternCanNeverMatch,
+            ))) => Err(error),
             // fancy-regex could not build it faithfully (parse error or an honest
             // `Unsupported` reject). Retry on libpcre2 -- the C-only tail.
             Err(_) => re_pcre2::compile(pattern_str, flags).map(Engine::Pcre2),
@@ -292,9 +299,9 @@ fn compile_engine(pattern_str: &str, flags: &CompileFlags) -> Result<Engine, Reg
     }
 }
 
-/// One `(notbol, noteol)` variant program, or the record that this pattern's
-/// rewrite does not compile -- so a refused variant is not retried per call.
-type VariantProgram = Result<Arc<Engine>, ()>;
+/// One `(notbol, noteol, notempty)` variant. `None` records an engine-proven
+/// impossible nonempty match; `Err` records a refused variant.
+type VariantProgram = Result<Option<Arc<Engine>>, ()>;
 
 /// Compiled-regex program carried by the MAGIC reference at `element(5, MP)` of
 /// `re:compile/2`'s `{re_pattern, ...}` output.
@@ -312,11 +319,11 @@ pub(crate) struct CompiledRegex {
     /// `re:run/3` is handed one that contradicts them.
     source: String,
     flags: CompileFlags,
-    /// Programs derived from `source` for a `(notbol, noteol)` pair, built once
-    /// and reused. The `(false, false)` pair is `engine` itself and is never
-    /// stored. `Err` records a variant that would not compile, so a pattern
+    /// Programs derived from `source` for match-time flags, built once and
+    /// reused. The all-false key is `engine` itself and is never stored.
+    /// `Err` records a variant that would not compile, so a pattern
     /// whose rewrite the backend rejects is not recompiled on every call.
-    variants: Mutex<HashMap<(bool, bool), VariantProgram>>,
+    variants: Mutex<HashMap<(bool, bool, bool), VariantProgram>>,
 }
 
 impl CompiledRegex {
@@ -329,45 +336,51 @@ impl CompiledRegex {
         })
     }
 
-    /// Run `f` against the program for this `(notbol, noteol)` pair, building
-    /// and caching it on first use. Capacity rejection is a resource failure;
-    /// a variant outside the backend's subset raises `badarg`.
+    /// Run `f` against the program for these match flags, building and caching
+    /// it on first use. `None` means a nonempty match is impossible. Capacity
+    /// rejection is a resource failure; an unsupported variant raises `badarg`.
     fn with_variant<R>(
         &self,
         notbol: bool,
         noteol: bool,
-        f: impl FnOnce(&Engine) -> R,
+        notempty: bool,
+        f: impl FnOnce(Option<&Engine>) -> R,
     ) -> Result<R, selected::WorkerFailure> {
-        if !notbol && !noteol {
-            return Ok(f(&self.engine));
+        if !notbol && !noteol && !notempty {
+            return Ok(f(Some(&self.engine)));
         }
+        let key = (notbol, noteol, notempty);
         let cached = {
             let mut table = self.variants.lock().expect("re variant table poisoned");
-            if !table.contains_key(&(notbol, noteol)) {
+            if !table.contains_key(&key) {
                 table
                     .try_reserve(1)
                     .map_err(|_| selected::WorkerFailure::SystemLimit)?;
             }
-            if let Some(cached) = table.get(&(notbol, noteol)) {
+            if let Some(cached) = table.get(&key) {
                 cached.clone()
             } else {
                 let mut flags = self.flags.clone();
                 flags.notbol = notbol;
                 flags.noteol = noteol;
+                flags.notempty = notempty;
                 let compiled = match compile_engine(&self.source, &flags) {
-                    Ok(engine) => Ok(Arc::new(engine)),
+                    Ok(engine) => Ok(Some(Arc::new(engine))),
+                    Err(RegexError::Fancy(fancy_regex::Error::CompileError(
+                        fancy_regex::CompileError::PatternCanNeverMatch,
+                    ))) => Ok(None),
                     #[cfg(feature = "c-pcre2")]
                     Err(RegexError::Allocation) => {
                         return Err(selected::WorkerFailure::SystemLimit);
                     }
                     Err(_) => Err(()),
                 };
-                table.insert((notbol, noteol), compiled.clone());
+                table.insert(key, compiled.clone());
                 compiled
             }
         };
         cached
-            .map(|engine| f(&engine))
+            .map(|engine| f(engine.as_deref()))
             .map_err(|_| selected::WorkerFailure::Badarg)
     }
 }
@@ -532,6 +545,8 @@ struct CompileFlags {
     /// with it, `$` still matches before every newline (including a final
     /// one), just not at the very end. Affects `$` only, never `\Z` / `\z`.
     noteol: bool,
+    /// Internal engine variant selected by either nonempty run option.
+    notempty: bool,
 }
 
 /// Parse `re:compile/2` options into [`CompileFlags`].
@@ -1545,6 +1560,7 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     builder.case_insensitive(flags.case_insensitive);
     builder.multi_line(flags.multi_line);
     builder.dot_matches_new_line(flags.dot_matches_new_line);
+    builder.find_not_empty(flags.notempty);
     // `{newline, anycrlf}` / `{newline, crlf}` (approx): set the engine's
     // CRLF flag. This makes `.` skip `\r` and `\n`, and makes `^`/`$` in
     // multiline mode anchor at `\r\n`, `\r`, and `\n` (never between them).
@@ -1620,63 +1636,42 @@ fn captures_nothing(spec: &CaptureSpec) -> bool {
     }
 }
 
-/// Find the first match, honouring `notempty`. Without `notempty` this is
-/// `regex.captures(text)`. With `notempty` an empty whole-match at the found
-/// position is rejected and the scan resumes one char later, until a
-/// non-empty match is found or the subject is exhausted -- mirroring PCRE2's
-/// `PCRE2_NOTEMPTY` retry (probed OTP 29.0.5:
-/// `re:run("baa","a*",[notempty])` -> `{match,[{1,2}]}`).
-///
-/// An engine error (e.g. backtrack-limit) degrades to `None` (`nomatch`),
-/// consistent with the rest of the run path.
-///
-/// `anchored` (`PCRE2_ANCHORED` at match time) requires the match to BEGIN at
-/// the search position. The leftmost match is the only candidate that can
-/// satisfy it -- if the leftmost match starts later, no match begins at the
-/// search position at all -- so testing its start is exact rather than an
-/// approximation. The original subject remains intact for anchors and
-/// lookbehind; `start` is the translated run offset in that subject.
+/// Reject empty matches inside the engine so it can backtrack to a nonempty
+/// alternative at the same position. OTP 29.0.5 `erl_bif_re.c::parse_options`
+/// distinguishes NOTEMPTY from NOTEMPTY_ATSTART. The latter rejects empties
+/// only at the initial search offset; later empty matches remain admissible.
 fn find_match<'t>(
     regex: &Regex,
+    nonempty: Option<&Regex>,
     text: &'t str,
     start: usize,
-    notempty: bool,
-    anchored: bool,
+    options: &RunOptions,
 ) -> Option<Captures<'t>> {
-    if anchored {
-        let caps = regex.captures_from_pos(text, start).ok().flatten()?;
-        let m = caps.get(0)?;
-        if m.start() != start || (notempty && m.start() == m.end()) {
-            return None;
-        }
-        return Some(caps);
-    }
-    if !notempty {
-        return regex.captures_from_pos(text, start).ok().flatten();
-    }
-    let mut pos = start;
-    loop {
-        match regex.captures_from_pos(text, pos).ok().flatten() {
-            None => return None,
-            Some(caps) => {
-                let m = caps.get(0)?;
-                if m.start() != m.end() {
-                    return Some(caps);
-                }
-                // Empty match at `m.start()`: advance one char past it and
-                // retry. `m.start()` is on a char boundary (fancy-regex
-                // offsets are), so step to the next boundary; stop at EOS.
-                let next = text[m.start()..]
-                    .chars()
-                    .next()
-                    .map(|c| m.start() + c.len_utf8());
-                match next {
-                    Some(n) if n <= text.len() => pos = n,
-                    _ => return None,
-                }
+    let mut caps = if options.notempty {
+        nonempty?.captures_from_pos(text, start).ok().flatten()?
+    } else {
+        regex.captures_from_pos(text, start).ok().flatten()?
+    };
+    if options.notempty_atstart && !options.notempty {
+        let matched = caps.get(0)?;
+        if matched.start() == start && matched.end() == start {
+            if let Some(retry) = nonempty
+                .and_then(|regex| regex.captures_from_pos(text, start).ok().flatten())
+                .filter(|retry| retry.get(0).is_some_and(|matched| matched.start() == start))
+            {
+                return Some(retry);
             }
+            if options.anchored {
+                return None;
+            }
+            let next = start + text[start..].chars().next()?.len_utf8();
+            caps = regex.captures_from_pos(text, next).ok().flatten()?;
         }
     }
+    if options.anchored && caps.get(0)?.start() != start {
+        return None;
+    }
+    Some(caps)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1697,6 +1692,9 @@ struct RunOptions {
     /// the empty match at offset 0), `re:run("abc","x*",[notempty])` ->
     /// `nomatch` (no non-empty match exists).
     notempty: bool,
+    /// Reject an empty match only at the original search offset. A nonempty
+    /// alternative there is still tried before accepting a later match.
+    notempty_atstart: bool,
     /// `anchored` -- the match must begin exactly where the search starts.
     ///
     /// OTP sets both the compile-time and the match-time PCRE2 bit

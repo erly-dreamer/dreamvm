@@ -140,8 +140,10 @@ its loaded BEAM trap export. The request carries only root IDs for the subject,
 compiled pattern and options tuple. It names no caller-selected MFA and keeps
 no parent continuation around the helper. The destination qualifies the exact
 native provider, reserves its argument and return boundaries, then retires the
-yielding holder after publication. A prepublication refusal or module-load
-stop retains that same body and root inventory for retry.
+yielding body after publication. A prepublication refusal retains that body
+and root inventory for retry. A module-load stop instead retains the published
+request in the existing stateless holder under its closed `RegexGlobalTrap`
+purpose; that holder owns the arguments until the loaded helper consumes them.
 Capacity-checked root builds pass the same sealed plan to the destination for
 both admission and installation. A declined group publishes no root and asks
 the original scheduler to collect before retry. Only consecutive successful

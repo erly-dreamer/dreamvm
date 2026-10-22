@@ -637,7 +637,8 @@ fn apply_atom_option(options: &mut Options, name: &str, operation: Operation) ->
         }
         "newline" if operation.compiles() => {}
         "global" if !operation.compiles() => run.global = true,
-        "notempty" | "notempty_atstart" if !operation.compiles() => run.notempty = true,
+        "notempty" if !operation.compiles() => run.notempty = true,
+        "notempty_atstart" if !operation.compiles() => run.notempty_atstart = true,
         "notbol" if !operation.compiles() => run.notbol = true,
         "noteol" if !operation.compiles() => run.noteol = true,
         "report_errors" if !operation.compiles() => run.report_errors = true,
@@ -983,10 +984,16 @@ impl InputContinuation {
                         let source = context
                             .etf_iovec_binary_source(self.arguments[0])?
                             .ok_or(YieldingResumeFailure::Projection)?;
-                        let range =
-                            dreamvm_term::RetainedBinaryRange::try_from_prepared_source(source)
-                                .map_err(|_| YieldingResumeFailure::Build)?;
-                        self.subject = Some(SubjectBytes::Retained(range));
+                        if source.etf_iovec_scattered_payload() {
+                            let range =
+                                dreamvm_term::RetainedBinaryRange::try_from_prepared_source(source)
+                                    .map_err(|_| YieldingResumeFailure::Build)?;
+                            self.subject = Some(SubjectBytes::Retained(range));
+                        } else {
+                            // Short copies are bounded; unaligned views retain
+                            // the existing windowed normalization path.
+                            self.input = Some(ByteInput::new(context, self.arguments[0], unicode)?);
+                        }
                     } else {
                         self.input = Some(ByteInput::new(context, self.arguments[0], unicode)?);
                     }
@@ -1317,7 +1324,10 @@ impl RegexJob {
             PatternInput::Compiled(input) if self.options.run.global => input.unicode_metadata == 1,
             _ => unicode,
         };
-        let execute = |engine: &Engine, engine_unicode: bool, captures: Option<i64>| {
+        let execute = |engine: &Engine,
+                       nonempty: Option<&Engine>,
+                       engine_unicode: bool,
+                       captures: Option<i64>| {
             let subject_str = if engine_unicode {
                 Some(std::str::from_utf8(&subject).map_err(|_| WorkerFailure::Badarg)?)
             } else {
@@ -1325,6 +1335,7 @@ impl RegexJob {
             };
             run_engine(
                 engine,
+                nonempty,
                 &subject,
                 subject_str,
                 engine_unicode,
@@ -1378,12 +1389,20 @@ impl RegexJob {
             return program.with_variant(
                 self.options.run.notbol,
                 self.options.run.noteol,
+                false,
                 |engine| {
-                    execute(
-                        engine,
-                        engine.unicode(program.flags.unicode),
-                        Some(input.captures),
-                    )
+                    let engine = engine.expect("ordinary match variants retain their engine");
+                    let unicode = engine.unicode(program.flags.unicode);
+                    if self.options.run.notempty || self.options.run.notempty_atstart {
+                        program.with_variant(
+                            self.options.run.notbol,
+                            self.options.run.noteol,
+                            true,
+                            |nonempty| execute(engine, nonempty, unicode, Some(input.captures)),
+                        )?
+                    } else {
+                        execute(engine, None, unicode, Some(input.captures))
+                    }
                 },
             )?;
         }
@@ -1416,7 +1435,23 @@ impl RegexJob {
                     export,
                 })
             }
-            Ok(engine) => execute(&engine, engine.unicode(flags.unicode), None),
+            Ok(engine) => {
+                let nonempty = if self.options.run.notempty || self.options.run.notempty_atstart {
+                    flags.notempty = true;
+                    match super::compile_engine(&text, &flags) {
+                        Ok(engine) => Some(engine),
+                        Err(RegexError::Fancy(fancy_regex::Error::CompileError(
+                            fancy_regex::CompileError::PatternCanNeverMatch,
+                        ))) => None,
+                        #[cfg(feature = "c-pcre2")]
+                        Err(RegexError::Allocation) => return Err(WorkerFailure::SystemLimit),
+                        Err(_) => return Err(WorkerFailure::Badarg),
+                    }
+                } else {
+                    None
+                };
+                execute(&engine, nonempty.as_ref(), engine.unicode(flags.unicode), None)
+            }
             #[cfg(feature = "c-pcre2")]
             Err(RegexError::Allocation) => Err(WorkerFailure::SystemLimit),
             Err(_) if matches!(self.operation, Operation::Import) => Err(WorkerFailure::Badarg),
@@ -1499,6 +1534,7 @@ pub(super) fn capture_capacity(count: Option<i64>) -> Option<usize> {
 
 fn run_engine(
     engine: &Engine,
+    nonempty: Option<&Engine>,
     subject: &[u8],
     subject_str: Option<&str>,
     unicode: bool,
@@ -1506,16 +1542,33 @@ fn run_engine(
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
     match engine {
-        Engine::Fancy(regex) => run_fancy(regex, subject, subject_str, unicode, options, count),
+        Engine::Fancy(regex) => run_fancy(
+            regex,
+            nonempty.map(|engine| match engine {
+                Engine::Fancy(regex) => regex,
+                #[cfg(feature = "c-pcre2")]
+                Engine::Pcre2(_) => unreachable!("nonempty flags preserve the regex backend"),
+            }),
+            subject,
+            subject_str,
+            unicode,
+            options,
+            count,
+        ),
         #[cfg(feature = "c-pcre2")]
         Engine::Pcre2(program) => {
-            super::re_pcre2::run_selected(program, subject, subject_str, options, count)
+            let nonempty = nonempty.map(|engine| match engine {
+                Engine::Pcre2(program) => program,
+                Engine::Fancy(_) => unreachable!("nonempty flags preserve the regex backend"),
+            });
+            super::re_pcre2::run_selected(program, nonempty, subject, subject_str, options, count)
         }
     }
 }
 
 fn run_fancy(
     regex: &fancy_regex::Regex,
+    nonempty: Option<&fancy_regex::Regex>,
     bytes: &[u8],
     subject_str: Option<&str>,
     unicode: bool,
@@ -1679,10 +1732,10 @@ fn run_fancy(
     }
     let Some(caps) = super::find_match(
         regex,
+        nonempty,
         &subject.text,
         start,
-        options.notempty,
-        options.anchored,
+        options,
     ) else {
         return Ok(RunResult::Nomatch);
     };
@@ -2314,7 +2367,7 @@ mod oracle_tests {
             let engine = super::super::compile_engine(&pattern, &flags)
                 .unwrap_or_else(|_| panic!("{} failed to compile", entry.name));
             let subject: Arc<[u8]> = entry.subject.into_bytes().into();
-            let result = run_engine(&engine, &subject, None, false, &options, None)
+            let result = run_engine(&engine, None, &subject, None, false, &options, None)
                 .expect("oracle matching completes");
             match (entry.expected, result) {
                 (Expected::Nomatch, RunResult::Nomatch) => {}
