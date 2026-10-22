@@ -139,7 +139,7 @@ fn check_partition_and_appends(
                                 if bytes == a {
                                     collision_a = Some(key.exact_hash().unwrap());
                                     map.visit_map_entries(|other, _| {
-                                        if other.as_binary_bytes().unwrap().as_deref() == Some(&b) {
+                                        if other.as_binary_bytes().unwrap().as_deref() == Some(b.as_slice()) {
                                             assert!(
                                                 !key.exact_equal(&other).unwrap(),
                                                 "retained collision keys are unequal"
