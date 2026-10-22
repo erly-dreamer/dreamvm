@@ -149,6 +149,10 @@ iterator_receipt(N, Mode) ->
                 list -> receipt_list_batch(Raw, Map);
                 _ -> receipt_iterator_batch(Raw, [])
             end,
+    {BatchRows, _} = Batch,
+    lists:foreach(fun({K, V}) -> V = maps:get(K, Map) end, BatchRows),
+    BatchCount = length(BatchRows),
+    BatchCount = length(lists:usort(BatchRows)),
     {N, Mode, Control, Entry, Raw, Batch, Drain, Rows, GcBefore, GcAfter}.
 
 iterator_measure(F) ->
