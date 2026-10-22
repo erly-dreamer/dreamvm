@@ -507,6 +507,23 @@ from a dedicated task.
   sibling-equivalence DoD), tracked as a dedicated task rather than a
   one-sided tokio addition.
 
+## Send policy
+
+`send` and `health_check` drain both the plaintext queue and rustls' encrypted
+records before reporting success. Accepting plaintext alone does not guarantee
+that TLS records reached the underlying stream: tokio-rustls can accept the
+last plaintext while its socket is backpressured. The existing TLS stream
+remains the sole owner of those pending records.
+
+Accepted plaintext is accounted for and removed before awaiting the final TLS
+flush. Cancelling that flush leaves no plaintext to replay; the original
+`try_flush` or `poll` path drains records still pending in rustls, including
+when the plaintext queue is empty. The owner must continue driving the
+connection before parking it. A custom buffered underlying stream can still
+have a pending flush after rustls drains its records; these methods do not
+guarantee resumption of that underlying flush. The default TCP stream has no
+such buffered flush.
+
 ## Read policy
 
 `poll` reads until the codec decodes something or the tick interval

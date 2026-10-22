@@ -1165,6 +1165,14 @@ where
 {
     type Error = TlsDistTokioError;
 
+    /// Encode the message and drain queued plaintext and encrypted TLS records
+    /// to the underlying stream before returning success.
+    ///
+    /// If cancelled during the final TLS flush, accepted plaintext stays
+    /// consumed. Drive [`Self::try_flush`] or [`AsyncAdapter::poll`] to drain
+    /// records still pending in rustls before parking the connection. For a
+    /// custom buffered underlying stream, these methods do not guarantee
+    /// resumption of a cancelled flush after rustls has drained its records.
     async fn send(&mut self, msg: DistMessage) -> Result<(), TlsDistTokioError> {
         if self.state.closed_signaled {
             return Err(TlsDistTokioError::Closed);
@@ -1394,20 +1402,20 @@ where
         state.prepared_write.is_none(),
         "blocking flush is not used for a bounded prepared frame"
     );
-    if state.write_buf.is_empty() {
-        return Ok(());
+    if !state.write_buf.is_empty() {
+        stream
+            .write_all(&state.write_buf)
+            .await
+            .map_err(TlsDistTokioError::Write)?;
+        let n = state.write_buf.len();
+        state.bytes_sent += n as u64;
+        state.last_write_at = Instant::now();
+        state.write_buf.clear();
+        state.check_backpressure();
     }
-    match stream.write_all(&state.write_buf).await {
-        Ok(()) => {
-            let n = state.write_buf.len();
-            state.bytes_sent += n as u64;
-            state.last_write_at = Instant::now();
-            state.write_buf.clear();
-            state.check_backpressure();
-            Ok(())
-        }
-        Err(e) => Err(TlsDistTokioError::Write(e)),
-    }
+    // TLS can accept the last plaintext while its socket is backpressured.
+    // Drain those encrypted records before reporting a successful send.
+    stream.flush().await.map_err(TlsDistTokioError::Write)
 }
 
 /// Upper bound on plaintext handed to rustls per `poll_write` call in the
