@@ -83,10 +83,14 @@ preadmitted monitor observation to the existing caller-home FIFO. Refusal
 publishes no busy event. Frozen foreign recipients use the existing system
 message publication lane; local absence is not global death. The cursor
 advances only after accepted publication. Trappable exits retain the same
-unsent wait through original signal folding; fatal exits keep their ordinary
-teardown precedence. Packet overflow executes the canonical Port exit
-transaction after input admission, retaining its original close trace and
-link cohort through refusal and completion.
+unsent wait through original signal folding. If that fold captures an accepted
+control suffix, its original General Service remains until the prefix completes,
+so a following status query can reply while the busy drain is still parked.
+Completed introspection keeps its existing reply path; signal service does not
+resume the unsent command. Fatal exits keep their ordinary teardown precedence.
+Packet overflow executes the canonical Port exit transaction after input
+admission, retaining its original close trace and link cohort through refusal
+and completion.
 
 Ordinary `port_command` checks the same current busy state before command
 source decoding. `nosuspend` returns false without interpreting malformed

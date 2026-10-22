@@ -1590,6 +1590,12 @@ impl Scheduler {
                     .unwrap_or(false);
                 if interrupt {
                     self.interrupt_trap_with_exit_signal(pid);
+                    // A surviving trap fold can capture the accepted control
+                    // suffix. Only this same Service can finish that prefix;
+                    // ordinary Action cannot advance it while the trap waits.
+                    if self.kernel.has_required_inbox_prefix(pid) {
+                        return false;
+                    }
                 } else {
                     if self
                         .kernel
