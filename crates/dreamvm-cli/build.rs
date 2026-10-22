@@ -63,7 +63,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[path = "boot_image_producer.rs"]
 mod boot_image_producer;
+#[path = "build_support.rs"]
 mod build_support;
 
 use build_support::OtpZipPolicy;
@@ -338,7 +340,10 @@ fn embed_source() {
     emit_size_note("embedded-source", &output);
 }
 
-fn pack_source_workspaces(dream_root: &Path, erly_root: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn pack_source_workspaces(
+    dream_root: &Path,
+    erly_root: &Path,
+) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
@@ -396,7 +401,10 @@ fn add_source_tree<W: std::io::Write + std::io::Seek>(
             }
             add_source_tree(zip, root, archive_root, &entry, opts)?;
         } else if entry.is_file()
-            && entry.file_name().and_then(|name| name.to_str()) != Some("erl_crash.dump")
+            && !matches!(
+                entry.file_name().and_then(|name| name.to_str()),
+                Some("erl_crash.dump" | "erl_crash.dump.cbor")
+            )
         {
             add_source_file(zip, root, archive_root, &entry, opts)?;
         }
