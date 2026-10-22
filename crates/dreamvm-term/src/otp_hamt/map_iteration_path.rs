@@ -84,7 +84,8 @@ impl SelectedMapIterationPath {
     /// # Panics
     ///
     /// Panics if the supplied hash schedule violates the fixed source length
-    /// or ordering contract, or an occupied nibble loses its selected entry.
+    /// or ordering contract, an occupied nibble loses its selected entry, or
+    /// an inverse target splits a full-hash collision node.
     pub fn step(&mut self, hashes: &[u64]) -> SelectedMapIterationPathStep {
         if let Some(position) = self.ready {
             return SelectedMapIterationPathStep::Ready { ordinal: position };
@@ -144,9 +145,9 @@ impl SelectedMapIterationPath {
             self.ready = Some(begin);
             return SelectedMapIterationPathStep::Ready { ordinal: begin };
         }
-        if hashes[begin] == hashes[end - 1] {
-            // A full-hash collision is one child in the existing trie. The
-            // following packed nibble selects within its exact key order.
+        if self.depth + 1 == super::LEVELS && hashes[begin] == hashes[end - 1] {
+            // The canonical owner retains every unary routing level before
+            // the collision node. Only nibble LEVELS selects its member.
             let requested = if let Some(target) = self.target {
                 assert_eq!(
                     target,
@@ -247,6 +248,32 @@ mod tests {
                 );
                 assert_eq!(finish(&mut decoded, &hashes), ordinal);
             }
+        }
+    }
+    #[test]
+    fn selected_map_iteration_paths_read_collision_members_only_after_all_routing_levels() {
+        let hashes = vec![0x41; 24];
+        for reverse in [false, true] {
+            for depth in 1..super::super::LEVELS {
+                let mut malformed =
+                    SelectedMapIterationPath::new([1_u64 << (depth * 4), 0], reverse, hashes.len());
+                let mut rejected = false;
+                for _ in 0..(hashes.len() + 1) * 64 {
+                    match malformed.step(&hashes) {
+                        SelectedMapIterationPathStep::Pending => {}
+                        SelectedMapIterationPathStep::Badarg => {
+                            rejected = true;
+                            break;
+                        }
+                        SelectedMapIterationPathStep::Ready { .. } => {
+                            panic!("an intermediate unary child index must be zero")
+                        }
+                    }
+                }
+                assert!(rejected, "invalid routing digit must finish with Badarg");
+            }
+            let mut member = SelectedMapIterationPath::new([0, 7], reverse, hashes.len());
+            assert_eq!(finish(&mut member, &hashes), if reverse { 16 } else { 7 });
         }
     }
 }
