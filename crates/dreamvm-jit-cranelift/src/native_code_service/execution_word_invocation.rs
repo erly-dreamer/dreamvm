@@ -506,13 +506,11 @@ impl Drop for Continuation {
 
 // This owner exists only within one resume_in_scope machine loan. It is never
 // a continuation field or a process frame until the entered receipt transfers it.
-#[cfg(feature = "integer-machine-child-jit")]
 struct PreparedMachineChild {
     site: dreamvm_interp::NativeMachineChildSite,
     continuation: Box<Continuation>,
     receipt: crate::execution_word_lowering::entry_adapter::MachineChildReceipt,
 }
-#[cfg(feature = "integer-machine-child-jit")]
 impl PreparedMachineChild {
     fn prepare(
         scope: &mut SelectedNativeRunScope<'_, '_, '_>,
@@ -1077,7 +1075,6 @@ impl SelectedNativeContinuation for Continuation {
             // A refused loan cannot produce a ready edge. A successful loan
             // publishes its existing pre-loan snapshot for post-loan admission.
             let mut retirement_pending = true;
-            #[cfg(feature = "integer-machine-child-jit")]
             let mut machine_child = self.scratch.as_ref().and_then(|scratch| {
                 PreparedMachineChild::prepare(
                     &mut scope,
@@ -1113,10 +1110,8 @@ impl SelectedNativeContinuation for Continuation {
                             scalar_calls.as_ref(),
                             private_resume,
                             true,
-                            #[cfg(feature = "integer-machine-child-jit")]
                             machine_child.as_mut(),
                         );
-                        #[cfg(feature = "integer-machine-child-jit")]
                         if let Some(child) = machine_child.as_ref()
                             && child.receipt.entered != 0
                         {
@@ -1148,7 +1143,6 @@ impl SelectedNativeContinuation for Continuation {
                         };
                         match result {
                             Ok(NativeExit::Quiet(quiet)) => {
-                                #[cfg(feature = "integer-machine-child-jit")]
                                 if external_calls {
                                     // Close the original loan without interpreting parents.
                                     // Exact child owners must end before the quiet poll.
@@ -1194,7 +1188,6 @@ impl SelectedNativeContinuation for Continuation {
                     }
                 })
             };
-            #[cfg(feature = "integer-machine-child-jit")]
             if machine_child
                 .as_ref()
                 .is_some_and(|child| child.receipt.entered != 0)
@@ -1258,9 +1251,7 @@ impl SelectedNativeContinuation for Continuation {
             }
             // No unused exact child callable survives a Dispatcher operation,
             // quiet refill or the scope's original retirement boundary.
-            #[cfg(feature = "integer-machine-child-jit")]
             drop(machine_child.take());
-            #[cfg(feature = "integer-machine-child-jit")]
             if let Ok(Ok(NativeExit::Quiet(quiet))) = result {
                 let refill =
                     scope.with_native_local_call_entry(&self.request, |mut loan, poll, _| {
@@ -1560,7 +1551,7 @@ fn execute(
     scalar_calls: Option<&ScalarCalls>,
     private_resume: bool,
     quiet_enabled: bool,
-    #[cfg(feature = "integer-machine-child-jit")] machine_child: Option<&mut PreparedMachineChild>,
+    machine_child: Option<&mut PreparedMachineChild>,
 ) -> Result<NativeExit, ()> {
     if !binding.matches_activation(loan.callable()) {
         return Ok(NativeExit::Declined);
@@ -1669,7 +1660,6 @@ fn execute(
             initial.parent_count,
         )
     };
-    #[cfg(feature = "integer-machine-child-jit")]
     let (machine_site, mut machine_run) = match machine_child {
         Some(child) => (
             Some(&child.site),
@@ -1695,7 +1685,6 @@ fn execute(
             // quiet budget refill under this same loan, packet and binding.
             // The refill changes accounting only; no parent coordinate changes.
             // First entry and every physical resume still verify the full bank.
-            #[cfg(feature = "integer-machine-child-jit")]
             let mut child_configuration = match (machine_run.as_mut(), _child_bank) {
                 (Some((child, receipt)), Some(bank)) => {
                     let Continuation {
@@ -1741,7 +1730,6 @@ fn execute(
                 (None, None) => None,
                 _ => return Err(()),
             };
-            #[cfg(feature = "integer-machine-child-jit")]
             let (child_entry, child_view, child_receipt, mut child_inputs) =
                 match child_configuration.take() {
                     Some((entry, view, receipt, inputs)) => {
@@ -1749,7 +1737,6 @@ fn execute(
                     }
                     None => (None, 0, None, None),
                 };
-            #[cfg(feature = "integer-machine-child-jit")]
             let child_contexts = match child_inputs.as_mut() {
                 Some(inputs) => {
                     if !inputs.refresh() {
@@ -1759,7 +1746,6 @@ fn execute(
                 }
                 None => None,
             };
-            #[cfg(feature = "integer-machine-child-jit")]
             let target = match (machine_site, child_entry, child_contexts.as_ref()) {
                 (Some(site), Some(entry), Some((code, _))) => Some(
                     crate::execution_word_lowering::entry_adapter::MachineChildTarget::new(
@@ -1788,7 +1774,6 @@ fn execute(
                 parent_count,
             )
             .ok_or(())?;
-            #[cfg(feature = "integer-machine-child-jit")]
             if let (Some(target), Some((_, frame)), Some(receipt)) =
                 (target.as_ref(), child_contexts, child_receipt)
             {
@@ -1815,7 +1800,6 @@ fn execute(
                         entry(runtime, code, frame)
                     }
                 };
-                #[cfg(feature = "integer-machine-child-jit")]
                 if let Some(receipt) = inputs.machine_child_receipt()
                     && receipt.entered != 0
                 {
@@ -1942,7 +1926,6 @@ fn execute(
                 }
                 break Ok((status, original_x, original_y, original_metadata));
             };
-            #[cfg(feature = "integer-machine-child-jit")]
             let entered = inputs
                 .machine_child_receipt()
                 .is_some_and(|receipt| receipt.entered != 0);
@@ -1951,7 +1934,6 @@ fn execute(
                 reason = "end the parent context's bank and child-frame borrows before resetting unused child inputs"
             )]
             drop(inputs);
-            #[cfg(feature = "integer-machine-child-jit")]
             if !entered && let Some(inputs) = child_inputs.as_mut() {
                 let (x, y, parents, metadata) = inputs.banks_mut();
                 x.fill(execution_word_proof().nil());
@@ -1964,7 +1946,6 @@ fn execute(
             }
             result
         };
-    #[cfg(feature = "integer-machine-child-jit")]
     let result = if let Some(site) = machine_site {
         loan.with_integer_machine_child_read_scope(site, |parent, child, reader| {
             run_bank(parent, reader, Some(child))
@@ -1972,10 +1953,7 @@ fn execute(
     } else {
         loan.with_integer_bank_read_scope(|bank, reader| run_bank(bank, reader, None))
     };
-    #[cfg(not(feature = "integer-machine-child-jit"))]
-    let result = loan.with_integer_bank_read_scope(|bank, reader| run_bank(bank, reader, None));
     let (status, original_x, original_y, original_metadata) = result.map_err(|_| ())??;
-    #[cfg(feature = "integer-machine-child-jit")]
     if machine_run
         .as_ref()
         .is_some_and(|(_, receipt)| receipt.entered == 1)
@@ -1984,7 +1962,6 @@ fn execute(
     }
     let private_deopt = status == 4 && private_resume;
     if status == 4 {
-        #[cfg(feature = "integer-machine-child-jit")]
         if scratch.metadata[2] == u64::MAX {
             return Ok(NativeExit::PrivateInvariant);
         }

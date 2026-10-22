@@ -352,7 +352,6 @@ pub struct NativeReadyExternalCall {
 }
 /// Invocation-local exact future source, prepared before any machine loan.
 /// Its private constructor does not pay a call or install an active child.
-#[cfg(feature = "integer-machine-child-jit")]
 #[doc(hidden)]
 pub struct NativeMachineChildSite {
     caller_generation: core::num::NonZeroU64,
@@ -362,7 +361,6 @@ pub struct NativeMachineChildSite {
     debit: u32,
     capacity: Option<(usize, usize)>,
 }
-#[cfg(feature = "integer-machine-child-jit")]
 impl NativeMachineChildSite {
     /// Exact unpaid original source; this is never the caller entry IP.
     pub fn source(&self) -> InstructionSource {
@@ -2768,7 +2766,6 @@ impl Dispatcher<'_, '_> {
 
     /// Resolve one exact future packet site without reading future arguments.
     /// This observes loaded current exports only and never requests loading.
-    #[cfg(feature = "integer-machine-child-jit")]
     #[doc(hidden)]
     pub fn prepare_native_machine_child(
         &self,
@@ -2930,7 +2927,6 @@ impl Dispatcher<'_, '_> {
     }
 
     /// Reserve both extents before the first child instruction can execute.
-    #[cfg(feature = "integer-machine-child-jit")]
     #[doc(hidden)]
     pub fn admit_native_machine_child(
         &mut self,
@@ -2999,7 +2995,6 @@ impl Dispatcher<'_, '_> {
 
     /// Transfer one already-entered machine child without resolving or charging.
     /// Invalid entered state is a protocol incident, never an unpaid fallback.
-    #[cfg(feature = "integer-machine-child-jit")]
     #[doc(hidden)]
     pub fn commit_entered_native_machine_child(
         &mut self,
@@ -4253,7 +4248,6 @@ impl NativeLocalCallLoan<'_, '_> {
 
     /// Lend disjoint original caller and preadmitted child banks together.
     /// No bank address or reader survives this callback or a machine exit.
-    #[cfg(feature = "integer-machine-child-jit")]
     #[doc(hidden)]
     pub fn with_integer_machine_child_read_scope<R>(
         &mut self,
@@ -4626,7 +4620,6 @@ impl NativeLocalCallLoan<'_, '_> {
 
     /// Validate an actual stopped child and retain the caller at its successor.
     /// The generated entered receipt is consumed outside this lexical loan.
-    #[cfg(feature = "integer-machine-child-jit")]
     #[doc(hidden)]
     #[allow(
         clippy::too_many_arguments,

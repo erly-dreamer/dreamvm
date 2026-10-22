@@ -7,8 +7,6 @@ license.workspace = true
 description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 
 [features]
-# Private first cross-binding integer machine-call candidate.
-integer-machine-child-jit = []
 # Owning Interp consumer for fixed real-BEAM binary-match rows; no forwarding.
 binary-match-admission-consumer = []
 # Fixed real-BEAM map-update consumer, independent of the measured candidate.

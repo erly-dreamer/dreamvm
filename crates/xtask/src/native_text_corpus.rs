@@ -1001,7 +1001,7 @@ fn dimensions_json(dimensions: &ArtifactDimensions) -> Value {
     json!({
         "product": match dimensions.product {
             NativeExecutionProduct::LegacyOwningAbi12 => "legacy_owning_abi_1_2",
-            NativeExecutionProduct::ExecutionWordIntegerAbi20 => "execution_word_integer_abi_2_0",
+            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => "execution_word_integer_machine_child_abi_2_1",
             NativeExecutionProduct::PreparedBifEffectLoopAbi21 => "prepared_bif_effect_loop_abi_2_1",
             NativeExecutionProduct::ScopedTermControlAbi30 => "scoped_term_control_abi_3_0",
         },

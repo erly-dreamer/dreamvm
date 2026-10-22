@@ -685,7 +685,9 @@ fn render_dimensions(output: &mut String, prefix: &str, dimensions: &ArtifactDim
         &format!("{prefix}.product"),
         match dimensions.product {
             NativeExecutionProduct::LegacyOwningAbi12 => "LegacyOwningAbi12",
-            NativeExecutionProduct::ExecutionWordIntegerAbi20 => "ExecutionWordIntegerAbi20",
+            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
+                "ExecutionWordIntegerMachineChildAbi21"
+            }
             NativeExecutionProduct::PreparedBifEffectLoopAbi21 => "PreparedBifEffectLoopAbi21",
             NativeExecutionProduct::ScopedTermControlAbi30 => "ScopedTermControlAbi30",
         },

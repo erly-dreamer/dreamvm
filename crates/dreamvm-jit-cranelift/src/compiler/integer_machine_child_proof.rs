@@ -1,4 +1,4 @@
-//! Independent completed-CLIF qualification for the private integer ABI 2.1.
+//! Independent completed-CLIF qualification for the selected integer ABI 2.1.
 //! Emitter labels or a declared import graph do not authorize a pointer call.
 use super::*;
 use crate::execution_word_lowering::{

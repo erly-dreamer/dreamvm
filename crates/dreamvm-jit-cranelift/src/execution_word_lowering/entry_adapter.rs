@@ -20,15 +20,8 @@ use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use cranelift_object::ObjectModule;
 use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 
-#[cfg(not(feature = "integer-machine-child-jit"))]
-pub(crate) const INTEGER_EXECUTION_PRODUCT: dreamvm_native_code::NativeExecutionProduct =
-    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20;
-#[cfg(feature = "integer-machine-child-jit")]
 pub(crate) const INTEGER_EXECUTION_PRODUCT: dreamvm_native_code::NativeExecutionProduct =
     dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21;
-#[cfg(not(feature = "integer-machine-child-jit"))]
-pub(crate) const INTEGER_BODY_ARGUMENTS: usize = 10;
-#[cfg(feature = "integer-machine-child-jit")]
 pub(crate) const INTEGER_BODY_ARGUMENTS: usize = 13;
 
 #[repr(C)]
@@ -40,7 +33,6 @@ pub(crate) struct RuntimePrefix {
 #[repr(C)]
 pub(crate) struct CodePrefix {
     pub(crate) header: AbiHeader,
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) target: *const MachineChildTarget<'static>,
 }
 
@@ -56,13 +48,10 @@ pub(crate) struct FramePrefix {
     pub(crate) observed_interrupt: u64,
     pub(crate) resume: u64,
     pub(crate) parent_count: u64,
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) child: *mut FramePrefix,
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) receipt: *mut MachineChildReceipt,
 }
 
-#[cfg(feature = "integer-machine-child-jit")]
 #[repr(C)]
 pub(crate) struct MachineChildTarget<'borrow> {
     pub(crate) entry: *const u8,
@@ -75,7 +64,6 @@ pub(crate) struct MachineChildTarget<'borrow> {
     pub(crate) kind: u64,
     borrowed: core::marker::PhantomData<(&'borrow [u8], &'borrow CodePrefix)>,
 }
-#[cfg(feature = "integer-machine-child-jit")]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub(crate) struct MachineChildReceipt {
@@ -83,13 +71,11 @@ pub(crate) struct MachineChildReceipt {
     pub(crate) view: usize,
     pub(crate) status: u64,
 }
-#[cfg(feature = "integer-machine-child-jit")]
 struct MachineChildInputs<'borrow> {
     target: &'borrow MachineChildTarget<'borrow>,
     frame: &'borrow mut FramePrefix,
     receipt: &'borrow mut MachineChildReceipt,
 }
-#[cfg(feature = "integer-machine-child-jit")]
 impl<'borrow> MachineChildTarget<'borrow> {
     pub(crate) fn new(
         entry: &'borrow [u8],
@@ -237,7 +223,6 @@ pub(crate) fn emit_integer_entry_adapter(
         frame,
         offset_of!(FramePrefix, parent_count) as i32,
     ));
-    #[cfg(feature = "integer-machine-child-jit")]
     arguments.extend([runtime, code, frame]);
     let body_call = builder.ins().call(body_ref, &arguments);
     let result = builder.inst_results(body_call)[0];
@@ -281,7 +266,6 @@ fn check_header<T>(builder: &mut FunctionBuilder<'_>, address: Value, kind: AbiK
         (AbiHeader::version_offset() + AbiVersion::major_offset()) as i32,
     );
     let version = builder.ins().icmp_imm(IntCC::Equal, major, 2);
-    #[cfg(feature = "integer-machine-child-jit")]
     let version = {
         let minor = builder.ins().load(
             cranelift_codegen::ir::types::I16,
@@ -347,7 +331,6 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     digest.update(b"DREAM.execution-word-integer.provider-layout.v1\0");
-    #[cfg(feature = "integer-machine-child-jit")]
     digest.update(b"canonical-arguments.scalar-bank-deopt.v1\0");
     digest.update(ABI_MAGIC);
     for requirement in [
@@ -397,7 +380,6 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     ] {
         digest.update(value.to_le_bytes());
     }
-    #[cfg(feature = "integer-machine-child-jit")]
     for value in [
         offset_of!(CodePrefix, target),
         offset_of!(FramePrefix, child),
@@ -432,7 +414,6 @@ pub(crate) struct IntegerEntryInputs<'borrow> {
     y: &'borrow mut [ExecutionWord; INTEGER_CURRENT_Y_WORDS],
     parents: &'borrow mut [NativeIntegerParentWord],
     metadata: &'borrow mut [u64; 4],
-    #[cfg(feature = "integer-machine-child-jit")]
     machine_child: Option<MachineChildInputs<'borrow>>,
 }
 #[cfg(feature = "execution-word-jit")]
@@ -463,7 +444,6 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
             )
         }
         Some(Self {
-            #[cfg(feature = "integer-machine-child-jit")]
             machine_child: None,
             runtime: RuntimePrefix {
                 header: header::<RuntimePrefix>(AbiKind::RUNTIME_CTX),
@@ -471,14 +451,11 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
             },
             code: CodePrefix {
                 header: header::<CodePrefix>(AbiKind::CODE_CTX),
-                #[cfg(feature = "integer-machine-child-jit")]
                 target: core::ptr::null(),
             },
             frame: FramePrefix {
                 header: header::<FramePrefix>(AbiKind::NATIVE_FRAME),
-                #[cfg(feature = "integer-machine-child-jit")]
                 child: core::ptr::null_mut(),
-                #[cfg(feature = "integer-machine-child-jit")]
                 receipt: core::ptr::null_mut(),
                 x: x.as_mut_ptr().cast(),
                 y: y.as_mut_ptr().cast(),
@@ -511,11 +488,9 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
             &mut *self.metadata,
         )
     }
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) fn child_contexts(&mut self) -> (&CodePrefix, &mut FramePrefix) {
         (&self.code, &mut self.frame)
     }
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) fn with_machine_child(
         mut self,
         target: &'borrow MachineChildTarget<'borrow>,
@@ -529,7 +504,6 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         });
         self
     }
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) fn machine_child_receipt(&self) -> Option<MachineChildReceipt> {
         self.machine_child.as_ref().map(|child| *child.receipt)
     }
@@ -553,7 +527,6 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         self.frame.y = self.y.as_mut_ptr().cast();
         self.frame.parents = self.parents.as_mut_ptr().cast();
         self.frame.metadata = core::ptr::from_mut(&mut *self.metadata);
-        #[cfg(feature = "integer-machine-child-jit")]
         if let Some(child) = &mut self.machine_child {
             self.code.target = core::ptr::from_ref(child.target).cast();
             self.frame.child = core::ptr::from_mut(&mut *child.frame);

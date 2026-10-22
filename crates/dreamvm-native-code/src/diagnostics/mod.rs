@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn producer_identity_rejects_selected_product_dimensions_with_a_typed_error() {
         let mut dimensions = diagnostic_dimensions(false);
-        dimensions.product = NativeExecutionProduct::ExecutionWordIntegerAbi20;
+        dimensions.product = NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21;
         assert_eq!(
             NativeDiagnosticProducerIdentity::new(RawBeamSha256::new([0x11; 32]), dimensions)
                 .unwrap_err(),

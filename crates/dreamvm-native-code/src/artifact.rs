@@ -840,13 +840,6 @@ impl PersistentArtifactKey {
                 }
             }
             NativeExecutionProduct::LegacyOwningAbi12 => PersistentProductInputs::Legacy,
-            NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
-                PersistentProductInputs::ExecutionWordInteger {
-                    reconstruction: Fingerprint::new(decoder.array()?),
-                    layout: Fingerprint::new(decoder.array()?),
-                }
-            }
-            #[cfg(feature = "integer-machine-child-jit")]
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                 PersistentProductInputs::ExecutionWordInteger {
                     reconstruction: Fingerprint::new(decoder.array()?),
@@ -1368,7 +1361,7 @@ mod tests {
     #[test]
     fn integer_product_key_requires_both_closed_fingerprint_fields() {
         let mut selected_dimensions = dimensions(false);
-        selected_dimensions.product = NativeExecutionProduct::ExecutionWordIntegerAbi20;
+        selected_dimensions.product = NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21;
         assert_eq!(
             PersistentArtifactKey::try_new(fixture_source(), selected_dimensions.clone()),
             Err(PersistentArtifactError::RequiredProductFingerprints)
@@ -1384,7 +1377,7 @@ mod tests {
         )
         .expect("both mandatory fields supplied");
         let bytes = selected_key.canonical_bytes();
-        assert_eq!(bytes[42], 2);
+        assert_eq!(bytes[42], 10);
         assert_eq!(&bytes[43..75], reconstruction.as_bytes());
         assert_eq!(&bytes[75..107], layout.as_bytes());
         assert_eq!(
@@ -1394,8 +1387,14 @@ mod tests {
         for end in 43..107 {
             assert!(PersistentArtifactKey::decode_canonical(&bytes[..end]).is_err());
         }
+        let mut retired_bytes = bytes.clone();
+        retired_bytes[42] = 2;
+        assert!(
+            PersistentArtifactKey::decode_canonical(&retired_bytes).is_err(),
+            "retired integer ABI 2.0 cannot decode as the selected product"
+        );
         let mut legacy_bytes = key(dimensions(false)).canonical_bytes();
-        legacy_bytes[42] = 2;
+        legacy_bytes[42] = 10;
         assert!(
             PersistentArtifactKey::decode_canonical(&legacy_bytes).is_err(),
             "legacy fields cannot replace mandatory selected commitments"

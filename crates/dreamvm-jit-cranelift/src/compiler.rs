@@ -150,7 +150,6 @@ pub use self::diagnostics::*;
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "integer-machine-child-jit")]
 pub(crate) mod integer_machine_child_proof;
 pub(crate) mod integer_text_provider;
 #[cfg(feature = "prepared-effect-loop-jit")]

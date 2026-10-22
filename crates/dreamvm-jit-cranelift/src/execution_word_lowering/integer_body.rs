@@ -35,7 +35,6 @@ use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN, NIL_WORD, SMALL_TAG, TAG_MASK
 
 use super::{InitializedWords, RecursiveCallPublicationError, initialized_function_words};
 
-#[cfg(feature = "integer-machine-child-jit")]
 #[path = "integer_machine_child.rs"]
 mod machine_child;
 
@@ -66,9 +65,7 @@ pub(crate) struct IntegerBodyPublication {
     pub(crate) reload: Vec<Register>,
     pub(crate) reload_block: Block,
     pub(crate) reload_loads: Vec<Inst>,
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) reload_reductions: Inst,
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) reload_parent_count: Inst,
     pub(crate) reload_branch: Inst,
     pub(crate) reduction: StatepointReductionRule,
@@ -86,7 +83,6 @@ pub(crate) struct IntegerBodyParent {
     pub(crate) term_store: Inst,
     pub(crate) saved_word: Value,
     pub(crate) coordinate_store: Inst,
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) count_update: Inst,
     pub(crate) continuation_block: Block,
 }
@@ -101,7 +97,6 @@ pub(crate) struct IntegerBodyEmittedExit {
     pub(crate) exit: IntegerBodyExit,
     pub(crate) reload_block: Option<Block>,
     pub(crate) term_stores: Vec<(StatepointValueLocation, Inst, Value)>,
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) normalization_stores: Vec<(Register, Inst)>,
     pub(crate) scalar_stores: [(i32, Inst); 4],
 }
@@ -119,7 +114,6 @@ pub(crate) struct IntegerBodyParentRestore {
 
 /// A bounded canonical-bank load chain that deopts before unpacking a
 /// non-Small word. These locators must agree with the actual guarded CFG.
-#[cfg(feature = "integer-machine-child-jit")]
 pub(crate) struct IntegerBodyCanonicalInput {
     pub(crate) source: InstructionSource,
     pub(crate) input_block: Block,
@@ -165,7 +159,6 @@ pub(crate) struct IntegerBodyDraft {
     pub(crate) initialization: Vec<IntegerRecursionInitialization>,
     pub(crate) debits: Vec<IntegerBodyDebit>,
     pub(crate) refusal: IntegerBodyRefusal,
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) defensive_refusal: IntegerBodyRefusal,
     pub(crate) parent_record_bytes: i64,
     pub(crate) max_parent_records: i64,
@@ -173,9 +166,7 @@ pub(crate) struct IntegerBodyDraft {
     pub(crate) current_y_words: u32,
     /// Actual scalar SSA at block entry, checked against every CFG edge and
     /// the finite debit, parent and canonical reload transitions.
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) scalar_entries: BTreeMap<Block, [Value; 2]>,
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(crate) canonical_inputs: Vec<IntegerBodyCanonicalInput>,
 }
 
@@ -642,15 +633,11 @@ struct Variables {
     y: [Variable; INTEGER_CURRENT_Y_WORDS],
     reductions: Variable,
     parent_count: Variable,
-    #[cfg(feature = "integer-machine-child-jit")]
     scalar_entries: std::cell::RefCell<BTreeMap<Block, [Value; 2]>>,
 }
 
 fn switch_to_block(builder: &mut FunctionBuilder<'_>, block: Block, variables: &Variables) {
     builder.switch_to_block(block);
-    #[cfg(not(feature = "integer-machine-child-jit"))]
-    let _ = variables;
-    #[cfg(feature = "integer-machine-child-jit")]
     {
         let state = [
             builder.use_var(variables.reductions),
@@ -669,11 +656,8 @@ struct Inputs {
     metadata: Value,
     observed: Value,
     interrupt: Value,
-    #[cfg(feature = "integer-machine-child-jit")]
     runtime_context: Value,
-    #[cfg(feature = "integer-machine-child-jit")]
     code_context: Value,
-    #[cfg(feature = "integer-machine-child-jit")]
     frame_context: Value,
 }
 
@@ -886,7 +870,6 @@ pub(crate) fn lower_integer_body(
         ) || matches!(instruction, Instruction::Move { src: Operand::Literal(value), .. }
             if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Nil))
     });
-    #[cfg(feature = "integer-machine-child-jit")]
     if !tagged_words {
         // Fresh non-Small inputs stop at the genuine entry before any work.
         publication_sources.insert(entry_ip);
@@ -906,10 +889,7 @@ pub(crate) fn lower_integer_body(
     let fresh = builder.create_block();
     let resume_dispatch = builder.create_block();
     let refused = builder.create_block();
-    #[cfg(feature = "integer-machine-child-jit")]
     let defensive_refused = builder.create_block();
-    #[cfg(not(feature = "integer-machine-child-jit"))]
-    let defensive_refused = refused;
     let return_dispatch = builder.create_block();
     builder.append_block_param(return_dispatch, I64);
     let blocks: BTreeMap<_, _> = sites
@@ -939,7 +919,6 @@ pub(crate) fn lower_integer_body(
         y: std::array::from_fn(|_| builder.declare_var(I64)),
         reductions: builder.declare_var(I64),
         parent_count: builder.declare_var(I64),
-        #[cfg(feature = "integer-machine-child-jit")]
         scalar_entries: Default::default(),
     };
     builder.append_block_params_for_function_params(entry);
@@ -957,14 +936,10 @@ pub(crate) fn lower_integer_body(
         selector,
         parent_count,
     ] = [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]];
-    #[cfg(feature = "integer-machine-child-jit")]
     let contexts = [p[10], p[11], p[12]];
     let inputs = Inputs {
-        #[cfg(feature = "integer-machine-child-jit")]
         runtime_context: contexts[0],
-        #[cfg(feature = "integer-machine-child-jit")]
         code_context: contexts[1],
-        #[cfg(feature = "integer-machine-child-jit")]
         frame_context: contexts[2],
         x,
         y,
@@ -976,7 +951,6 @@ pub(crate) fn lower_integer_body(
     };
     builder.def_var(variables.reductions, reductions);
     builder.def_var(variables.parent_count, parent_count);
-    #[cfg(feature = "integer-machine-child-jit")]
     variables
         .scalar_entries
         .borrow_mut()
@@ -1019,7 +993,6 @@ pub(crate) fn lower_integer_body(
         .ins()
         .brif(no_parents, fresh_load, &[], refused, &[]);
     switch_to_block(&mut builder, fresh_load, &variables);
-    #[cfg(feature = "integer-machine-child-jit")]
     let mut canonical_inputs = {
         let mut inputs = Vec::new();
         inputs
@@ -1027,7 +1000,6 @@ pub(crate) fn lower_integer_body(
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
         inputs
     };
-    #[cfg(feature = "integer-machine-child-jit")]
     let fresh_failure = if !tagged_words {
         let deopt = builder.create_block();
         builder.set_cold_block(deopt);
@@ -1045,8 +1017,6 @@ pub(crate) fn lower_integer_body(
     } else {
         refused
     };
-    #[cfg(not(feature = "integer-machine-child-jit"))]
-    let fresh_failure = refused;
     for index in 0..head.arity {
         let _load = load_current_word(
             &mut builder,
@@ -1055,7 +1025,6 @@ pub(crate) fn lower_integer_body(
             inputs,
             fresh_failure,
         )?;
-        #[cfg(feature = "integer-machine-child-jit")]
         if !tagged_words {
             canonical_inputs.last_mut().unwrap().loads.push(_load);
         }
@@ -1085,7 +1054,6 @@ pub(crate) fn lower_integer_body(
         switch_to_block(&mut builder, block, &variables);
         let site = sites[&ip];
         let values = published_values(site);
-        #[cfg(feature = "integer-machine-child-jit")]
         let reload_failure = if !tagged_words && !values.is_empty() {
             let deopt = builder.create_block();
             builder.set_cold_block(deopt);
@@ -1099,8 +1067,6 @@ pub(crate) fn lower_integer_body(
         } else {
             refused
         };
-        #[cfg(not(feature = "integer-machine-child-jit"))]
-        let reload_failure = refused;
         let mut reload = Vec::new();
         let mut reload_loads = Vec::new();
         reload_loads
@@ -1122,7 +1088,6 @@ pub(crate) fn lower_integer_body(
             )?);
             reload.push(register);
         }
-        #[cfg(feature = "integer-machine-child-jit")]
         if !tagged_words && !values.is_empty() {
             let loads = &mut canonical_inputs.last_mut().unwrap().loads;
             loads
@@ -1133,7 +1098,6 @@ pub(crate) fn lower_integer_body(
         // The linked child returns through this same canonical reload arm.
         // Its actual budget, like X0 and the retained Y words, comes from the
         // bank just published by the synchronous child-return boundary.
-        #[cfg(feature = "integer-machine-child-jit")]
         let reload_reductions = {
             let remaining = builder.ins().load(
                 I64,
@@ -1144,7 +1108,6 @@ pub(crate) fn lower_integer_body(
             builder.def_var(variables.reductions, remaining);
             builder.func.dfg.value_def(remaining).unwrap_inst()
         };
-        #[cfg(feature = "integer-machine-child-jit")]
         let reload_parent_count = {
             let count = builder.ins().load(
                 I64,
@@ -1164,9 +1127,7 @@ pub(crate) fn lower_integer_body(
             reload,
             reload_block: block,
             reload_loads,
-            #[cfg(feature = "integer-machine-child-jit")]
             reload_reductions,
-            #[cfg(feature = "integer-machine-child-jit")]
             reload_parent_count,
             reload_branch,
             resume_target,
@@ -1189,7 +1150,6 @@ pub(crate) fn lower_integer_body(
     parent_facts
         .try_reserve_exact(parent_actions.len())
         .map_err(|_| RecursiveCallPublicationError::Storage)?;
-    #[cfg(feature = "integer-machine-child-jit")]
     let machine_site = {
         let mut external = instructions
             .iter()
@@ -1429,7 +1389,6 @@ pub(crate) fn lower_integer_body(
                 builder.ins().jump(handoff, &[]);
             }
             Instruction::CallExt { .. } | Instruction::CallExtOnly { .. } => {
-                #[cfg(feature = "integer-machine-child-jit")]
                 if machine_site == Some(ip)
                     && let Instruction::CallExt { arity, .. } = instruction
                 {
@@ -1517,7 +1476,6 @@ pub(crate) fn lower_integer_body(
                             .store(MemFlagsData::new(), coordinate, address, 8);
                     let count = builder.ins().iadd_imm(count, 1);
                     builder.def_var(variables.parent_count, count);
-                    #[cfg(feature = "integer-machine-child-jit")]
                     let count_update = builder.func.dfg.value_def(count).unwrap_inst();
                     parent_facts
                         .try_reserve(1)
@@ -1530,7 +1488,6 @@ pub(crate) fn lower_integer_body(
                         term_store,
                         saved_word: saved,
                         coordinate_store,
-                        #[cfg(feature = "integer-machine-child-jit")]
                         count_update,
                         continuation_block: *blocks
                             .get(&next_ip)
@@ -1598,7 +1555,6 @@ pub(crate) fn lower_integer_body(
                     exit: IntegerBodyExit::Return,
                     reload_block: None,
                     term_stores,
-                    #[cfg(feature = "integer-machine-child-jit")]
                     normalization_stores: _normalization_stores,
                     scalar_stores,
                 });
@@ -1682,7 +1638,6 @@ pub(crate) fn lower_integer_body(
         switch_to_block(&mut builder, next, &variables);
     }
     builder.ins().jump(defensive_refused, &[]);
-    #[cfg(feature = "integer-machine-child-jit")]
     let defensive_refusal = {
         switch_to_block(&mut builder, defensive_refused, &variables);
         let remaining = builder.use_var(variables.reductions);
@@ -1712,11 +1667,6 @@ pub(crate) fn lower_integer_body(
     switch_to_block(&mut builder, refused, &variables);
     // Refusal does not overwrite input words. Its scalar receipt cannot stand
     // in for reconstruction of an activation or a runtime lifetime authority.
-    #[cfg(not(feature = "integer-machine-child-jit"))]
-    let remaining = builder.use_var(variables.reductions);
-    #[cfg(not(feature = "integer-machine-child-jit"))]
-    let count = builder.use_var(variables.parent_count);
-    #[cfg(feature = "integer-machine-child-jit")]
     let (remaining, count) = (reductions, parent_count);
     let refusal_fields = [
         (remaining, METADATA_REDUCTIONS),
@@ -1754,14 +1704,12 @@ pub(crate) fn lower_integer_body(
                     .ok_or(RecursiveCallPublicationError::Semantic)?,
             ),
             term_stores,
-            #[cfg(feature = "integer-machine-child-jit")]
             normalization_stores: _normalization_stores,
             scalar_stores,
         });
         let status = builder.ins().iconst(I32, exit as i64);
         builder.ins().return_(&[status]);
     }
-    #[cfg(feature = "integer-machine-child-jit")]
     for input in &canonical_inputs {
         switch_to_block(&mut builder, input.deopt, &variables);
         let site = sites[&input.source.offset.index()];
@@ -1799,7 +1747,6 @@ pub(crate) fn lower_integer_body(
         execution: executions,
         initialization: initializations,
         debits,
-        #[cfg(feature = "integer-machine-child-jit")]
         defensive_refusal,
         refusal: IntegerBodyRefusal {
             block: refused,
@@ -1809,9 +1756,7 @@ pub(crate) fn lower_integer_body(
         max_parent_records: MAX_CONTINUATION_RECORDS,
         running_x_words: INTEGER_RUNNING_X_WORDS as u32,
         current_y_words: INTEGER_CURRENT_Y_WORDS as u32,
-        #[cfg(feature = "integer-machine-child-jit")]
         scalar_entries: variables.scalar_entries.into_inner(),
-        #[cfg(feature = "integer-machine-child-jit")]
         canonical_inputs,
     };
     draft
@@ -2134,15 +2079,11 @@ fn published_values(site: Site) -> Vec<StatepointValueLocation> {
         .collect()
 }
 
-#[cfg(feature = "integer-machine-child-jit")]
 type NormalizationStores = Vec<(Register, Inst)>;
-#[cfg(not(feature = "integer-machine-child-jit"))]
-type NormalizationStores = ();
 
 #[derive(Clone, Copy)]
 enum PublishedWords {
     Variables,
-    #[cfg(feature = "integer-machine-child-jit")]
     CanonicalBank,
 }
 
@@ -2185,7 +2126,6 @@ fn publish(
                     tag_small(builder, scalar)
                 }
             }
-            #[cfg(feature = "integer-machine-child-jit")]
             PublishedWords::CanonicalBank => {
                 builder.ins().load(I64, MemFlagsData::new(), base, offset)
             }
@@ -2193,7 +2133,6 @@ fn publish(
         let store = builder.ins().store(MemFlagsData::new(), word, base, offset);
         term_stores.push((value, store, word));
     }
-    #[cfg(feature = "integer-machine-child-jit")]
     let mut normalization_stores = {
         let mut stores = Vec::new();
         stores
@@ -2201,8 +2140,6 @@ fn publish(
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
         stores
     };
-    #[cfg(not(feature = "integer-machine-child-jit"))]
-    let normalization_stores = ();
     // Dead X cells become canonical nil; an uninitialized active Y cell stays
     // explicitly NonValue and is absent from the emitted term inventory.
     for index in 0..INTEGER_RUNNING_X_WORDS as u16 {
@@ -2212,7 +2149,6 @@ fn publish(
                 builder
                     .ins()
                     .store(MemFlagsData::new(), nil, inputs.x, i32::from(index) * 8);
-            #[cfg(feature = "integer-machine-child-jit")]
             normalization_stores.push((Register::X(index), _store));
         }
     }
@@ -2228,7 +2164,6 @@ fn publish(
                 inputs.y,
                 i32::from(index) * 8,
             );
-            #[cfg(feature = "integer-machine-child-jit")]
             normalization_stores.push((Register::Y(index), _store));
         }
     }
@@ -2738,7 +2673,6 @@ mod tests {
             }
         }
         exit_blocks.insert(draft.refusal.block);
-        #[cfg(feature = "integer-machine-child-jit")]
         exit_blocks.insert(draft.defensive_refusal.block);
         for block in function.layout.blocks() {
             if function

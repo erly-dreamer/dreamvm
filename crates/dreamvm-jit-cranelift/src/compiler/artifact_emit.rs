@@ -459,9 +459,6 @@ pub(super) enum ArtifactObjectError {
     SourceMismatch,
     #[error("artifact consumer digest does not match the complete persistent key")]
     ArtifactIdentityMismatch,
-    #[cfg(feature = "integer-machine-child-jit")]
-    #[error("integer artifact does not match the selected exact execution product")]
-    IntegerProductUnavailable,
     #[cfg(not(feature = "prepared-effect-loop-jit"))]
     #[error("prepared-effect artifact provider is not connected yet")]
     PreparedEffectLoopUnavailable,
@@ -1622,10 +1619,6 @@ fn artifact_abi_requirements(
     Ok(match key.dimensions().product {
         NativeExecutionProduct::LegacyOwningAbi12 => {
             current_static_artifact_provider(key.dimensions().runtime.clone()).requirements()
-        }
-        #[cfg(feature = "integer-machine-child-jit")]
-        NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
-            return Err(ArtifactObjectError::IntegerProductUnavailable);
         }
         crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => {
             crate::execution_word_lowering::entry_adapter::integer_provider_requirements()

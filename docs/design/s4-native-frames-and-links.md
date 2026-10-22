@@ -27,7 +27,7 @@ Exact counter laws (all on real `.beam` fixtures, test-observability builds):
 | --- | ---: | ---: |
 | L1 native parent records published per quiet yield (Fib 32) | 0 | 0 |
 | L2 scheduler slot round trips per quiet budget yield | 0 | 0 |
-| L3 native exits per linked `call_ext` (native or BIF callee) | 1 | 0 |
+| L3 native exits per linked `call_ext` (native or BIF callee) | 0 for an admitted closed integer child; host consumers remain outside that boundary | 0 |
 | L4 scheduler slot transitions per native call to an interpreted callee | Re-measure after in-slot Direct cut; 2.15 was pre-cut | 0 |
 | L5 parent records re-collected or re-verified per resume | 0 re-collected; active parents still packet-verified | 0 |
 | L6 per-site fact derivations per call (`function_at_ip`, `saved_call_dispatch`) | Cold only; warm activated-site fact reuse | 0 |
@@ -64,6 +64,22 @@ external calls about 700 to under 173 (historical 173), identity append about
 of the rest). Section 10 derives them.
 
 ## Current-ABI production boundary
+
+The selected bounded integer product is ABI 2.1, discriminant 10, under the
+existing `execution-word-jit` default. One qualified already-loaded user-module
+CallExt source can call one closed integer child without the host dispatch
+loop. Retired integer ABI 2.0 and its temporary selector are removed. The
+completed-CLIF and sealed-object proofs remain required. Scoped term-control
+ABI 3.0 and prepared-effect products keep their independent contracts.
+
+Measured target CPU falls 23.66% and instructions 30.18%; Fibonacci CPU rises
+2.03% and instructions 0.308%; nested instructions rise 2.014% with CPU
+inconclusive. This is bounded capability with explicit costs, not full S4,
+ABI 4.0, neutral overhead, noninferiority or original-basket recovery.
+L3 is met only inside this admitted closed-child boundary. Cold/refused
+admission, multiple-source callers, children with external calls and binary/BIF
+projections retain their original host consumers. The broader L3 target and
+ADR 0062 remain open.
 
 The current-ABI consumer keeps the execution-word integer artifact. A Direct
 cold call, return and retained resume
@@ -204,7 +220,7 @@ every assumption.
 
 ### 2.1 Current-ABI frame consumer: retain the integer bank across real yields
 
-The bounded cut keeps the current `ExecutionWordIntegerAbi20` product
+The bounded cut keeps the current `ExecutionWordIntegerMachineChildAbi21` product
 and its admitted operations and bounded parent capacity. Its X, current Y and
 parent banks become process-owned storage that survives a real budget yield.
 GC visits that storage directly. Before ordinary bytecode, an interpreted
@@ -954,7 +970,7 @@ per pass is under 2 percent of its 262,144 field steps), try and catch
 ### 2.7 The product
 
 `ExecutionWordNativeAbi40`, artifact discriminant 9, ABI 4.0, replacing
-`ExecutionWordIntegerAbi20` (discriminant 2) and deleting discriminants 1, 3
+`ExecutionWordIntegerMachineChildAbi21` (discriminant 10) and deleting discriminants 1, 3
 and 8. Target unchanged: little-endian x86-64 Linux, System V. Entry
 `entry(runtime*, code*, frame*) -> u32` as today
 (`crates/dreamvm-jit-cranelift/src/execution_word_lowering/entry_adapter.rs:19-41`).
@@ -1116,7 +1132,7 @@ boundaries change.
 | Per-call facts | `external_call_entry_cost` per call (`selected_native_entry.rs:3434-3491`), native `site_facts` packing (`activated_module.rs:98`, `:305-320`) |
 | ADR 0054 product | feature `scoped-term-control-jit`; `term_invocation.rs` (346), `term_control.rs` lowering (1,095), `term_entry_adapter.rs` (344), the term text provider, interp `selected_native_term_control.rs` (2,284), statepoint `term_control.rs` (704), `run_dispatcher_with_native_term_entry`'s term arm |
 | ADR 0057 product | feature `prepared-effect-loop-jit`; `prepared_effect_loop.rs` (433), `prepared_effect_loop_body.rs` (1,326), invocation `prepared_effect_loop.rs` (628), `prepared_effect_loop_text_provider.rs` (446), its law tests, interp `selected_native_entry.rs` gated section (about 1,470), statepoint `prepared_effect_loop.rs` (1,519), the sched arm |
-| Residual features and products | `nested-native-callers-consumer` and its bin; `unsafe-jit` legacy inspection forwarding through sched, facade and CLI; `LegacyOwningAbi12`, `ScopedTermControlAbi30`, `PreparedBifEffectLoopAbi21`, `ExecutionWordIntegerAbi20`; helper catalog v1 (`helper.rs`, replaced by v2) |
+| Residual features and products | `nested-native-callers-consumer` and its bin; `unsafe-jit` legacy inspection forwarding through sched, facade and CLI; `LegacyOwningAbi12`, `ScopedTermControlAbi30`, `PreparedBifEffectLoopAbi21`, `ExecutionWordIntegerMachineChildAbi21`; helper catalog v1 (`helper.rs`, replaced by v2) |
 | Per-call probing | the native-service cold-entry probe under the VM-wide mutex for sites that have a native state (`native_code_service.rs:2646`); the trace `RwLock` read per nomination |
 
 ## 8. Test plan

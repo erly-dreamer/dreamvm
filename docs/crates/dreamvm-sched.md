@@ -1,5 +1,12 @@
 # dreamvm-sched
 
+The selected integer native backend uses bounded ABI 2.1 machine-child calls
+through the existing entry requests, original bank/root loans and entered
+escape transaction. The temporary machine-child feature selector is removed;
+ordinary BEAM and interpreter-only compositions retain their existing feature
+boundaries. Unsupported or refused admission preserves canonical dispatch.
+This introduces no alternate process, generation, collection or observer owner.
+
 Pending BEAM activation reserves its final Task allocation before consuming
 the spawn intent or importing child arguments. Reservation refusal restores
 the same pending seat for retry. Successful activation fills that exact

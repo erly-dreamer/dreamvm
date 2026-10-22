@@ -900,13 +900,6 @@ impl TextArtifactDescriptor {
                     .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
             }
             NativeExecutionProduct::LegacyOwningAbi12 => {}
-            NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
-                manifest
-                    .key()
-                    .execution_word_integer_fingerprints()
-                    .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
-            }
-            #[cfg(feature = "integer-machine-child-jit")]
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                 manifest
                     .key()

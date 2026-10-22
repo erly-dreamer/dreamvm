@@ -1,5 +1,12 @@
 # dreamvm-interp
 
+The selected integer native backend uses bounded ABI 2.1 machine-child calls
+through the existing entry requests, original bank/root loans and entered
+escape transaction. The temporary machine-child feature selector is removed;
+ordinary BEAM and interpreter-only compositions retain their existing feature
+boundaries. Unsupported or refused admission preserves canonical dispatch.
+This introduces no alternate process, generation, collection or observer owner.
+
 Equality guards and arithmetic `is_lt`/`is_ge` guards decide through the
 same borrowed readers as comparison BIFs, before requesting a lexical
 semantic workspace. They do not retain an

@@ -1081,7 +1081,6 @@ impl Drop for FinalOwnerTerminal {
 /// ```
 pub(super) struct TextArtifact {
     descriptor: TextArtifactDescriptor,
-    #[cfg(feature = "integer-machine-child-jit")]
     machine_child_commitment: Option<(
         dreamvm_native_code::ArtifactKeyDigest,
         dreamvm_native_code::Fingerprint,
@@ -1115,7 +1114,6 @@ impl TextArtifact {
         {
             return None;
         }
-        #[cfg(feature = "integer-machine-child-jit")]
         if self
             .machine_child_commitment
             .as_ref()
@@ -4171,7 +4169,6 @@ fn seal_artifact_draft_with_join_mutation(
         None
     };
     let artifact = Arc::new(TextArtifact {
-        #[cfg(feature = "integer-machine-child-jit")]
         machine_child_commitment: None,
         #[cfg(feature = "scoped-term-control-jit")]
         term_commitment,
@@ -4223,7 +4220,6 @@ pub(super) fn load_static_module_artifact_for_store(
         .map_err(|error| StoreArtifactLoadError { error })
 }
 
-#[cfg(feature = "integer-machine-child-jit")]
 pub(super) fn load_machine_child_artifact_for_store(
     artifact: StaticModuleArtifact,
     proof: crate::compiler::integer_machine_child_proof::IntegerMachineChildObjectProof,
@@ -4452,10 +4448,6 @@ fn load_parts_with_hooks(
     manifest.validate_object(&object)?;
     match manifest.key().dimensions().product {
         NativeExecutionProduct::LegacyOwningAbi12 => {}
-        #[cfg(feature = "integer-machine-child-jit")]
-        NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
-            return Err(SafeArtifactLoadError::IntegerProductCommitment);
-        }
         crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => {
             use crate::execution_word_lowering::entry_adapter::{
                 integer_provider_layout_fingerprint, integer_provider_requirements,

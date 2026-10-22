@@ -360,7 +360,7 @@ re-measured against the design's projections.
 - host-loop emulation;
 - the per-call entry-cost derivation;
 - the per-call cold-entry and trace-lock probes;
-- `ExecutionWordIntegerAbi20`, `ScopedTermControlAbi30`,
+- `ExecutionWordIntegerMachineChildAbi21`, `ScopedTermControlAbi30`,
   `PreparedBifEffectLoopAbi21` and `LegacyOwningAbi12`;
 - the `scoped-term-control-jit`, `prepared-effect-loop-jit`,
   `nested-native-callers-consumer` and `unsafe-jit` features;

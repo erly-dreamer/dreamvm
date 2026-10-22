@@ -415,7 +415,6 @@ pub(super) enum ArtifactConsumerError {
         definition: NativeFunctionIdentity,
         opcode: cranelift_codegen::ir::Opcode,
     },
-    #[cfg(feature = "integer-machine-child-jit")]
     #[error("completed integer machine-child proof differs for {definition:?}")]
     IntegerMachineChildProof { definition: NativeFunctionIdentity },
     #[error("cranelift module error: {0}")]
@@ -1137,7 +1136,6 @@ impl ArtifactModuleBindingArena {
         self.validate_completed_clif_imports(definition, function)
     }
 
-    #[cfg(feature = "integer-machine-child-jit")]
     pub(super) fn validate_completed_machine_child_clif(
         &self,
         definition: NativeFunctionIdentity,

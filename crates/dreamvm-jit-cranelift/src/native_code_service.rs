@@ -2104,7 +2104,7 @@ impl Drop for FinalInsertGuard {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IntegerEntryPurpose {
     Nomination,
-    #[cfg(feature = "integer-machine-child-jit")]
+    #[cfg(feature = "execution-word-jit")]
     MachineChild,
 }
 
@@ -2734,7 +2734,7 @@ impl NativeCodeService {
             return false;
         }
         if product == crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT {
-            // Integer ABI 2.0 eligibility is source-wide. Other heads cannot
+            // Selected integer eligibility is source-wide. Other heads cannot
             // make a complete source refusal eligible, so check its cached
             // refusal across this source's rows only for that product.
             let start = state
@@ -2799,8 +2799,6 @@ impl NativeCodeService {
                             None
                         }
                     }
-                    #[cfg(feature = "integer-machine-child-jit")]
-                    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => None,
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
                 #[cfg(not(any(
@@ -3023,7 +3021,7 @@ impl NativeCodeService {
         )
     }
 
-    #[cfg(feature = "integer-machine-child-jit")]
+    #[cfg(feature = "execution-word-jit")]
     fn machine_child_integer_entry_ready(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -3628,7 +3626,6 @@ fn build_product(
                 artifact,
                 SelectedPacket::Integer(statepoints),
                 0,
-                #[cfg(feature = "integer-machine-child-jit")]
                 Some(emitted.machine_child_proof),
             )
         }
@@ -3652,7 +3649,6 @@ fn build_product(
                 emitted.artifact,
                 SelectedPacket::Term(emitted.packet),
                 0,
-                #[cfg(feature = "integer-machine-child-jit")]
                 None,
             )
         }
@@ -3689,7 +3685,6 @@ fn build_product(
                     effect_bif: emitted.effect_bif,
                 },
                 emitted.transient_source_snapshot_bytes,
-                #[cfg(feature = "integer-machine-child-jit")]
                 None,
             )
         }
@@ -3708,11 +3703,10 @@ fn finish_selected_product(
     artifact: crate::StaticModuleArtifact,
     packet: SelectedPacket,
     transient_input_bytes: u64,
-    #[cfg(feature = "integer-machine-child-jit")] machine_child_proof: Option<
+    machine_child_proof: Option<
         crate::compiler::integer_machine_child_proof::IntegerMachineChildObjectProof,
     >,
 ) -> Result<(BuildProduct, bool), NativeTextTerminal> {
-    #[cfg(feature = "integer-machine-child-jit")]
     let artifact = match machine_child_proof {
         Some(proof) => crate::safe_artifact_loader::load_machine_child_artifact_for_store(
             artifact,
@@ -3727,9 +3721,6 @@ fn finish_selected_product(
         None => return Err(NativeTextTerminal::BackendRejected),
     }
     .map_err(|_| NativeTextTerminal::BackendRejected)?;
-    #[cfg(not(feature = "integer-machine-child-jit"))]
-    let artifact = load_static_module_artifact_for_store(artifact, &inner.accounting)
-        .map_err(|_| NativeTextTerminal::BackendRejected)?;
     if text_artifact_digest(&artifact) != key.digest() {
         return Err(NativeTextTerminal::BackendRejected);
     }
@@ -4502,7 +4493,7 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "integer-machine-child-jit")]
+    #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_fib_native_parent_boundaries() {
         // The root begins interpreted. fib(3) enters native fib(2), which
@@ -4690,7 +4681,7 @@ mod tests {
         target_arch = "x86_64",
         target_os = "linux",
         not(miri),
-        feature = "integer-machine-child-jit"
+        feature = "execution-word-jit"
     ))]
     #[test]
     fn real_scheduler_machine_child_non_small_stops_at_original_child_source() {
@@ -7042,7 +7033,7 @@ mod tests {
         target_arch = "x86_64",
         target_os = "linux",
         not(miri),
-        feature = "integer-machine-child-jit"
+        feature = "execution-word-jit"
     ))]
     #[test]
     fn real_scheduler_guard_free_call_matches_interpreter_debits() {
@@ -8236,7 +8227,7 @@ mod tests {
         target_arch = "x86_64",
         target_os = "linux",
         not(miri),
-        feature = "integer-machine-child-jit"
+        feature = "execution-word-jit"
     ))]
     #[test]
     fn real_scheduler_machine_child_yield_preserves_opaque_banks() {

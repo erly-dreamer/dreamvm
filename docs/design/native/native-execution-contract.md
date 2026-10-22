@@ -223,7 +223,7 @@ version tests. The selected products are:
 | Product | Executable | Meaning |
 | --- | --- | --- |
 | `LegacyOwningAbi12` | No | Historical artifact rejection only |
-| `ExecutionWordIntegerAbi20` | Default candidate | Exact Small-only product under ADR 0053 |
+| `ExecutionWordIntegerMachineChildAbi21` | Selected bounded default | Integer execution and one closed user-module child under ADR 0053 |
 | `ScopedTermControlAbi30` | Invocation pending | Distinct scoped term product under ADR 0054, activation remains default-off |
 
 The product selector has no wildcard, range, inferred default, unknown-as-old,

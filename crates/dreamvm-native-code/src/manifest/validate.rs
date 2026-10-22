@@ -192,10 +192,6 @@ impl ArtifactManifest {
                     return Err(ArtifactManifestError::IntegerProductGraph);
                 }
             }
-            NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
-                self.validate_integer_graph(AbiLayout::new(24, 4), AbiLayout::new(96, 8))?;
-            }
-            #[cfg(feature = "integer-machine-child-jit")]
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                 self.validate_integer_graph(AbiLayout::new(32, 8), AbiLayout::new(112, 8))?;
             }
@@ -338,7 +334,6 @@ impl ArtifactManifest {
                         ]),
                     )
                 }
-                #[cfg(feature = "integer-machine-child-jit")]
                 crate::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                     for definition in &self.definitions {
                         let role = definition.identity.role();
@@ -348,8 +343,7 @@ impl ArtifactManifest {
                     }
                     return Ok(());
                 }
-                crate::NativeExecutionProduct::LegacyOwningAbi12
-                | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                crate::NativeExecutionProduct::LegacyOwningAbi12 => {
                     for definition in &self.definitions {
                         let role = definition.identity.role();
                         if scoped_role(role) || prepared_effect_role(role) {

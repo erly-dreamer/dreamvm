@@ -1,5 +1,30 @@
 # dreamvm-jit-cranelift
 
+The selected integer product is ABI 2.1, persistent discriminant 10. The
+existing `execution-word-jit` default includes one bounded already-loaded
+user-module CallExt child. Retired ABI 2.0 artifacts are rejected; its emission,
+layout and invocation alternatives and temporary experiment selector are
+removed. Interpreter-only builds retain `--no-default-features`. Completed-CLIF
+qualification and the sealed finished-object proof remain mandatory before
+integer text can execute. Scoped term-control ABI 3.0 and prepared-effect
+products retain their genuine consumers and independent contracts.
+
+The measured cross-module workload costs 23.66% less CPU and 30.18% fewer
+instructions, while Fibonacci costs 2.03% more CPU and 0.308% more
+instructions. Nested instructions increase 2.014%; CPU is inconclusive.
+This selects bounded capability with explicit costs, not flat overhead,
+noninferiority, full S4, ABI 4.0 or original-basket recovery. Broader native
+links and helpers remain open under ADR 0062.
+
+Machine-child admission requires one qualified external source, a closed
+integer child, current policy/epoch, an already-loaded target and both bank
+and escape storage admissions. Cold or refused preparation retains ordinary
+CallOut, arithmetic projection or post-exit ready transfer. Multiple-source
+callers and children with external calls still use those host-loop consumers.
+Binary, forwarded-BIF and fixed-counter projections remain real operations.
+They share the selected integer product and original owners, not an ABI
+selector or a second execution authority.
+
 All generated Small result guards use the term owner's canonical signed
 i60 bounds. Overflow beyond that range returns to the original bytecode
 before publishing a noncanonical immediate, including values that fit the
@@ -205,7 +230,7 @@ complete borrowed-loop candidate were rejected after their complete-row CPU
 gates failed. Their JIT features, providers, loaders, and invocation paths
 have been removed. The maintained source history and measurements remain in
 their ADRs and performance records. Neither candidate grants current product
-support or changes the ABI 2.0 integer and ABI 3.0 term-control products.
+support or changes the ABI 2.1 integer and ABI 3.0 term-control products.
 
 The [AOT design](../design/native/aot-compilation.md) records the private product
 boundary and the conditions for reopening public support. This scope remains
@@ -218,7 +243,7 @@ applies that contract and
 [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
 to the publication and binding routes. Artifact-key-v2 and typed candidate
 fallback are active. The ordinary default candidate executes qualified
-small-integer recursion through `ExecutionWordIntegerAbi20` under ADR 0053;
+small-integer recursion through `ExecutionWordIntegerMachineChildAbi21` under ADR 0053;
 unsupported regions continue in the interpreter. `LegacyOwningAbi12` remains
 recognizable as historical artifact metadata and a typed unavailable execution
 product. It grants no runtime binding or invocation authority.
@@ -258,7 +283,7 @@ The scoped term-control runtime product remains ABI 3.0 and feature-gated.
 Counter-loop ABI 3.1 qualification was rejected after the complete realistic
 `counters_add` row failed to establish the required CPU improvement. Its
 product-specific producer and invocation route are removed. The ordinary
-default and integer ABI 2.0 product remain unchanged. The default scalar
+default and integer ABI 2.1 product remain unchanged. The default scalar
 external-caller park and re-entry path exists, but its qualification remains
 open under ADR 0053.
 
@@ -2135,7 +2160,7 @@ checks original weak generation only within its equal-key range. Admission
 misses check the rotating expiry slice; when it finds expiry, one pass compacts
 surviving rows in place before ordered insertion. Multiple live generations may
 retain the same key. Request outcomes use the same lookup. The source-wide
-cached `NoDefinitions` check applies only to Integer ABI 2.0; term observation
+cached `NoDefinitions` check applies only to Integer ABI 2.1; term observation
 checks its exact head range. No allocation, capacity, accounting or eligibility
 authority changes.
 
@@ -2356,5 +2381,5 @@ directory retains the original integer geometry and nomination behavior.
 The separate ABI 3.3 product was evaluated against the unchanged shared
 counter workload and rejected when its complete-row CPU result failed the
 acceptance gate. Its source-derived emitter, provider, loader, and invocation
-path are removed. ABI 2.0 and scoped term-control ABI 3.0 retain their separate
+path are removed. ABI 2.1 and scoped term-control ABI 3.0 retain their separate
 contracts and qualification status.

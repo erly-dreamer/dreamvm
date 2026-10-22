@@ -30,7 +30,7 @@ the P4 service directory and binding-open protocol remain absent, and public
 AOT status is unchanged.
 
 [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)
-selects `ExecutionWordIntegerAbi20` with a distinct persistent-key branch that
+selects `ExecutionWordIntegerMachineChildAbi21` with a distinct persistent-key branch that
 requires actual reconstruction and provider-layout fingerprints. The legacy
 constructor cannot create that branch, and strict decoding rejects truncated
 or retagged legacy inputs. Selection does not open runtime execution: the
@@ -486,8 +486,9 @@ binding directory or artifact owner.
 
 ### Selected integer product identity
 
-ADR 0053 selects `ExecutionWordIntegerAbi20`, product discriminant 2 and ABI
-2.0, independently from gated invocation. Artifact-key v2 keeps historical
+ADR 0053 selects `ExecutionWordIntegerMachineChildAbi21`, product discriminant 10 and ABI
+2.1, independently from gated invocation. Retired integer discriminant 2 is
+rejected; no ABI 2.0 variant or layout remains selected. Artifact-key v2 keeps historical
 product bytes unchanged. Its selected integer branch requires reconstruction
 and provider-layout fingerprints immediately after the product tag, before the
 existing schema inputs. A private closed input enum distinguishes this branch

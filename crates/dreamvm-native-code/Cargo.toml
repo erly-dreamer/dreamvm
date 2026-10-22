@@ -7,8 +7,6 @@ license.workspace = true
 description = "Backend-neutral native-code ABI and artifact identities for DREAM"
 
 [features]
-# Private generated cross-binding integer candidate metadata.
-integer-machine-child-jit = []
 # Compile the exact-site runtime observer used by focused maintainer probes.
 # Production builds retain callable scope and recording hooks, but installation
 # fails loud and those hooks inline to no-ops.

@@ -1,6 +1,6 @@
 # 0053: Select the execution-word integer native product
 
-Status: Accepted (bounded default candidate, acceptance pending)
+Status: Accepted (bounded integer ABI 2.1 capability; broader recovery open)
 Date: 2026-10-10
 
 Amends: ADRs 0009, 0042 and 0050.
@@ -25,15 +25,19 @@ they do not prove safe runtime invocation or acceptable workload performance.
 
 ### Exact product and encoding
 
-Select `ExecutionWordIntegerAbi20`, persistent product discriminant `2`,
-ABI `2.0`. Equality is exact. Historical discriminant `1` remains rejection
-only until the replacement switch deletes its remaining producer scaffolding.
-Unknown discriminants refuse.
+Select `ExecutionWordIntegerMachineChildAbi21`, persistent product
+discriminant `10`, ABI `2.1`, as the sole integer product. Equality is exact.
+Retired integer discriminant `2` is rejected during artifact decoding; its
+emission, layout and invocation alternatives are removed. Historical
+discriminant `1` remains passive rejection-only metadata. Unknown
+discriminants refuse.
 
 The initial target is little-endian x86-64 Linux with System V calling
 convention. The public entry accepts runtime, code and frame context pointers
-and returns a `u32` exit. Its sole direct call reaches a local ten-word integer
-body in the same object. There are no external imports or helper relocations.
+and returns a `u32` exit. Its entry reaches a local integer body with the existing ten scalar arguments
+and three context pointers. One qualified source may call one closed integer
+child through the same original binding owners. There are no external imports
+or helper relocations.
 Other targets and unsupported source regions retain interpreter execution.
 
 Select these context prefixes, all beginning with the existing `AbiHeader`:
@@ -41,8 +45,8 @@ Select these context prefixes, all beginning with the existing `AbiHeader`:
 | Context | Bytes | Alignment | Fields after the header |
 | --- | ---: | ---: | --- |
 | Runtime | 32 | 8 | Pointer to the original atomic interrupt word |
-| Code | 24 | 4 | No additional fields |
-| Frame | 96 | 8 | X, Y, parent bank, parent capacity, metadata, reductions, observed interrupt, resume selector, active parent count |
+| Code | 32 | 8 | Optional immutable child target |
+| Frame | 112 | 8 | X, Y, parent bank, parent capacity, metadata, reductions, observed interrupt, resume selector, active parent count, child frame, entered receipt |
 
 The frame fields start at byte 24 and occupy successive eight-byte slots.
 Metadata contains reductions, observed interrupt, semantic source coordinate
@@ -51,16 +55,16 @@ by a non-term return coordinate. There are no owning `Term` fields.
 Concrete providers must satisfy the existing header magic, kind, major,
 minimum minor, size and power-of-two alignment checks after product equality.
 
-### Private bounded machine-child experiment
+### Bounded machine-child capability
 
-The direct `dreamvm-jit-cranelift` feature `integer-machine-child-jit` is
-an unselected, default-off experiment. It does not change the selected
-product above or accept ADR 0062. Within that composition all integer
-products use `ExecutionWordIntegerMachineChildAbi21`, persistent
-discriminant `10`, ABI `2.1`. Discriminant `9` remains reserved by the
-proposed broader ABI 4.0. Exact product, provider fingerprint and layout
-matching refuse old ABI 2.0 views before entry, including already-ready
-and reloaded artifacts. There is no mixed-product execution fallback.
+The existing `execution-word-jit` default selects this capability directly.
+The temporary `integer-machine-child-jit` selector and displaced ABI 2.0
+producer are removed. Interpreter-only builds retain their existing
+`--no-default-features` composition. This does not accept ADR 0062.
+Discriminant `9` remains reserved by the proposed broader ABI 4.0. Exact
+product, provider fingerprint and layout matching refuse retired views before
+entry, including already-ready and reloaded artifacts. There is no
+mixed-product execution fallback.
 
 The public entry remains three System V context pointers returning `u32`.
 The private body receives its existing ten scalar arguments followed by
@@ -123,10 +127,9 @@ Body code cannot relay an arithmetic mismatch back into that prefix.
 A defensive post-body refusal carries its actual current budget and parent
 count with an impossible source marker. It is an incident, never an
 unchanged-input refusal or a resumable publication.
-ABI 2.0 retains its existing selection and refusal behavior. Product identity
-and preparation purpose do not select competing physical policies. The
-candidate's transport cost must be measured on the matched scalar and Fib
-controls before any performance acceptance.
+Product identity and preparation purpose do not select competing physical
+policies. The bounded capability is selected with its measured costs, rather
+than claiming neutral overhead on every control.
 
 The independent completed-CLIF consumer must qualify every call, return
 and memory write, including detached instructions; prove address origins,
@@ -134,9 +137,28 @@ load and guard ordering, fresh loop epoch reads, actual result flow and
 all stopped-state stores; and seal the exact finished object. Execution
 requires separate review of that proof and its operand, offset, width,
 guard, signature and publication mutation regressions. This amendment
-records the bounded experimental contract, not completed qualification
-or performance evidence. The existing Rust entry transmute remains the
+records the bounded selected contract. Completed qualification remains
+mandatory for every emitted integer artifact. The existing Rust entry transmute remains the
 sole audited seam and receives no new general unsafe permission.
+
+### Measured boundary and remaining host consumers
+
+The matched whole-CLI comparison against the original frozen actual-main
+baseline records cross-module CPU -23.66% and instructions -30.18%,
+Fibonacci CPU +2.03% and instructions +0.308%, and nested-control
+instructions +2.014% with CPU inconclusive. These costs qualify the bounded
+capability decision, not neutral cost, noninferiority, full S4, ABI 4.0 or
+original-basket recovery. Broader ADR 0062 remains proposed.
+
+Only already-loaded, eligible user-module CallExt targets with one closed
+child enter the linked machine path. Unsupported source, nested external
+children, cold or refused admission, binary operations and BIF projections
+retain their original host-loop consumers. Arithmetic projection also serves
+multiple-source callers and cold or refused child preparation. Post-exit
+ready transfer can still enter a ready callee with external calls, or a
+callee whose earlier preparation refused. These routes retain the original
+packet, binding and runtime owners; they do not select another integer ABI.
+No new classifier or cache is introduced to pretend these consumers are dead.
 
 ### Canonical reconstruction and artifact join
 

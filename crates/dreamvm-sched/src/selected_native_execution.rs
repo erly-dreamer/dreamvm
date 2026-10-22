@@ -386,7 +386,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         })
     }
     /// Prepare one exact future packet source before the machine loan.
-    #[cfg(feature = "integer-machine-child-jit")]
     #[doc(hidden)]
     pub fn prepare_native_machine_child(
         &self,
@@ -405,7 +404,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     }
 
     /// Preadmit one Task control seat and both original bank extents.
-    #[cfg(feature = "integer-machine-child-jit")]
     #[doc(hidden)]
     pub fn admit_native_machine_child(
         &mut self,
@@ -431,7 +429,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     }
 
     /// Commit an actual entered child after every machine and bank loan ends.
-    #[cfg(feature = "integer-machine-child-jit")]
     #[doc(hidden)]
     pub fn commit_entered_native_machine_child(
         &mut self,

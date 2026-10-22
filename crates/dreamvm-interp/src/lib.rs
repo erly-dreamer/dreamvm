@@ -371,7 +371,6 @@ mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
-#[cfg(feature = "integer-machine-child-jit")]
 pub use selected_native_entry::NativeMachineChildSite;
 pub use selected_native_entry::{
     NativeBinaryStep, NativeExternalCallerRetirement, NativeIntegerBank, NativeIntegerBankResume,
