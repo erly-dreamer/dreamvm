@@ -112,8 +112,10 @@ impl RustProcess for BusyMonitor {
 }
 
 fn make_scheduler() -> (Scheduler, BusyMessages) {
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
     let mut scheduler =
-        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let messages = Arc::new(Mutex::new(Vec::new()));
     let monitor = scheduler
         .admit_root_rust_host(
@@ -124,14 +126,67 @@ fn make_scheduler() -> (Scheduler, BusyMessages) {
             ),
         )
         .expect("the busy distribution monitor must have a resident mailbox");
-    // This fixture isolates the send and drain, so install the already-parsed
-    // monitor settings directly into this scheduler's default trace session.
-    let vm = scheduler.vm_registries();
-    let mut sessions = vm.trace.write().expect("monitor registry");
-    let snapshot = &mut sessions.get_or_default_mut(0).system_monitor;
-    snapshot.pid = Some(monitor);
-    snapshot.busy_dist_port = true;
-    drop(sessions);
+    // Use the real provider so the session snapshot and its feature mask are
+    // published together, as they are for an ordinary BEAM system_monitor call.
+    let mut route = None;
+    for name in ["otp/erlang", "runtime_authority_routes"] {
+        let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse committed system monitor route");
+        let module =
+            dreamvm_ir::lower(&parsed, scheduler.arc_environment().bifs.bif_table.as_ref())
+                .expect("lower real system monitor route");
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate real system monitor route");
+        if name == "runtime_authority_routes" {
+            route = Some(module);
+        }
+    }
+    let entry = scheduler
+        .prepare_selected_direct_entry(
+            scheduler
+                .atom_table()
+                .intern("monitor")
+                .expect("monitor entry atom"),
+            &[
+                EtfTerm::Pid(monitor.to_erly()),
+                EtfTerm::Atom(erly_symbols::Atom::known("busy_dist_port")),
+            ],
+        )
+        .expect("prepare real monitor registration");
+    let caller = scheduler.spawn_activated_module(
+        route.expect("the committed monitor route is activated"),
+        entry,
+        dreamvm_process::SpawnOpts::default(),
+    );
+    let mut completed = false;
+    for _ in 0..2_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, _)
+                if pid == caller =>
+            {
+                completed = true;
+                break;
+            }
+            RunResult::Exited(pid, reason, _) if pid == caller => {
+                panic!("system monitor registration exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(pid, error) if pid == caller => {
+                panic!("system monitor registration raised: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated during system monitor registration")
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        completed,
+        "system monitor registration completes within its slot budget"
+    );
+    assert!(dreamvm_bif_erlang::trace::system_monitor_busy_dist_port_on(
+        scheduler.vm_registries()
+    ));
     (scheduler, messages)
 }
 
