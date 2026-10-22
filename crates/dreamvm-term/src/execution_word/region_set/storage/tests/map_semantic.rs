@@ -7215,3 +7215,51 @@ fn measure_fragment_head_memo() {
         "heads={heads} repetitions={repetitions} shared={shared} nested={nested} bindings={bindings} digest={digest}"
     );
 }
+#[test]
+fn retained_binary_pair_has_equal_full_hash_and_distinct_exact_order() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let left = builder.binary(OwnedBinaryBytes::from_vec(vec![0; 16]))?;
+        let right_bytes = [
+            1_u64.to_be_bytes(),
+            13_273_473_002_673_812_088_u64.to_be_bytes(),
+        ]
+        .concat();
+        let right = builder.binary(OwnedBinaryBytes::from_vec(right_bytes))?;
+        let pair = builder.tuple(&[left, right])?;
+        builder.select_result(pair)
+    })
+    .unwrap()
+    .prepare_same_vm_module_literal_term_build(
+        crate::PreparedModuleLiteralValueBatch::empty(),
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([]),
+            plan,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut left = ExecutionWord::nil();
+    let mut right = ExecutionWord::nil();
+    assert!(owner
+        .project_owner_tuple_element_into(commit.exported_root, 0, &mut left)
+        .unwrap());
+    assert!(owner
+        .project_owner_tuple_element_into(commit.exported_root, 1, &mut right)
+        .unwrap());
+    owner
+        .with_owner_term_ref_pair(left, right, |left, right| {
+            assert!(!left.exact_equal(&right).unwrap());
+            assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
+            assert_eq!(left.total_cmp(&right).unwrap(), core::cmp::Ordering::Less);
+            assert_eq!(right.total_cmp(&left).unwrap(), core::cmp::Ordering::Greater);
+        })
+        .unwrap();
+    owner.close();
+}
+
