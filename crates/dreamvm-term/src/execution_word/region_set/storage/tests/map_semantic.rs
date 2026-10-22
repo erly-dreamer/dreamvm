@@ -7654,24 +7654,31 @@ fn copied_literal_map_heads_remain_distinct_after_fragment_import() {
 
 #[test]
 fn persistent_detach_joins_flat_map_heads_inside_hybrid_fields() {
-    for pair_count in [1, 40] {
-        for child_first in [false, true] {
-            check_flat_map_head_detach(pair_count, child_first, false, false);
-        }
+    for child_first in [false, true] {
+        check_flat_map_head_detach(40, child_first, false, false, false);
     }
 }
 
 #[test]
 fn persistent_detach_keeps_literal_flat_map_occurrence_copying() {
     for child_first in [false, true] {
-        check_flat_map_head_detach(2, child_first, true, false);
+        check_flat_map_head_detach(2, child_first, true, false, false);
     }
 }
 
 #[test]
 fn persistent_detach_keeps_runtime_flat_map_literal_descendant_copying() {
     for child_first in [false, true] {
-        check_flat_map_head_detach(2, child_first, false, true);
+        check_flat_map_head_detach(2, child_first, false, true, false);
+    }
+}
+
+#[test]
+fn persistent_detach_keeps_small_flat_geometry_and_order() {
+    for pair_count in [2, 32] {
+        for child_first in [false, true] {
+            check_flat_map_head_detach(pair_count, child_first, false, false, true);
+        }
     }
 }
 
@@ -7680,6 +7687,7 @@ fn check_flat_map_head_detach(
     child_first: bool,
     literal: bool,
     literal_descendant: bool,
+    small_control: bool,
 ) {
     let domain = Domain::new();
     let empty = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
@@ -7879,6 +7887,27 @@ fn check_flat_map_head_detach(
     } else {
         (vec![parent, roots[1], roots[2]], 1, 2, 0)
     };
+    let original_words = sender
+        .with_term_ref(&domain.lease, roots[1], |map| {
+            map.shared_copy_words().unwrap()
+        })
+        .unwrap();
+    let expected_keys = (1..=pair_count as i64).collect::<Vec<_>>();
+    let map_keys = |owner: &RegionSetOwner, root| {
+        owner.with_owner_term_read_loan(|reader| {
+            let source = reader.etf_encode_source(root).unwrap();
+            let mut cursor = RegionSetEtfEncodeMapCursor::default();
+            let mut keys = Vec::new();
+            while let Some((key, _)) = reader.etf_encode_map_next(&source, &mut cursor).unwrap() {
+                keys.push(reader.etf_encode_small(&key).unwrap().unwrap());
+            }
+            keys
+        })
+    };
+    if small_control {
+        assert_eq!(map_keys(&sender, roots[1]), expected_keys);
+        assert_eq!(original_words, 2 * pair_count as u64 + 4);
+    }
     let mut session = sender
         .start_persistent_term_root_batch_detach(&domain.lease, cohort)
         .unwrap();
@@ -7898,22 +7927,81 @@ fn check_flat_map_head_detach(
         .finish_fragment_root_batch_detach(&domain.lease, session)
         .unwrap();
     let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let installed = receiver
-        .install_fragment_root_batch(
-            &domain.lease,
-            Box::new([]),
-            detached.fragment,
-            3,
-            RegionSetFragmentInstallVHeapBase::default(),
-        )
-        .unwrap();
-    let raw = installed.exported_roots[raw_index];
-    let twin = installed.exported_roots[twin_index];
+    let exported_roots = if small_control {
+        let shared = detached.fragment.into_shared().unwrap();
+        let raw_fragment =
+            PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), raw_index)
+                .unwrap();
+        // Independent Store admission owns the only published Fragment cohort.
+        drop(shared);
+        let wrapper = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                vec![(persistent_small(0), raw_fragment)],
+            )
+            .unwrap(),
+        );
+        let source_owner =
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&wrapper, 1, 1)).unwrap();
+        source_owner.with_owner_term_read_loan(|reader| {
+            let source = reader.etf_encode_source(external_word(1)).unwrap();
+            let (_, nested) = reader
+                .etf_encode_map_next(&source, &mut RegionSetEtfEncodeMapCursor::default())
+                .unwrap()
+                .unwrap();
+            let mut cursor = RegionSetEtfEncodeMapCursor::default();
+            let mut actual = Vec::new();
+            while let Some((key, _)) = reader.etf_encode_map_next(&nested, &mut cursor).unwrap() {
+                actual.push(reader.etf_encode_small(&key).unwrap().unwrap());
+            }
+            assert_eq!(
+                actual, expected_keys,
+                "detached source reads retain the original SmallFlat order"
+            );
+        });
+        // Repeat the unchanged producer for the ordinary receiver. Keeping a
+        // second publication alive during independent admission is invalid.
+        let cohort = if child_first {
+            vec![roots[1], roots[2], parent]
+        } else {
+            vec![parent, roots[1], roots[2]]
+        };
+        let mut receiver_session = sender
+            .start_persistent_term_root_batch_detach(&domain.lease, cohort)
+            .unwrap();
+        finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut receiver_session);
+        let receiver_detached = sender
+            .finish_fragment_root_batch_detach(&domain.lease, receiver_session)
+            .unwrap();
+        receiver
+            .install_fragment_root_batch(
+                &domain.lease,
+                Box::new([]),
+                receiver_detached.fragment,
+                3,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .exported_roots
+    } else {
+        receiver
+            .install_fragment_root_batch(
+                &domain.lease,
+                Box::new([]),
+                detached.fragment,
+                3,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .exported_roots
+    };
+    let raw = exported_roots[raw_index];
+    let twin = exported_roots[twin_index];
     assert_ne!(raw, twin, "equal independent heads stay distinct");
     let ResidentDescriptorView::FlatMap(parent) = receiver
         .project_descriptor(root_descriptor_reference(
             &receiver,
-            installed.exported_roots[parent_index],
+            exported_roots[parent_index],
         ))
         .unwrap()
     else {
@@ -7932,11 +8020,13 @@ fn check_flat_map_head_detach(
         .unwrap()
         .decode_execution()
         .unwrap();
-    assert_eq!(
-        raw == nested,
-        !literal && !literal_descendant,
-        "runtime map heads alias and literal occurrences retain their copying path"
-    );
+    if !small_control {
+        assert_eq!(
+            raw == nested,
+            !literal && !literal_descendant,
+            "runtime map heads alias and literal occurrences retain their copying path"
+        );
+    }
     for copied in [raw, nested] {
         receiver
             .with_owner_term_ref_pair(copied, twin, |actual, expected| {
@@ -7946,6 +8036,22 @@ fn check_flat_map_head_detach(
                 );
             })
             .unwrap();
+        if small_control {
+            assert_eq!(
+                map_keys(&receiver, copied),
+                expected_keys,
+                "ordinary receiver reads retain the original SmallFlat order"
+            );
+            assert_eq!(
+                receiver
+                    .with_term_ref(&domain.lease, copied, |map| {
+                        map.shared_copy_words().unwrap()
+                    })
+                    .unwrap(),
+                original_words,
+                "SmallFlat semantic size survives detachment"
+            );
+        }
         if literal_descendant {
             let ResidentDescriptorView::FlatMap(map) = receiver
                 .project_descriptor(root_descriptor_reference(&receiver, copied))
@@ -7957,6 +8063,69 @@ fn check_flat_map_head_detach(
                 map.children.slots[1], map.children.slots[3],
                 "each repeated literal tuple occurrence receives its own copy"
             );
+        }
+    }
+    if small_control {
+        let key = ExecutionWord::small(1).unwrap();
+        let value = ExecutionWord::small(999).unwrap();
+        let hash = rooted_hash_for_detach_test(&receiver, &domain, key);
+        let receipt = receiver
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                92,
+                0,
+                raw,
+                3,
+                key,
+                4,
+                value,
+                hash,
+                PreparedMapUpdatePointRoute::FlatReplace {
+                    pair: 0,
+                    pair_count,
+                },
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: retained,
+            result_root_ordinal,
+            ..
+        } = receiver
+            .install_prepared_map_update_point(
+                &domain.lease,
+                92,
+                // The current-map role becomes the result. Retain the original
+                // source independently so its relocated word remains observable.
+                Box::new([raw, nested, twin, key, value, raw]),
+                receipt,
+            )
+            .unwrap()
+        else {
+            panic!("the existing key changes its value");
+        };
+        let updated = retained[result_root_ordinal];
+        assert_ne!(updated, retained[5]);
+        assert_ne!(updated, retained[2]);
+        assert_eq!(map_keys(&receiver, updated), expected_keys);
+        let ResidentDescriptorView::FlatMap(map) = receiver
+            .project_descriptor(root_descriptor_reference(&receiver, updated))
+            .unwrap()
+        else {
+            panic!("a SmallFlat point replacement retains Flat storage");
+        };
+        assert_eq!(
+            map.children.slots[1].decode().unwrap(),
+            DecodedExecutionWord::Small(999)
+        );
+        for original in [retained[1], retained[5]] {
+            receiver
+                .with_owner_term_ref_pair(original, retained[2], |original, twin| {
+                    assert!(
+                        original.exact_equal(&twin).unwrap(),
+                        "updating a head preserves its peers"
+                    );
+                })
+                .unwrap();
         }
     }
 }

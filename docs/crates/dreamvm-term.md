@@ -2205,14 +2205,18 @@ are admitted at three semantic words per original source locus, independently
 of shared payload ownership. Temporary sealing of a nested Store is not
 evidence of literal origin.
 
-Hybrid detachment also materializes fully runtime FlatMap heads reached through
-its captured fields. The original source coordinate selects one opaque map
-carrier for both a direct cohort role and a nested compound field; equal,
-independently allocated heads remain distinct. Eligibility excludes maps
-beneath a literal source and maps containing literal descendants, preserving
-the original literal occurrence copier. These mixed and literal graphs retain
-the existing cross-capture map-alias limitation. Generic nonmap aliases across
-independently sealed Hybrid fields remain outside this qualified map-head cut.
+Hybrid detachment also materializes fully runtime FlatMap heads with more than
+32 pairs reached through its captured fields. The original source coordinate
+selects one opaque map carrier for both a direct cohort role and a nested
+compound field; equal, independently allocated heads remain distinct. The
+existing Store carrier qualifies HAMT geometry but does not retain SmallFlat
+order lineage or shared key-tuple identity. Maps through 32 pairs therefore
+keep their original pair path and its cross-capture map-alias limitation.
+Eligibility also excludes maps beneath a literal source and maps containing
+literal descendants, preserving the original literal occurrence copier. These
+mixed and literal graphs retain the existing cross-capture map-alias
+limitation. Generic nonmap aliases across independently sealed Hybrid fields
+remain outside this qualified map-head cut.
 
 [Term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
 own the remaining private scaling changes and unused proof machinery.

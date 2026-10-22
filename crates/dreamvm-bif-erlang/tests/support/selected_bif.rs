@@ -575,6 +575,7 @@ impl YieldingResumeDestination for UnsignedDestination {
             purpose,
             dreamvm_error::YieldingSemanticPurpose::ExactHash
                 | dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder
+                | dreamvm_error::YieldingSemanticPurpose::MapValue
         ) {
             return Err(YieldingResumeFailure::BackendInvariant);
         }
@@ -601,6 +602,9 @@ impl YieldingResumeDestination for UnsignedDestination {
                             P::TotalOrder => left.total_cmp(&right).map(R::Ordering),
                             P::ExactHash => {
                                 unreachable!("rejected unsupported hash before source loans")
+                            }
+                            P::MapValue => {
+                                unreachable!("rejected rooted map query before source loans")
                             }
                         }
                     })

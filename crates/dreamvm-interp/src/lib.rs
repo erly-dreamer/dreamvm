@@ -21319,30 +21319,25 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             if ctx.resident_ops.begin_exact_current_private_signal_drain() {
                 return Err(InterpError::ResidentSignalServiceBoundary);
             }
-            if !fetched {
-                if !ctx
+            if !fetched
+                && !ctx
                     .resident_ops
                     .exact_current_has_private_receive_candidate()
-                {
-                    let step = ctx.resident_ops.begin_exact_current_inbox_fetch(
-                        dreamvm_process::ResidentInboxFetchKind::Receive,
-                    );
-                    let (charge, service) = match step {
-                        dreamvm_process::ResidentInboxFetchStep::Complete { charge } => {
-                            (charge, false)
-                        }
-                        dreamvm_process::ResidentInboxFetchStep::Service { charge } => {
-                            (charge, true)
-                        }
-                    };
-                    if charge {
-                        // OTP receive_helper charges each outer-queue fetch,
-                        // including an empty attempt, before inspecting it.
-                        self.process.charge_reductions(4);
-                    }
-                    if service {
-                        return Err(InterpError::ResidentSignalServiceBoundary);
-                    }
+            {
+                let step = ctx.resident_ops.begin_exact_current_inbox_fetch(
+                    dreamvm_process::ResidentInboxFetchKind::Receive,
+                );
+                let (charge, service) = match step {
+                    dreamvm_process::ResidentInboxFetchStep::Complete { charge } => (charge, false),
+                    dreamvm_process::ResidentInboxFetchStep::Service { charge } => (charge, true),
+                };
+                if charge {
+                    // OTP receive_helper charges each outer-queue fetch,
+                    // including an empty attempt, before inspecting it.
+                    self.process.charge_reductions(4);
+                }
+                if service {
+                    return Err(InterpError::ResidentSignalServiceBoundary);
                 }
             }
             // An immediate fetch may have produced middle work rather than

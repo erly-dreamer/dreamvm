@@ -2491,10 +2491,10 @@ impl ProcessKernel {
         };
         if restored.is_err() {
             let mut first = None;
-            if let Some(completion) = completion {
-                if let Some(incident) = retire_selected_send_values(completion) {
-                    retain_first_panic(Err(incident), &mut first);
-                }
+            if let Some(completion) = completion
+                && let Some(incident) = retire_selected_send_values(completion)
+            {
+                retain_first_panic(Err(incident), &mut first);
             }
             return Err(match first {
                 Some(incident) => SelectedIntrospectTargetBuildFailure::Contained(incident),

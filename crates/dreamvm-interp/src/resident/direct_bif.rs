@@ -1000,17 +1000,16 @@ impl ProcessImpl {
                 .replace(prepared.owner)
                 .expect("a validated direct query retains its dispatch owner"),
         );
-        if call.tail {
-            if let Some(frame) = self
+        if call.tail
+            && let Some(frame) = self
                 .call_stack
                 .iter_mut()
                 .rev()
                 .find(|frame| frame.return_ip != TAIL_TRACE_RETURN_SENTINEL)
-                && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
-                && frame.return_module.is_none()
-            {
-                frame.return_module = caller.take();
-            }
+            && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
+            && frame.return_module.is_none()
+        {
+            frame.return_module = caller.take();
         }
         if let Some(index) = prepared.existing_frame {
             let frame = &mut self.call_stack[index];

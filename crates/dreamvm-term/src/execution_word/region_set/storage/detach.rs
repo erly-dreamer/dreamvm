@@ -953,7 +953,10 @@ pub(super) fn qualify_detach_flat_map_heads(
             continue;
         }
         states[node] = 1;
+        // Opaque Store carriers currently qualify HAMT-sized maps only.
+        // SmallFlat ordering and shared key-tuple identity keep their pair path.
         if nodes[node].shape == FragmentObjectShape::FlatMap
+            && nodes[node].field_count / 2 > 32
             && !inherited_literal[node]
             && !contains_literal[node]
         {

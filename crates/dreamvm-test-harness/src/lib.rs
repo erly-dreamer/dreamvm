@@ -195,10 +195,9 @@ impl Harness {
     pub fn new() -> Self {
         init_tracing();
         let mut vm = Vm::new();
-        for module in ["otp/erlang"] {
-            vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(module))
-                .unwrap_or_else(|error| panic!("{module}.beam must load: {error}"));
-        }
+        let module = "otp/erlang";
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(module))
+            .unwrap_or_else(|error| panic!("{module}.beam must load: {error}"));
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
             .expect("otp/lists.beam must load (test-harness baseline preload)");
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/maps"))

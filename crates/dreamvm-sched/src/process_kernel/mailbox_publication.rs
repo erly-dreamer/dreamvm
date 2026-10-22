@@ -490,6 +490,10 @@ pub(crate) struct SelectedIntrospectCompletion {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain the original request and result inline until all target loans restore, before legal promotion allocation"
+)]
 enum SelectedIntrospectCompletionBody {
     Ready {
         reply: dreamvm_process::PreparedResidentSignalDelivery,
