@@ -4505,17 +4505,20 @@ mod tests {
     #[cfg(feature = "integer-machine-child-jit")]
     #[test]
     fn real_scheduler_fib_native_parent_boundaries() {
-        for (n, capacity, deopts) in [(2, 1, false), (2, 0, true), (0, 0, false)] {
+        // The root begins interpreted. fib(3) enters native fib(2), which
+        // fills and pops its one parent seat; the root then calls fib(1).
+        // fib(2) instead enters only the leaves fib(1) and fib(0), so its
+        // zero-capacity bank exercises Return without a parent read.
+        for (n, capacity) in [(3, 1), (2, 0)] {
             // The helper checks the original real fixture's exact result.
             let counts = real_scheduler_fib_native(n, capacity, false);
-            assert!(counts.calls > 0, "actual native entry: {counts:?}");
+            assert_eq!(
+                counts.calls, 2,
+                "both root calls enter native code: {counts:?}"
+            );
+            assert_eq!(counts.exits[0], 2, "both native bodies return: {counts:?}");
             assert_eq!(counts.exits[4], 0, "no invalid refusal: {counts:?}");
-            if deopts {
-                assert!(counts.exits[3] > 0, "zero-capacity push deopts: {counts:?}");
-            } else {
-                assert!(counts.exits[0] > 0, "actual native return: {counts:?}");
-                assert_eq!(counts.exits[3], 0, "bounded pop or leaf return: {counts:?}");
-            }
+            assert_eq!(counts.exits[3], 0, "bounded pop or leaf return: {counts:?}");
         }
     }
 

@@ -2938,7 +2938,19 @@ mod tests {
                     let owner = function.layout.inst_block(branch).unwrap();
                     let count = function.dfg.resolve_aliases(count);
                     function.dfg.inst_args_mut(decrement)[0] = count;
-                    for inst in [decrement, scale, address, loads[0], loads[1]] {
+                    let minus_one =
+                        definition(function, function.dfg.inst_args(decrement)[1]).unwrap();
+                    let record_bytes =
+                        definition(function, function.dfg.inst_args(scale)[1]).unwrap();
+                    for inst in [
+                        minus_one,
+                        decrement,
+                        record_bytes,
+                        scale,
+                        address,
+                        loads[0],
+                        loads[1],
+                    ] {
                         function.layout.remove_inst(inst);
                         function.layout.insert_inst(inst, branch);
                     }
