@@ -185,7 +185,7 @@ fn make_scheduler() -> (Scheduler, BusyMessages) {
         "system monitor registration completes within its slot budget"
     );
     assert!(dreamvm_bif_erlang::trace::system_monitor_busy_dist_port_on(
-        scheduler.vm_registries()
+        &scheduler.vm_registries()
     ));
     (scheduler, messages)
 }
