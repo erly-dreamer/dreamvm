@@ -6,6 +6,44 @@ of the complete original benchmark basket or general same-pid Rust interop.
 The [joint delivery plan](../plans/runtime-architecture-ceiling-removal.md)
 requires both before shipping.
 
+## Published CPU standing against pre-C1/C3
+
+The [October 22 refresh](runs/runtime-basket-refresh-2026-10-22.md) compares the published
+ordinary release product with a reconstructed August 2 historical default,
+including its retained counter lowering. That coherent pre-C1/C3 product is
+the recovery reference. All seventeen measured commands still cost more CPU;
+this does not establish complete benchmark-basket recovery. Selected rows
+follow; the dated record contains all seventeen commands.
+
+| Workload | CPU cost vs historical |
+| --- | ---: |
+| External call, 5M | 3.61x |
+| Append call, 5M | 7.72x |
+| Counters, authored 4 x 3M | 1.75x |
+| ETF, 500 | 10.44x |
+| Parser, authored 1 MiB x 200 | 4.95x |
+| Ring, 1,000 x 750K | 4.38x |
+| gen_server, 300K | 4.97x |
+| Fibonacci, 37 | 1.50x |
+| Mutual recursion, authored 40 | 1.06x |
+| Tail chain, authored 100M | 1.20x |
+| External call, authored 100M | 3.25x |
+| Append call, authored 200M | 13.60x |
+
+Cost is current divided by historical; lower is better. The historical binary
+is rebuilt from recorded source and its original toolchain, not the original
+August executable. Both products run on the same host and frozen inputs.
+Whole-child CPU includes startup and shutdown. The dated record retains
+hardware instructions, peak RSS, noise controls, output checks and the
+larger mutual-recursion confirmation. This refresh covers published source,
+excluding work still in flight, and does not measure the complete subsystem,
+application, startup, density or scaling basket.
+
+Against a separate October 20 intermediate product, ETF uses 84.65% less CPU,
+parser 61.66% less, and the long gen_server command 75.34% less. Those are
+recent progress measures. The historical-relative costs above determine
+recovery standing; gains from separate campaigns cannot be added together.
+
 ## Qualified campaigns and prototype evidence
 
 The selected [construction and subtraction root-order cuts](runs/root-order-consumers-2026-10-22.md)
@@ -200,7 +238,7 @@ ordinary and experimental products. Their early large regressions are not
 current-tip ratios. Source changes since those captures need their own matched
 evidence; passing ownership fixtures does not update a baseline.
 
-The latest imported recovery-spike evidence is the
+The earlier imported recovery-spike evidence is the
 [retained comparison](runs/c1-c3-recovery-spike-2026-10-14.md). Its complete
 matched subset precedes the last metadata and native-entry-adapter changes.
 Those changes have narrower paired results, not a refreshed release basket.
@@ -299,7 +337,7 @@ Peak RSS ranges overlap. Functional native returns and natural heap suspension
 are qualified separately; this comparison does not establish historical
 recovery or measure the later event-driven native service cut.
 
-The [latest integration screen](runs/caller-native-basket-screen-2026-10-15.md)
+The [earlier integration screen](runs/caller-native-basket-screen-2026-10-15.md)
 refreshes the retained subset with frozen current and historical executables.
 All outputs agree, but every row still misses historical default performance.
 It is one round without noise qualification, so it prioritizes work rather
