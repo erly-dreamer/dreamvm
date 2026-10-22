@@ -12221,6 +12221,18 @@ impl ActiveBeamResidentScope<'_> {
                 bypass_middle: false,
             }),
             RequiredInboxPrefix::Draining {
+                reason: RequiredInboxPrefixReason::PrivateSignals,
+                staged_left: 0,
+            } if self.process.status == ProcessStatus::Suspended
+                && self.process.has_suspend_hold() =>
+            {
+                // This complete receive-local fold owns no fetch debit or
+                // selected candidate. A hold prevents its ordinary reentry;
+                // release the finished barrier so the same owner can admit
+                // Resume without consuming any instruction's fetch receipt.
+                RequiredInboxPrefix::Idle
+            }
+            RequiredInboxPrefix::Draining {
                 reason:
                     reason @ (RequiredInboxPrefixReason::Fetch { .. }
                     | RequiredInboxPrefixReason::PrivateSignals),

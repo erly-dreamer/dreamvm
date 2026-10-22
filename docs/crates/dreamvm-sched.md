@@ -50,9 +50,12 @@ Pinned OTP uses `pi_maybe_flush_signals` and a `FROM_ID` flush in
 
 Receive-local signal service finishes the captured control cohort before
 selecting a new candidate, so priority alias messages from that cohort join
-their original priority lane together. Self observation detects raw self alias
-signals and their exact retained fold markers only within the completed Free
-fetch. Its signal-flush purpose settles that same prefix and returns the same
+their original priority lane together. If that completed private cohort installs
+an actual suspension hold, its finished barrier retires under the same owner so
+later Resume controls can enter. An unfinished cohort and every original fetch
+receipt retain their existing consumer and boundary. Self observation detects
+raw self alias signals and their exact retained fold markers only within the
+completed Free fetch. Its signal-flush purpose settles that same prefix and returns the same
 Free receipt; unrelated data-only snapshots retain their inner-only boundary.
 
 Successful source-free BEAM send admission continues into one bounded

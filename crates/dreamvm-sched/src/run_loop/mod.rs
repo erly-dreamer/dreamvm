@@ -14094,6 +14094,241 @@ mod suspended_signal_service_tests {
         wait
     }
 
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn completed_private_signal_suspension_accepts_resume_before_receive_reentry() {
+        on_beam_stack(
+            completed_private_signal_suspension_accepts_resume_before_receive_reentry_on_stack,
+        );
+    }
+
+    #[cfg(feature = "test-observability")]
+    fn completed_private_signal_suspension_accepts_resume_before_receive_reentry_on_stack() {
+        use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
+        use erly_etf::Term;
+
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut sched = Scheduler::new(AtomTable::default(), bifs).unwrap();
+        // suspend_process/1 is the real OTP wrapper around the canonical
+        // erts_internal:suspend_process/2 provider, even in this bare runtime.
+        let [_, receiver, controller_module] =
+            ["otp/erlang", "selected_send_destinations", "fenced_etf_encode"].map(|name| {
+                let beam = dreamvm_loader::parse_beam(
+                    dreamvm_test_fixtures::fixture_bytes(name),
+                )
+                .expect("parse committed suspension consumer");
+                let module = dreamvm_ir::lower(
+                    &beam,
+                    sched.arc_environment().bifs.bif_table.as_ref(),
+                )
+                .expect("lower committed suspension consumer");
+                sched.activate_portable_module(Arc::new(module)).unwrap()
+            });
+        let target = sched.spawn_activated_module(
+            receiver,
+            EntryPoint {
+                function: sched.atom_table().intern("receive_two").unwrap(),
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        drive_until(&mut sched, |sched| {
+            status_of(sched, &target) == Some(ProcessStatus::Waiting)
+        });
+        let clock = sched.enable_virtual_clock();
+        clock.freeze();
+        let _globals = sched.install_vm_globals();
+        assert!(sched.kernel.pending_resident_action_front().is_none());
+        let entry = sched
+            .prepare_selected_direct_entry(
+                sched.atom_table().intern("suspend_then_resume").unwrap(),
+                &[Term::Pid(target.to_erly())],
+            )
+            .unwrap();
+        let controller =
+            sched.spawn_activated_module(controller_module, entry, SpawnOpts::default());
+        // Retain this real producer's accepted Arrival before background
+        // intake can apply the hold in the same controller turn.
+        crate::process_kernel::ProcessKernel::test_force_next_selected_resident_action_install_retry();
+        let mut suspension_staged = false;
+        for _ in 0..OBSERVATION_BUDGET {
+            if sched.kernel.resident_has_staged_ingress(&target)
+                && sched.test_with_resident(&controller, |process| {
+                    process.status == ProcessStatus::TrapWaiting
+                }) == Some(true)
+            {
+                suspension_staged = true;
+                break;
+            }
+            match sched.run_one() {
+                RunResult::Exception(pid, error) if pid == target || pid == controller => {
+                    panic!("real suspension producer setup: {error:?}");
+                }
+                RunResult::Exited(pid, reason, _) if pid == target || pid == controller => {
+                    panic!("suspension producer retired before request acceptance: {reason:?}");
+                }
+                RunResult::Drained => sched.park_for_io_public(1),
+                _ => {}
+            }
+        }
+        assert!(suspension_staged,
+            "real suspension request reaches its original Arrival before intake: target={:?}, controller={:?}, staged={}, action_front={:?}, service={}, prefix={:?}",
+            sched.test_with_resident(&target, |process| (
+                process.status.clone(), process.synchronous_port_call,
+                process.pending_trap.is_some(), process.pending_signal_len(),
+            )),
+            sched.test_with_resident(&controller, |process| (
+                process.status.clone(), process.synchronous_port_call,
+                process.pending_trap.is_some(), process.pending_signal_len(),
+            )),
+            sched.kernel.resident_has_staged_ingress(&target),
+            sched.kernel.pending_resident_action_front(),
+            sched.kernel.resident_has_pending_service(&target),
+            sched.kernel.residents.resident_required_inbox_prefix(&target));
+
+        assert_eq!(
+            sched.kernel.pending_resident_action_front(),
+            Some(target.clone())
+        );
+        assert_eq!(
+            sched.test_with_resident(&target, |process| (
+                process.status.clone(),
+                process.has_suspend_hold(),
+                process.pending_signal_len(),
+                process.inbox.signal_len(),
+            )),
+            Some((ProcessStatus::Waiting, false, 1, 0)),
+            "the real suspension remains accepted but uninstalled"
+        );
+
+        // Select the original receive fetch before background Action intake.
+        // Its normal Service returns a paid receipt to the actual LoopRec,
+        // which must then select the private suspension cohort itself.
+        let mut lease = sched.kernel.residents.lease_pid(&target).unwrap().unwrap();
+        assert_eq!(
+            lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive)
+                })
+                .unwrap(),
+            ResidentInboxFetchStep::Service { charge: true }
+        );
+        lease.retain_immediate_general_service();
+        lease.restore_origin().unwrap();
+        // The existing fault covers two installation attempts. Consume any
+        // remainder through this captured Fetch's original Service, advancing
+        // only to that same owner's recorded retry deadline.
+        for _ in 0..3 {
+            sched.drain_pending_resident_services();
+            if sched.kernel.required_inbox_prefix_ready(&target) {
+                break;
+            }
+            let pending = sched.kernel.residents.pending_service_front().unwrap();
+            assert_eq!(pending.pid(), &target);
+            let delay = pending
+                .retry
+                .retry_not_before_ms
+                .saturating_sub(dreamvm_timer::now_ms());
+            clock.advance(std::time::Duration::from_millis(delay));
+        }
+        assert!(sched.kernel.required_inbox_prefix_ready(&target));
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Runnable));
+        assert!(matches!(sched.run_one(), RunResult::Waiting(ref pid) if pid == &target));
+        assert!(matches!(
+            sched.kernel.residents.resident_required_inbox_prefix(&target),
+            Ok(Some(crate::resident_store::RequiredInboxPrefix::Draining {
+                reason: crate::resident_store::RequiredInboxPrefixReason::PrivateSignals,
+                staged_left: 0,
+            }))
+        ));
+
+        for _ in 0..OBSERVATION_BUDGET {
+            if sched.test_with_resident(&target, |process| {
+                process.status == ProcessStatus::Suspended
+                    && process.has_suspend_hold()
+                    && process.pending_signal_len() == 0
+            }) == Some(true)
+            {
+                break;
+            }
+            let _ = sched.run_one();
+            if let Some(delay) = sched.time_until_next_timer() {
+                // Suspension's existing timer-custody phase may need its
+                // original retry. Advance only to that owner's due time.
+                clock.advance(delay);
+            }
+        }
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
+        assert_eq!(
+            sched.test_with_resident(&target, |process| process.suspend_count()),
+            Some(1)
+        );
+        let lease = sched.kernel.residents.lease_pid(&target).unwrap().unwrap();
+        assert!(!lease.origin_is_queued(), "the hold publishes no BEAM seat");
+        lease.restore_origin().unwrap();
+
+        let publish = |sched: &mut Scheduler, destination: &DreamPid, value| {
+            let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+                dreamvm_term::OwnedTerm::portable_atom(value),
+            )
+            .into_local_message(
+                false,
+                dreamvm_resources::SelectedMessageFrom::Process(controller.clone()),
+            );
+            let delivery = sched.kernel.state().prepare_resident_delivery_route(destination)
+                .unwrap().unwrap().prepare_user_message(message).unwrap();
+            assert!(sched.kernel.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            }).unwrap());
+        };
+        publish(&mut sched, &target, Atom::known("held_first"));
+        publish(&mut sched, &target, Atom::known("held_second"));
+        sched.drain_resident_signal_wakeups();
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
+        let lease = sched.kernel.residents.lease_pid(&target).unwrap().unwrap();
+        assert!(!lease.origin_is_queued(), "the hold publishes no BEAM seat");
+        lease.restore_origin().unwrap();
+        publish(&mut sched, &controller, Atom::known("resume"));
+
+        let mut target_result = None;
+        let mut controller_result = None;
+        for _ in 0..OBSERVATION_BUDGET {
+            match sched.run_one() {
+                RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value)
+                    if pid == target =>
+                {
+                    target_result = Some(dreamvm_etf::owned_to_etf(value).unwrap());
+                }
+                RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value)
+                    if pid == controller =>
+                {
+                    controller_result = Some(dreamvm_etf::owned_to_etf(value).unwrap());
+                }
+                RunResult::Exception(pid, error) if pid == target || pid == controller => {
+                    panic!("real private-cohort suspension consumer: {error:?}");
+                }
+                _ => {}
+            }
+            if target_result.is_some() && controller_result.is_some() {
+                break;
+            }
+            if let Some(delay) = sched.time_until_next_timer() {
+                clock.advance(delay);
+            }
+        }
+        assert_eq!(controller_result, Some(Term::Atom(Atom::known("resumed"))),
+            "the same real controller must complete its accepted Resume");
+        assert_eq!(target_result, Some(Term::Tuple(vec![
+            Term::Atom(Atom::known("held_first")),
+            Term::Atom(Atom::known("held_second")),
+        ])), "the original receives return held payloads in order only after Resume");
+        assert!(!sched.test_contains_resident(&target));
+        assert!(!sched.test_contains_resident(&controller));
+    }
+
     #[test]
     fn beam_signal_service_keeps_a_consumed_prefix_immediate() {
         on_beam_stack(beam_signal_service_keeps_a_consumed_prefix_immediate_on_stack);
