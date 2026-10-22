@@ -847,6 +847,15 @@ qualification before HAMT Store preparation; detached backings instead carry
 explicit per-object coordinate translations. Neither path introduces a second
 physical reader.
 
+Detached literal sidecars are sorted by exact packed root selector and reject
+duplicate roots before accounting and publication. Lookup scans vectors with
+at most 64 origins directly and binary-searches larger vectors, preserving
+exact-root and borrow qualification. This reuses the existing metadata without
+an additional index or owner. The [import measurement](../perf/runs/literal-origin-import-2026-10-22.md)
+records the rejected unconditional binary search, measured crossover and
+accepted small-input costs. This qualifies the measured owning Term imports
+and does not establish whole-runtime recovery.
+
 Owner-local graph-copy admission scans a bounded small graph directly for
 literal-origin membership. Larger graphs probe the traversal's existing
 coordinate index once per retained origin and confirm exact word equality.

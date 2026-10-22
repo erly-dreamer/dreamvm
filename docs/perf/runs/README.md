@@ -22,6 +22,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Literal-origin import lookup selected, 2026-10-22](literal-origin-import-2026-10-22.md)
+
 - [Published runtime basket against pre-C1/C3, 2026-10-22](runtime-basket-refresh-2026-10-22.md)
 
 - [Bounded native machine-child default selected, 2026-10-22](native-machine-child-default-2026-10-22.md)

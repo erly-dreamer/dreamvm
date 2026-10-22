@@ -6,6 +6,14 @@ of the complete original benchmark basket or general same-pid Rust interop.
 The [joint delivery plan](../plans/runtime-architecture-ceiling-removal.md)
 requires both before shipping.
 
+The [literal-origin import selection](runs/literal-origin-import-2026-10-22.md)
+uses direct scans through 64 origins and binary search above that bound.
+Owning Term measurements retain large-vector gains and explicitly accept
+small-input costs, including confirmed medium independent CPU +1.446%.
+This narrow result does not establish original application-row recovery or
+universal noninferiority. Separate ordinary controls retain small positive point estimates with
+confirmation intervals crossing zero; no blanket noninferiority is claimed.
+
 ## Published CPU standing against pre-C1/C3
 
 The [October 22 refresh](runs/runtime-basket-refresh-2026-10-22.md) compares the published
