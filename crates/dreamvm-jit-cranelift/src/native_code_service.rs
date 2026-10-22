@@ -7079,10 +7079,10 @@ mod tests {
                         function,
                         &bifs,
                         cranelift_codegen::isa::CallConv::SystemV,
-                    ).err();
-                    let instructions = &module.instructions[
-                        module.function_instruction_range(function).unwrap()
-                    ];
+                    )
+                    .err();
+                    let instructions =
+                        &module.instructions[module.function_instruction_range(function).unwrap()];
                     panic!(
                         "saved-parent control {head} at {entry_ip}: admission {reason:?}, preparation {error:?}, lowering {lowering:?}; selected instructions {instructions:?}"
                     );
