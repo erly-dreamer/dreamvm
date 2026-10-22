@@ -85,16 +85,17 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
             return None;
         };
         let coordinate = *function.dfg.inst_results(parent.coordinate_load).first()?;
-        if destination.args(&function.dfg.value_lists).count() != 1
-            || !same(
-                function,
-                destination
-                    .args(&function.dfg.value_lists)
-                    .next()?
-                    .as_value()?,
-                coordinate,
-            )
-        {
+        // The explicit coordinate precedes any variable SSA arguments that
+        // FunctionBuilder appends when sealing the shared return dispatcher.
+        // The scalar edge verifier below qualifies those appended values.
+        if !same(
+            function,
+            destination
+                .args(&function.dfg.value_lists)
+                .next()?
+                .as_value()?,
+            coordinate,
+        ) {
             return None;
         }
         let cfg = ControlFlowGraph::with_function(function);
