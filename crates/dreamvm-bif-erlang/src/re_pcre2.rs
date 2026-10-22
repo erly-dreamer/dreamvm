@@ -32,8 +32,8 @@
 //! (`\Q...\E`, `\g{name}`, a literal `[` inside a class, `extended`, `$`/`\Z`
 //! end-anchors, `\R`), so those rewrites are not applied here. The pattern is
 //! passed through with only: leading newline/BSR control verbs (`(*CR)` etc.),
-//! `(?U)` for `ungreedy` and the `no_auto_capture` group demotion. Anchoring
-//! constrains each requested search offset in the shared match adapter.
+//! `(?U)` for `ungreedy` and the `no_auto_capture` group demotion. A native
+//! candidate-start assertion anchors top-level matches at the requested offset.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -136,7 +136,7 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
 
     let native_pattern = native_pattern(pattern_str, flags)?;
     let prepared = prepare_pattern(&native_pattern, flags);
-    let (unicode, newline) = leading_metadata(&prepared, flags);
+    let (unicode, newline, _) = leading_metadata(&prepared, flags);
     let mut builder = RegexBuilder::new();
     builder
         .caseless(flags.case_insensitive)
@@ -151,6 +151,12 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
         .ucp(flags.ucp)
         .utf(flags.unicode)
         .jit_if_available(true);
+    if flags.anchored {
+        // Validate the original body before wrapping it in our group.
+        let mut original_flags = flags.clone();
+        original_flags.anchored = false;
+        drop(builder.build(&prepare_pattern(&native_pattern, &original_flags)).map_err(from_pcre2)?);
+    }
     let regex = builder.build(&prepared).map_err(from_pcre2)?;
 
     let mut sorted_names: Vec<String> = regex.capture_names().iter().flatten().cloned().collect();
@@ -247,7 +253,10 @@ fn native_pattern<'a>(
 /// Read only the accepted leading settings that affect subject decoding or
 /// MP CRLF metadata. PCRE2's `pso_list` consumes these before the expression;
 /// later newline settings replace earlier ones while UTF is additive.
-fn leading_metadata(mut source: &str, flags: &CompileFlags) -> (bool, Option<NewlineConvention>) {
+fn leading_metadata<'source>(
+    mut source: &'source str,
+    flags: &CompileFlags,
+) -> (bool, Option<NewlineConvention>, &'source str) {
     let mut unicode = flags.unicode;
     let mut newline = Some(flags.newline);
     while let Some(rest) = source.strip_prefix("(*") {
@@ -283,11 +292,11 @@ fn leading_metadata(mut source: &str, flags: &CompileFlags) -> (bool, Option<New
         }
         source = &rest[end + 1..];
     }
-    (unicode, newline)
+    (unicode, newline, source)
 }
 
 /// Build the PCRE2 source string: leading newline/BSR control verbs, then the
-/// `ungreedy`/`no_auto_capture` transforms, then the (otherwise
+/// `ungreedy`/`anchored`/`no_auto_capture` transforms, then the (otherwise
 /// untouched) user pattern. See the module note on why nothing else is rewritten.
 fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
     let mut out = String::with_capacity(pattern_str.len() + 24);
@@ -313,6 +322,11 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
     if flags.notempty {
         out.push_str("(*NOTEMPTY)");
     }
+    // Keep the original start directives ahead of inline flags and the
+    // candidate-start assertion. The metadata parser also identifies their
+    // exact extent without reinterpreting ordinary control verbs.
+    let (_, _, body) = leading_metadata(pattern_str, flags);
+    out.push_str(&pattern_str[..pattern_str.len() - body.len()]);
     // `dupnames` -> the inline `(?J)` option so PCRE2 ACCEPTS duplicate named
     // groups and records each in its name table. The `pcre2` crate's builder
     // does not expose the PCRE2_DUPNAMES compile option, but `(?J)` at the
@@ -327,12 +341,23 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
     if flags.swap_greed {
         out.push_str("(?U)");
     }
+    if flags.anchored {
+        // Anchor top-level attempts at the current search offset. Recursive
+        // calls retain PCRE2's normal internal starting positions.
+        out.push_str(r"(?(R)|\G)(?:");
+    }
     // `no_auto_capture` -> demote unnamed `(` to `(?:` (reuse the fancy path's
     // transform; it is engine-agnostic text surgery).
     if flags.no_auto_capture {
-        out.push_str(&rewrite_no_auto_capture(pattern_str));
+        out.push_str(&rewrite_no_auto_capture(body));
     } else {
-        out.push_str(pattern_str);
+        out.push_str(body);
+    }
+    if flags.anchored {
+        // An orphan \E is ignored by PCRE2 and closes an unterminated \Q.
+        // The mode change/newline also terminate a trailing extended comment
+        // without adding a matching character outside that mode.
+        out.push_str("\\E(?x)\n)");
     }
     out
 }
@@ -414,7 +439,6 @@ fn first_match(
     if opts.notempty_atstart && !opts.notempty && spans[0] == Some((start, start)) {
         if let Some(retry) = nonempty
             .and_then(|prog| spans_at(prog, subject, locs, start))
-            .filter(|retry| retry[0].is_some_and(|(position, _)| position == start))
         {
             return Some(retry);
         }
@@ -495,9 +519,6 @@ pub(super) fn run_selected(
     let Some(spans) = first_match(prog, nonempty, subject, subject_str, &mut locs, opts) else {
         return Ok(RunResult::Nomatch);
     };
-    if opts.anchored && spans[0].is_some_and(|(start, _)| start != opts.offset) {
-        return Ok(RunResult::Nomatch);
-    }
     if super::selected::capture_capacity(count)
         .is_some_and(|capacity| participating(&spans) > capacity)
     {
@@ -834,8 +855,8 @@ mod tests {
         assert_eq!(utf.newline(), Some(NewlineConvention::CrLf));
         assert_eq!(
             leading_metadata("(*LF)(*ANYCRLF).", &flags),
-            (false, Some(NewlineConvention::AnyCrLf))
+            (false, Some(NewlineConvention::AnyCrLf), ".")
         );
-        assert_eq!(leading_metadata("(*NUL).", &flags), (false, None));
+        assert_eq!(leading_metadata("(*NUL).", &flags), (false, None, "."));
     }
 }

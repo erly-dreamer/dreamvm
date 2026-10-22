@@ -2621,7 +2621,10 @@ separate engine receipt. The loaded helper bills its own BEAM instructions.
 Compiled patterns retain match-time `anchored`, offset, `notbol`, and `noteol`
 behavior. Compiled anchoring applies at each requested search offset rather
 than adding an absolute subject-start assertion; a user-written `\A` keeps
-its absolute meaning. Runtime newline and BSR settings must agree with the
+its absolute meaning. Native `\G` checks the original candidate position,
+before `\K` can reset the reported capture start. The PCRE2 guard skips this
+assertion inside recursive calls and preserves leading start directives.
+Runtime newline and BSR settings must agree with the
 compiled pattern; a conflicting convention or compile-only option raises
 `badarg`.
 Nonempty retries use the engines' native match rejection, so an empty first
@@ -2925,6 +2928,12 @@ claim those responses. Table fixation still needs a selected leaf.
   restriction into a shared adapter must preserve the original candidate
   position even when `\K` changes the reported capture start. Anchored calls
   suppress FIRSTLINE through the existing compiled-variant cache.
+- The Rust engine's native nonempty option checks consumed bytes against the
+  original attempt start. Pinned PCRE2 instead checks emptiness after `\K`
+  resets the reported start. Source inspection therefore identifies a possible
+  empty-after-`\K` discrepancy in nonempty modes; the corresponding DREAM
+  differential has not run. Candidate anchoring does not qualify that separate
+  engine behavior.
 
 Confirmed parity defects are fixed immediately. Cross-cutting unfinished work
 belongs in the [backlog](../process/backlog.md), not in a per-release diary in

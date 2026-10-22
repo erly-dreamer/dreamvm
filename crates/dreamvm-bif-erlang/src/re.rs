@@ -345,14 +345,8 @@ impl CompiledRegex {
         anchored: bool,
         f: impl FnOnce(Option<&Engine>) -> R,
     ) -> Result<R, selected::WorkerFailure> {
-        // Anchoring changes the engine only when it suppresses FIRSTLINE.
-        // The primitive match guard owns anchoring at the requested offset.
-        let anchored = self.flags.firstline && (anchored || self.flags.anchored);
-        if !notbol
-            && !noteol
-            && !notempty
-            && anchored == (self.flags.firstline && self.flags.anchored)
-        {
+        let anchored = anchored || self.flags.anchored;
+        if !notbol && !noteol && !notempty && anchored == self.flags.anchored {
             return Ok(f(Some(&self.engine)));
         }
         let key = (notbol, noteol, notempty, anchored);
@@ -1597,6 +1591,14 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     // `dupnames` is handled by engine routing (`compile_engine`), never by the
     // fancy builder; read it here so the field is not dead in a default build.
     let _ = flags.dupnames;
+    if flags.anchored {
+        // Validate before grouping so an invalid original cannot consume our
+        // group delimiters. Native \G tests the candidate before \K changes
+        // its reported span. The final mode change and newline also preserve
+        // an extended-mode comment at the original pattern's end.
+        drop(builder.build().map_err(RegexError::from)?);
+        builder.pattern(format!("\\G(?:{pat}(?x)\n)"));
+    }
     builder.build().map_err(RegexError::from)
 }
 
@@ -1671,7 +1673,6 @@ fn find_match<'t>(
         if matched.start() == start && matched.end() == start {
             if let Some(retry) = nonempty
                 .and_then(|regex| regex.captures_from_pos(text, start).ok().flatten())
-                .filter(|retry| retry.get(0).is_some_and(|matched| matched.start() == start))
             {
                 return Some(retry);
             }
@@ -1681,9 +1682,6 @@ fn find_match<'t>(
             let next = start + text[start..].chars().next()?.len_utf8();
             caps = regex.captures_from_pos(text, next).ok().flatten()?;
         }
-    }
-    if options.anchored && caps.get(0)?.start() != start {
-        return None;
     }
     Some(caps)
 }
@@ -1715,9 +1713,9 @@ struct RunOptions {
     /// (`erl_bif_re.c` `parse_options`, `am_anchored`), and on a PRECOMPILED
     /// pattern only the match-time bit can apply -- which is why `anchored` is
     /// the one anchoring option that is not a "unique compile option" and does
-    /// not make `re:run/3` refuse a compiled pattern. Applied here as a
-    /// start-position test rather than as an `\A` prefix, so it holds for each
-    /// iteration of a `global` run exactly as `re.erl`'s `grun` loop does.
+    /// not make `re:run/3` refuse a compiled pattern. A native \G assertion
+    /// checks the candidate start before \K can reset the reported capture
+    /// start, including each iteration of the loaded global helper.
     anchored: bool,
     /// `notbol` / `noteol` -- match-time line-anchor suppression. Threaded to
     /// [`CompiledRegex::with_variant`] on the compiled-pattern path and folded

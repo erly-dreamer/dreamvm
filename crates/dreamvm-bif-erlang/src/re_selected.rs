@@ -1392,7 +1392,8 @@ impl RegexJob {
                             self.options.run.notbol,
                             self.options.run.noteol,
                             true,
-                            self.options.run.anchored,
+                            self.options.run.anchored
+                                || (self.options.run.notempty_atstart && !self.options.run.notempty),
                             |nonempty| {
                                 execute(
                                     engine,
@@ -1446,6 +1447,7 @@ impl RegexJob {
             Ok(engine) => {
                 let nonempty = if self.options.run.notempty || self.options.run.notempty_atstart {
                     flags.notempty = true;
+                    flags.anchored |= self.options.run.notempty_atstart && !self.options.run.notempty;
                     match super::compile_engine(&text, &flags) {
                         Ok(engine) => Some(engine),
                         Err(error) if error.never_matches() => None,
@@ -1710,9 +1712,6 @@ fn run_fancy(
                 .flatten();
             let Some(caps) = caps else { break };
             let Some(full) = caps.get(0) else { break };
-            if options.anchored && full.start() != position {
-                break;
-            }
             if capture_capacity(count)
                 .is_some_and(|capacity| super::participating_group_count(&caps) > capacity)
             {
