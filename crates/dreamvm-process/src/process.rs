@@ -9792,7 +9792,9 @@ impl Process {
     /// This includes default-profile producer staging and native process-home
     /// bridges. Selected callers observe accepted but not yet folded arrivals
     /// through the process's arrival-owner claim under its exact lease.
-    /// [`Inbox::message_len`] remains the BEAM-compatible mailbox depth.
+    /// [`Inbox::message_len`] counts resident Inbox messages, including those
+    /// not yet visible to a BEAM receive. A running process's `process_info`
+    /// mailbox view reports only messages currently visible to that process.
     ///
     /// # Panics
     ///
