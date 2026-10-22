@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-22T17:19:14Z"
-git_commit       = "6df4fde0c38c9c70f8ba1f946cbbc13d129d4506"
+generated_at     = "2026-10-22T17:57:31Z"
+git_commit       = "52d3584dcef5b1f34b0fa11d41230b7a6ce75d62"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -121,7 +121,7 @@ dream_trace_pattern_profile_probe = "6e6960c90acda72e7e83fc7aa86d85bccd69e20b8c6
 dreamvm_native_get_state_mailbox = "dcb7edc326bf3cffb962d6b82a70aa4f4d1c1cb9aff6081736c75aa2702e9159"
 dreamvm_rolling_sentinel = "74b9f531f9d1fb897aae5b672ac8f5b22fdbc6837136d709765942936258b52c"
 dreamvm_rolling_sentinel_v2 = "5a40321eb75976942bf7c0ade32c5975121928007ad56c9cfa8f7b56169f46c7"
-eep76_priority_msg_test = "3ffae50d359fcd0a69bdb467f421513f2cf9a0b873a2ae705f8c000fc9bf8d81"
+eep76_priority_msg_test = "7454baf35560d45cbab1650175b59e8904415be4f128297d0bdc4cc0d0050cce"
 embedded_shutdown_hook = "52c8041efc4ed199b62c54f68ccf4693586c80e12244baae836555760c289cc2"
 eprof_driver = "3ac54b311d65440551eea4a5e98649900d8baa222edd8da02a371bfceeb35e0e"
 erl_debugger_attach_test = "eece1bbaea97928e281c6b61cf8ffd9391681d18d6db2d5e7dc12e7d19ffb714"

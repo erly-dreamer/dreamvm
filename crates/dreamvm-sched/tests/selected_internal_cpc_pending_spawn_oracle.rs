@@ -168,6 +168,10 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once_on_beam_st
             .state(),
         ResolvedPidRouteState::Active { home: 0 }
     ));
+    // park/0 reaches an empty receive before it waits. OTP-29.0.5
+    // erl_proc_sig_queue.c::erts_proc_sig_receive_helper charges four for
+    // that fetch, separately from the one no-old-generation CPC lookup.
+    let parked_reductions = 4 + u64::from(dreamvm_interp::process_code_lookup_reductions());
     let active = scheduler
         .test_with_resident(&target, |process| {
             (
@@ -188,8 +192,17 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once_on_beam_st
         .expect("internal CPC leaves its activated target alive");
     assert_eq!(
         active,
-        (ProcessStatus::Waiting, 0, false, false, 0, true, 0, 1),
-        "one no-old-generation CPC charges one lookup and leaves no rooted task"
+        (
+            ProcessStatus::Waiting,
+            0,
+            false,
+            false,
+            0,
+            true,
+            0,
+            parked_reductions
+        ),
+        "one empty receive fetch and one CPC lookup leave no rooted task"
     );
 
     for _ in 0..4 {
@@ -200,8 +213,8 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once_on_beam_st
         scheduler
             .test_with_resident(&target, |process| process.reductions)
             .expect("the activated target remains parked"),
-        1,
-        "activation and internal CPC service each commit once"
+        parked_reductions,
+        "receive entry and internal CPC service each commit once"
     );
 }
 

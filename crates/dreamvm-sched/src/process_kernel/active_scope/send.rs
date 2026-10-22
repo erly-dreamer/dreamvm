@@ -378,6 +378,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         pending: crate::task::PendingResidentSend,
         vm: &dreamvm_bif_erlang::VmRegistries,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
+        // Successful source-free admission advances the original send; it
+        // does not create an OTP scheduling boundary. Continue into one
+        // bounded source slice under the same roots and authored call debit.
+        let pending = match pending {
+            pending @ crate::task::PendingResidentSend::BeamUnprepared { .. } => self
+                .prepare_running_selected_send_beam_unprepared(
+                    task, heap_scope, port_table, pending, vm,
+                )?,
+            pending => pending,
+        };
         let pending =
             self.prepare_running_selected_send_source(task, heap_scope, port_table, pending, vm)?;
         self.prepare_running_selected_send_traces(task, heap_scope, port_table, pending, vm)
@@ -599,18 +609,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingResidentSend::BeamUnprepared { request },
             ));
         }
-        Err(RunningResidentSendSettlement::Retry(
-            PendingResidentSend::BeamPreparing {
-                request,
-                destination,
-                trace_target,
-                additional_trace_target,
-                seq_trace_receiver,
-                operation,
-                routes,
-                ordinary,
-            },
-        ))
+        Ok(PendingResidentSend::BeamPreparing {
+            request,
+            destination,
+            trace_target,
+            additional_trace_target,
+            seq_trace_receiver,
+            operation,
+            routes,
+            ordinary,
+        })
     }
 
     #[inline(never)]

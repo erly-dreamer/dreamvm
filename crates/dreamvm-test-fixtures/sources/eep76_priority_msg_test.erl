@@ -8,9 +8,9 @@
 %% option are required; missing either yields an ordinary message.
 %%
 %% Every function returns the mailbox drain order as a list, so DREAM's result
-%% can be byte-compared against OTP 29.0.1 (verified live).
+%% can be byte-compared against OTP 29.0.5 (verified live).
 -module(eep76_priority_msg_test).
--export([interleave/0, plain_alias/0, no_option/0, across/0]).
+-export([interleave/0, inner_before_priority/0, unalias_before_receive/0, plain_alias/0, no_option/0, across/0]).
 
 %% Drain the whole mailbox in receive (mailbox) order.
 collect(Acc) ->
@@ -24,7 +24,7 @@ reverse([], Acc) -> Acc;
 reverse([H | T], Acc) -> reverse(T, [H | Acc]).
 
 %% Single process: interleave 3 priority + 3 ordinary self-sends, then drain.
-%% OTP 29.0.1: [p1,p2,p3,n1,n2,n3] -- priority first (FIFO), then ordinary (FIFO).
+%% OTP 29.0.5: [p1,p2,p3,n1,n2,n3] -- priority first (FIFO), then ordinary (FIFO).
 interleave() ->
     Self = self(),
     Alias = alias([priority]),
@@ -36,9 +36,27 @@ interleave() ->
     erlang:send(Alias, p3, [priority]),
     collect([]).
 
+%% OTP-29.0.5: an explicit self observation moves n1 into inner. A later
+%% priority alias signal stays outer until the original inner queue is spent.
+inner_before_priority() ->
+    Self = self(),
+    Self ! n1,
+    {messages, [n1]} = process_info(Self, messages),
+    Alias = alias([priority]),
+    erlang:send(Alias, p, [priority]),
+    collect([]).
+
+%% OTP-29.0.5: alias liveness is checked when the target folds the signal.
+%% A successful self send does not eagerly accept the priority message.
+unalias_before_receive() ->
+    Alias = alias([priority]),
+    erlang:send(Alias, p, [priority]),
+    true = unalias(Alias),
+    collect([]).
+
 %% Ordinary alias (no [priority] on the alias) + [priority] send option.
 %% The message is NOT a priority message -> ordinary tail order.
-%% OTP 29.0.1: [n1,p1,n2,p2].
+%% OTP 29.0.5: [n1,p1,n2,p2].
 plain_alias() ->
     Self = self(),
     Alias = alias([]),
@@ -50,7 +68,7 @@ plain_alias() ->
 
 %% Priority alias but sent WITHOUT the [priority] option (the `!` operator).
 %% The message is NOT a priority message -> ordinary tail order.
-%% OTP 29.0.1: [n1,p1,n2,p2].
+%% OTP 29.0.5: [n1,p1,n2,p2].
 no_option() ->
     Self = self(),
     Alias = alias([priority]),
@@ -63,7 +81,7 @@ no_option() ->
 %% Cross-process: the receiver owns the priority alias, the sender interleaves,
 %% and the receiver is parked in a selective `receive go` while the priority
 %% messages are inserted ahead of the ordinary ones.
-%% OTP 29.0.1: [p1,p2,p3,n1,n2,n3].
+%% OTP 29.0.5: [p1,p2,p3,n1,n2,n3].
 across() ->
     Parent = self(),
     spawn(fun() ->

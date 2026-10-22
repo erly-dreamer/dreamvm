@@ -36,6 +36,14 @@ signals and their exact retained fold markers only within the completed Free
 fetch. Its signal-flush purpose settles that same prefix and returns the same
 Free receipt; unrelated data-only snapshots retain their inner-only boundary.
 
+Successful source-free BEAM send admission continues into one bounded
+source-preparation slice in its original running turn. It does not select
+General Service merely to advance an admitted phase. Capacity, storage and
+bounded detach refusals retain their original retry owners. This preserves
+OTP's distinction between priority signals queued before a receive fetch
+and later outer signals behind messages already made inner by self inspection.
+The original target fold still checks alias liveness.
+
 Pending BEAM activation reserves its final Task allocation before consuming
 the spawn intent or importing child arguments. Reservation refusal restores
 the same pending seat for retry. Successful activation fills that exact

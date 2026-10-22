@@ -10,6 +10,8 @@
 //! DREAM's result is byte-compared against the OTP 29.0.5 oracle (captured live
 //! with `erlc` + `erl -noshell` against the mise-pinned OTP):
 //!
+//!   inner_before_priority/0 -> [n1,p]  (existing inner precedes later outer)
+//!   unalias_before_receive/0 -> []     (inactive alias drops at target fold)
 //!   interleave/0  -> [p1,p2,p3,n1,n2,n3]   (priority prefix, then ordinary)
 //!   plain_alias/0 -> [n1,p1,n2,p2]         (ordinary alias: no reorder)
 //!   no_option/0   -> [n1,p1,n2,p2]         (priority alias, `!` send: no reorder)
@@ -56,6 +58,26 @@ fn priority_messages_precede_ordinary_fifo_within_class() {
         atom_list(&["p1", "p2", "p3", "n1", "n2", "n3"]),
         "priority-alias sends with [priority] must be delivered ahead of ordinary \
          messages, FIFO within each class (OTP 29.0.5: [p1,p2,p3,n1,n2,n3])"
+    );
+}
+
+#[test]
+fn unalias_before_receive_drops_unfolded_priority_signal() {
+    assert_eq!(
+        run("unalias_before_receive"),
+        atom_list(&[]),
+        "self send must retain target-fold alias liveness; OTP drops the signal \
+         when unalias precedes the first receive"
+    );
+}
+
+#[test]
+fn existing_inner_messages_precede_later_outer_priority() {
+    assert_eq!(
+        run("inner_before_priority"),
+        atom_list(&["n1", "p"]),
+        "self process_info makes n1 inner before the later priority signal; \
+         OTP preserves its inner receive fast path"
     );
 }
 
