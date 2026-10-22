@@ -176,13 +176,27 @@ fn check_partition_and_appends(
         .unwrap();
     lease.restore_origin().unwrap();
     let successful = partition.1.checked_sub(*previous_appends).unwrap();
-    // Large Key/Value enumeration first collects a complete Association
-    // schedule for ordering. keys_values performs both traversals.
-    let population = if operation == "merge" || (operation == "keys_values" && size > 32) {
-        2 * size
+    let populations = if operation == "ordered" {
+        // The loaded maps:iterator/2 first traverses maps:keys/1, then each
+        // ordered map_next batch opens an original-map association snapshot.
+        // Count those actual full snapshots with the existing receiver probe.
+        // Flat keys enumeration is itself one counted full snapshot; the
+        // large HAMT keys run is a separate population without such a snapshot.
+        let snapshots = yielding_slice_tests::take_receiver_map_snapshot_count(pid);
+        let keys_run = usize::from(size > 32 && partition.0.is_some());
+        assert!(
+            snapshots > 0,
+            "ordered iteration snapshots its original map"
+        );
+        // This bounds appends per input population, not the number or cost of
+        // ordered batches. Their production algorithm is unchanged here.
+        snapshots.checked_add(keys_run).unwrap()
+    } else if operation == "merge" || (operation == "keys_values" && size > 32) {
+        2
     } else {
-        size
+        1
     };
+    let population = size.checked_mul(populations).unwrap();
     eprintln!(
         "snapshot_source stage={stage} operation={operation} size={size} partition={:?} successful_store_inline_association_appends={successful}/{population}",
         partition.0
@@ -418,6 +432,9 @@ fn proof_with_partition_and_retained(
                     ("merge", 5),
                     ("ordered", 6),
                 ] {
+                    if operation == "ordered" {
+                        yielding_slice_tests::begin_receiver_map_snapshot_count(&pid);
+                    }
                     send_term(
                         &mut scheduler,
                         &pid,

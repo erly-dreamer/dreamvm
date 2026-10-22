@@ -120,6 +120,25 @@ pub(super) fn observe_printer_semantic_pair(
     });
 }
 
+#[cfg(feature = "test-observability")]
+pub(super) fn begin_receiver_map_snapshot_count(pid: &DreamPid) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        assert!(probe.root_order_pid.is_none());
+        probe.root_order_pid = Some(pid.clone());
+        probe.root_snapshots = 0;
+    });
+}
+
+#[cfg(feature = "test-observability")]
+pub(super) fn take_receiver_map_snapshot_count(pid: &DreamPid) -> usize {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        assert_eq!(probe.root_order_pid.take().as_ref(), Some(pid));
+        core::mem::take(&mut probe.root_snapshots)
+    })
+}
+
 pub(super) fn observe_printer_snapshot(
     destination: &RunningYieldingResumeDestination<'_, '_>,
     order: dreamvm_error::YieldingMapSnapshotOrder,
