@@ -44,6 +44,10 @@ fn equal_constant(
     guard(builder, condition, refused, variables);
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "keep the original source, successor, reload and caller state explicit at child entry"
+)]
 pub(super) fn emit(
     builder: &mut FunctionBuilder<'_>,
     site: Site,

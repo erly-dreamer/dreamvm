@@ -704,14 +704,7 @@ fn verify_body_memory(
                     offset == offset_of!(CodePrefix, target) as i32
                 } else if same(function, base, child.receipt) {
                     offset == offset_of!(MachineChildReceipt, entered) as i32
-                } else if same(function, base, child.x) {
-                    offset == 0
-                        && defined_after_call(
-                            function,
-                            child.call,
-                            function.dfg.inst_results(inst)[0],
-                        )
-                } else if same(function, base, child.metadata) {
+                } else if same(function, base, child.x) || same(function, base, child.metadata) {
                     offset == 0
                         && defined_after_call(
                             function,
@@ -1014,7 +1007,7 @@ fn small_word_branch(function: &Function, branch: Inst, word: Value) -> Option<[
     else {
         return None;
     };
-    if constant(function, args[1]) != Some(dreamvm_term::fixnum::SMALL_TAG as u64) {
+    if constant(function, args[1]) != Some(dreamvm_term::fixnum::SMALL_TAG) {
         return None;
     }
     let InstructionData::Binary {
@@ -1025,7 +1018,7 @@ fn small_word_branch(function: &Function, branch: Inst, word: Value) -> Option<[
         return None;
     };
     if !same(function, args[0], word)
-        || constant(function, args[1]) != Some(dreamvm_term::fixnum::TAG_MASK as u64)
+        || constant(function, args[1]) != Some(dreamvm_term::fixnum::TAG_MASK)
     {
         return None;
     }

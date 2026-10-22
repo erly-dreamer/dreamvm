@@ -1548,6 +1548,10 @@ fn freeze_quiet_frame(
     Ok(NativeExit::Yield)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "keep the exact binding, request and bank loan explicit beside entry policy and child custody"
+)]
 fn execute(
     binding: &CodeBindingLease,
     request: &NativeLocalCallEntryRequest,
@@ -1760,7 +1764,7 @@ fn execute(
                 (Some(site), Some(entry), Some((code, _))) => Some(
                     crate::execution_word_lowering::entry_adapter::MachineChildTarget::new(
                         entry,
-                        *code,
+                        code,
                         child_view,
                         site.observed_epoch(),
                         site.source().offset.index() as u64 + 1,
@@ -1942,6 +1946,10 @@ fn execute(
             let entered = inputs
                 .machine_child_receipt()
                 .is_some_and(|receipt| receipt.entered != 0);
+            #[allow(
+                clippy::drop_non_drop,
+                reason = "end the parent context's bank and child-frame borrows before resetting unused child inputs"
+            )]
             drop(inputs);
             #[cfg(feature = "integer-machine-child-jit")]
             if !entered && let Some(inputs) = child_inputs.as_mut() {
