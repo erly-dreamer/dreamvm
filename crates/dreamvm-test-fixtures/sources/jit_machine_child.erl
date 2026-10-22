@@ -2,8 +2,8 @@
 %% external call. The child has only local recursion and returns that term.
 -module(jit_machine_child).
 -export([hold/2, run/2, scalar_entry/1, scalar_run/2, scalar_parent/1,
-         charged_return/1, charged_return_entry/1, charged_return_run/1,
-         charged_call_entry/1, charged_call/1]).
+         plain_return/1, plain_return_entry/1, plain_return_run/1,
+         plain_call_entry/1, plain_call/1]).
 
 hold(N, T) ->
     _ = rec_hold:hold(N, T),
@@ -33,13 +33,13 @@ scalar_parent(N) when is_integer(N), N > 576460752303423487 ->
     scalar_parent(N - 1) + N;
 scalar_parent(N) -> N.
 
-%% The actual first source instruction charges. These heads retain canonical
-%% words in SSA instead of adding an unpaid guard to their paid source packet.
-charged_return(N) -> N.
-charged_return_entry(N) -> charged_return_run(N).
-charged_return_run(N) -> ?MODULE:charged_return(N) + 1.
+%% Even guard-free heads have their original unpaid entry Label before the
+%% charged Return or Call. The cold bank guard stops at that genuine Label.
+plain_return(N) -> N.
+plain_return_entry(N) -> plain_return_run(N).
+plain_return_run(N) -> ?MODULE:plain_return(N) + 1.
 
-charged_call_entry(N) -> charged_call(N).
-charged_call(N) -> charged_cycle(N).
-charged_cycle(0) -> 0;
-charged_cycle(N) when is_integer(N), N > 0 -> charged_call(N - 1).
+plain_call_entry(N) -> plain_call(N).
+plain_call(N) -> plain_cycle(N).
+plain_cycle(0) -> 0;
+plain_cycle(N) when is_integer(N), N > 0 -> plain_call(N - 1).

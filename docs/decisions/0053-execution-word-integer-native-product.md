@@ -105,8 +105,6 @@ non-Small word, copying the unchanged canonical bank rather than partially
 unpacked SSA. Restoring an opaque saved Y word also deopts at the actual
 Return source before popping its parent. These cold exits preserve the
 current budget and parent count, including any already-paid Return debit.
-Charged-first heads retain tagged SSA because their one source packet already
-describes the paid phase and cannot also describe an unpaid input failure.
 Ordinary Refused remains an unchanged input or selector
 failure, never an expected numeric mismatch after a caller pays entry.
 The completed consumer closes every predecessor of the structural entry

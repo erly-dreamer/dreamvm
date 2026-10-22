@@ -2580,22 +2580,22 @@ mod tests {
     }
 
     #[test]
-    fn charged_first_heads_use_their_original_paid_body() {
-        for head in ["charged_return", "charged_call"] {
+    fn guard_free_heads_unpack_at_the_original_unpaid_label() {
+        for head in ["plain_return", "plain_call"] {
             let (draft, identity) = draft("jit_machine_child", head);
-            assert!(verify_body(&draft, identity).is_some(), "charged head {head}");
-            assert!(draft.canonical_inputs.is_empty(), "no unpaid unpack phase at a charged source");
-            let function = &draft.context.func;
-            let params = function.dfg.block_params(function.layout.blocks().next().unwrap());
-            let cfg = ControlFlowGraph::with_function(function);
-            let fresh = verify_refusal_frontier(&draft, params, &cfg).unwrap();
+            assert!(verify_body(&draft, identity).is_some(), "guard-free head {head}");
             let source = draft.execution.iter().find(|ir| ir.source.entry.0 == identity.entry_label())
                 .unwrap().instructions().first().unwrap().source;
-            let debit = draft.debits.iter().find(|debit| debit.source == source).unwrap();
+            let bifs = BifTable::new();
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_machine_child")).unwrap();
+            let module = dreamvm_ir::lower(&beam, &bifs).unwrap();
+            assert!(matches!(module.instructions[source.offset.index()], dreamvm_ir::Instruction::Label { .. }));
+            assert!(draft.canonical_inputs.iter().any(|input| input.source == source));
+            let publication = draft.publications.iter().find(|publication| publication.source == source).unwrap();
+            assert_eq!(publication.reduction, dreamvm_native_statepoint::StatepointReductionRule::NoAdditionalCharge);
+            assert!(!draft.debits.iter().any(|debit| debit.source == source));
+            let debit = draft.debits.iter().find(|debit| debit.source.function == source.function).unwrap();
             assert_ne!(debit.amount, 0);
-            let InstructionData::Jump { destination, .. } = function.dfg.insts[function.layout.last_inst(fresh).unwrap()]
-            else { panic!("charged head accepts canonical words without unpacking") };
-            assert_eq!(destination.block(&function.dfg.value_lists), function.layout.inst_block(debit.instruction).unwrap());
         }
     }
 

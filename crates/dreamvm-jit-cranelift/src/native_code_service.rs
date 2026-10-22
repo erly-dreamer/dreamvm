@@ -4678,12 +4678,12 @@ mod tests {
     fn real_scheduler_machine_child_non_small_stops_at_original_child_source() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;
-        let run = |native: bool, acc: Term, interpreted: bool, charged_return: bool| {
+        let run = |native: bool, acc: Term, interpreted: bool, plain_return: bool| {
             let mut bifs = BifTable::new();
             bifs.extend_process_bif_resolver();
             let caller = lowered_fixture_module("jit_machine_child", &bifs);
-            let (callee, child_name, child_arity, caller_name, caller_arity, entry_name) = if charged_return {
-                (Arc::clone(&caller), "charged_return", 1, "charged_return_run", 1, "charged_return_entry")
+            let (callee, child_name, child_arity, caller_name, caller_arity, entry_name) = if plain_return {
+                (Arc::clone(&caller), "plain_return", 1, "plain_return_run", 1, "plain_return_entry")
             } else {
                 (lowered_fixture_module("jit_callext_b", &bifs), "add", 2, "scalar_run", 2, "scalar_entry")
             };
@@ -4752,7 +4752,7 @@ mod tests {
                 )
                 .unwrap()
             };
-            if !charged_return {
+            if !plain_return {
                 scheduler.activate_portable_module(callee).unwrap();
             }
             let activated = scheduler.activate_portable_module(caller).unwrap();
@@ -4920,10 +4920,16 @@ mod tests {
         let control = run(false, Term::SmallInteger(7), false, true);
         assert_eq!(returned.0, Ok(Term::SmallInteger(8)));
         assert_eq!(returned.0, control.0);
-        assert_eq!(returned.1, control.1, "charged-first Return debit matches bytecode");
+        assert_eq!(returned.1, control.1, "guard-free Return debit matches bytecode");
         assert_eq!(returned.4.calls, 1, "child Return completes within the actual caller invocation");
         assert_eq!(returned.4.resumes, 0, "no ordinary external-return resume");
         assert_eq!(returned.4.exits, [1, 0, 0, 0, 0]);
+        let opaque_returned = run(true, big(1u64 << 60), false, true);
+        let opaque_control = run(false, big(1u64 << 60), false, true);
+        assert_eq!(opaque_returned.0, Ok(big((1u64 << 60) + 1)));
+        assert_eq!(opaque_returned.0, opaque_control.0);
+        assert_eq!(opaque_returned.1, opaque_control.1, "unpaid Label stop preserves the later Return debit");
+        assert_eq!(opaque_returned.2, Some((3, opaque_returned.3)));
         let native = run(true, big(1u64 << 60), true, false);
         let control = run(false, big(1u64 << 60), true, false);
         println!("machine-child interpreted-target entered={:?}", native.2);
@@ -6996,11 +7002,11 @@ mod tests {
                 digits: value.to_le_bytes().to_vec(),
             })
         };
-        let run = |native: bool, charged_call: bool| {
+        let run = |native: bool, plain_call: bool| {
             let mut bifs = BifTable::new();
             bifs.extend_process_bif_resolver();
             let module = lowered_fixture_module("jit_machine_child", &bifs);
-            let head = erly_symbols::Atom::known(if charged_call { "charged_call" } else { "scalar_parent" });
+            let head = erly_symbols::Atom::known(if plain_call { "plain_call" } else { "scalar_parent" });
             let entry_ip = module.resolve_exported_function(&head, 1).unwrap();
             let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
                 panic!("committed source");
@@ -7041,11 +7047,11 @@ mod tests {
             let activated = scheduler
                 .activate_portable_module(Arc::clone(&module))
                 .unwrap();
-            let function = scheduler.atom_table().intern(if charged_call { "charged_call_entry" } else { "scalar_parent" }).unwrap();
+            let function = scheduler.atom_table().intern(if plain_call { "plain_call_entry" } else { "scalar_parent" }).unwrap();
             let entry = scheduler
                 .prepare_selected_direct_entry(
                     function,
-                    &[if charged_call { Term::SmallInteger(7) } else { big(dreamvm_term::fixnum::FIXNUM_MAX as u64 + 2) }],
+                    &[if plain_call { Term::SmallInteger(7) } else { big(dreamvm_term::fixnum::FIXNUM_MAX as u64 + 2) }],
                 )
                 .unwrap();
             let pid = scheduler
@@ -7096,8 +7102,8 @@ mod tests {
         let called_control = run(false, true);
         assert_eq!(called.0, Term::SmallInteger(0));
         assert_eq!(called.0, called_control.0);
-        assert_eq!(called.1, called_control.1, "charged-first Call debit matches bytecode");
-        assert!(called.2.calls > 0, "actual charged-first Call body: {:?}", called.2);
+        assert_eq!(called.1, called_control.1, "guard-free Call debit matches bytecode");
+        assert!(called.2.calls > 0, "actual guard-free Call body: {:?}", called.2);
         assert_eq!(called.2.exits, [1, 0, 0, 0, 0]);
         let native = run(true, false);
         let control = run(false, false);
