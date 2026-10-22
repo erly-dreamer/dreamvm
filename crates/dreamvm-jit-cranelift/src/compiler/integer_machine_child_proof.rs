@@ -2336,7 +2336,11 @@ mod tests {
                 let defensive = draft.defensive_refusal.scalar_stores[field].1;
                 let current = draft.scalar_entries[&draft.defensive_refusal.block][slot];
                 assert!(same(function, function.dfg.inst_args(ordinary)[0], initial));
-                assert!(same(function, function.dfg.inst_args(defensive)[0], current));
+                assert!(same(
+                    function,
+                    function.dfg.inst_args(defensive)[0],
+                    current
+                ));
                 assert!(
                     !same(function, current, initial),
                     "real body work changes the scalar"

@@ -4512,10 +4512,7 @@ mod tests {
         for (n, capacity) in [(3, 1), (2, 0)] {
             // The helper checks the original real fixture's exact result.
             let counts = real_scheduler_fib_native(n, capacity, false);
-            assert_eq!(
-                counts.calls, 2,
-                "two native invocations: {counts:?}"
-            );
+            assert_eq!(counts.calls, 2, "two native invocations: {counts:?}");
             assert_eq!(counts.exits[0], 2, "both native bodies return: {counts:?}");
             assert_eq!(counts.exits[4], 0, "no invalid refusal: {counts:?}");
             assert_eq!(counts.exits[3], 0, "bounded pop or leaf return: {counts:?}");
