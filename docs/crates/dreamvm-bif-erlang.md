@@ -1267,15 +1267,17 @@ excludes the query's own item charge. Snapshot, plan and result installation
 reuse the existing root inventory and direct process-BIF return/retirement
 conventions.
 
-Foreign transport keeps its existing value-only reply and caller item debit;
-its accounting is not qualified as exact. OTP's forced-signal path bypasses
-the caller's `BUMP_REDS`. Instead `erl_proc_sig_queue.c::handle_process_info`
-bills the target's signal service from the observed work and sends only the
-value. Its fast-lock path can instead bill the caller. DREAM always serves
-foreign requests through target ingress, including completion before the
-target opens a turn, so importing the self receipt into its caller or
-clamping against a parked task's expired allowance would invent accounting.
-Closing that target-service boundary requires its existing service owner.
+Foreign transport retains a value-only reply with no caller item debit.
+OTP's forced-signal path bypasses the caller's `BUMP_REDS`. Instead
+`erl_proc_sig_queue.c::handle_process_info` bills the target's signal service
+from the observed work and sends only the value. Its fast-lock path can
+instead bill the caller. DREAM always serves foreign requests through target
+ingress, including completion before the target opens a turn, so importing
+the self receipt into its caller or clamping against a parked task's expired
+allowance would invent accounting. The real forced-signal control requires
+caller receipt invariance as populated cardinalities cross their fee floors.
+Target-service accounting is not qualified as exact; closing that boundary
+requires its existing service owner.
 
 Selected process exit resolves its trace destination from the explicit
 `VmRegistries` owned by the scheduler. Route priority remains custom module,

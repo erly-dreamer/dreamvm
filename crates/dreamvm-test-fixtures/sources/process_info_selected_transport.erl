@@ -252,36 +252,62 @@ populated_query_clamp() ->
 
 %% OTP forces these populated keys through its process-info signal path.
 %% That path bills target signal service, not a universal caller item invoice.
-%% Preserve the foreign values, duplicate order and original transport here;
-%% its separate service-accounting boundary is not this self-query receipt.
+%% Compare original caller counter differences and require each query form to
+%% retain the same receipt as target cardinality crosses its charge floors.
 populated_foreign_values() ->
     Parent = self(),
-    {Target, Ref} = spawn_opt(fun() ->
-        populate_query_data(1, 8),
-        {garbage_collection, GcBefore} = erlang:process_info(self(), garbage_collection),
-        MinorGcs = lists:keyfind(minor_gcs, 1, GcBefore),
-        Parent ! {population_target_ready, self()},
-        receive population_stop -> ok end,
-        {garbage_collection, GcAfter} = erlang:process_info(self(), garbage_collection),
-        MinorGcs = lists:keyfind(minor_gcs, 1, GcAfter),
-        Parent ! {population_target_stopped, self()}
-    end, [monitor, {min_heap_size, 1000000}, {min_bin_vheap_size, 1000000}]),
-    receive {population_target_ready, Target} -> ok end,
-    All = erlang:process_info(Target),
-    8 = length(element(2, lists:keyfind(dictionary, 1, All))),
-    {message_queue_len, 8} = lists:keyfind(message_queue_len, 1, All),
-    [{messages, Messages}, {messages, Messages},
-     {dictionary, Dictionary}, {dictionary, Dictionary}] =
-        erlang:process_info(Target, [messages, messages, dictionary, dictionary]),
-    Messages = [{population_message, I} || I <- lists:seq(1, 8)],
-    ExpectedDictionary = [{{population, I}, {value, I}} || I <- lists:seq(1, 8)],
-    ExpectedDictionary = lists:sort(Dictionary),
+    {Target, Ref} = spawn_opt(fun() -> populated_foreign_target(Parent) end,
+                             [monitor, {min_heap_size, 1000000},
+                              {min_bin_vheap_size, 1000000}]),
+    receive {population_target_ready, Target, 3} -> ok end,
+    Three = populated_foreign_receipts(Target, 3),
+    Target ! {population_grow, 4},
+    receive {population_target_ready, Target, 4} -> ok end,
+    Four = populated_foreign_receipts(Target, 4),
+    Three = Four,
+    Target ! {population_grow, 8},
+    receive {population_target_ready, Target, 8} -> ok end,
+    Eight = populated_foreign_receipts(Target, 8),
+    Four = Eight,
     Target ! population_stop,
     receive
         {population_target_stopped, Target} -> ok;
         {'DOWN', Ref, process, Target, Reason} -> erlang:error({population_target, Reason})
     end,
-    {foreign_values, Messages, ExpectedDictionary}.
+    {foreign_queries, [{3, Three}, {4, Four}, {8, Eight}]}.
+
+populated_foreign_target(Parent) ->
+    populate_query_data(1, 3),
+    {garbage_collection, GcBefore} = erlang:process_info(self(), garbage_collection),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcBefore),
+    Parent ! {population_target_ready, self(), 3},
+    populated_foreign_target_loop(Parent, 3, MinorGcs).
+
+populated_foreign_target_loop(Parent, Count, MinorGcs) ->
+    receive
+        {population_grow, To} ->
+            populate_query_data(Count + 1, To),
+            Parent ! {population_target_ready, self(), To},
+            populated_foreign_target_loop(Parent, To, MinorGcs);
+        population_stop ->
+            {garbage_collection, GcAfter} = erlang:process_info(self(), garbage_collection),
+            MinorGcs = lists:keyfind(minor_gcs, 1, GcAfter),
+            Parent ! {population_target_stopped, self()}
+    end.
+
+populated_foreign_receipts(Target, Count) ->
+    {AllReceipt, _, All} = self_query_measure(fun() -> erlang:process_info(Target) end),
+    Count = length(element(2, lists:keyfind(dictionary, 1, All))),
+    {message_queue_len, Count} = lists:keyfind(message_queue_len, 1, All),
+    {ListReceipt, _, Result} = self_query_measure(fun() ->
+        erlang:process_info(Target, [messages, messages, dictionary, dictionary])
+    end),
+    [{messages, Messages}, {messages, Messages},
+     {dictionary, Dictionary}, {dictionary, Dictionary}] = Result,
+    Messages = [{population_message, I} || I <- lists:seq(1, Count)],
+    ExpectedDictionary = [{{population, I}, {value, I}} || I <- lists:seq(1, Count)],
+    ExpectedDictionary = lists:sort(Dictionary),
+    {AllReceipt, ListReceipt}.
 
 self_query_receive_probe() ->
     self() ! first,
