@@ -1986,10 +1986,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn fetch_running_inbox_for_vm_operation(&mut self) -> bool {
         use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
-        if self.context.residents.acknowledge_current_inbox_fetch(ResidentInboxFetchKind::Free) {
+        if self
+            .context
+            .residents
+            .acknowledge_current_inbox_fetch(ResidentInboxFetchKind::Free)
+        {
             return true;
         }
-        match self.context.residents.begin_inbox_fetch(ResidentInboxFetchKind::Free) {
+        match self
+            .context
+            .residents
+            .begin_inbox_fetch(ResidentInboxFetchKind::Free)
+        {
             ResidentInboxFetchStep::Complete { charge: false } => true,
             ResidentInboxFetchStep::Service { charge: false } => false,
             _ => unreachable!("a VM-operation fetch has no receive-helper debit"),

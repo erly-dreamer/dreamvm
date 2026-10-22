@@ -1772,7 +1772,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if target == self.process().pid {
                     if !self.context.residents.prepare_self_snapshot() {
                         task.interp.defer_direct_process_info_completion(
-                            call, target, request, item_reductions, force_signal,
+                            call,
+                            target,
+                            request,
+                            item_reductions,
+                            force_signal,
                         )?;
                         return Ok(RunningSelectedProcessBifSettlement::Continue);
                     }

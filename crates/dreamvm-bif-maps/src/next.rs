@@ -404,7 +404,9 @@ impl YieldingBifContinuation for Next {
                     }
                     self.phase = if self.ordered {
                         Phase::ReverseKeys
-                    } else if self.large {
+                    } else if self.large && self.enumeration.is_none() {
+                        // Incremental map_next selects bounded union terminals.
+                        // Full keys/values enumeration uses its snapshot walk.
                         self.remaining = self.quota;
                         Phase::UnionSelect
                     } else {
@@ -603,8 +605,8 @@ impl YieldingBifContinuation for Next {
                     };
                 }
                 Phase::Open => {
-                    // Flat storage has no retained hash trie. Preserve its
-                    // canonical reconstruction, including large bulk maps.
+                    // Full enumeration and Flat storage use the original
+                    // snapshot walk and canonical row reconstruction.
                     if self.large {
                         self.rows
                             .try_reserve_exact(self.pair_count - self.rows.len())

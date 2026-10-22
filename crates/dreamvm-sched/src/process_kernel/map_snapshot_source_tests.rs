@@ -181,14 +181,13 @@ fn check_partition_and_appends(
         // each requested value through the original rooted map. Count both
         // producer paths on this receiver, not a rebuilt equivalent map.
         let (snapshots, selections) = yielding_slice_tests::take_receiver_map_snapshot_count(pid);
-        let keys_run = usize::from(size > 32 && partition.0.is_some());
         assert_eq!(
             selections, size,
             "each ordered key selects its source value"
         );
-        // Flat keys enumeration is one counted full snapshot. Large HAMT
-        // keys enumerate a separate physical population instead.
-        snapshots.checked_add(keys_run).unwrap()
+        // Full keys enumeration contributes its population through the
+        // snapshot counter, including large HAMT sources.
+        snapshots
     } else if operation == "merge" || (operation == "keys_values" && size > 32) {
         2
     } else {

@@ -367,9 +367,15 @@ impl ResidentAccess<'_> {
         }
     }
 
-    fn begin_current_private_signal_drain(&mut self, key: &dreamvm_process::LocalPidKey, pending: bool) -> bool {
+    fn begin_current_private_signal_drain(
+        &mut self,
+        key: &dreamvm_process::LocalPidKey,
+        pending: bool,
+    ) -> bool {
         #[cfg(feature = "beam")]
-        if let Self::Current(lease) = self { return lease.begin_current_private_signal_drain(key, pending); }
+        if let Self::Current(lease) = self {
+            return lease.begin_current_private_signal_drain(key, pending);
+        }
         let _ = (key, pending);
         Self::no_leased_owner("private receive signal service")
     }
@@ -387,7 +393,10 @@ impl ResidentAccess<'_> {
         Self::no_leased_owner("an instruction inbox fetch")
     }
 
-    pub(crate) fn acknowledge_current_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> bool {
+    pub(crate) fn acknowledge_current_inbox_fetch(
+        &mut self,
+        kind: dreamvm_process::ResidentInboxFetchKind,
+    ) -> bool {
         #[cfg(feature = "beam")]
         if let Self::Current(lease) = self {
             return lease.acknowledge_current_inbox_fetch(kind);
@@ -405,7 +414,10 @@ impl ResidentAccess<'_> {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn begin_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> dreamvm_process::ResidentInboxFetchStep {
+    pub(crate) fn begin_inbox_fetch(
+        &mut self,
+        kind: dreamvm_process::ResidentInboxFetchKind,
+    ) -> dreamvm_process::ResidentInboxFetchStep {
         match self {
             Self::Current(lease) => lease.begin_inbox_fetch(kind),
             Self::Unleased(_) => Self::no_leased_owner("an instruction inbox fetch"),
@@ -2064,8 +2076,13 @@ impl ResidentCallbackContext<'_, '_> {
         self.residents.request_self_signal_drain();
     }
 
-    fn begin_current_private_signal_drain(&mut self, key: &dreamvm_process::LocalPidKey, pending: bool) -> bool {
-        self.residents.begin_current_private_signal_drain(key, pending)
+    fn begin_current_private_signal_drain(
+        &mut self,
+        key: &dreamvm_process::LocalPidKey,
+        pending: bool,
+    ) -> bool {
+        self.residents
+            .begin_current_private_signal_drain(key, pending)
     }
 
     fn begin_current_inbox_fetch(
@@ -2076,7 +2093,10 @@ impl ResidentCallbackContext<'_, '_> {
         self.residents.begin_current_inbox_fetch(key, kind)
     }
 
-    fn acknowledge_current_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> bool {
+    fn acknowledge_current_inbox_fetch(
+        &mut self,
+        kind: dreamvm_process::ResidentInboxFetchKind,
+    ) -> bool {
         self.residents.acknowledge_current_inbox_fetch(kind)
     }
 

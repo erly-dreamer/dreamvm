@@ -52,14 +52,17 @@ scheduler. Applications use the loaded OTP `maps` module.
 
 The lexical inventory is unconditional; the crate exposes no migration selector.
 
-Large unordered producers walk the original Store/resident HAMT union by packed
-child rank. Each selected association enters through the existing snapshot
-transaction. Only a full-hash collision terminal needs retained-root exact-key
-sorting; singleton terminals use their stored routing hash without rehashing.
-Physical Flat maps retain representation-order snapshots and the existing
-hash-route/exact-collision reconstruction, including valid large Flat maps.
-Small enumeration retains exact-key snapshots. Ordered/custom-key iteration
-uses the existing resident exact-key point transaction for each admitted key.
+Large unordered incremental `erts_internal:map_next/3` walks the original
+Store/resident HAMT union by packed child rank. Each selected association enters
+through the existing snapshot transaction. Only a full-hash collision terminal
+needs retained-root exact-key sorting; singleton terminals use their stored
+routing hash without rehashing. Full `maps:keys/1` and `maps:values/1`
+enumeration retain the direct snapshot walk, including key collection for
+ordered iteration. Physical Flat maps retain representation-order snapshots
+and the existing hash-route/exact-collision reconstruction, including valid
+large Flat maps. Small enumeration retains exact-key snapshots.
+Ordered/custom-key iteration uses the existing resident exact-key point
+transaction for each admitted key.
 The owning `map_snapshot` consumer uses real committed BEAM builders and
 traversals. Its separate original-root source-kind and collection laws qualify
 physical representation without adding a map owner, cache or production
@@ -79,7 +82,7 @@ root and bypass the map transaction.
 `NativeCall` and start the same purpose-owned continuation used by
 `erts_internal:map_next/3`. Their seeds retain the actual map argument
 and empty list seats. Small maps project an exact-key snapshot; large
-maps share the canonical route traversal and collision comparison used by
+maps share the canonical route ordering and collision comparison used by
 `maps:to_list/1`. Key and value lists therefore retain
 the same association order as that function. The map, association roots,
 accumulator, and cursor stay in the existing root slab between slices.
