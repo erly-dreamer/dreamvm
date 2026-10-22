@@ -1937,6 +1937,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         right: dreamvm_error::YieldingRootId,
         relation: dreamvm_error::YieldingEquality,
     ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        #[cfg(test)]
+        yielding_slice_tests::observe_iterator_equality(self);
         self.task
             .interp
             .resident_yielding_roots_equal(self.heap_scope, left, right, relation)
@@ -2371,6 +2373,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         &mut self,
         root: dreamvm_error::YieldingRootId,
     ) -> Result<u64, dreamvm_error::YieldingResumeFailure> {
+        #[cfg(test)]
+        yielding_slice_tests::observe_iterator_hash(self)?;
         self.task
             .interp
             .resident_yielding_root_hash(self.heap_scope, root)

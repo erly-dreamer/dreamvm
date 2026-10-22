@@ -21,6 +21,9 @@ struct Probe {
     public_reductions_at_resume: Vec<u64>,
     root_order_pid: Option<DreamPid>,
     root_order_calls: usize,
+    root_hash_calls: usize,
+    root_equality_calls: usize,
+    root_refuse_hash_once: bool,
     root_semantic_calls: usize,
     root_snapshots: usize,
     root_ordered_snapshots: usize,
@@ -63,6 +66,30 @@ pub(super) fn observe_printer_order(
         }
         Ok(())
     })
+}
+
+pub(super) fn observe_iterator_hash(
+    destination: &RunningYieldingResumeDestination<'_, '_>,
+) -> Result<(), YieldingResumeFailure> {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.root_hash_calls += 1;
+            if core::mem::take(&mut probe.root_refuse_hash_once) {
+                return Err(YieldingResumeFailure::Allocation);
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn observe_iterator_equality(destination: &RunningYieldingResumeDestination<'_, '_>) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.root_equality_calls += 1;
+        }
+    });
 }
 
 pub(super) fn observe_printer_semantic_pair(
@@ -659,17 +686,29 @@ fn check_printer_root_order(refuse_order_once: bool) {
 #[cfg(feature = "test-observability")]
 #[test]
 fn real_map_construction_root_order_survives_live_collection() {
-    check_map_construction_root_order(false);
+    check_map_root_operations(false, false);
 }
 
 #[cfg(feature = "test-observability")]
 #[test]
 fn real_map_construction_root_order_allocation_is_terminal() {
-    check_map_construction_root_order(true);
+    check_map_root_operations(false, true);
 }
 
 #[cfg(feature = "test-observability")]
-fn check_map_construction_root_order(refuse_order_once: bool) {
+#[test]
+fn real_map_iterator_root_operations_survive_live_collection() {
+    check_map_root_operations(true, false);
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn real_map_iterator_root_operations_allocation_is_terminal() {
+    check_map_root_operations(true, true);
+}
+
+#[cfg(feature = "test-observability")]
+fn check_map_root_operations(iterator: bool, refuse_order_once: bool) {
     use erly_etf::Term;
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
@@ -686,12 +725,17 @@ fn check_map_construction_root_order(refuse_order_once: bool) {
             let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
             let mut fixture = None;
             let mut observer_module = None;
+            let fixture_name = if iterator {
+                "map_large_iteration"
+            } else {
+                "maps_advanced_diff"
+            };
             for name in [
                 "otp/erlang",
                 "otp/erts_internal",
                 "otp/lists",
                 "otp/maps",
-                "maps_advanced_diff",
+                fixture_name,
                 "selected_counters_magic_ref",
             ] {
                 let parsed =
@@ -701,7 +745,7 @@ fn check_map_construction_root_order(refuse_order_once: bool) {
                 let module = scheduler
                     .activate_portable_module(Arc::new(lowered))
                     .unwrap();
-                if name == "maps_advanced_diff" {
+                if name == fixture_name {
                     fixture = Some(Arc::clone(&module));
                 }
                 if name == "selected_counters_magic_ref" {
@@ -723,7 +767,11 @@ fn check_map_construction_root_order(refuse_order_once: bool) {
                 .prepare_selected_direct_entry(
                     scheduler
                         .atom_table()
-                        .intern("constructor_nested_hybrid")
+                        .intern(if iterator {
+                            "iterator_nested_hybrid"
+                        } else {
+                            "constructor_nested_hybrid"
+                        })
                         .unwrap(),
                     &[],
                 )
@@ -755,18 +803,30 @@ fn check_map_construction_root_order(refuse_order_once: bool) {
             {
                 assert!(
                     Instant::now() < deadline,
-                    "constructor root-order collection deadline"
+                    "map root-operation collection deadline"
                 );
                 match scheduler.run_one() {
                     crate::RunResult::Yielded(pid) if pid == caller => {
-                        let in_order = PROBE.with(|probe| probe.borrow().root_order_calls > 1000);
+                        let in_order = PROBE.with(|probe| {
+                            let probe = probe.borrow();
+                            if iterator {
+                                probe.root_snapshots > 0
+                            } else {
+                                probe.root_order_calls > 1000
+                            }
+                        });
                         if gc_before.is_none()
                             && in_order
                             && scheduler.kernel.test_has_resident_yielding_bif(&caller)
                         {
                             gc_before = Some(scheduler.vm_registries().gc_accounting.totals().0);
                             PROBE.with(|probe| {
-                                probe.borrow_mut().root_refuse_order_once = refuse_order_once
+                                let mut probe = probe.borrow_mut();
+                                if iterator {
+                                    probe.root_refuse_hash_once = refuse_order_once;
+                                } else {
+                                    probe.root_refuse_order_once = refuse_order_once;
+                                }
                             });
                             assert!(
                                 scheduler
@@ -800,7 +860,7 @@ fn check_map_construction_root_order(refuse_order_once: bool) {
                             let (class, _, reason, stacktrace) = exception.into_parts();
                             assert!(
                                 refuse_order_once,
-                                "unexpected constructor exception {class:?}: {:?}, {:?}",
+                                "unexpected map exception {class:?}: {:?}, {:?}",
                                 dreamvm_etf::owned_to_etf(reason.clone()),
                                 dreamvm_etf::owned_to_etf(stacktrace)
                             );
@@ -815,13 +875,13 @@ fn check_map_construction_root_order(refuse_order_once: bool) {
                             assert!(!scheduler.kernel.test_has_resident_yielding_bif(&caller));
                             continue;
                         }
-                        panic!("constructor fixture {pid:?}: {failure:?}")
+                        panic!("map fixture {pid:?}: {failure:?}")
                     }
                     crate::RunResult::Exited(_, reason, _) => {
-                        panic!("constructor fixture abnormal exit: {reason:?}")
+                        panic!("map fixture abnormal exit: {reason:?}")
                     }
                     crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => {
-                        panic!("constructor fixture terminated VM")
+                        panic!("map fixture terminated VM")
                     }
                     crate::RunResult::Drained => scheduler.park_for_io_public(1),
                     _ => {}
@@ -852,7 +912,15 @@ fn check_map_construction_root_order(refuse_order_once: bool) {
             );
             PROBE.with(|probe| {
                 let probe = probe.borrow();
-                assert!(probe.root_order_calls > 1000);
+                if iterator {
+                    assert!(probe.root_hash_calls > 0);
+                    if !refuse_order_once {
+                        assert!(probe.root_equality_calls > 0);
+                    }
+                    assert!(!probe.root_refuse_hash_once);
+                } else {
+                    assert!(probe.root_order_calls > 1000);
+                }
                 assert_eq!(probe.root_semantic_calls, 0);
                 assert!(
                     !probe.root_refuse_order_once,

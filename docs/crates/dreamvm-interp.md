@@ -3609,6 +3609,11 @@ An Atom or Nil against a different class is a terminal mismatch. Congruent
 classes and compound descendants proceed through the synchronous equality
 kernel under their original source loans.
 
+Synchronous yielding-root exact hash and equality readers preserve local
+semantic scratch allocation refusal as `Allocation`; malformed owner or
+root projections remain `Projection`. Map iteration borrows these readers
+without retaining the lexical semantic-pair workspace between slices.
+
 Rooted semantic exact equality for map iteration may finish from two Small,
 Atom or Nil projections after the original heap owner admits both roots.
 Other graphs retain that consumer's prepared exact comparison. The scalar answer allocates no graph

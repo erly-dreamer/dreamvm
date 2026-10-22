@@ -76,9 +76,9 @@ root and bypass the map transaction.
 and empty list seats. Small maps project an exact-key snapshot; large
 maps share the bounded canonical routing-hash ordering and collision
 comparison used by `maps:to_list/1`. Key and value lists therefore retain
-the same association order as that function. Pending semantic work keeps
-the map, association roots, accumulator, and cursor in the existing
-root slab across retries. No alternate map owner is constructed.
+the same association order as that function. The map, association roots,
+accumulator, and cursor stay in the existing root slab between slices.
+No alternate map owner is constructed.
 
 Map representation, exact key ordering, point transactions, complete
 root inventory, and list construction belong to `dreamvm-term`,
@@ -88,8 +88,8 @@ inspect raw heap words or reproduce their algorithms.
 The selected `erts_internal:map_next/3` producer serves the loaded OTP
 `maps:iterator` and `maps:next` functions. A zero path builds the complete
 `{Key, Value, Next}` chain in bounded resident slices. Ordered iterators retain
-their key list and use the existing bounded exact comparison to find each
-association. An improper key list or a missing key raises `badarg`. List mode
+their key list and use the existing synchronous retained-root exact
+equality reader to find each association. An improper key list or a missing key raises `badarg`. List mode
 prepends the associations to the supplied list tail. All intermediate lists,
 keys, values, and output tuples stay in the existing yielding root slab;
 snapshot advancement and result construction retain their current atomic
@@ -100,10 +100,14 @@ map paths decode packed child indices against the same map's canonical
 DREAM trie geometry. Integer digits beyond the selected leaf are ignored;
 negative small paths use OTP's unsigned immediate payload, while negative
 bignum paths raise `badarg`. The producer obtains each retained key's hash
-through the existing bounded semantic workspace, including maps stored in a
-flat descriptor. Row ordering shares the term owner's nibble route policy and
-exact collision comparison. One source-free row moves per charged sorting
-step, and the path scan examines one scalar coordinate per step. Terms stay
+through the existing synchronous retained-root exact-hash reader, including
+nested Hybrid maps. Row ordering shares the term owner's nibble route policy
+and uses retained-root total order only after a complete hash tie. These
+readers borrow the current owner for one call, retain no semantic traversal
+state, and preserve typed local scratch allocation refusal. Comparisons and
+source-free row swaps consume private slice work without public sorting
+reductions; snapshot and emission charges stay separate. The path scan
+examines one scalar coordinate per step. Terms stay
 in their existing slab seats throughout hashing, ordering, path selection,
 and final construction. DREAM's internal routing hashes and default map
 iteration order are VM-local; this does not promise OTP's private hash bits

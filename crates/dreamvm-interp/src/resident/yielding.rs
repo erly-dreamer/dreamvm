@@ -2675,7 +2675,12 @@ impl ProcessImpl {
                 }
             })
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .map_err(|error| match error {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                    dreamvm_error::YieldingResumeFailure::Allocation
+                }
+                _ => dreamvm_error::YieldingResumeFailure::Projection,
+            })
     }
 
     /// Compare two retained roots under BEAM's exact total term order.
@@ -4222,7 +4227,12 @@ impl ProcessImpl {
         scope
             .with_term_ref(word, |term| term.exact_hash())
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .map_err(|error| match error {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                    dreamvm_error::YieldingResumeFailure::Allocation
+                }
+                _ => dreamvm_error::YieldingResumeFailure::Projection,
+            })
     }
 
     /// Retain one tuple element in a newly reserved slab slot.

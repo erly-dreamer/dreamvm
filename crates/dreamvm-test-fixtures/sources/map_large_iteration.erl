@@ -5,7 +5,7 @@
 %% The direct erts_internal call also pins the observable list-mode
 %% continuation shape used by maps:to_list/1.
 -module(map_large_iteration).
--export([run/0, compound_hash_iteration/0]).
+-export([run/0, compound_hash_iteration/0, iterator_nested_hybrid/0]).
 
 run() ->
     %% Larger than DREAM's one-turn snapshot bound so the same fixture also
@@ -58,8 +58,8 @@ drain_list_mode(Path, Map, Acc) ->
 
 %% The selected large unordered maps:next/1 producer collects every key hash
 %% before emitting its first association. Forty nested-compound keys force
-%% the scheduler's exact-hash producer to admit descendant roots during that
-%% collection, rather than taking the immediate-key path.
+%% the exact-hash producer to visit descendants during collection, rather
+%% than taking the immediate-key path.
 compound_hash_iteration() ->
     Pairs = [{{compound_key, I, [I, {nested, I}]}, {value, I}}
              || I <- lists:seq(1, 40)],
@@ -69,3 +69,27 @@ compound_hash_iteration() ->
                || {Key = {compound_key, I, [I, {nested, I}]},
                    Value = {value, I}} <- Rows],
     lists:keysort(1, Indexed).
+
+%% Nested Hybrid keys exercise retained-root hashing and exact ordered lookup.
+%% This checks complete outputs, not a particular private hash collision.
+iterator_nested_hybrid() ->
+    Pairs = [{{I, maps:from_list([{J, {nested, I, J}} || J <- lists:seq(1, 40)])},
+              {value, I}} || I <- lists:seq(1, 96)],
+    Expected = lists:sort(Pairs),
+    Map = maps:from_list(Pairs),
+    Expected = lists:sort(walk(maps:iterator(Map), [])),
+    Expected = maps:to_list(maps:iterator(Map, ordered)),
+    Expected = lists:sort(maps:to_list(Map)),
+    [Path, Map | Acc] = erts_internal:map_next(0, Map, []),
+    Expected = lists:sort(drain_list_mode(Path, Map, Acc)),
+    Keys = [K || {K, _} <- Expected],
+    Keys = lists:sort(maps:keys(Map)),
+    Values = [V || {_, V} <- Expected],
+    Values = lists:sort(maps:values(Map)),
+    Old = maps:iterator(Map),
+    [{First, Original} | _] = Expected,
+    Updated = maps:put(First, changed, Map),
+    Original = maps:get(First, Map),
+    changed = maps:get(First, Updated),
+    Expected = lists:sort(walk(Old, [])),
+    true.

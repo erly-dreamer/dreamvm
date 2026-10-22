@@ -2,11 +2,10 @@
 
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
-    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
-    YieldingMapSnapshotBatchStep, YieldingMapSnapshotDirection, YieldingMapSnapshotId,
-    YieldingMapSnapshotOrder, YieldingMapSnapshotRole, YieldingResumeContext,
-    YieldingResumeFailure, YieldingRootId, YieldingRootSeed, YieldingSemanticPurpose,
-    YieldingSemanticResult, YieldingSemanticStep,
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingEquality,
+    YieldingListCell, YieldingMapSnapshotBatchStep, YieldingMapSnapshotDirection,
+    YieldingMapSnapshotId, YieldingMapSnapshotOrder, YieldingMapSnapshotRole,
+    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 use dreamvm_term::LexicalTermClass;
 
@@ -119,7 +118,6 @@ enum Phase {
     Collect,
     Sort,
     SiftChild,
-    SiftRoot,
     Path,
     Emit,
 }
@@ -175,38 +173,20 @@ impl Next {
         left: usize,
         right: usize,
         context: &mut YieldingResumeContext<'_>,
-        reductions: &mut u32,
-    ) -> Result<Option<core::cmp::Ordering>, YieldingResumeFailure> {
+    ) -> Result<core::cmp::Ordering, YieldingResumeFailure> {
         let left = self.rows[left];
         let right = self.rows[right];
         let order = dreamvm_term::selected_map_iteration_route_order(left.hash).cmp(
             &dreamvm_term::selected_map_iteration_route_order(right.hash),
         );
         if order != core::cmp::Ordering::Equal {
-            return Ok(Some(order));
+            return Ok(order);
         }
-        match context.advance_semantic_pair(
-            left.key,
-            right.key,
-            YieldingSemanticPurpose::TotalOrder,
-            64,
-        )? {
-            YieldingSemanticStep::Pending { reductions: work } => {
-                *reductions = reductions.saturating_add(work);
-                Ok(None)
-            }
-            YieldingSemanticStep::Ready {
-                result: YieldingSemanticResult::Ordering(order),
-                reductions: work,
-            } => {
-                *reductions = reductions.saturating_add(work);
-                if order == core::cmp::Ordering::Equal {
-                    return Err(YieldingResumeFailure::BackendInvariant);
-                }
-                Ok(Some(order))
-            }
-            _ => Err(YieldingResumeFailure::BackendInvariant),
+        let order = context.roots_total_cmp(left.key, right.key)?;
+        if order == core::cmp::Ordering::Equal {
+            return Err(YieldingResumeFailure::BackendInvariant);
         }
+        Ok(order)
     }
 
     fn clear_pair(
@@ -227,9 +207,8 @@ impl YieldingBifContinuation for Next {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        // `steps` bounds the slice; `billed` is what OTP charges the call. A
-        // single `next` is an ordinary light BIF whose body bills nothing; a
-        // listing bills one reduction a pair.
+        // `steps` bounds private work. Snapshot and emitted-association
+        // debits remain separate from hashing and ordering the retained rows.
         let mut steps: u32 = 0;
         let mut billed = 0_u32;
         let step_limit: u32 = if self.large && self.list { 4096 } else { 256 };
@@ -471,32 +450,16 @@ impl YieldingBifContinuation for Next {
                         self.key = Some(context.retain_tuple_element(self.item.unwrap(), 0)?);
                     }
                     let key = self.key.unwrap();
-                    match context.advance_semantic_pair(
-                        key,
-                        key,
-                        YieldingSemanticPurpose::ExactHash,
-                        64,
-                    )? {
-                        // The pair reserved capacity or spent its work grant;
-                        // ask again in this slice. Every pass counts a step.
-                        YieldingSemanticStep::Pending { .. } => continue,
-                        YieldingSemanticStep::Ready {
-                            result: YieldingSemanticResult::Hash(hash),
-                            reductions: work,
-                        } => {
-                            steps = steps.saturating_add(work);
-                            if self.rows.len() >= self.pair_count {
-                                return Err(YieldingResumeFailure::BackendInvariant);
-                            }
-                            self.rows.push(Row {
-                                item: self.item.take().unwrap(),
-                                key: self.key.take().unwrap(),
-                                hash,
-                            });
-                            self.hashes.push(hash);
-                        }
-                        _ => return Err(YieldingResumeFailure::BackendInvariant),
+                    let hash = context.root_hash(key)?;
+                    if self.rows.len() >= self.pair_count {
+                        return Err(YieldingResumeFailure::BackendInvariant);
                     }
+                    self.rows.push(Row {
+                        item: self.item.take().unwrap(),
+                        key: self.key.take().unwrap(),
+                        hash,
+                    });
+                    self.hashes.push(hash);
                 }
                 Phase::Sort => {
                     if self.heap_build > 0 {
@@ -520,7 +483,8 @@ impl YieldingBifContinuation for Next {
                 }
                 Phase::SiftChild => {
                     // Heap construction and extraction move only source-free
-                    // IDs. Each comparison and swap occupies a charged step.
+                    // IDs. Comparisons and swaps consume private slice work,
+                    // not public reductions for OTP's stored HAMT traversal.
                     while steps < step_limit {
                         let Some(left) = self.sift.checked_mul(2).and_then(|n| n.checked_add(1))
                         else {
@@ -534,49 +498,23 @@ impl YieldingBifContinuation for Next {
                         let right = left + 1;
                         self.child = left;
                         if right < self.heap_end {
-                            let Some(order) =
-                                self.compare_rows(left, right, context, &mut steps)?
-                            else {
-                                self.phase = Phase::SiftChild;
-                                break;
-                            };
+                            let order = self.compare_rows(left, right, context)?;
+                            steps += 1;
                             if order == core::cmp::Ordering::Less {
                                 self.child = right;
                             }
                         }
-                        let Some(order) =
-                            self.compare_rows(self.sift, self.child, context, &mut steps)?
-                        else {
-                            self.phase = Phase::SiftRoot;
-                            break;
-                        };
+                        let order = self.compare_rows(self.sift, self.child, context)?;
+                        steps += 1;
                         if order == core::cmp::Ordering::Less {
                             self.rows.swap(self.sift, self.child);
                             self.hashes.swap(self.sift, self.child);
                             self.sift = self.child;
                             steps += 1;
-                            if self.list && steps.is_multiple_of(16) {
-                                billed = billed.saturating_add(1);
-                            }
                         } else {
                             self.phase = Phase::Sort;
                             break;
                         }
-                    }
-                }
-                Phase::SiftRoot => {
-                    let Some(order) =
-                        self.compare_rows(self.sift, self.child, context, &mut steps)?
-                    else {
-                        continue;
-                    };
-                    if order == core::cmp::Ordering::Less {
-                        self.rows.swap(self.sift, self.child);
-                        self.hashes.swap(self.sift, self.child);
-                        self.sift = self.child;
-                        self.phase = Phase::SiftChild;
-                    } else {
-                        self.phase = Phase::Sort;
                     }
                 }
                 Phase::Path => match self.path_scan.as_mut().unwrap().step(&self.hashes) {
@@ -633,30 +571,14 @@ impl YieldingBifContinuation for Next {
                     if self.key.is_none() {
                         self.key = Some(context.retain_tuple_element(self.item.unwrap(), 0)?);
                     }
-                    match context.advance_semantic_pair(
+                    if context.roots_equal(
                         self.wanted.unwrap(),
                         self.key.unwrap(),
-                        YieldingSemanticPurpose::ExactEquality,
-                        64,
+                        YieldingEquality::Exact,
                     )? {
-                        // The pair reserved capacity or spent its work grant;
-                        // ask again in this slice. Every pass counts a step.
-                        YieldingSemanticStep::Pending { .. } => continue,
-                        YieldingSemanticStep::Ready {
-                            result: YieldingSemanticResult::Equality(false),
-                            reductions: work,
-                        } => {
-                            steps = steps.saturating_add(work);
-                            self.clear_pair(context)?;
-                        }
-                        YieldingSemanticStep::Ready {
-                            result: YieldingSemanticResult::Equality(true),
-                            reductions: work,
-                        } => {
-                            steps = steps.saturating_add(work);
-                            self.phase = Phase::Build;
-                        }
-                        _ => return Err(YieldingResumeFailure::BackendInvariant),
+                        self.phase = Phase::Build;
+                    } else {
+                        self.clear_pair(context)?;
                     }
                 }
                 Phase::Convert => {
