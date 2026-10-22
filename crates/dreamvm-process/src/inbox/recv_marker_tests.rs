@@ -298,6 +298,11 @@ fn required_recv_marker_leaves_later_alias_at_exact_boundary_visible() {
     });
     publish_message(&mut inbox, proof.small(30).unwrap());
     apply_next_required_marker(&mut inbox);
+    // The marker's handler return promotes its recorded prefix, before any
+    // later alias fold. Applying the marker alone changes only the cursor.
+    inbox.promote_handled_receive_prefix();
+    assert_eq!(inbox.inner_message_count(), 1);
+    assert!(!inbox.has_private_receive_candidate());
     assert_eq!(
         inbox.save_ptr(),
         1,
@@ -312,7 +317,10 @@ fn required_recv_marker_leaves_later_alias_at_exact_boundary_visible() {
         .reserve_resident_signal_fold_publication(generation, false, 1, None)
         .unwrap();
     inbox.publish_resident_signal_fold(reservation, alias_value, ResidentInboxMsgToken::Undefined);
-    assert!(!inbox.has_private_receive_candidate(), "SaveEnd does not fetch its later suffix");
+    assert!(
+        !inbox.has_private_receive_candidate(),
+        "SaveEnd does not fetch its later suffix"
+    );
     inbox.fetch_normalized_receive_prefix();
     assert_eq!(
         current_word(&inbox),
@@ -363,6 +371,11 @@ fn required_recv_marker_preserves_priority_alias_suffix_and_save_first_terminal(
         ResidentInboxMsgToken::Undefined,
     );
     apply_next_required_marker(&mut inbox);
+    // The marker's handler return promotes its recorded prefix, before any
+    // later alias fold. Applying the marker alone changes only the cursor.
+    inbox.promote_handled_receive_prefix();
+    assert_eq!(inbox.inner_message_count(), 1);
+    assert!(!inbox.has_private_receive_candidate());
     let later = core::num::NonZeroU64::new(2).unwrap();
     assert!(matches!(
         inbox.install_resident_signal_fold_placeholder(false, later),
