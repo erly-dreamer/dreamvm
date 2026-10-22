@@ -101,6 +101,21 @@ self_status(ReplyTo) ->
 %% A direct self query retains its current slot, and captures reductions
 %% before applying its item debit. Validation runs outside measured calls.
 self_query_contract() ->
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(fun() -> Parent ! {self(), self_query_contract_worker()} end,
+                          [monitor, {min_heap_size, 1000000},
+                           {min_bin_vheap_size, 1000000}]),
+    receive
+        {Pid, Result} -> Result;
+        {'DOWN', Ref, process, Pid, Reason} -> erlang:error({self_query_worker, Reason})
+    after 30000 ->
+        exit(Pid, kill),
+        erlang:error(self_query_worker_timeout)
+    end.
+
+self_query_contract_worker() ->
+    {garbage_collection, GcBefore} = erlang:process_info(self(), garbage_collection),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcBefore),
     put(self_query_key, {retained, [one, two, three]}),
     self() ! self_query_first,
     self() ! self_query_second,
@@ -121,6 +136,8 @@ self_query_contract() ->
      {{dictionary, self_query_key}, {retained, [one, two, three]}},
      {{dictionary, self_query_key}, {retained, [one, two, three]}},
      {reductions, ListSnapshot}] = Listed,
+    {garbage_collection, GcAfter} = erlang:process_info(self(), garbage_collection),
+    MinorGcs = lists:keyfind(minor_gcs, 1, GcAfter),
     false = process_flag(sensitive, true),
     [{messages, []}, {message_queue_len, 0}, {dictionary, []}] =
         erlang:process_info(self(), [messages, message_queue_len, dictionary]),

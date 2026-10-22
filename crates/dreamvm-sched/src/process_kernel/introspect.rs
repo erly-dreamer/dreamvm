@@ -534,7 +534,7 @@ pub(crate) fn complete_selected_introspect_snapshot(
     parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
     table: Option<&dreamvm_port::PortTable>,
     state: &ProcessState,
-) -> Result<(), SelectedIntrospectTargetBuildFailure> {
+) -> Result<(), dreamvm_interp::ResidentStatelessBifFailure> {
     if parsed.keys.iter().any(|key| {
         matches!(key,
         dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "priority_messages")
@@ -558,11 +558,11 @@ pub(crate) fn complete_selected_introspect_snapshot(
     };
     let ports = table
         .linked_ports_for_owner(&snapshot.pid)
-        .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
+        .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
     snapshot
         .links
         .try_reserve(ports.len())
-        .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
+        .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
     snapshot.links.extend(
         ports
             .into_iter()

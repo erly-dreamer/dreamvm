@@ -1233,9 +1233,11 @@ service constructs one detached result directly from saved process and
 execution state. Canonical self-inspection keeps the original retained call
 and builds its result from that same snapshot and plan preparation under the
 running owner, without a request/reply round trip or fresh reduction grant.
-The original producer's instruction postlude retains its existing self-signal
-drain obligation. Self queries add no generic external-signal fold, preserve an
-active receive candidate, and never consume or advance its unread message.
+Self queries add no generic external-signal fold, preserve an active receive
+candidate, and never consume or advance its unread message. The existing
+producer postlude loses a pending self-drain obligation across same-slot
+reentry while a candidate is held; that separate signal-service edge remains
+unqualified and requires an existing-owner correction.
 List requests preserve order and duplicates
 and always wrap absent registered names. The default `/1` key list omits an
 absent registered name. The owning-Term callback, interpreter self/cross

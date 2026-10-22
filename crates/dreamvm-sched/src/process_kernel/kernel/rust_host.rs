@@ -2597,7 +2597,8 @@ impl ProcessKernel {
                     let mut snapshot = process.selected_process_info_snapshot_fields_at(
                         observation, &observed_status, selected_process_info_fields(&parsed),
                     );
-                    complete_selected_introspect_snapshot(&mut snapshot, &heap_scope, &parsed, port_table, state)?;
+                    complete_selected_introspect_snapshot(&mut snapshot, &heap_scope, &parsed, port_table, state)
+                        .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
                     let dictionary = dreamvm_interp::prepare_process_dictionary_introspection(
                         process.native_process_dictionary(), &mut heap_scope, &parsed, &mut pins, snapshot.sensitive,

@@ -566,6 +566,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // code:soft_purge/1 + code:purge/1, maps:iterator/2 fun-comparator HO form).
     "apply_intercept_dispatch_test",
     // Selective-receive marker opcodes.
+    // Pinned assembly calls self process_info before consuming its receive candidate.
+    "receive_self_probe",
     "recv_marker_test",
     "init_get_argument_probe",
     "map_ops_test",

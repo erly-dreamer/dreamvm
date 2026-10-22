@@ -18,29 +18,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
-        // Self-origin signal producers retain their original instruction
-        // postlude drain. Do not turn an unrelated external signal into a
-        // query-owned fold or disturb an active selective-receive candidate.
+        // Do not turn unrelated external signals into a query-owned fold or
+        // disturb an active selective-receive candidate. The existing producer
+        // self-drain reentry edge is qualified separately.
         let parsed = task
             .interp
             .parse_direct_process_info_request(heap_scope, &call, &request)?;
         let current_slot_spent = task.interp.current_slot_reductions();
-        let prepared = self
-            .prepare_running_selected_introspect_plan(
-                process_bifs,
-                task,
-                heap_scope,
-                Some(port_table),
-                current_slot_spent,
-                &ProcessStatus::Running,
-                parsed,
-                false,
-            )
-            .map_err(|failure| match failure {
-                SelectedIntrospectTargetBuildFailure::Retry => Failure::HolderAllocation,
-                SelectedIntrospectTargetBuildFailure::Fatal => Failure::TerminalInstall,
-                SelectedIntrospectTargetBuildFailure::Contained(_) => Failure::TerminalInstall,
-            })?;
+        let prepared = self.prepare_running_selected_introspect_plan(
+            process_bifs,
+            task,
+            heap_scope,
+            Some(port_table),
+            current_slot_spent,
+            &ProcessStatus::Running,
+            parsed,
+            false,
+        )?;
         let (plan, pins, display) = prepared.ok_or(Failure::TerminalInstall)?;
         debug_assert!(display.is_none());
         let built = self.build_running_resident_stateless_term(task, heap_scope, plan, pins)?;
@@ -216,16 +210,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .interp
             .parse_selected_introspect_request(heap_scope, &items)
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
-        let prepared = self.prepare_running_selected_introspect_plan(
-            process_bifs,
-            task,
-            heap_scope,
-            port_table,
-            current_slot_spent,
-            &observed_status,
-            parsed,
-            matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay),
-        )?;
+        let prepared = self
+            .prepare_running_selected_introspect_plan(
+                process_bifs,
+                task,
+                heap_scope,
+                port_table,
+                current_slot_spent,
+                &observed_status,
+                parsed,
+                matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay),
+            )
+            .map_err(|failure| match failure {
+                dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation => {
+                    SelectedIntrospectTargetBuildFailure::Retry
+                }
+                _ => SelectedIntrospectTargetBuildFailure::Fatal,
+            })?;
         let Some((plan, pins, display_output)) = prepared else {
             let request = self.process_mut().rare_mut().pending_introspect.remove(0);
             let (reply, source) = request.select_debugger_context_unavailable();
@@ -268,7 +269,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Vec<RegionSetPinnedTerm>,
             Option<Vec<u8>>,
         )>,
-        SelectedIntrospectTargetBuildFailure,
+        dreamvm_interp::ResidentStatelessBifFailure,
     > {
         let heap_observation =
             if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(
@@ -303,10 +304,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ))
                             });
                         drop(zero);
-                        observation.map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)
+                        observation.map_err(|_| {
+                            dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation
+                        })
                     },
                 )
-                .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)??
+                .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)??
             } else {
                 selected_process_info_heap_observation(heap_scope, &parsed)
             };
@@ -345,7 +348,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(dreamvm_interp::ResidentStatelessBifFailure::DebuggerContextUnavailable) => {
                 return Ok(None);
             }
-            Err(_) => return Err(SelectedIntrospectTargetBuildFailure::Fatal),
+            Err(_) => return Err(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall),
         };
         let include_messages = !process_snapshot.sensitive
             && parsed.keys.iter().any(|key| {
@@ -357,7 +360,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let (process_pins, message_pins, seq_trace) = self
             .process_mut()
             .selected_process_info_pins(heap_scope, pins.len(), include_messages, include_seq_trace)
-            .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
+            .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
         pins.extend(process_pins);
         let registered_name = self.context.state.registered_name(&process_snapshot.pid);
         let local_node = self.context.state.local_node();
@@ -376,7 +379,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 pins.len(),
             )
         }
-        .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
+        .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
         Ok(Some((plan, pins, display_output)))
     }
 
