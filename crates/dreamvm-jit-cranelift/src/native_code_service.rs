@@ -4514,7 +4514,7 @@ mod tests {
             let counts = real_scheduler_fib_native(n, capacity, false);
             assert_eq!(
                 counts.calls, 2,
-                "both root calls enter native code: {counts:?}"
+                "two native invocations: {counts:?}"
             );
             assert_eq!(counts.exits[0], 2, "both native bodies return: {counts:?}");
             assert_eq!(counts.exits[4], 0, "no invalid refusal: {counts:?}");
