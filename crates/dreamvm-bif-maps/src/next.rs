@@ -9,7 +9,11 @@ use dreamvm_error::{
 };
 use dreamvm_term::LexicalTermClass;
 
-/// Produce the next resident iterator chain or association list.
+/// Produce one iterator batch or list-mode association batch.
+///
+/// Resume with the returned opaque path and retained map until the tail is
+/// `none` or the list is complete. Ordered batches retain the untouched key
+/// tail; keys beyond this batch are looked up only by the next invocation.
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "map_next",
@@ -101,6 +105,14 @@ impl YieldingBifSeed for Seed {
             path_scan: None,
             emit: 0,
             emit_end: 0,
+            allowance: None,
+            quota: 0,
+            remaining: 0,
+            batch_start: 0,
+            batch_end: 0,
+            next_ordinal: None,
+            admitted: 0,
+            ordered_more: false,
         }))
     }
 }
@@ -109,6 +121,7 @@ impl YieldingBifSeed for Seed {
 enum Phase {
     Validate,
     ReverseKeys,
+    OrderedTail,
     Open,
     Snapshot,
     NextKey,
@@ -119,7 +132,11 @@ enum Phase {
     Sort,
     SiftChild,
     Path,
+    Admit,
+    Encode,
+    Tail,
     Emit,
+    Finish,
 }
 #[derive(Clone, Copy)]
 struct Row {
@@ -157,6 +174,14 @@ struct Next {
     path_scan: Option<dreamvm_term::SelectedMapIterationPath>,
     emit: usize,
     emit_end: usize,
+    allowance: Option<u32>,
+    quota: usize,
+    remaining: usize,
+    batch_start: usize,
+    batch_end: usize,
+    next_ordinal: Option<usize>,
+    admitted: usize,
+    ordered_more: bool,
 }
 
 impl Next {
@@ -189,6 +214,23 @@ impl Next {
         Ok(order)
     }
 
+    fn success_reductions(&self) -> u32 {
+        let allowance = self.allowance.expect("the original invocation has a grant");
+        if self.ordered {
+            if self.ordered_more {
+                allowance
+            } else {
+                allowance.min((self.admitted as u32).saturating_mul(32))
+            }
+        } else if self.large {
+            // OTP preserves the original allowance when a collision node
+            // extends its remaining element count. Never split that node.
+            ((self.quota - self.remaining) as u32) * 4
+        } else {
+            0
+        }
+    }
+
     fn clear_pair(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
@@ -209,6 +251,9 @@ impl YieldingBifContinuation for Next {
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         // `steps` bounds private work. Snapshot and emitted-association
         // debits remain separate from hashing and ordering the retained rows.
+        if self.allowance.is_none() {
+            self.allowance = Some(context.reductions_remaining()?);
+        }
         let mut steps: u32 = 0;
         let mut billed = 0_u32;
         let step_limit: u32 = if self.large && self.list { 4096 } else { 256 };
@@ -239,6 +284,14 @@ impl YieldingBifContinuation for Next {
                         );
                     self.pair_count = pairs;
                     self.large = pairs > 32 && !self.ordered;
+                    let allowance = self.allowance.expect("the original invocation has a grant");
+                    self.quota = if self.enumeration.is_some() {
+                        pairs
+                    } else if self.ordered {
+                        (allowance / 32).max(1) as usize
+                    } else {
+                        pairs.min((allowance / 4).max(1) as usize)
+                    };
                     if !self.ordered && self.enumeration.is_none() {
                         if let Some(path) = context.small_integer(self.path)? {
                             if pairs <= 32 {
@@ -252,6 +305,9 @@ impl YieldingBifContinuation for Next {
                                 let minimum = -(1_i64 << (payload_bits - 1));
                                 if path < 0 && path < minimum {
                                     return self.badarg(context, billed);
+                                }
+                                if path == 0 {
+                                    self.quota = self.quota.min(32);
                                 }
                                 self.path_digits = [
                                     if path < 0 {
@@ -320,15 +376,18 @@ impl YieldingBifContinuation for Next {
                     };
                 }
                 Phase::ReverseKeys => {
+                    if self.admitted == self.quota {
+                        self.phase = Phase::OrderedTail;
+                        continue;
+                    }
                     if self.wanted.is_none() {
                         match context.pop_list_root(self.path)? {
                             YieldingListCell::Nil => {
-                                self.path = self.reversed;
-                                self.phase = Phase::Open;
+                                self.phase = Phase::OrderedTail;
                                 continue;
                             }
                             YieldingListCell::Cons { head } => self.wanted = Some(head),
-                            YieldingListCell::Improper => return self.badarg(context, billed),
+                            YieldingListCell::Improper => return self.badarg(context, 0),
                         }
                     }
                     let key = self.wanted.unwrap();
@@ -344,6 +403,24 @@ impl YieldingBifContinuation for Next {
                     )?;
                     context.release_root(key)?;
                     self.wanted = None;
+                    self.admitted += 1;
+                }
+                Phase::OrderedTail => {
+                    self.ordered_more = match context.etf_term_class(self.path)? {
+                        LexicalTermClass::Nil => false,
+                        LexicalTermClass::ListCell => true,
+                        _ => return self.badarg(context, 0),
+                    };
+                    if self.ordered_more {
+                        context.replace_root(self.output, &[self.path, self.map], |builder, roots| {
+                            let keys = builder.existing(roots.get(0).unwrap())?;
+                            let map = builder.existing(roots.get(1).unwrap())?;
+                            let tail = builder.cons(keys, map)?;
+                            builder.select_result(tail)
+                        })?;
+                    }
+                    self.path = self.reversed;
+                    self.phase = Phase::Open;
                 }
                 Phase::Open => {
                     let (direction, role) = if !self.large
@@ -390,7 +467,7 @@ impl YieldingBifContinuation for Next {
                             has_more: true,
                         } => {
                             steps = steps.saturating_add(associations.max(1) as u32);
-                            if self.list {
+                            if self.enumeration.is_some() {
                                 billed = billed.saturating_add(associations as u32);
                             }
                         }
@@ -399,10 +476,10 @@ impl YieldingBifContinuation for Next {
                                 context.return_root(self.entries)?;
                                 return Ok(YieldingBifStep::Complete { reductions: billed });
                             }
-                            self.phase = if self.large {
-                                Phase::Collect
-                            } else if self.ordered {
+                            self.phase = if self.ordered {
                                 Phase::NextKey
+                            } else if self.large {
+                                Phase::Collect
                             } else {
                                 Phase::Convert
                             };
@@ -411,17 +488,17 @@ impl YieldingBifContinuation for Next {
                             associations,
                             has_more: false,
                         } => {
-                            if self.list {
+                            if self.enumeration.is_some() {
                                 billed = billed.saturating_add(associations as u32);
                             }
                             if self.list && !self.large {
                                 context.return_root(self.entries)?;
                                 return Ok(YieldingBifStep::Complete { reductions: billed });
                             }
-                            self.phase = if self.large {
-                                Phase::Collect
-                            } else if self.ordered {
+                            self.phase = if self.ordered {
                                 Phase::NextKey
+                            } else if self.large {
+                                Phase::Collect
                             } else {
                                 Phase::Convert
                             };
@@ -523,15 +600,78 @@ impl YieldingBifContinuation for Next {
                         return self.badarg(context, billed);
                     }
                     dreamvm_term::SelectedMapIterationPathStep::Ready { ordinal } => {
-                        self.emit = if self.list {
-                            ordinal
+                        let count = self.quota.min(if self.list {
+                            ordinal + 1
                         } else {
-                            self.rows.len() - 1
+                            self.rows.len() - ordinal
+                        });
+                        self.remaining = self.quota - count;
+                        (self.batch_start, self.batch_end) = if self.list {
+                            (ordinal + 1 - count, ordinal + 1)
+                        } else {
+                            (ordinal, ordinal + count)
                         };
-                        self.emit_end = if self.list { 0 } else { ordinal };
-                        self.phase = Phase::Emit;
+                        self.phase = Phase::Admit;
                     }
                 },
+                Phase::Admit => {
+                    // The nominal cut may not split one full-hash collision
+                    // node. Each extension is one source-free physical step.
+                    if self.list && self.batch_start > 0
+                        && self.hashes[self.batch_start] == self.hashes[self.batch_start - 1]
+                    {
+                        self.batch_start -= 1;
+                        continue;
+                    }
+                    if !self.list && self.batch_end < self.rows.len()
+                        && self.hashes[self.batch_end - 1] == self.hashes[self.batch_end]
+                    {
+                        self.batch_end += 1;
+                        continue;
+                    }
+                    self.next_ordinal = if self.list {
+                        self.batch_start.checked_sub(1)
+                    } else {
+                        (self.batch_end < self.rows.len()).then_some(self.batch_end)
+                    };
+                    if let Some(next) = self.next_ordinal {
+                        self.path_scan = Some(dreamvm_term::SelectedMapIterationPath::for_ordinal(
+                            next, self.list, self.rows.len(),
+                        ));
+                        self.phase = Phase::Encode;
+                    } else {
+                        self.phase = Phase::Tail;
+                    }
+                }
+                Phase::Encode => match self.path_scan.as_mut().unwrap().step(&self.hashes) {
+                    dreamvm_term::SelectedMapIterationPathStep::Pending => {}
+                    dreamvm_term::SelectedMapIterationPathStep::Ready { .. } => {
+                        self.path_digits = self.path_scan.as_ref().unwrap().encoded_path()
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        self.phase = Phase::Tail;
+                    }
+                    dreamvm_term::SelectedMapIterationPathStep::Badarg => {
+                        return Err(YieldingResumeFailure::BackendInvariant);
+                    }
+                },
+                Phase::Tail => {
+                    if !self.list && self.next_ordinal.is_some() {
+                        let digits = self.path_digits;
+                        context.replace_root(self.output, &[self.map], |builder, roots| {
+                            let map = builder.existing(roots.get(0).unwrap())?;
+                            let path = if digits[1] == 0 {
+                                builder.unsigned_integer(digits[0])?
+                            } else {
+                                builder.integer_from_magnitude(false, &digits)?
+                            };
+                            let tail = builder.cons(path, map)?;
+                            builder.select_result(tail)
+                        })?;
+                    }
+                    self.emit = self.batch_end - 1;
+                    self.emit_end = self.batch_start;
+                    self.phase = Phase::Emit;
+                }
                 Phase::Emit => {
                     let row = self.rows[self.emit];
                     if self.item.is_none() {
@@ -546,8 +686,8 @@ impl YieldingBifContinuation for Next {
                     if self.wanted.is_none() {
                         match context.pop_list_root(self.path)? {
                             YieldingListCell::Nil => {
-                                context.return_root(self.output)?;
-                                return Ok(YieldingBifStep::Complete { reductions: billed });
+                                self.phase = Phase::Finish;
+                                continue;
                             }
                             YieldingListCell::Cons { head } => self.wanted = Some(head),
                             YieldingListCell::Improper => return self.badarg(context, billed),
@@ -585,8 +725,8 @@ impl YieldingBifContinuation for Next {
                     if self.item.is_none() {
                         match context.pop_list_root(self.entries)? {
                             YieldingListCell::Nil => {
-                                context.return_root(self.output)?;
-                                return Ok(YieldingBifStep::Complete { reductions: billed });
+                                self.phase = Phase::Finish;
+                                continue;
                             }
                             YieldingListCell::Cons { head } => self.item = Some(head),
                             YieldingListCell::Improper => {
@@ -634,12 +774,12 @@ impl YieldingBifContinuation for Next {
                     )?;
                     self.clear_pair(context)?;
                     if self.large {
-                        if self.list {
+                        if self.enumeration.is_some() {
                             billed = billed.saturating_add(1);
                         }
                         if self.emit == self.emit_end {
-                            context.return_root(self.output)?;
-                            return Ok(YieldingBifStep::Complete { reductions: billed });
+                            self.phase = Phase::Finish;
+                            continue;
                         }
                         self.emit -= 1;
                         self.phase = Phase::Emit;
@@ -656,6 +796,30 @@ impl YieldingBifContinuation for Next {
                     } else {
                         Phase::Convert
                     };
+                }
+                Phase::Finish => {
+                    if self.large && self.list && self.next_ordinal.is_some() {
+                        let digits = self.path_digits;
+                        context.replace_root(self.output, &[self.map, self.output], |builder, roots| {
+                            let map = builder.existing(roots.get(0).unwrap())?;
+                            let output = builder.existing(roots.get(1).unwrap())?;
+                            let path = if digits[1] == 0 {
+                                builder.unsigned_integer(digits[0])?
+                            } else {
+                                builder.integer_from_magnitude(false, &digits)?
+                            };
+                            let tail = builder.cons(map, output)?;
+                            let result = builder.cons(path, tail)?;
+                            builder.select_result(result)
+                        })?;
+                    }
+                    context.return_root(self.output)?;
+                    let reductions = if self.enumeration.is_some() {
+                        billed
+                    } else {
+                        self.success_reductions()
+                    };
+                    return Ok(YieldingBifStep::Complete { reductions });
                 }
             }
         }

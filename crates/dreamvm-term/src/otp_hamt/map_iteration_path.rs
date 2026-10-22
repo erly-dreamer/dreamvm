@@ -3,6 +3,7 @@
 pub struct SelectedMapIterationPath {
     path: [u64; 2],
     reverse: bool,
+    target: Option<usize>,
     depth: usize,
     begin: usize,
     end: usize,
@@ -37,6 +38,7 @@ impl SelectedMapIterationPath {
         Self {
             path,
             reverse,
+            target: None,
             depth: 0,
             begin: 0,
             end: len,
@@ -47,6 +49,28 @@ impl SelectedMapIterationPath {
             selected_end: 0,
             ready: None,
         }
+    }
+
+    /// Encode one association coordinate with the same bounded trie walk.
+    ///
+    /// The target must be the first member of a full-hash collision group in
+    /// the selected direction, because iterator batches never split that node.
+    /// Hashes retain the same canonical order and length across every step.
+    ///
+    /// # Panics
+    /// Panics if `ordinal` is outside the supplied schedule length.
+    #[must_use]
+    pub fn for_ordinal(ordinal: usize, reverse: bool, len: usize) -> Self {
+        assert!(ordinal < len, "an encoded map path selects an association");
+        let mut path = Self::new([0; 2], reverse, len);
+        path.target = Some(ordinal);
+        path
+    }
+
+    /// Return the packed coordinate after an inverse walk becomes ready.
+    #[must_use]
+    pub fn encoded_path(&self) -> Option<[u64; 2]> {
+        self.target.and(self.ready).map(|_| self.path)
     }
 
     fn path_nibble(&self, depth: usize) -> usize {
@@ -77,7 +101,15 @@ impl SelectedMapIterationPath {
                 return SelectedMapIterationPathStep::Pending;
             }
             let count = self.bitmap.count_ones() as usize;
-            let requested = self.path_nibble(self.depth);
+            let requested = if let Some(target) = self.target {
+                let nibble = ((hashes[target] >> (self.depth * 4)) & 15) as u32;
+                let rank = (self.bitmap & ((1_u16 << nibble) - 1)).count_ones() as usize;
+                let rank = if self.reverse { count - 1 - rank } else { rank };
+                self.path[self.depth / 16] |= (rank as u64) << ((self.depth % 16) * 4);
+                rank
+            } else {
+                self.path_nibble(self.depth)
+            };
             if requested >= count {
                 return SelectedMapIterationPathStep::Badarg;
             }
@@ -115,7 +147,16 @@ impl SelectedMapIterationPath {
         if hashes[begin] == hashes[end - 1] {
             // A full-hash collision is one child in the existing trie. The
             // following packed nibble selects within its exact key order.
-            let requested = self.path_nibble(self.depth + 1);
+            let requested = if let Some(target) = self.target {
+                assert_eq!(
+                    target,
+                    if self.reverse { end - 1 } else { begin },
+                    "an encoded iterator path never splits a collision node"
+                );
+                0
+            } else {
+                self.path_nibble(self.depth + 1)
+            };
             if requested >= end - begin {
                 return SelectedMapIterationPathStep::Badarg;
             }
@@ -140,5 +181,66 @@ impl SelectedMapIterationPath {
         self.selected_begin = None;
         self.selected_end = begin;
         SelectedMapIterationPathStep::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finish(path: &mut SelectedMapIterationPath, hashes: &[u64]) -> usize {
+        for _ in 0..(hashes.len() + 1) * 64 {
+            match path.step(hashes) {
+                SelectedMapIterationPathStep::Pending => {}
+                SelectedMapIterationPathStep::Ready { ordinal } => return ordinal,
+                SelectedMapIterationPathStep::Badarg => panic!("a canonical encoded path is valid"),
+            }
+        }
+        panic!("a bounded scalar path must finish");
+    }
+
+    #[test]
+    fn selected_map_iteration_paths_round_trip_sparse_and_deep_coordinates() {
+        for mut hashes in [
+            vec![1, 4, 15, 0x14, 0x24, 0x114],
+            vec![0, 1 << 60, 2 << 60],
+        ] {
+            hashes.sort_by_key(|hash| crate::selected_map_iteration_route_order(*hash));
+            for reverse in [false, true] {
+                for ordinal in 0..hashes.len() {
+                    let mut encoded = SelectedMapIterationPath::for_ordinal(ordinal, reverse, hashes.len());
+                    assert_eq!(finish(&mut encoded, &hashes), ordinal);
+                    let digits = encoded.encoded_path().unwrap();
+                    let mut decoded = SelectedMapIterationPath::new(digits, reverse, hashes.len());
+                    assert_eq!(finish(&mut decoded, &hashes), ordinal);
+                    // Digits beyond the selected leaf remain ignored.
+                    let mut extended = SelectedMapIterationPath::new([digits[0], u64::MAX], reverse, hashes.len());
+                    assert_eq!(finish(&mut extended, &hashes), ordinal);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_map_iteration_paths_keep_collision_node_boundaries() {
+        // This is scalar geometry qualification, not a real-key hash collision
+        // fixture or a claim about the public hash function's collision rate.
+        let mut hashes = vec![0x41; 24];
+        hashes.push(2);
+        hashes.sort_by_key(|hash| crate::selected_map_iteration_route_order(*hash));
+        for reverse in [false, true] {
+            for ordinal in 0..hashes.len() {
+                let boundary = if reverse {
+                    ordinal + 1 == hashes.len() || hashes[ordinal] != hashes[ordinal + 1]
+                } else {
+                    ordinal == 0 || hashes[ordinal] != hashes[ordinal - 1]
+                };
+                if !boundary { continue; }
+                let mut encoded = SelectedMapIterationPath::for_ordinal(ordinal, reverse, hashes.len());
+                assert_eq!(finish(&mut encoded, &hashes), ordinal);
+                let mut decoded = SelectedMapIterationPath::new(encoded.encoded_path().unwrap(), reverse, hashes.len());
+                assert_eq!(finish(&mut decoded, &hashes), ordinal);
+            }
+        }
     }
 }

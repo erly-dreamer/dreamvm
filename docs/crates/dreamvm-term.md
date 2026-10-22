@@ -2218,6 +2218,12 @@ borrowed semantic hashing kernel as map iteration, then the same container
 geometry helper. No observed value graph is copied or rooted separately, and
 no alternative key hash or shadow map is introduced.
 
+The selected map-iteration path reader also encodes the next association
+boundary by the same bounded scalar bitmap/rank walk. It retains only the
+qualified hash schedule coordinates and packed low/high integer limbs.
+Inverse paths select full-hash collision-node boundaries, so a continuation
+does not require a wider collision-member ordinal or a second map owner.
+
 `otp_internal_hash.rs` implements the ERTS 29.0.5 internal hash stream for
 qualified scalar and compound sources. Immediates (small integers, atoms,
 nil, local pids and ports) take the `ihash_mix64(tagged)` fast path. Other

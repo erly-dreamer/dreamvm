@@ -86,10 +86,24 @@ root inventory, and list construction belong to `dreamvm-term`,
 inspect raw heap words or reproduce their algorithms.
 
 The selected `erts_internal:map_next/3` producer serves the loaded OTP
-`maps:iterator` and `maps:next` functions. A zero path builds the complete
-`{Key, Value, Next}` chain in bounded resident slices. Ordered iterators retain
-their key list and use the existing synchronous retained-root exact
-equality reader to find each association. An improper key list or a missing key raises `badarg`. List mode
+`maps:iterator` and `maps:next` functions. Each invocation captures its original
+reduction grant once and builds one logical batch across private resident
+slices. A large unordered zero path admits at most the first 32 associations;
+subsequent paths use the original grant at four reductions per allowance
+unit. A complete full-hash collision node may extend that allowance without
+changing its original invoice. The canonical trie owner encodes the next
+packed path in the same bounded scalar walk used to decode input paths.
+Iterator tails retain `[Path | Map]`; list-mode continuation headers retain
+`[Path, Map | Accumulator]`.
+
+Ordered iterators admit only the current grant's prefix at 32 reductions per
+key, retain the untouched original key-list tail, and use the synchronous
+retained-root exact equality reader to find each admitted association.
+Missing keys beyond that prefix remain unexamined until a later invocation.
+An improper admitted tail or a missing admitted key raises `badarg` without
+publishing a partial result or charging successful traversal work. A partial
+ordered result consumes the original logical grant; a final result clamps
+its admitted-key debit to that grant. List mode
 prepends the associations to the supplied list tail. All intermediate lists,
 keys, values, and output tuples stay in the existing yielding root slab;
 snapshot advancement and result construction retain their current atomic
@@ -106,7 +120,10 @@ and uses retained-root total order only after a complete hash tie. These
 readers borrow the current owner for one call, retain no semantic traversal
 state, and preserve typed local scratch allocation refusal. Comparisons and
 source-free row swaps consume private slice work without public sorting
-reductions; snapshot and emission charges stay separate. The path scan
+reductions. Successful map-next traversal invoices settle only after the
+admitted output is ready; private yields neither settle nor refill the
+logical grant. Enumeration billing has its separate keys/values authority.
+The path scan
 examines one scalar coordinate per step. Terms stay
 in their existing slab seats throughout hashing, ordering, path selection,
 and final construction. DREAM's internal routing hashes and default map
