@@ -505,7 +505,7 @@ impl YieldingBifContinuation for Next {
                             };
                         }
                         YieldingMapSnapshotBatchStep::Advanced {
-                            associations,
+                            associations: _,
                             has_more: false,
                         } => {
                             if self.list && !self.large {

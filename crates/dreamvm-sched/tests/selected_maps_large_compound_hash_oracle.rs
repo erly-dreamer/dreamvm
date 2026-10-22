@@ -82,10 +82,7 @@ fn tuple(term: &Term) -> &[Term] {
 fn list(term: &Term) -> &[Term] {
     match term {
         Term::Nil => &[],
-        Term::List {
-            elements,
-            tail: None,
-        } => elements,
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
         _ => panic!("expected proper receipt list, got {term:?}"),
     }
 }
@@ -97,13 +94,13 @@ fn batch_shape(row: &[Term]) -> (usize, bool, Option<usize>) {
     let complete = matches!(tail, Term::Atom(atom) if matches!(atom.as_str(), "none" | "complete"));
     let ordered = matches!(&row[1], Term::Atom(atom) if atom.as_str() == "ordered");
     let remaining = if ordered && !complete {
-        let Term::List {
-            elements,
-            tail: Some(_),
-        } = tail
-        else {
+        let Term::List { elements, tail } = tail else {
             panic!("ordered batch retains its original key tail and map: {tail:?}")
         };
+        assert!(
+            matches!(tail.as_ref(), Term::Map(_)),
+            "ordered batch retains its map"
+        );
         assert_eq!(elements.len(), 1);
         Some(list(&elements[0]).len())
     } else {
