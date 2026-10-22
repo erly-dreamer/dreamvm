@@ -874,8 +874,12 @@ mod tests {
         ] {
             assert!(parse_vm_flags_checked(&parse(source)).is_err(), "{source}");
         }
-        let (_, unknown) = parse_vm_flags_checked(&parse("+SDcpu 1")).unwrap();
-        assert_eq!(unknown, vec!["+SDcpu"]);
+        for source in ["+SDcpu 1", "+SDcpu1"] {
+            let (flags, unknown) = parse_vm_flags_checked(&parse(source)).unwrap();
+            assert_eq!(flags.dirty_cpu_schedulers, Some(1), "{source}");
+            assert_eq!(flags.dirty_cpu_schedulers_online, None, "{source}");
+            assert!(unknown.is_empty(), "{source}");
+        }
     }
 
     #[test]

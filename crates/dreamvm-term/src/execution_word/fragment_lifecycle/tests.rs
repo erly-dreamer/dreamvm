@@ -4584,8 +4584,8 @@ fn protocol_handles_and_telemetry_are_fixed_without_a_live_registry() {
     assert_eq!(std::mem::size_of::<FragmentRegistration>(), 16);
     assert_eq!(
         std::mem::size_of::<FragmentDomainCounters>(),
-        (19 + 7) * std::mem::size_of::<AtomicU64>(),
-        "test builds retain event and heap-copy subtype evidence"
+        (20 + 7) * std::mem::size_of::<AtomicU64>(),
+        "test builds retain event, inline-association and heap-copy subtype evidence"
     );
 }
 
