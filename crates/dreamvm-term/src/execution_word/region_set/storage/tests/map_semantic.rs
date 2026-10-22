@@ -8144,3 +8144,164 @@ fn check_flat_map_head_detach(
         }
     }
 }
+
+#[test]
+fn flat_binary_probe_bounds_work_and_keeps_canonical_ordinals() {
+    let domain = Domain::new();
+    let later = atom_registry::intern_atom(&Atom::known("zz_flat_probe"));
+    let earlier = atom_registry::intern_atom(&Atom::known("aa_flat_probe"));
+    assert!(later.index() < earlier.index());
+    let mut children = Vec::new();
+    for key in 0..4096 {
+        children.push(ExecutionWord::small(key).unwrap());
+        children.push(ExecutionWord::small(key + 10_000).unwrap());
+    }
+    for key in [
+        ExecutionWord::atom(later.index()).unwrap(),
+        ExecutionWord::atom(earlier.index()).unwrap(),
+        ExecutionWord::nil(),
+    ] {
+        children.push(key);
+        children.push(ExecutionWord::small(99).unwrap());
+    }
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(ResidentDescriptorInput::FlatMap(
+                    ResidentFlatMapDescriptor::new(
+                        4099,
+                        FlatMapPhysicalOrder::CanonicalAtBuild,
+                        children.into_boxed_slice(),
+                    )
+                    .unwrap(),
+                )),
+                Some(float(1.0)),
+                Some(ResidentDescriptorInput::FlatMap(
+                    ResidentFlatMapDescriptor::new(
+                        3,
+                        FlatMapPhysicalOrder::CanonicalAtBuild,
+                        vec![
+                            ExecutionWord::small(0).unwrap(),
+                            ExecutionWord::nil(),
+                            external_word(2),
+                            ExecutionWord::nil(),
+                            ExecutionWord::nil(),
+                            ExecutionWord::nil(),
+                        ]
+                        .into_boxed_slice(),
+                    )
+                    .unwrap(),
+                )),
+            ]
+            .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 3,
+        },
+    )
+    .unwrap();
+    {
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let qualified = LiveRegionSemanticSource::qualified_descriptor(
+            &owner,
+            &source,
+            match external_word(1).decode().unwrap() {
+                DecodedExecutionWord::External(reference) => reference,
+                _ => unreachable!(),
+            },
+        )
+        .unwrap();
+        let ResidentDescriptorView::FlatMap(map) = owner
+            .project_descriptor_in_source(qualified, Some(&source))
+            .unwrap()
+        else {
+            panic!("Flat source");
+        };
+        for (ordinal, expected) in [
+            (4095, ExecutionWord::small(4095).unwrap()),
+            (4096, ExecutionWord::atom(earlier.index()).unwrap()),
+            (4097, ExecutionWord::atom(later.index()).unwrap()),
+            (4098, ExecutionWord::nil()),
+        ] {
+            assert_eq!(
+                LiveRegionSemanticSource::flat_map_field_word(map, ordinal).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            LiveRegionSemanticSource::flat_map_field_word(map, 4099 + 4095).unwrap(),
+            ExecutionWord::small(14_095).unwrap()
+        );
+        for (query, expected) in [
+            (ExecutionWord::small(4095).unwrap(), Some(4095)),
+            (ExecutionWord::nil(), Some(4098)),
+            (ExecutionWord::atom(later.index()).unwrap(), None),
+            (ExecutionWord::atom(earlier.index()).unwrap(), None),
+            (ExecutionWord::small(5000).unwrap(), None),
+        ] {
+            let mut work = 0;
+            assert_eq!(
+                find_flat_lookup_immediate_key(
+                    &owner,
+                    &source,
+                    external_word(1),
+                    query,
+                    64,
+                    &mut work
+                )
+                .unwrap(),
+                expected
+            );
+            assert!(work <= 13, "bounded binary probes: {work}");
+        }
+        for budget in [0, 1, 3] {
+            let mut work = 0;
+            assert_eq!(
+                find_flat_lookup_immediate_key(
+                    &owner,
+                    &source,
+                    external_word(1),
+                    ExecutionWord::small(4095).unwrap(),
+                    budget,
+                    &mut work
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(work, budget);
+        }
+        let mut work = 0;
+        assert_eq!(
+            find_flat_lookup_immediate_key(
+                &owner,
+                &source,
+                external_word(3),
+                ExecutionWord::small(0).unwrap(),
+                64,
+                &mut work
+            )
+            .unwrap(),
+            None,
+            "a boxed numeric midpoint retains the original exact query"
+        );
+        assert_eq!(work, 1);
+        let mut work = 0;
+        assert_eq!(
+            find_flat_lookup_immediate_key(
+                &owner,
+                &source,
+                external_word(2),
+                ExecutionWord::small(0).unwrap(),
+                64,
+                &mut work
+            )
+            .unwrap(),
+            None,
+            "a non-map descriptor cannot enter the Flat probe"
+        );
+        assert_eq!(work, 0);
+    }
+    owner.close();
+}

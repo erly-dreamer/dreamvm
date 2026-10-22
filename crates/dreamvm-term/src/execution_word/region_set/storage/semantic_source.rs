@@ -742,6 +742,24 @@ impl<'source> LiveRegionSemanticSource<'source> {
         if map.pair_count <= 1 {
             return Ok(canonical_pair);
         }
+        // Only the atom run changes ordinal between physical and canonical
+        // order. Non-atom projections need no scan or atom-name permutation.
+        let key_slot = canonical_pair
+            .checked_mul(2)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let key = map
+            .children
+            .slots
+            .get(key_slot)
+            .copied()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if !matches!(
+            key.decode()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
+            DecodedExecutionWord::Atom(_)
+        ) {
+            return Ok(canonical_pair);
+        }
         let mut atom_start = None;
         let mut atom_end = 0;
         for pair in 0..map.pair_count {

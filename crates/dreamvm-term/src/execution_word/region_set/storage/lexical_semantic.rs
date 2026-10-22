@@ -669,6 +669,74 @@ pub(super) fn reject_lexical_semantic_pair(
 // OTP's Flat-map immediate lookup compares the stored key word directly.
 // Qualify each selected resident key before taking that same-VM shortcut;
 // boxed and other scalar families keep the ordinary semantic comparison.
+// Non-atom immediate keys keep the same ordinal in physical and canonical
+// Flat order. Atoms retain the existing lexical-ordinal query path. Probe
+// only cheap scalar midpoints; refusal leaves the original query unchanged.
+pub(super) fn find_flat_lookup_immediate_key(
+    owner: &RegionSetOwner,
+    source: &LiveB5Source<'_>,
+    map_word: ExecutionWord,
+    query: ExecutionWord,
+    remaining: usize,
+    work: &mut usize,
+) -> Result<Option<usize>, PersistentMapRejection> {
+    if !matches!(
+        query.decode(),
+        Ok(DecodedExecutionWord::Small(_) | DecodedExecutionWord::Nil)
+    ) {
+        return Ok(None);
+    }
+    let Ok(DecodedExecutionWord::External(reference)) = map_word.decode() else {
+        return Ok(None);
+    };
+    let qualified = LiveRegionSemanticSource::qualified_descriptor(owner, source, reference)?;
+    if qualified.kind != DescriptorRecordKind::ResidentFlatMap {
+        return Ok(None);
+    }
+    let ResidentDescriptorView::FlatMap(map) = owner
+        .project_descriptor_in_source(qualified, Some(source))
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+    else {
+        return Ok(None);
+    };
+    if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+        return Ok(None);
+    }
+    let live = LiveRegionSemanticSource::from_open_source(owner, source, map_word)?;
+    let SemanticValue::Scalar(query_scalar) = live.word_value(query)? else {
+        return Ok(None);
+    };
+    let initial_work = *work;
+    let mut lower = 0;
+    let mut upper = map.pair_count;
+    while lower < upper {
+        if *work - initial_work == remaining {
+            return Ok(None);
+        }
+        *work += 1;
+        let middle = lower + (upper - lower) / 2;
+        let candidate = map
+            .children
+            .slots
+            .get(middle * 2)
+            .copied()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if !is_immediate_execution_word(candidate) {
+            return Ok(None);
+        }
+        let SemanticValue::Scalar(candidate_scalar) = live.word_value(candidate)? else {
+            return Ok(None);
+        };
+        match compare_scalars(&candidate_scalar, &query_scalar) {
+            Ordering::Less => lower = middle + 1,
+            Ordering::Greater => upper = middle,
+            Ordering::Equal => return Ok(Some(middle)),
+        }
+    }
+    // A miss takes the original query path too, preserving its absent receipt.
+    Ok(None)
+}
+
 pub(super) fn compare_flat_lookup_immediate_word(
     owner: &RegionSetOwner,
     source: &LiveB5Source<'_>,

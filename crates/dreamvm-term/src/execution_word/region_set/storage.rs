@@ -99,8 +99,8 @@ use detach::{
 use lexical_semantic::validate_lexical_hash_object_arity;
 use lexical_semantic::{
     compare_flat_lookup_immediate_tuple, compare_flat_lookup_immediate_word,
-    compare_flat_point_immediate_tuple_order, finish_lexical_semantic_pair,
-    map_lexical_semantic_rejection, reject_lexical_semantic_pair,
+    compare_flat_point_immediate_tuple_order, find_flat_lookup_immediate_key,
+    finish_lexical_semantic_pair, map_lexical_semantic_rejection, reject_lexical_semantic_pair,
 };
 use map_update::{
     is_immediate_execution_word, map_map_update_plan_rejection,

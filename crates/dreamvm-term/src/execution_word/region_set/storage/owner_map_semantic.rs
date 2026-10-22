@@ -3446,6 +3446,35 @@ impl RegionSetOwner {
                             work_charged,
                         }
                     })?;
+                let mut probe_work = 0;
+                let next_candidate = if let (
+                    PreparedLexicalSemanticOperandRef::Resident(map_word),
+                    PreparedLexicalSemanticOperandRef::Resident(query),
+                    Some(source),
+                ) = (left, right, open_source.as_ref())
+                {
+                    find_flat_lookup_immediate_key(
+                        self,
+                        source,
+                        map_word,
+                        query,
+                        work_budget - work_charged,
+                        &mut probe_work,
+                    )
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                map_lexical_semantic_rejection(rejection),
+                            ),
+                            work_charged: work_charged + probe_work,
+                        }
+                    })?
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                work_charged += probe_work;
                 workspace.semantic.operation = Some(PreparedLexicalSemanticOperation {
                     identity,
                     qualification: authority.retain_qualification(),
@@ -3453,7 +3482,7 @@ impl RegionSetOwner {
                 });
                 workspace.semantic.map_membership = Some(PreparedLexicalSemanticMapMembership {
                     map,
-                    next_candidate: 0,
+                    next_candidate,
                     pair_count,
                 });
                 workspace
@@ -3462,11 +3491,16 @@ impl RegionSetOwner {
                     .push(PreparedLexicalSemanticPairTask::Values {
                         left: PreparedLexicalSemanticValueLocus::Child {
                             object: map,
-                            index: 0,
+                            index: next_candidate,
                         },
                         right: PreparedLexicalSemanticValueLocus::Root,
                         relation: PreparedLexicalSemanticRelation::ExactEquality,
                     });
+                if work_charged == work_budget {
+                    return Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
+                        work_charged,
+                    });
+                }
                 continue;
             }
             // Reuse this qualified pair through charged bookkeeping and

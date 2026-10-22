@@ -1202,6 +1202,14 @@ loses nested Fragment-map qualification.
   refusal returns the typed allocation rejection before publication. Generic
   budgeted semantic engines remain for independent map and list consumers
   and for diagnostics, including malformed-cycle rejection.
+- Resumable resident Flat value queries may seed their existing equality
+  cursor with a bounded binary probe of canonical-at-build physical keys.
+  Only non-atom immediate queries and immediate midpoints qualify. Each probe
+  spends the original work budget; unsupported midpoints, exhausted budgets
+  and misses retain the original scan. Non-atom physical ordinals are already
+  canonical and project without scanning the atom run; atom queries retain
+  lexical-ordinal translation. The original
+  exact equality and matched-value receipt still validate and publish results.
 - `RegionSetTermRef::exact_map_query_bounded` decides one map query under the
   same read loan: `Present` with the owner-qualified resident value word (or
   no word when the value lives in an immutable Store base and would need
