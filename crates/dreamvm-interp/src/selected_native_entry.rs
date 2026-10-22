@@ -4628,6 +4628,10 @@ impl NativeLocalCallLoan<'_, '_> {
     /// The generated entered receipt is consumed outside this lexical loan.
     #[cfg(feature = "integer-machine-child-jit")]
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "keep the exact caller and child packets, stopped state and source proof explicit"
+    )]
     pub fn freeze_entered_native_machine_caller(
         &mut self,
         site: &NativeMachineChildSite,
