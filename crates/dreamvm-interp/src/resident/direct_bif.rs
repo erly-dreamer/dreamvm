@@ -25,6 +25,31 @@ impl ResidentProcessBifCall {
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
 impl ProcessImpl {
+    /// Retain this validated canonical query in its existing completion holder
+    /// while its exact resident imports a free outer-queue prefix.
+    #[doc(hidden)]
+    pub fn defer_direct_process_info_completion(
+        &mut self,
+        call: ResidentProcessBifCall,
+        target: dreamvm_term::Pid,
+        request: dreamvm_process::SelectedIntrospectRequest,
+        item_reductions: u32,
+        force_signal: bool,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(&call)?;
+        let _ = self.publish_process_bif_completion(ResidentProcessBifCompletion {
+            call,
+            invocation: ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(Atom::known("ok")),
+                retained_pins: Vec::new(),
+            },
+            effect: Some(dreamvm_process::SelectedProcessBifEffect::ProcessInfo {
+                target, request, item_reductions, force_signal,
+            }),
+        });
+        Ok(())
+    }
+
     /// Invoke one selected process BIF directly at its lexical instruction.
     ///
     /// Arguments are borrowed from either the existing X-register prefix or

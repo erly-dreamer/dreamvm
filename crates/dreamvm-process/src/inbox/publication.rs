@@ -3920,6 +3920,14 @@ impl Inbox {
         if self.receive_generation()? != candidate.generation {
             return Err(ResidentReceiveCandidateRejection::Stale);
         }
+        if candidate.role == ResidentReceiveCandidateRole::BeamMatch
+            && candidate.index >= match candidate.lane {
+                ResidentReceiveLane::Priority => self.priority_receive_private_end,
+                ResidentReceiveLane::Ordinary => self.receive_private_end,
+            }
+        {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
         // Priority-first chooses a fresh candidate. A retained candidate keeps
         // its original lane even when later priority traffic becomes visible.
         // Advancing that lane still invalidates its previous coordinate.

@@ -9795,6 +9795,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         if self.process.hibernate_park.is_some()
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
+            fetch_inbox_for_vm_operation(ctx)?;
             drain_signals(ctx)?;
         }
 
@@ -9816,6 +9817,11 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             {
                 return Err(InterpError::ResidentSignalServiceBoundary);
             }
+        }
+
+        if self.process.pending_process_bif_completion.is_some() {
+            self.save_dispatch_module();
+            return Err(InterpError::ProcessBifSettlementReady);
         }
 
         // Resume one bounded slice of process-owned native CPU work before
@@ -21217,7 +21223,9 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 dreamvm_process::ResidentInboxFetchKind::Receive,
             );
             if !fetched {
-                drain_signals(ctx)?;
+                if ctx.resident_ops.begin_exact_current_private_signal_drain() {
+                    return Err(InterpError::ResidentSignalServiceBoundary);
+                }
                 if !ctx.resident_ops.exact_current_has_private_receive_candidate() {
                     let step = ctx.resident_ops.begin_exact_current_inbox_fetch(
                         dreamvm_process::ResidentInboxFetchKind::Receive,
@@ -22873,8 +22881,11 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
             return Ok(DispatchStep::Continue);
         };
 
-        drain_signals(ctx)?;
-
+        let destination = self.process.reserve_operand_destination(*dst)
+            .map_err(|_| InterpError::ResidentReceiveService {
+                resume_ip: self.process.ip, allocation_retry: true,
+            })?;
+        fetch_inbox_for_vm_operation(ctx)?;
         let token = ctx.resident_ops.reserve_exact_current_recv_marker();
         let word = if let Some(token) = token {
             dreamvm_term::execution_word_proof()
@@ -22892,7 +22903,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 .atom_word(&undefined)
                 .expect("the exact process term context retains admitted atoms")
         };
-        self.process.write_process_word(*dst, word)?;
+        *self.process.prepared_operand_destination_slot(destination) = word;
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -23196,6 +23207,22 @@ fn drain_signals(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
         Err(InterpError::ResidentSignalServiceBoundary)
     } else {
         Ok(())
+    }
+}
+
+// Marker insertion fetches outer signals without the receive helper's debit.
+// Retain the original opcode and selected message while Service installs only
+// the captured prefix; completion acknowledges the same resident receipt.
+#[allow(clippy::result_large_err)]
+fn fetch_inbox_for_vm_operation(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
+    use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
+    if ctx.resident_ops.acknowledge_exact_current_inbox_fetch(ResidentInboxFetchKind::Free) {
+        return Ok(());
+    }
+    match ctx.resident_ops.begin_exact_current_inbox_fetch(ResidentInboxFetchKind::Free) {
+        ResidentInboxFetchStep::Complete { charge: false } => Ok(()),
+        ResidentInboxFetchStep::Service { charge: false } => Err(InterpError::ResidentSignalServiceBoundary),
+        _ => unreachable!("a VM-operation fetch has no receive-helper debit"),
     }
 }
 

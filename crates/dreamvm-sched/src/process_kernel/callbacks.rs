@@ -345,9 +345,9 @@ impl ResidentAccess<'_> {
         }
     }
 
-    pub(crate) fn has_self_signal_drain(&self) -> bool {
+    pub(crate) fn has_required_inbox_prefix(&self) -> bool {
         match self {
-            Self::Current(lease) => lease.has_self_signal_drain(),
+            Self::Current(lease) => lease.has_required_inbox_prefix(),
             Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
         }
     }
@@ -367,6 +367,13 @@ impl ResidentAccess<'_> {
         }
     }
 
+    fn begin_current_private_signal_drain(&mut self, key: &dreamvm_process::LocalPidKey, pending: bool) -> bool {
+        #[cfg(feature = "beam")]
+        if let Self::Current(lease) = self { return lease.begin_current_private_signal_drain(key, pending); }
+        let _ = (key, pending);
+        Self::no_leased_owner("private receive signal service")
+    }
+
     fn begin_current_inbox_fetch(
         &mut self,
         key: &dreamvm_process::LocalPidKey,
@@ -380,13 +387,21 @@ impl ResidentAccess<'_> {
         Self::no_leased_owner("an instruction inbox fetch")
     }
 
-    fn acknowledge_current_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> bool {
+    pub(crate) fn acknowledge_current_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> bool {
         #[cfg(feature = "beam")]
         if let Self::Current(lease) = self {
             return lease.acknowledge_current_inbox_fetch(kind);
         }
         let _ = kind;
         false
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn begin_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> dreamvm_process::ResidentInboxFetchStep {
+        match self {
+            Self::Current(lease) => lease.begin_inbox_fetch(kind),
+            Self::Unleased(_) => Self::no_leased_owner("an instruction inbox fetch"),
+        }
     }
 }
 
@@ -628,6 +643,7 @@ impl ResidentCallbackContext<'_, '_> {
                 arm_pending_self_gc: Self::arm_pending_self_gc,
                 arm_pending_self_system_task: Self::arm_pending_self_system_task,
                 arm_pending_self_signal_drain: Self::arm_pending_self_signal_drain,
+                begin_current_private_signal_drain: Self::begin_current_private_signal_drain,
                 begin_current_inbox_fetch: Self::begin_current_inbox_fetch,
                 acknowledge_current_inbox_fetch: Self::acknowledge_current_inbox_fetch,
 
@@ -2038,6 +2054,10 @@ impl ResidentCallbackContext<'_, '_> {
 
     fn arm_pending_self_signal_drain(&mut self) {
         self.residents.request_self_signal_drain();
+    }
+
+    fn begin_current_private_signal_drain(&mut self, key: &dreamvm_process::LocalPidKey, pending: bool) -> bool {
+        self.residents.begin_current_private_signal_drain(key, pending)
     }
 
     fn begin_current_inbox_fetch(

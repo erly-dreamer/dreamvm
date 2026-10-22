@@ -312,6 +312,8 @@ fn required_recv_marker_leaves_later_alias_at_exact_boundary_visible() {
         .reserve_resident_signal_fold_publication(generation, false, 1, None)
         .unwrap();
     inbox.publish_resident_signal_fold(reservation, alias_value, ResidentInboxMsgToken::Undefined);
+    assert!(!inbox.has_private_receive_candidate(), "SaveEnd does not fetch its later suffix");
+    inbox.fetch_normalized_receive_prefix();
     assert_eq!(
         current_word(&inbox),
         alias_value,
@@ -374,6 +376,7 @@ fn required_recv_marker_preserves_priority_alias_suffix_and_save_first_terminal(
         proof.small(30).unwrap(),
         ResidentInboxMsgToken::Undefined,
     );
+    inbox.fetch_normalized_receive_prefix();
     // The helper may rescan an unmatched priority prefix. Neither that prefix
     // nor the newly materialized suffix may disappear behind its save cursor.
     for value in [10, 30] {
@@ -405,6 +408,7 @@ fn canceled_required_recv_marker_is_cursor_inert() {
     publish_required_marker(&mut inbox, reference.clone());
     publish_message(&mut inbox, proof.small(20).unwrap());
     inbox.clear_recv_marker(Some(reference.ids().try_into().unwrap()), None);
+    inbox.fetch_normalized_receive_prefix();
     let candidate = inbox.current_beam_receive_candidate().unwrap().unwrap();
     inbox
         .advance_resident_receive_candidate(&candidate)

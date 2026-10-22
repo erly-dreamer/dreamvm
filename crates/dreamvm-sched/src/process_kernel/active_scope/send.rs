@@ -3274,7 +3274,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> RunningResidentSendSettlement {
         // A self-directed port exit must reach the ordinary signal fold before
         // another opcode, even when staging owns no pending action.
-        let self_signal_drain = self.context.residents.has_self_signal_drain();
+        let self_signal_drain = self.context.residents.has_required_inbox_prefix();
         if containment.terminal.holder_drop_panic.is_some() {
             let completion = crate::run_loop::PendingActiveBeamCompletion::new(
                 self.process().pid.clone(),

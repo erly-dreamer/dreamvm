@@ -1976,12 +1976,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(run(lease, scope))
     }
 
-    pub(crate) fn has_required_self_signal_drain(&self) -> bool {
-        self.context.residents.has_self_signal_drain()
+    pub(crate) fn has_required_inbox_prefix(&self) -> bool {
+        self.context.residents.has_required_inbox_prefix()
     }
 
     pub(crate) fn required_inbox_prefix_ready(&self) -> bool {
         self.context.residents.required_inbox_prefix_ready()
+    }
+
+    pub(crate) fn fetch_running_inbox_for_vm_operation(&mut self) -> bool {
+        use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
+        if self.context.residents.acknowledge_current_inbox_fetch(ResidentInboxFetchKind::Free) {
+            return true;
+        }
+        match self.context.residents.begin_inbox_fetch(ResidentInboxFetchKind::Free) {
+            ResidentInboxFetchStep::Complete { charge: false } => true,
+            ResidentInboxFetchStep::Service { charge: false } => false,
+            _ => unreachable!("a VM-operation fetch has no receive-helper debit"),
+        }
     }
 
     fn drain_current_selected_staging(
@@ -1989,7 +2001,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> ActiveSelectedStagingDrain {
-        if self.context.residents.has_self_signal_drain() {
+        if self.context.residents.has_required_inbox_prefix() {
             return ActiveSelectedStagingDrain::Parked {
                 preclose_panic: None,
             };

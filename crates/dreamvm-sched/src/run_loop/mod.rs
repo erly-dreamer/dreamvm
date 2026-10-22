@@ -3789,6 +3789,11 @@ impl BeamSlotDriver<'_> {
         } else {
             task.interp.prepare_hibernate_collection(continuation);
         }
+        if !active.fetch_running_inbox_for_vm_operation() {
+            task.pending_hibernate_collection = Some(continuation);
+            active.process_mut().status = ProcessStatus::Waiting;
+            return RunResult::Waiting(pid);
+        }
         // OTP erts_hibernate tests the message count returned by
         // erts_proc_sig_fetch, not the presence of control signals. Service
         // those signals while retaining the hibernate continuation.
@@ -6894,7 +6899,7 @@ impl Scheduler {
                         && (terminal_signal_pending || !active_kernel.required_inbox_prefix_ready())
                         && (!gc_source_frozen || terminal_signal_pending)
                         && (terminal_signal_pending
-                            || active_kernel.has_required_self_signal_drain()
+                            || active_kernel.has_required_inbox_prefix()
                             || !task.interp.has_active_resident_receive_candidate())
                         && (terminal_signal_pending
                             || !task.interp.has_unadmitted_native_external_call())
@@ -6903,7 +6908,7 @@ impl Scheduler {
                         } else {
                             active_kernel.process().has_pending_signals()
                         }) || active_kernel.has_current_staged_arrival()
-                            || active_kernel.has_required_self_signal_drain())
+                            || active_kernel.has_required_inbox_prefix())
                     {
                         let process = active_kernel.process_mut();
                         process.status = ProcessStatus::Waiting;
@@ -7361,7 +7366,10 @@ impl Scheduler {
                             task.interp.reconcile_completed_native_pending_source();
                         }
                         if task.pending_hibernate_collection.is_some()
-                            && active_kernel.process().has_pending_signals()
+                            && ((active_kernel.has_required_inbox_prefix()
+                                && !active_kernel.required_inbox_prefix_ready())
+                                || (!active_kernel.has_required_inbox_prefix()
+                                    && active_kernel.process().has_pending_signals()))
                         {
                             // Retain the prepared hibernate continuation while its
                             // exact owner folds the arrival prefix, including fatal exits.
@@ -12134,7 +12142,9 @@ impl Scheduler {
                             &mut heap_scope,
                             continuation,
                         );
-                        if active_kernel.process().has_pending_signals() {
+                        if active_kernel.has_required_inbox_prefix() {
+                            selected_signal_service.replace(Some(erl_pid.clone()));
+                        } else if active_kernel.process().has_pending_signals() {
                             selected_system_task_retry.replace(Some(erl_pid.clone()));
                         }
                         parked

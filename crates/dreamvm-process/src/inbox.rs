@@ -1653,6 +1653,30 @@ impl Inbox {
                 .is_some_and(|index| index < self.receive_private_end)
     }
 
+    /// Whether the fetched ordinary prefix still contains a signal to fold.
+    #[doc(hidden)]
+    pub fn has_private_receive_signal(&self) -> bool {
+        self.signal_count != 0 && self.entries.iter().take(self.receive_private_end)
+            .skip(self.signal_floor).any(|entry| matches!(entry, InboxEntry::Signal(_)))
+    }
+
+    /// Whether the next owner-service signal belongs to the fetched prefix.
+    #[doc(hidden)]
+    pub fn next_signal_is_private(&self, encode_fenced: bool) -> bool {
+        self.entries.iter().enumerate().skip(self.signal_floor)
+            .find(|(_, entry)| matches!(entry, InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced)))
+            .is_some_and(|(index, _)| index < self.receive_private_end)
+    }
+
+    /// Actual control service fetches its incoming prefix for free. Data
+    /// construction and an implicit receive marker alone do not select it.
+    #[doc(hidden)]
+    pub fn next_signal_fetches_outer_prefix(&self, encode_fenced: bool) -> bool {
+        self.first_signal_from_floor(encode_fenced).is_some_and(|signal| !matches!(signal,
+            Signal::ImplicitReceiveMarker { .. } | Signal::DeferredMessage { .. }
+                | Signal::ResidentSignalFold { .. }))
+    }
+
     /// Scan ordinary messages without crossing an unfinished arrival placeholder.
     #[inline]
     fn first_message_index_from(&self, start: usize) -> Option<usize> {
@@ -3875,3 +3899,6 @@ mod recv_marker_tests;
 
 #[cfg(test)]
 mod self_signal_drain_tests;
+
+#[cfg(test)]
+mod receive_fetch_tests;

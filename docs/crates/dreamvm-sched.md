@@ -5586,6 +5586,20 @@ resident Process; native owners do not invent BEAM interpreter frames. Query
 source import and reply construction retain the original request on refusal,
 and publication occurs after the native owner lease is restored.
 
+BEAM receive and free VM fetches share the resident required-prefix drain
+owner with self signals. Service alone advances its fixed accepted Arrival
+count, preserving the same claim without an empty probe at zero. A completed
+opcode fetch remains Ready until the original opcode acknowledges it, so a
+later suffix cannot force another fetch during retry. Private-only receive
+signal service uses the same receipt and does not import that suffix.
+Background non-local control service fetches its captured prefix for free;
+implicit receive markers and unfinished data builders do not independently
+select that control-service fetch. Normalization-only free fetch still finishes
+its admitted data builders and receive traces before acknowledging completion.
+Certified direct kill retains terminal precedence and the original ordered
+Service through refusal, including a kill already normalized by a free fetch.
+Owner exit retires the scalar progress with its original task and sources.
+
 Both active and parked debugger consumers complete an unauthored-context
 query through its original reply fence. They remove only that oldest request
 and imported query holder; target roots, execution and suspension remain

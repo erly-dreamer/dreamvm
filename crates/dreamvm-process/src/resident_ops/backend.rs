@@ -171,6 +171,7 @@ declare_resident_semantic_callbacks! {
         fn arm_pending_self_gc() -> ();
         fn arm_pending_self_system_task() -> ();
         fn arm_pending_self_signal_drain() -> ();
+        fn begin_current_private_signal_drain(key: &LocalPidKey, pending: bool) -> bool;
         fn begin_current_inbox_fetch(key: &LocalPidKey, kind: ResidentInboxFetchKind) -> ResidentInboxFetchStep;
         fn acknowledge_current_inbox_fetch(kind: ResidentInboxFetchKind) -> bool;
 
@@ -1068,6 +1069,12 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn arm_pending_self_signal_drain(&mut self) {
         self.pending_self_signal_drain = true;
+    }
+
+    fn begin_current_private_signal_drain(&mut self, key: &LocalPidKey, pending: bool) -> bool {
+        assert!(self.get_by_local_key(key).is_some(), "private signal service names the exact resident");
+        self.pending_self_signal_drain |= pending;
+        pending
     }
 
     fn begin_current_inbox_fetch(

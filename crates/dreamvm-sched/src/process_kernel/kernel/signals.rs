@@ -1916,18 +1916,18 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn has_required_self_signal_drain(&self, pid: &DreamPid) -> bool {
+    pub(crate) fn has_required_inbox_prefix(&self, pid: &DreamPid) -> bool {
         self.residents
-            .resident_self_signal_drain(pid)
+            .resident_required_inbox_prefix(pid)
             .ok()
             .flatten()
             .is_some_and(|state| state.is_pending())
     }
 
     #[cfg(feature = "beam")]
-    fn is_draining_required_self_signals(&self, pid: &DreamPid) -> bool {
+    fn is_draining_required_inbox_signals(&self, pid: &DreamPid) -> bool {
         self.residents
-            .resident_self_signal_drain(pid)
+            .resident_required_inbox_prefix(pid)
             .ok()
             .flatten()
             .is_some_and(|state| state.needs_service() && state.folds_signals())
@@ -1935,22 +1935,26 @@ impl ProcessKernel {
 
     #[cfg(feature = "beam")]
     pub(crate) fn required_inbox_prefix_ready(&self, pid: &DreamPid) -> bool {
-        self.residents.resident_self_signal_drain(pid).ok().flatten()
+        self.residents.resident_required_inbox_prefix(pid).ok().flatten()
             .is_some_and(|state| state.is_ready())
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn required_inbox_prefix_folds_signals(&self, pid: &DreamPid) -> bool {
-        self.residents.resident_self_signal_drain(pid).ok().flatten()
-            .is_none_or(|state| state.folds_signals())
+    pub(crate) fn is_control_signal_fetch(&self, pid: &DreamPid) -> bool {
+        matches!(self.residents.resident_required_inbox_prefix(pid).ok().flatten(),
+            Some(crate::resident_store::RequiredInboxPrefix::Draining {
+                reason: crate::resident_store::RequiredInboxPrefixReason::ControlSignals, ..
+            }))
     }
 
-    /// A counted staged direct kill cannot be ignored or withdrawn. Its
-    /// original ordered terminal Service replaces the self-prefix obligation.
+    /// A counted staged or installed direct kill cannot be ignored or withdrawn.
+    /// Its original ordered terminal Service replaces the prefix obligation.
     /// Keep the task parked through intake refusal; no signal source retires.
     #[cfg(feature = "beam")]
-    pub(crate) fn cancel_required_self_signal_drain_for_kill(&mut self, pid: &DreamPid) -> bool {
-        if !self.resident_has_staged_high_priority_signal(pid) {
+    pub(crate) fn cancel_required_inbox_prefix_for_kill(&mut self, pid: &DreamPid) -> bool {
+        if !self.resident_has_staged_high_priority_signal(pid)
+            && !self.with_resident(pid, |process| process.inbox.has_pending_direct_kill()).unwrap_or(false)
+        {
             return false;
         }
         let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else {
@@ -1960,7 +1964,7 @@ impl ProcessKernel {
             .with_active_beam(|scope| {
                 let (task, _heap, _roots, mut resident) = scope.into_parts();
                 task.interp.abort_resident_receive_candidate();
-                resident.cancel_self_signal_drain_for_terminal();
+                resident.cancel_required_inbox_prefix_for_terminal();
             })
             .expect("required self-signal work belongs to the original BEAM task");
         if matches!(
@@ -1977,7 +1981,7 @@ impl ProcessKernel {
     /// Complete the original obligation only after its fixed intake and all
     /// installed signal sources settle. The retained task keeps the same seat.
     #[cfg(feature = "beam")]
-    pub(crate) fn complete_required_self_signal_drain(&mut self, pid: &DreamPid) -> bool {
+    pub(crate) fn complete_required_inbox_prefix(&mut self, pid: &DreamPid) -> bool {
         if self.resident_has_pending_relationship_trace(pid) {
             return false;
         }
@@ -1990,9 +1994,13 @@ impl ProcessKernel {
                 if resident.required_inbox_prefix_ready() {
                     return true;
                 }
-                if !resident.self_signal_drain_frontier_reached()
+                if !resident.required_inbox_prefix_frontier_reached()
                     || (resident.required_inbox_prefix_folds_signals()
-                        && resident.process().has_pending_signals())
+                        && if resident.private_signal_drain() {
+                            resident.process().inbox.has_private_receive_signal()
+                        } else {
+                            resident.process().has_pending_signals()
+                        })
                     || resident.process().has_deferred_message_builders()
                     || resident.process().has_selected_receive_trace_holder()
                 {
@@ -2003,7 +2011,7 @@ impl ProcessKernel {
                         &mut resident.process_mut().inbox,
                     )
                     .expect("required signal folds preserve the original selected receive seat");
-                resident.complete_self_signal_drain();
+                resident.complete_required_inbox_prefix();
                 true
             })
             .unwrap_or(false);
@@ -2052,7 +2060,7 @@ impl ProcessKernel {
                 task.interp.has_active_resident_receive_candidate()
             })
             .unwrap_or(false)
-            && !self.is_draining_required_self_signals(resident_pid)
+            && !self.is_draining_required_inbox_signals(resident_pid)
         {
             return SelectedSignalFoldService::Retry;
         }
@@ -2500,6 +2508,26 @@ impl ProcessKernel {
         }
     }
 
+    /// Non-local control service fetches one accepted prefix without the
+    /// receive helper's debit. A receive-local drain never admits that suffix.
+    #[cfg(feature = "beam")]
+    fn begin_control_signal_fetch(&mut self, pid: &DreamPid, encode_fenced: bool) {
+        if self.resident_execution_kind(pid) != Some(ResidentExecutionKind::Beam)
+            || self.has_required_inbox_prefix(pid)
+            || !self.with_resident(pid, |process| process.inbox.next_signal_fetches_outer_prefix(encode_fenced)).unwrap_or(false)
+            || self.with_beam_task(pid, |task| task.interp.has_active_resident_receive_candidate()).unwrap_or(false)
+        {
+            return;
+        }
+        let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else { return; };
+        let selected = lease.with_active_beam(|scope| {
+            let (_task, _heap, _roots, mut resident) = scope.into_parts();
+            resident.begin_control_signal_fetch();
+        }).is_some();
+        if selected { lease.retain_immediate_general_service(); }
+        lease.restore_origin().expect("control fetch retains the original resident");
+    }
+
     pub(crate) fn drain_native_process_signals_with_service(
         &mut self,
         resident_pid: &DreamPid,
@@ -2548,6 +2576,15 @@ impl ProcessKernel {
         let pid = pid_key;
         let mut progressed = false;
         #[cfg(feature = "beam")]
+        if self.has_required_inbox_prefix(pid)
+            && self.with_resident(pid, |process| process.inbox.has_pending_direct_kill()).unwrap_or(false)
+        {
+            // A captured Free fetch can normalize kill before its opcode
+            // acknowledges completion. Its certified terminal still vetoes
+            // bytecode and owns the same ordered signal sources.
+            self.cancel_required_inbox_prefix_for_kill(pid);
+        }
+        #[cfg(feature = "beam")]
         if self
             .with_resident(pid, |process| process.inbox.has_pending_direct_kill())
             .unwrap_or(false)
@@ -2577,12 +2614,23 @@ impl ProcessKernel {
         let tracer_scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
         while let Some(encode_fenced) = self.resident_encode_fenced(pid) {
             #[cfg(feature = "beam")]
+            {
+                let state = self.residents.resident_required_inbox_prefix(pid).ok().flatten();
+                let local = matches!(state, Some(crate::resident_store::RequiredInboxPrefix::Draining {
+                    reason: crate::resident_store::RequiredInboxPrefixReason::PrivateSignals, ..
+                }));
+                if local && !self.with_resident(pid, |process| process.inbox.next_signal_is_private(encode_fenced)).unwrap_or(false) {
+                    break;
+                }
+                self.begin_control_signal_fetch(pid, encode_fenced);
+            }
+            #[cfg(feature = "beam")]
             if self
                 .with_beam_task(pid, |task| {
                     task.interp.has_active_resident_receive_candidate()
                 })
                 .unwrap_or(false)
-                && !self.is_draining_required_self_signals(&resident_pid)
+                && !self.is_draining_required_inbox_signals(&resident_pid)
                 && !self
                     .with_resident(pid, |process| {
                         process.inbox.front_has_high_priority_signal(encode_fenced)
@@ -2619,6 +2667,15 @@ impl ProcessKernel {
                     }
                     break;
                 }
+            }
+
+            #[cfg(feature = "beam")]
+            if self.residents.resident_required_inbox_prefix(pid).ok().flatten()
+                .is_some_and(|state| state.is_ready() || (state.is_pending() && !state.folds_signals()))
+            {
+                // Free fetch still completes its original data builder, but
+                // fetching alone never executes a later control signal.
+                break;
             }
 
             #[cfg(feature = "beam")]

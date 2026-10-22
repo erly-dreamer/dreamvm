@@ -1770,6 +1770,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }) =>
             {
                 if target == self.process().pid {
+                    let fetched = self.context.residents.acknowledge_current_inbox_fetch(
+                        dreamvm_process::ResidentInboxFetchKind::Free,
+                    );
+                    if !fetched {
+                        let fetch = self.context.residents.begin_inbox_fetch(
+                            dreamvm_process::ResidentInboxFetchKind::Free,
+                        );
+                        if matches!(fetch, dreamvm_process::ResidentInboxFetchStep::Service { .. }) {
+                            task.interp.defer_direct_process_info_completion(
+                                call, target, request, item_reductions, force_signal,
+                            )?;
+                            return Ok(RunningSelectedProcessBifSettlement::Continue);
+                        }
+                    }
                     return self.settle_running_self_process_info(
                         task,
                         heap_scope,

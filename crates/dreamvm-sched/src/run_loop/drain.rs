@@ -1115,9 +1115,10 @@ impl Scheduler {
         if !self.kernel.settle_suspension_timer_release(pid) {
             return false;
         }
-        if self.kernel.has_required_self_signal_drain(pid) {
+        if self.kernel.has_required_inbox_prefix(pid) {
+            let control_fetch = self.kernel.is_control_signal_fetch(pid);
             if !self.kernel.required_inbox_prefix_ready(pid)
-                && self.kernel.required_inbox_prefix_folds_signals(pid)
+                || self.kernel.with_resident(pid, dreamvm_process::Process::has_deferred_message_builders).unwrap_or(false)
             {
                 let _ = self.kernel.drain_selected_signals_with_progress(
                     pid,
@@ -1131,10 +1132,14 @@ impl Scheduler {
             {
                 return true;
             }
-            if !self.kernel.complete_required_self_signal_drain(pid) {
+            if !self.kernel.complete_required_inbox_prefix(pid) {
                 return false;
             }
-            return self.wake_lexical_semantic_service(pid);
+            if !control_fetch {
+                return self.wake_lexical_semantic_service(pid);
+            }
+            // Background service keeps the ordinary wait/suspension policy;
+            // only an original opcode or self producer requires lexical wake.
         }
         if self
             .kernel
@@ -2197,7 +2202,7 @@ impl Scheduler {
                 crate::resident_store::PendingResidentServiceKind::LexicalSemantic
                     | crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
             ) && !(receive_arrival_pending
-                || self.kernel.has_required_self_signal_drain(pid)
+                || self.kernel.has_required_inbox_prefix(pid)
                 || self.kernel.resident_has_staged_high_priority_signal(pid)
                 || self.kernel.resident_has_staged_system_task_request(pid))
             {
@@ -2249,8 +2254,8 @@ impl Scheduler {
                 match self.kernel.drain_selected_resident_staging_with_intent(
                     pid,
                     Some(&mut self.io.port_table),
-                    if self.kernel.has_required_self_signal_drain(pid) {
-                        crate::process_kernel::ResidentStagedDrainIntent::SelfSignalDrain
+                    if self.kernel.has_required_inbox_prefix(pid) {
+                        crate::process_kernel::ResidentStagedDrainIntent::RequiredInboxPrefix
                     } else {
                         crate::process_kernel::ResidentStagedDrainIntent::Service
                     },
@@ -2606,6 +2611,11 @@ impl Scheduler {
                 || !self.kernel.resident_is_alive(pid)
             {
                 return ParkedFoldOutcome::Terminated;
+            }
+            if self.kernel.is_control_signal_fetch(pid)
+                && !self.kernel.complete_required_inbox_prefix(pid)
+            {
+                return ParkedFoldOutcome::Yielded;
             }
             let Some(encode_fenced) = self.kernel.resident_encode_fenced(pid) else {
                 return ParkedFoldOutcome::Yielded;

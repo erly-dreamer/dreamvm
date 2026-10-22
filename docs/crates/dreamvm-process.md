@@ -78,11 +78,23 @@ signal placeholder and roots available for retry.
 
 Successful interpreter instructions select one pending owner-local action
 through the original resident backend. Selection consumes self-GC before
-system-task yield, leaving later requests pending. Required self-signal drain
-survives dispatcher entry and action selection; only its completed service
-clears the obligation. Nonpreemptible execution retains both yield requests.
+system-task yield, leaving later requests pending. One resident required-prefix
+owner handles self signals, receive fetch and free VM fetches. It survives
+Dispatcher entry and action selection, captures a fixed accepted Arrival count,
+and excludes later arrivals. An instruction fetch retains its completed receipt
+until that original instruction acknowledges it. Nonpreemptible execution
+retains both yield requests.
 Ordinary and inline stateless completion use the same postlude; no shadow flag
 or queue is added.
+
+Inbox ordinary and priority private ends distinguish fetched messages from an
+eagerly normalized outer suffix. They carry only lane coordinates, not another
+source or progress owner. Insertions, removals, signal conversion and bulk flush
+preserve that partition; collection does not alter it. BEAM LoopRec inspects
+only the private prefix, while native mailbox scans retain their whole-Inbox
+contract. SaveFirst resets the cursor without fetching. The implicit SaveEnd
+marker fetches only through its recorded boundary, leaving its later reply and
+alias suffix for their actual next fetch.
 
 Owned signal batches attempt the same nonmoving inbox import as ordinary
 owned messages. A fit commits only vacant tail storage before the original

@@ -87,7 +87,7 @@ pub(crate) fn finish_selected_staged_action_lease(
     if !action_owned {
         return lease.restore_origin();
     }
-    if lease.has_self_signal_drain() {
+    if lease.has_required_inbox_prefix() {
         lease.retain_immediate_general_service();
         return lease.restore_origin();
     }

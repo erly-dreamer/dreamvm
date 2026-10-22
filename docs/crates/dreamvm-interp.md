@@ -2422,6 +2422,20 @@ advances it. Ordinary missing and stale selected holders still fail. A fresh
 holder lifecycle. This matches OTP's save-first reset even when the outer
 receive had skipped messages before the query.
 
+LoopRec charges the pinned receive helper's four reductions when it begins an
+outer-queue fetch, including an empty attempt. Already-private messages add no
+fetch debit; skipped candidates retain their ordinary LoopRecEnd charge. The
+resident required-prefix owner captures the accepted Arrival count, completes
+Service under that same claim, and retains a paid receipt across allocation,
+collection and scheduling retries at the original opcode. Local signal service
+folds only the private prefix before that opcode resumes. A new later fetch is
+a new attempt and pays again. There is no process-info reply surcharge.
+
+Compiler marker insertion and hibernate admission/wake fetch without that
+receive-helper debit. A self process-info snapshot likewise completes its free
+fetch before building its result, retaining the original query in its existing
+process-BIF completion holder if Service is required.
+
 Other selected introspection purposes retain native caller-ingress completion
 with a move-only detached result. The target fold moves their request into
 preadmitted pending state and services that request before later target code
