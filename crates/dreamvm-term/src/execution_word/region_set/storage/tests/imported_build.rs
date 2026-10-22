@@ -8502,6 +8502,10 @@ fn measure_literal_origin_owned_import() {
         "large" => (8, 256, true),
         _ => panic!("unknown literal import case"),
     };
+    let width = std::env::var("DREAMVM_LITERAL_IMPORT_WIDTH")
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(width);
+    assert!((1..=256).contains(&width));
     let owners = std::env::var("DREAMVM_LITERAL_IMPORT_OWNERS").unwrap_or_else(|_| "shared".into());
     assert!(matches!(owners.as_str(), "shared" | "independent"));
     let repetitions = std::env::var("DREAMVM_LITERAL_IMPORT_REPS")
