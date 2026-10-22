@@ -208,12 +208,13 @@ Frozen ELFs, verbose compiler messages, build logs and scratch are omitted.
 The assembler and uncertainty scripts are ephemeral evidence sources retained
 in the packet, not a new repository framework.
 
-The exact reversible reconstruction `source.patch` records its selected
-reachable candidate base, direction, result identity and hash. Applying it
-reconstructs the matched linear baseline after temporary counterfactual source
-cleanup; only the original publication and lookup functions differ, with the
-same consumer and surrounding code. No retained counterfactual branch is
-required.
+The exact reversible reconstruction `source.patch` records the frozen
+candidate base, direction, result identity and hash. Its preimage blob IDs
+also identify the selected files in production history after rebasing. Apply
+it to those matching files to recover the two linear-control functions; the
+recorded source identities describe the original timed trees. The consumer
+and surrounding code are identical between the timed peers. No retained
+counterfactual branch is required.
 
 The unconditional binary-search precursor remains rejected. The selected
 hybrid accepts the reported small-input costs for measured large-vector gains.

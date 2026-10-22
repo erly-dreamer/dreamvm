@@ -13,6 +13,15 @@ complete consumers. [ADR 0058](../decisions/0058-deliver-interop-and-performance
 records that planning change. The [plan index](../plans/README.md) routes
 specialized work; the [backlog](backlog.md) owns the wider queue.
 
+## Performance continuation
+
+The current performance arc is winding down after its in-flight iterator,
+receive-control and validation fixes. Do not open another structural slice
+before integrating that work and completing both DREAM and erly preflights.
+The [performance plan](../plans/otp-performance-gap-closure.md) retains the
+remaining program for a later session. Qualified local improvements do not
+establish original-basket recovery or release acceptance.
+
 ## Runtime delivery
 
 Current C1/C3 establishes inert words, explicit heap and Fragment ownership,

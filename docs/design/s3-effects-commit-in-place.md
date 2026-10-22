@@ -1,7 +1,7 @@
 # S3: bounded effects commit in place
 
 Status: design for [ADR 0061](../decisions/0061-commit-bounded-effects-in-place.md)
-(Proposed). Date: 2026-10-18. Builds on the
+(Accepted in part). Date: 2026-10-18. Builds on the
 [S1 design](s1-run-lease-custody-proof.md) ([ADR 0059](../decisions/0059-run-lease-custody-proof.md))
 and the [S2 design](s2-slot-scoped-storage-access.md)
 ([ADR 0060](../decisions/0060-slot-scoped-storage-access.md)).

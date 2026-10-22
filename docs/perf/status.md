@@ -43,9 +43,10 @@ is rebuilt from recorded source and its original toolchain, not the original
 August executable. Both products run on the same host and frozen inputs.
 Whole-child CPU includes startup and shutdown. The dated record retains
 hardware instructions, peak RSS, noise controls, output checks and the
-larger mutual-recursion confirmation. This refresh covers published source,
-excluding work still in flight, and does not measure the complete subsystem,
-application, startup, density or scaling basket.
+larger mutual-recursion confirmation. This refresh covers its frozen published source. Later literal-origin,
+iterator and receive-control changes are outside this frozen comparison and
+do not change these historical-relative rows. It does not measure the complete
+subsystem, application, startup, density or scaling basket.
 
 Against a separate October 20 intermediate product, ETF uses 84.65% less CPU,
 parser 61.66% less, and the long gen_server command 75.34% less. Those are

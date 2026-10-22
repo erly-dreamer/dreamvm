@@ -696,33 +696,27 @@ must identify the actual build profile and workload.
   precede it. Identify the stalled phase before changing wake custody or
   deadlines; neither the rerun nor the source audit establishes a fix.
 
-- **The pinned OTP has no classic SCTP on this host, so three differentials
-  skip.** `netinet/sctp.h` and `libsctp` are not installed, so when mise built
-  Erlang 29.0.5 from source the inet driver's configure left SCTP out.
-  `gen_sctp:open()` answers `{error, eprotonosupport}` on the pinned OTP and
-  `{ok, _}` on DREAM, and `socket:supports()` reports `sctp => false` there
-  against `true` on DREAM, because `esock_supports_0` takes that key from
-  `#if defined(HAVE_SCTP)` at configure time
-  (`erts/emulator/nifs/common/prim_socket_nif.c`, tag `OTP-29.0.5`). The kernel
-  is fine: the `sctp` module is loaded, `/proc/net/protocols` lists it, and
-  `socket:open(inet, seqpacket, sctp)` succeeds on BOTH engines, since that path
-  goes straight to `socket(2)` and never needed the header. So DREAM is a strict
-  superset here and there is nothing to fix in DREAM.
+- **Restore SCTP coverage on the validation host.** The current host lacks
+  both a usable kernel SCTP provider and SCTP support in the pinned OTP build.
+  Its running kernel selects SCTP as a module, but matching module files are
+  absent and this process cannot load modules. Raw protocol-132 sockets fail
+  with `EPROTONOSUPPORT` or `ESOCKTNOSUPPORT`. The pinned OTP reports
+  `sctp => false` and `gen_sctp:open()` returns `eprotonosupport`;
+  `netinet/sctp.h` and `libsctp` are absent too. OTP's configure-time
+  `HAVE_SCTP` guard lives in `erts/emulator/nifs/common/prim_socket_nif.c`
+  at tag `OTP-29.0.5`.
 
-  What it costs is coverage. `dream_gen_sctp_diff` now skips entirely,
-  `dream_socket_sctp_caps_diff` compares only capability coherence and the
-  protocol table, and `dream_inet_close_recv_diff` drops its four SCTP shapes
-  and keeps its five UDP ones. All three print a notice naming this entry's
-  cause and remedy, and the `gen_sctp` parity row records that its match was
-  measured on a different host.
+  Required differentials remain required. The affected tests are
+  `dream_gen_sctp_diff::dream_gen_sctp_matches_otp`,
+  `dream_socket_modern_ops_diff::dream_socket_modern_multihoming_and_native_ops_match_otp`
+  and `dream_socket_modern_ops_diff::dream_socket_modern_sctp_options_match_otp`.
+  The modern oracle cannot produce their required rows on this host. Do not
+  turn those failures into skips or weaken the capability assertions.
 
-  The fix needs root, which no agent in this container has (`sudo` fails on the
-  no-new-privileges flag), so it belongs to whoever administers the host:
-
-      pacman -S lksctp-tools
-      mise uninstall erlang@29.0.5 && mise install erlang@29.0.5
-
-  Until that lands, a `gen_sctp` regression will not be caught by anything.
+  The host administrator must provide a matching, loaded kernel module and
+  rebuild the pinned OTP with SCTP headers and libraries. Either repair alone
+  is insufficient. Earlier evidence from a host with a loaded module does not
+  describe this validation environment.
 
 - **Remaining nested-Cargo test isolation.** Nextest already serializes
   generated static-catalog probes and copied generated-project builds. Audit

@@ -1,7 +1,7 @@
 # S2: slot-scoped storage access
 
 Status: design for [ADR 0060](../decisions/0060-slot-scoped-storage-access.md)
-(Proposed). Date: 2026-10-18. Builds on the
+(Accepted). Date: 2026-10-18. Builds on the
 [S1 design](s1-run-lease-custody-proof.md) and
 [ADR 0059](../decisions/0059-run-lease-custody-proof.md).
 

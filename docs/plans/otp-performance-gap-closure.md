@@ -29,6 +29,23 @@ thread pin, typed mailboxes, the embedding API and SDK surface, capability-gated
 test doubles and virtual time, `dreamvm:spawn_native`, Rustler NIF
 compatibility, and distribution.
 
+## Continuation boundary
+
+Finish the current iterator and receive-control cut, resolve the discovered
+required-test failures, integrate the accepted source, and qualify both
+repositories before pausing implementation. A later session resumes from
+[performance status](../perf/status.md) and the retained source, rather than
+reopening rejected experiments. The October 22 historical comparison is a
+frozen product measurement; subsequent local wins do not update its rows.
+
+Broader native helper and linked-call coverage, walkable native frames,
+preserving minor collection, literal areas, remaining bounded data operations,
+boot costs, and density and scaling qualification remain unfinished. The
+[term preparation plan](term-preparation-and-ownership.md) retains leaf costs.
+Choose the next boundary from current attribution on the original workloads.
+The projections below describe the earlier design hypothesis, not measured
+completion percentages or current product costs.
+
 ## Where the gap is
 
 The [2026-10-18 structural attribution](../perf/runs/structural-attribution-2026-10-18.md)
@@ -351,9 +368,9 @@ An unmeasured row stays open.
 | Stage | ADR change |
 | --- | --- |
 | Tunables, boot | None. The build-time digest keeps ADR 0050's identity; the boot design records where the digest is computed. |
-| S1 | ADR 0059 accepted; ADR 0043 status line notes the clarification. |
+| S1 | ADR 0059 remains proposed; qualify the current claim cut against its full acceptance laws. |
 | S2 | ADR 0060 accepted; ADR 0041's `execution-word-v1` projection sentence amended; ADR 0049 notes the segment in its audited module. |
-| S3 | ADR 0061 accepted; ADR 0052 amended (placement-derived origin through recycled arenas for jemalloc, an exact slim index for generic backends); ADR 0043 and 0051 clarified. |
+| S3 | ADR 0061 is accepted in part; inline commit, single-copy delivery and workspace qualification remain open. ADR 0052 amended (placement-derived origin through recycled arenas for jemalloc, an exact slim index for generic backends); ADR 0043 and 0051 clarified. |
 | S4 | New native product ADR: amends ADR 0053 (helper table and link cells, a new ABI version), amends ADR 0050 (link cells as binding consumers), clarifies ADR 0048 (in-slot native frame records are the authority for their extent) and ADR 0051 (the deleted fast resume re-expressed through the lease). Supersedes ADR 0054 and ADR 0057 and deletes their default-off features; ADR 0055 and 0056 stay as rejected records. Updates the native statepoint design. |
 | S5 | New ADR: amends ADR 0041 (a continuation may retain raw words while its owner's movement is fenced; relations do not yield), amends ADR 0049 (literal-origin vector becomes an immutable skip range; preserving minor collection within B5, or a split old space if B5 cannot hold it). |
 | All | ADR 0058 records that this plan selects the structural program. |
