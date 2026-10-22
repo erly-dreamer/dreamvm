@@ -379,6 +379,27 @@ impl ProcessKernel {
             return ResidentStagedDrainOutcome::PendingSpawn;
         }
 
+        // An admitted introspection request keeps its original arrival cutoff
+        // through result-build or publication refusal. Its Service must finish
+        // the reply before a captured cohort installs an ordinary suffix.
+        // Terminal owner intake and the existing direct-kill precedence remain.
+        if matches!(
+            intent,
+            ResidentStagedDrainIntent::Service | ResidentStagedDrainIntent::RequiredInboxPrefix
+        ) && self
+            .with_resident(target, |process| !process.pending_introspect_is_empty())
+            .unwrap_or(false)
+            && !self.resident_has_staged_high_priority_signal(target)
+        {
+            if !self.resident_has_pending_service(target) {
+                self.nominate_pending_resident_service(target, 0, dreamvm_timer::now_ms())
+                    .expect("an admitted introspection retains its original Service");
+            }
+            return ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false,
+            };
+        }
+
         // The original Service, rather than arrival intake, owns accepted
         // signals. In particular, an alias must convert under the trace state
         // before a later TraceChange, even when RECEIVE is currently disabled.

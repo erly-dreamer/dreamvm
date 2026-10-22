@@ -440,7 +440,7 @@ fn pending_spawn_activation_failpoint(
 
 /// How an off-slot signal fold for a parked resident ended.
 ///
-/// See [`Scheduler::fold_parked_signals`].
+/// See [`Scheduler::fold_parked_signals_with_progress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParkedFoldOutcome {
     /// Every queued signal was folded and the resident is still parked. The
@@ -912,7 +912,7 @@ impl Scheduler {
                     return Some(ParkedFoldOutcome::Yielded);
                 }
             }
-            if !self.service_selected_parked_system_tasks(pid) {
+            if !self.service_selected_parked_system_tasks(pid, service_progress) {
                 return Some(ParkedFoldOutcome::Yielded);
             }
             if self.kernel.resident_has_pending_owner_exit(pid)
@@ -964,7 +964,7 @@ impl Scheduler {
         // process bytecode-runnable. Some delivery paths pre-flip a mailbox wait,
         // so restore the authoritative state before publishing the trap.
         if observable_exit {
-            self.interrupt_trap_with_exit_signal(pid);
+            self.interrupt_trap_with_exit_signal(pid, service_progress);
         } else if wake_eligible || runnable {
             // Monitor DOWN and trapping-link EXIT arrive as signals. A fiber
             // has no interpreter receive loop to fold them before its parked
@@ -1130,6 +1130,22 @@ impl Scheduler {
             {
                 return true;
             }
+            // An admitted query precedes the rest of this captured cohort.
+            // Build its reply before later fronts can change the observation.
+            if self
+                .kernel
+                .with_resident(pid, |process| !process.pending_introspect_is_empty())
+                .unwrap_or(false)
+                && (!self.service_selected_parked_system_tasks(pid, service_progress)
+                    || self
+                        .kernel
+                        .with_resident(pid, |process| !process.pending_introspect_is_empty())
+                        .unwrap_or(false))
+            {
+                // One bounded service pass can complete only the first query.
+                // Every admitted successor retains this same Service.
+                return false;
+            }
             if !self.kernel.complete_required_inbox_prefix(pid) {
                 return false;
             }
@@ -1227,7 +1243,7 @@ impl Scheduler {
                 ParkedFoldOutcome::Yielded => return false,
                 ParkedFoldOutcome::Terminated => return true,
             }
-            if !self.service_selected_parked_system_tasks(pid) {
+            if !self.service_selected_parked_system_tasks(pid, service_progress) {
                 return false;
             }
             let (complete, advanced) = self.kernel.advance_native_crash_report(pid);
@@ -1291,7 +1307,7 @@ impl Scheduler {
                 })
                 .unwrap_or(false);
         if retained_load_binary_barrier && !retained_load_system_task {
-            self.interrupt_trap_with_exit_signal(pid);
+            self.interrupt_trap_with_exit_signal(pid, service_progress);
             // The ordered reply fold can capture a ControlSignals prefix whose
             // staged suffix still belongs to this same General Service. Action
             // intake cannot advance that prefix; keep its existing retry owner.
@@ -1363,7 +1379,7 @@ impl Scheduler {
                 ParkedFoldOutcome::Yielded => return false,
                 ParkedFoldOutcome::Terminated => return true,
             }
-            if !self.service_selected_parked_system_tasks(pid) {
+            if !self.service_selected_parked_system_tasks(pid, service_progress) {
                 return false;
             }
             let wake = self
@@ -1423,7 +1439,7 @@ impl Scheduler {
                     dreamvm_process::Process::has_pending_selected_system_tasks,
                 )
                 .unwrap_or(false)
-                && !self.service_selected_parked_system_tasks(pid)
+                && !self.service_selected_parked_system_tasks(pid, service_progress)
             {
                 return false;
             }
@@ -1437,7 +1453,7 @@ impl Scheduler {
                     dreamvm_process::Process::has_pending_selected_system_tasks,
                 )
                 .unwrap_or(false)
-            && !self.service_selected_parked_system_tasks(pid)
+            && !self.service_selected_parked_system_tasks(pid, service_progress)
         {
             return false;
         }
@@ -1589,7 +1605,7 @@ impl Scheduler {
                     .with_resident(pid, |p| p.has_pending_trap_interrupt_exit())
                     .unwrap_or(false);
                 if interrupt {
-                    self.interrupt_trap_with_exit_signal(pid);
+                    self.interrupt_trap_with_exit_signal(pid, service_progress);
                     // A surviving trap fold can capture the accepted control
                     // suffix. Only this same Service can finish that prefix;
                     // ordinary Action cannot advance it while the trap waits.
@@ -1625,7 +1641,7 @@ impl Scheduler {
                         })
                         .unwrap_or(false)
                     {
-                        self.service_parked_process_liveness(pid);
+                        self.service_parked_process_liveness(pid, service_progress);
                     }
                 }
 
@@ -1638,7 +1654,7 @@ impl Scheduler {
                     .unwrap_or(false)
                 {
                     return !may_service_selected_tasks
-                        || self.service_selected_parked_system_tasks(pid);
+                        || self.service_selected_parked_system_tasks(pid, service_progress);
                 }
                 // With no interrupting exit, the I/O continuation stays parked
                 // even when General Service has converted signals to messages.
@@ -1669,7 +1685,7 @@ impl Scheduler {
                     })
                     .unwrap_or(false);
                 if has_pending_process_liveness {
-                    self.service_parked_process_liveness(pid);
+                    self.service_parked_process_liveness(pid, service_progress);
                 }
 
                 if self
@@ -1681,7 +1697,7 @@ impl Scheduler {
                     .unwrap_or(false)
                 {
                     return !may_service_selected_tasks
-                        || self.service_selected_parked_system_tasks(pid);
+                        || self.service_selected_parked_system_tasks(pid, service_progress);
                 }
             }
             // Running: already in a slot -- signal will be drained at its
@@ -1819,11 +1835,18 @@ impl Scheduler {
             self.kernel
                 .with_resident_mut(pid, |process| process.select_mailbox_await_interruption());
         }
-        match self.fold_parked_signals(pid) {
+        let mut service_progress = false;
+        match self.fold_parked_signals_with_progress(pid, &mut service_progress) {
             ParkedFoldOutcome::Terminated => {
                 return SelectedMailboxAwaitServiceOutcome::Complete;
             }
-            ParkedFoldOutcome::Yielded => return SelectedMailboxAwaitServiceOutcome::Retry,
+            ParkedFoldOutcome::Yielded => {
+                return if service_progress {
+                    SelectedMailboxAwaitServiceOutcome::Progress
+                } else {
+                    SelectedMailboxAwaitServiceOutcome::Retry
+                };
+            }
             ParkedFoldOutcome::Drained => {}
         }
         if self.kernel.resident_has_pending_owner_exit(pid) {
@@ -1836,9 +1859,13 @@ impl Scheduler {
                 dreamvm_process::Process::has_pending_selected_system_tasks,
             )
             .unwrap_or(false)
-            && !self.service_selected_parked_system_tasks(pid)
+            && !self.service_selected_parked_system_tasks(pid, &mut service_progress)
         {
-            return SelectedMailboxAwaitServiceOutcome::Retry;
+            return if service_progress {
+                SelectedMailboxAwaitServiceOutcome::Progress
+            } else {
+                SelectedMailboxAwaitServiceOutcome::Retry
+            };
         }
         if self.kernel.resident_has_pending_owner_exit(pid) {
             return SelectedMailboxAwaitServiceOutcome::Complete;
@@ -1870,7 +1897,11 @@ impl Scheduler {
                 SelectedMailboxAwaitServiceOutcome::Progress
             }
             crate::process_kernel::SelectedMailboxAwaitDrive::Retry => {
-                SelectedMailboxAwaitServiceOutcome::Retry
+                if service_progress {
+                    SelectedMailboxAwaitServiceOutcome::Progress
+                } else {
+                    SelectedMailboxAwaitServiceOutcome::Retry
+                }
             }
             crate::process_kernel::SelectedMailboxAwaitDrive::Installed => {
                 let _ = self.kernel.ensure_beam_queued(pid, false);
@@ -1893,7 +1924,11 @@ impl Scheduler {
         }
     }
 
-    fn service_selected_parked_system_tasks(&mut self, pid: &DreamPid) -> bool {
+    fn service_selected_parked_system_tasks(
+        &mut self,
+        pid: &DreamPid,
+        service_progress: &mut bool,
+    ) -> bool {
         if self
             .kernel
             .with_resident(
@@ -2115,6 +2150,7 @@ impl Scheduler {
                 Some(&self.io.port_table),
             ) {
                 Ok(true) => {
+                    *service_progress = true;
                     if resume_target && !trap_parked_requester && !in_flight_synchronous_port_call {
                         self.kernel.with_rescheduled_resident_mut(pid, |process| {
                             process.status = ProcessStatus::Waiting;
@@ -2277,7 +2313,7 @@ impl Scheduler {
                         .complete_native_persistent_literal_release(pid)
                         .unwrap_or(false)
                 } else {
-                    self.service_selected_parked_system_tasks(pid)
+                    self.service_selected_parked_system_tasks(pid, &mut service_progress)
                 }
             } else {
                 match self.kernel.drain_selected_resident_staging_with_intent(
@@ -2521,7 +2557,7 @@ impl Scheduler {
             return true;
         }
 
-        if may_service_selected_tasks && !self.service_selected_parked_system_tasks(pid) {
+        if may_service_selected_tasks && !self.service_selected_parked_system_tasks(pid, service_progress) {
             return false;
         }
         true
@@ -2537,7 +2573,11 @@ impl Scheduler {
     /// own wake, retaining the barrier for the next owner-service turn.
     // An ordinary purge may first need to fold a nonfatal prefix so its
     // following reply can enter from the original retained arrival suffix.
-    fn service_parked_process_liveness(&mut self, pid: &DreamPid) {
+    fn service_parked_process_liveness(
+        &mut self,
+        pid: &DreamPid,
+        service_progress: &mut bool,
+    ) {
         let should_serve = self
             .kernel
             .with_resident(pid, |process| {
@@ -2560,7 +2600,7 @@ impl Scheduler {
         if !should_serve {
             return;
         }
-        let _ = self.fold_parked_signals(pid);
+        let _ = self.fold_parked_signals_with_progress(pid, service_progress);
     }
 
     /// Fold every signal queued for the off-slot resident `pid` through the
@@ -2583,10 +2623,6 @@ impl Scheduler {
     /// OTP: `erl_proc_sig_queue.c::erts_proc_sig_handle_incoming` folds each
     /// signal it reaches and stops at the one that starts the exit;
     /// `erts_proc_sig_handle_exit` then drains what is left.
-    fn fold_parked_signals(&mut self, pid: &DreamPid) -> ParkedFoldOutcome {
-        self.fold_parked_signals_with_progress(pid, &mut false)
-    }
-
     fn fold_parked_signals_with_progress(
         &mut self,
         pid: &DreamPid,
@@ -2614,7 +2650,7 @@ impl Scheduler {
                     .complete_native_persistent_literal_release(pid)
                     .unwrap_or(false)
             } else {
-                self.service_selected_parked_system_tasks(pid)
+                self.service_selected_parked_system_tasks(pid, progress)
             };
             if !completed {
                 return ParkedFoldOutcome::Yielded;
@@ -2642,6 +2678,22 @@ impl Scheduler {
                 || !self.kernel.resident_is_alive(pid)
             {
                 return ParkedFoldOutcome::Terminated;
+            }
+            // The signal fold may have admitted a query before this captured
+            // prefix finishes. Its reply owns that exact request position.
+            if self.kernel.resident_execution_kind(pid)
+                == Some(crate::resident_store::ResidentExecutionKind::Beam)
+                && self
+                    .kernel
+                    .with_resident(pid, |process| !process.pending_introspect_is_empty())
+                    .unwrap_or(false)
+                && (!self.service_selected_parked_system_tasks(pid, progress)
+                    || self
+                        .kernel
+                        .with_resident(pid, |process| !process.pending_introspect_is_empty())
+                        .unwrap_or(false))
+            {
+                return ParkedFoldOutcome::Yielded;
             }
             if self.kernel.is_control_signal_fetch(pid)
                 && !self.kernel.complete_required_inbox_prefix(pid)
@@ -16170,7 +16222,7 @@ impl Scheduler {
                 .with_resident(pid, dreamvm_process::Process::has_pending_fatal_exit)
                 .unwrap_or(false)
             {
-                self.interrupt_trap_with_exit_signal(pid);
+                self.interrupt_trap_with_exit_signal(pid, &mut false);
                 return;
             }
         }
@@ -17335,7 +17387,11 @@ impl Scheduler {
     /// decides terminate-vs-message (A.15). `Term::tuple`/`Term::atom` build
     /// heap-independent `Box`-RAII terms, so the abandon result is safe to hand
     /// to the resuming process without an arena copy.
-    pub(crate) fn interrupt_trap_with_exit_signal(&mut self, pid: &DreamPid) {
+    pub(crate) fn interrupt_trap_with_exit_signal(
+        &mut self,
+        pid: &DreamPid,
+        service_progress: &mut bool,
+    ) {
         if !self.kernel.resident_is_alive(pid) {
             return;
         }
@@ -17468,7 +17524,7 @@ impl Scheduler {
             } else if surviving_purge_in_flight {
                 // A trapped exit cannot strand the FIFO reply completing this purge.
                 // Fold the accepted prefix without resuming or cancelling its trap.
-                self.service_parked_process_liveness(pid);
+                self.service_parked_process_liveness(pid, service_progress);
             }
             self.kernel
                 .with_resident_ops(|residents| residents.publish_pending_trap(pid));
@@ -17522,7 +17578,7 @@ impl Scheduler {
             // This is the same fold `Self::service_suspended_process_signals`
             // runs for a suspended resident, so a signal means the same thing
             // whether its owner is parked under `suspend` or parked on I/O.
-            match self.fold_parked_signals(pid) {
+            match self.fold_parked_signals_with_progress(pid, service_progress) {
                 ParkedFoldOutcome::Terminated => {
                     tracing::trace!(
                         target: "dreamvm_sched::trap_resume",
@@ -17557,7 +17613,7 @@ impl Scheduler {
             .with_resident(pid, |process| process.busy_port_wait.is_some())
             .unwrap_or(false)
         {
-            match self.fold_parked_signals(pid) {
+            match self.fold_parked_signals_with_progress(pid, service_progress) {
                 ParkedFoldOutcome::Terminated | ParkedFoldOutcome::Yielded => return,
                 ParkedFoldOutcome::Drained => {
                     self.kernel.publish_pending_trap(pid);
@@ -18301,7 +18357,7 @@ mod selected_apply_route_fail_close_tests {
 
         // This is the direct signal-interruption consumer, separate from the
         // completed-trap cohort drain and ordinary process dispatch.
-        scheduler.interrupt_trap_with_exit_signal(&target);
+        scheduler.interrupt_trap_with_exit_signal(&target, &mut false);
         assert_eq!(polls.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         assert_eq!(

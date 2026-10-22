@@ -2706,6 +2706,23 @@ impl ProcessKernel {
                 // Resume its original task first; direct kill stays eligible.
                 break;
             }
+            #[cfg(feature = "beam")]
+            if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Beam)
+                && self
+                    .with_resident(pid, |process| !process.pending_introspect_is_empty())
+                    .unwrap_or(false)
+                && !self.resident_has_staged_high_priority_signal(pid)
+                && !self
+                    .with_resident(pid, |process| {
+                        process.has_high_priority_signal() || process.has_pending_fatal_exit()
+                    })
+                    .unwrap_or(false)
+            {
+                // The admitted query owns the next observation. Retry its
+                // reply before consuming another resident control or payload.
+                // Existing terminal signal precedence remains eligible.
+                break;
+            }
             // A socket can be handed to a Rust host, lifecycle-only process, or
             // fiber. Those owners have no Dispatcher slot, so advance the same
             // arrival-positioned HTTP charlist builder here. One invocation

@@ -39,7 +39,7 @@
 %% scheduler and pass its pid as ReadyTo or ReplyTo; its exit value is the first
 %% message it receives.
 -module(process_info_selected_transport).
--export([target/1, marker/3, probe/3, probe_tail/2, display_tail/1, probe_trapped_exit/2, self_status/1, self_query_contract/0, self_query_receive_probe/0, populated_query_contract/0,
+-export([target/1, marker/3, marker_then_stop/3, probe/3, probe_tail/2, display_tail/1, probe_trapped_exit/2, self_status/1, self_query_contract/0, self_query_receive_probe/0, populated_query_contract/0,
          probe_with_prequeued_marker/4, killer/2,
          request_then_kill/3, kill_then_request/3, hibernated_target/1,
          hibernated_target_resume/1, suspend_then_probe/3,
@@ -68,6 +68,13 @@ target_loop() ->
 marker(ReplyTo, Target, Marker) ->
     Target ! {marker, ReplyTo, Marker},
     {marker_sent, self(), Target, Marker}.
+
+%% Keep a consumed marker from hiding an overtaken request: the same sender's
+%% stop is then still queued or the target has already exited.
+marker_then_stop(ReplyTo, Target, Marker) ->
+    Target ! {marker, ReplyTo, Marker},
+    Target ! stop,
+    {marker_then_stop_sent, self(), Target, Marker}.
 
 probe(ReplyTo, Target, Items) ->
     Result = erlang:process_info(Target, Items),

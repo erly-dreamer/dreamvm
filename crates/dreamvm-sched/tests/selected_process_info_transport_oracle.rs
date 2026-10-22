@@ -2292,7 +2292,7 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
         vec![
             EtfTerm::Pid(observer.to_erly()),
             EtfTerm::Pid(target.to_erly()),
-            atom_list(&["heap_size", "reductions"]),
+            atom_list(&["heap_size", "reductions", "message_queue_len"]),
         ],
     );
     scenario.drive_until_query_waiting(&requester);
@@ -2302,10 +2302,56 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
         Some(false)
     );
 
+    // Publish a second real query before the ordinary suffix. Retry must
+    // finish both snapshots before the marker and stop can enter observation.
+    // If bytecode consumes the marker first, stop remains queued or retires
+    // the target instead of letting it return to an indistinguishable wait.
+    let second_observer = scenario.spawn_observer();
+    let second_requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe",
+        vec![
+            EtfTerm::Pid(second_observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
+            atom_list(&["message_queue_len", "status"]),
+        ],
+    );
+    scenario.drive_until_query_waiting(&second_requester);
+
+    // Drive only the producer home until the same real sender has published
+    // both ordinary messages. The target cannot consume either during setup.
+    let marker_observer = scenario.spawn_observer();
+    let marker_sender = scenario.spawn_fixture(
+        CALLER_HOME,
+        "marker_then_stop",
+        vec![
+            EtfTerm::Pid(marker_observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
+            atom("after_refused_snapshot"),
+        ],
+    );
+    let marker_sent =
+        scenario.drive_home_until_exits(CALLER_HOME, std::slice::from_ref(&marker_sender));
+    let marker_sent = envelope_fields(
+        marker_sent.value(&marker_sender),
+        "marker_then_stop_sent",
+        4,
+    );
+    assert_eq!(marker_sent[2], Value::Pid(target.clone()));
+    assert_eq!(marker_sent[3], Value::atom("after_refused_snapshot"));
+
+    // Freeze only after the real producers have published their inputs.
+    // Refusal may advance to its recorded deadline; committed replies and the
+    // captured suffix must then finish without a timed retry hiding progress.
+    let clock = scenario.schedulers[TARGET_HOME].enable_virtual_clock();
+    clock.freeze();
     let mut original_source = None;
     let mut original_heap = None;
     let mut original_reductions = None;
     for _ in 0..2 {
+        if let Some(delay) = scenario.schedulers[TARGET_HOME].time_until_next_timer() {
+            clock.advance(delay);
+        }
         dreamvm_term::arm_shared_root_publication_fault_after(1);
         for _ in 0..DRIVE_BUDGET {
             let result = scenario.schedulers[TARGET_HOME].run_one();
@@ -2347,6 +2393,15 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
                 )
             })
             .unwrap();
+        assert_eq!(
+            scenario.schedulers[TARGET_HOME].test_with_resident(&target, |process| (
+                process.inbox.message_len(),
+                process.pending_message_len(),
+                process.has_staged_arrival(),
+            )),
+            Some((0, 2, true)),
+            "the original request cutoff retains both exact uninstalled successors"
+        );
         let heap = scenario.schedulers[TARGET_HOME]
             .test_selected_process_heap_observation(&target)
             .unwrap();
@@ -2386,11 +2441,32 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
             "no partial ordinary reply is published"
         );
     }
-    let exits = scenario.drive_until_exits(&[requester.clone(), observer.clone()]);
+    let refusal_delay = scenario.schedulers[TARGET_HOME]
+        .time_until_next_timer()
+        .expect("the genuine second promotion refusal retains its retry deadline");
+    assert!(
+        !refusal_delay.is_zero(),
+        "an uncommitted reply keeps refusal backoff even with another staged query"
+    );
+    clock.advance(refusal_delay);
+    // There is no further clock advance: successful reply publication must
+    // immediately retain Service for the next query and ordinary suffix.
+    let exits = scenario.drive_until_exits(&[
+        requester.clone(),
+        observer.clone(),
+        second_requester.clone(),
+        second_observer.clone(),
+        marker_observer.clone(),
+        target.clone(),
+    ]);
+    assert!(clock.is_frozen(), "completion never enables timed retry");
+    let marker_ack = envelope_fields(exits.value(&marker_observer), "target_marker", 3);
+    assert_eq!(marker_ack[1], Value::Pid(target.clone()));
+    assert_eq!(marker_ack[2], Value::atom("after_refused_snapshot"));
     assert_eq!(exits.value(&requester), exits.value(&observer));
     let reply = envelope_fields(exits.value(&requester), "process_info_reply", 4);
     let rows = proper_list(&reply[3]);
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(
         *process_info_row_value(rows[0], "heap_size"),
         Value::Small(original_heap.unwrap().0 as i64)
@@ -2399,10 +2475,36 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
         *process_info_row_value(rows[1], "reductions"),
         Value::Small(original_reductions.unwrap() as i64)
     );
+    assert_eq!(
+        *process_info_row_value(rows[2], "message_queue_len"),
+        Value::Small(0),
+        "successful promotion keeps the later ordinary suffix outside the cutoff"
+    );
+    assert_eq!(
+        exits.value(&second_requester),
+        exits.value(&second_observer)
+    );
+    let second_reply = envelope_fields(exits.value(&second_requester), "process_info_reply", 4);
+    assert_eq!(second_reply[1], Value::Pid(second_requester));
+    assert_eq!(second_reply[2], Value::Pid(target.clone()));
+    let second_rows = proper_list(&second_reply[3]);
+    assert_eq!(second_rows.len(), 2);
+    assert_eq!(
+        *process_info_row_value(second_rows[0], "message_queue_len"),
+        Value::Small(0),
+        "the next accepted query also precedes its ordinary successor"
+    );
+    assert_eq!(
+        *process_info_row_value(second_rows[1], "status"),
+        Value::atom("waiting")
+    );
+    assert_eq!(exits.value(&target), &Value::atom("ok"));
+    assert!(!scenario.schedulers[TARGET_HOME].test_contains_resident(&target));
     assert!(!scenario.schedulers[TARGET_HOME].test_has_resident_introspect_source(&target));
     assert_eq!(
         scenario.schedulers[TARGET_HOME]
             .test_with_resident(&target, |process| process.pending_introspect_is_empty()),
-        Some(true)
+        None,
+        "the target's exact normal terminal retires every pending request owner"
     );
 }

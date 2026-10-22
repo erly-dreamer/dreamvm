@@ -7732,7 +7732,7 @@ impl Scheduler {
             })
             .unwrap_or(false);
         if interrupt {
-            self.interrupt_trap_with_exit_signal(&pid);
+            self.interrupt_trap_with_exit_signal(&pid, &mut false);
         }
     }
 

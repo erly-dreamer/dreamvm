@@ -1422,7 +1422,15 @@ heap, or GC observations. While the boxed request remains in its Inbox slot,
 the owner reserves both the pending-work index and pending vector capacity.
 Only then does it take and infallibly commit the request. Retry preserves the
 request before the same suffix; successful service redrives that suffix after
-reply publication. A later kill therefore does not overtake a request already
+reply publication. Capturing a control cohort does not extend this request's
+cutoff: the existing Service finishes an admitted query before installing later
+ordinary fronts, including across result-build or publication refusal. Pending
+queries also stop later ordinary resident folds. A bounded pass completes one
+query; any admitted successor retains that same Service until its reply settles.
+Successful reply publication records progress on that existing Service even if
+later wake preparation refuses. Nested trap-interrupt and liveness folds forward
+that same witness. Genuine refusal preserves its original backoff.
+A later kill therefore does not overtake a request already
 ahead of it, matching OTP's process-signal order.
 
 The routed native-child ready link is the first selected identity producer.
