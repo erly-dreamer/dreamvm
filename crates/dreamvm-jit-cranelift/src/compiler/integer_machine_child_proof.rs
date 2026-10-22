@@ -161,22 +161,7 @@ fn has_guard(
             let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else {
                 return false;
             };
-            if blocks[1].block(&function.dfg.value_lists) != fallback
-                || !dom.dominates(branch, call, &function.layout)
-                || !dom.dominates(
-                    blocks[0].block(&function.dfg.value_lists),
-                    call,
-                    &function.layout,
-                )
-                || cycle_bypasses(
-                    function,
-                    call,
-                    function
-                        .layout
-                        .inst_block(branch)
-                        .expect("layout branch belongs to a block"),
-                )
-            {
+            if blocks[1].block(&function.dfg.value_lists) != fallback {
                 return false;
             }
             let ValueDef::Result(compare, _) =
@@ -196,6 +181,20 @@ fn has_guard(
                 && same(function, args[0], left)
                 && (right.is_some_and(|value| same(function, args[1], value))
                     || immediate.is_some_and(|value| constant(function, args[1]) == Some(value)))
+                && dom.dominates(branch, call, &function.layout)
+                && dom.dominates(
+                    blocks[0].block(&function.dfg.value_lists),
+                    call,
+                    &function.layout,
+                )
+                && !cycle_bypasses(
+                    function,
+                    call,
+                    function
+                        .layout
+                        .inst_block(branch)
+                        .expect("layout branch belongs to a block"),
+                )
         })
 }
 fn cycle_bypasses(function: &Function, call: Inst, guard: Block) -> bool {
