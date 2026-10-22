@@ -244,7 +244,17 @@ impl ProcessKernel {
         match phase {
             Phase::Published(outcome) => {
                 pending.phase = Phase::Published(outcome);
-                return Some(pending.retire().map(|()| true));
+                let retired = pending.retire();
+                if retired.is_ok() {
+                    // The completed native call owns its executable continuation
+                    // even after its pending holder has retired.
+                    self.with_rescheduled_resident_mut(pid, |process| {
+                        if process.status == ProcessStatus::Waiting {
+                            process.status = ProcessStatus::Runnable;
+                        }
+                    });
+                }
+                return Some(retired.map(|()| true));
             }
             Phase::Preparation(arguments) => {
                 if let Some(existing) = existing_name {
