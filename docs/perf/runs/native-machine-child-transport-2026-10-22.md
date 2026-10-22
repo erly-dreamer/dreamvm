@@ -1,6 +1,6 @@
 # Broad native machine-child transport rejected
 
-Reject uniform tagged ABI 2.1 for all integer entries as a broad default.
+Reject the measured tagged ABI 2.1 implementation as a broad default.
 The initial cross-module run improves, but Fibonacci costs substantially
 more CPU and instructions in both the initial run and independent confirmation.
 The actual linked-call mechanism remains promising; narrower placement remains
