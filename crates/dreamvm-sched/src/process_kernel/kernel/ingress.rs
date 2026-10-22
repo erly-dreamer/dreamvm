@@ -2953,11 +2953,21 @@ mod self_signal_drain_tests {
                 .kernel
                 .resident_has_staged_high_priority_signal(&pid)
         );
+        assert_eq!(
+            scheduler.kernel.with_resident_mut(&pid, |process| {
+                let owner = process.take_arrival_owner_claim().unwrap();
+                let left = owner.pending_len();
+                process.restore_arrival_owner_claim(owner);
+                left
+            }),
+            Some(2),
+            "the preceding link and accepted kill retain their original FIFO"
+        );
         let runnable = scheduler.kernel.runnable_resident_count();
 
-        // The wake/Action path uses ordinary Service intent. An installed
-        // original signal stops intake on this turn, retaining both late
-        // sources for retry rather than debiting the exhausted self prefix.
+        // The wake/Action path uses ordinary Service intent. Certified terminal
+        // intake passes the installed-signal boundary and installs the earlier
+        // late link, retaining the kill rather than debiting the self prefix.
         assert!(matches!(
             scheduler.kernel.drain_selected_resident_staging(&pid, None),
             ResidentStagedDrainOutcome::SignalBoundary { .. }
@@ -2972,6 +2982,21 @@ mod self_signal_drain_tests {
         assert_eq!(
             scheduler.kernel.with_resident_mut(&pid, |process| {
                 assert_eq!(process.status, ProcessStatus::Waiting);
+                let mut signals = process.inbox.signal_iter();
+                assert!(matches!(
+                    signals.next(),
+                    Some(dreamvm_process::Signal::UnlinkAck { from, id: 1 }) if from == &pid
+                ));
+                assert!(matches!(
+                    signals.next(),
+                    Some(dreamvm_process::Signal::Link { from, .. }) if from == &peer
+                ));
+                assert!(signals.next().is_none());
+                assert!(
+                    !process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.contains(&peer))
+                );
                 let owner = process
                     .take_arrival_owner_claim()
                     .expect("terminal retry retains the original arrival claim");
@@ -2979,7 +3004,8 @@ mod self_signal_drain_tests {
                 process.restore_arrival_owner_claim(owner);
                 left
             }),
-            Some(2)
+            Some(1),
+            "only the accepted kill remains staged behind the installed link"
         );
         assert!(
             scheduler
@@ -2988,17 +3014,8 @@ mod self_signal_drain_tests {
         );
         assert!(!scheduler.kernel.resident_has_pending_owner_exit(&pid));
 
-        // The earlier late effect settles before the accepted kill. Neither
-        // source belongs to the captured self prefix, whose count remains zero.
-        assert!(matches!(
-            scheduler.kernel.drain_selected_resident_staging(&pid, None),
-            ResidentStagedDrainOutcome::SignalBoundary { .. }
-        ));
-        assert!(
-            scheduler
-                .kernel
-                .drain_native_process_signals_without_service(&pid)
-        );
+        // The original signal and earlier late effect settle before the kill.
+        // Neither late source belongs to the exhausted captured self prefix.
         assert_eq!(
             scheduler.kernel.with_resident(&pid, |process| {
                 process
