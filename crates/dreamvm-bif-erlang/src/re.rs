@@ -348,7 +348,9 @@ impl CompiledRegex {
         // Anchoring changes the engine only when it suppresses FIRSTLINE.
         // The primitive match guard owns anchoring at the requested offset.
         let anchored = self.flags.firstline && (anchored || self.flags.anchored);
-        if !notbol && !noteol && !notempty
+        if !notbol
+            && !noteol
+            && !notempty
             && anchored == (self.flags.firstline && self.flags.anchored)
         {
             return Ok(f(Some(&self.engine)));
