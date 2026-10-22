@@ -7046,7 +7046,13 @@ impl Scheduler {
                             } else {
                                 active_kernel.process_mut().status = observed_status;
                             }
-                            if !active_kernel.process().pending_introspect_is_empty() {
+                            // The snapshot's observed wait cannot replace the
+                            // original opcode's completed prefix receipt. Its
+                            // existing Service wakes that same Task after reply
+                            // publication, without consuming the receipt here.
+                            if active_kernel.required_inbox_prefix_ready()
+                                || !active_kernel.process().pending_introspect_is_empty()
+                            {
                                 selected_system_task_retry.replace(Some(erl_pid.clone()));
                             }
                             finish_slot!(RunResult::Waiting(erl_pid));
@@ -10290,7 +10296,11 @@ impl Scheduler {
                                 } else {
                                     active_kernel.process_mut().status = observed_status;
                                 }
-                                if !active_kernel.process().pending_introspect_is_empty() {
+                                // Introspection keeps the same original receipt
+                                // and wake owner as slot-entry target service.
+                                if active_kernel.required_inbox_prefix_ready()
+                                    || !active_kernel.process().pending_introspect_is_empty()
+                                {
                                     selected_system_task_retry.replace(Some(erl_pid.clone()));
                                 }
                                 finish_slot!(RunResult::Waiting(erl_pid));
@@ -14085,6 +14095,143 @@ mod suspended_signal_service_tests {
     }
 
     #[test]
+    fn beam_signal_service_keeps_a_consumed_prefix_immediate() {
+        on_beam_stack(beam_signal_service_keeps_a_consumed_prefix_immediate_on_stack);
+    }
+
+    fn beam_signal_service_keeps_a_consumed_prefix_immediate_on_stack() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "service_progress_target");
+        let requester = park_receiver(&mut sched, "service_progress_requester");
+        let clock = sched.enable_virtual_clock();
+        clock.freeze();
+        let _globals = sched.install_vm_globals();
+        let now = dreamvm_timer::now_ms();
+        let first = stage_liveness_request(&mut sched, &requester, &target);
+        let second = stage_liveness_request(&mut sched, &requester, &target);
+
+        // Action installs the first control and retains the original suffix.
+        sched.drain_resident_signal_wakeups();
+        assert_eq!(
+            sched.test_with_resident(&target, |process| process.pending_signal_len()),
+            Some(2)
+        );
+        sched.drain_pending_resident_services();
+        let pending = sched.kernel.residents.pending_service_front().unwrap();
+        assert_eq!(pending.pid(), &target);
+        assert_eq!(
+            pending.retry.attempt, 0,
+            "consumed control is real progress"
+        );
+        assert_eq!(pending.retry.retry_not_before_ms, now);
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Waiting));
+        assert_eq!(
+            sched.test_with_resident(&target, |process| process.pending_signal_len()),
+            Some(1),
+            "the same Service retains the unconsumed Arrival suffix"
+        );
+
+        // Frozen time cannot conceal an accidental retry deadline. Both
+        // original replies must complete through their caller-ingress fences.
+        for _ in 0..8 {
+            sched.drain_resident_signal_wakeups();
+            sched.drain_pending_resident_services();
+        }
+        assert_eq!(first.result(), Some(true));
+        assert_eq!(second.result(), Some(true));
+        let target_after_replies = sched.test_with_resident(&target, |process| {
+            (
+                process.status.clone(),
+                process.inbox.message_len(),
+                process.pending_signal_len(),
+                process.has_staged_arrival(),
+            )
+        });
+        assert_eq!(
+            status_of(&sched, &target),
+            Some(ProcessStatus::Waiting),
+            "target after both liveness replies: {target_after_replies:?}, pending_service={}, pending_actions={}, queue_len={}",
+            sched.kernel.resident_has_pending_service(&target),
+            sched.kernel.pending_resident_action_len(),
+            sched.kernel.residents.run_queue_observer().len(),
+        );
+        // Both control consumers retain their exhausted receive. Completing
+        // the original reply fences does not publish an ordinary BEAM wake.
+        assert_eq!(status_of(&sched, &requester), Some(ProcessStatus::Waiting));
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
+        assert!(!sched.kernel.resident_has_pending_service(&target));
+        assert!(!sched.kernel.resident_has_pending_service(&requester));
+        assert_eq!(
+            sched.test_with_resident(&requester, |process| (
+                process.inbox.message_len(),
+                process.pending_signal_len()
+            )),
+            Some((0, 0))
+        );
+        for _ in 0..4 {
+            sched.drain_resident_signal_wakeups();
+            sched.drain_pending_resident_services();
+        }
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Waiting));
+        assert_eq!(first.result(), Some(true));
+        assert_eq!(second.result(), Some(true));
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn refused_beam_arrival_keeps_the_existing_service_backoff() {
+        on_beam_stack(refused_beam_arrival_keeps_the_existing_service_backoff_on_stack);
+    }
+
+    #[cfg(feature = "test-observability")]
+    fn refused_beam_arrival_keeps_the_existing_service_backoff_on_stack() {
+        let mut sched = new_scheduler();
+        let target = park_receiver(&mut sched, "service_refusal_target");
+        let requester = park_receiver(&mut sched, "service_refusal_requester");
+        let clock = sched.enable_virtual_clock();
+        clock.freeze();
+        let _globals = sched.install_vm_globals();
+        let now = dreamvm_timer::now_ms();
+        let wait = stage_liveness_request(&mut sched, &requester, &target);
+        sched.nominate_selected_resident_service(&target, 0);
+        crate::process_kernel::ProcessKernel::test_force_next_selected_resident_action_install_retry();
+
+        sched.drain_pending_resident_services();
+        let first = sched.kernel.residents.pending_service_front().unwrap();
+        assert_eq!(first.pid(), &target);
+        assert_eq!(first.retry.attempt, 1);
+        assert_eq!(first.retry.retry_not_before_ms, now + 2);
+        assert_eq!(wait.result(), None);
+        assert_eq!(
+            sched.test_with_resident(&target, |process| (
+                process.pending_signal_len(),
+                process.inbox.signal_len()
+            )),
+            Some((1, 0)),
+            "refusal retains the exact uninstalled source"
+        );
+        sched.drain_pending_resident_services();
+        assert_eq!(sched.kernel.residents.pending_service_front(), Some(first));
+
+        clock.advance(std::time::Duration::from_millis(2));
+        sched.drain_pending_resident_services();
+        let second = sched.kernel.residents.pending_service_front().unwrap();
+        assert_eq!(second.retry.attempt, 2);
+        assert_eq!(second.retry.retry_not_before_ms, now + 6);
+        assert_eq!(wait.result(), None);
+
+        clock.advance(std::time::Duration::from_millis(4));
+        for _ in 0..8 {
+            sched.drain_resident_signal_wakeups();
+            sched.drain_pending_resident_services();
+        }
+        assert_eq!(wait.result(), Some(true));
+        assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Waiting));
+        assert!(!sched.kernel.resident_has_pending_service(&target));
+    }
+
+    #[test]
     fn trap_waiting_liveness_barrier_drains_without_resuming_trap() {
         on_beam_stack(trap_waiting_liveness_barrier_drains_without_resuming_trap_on_stack);
     }
@@ -15005,13 +15152,46 @@ mod suspended_signal_service_tests {
             &peer,
             Some(dreamvm_term::OwnedTerm::portable_atom(Atom::known("bye"))),
         );
+        // Keep retry time fixed so committed signal-fold progress must retain
+        // an immediate Service turn instead of waiting out wall-clock backoff.
+        let clock = sched.enable_virtual_clock();
+        clock.freeze();
+        let _globals = sched.install_vm_globals();
         sched.drain_resident_signal_wakeups();
 
-        drive_until(&mut sched, |sched| {
-            sched
+        let mut completed = false;
+        for _ in 0..OBSERVATION_BUDGET {
+            if sched
                 .test_with_resident(&target, |process| process.inbox.message_len() == 3)
                 .unwrap_or(false)
+            {
+                completed = true;
+                break;
+            }
+            if matches!(sched.run_one(), RunResult::Drained) {
+                sched.park_for_io_public(1);
+            }
+        }
+        let completed = completed
+            || sched
+                .test_with_resident(&target, |process| process.inbox.message_len() == 3)
+                .unwrap_or(false);
+        let target_at_deadline = sched.test_with_resident(&target, |process| {
+            (
+                process.status.clone(),
+                process.inbox.message_len(),
+                process.pending_signal_len(),
+                process.has_staged_arrival(),
+            )
         });
+        assert!(
+            completed,
+            "selected owner completion within observation bound: target={target_at_deadline:?}, peer_status={:?}, pending_service={}, pending_actions={}, queue_len={}",
+            status_of(&sched, &peer),
+            sched.kernel.resident_has_pending_service(&target),
+            sched.kernel.pending_resident_action_len(),
+            sched.kernel.residents.run_queue_observer().len(),
+        );
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
         assert!(
             !sched.has_runnable_work(),

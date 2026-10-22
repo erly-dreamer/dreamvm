@@ -868,7 +868,7 @@ impl Scheduler {
         &mut self,
         pid: &DreamPid,
         service_authority: bool,
-        trace_progress: &mut bool,
+        service_progress: &mut bool,
     ) -> Option<ParkedFoldOutcome> {
         let (fiber_trap, runnable) = self
             .kernel
@@ -904,7 +904,7 @@ impl Scheduler {
                 .with_resident(pid, dreamvm_process::Process::has_pending_signals)
                 .unwrap_or(false)
             {
-                match self.fold_parked_signals_with_progress(pid, trace_progress) {
+                match self.fold_parked_signals_with_progress(pid, service_progress) {
                     ParkedFoldOutcome::Drained => {}
                     outcome => return Some(outcome),
                 }
@@ -1110,7 +1110,7 @@ impl Scheduler {
         &mut self,
         pid: &DreamPid,
         service_authority: bool,
-        trace_progress: &mut bool,
+        service_progress: &mut bool,
     ) -> bool {
         if !self.kernel.settle_suspension_timer_release(pid) {
             return false;
@@ -1122,7 +1122,7 @@ impl Scheduler {
                     pid,
                     &mut self.io.port_table,
                     &self.env.socket_delivery_registry,
-                    trace_progress,
+                    service_progress,
                 );
             }
             if self.kernel.resident_has_pending_owner_exit(pid)
@@ -1222,7 +1222,7 @@ impl Scheduler {
             // The original uncaught settlement is still alive for its target
             // replies. Fold controls before advancing it, so kill/VM close
             // can withdraw that same source without waiting for diagnostics.
-            match self.fold_parked_signals_with_progress(pid, trace_progress) {
+            match self.fold_parked_signals_with_progress(pid, service_progress) {
                 ParkedFoldOutcome::Drained => {}
                 ParkedFoldOutcome::Yielded => return false,
                 ParkedFoldOutcome::Terminated => return true,
@@ -1231,7 +1231,7 @@ impl Scheduler {
                 return false;
             }
             let (complete, advanced) = self.kernel.advance_native_crash_report(pid);
-            *trace_progress |= advanced;
+            *service_progress |= advanced;
             if self.start_native_crash_rpc(pid) {
                 return true;
             }
@@ -1249,7 +1249,7 @@ impl Scheduler {
         // `Runnable`; restore the fiber's authoritative `TrapWaiting`
         // state before publishing it.
         if let Some(outcome) =
-            self.route_fiber_trap_wake_with_service(pid, service_authority, trace_progress)
+            self.route_fiber_trap_wake_with_service(pid, service_authority, service_progress)
         {
             return !matches!(outcome, ParkedFoldOutcome::Yielded);
         }
@@ -1292,7 +1292,10 @@ impl Scheduler {
                 .unwrap_or(false);
         if retained_load_binary_barrier && !retained_load_system_task {
             self.interrupt_trap_with_exit_signal(pid);
-            return true;
+            // The ordered reply fold can capture a ControlSignals prefix whose
+            // staged suffix still belongs to this same General Service. Action
+            // intake cannot advance that prefix; keep its existing retry owner.
+            return !self.kernel.has_required_inbox_prefix(pid);
         }
 
         if self
@@ -1308,7 +1311,7 @@ impl Scheduler {
                 .with_resident(pid, dreamvm_process::Process::has_pending_signals)
                 .unwrap_or(false)
             {
-                match self.fold_parked_signals_with_progress(pid, trace_progress) {
+                match self.fold_parked_signals_with_progress(pid, service_progress) {
                     ParkedFoldOutcome::Drained => {
                         if self.kernel.resident_has_pending_relationship_trace(pid) {
                             return false;
@@ -1351,7 +1354,7 @@ impl Scheduler {
                     process.status = ProcessStatus::Waiting
                 });
             }
-            match self.fold_parked_signals_with_progress(pid, trace_progress) {
+            match self.fold_parked_signals_with_progress(pid, service_progress) {
                 ParkedFoldOutcome::Drained => {
                     if self.kernel.resident_has_pending_relationship_trace(pid) {
                         return false;
@@ -1404,7 +1407,7 @@ impl Scheduler {
                 })
                 .unwrap_or(false)
         {
-            match self.fold_parked_signals_with_progress(pid, trace_progress) {
+            match self.fold_parked_signals_with_progress(pid, service_progress) {
                 ParkedFoldOutcome::Drained => {
                     if self.kernel.resident_has_pending_relationship_trace(pid) {
                         return false;
@@ -1469,7 +1472,7 @@ impl Scheduler {
             // resume bytecode. A live future with an interrupting exit keeps
             // the existing trap interruption path below; a no-future wait
             // retains its continuation while trappable exits become messages.
-            match self.fold_parked_signals_with_progress(pid, trace_progress) {
+            match self.fold_parked_signals_with_progress(pid, service_progress) {
                 ParkedFoldOutcome::Drained => {
                     if self.kernel.resident_has_pending_relationship_trace(pid) {
                         return false;
@@ -1555,7 +1558,7 @@ impl Scheduler {
                 // task or scans ordinary mailbox messages.
 
                 if !self
-                    .service_suspended_process_signals_with_service(pid, may_service_selected_tasks)
+                    .service_suspended_process_signals_with_service(pid, may_service_selected_tasks, service_progress)
                 {
                     return false;
                 }
@@ -1599,7 +1602,7 @@ impl Scheduler {
                         // The target of port_connect/2 can be this same parked
                         // caller. Serve its grant through the original FIFO;
                         // the accepted Home result alone resumes bytecode.
-                        match self.fold_parked_signals_with_progress(pid, trace_progress) {
+                        match self.fold_parked_signals_with_progress(pid, service_progress) {
                             ParkedFoldOutcome::Drained => {
                                 if self.kernel.resident_has_pending_relationship_trace(pid) {
                                     return false;
@@ -1643,7 +1646,7 @@ impl Scheduler {
                     })
                     .unwrap_or(false)
                 {
-                    match self.fold_parked_signals_with_progress(pid, trace_progress) {
+                    match self.fold_parked_signals_with_progress(pid, service_progress) {
                         ParkedFoldOutcome::Drained => {
                             if self.kernel.resident_has_pending_relationship_trace(pid) {
                                 return false;
@@ -2245,7 +2248,7 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
                 continue;
             }
-            let mut trace_progress = false;
+            let mut service_progress = false;
             let mut completed = if self.kernel.gc_source_is_frozen(pid)
                 && !self.kernel.resident_has_staged_high_priority_signal(pid)
                 && !self
@@ -2330,7 +2333,7 @@ impl Scheduler {
                             self.finish_drained_resident_signal_wakeup(
                                 pid,
                                 true,
-                                &mut trace_progress,
+                                &mut service_progress,
                             )
                         }
                     }
@@ -2374,7 +2377,7 @@ impl Scheduler {
                             self.finish_drained_resident_signal_wakeup(
                                 pid,
                                 true,
-                                &mut trace_progress,
+                                &mut service_progress,
                             )
                         }
                     }
@@ -2404,7 +2407,7 @@ impl Scheduler {
                 for (pid, reason) in fatal_exits {
                     self.terminate_process_immediately(&pid, reason);
                 }
-                trace_progress |= progressed;
+                service_progress |= progressed;
                 completed = !progressed && !retry;
             }
 
@@ -2413,12 +2416,12 @@ impl Scheduler {
                 continue;
             }
 
-            let next_attempt = if trace_progress {
+            let next_attempt = if service_progress {
                 0
             } else {
                 observed.retry.attempt.saturating_add(1)
             };
-            let delay = if trace_progress {
+            let delay = if service_progress {
                 0
             } else {
                 crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt)
@@ -2458,7 +2461,8 @@ impl Scheduler {
 
         let may_service = !self.kernel.resident_has_pending_service(pid);
 
-        if !self.service_suspended_process_signals_with_service(pid, may_service) {
+        let mut service_progress = false;
+        if !self.service_suspended_process_signals_with_service(pid, may_service, &mut service_progress) {
             self.nominate_selected_resident_service(pid, 0);
         }
     }
@@ -2467,6 +2471,7 @@ impl Scheduler {
         &mut self,
         pid: &DreamPid,
         may_service_selected_tasks: bool,
+        service_progress: &mut bool,
     ) -> bool {
         if !self
             .kernel
@@ -2496,7 +2501,7 @@ impl Scheduler {
                     .unwrap_or(false);
         }
 
-        match self.fold_parked_signals(pid) {
+        match self.fold_parked_signals_with_progress(pid, service_progress) {
             ParkedFoldOutcome::Drained => {}
             ParkedFoldOutcome::Yielded => return false,
             ParkedFoldOutcome::Terminated => return true,
@@ -2646,8 +2651,7 @@ impl Scheduler {
                     if encode_fenced {
                         process.has_pending_control_signals()
                     } else {
-                        process.has_pending_signals()
-                            || process.has_pending_owned_system_task_ids()
+                        process.has_pending_signals() || process.has_pending_owned_system_task_ids()
                     }
                 })
                 .unwrap_or(false)
@@ -4638,10 +4642,7 @@ impl Scheduler {
                 home,
                 reply,
             } => {
-                let _ = reply.send(
-                    self.kernel
-                        .service_process_snapshots(&domain, home),
-                );
+                let _ = reply.send(self.kernel.service_process_snapshots(&domain, home));
             }
             SubstrateQuery::AllocatorObservation {
                 domain,
@@ -9329,24 +9330,23 @@ impl Scheduler {
         &mut self,
         request: crate::process_kernel::PreparedSelectedOffVmEval,
     ) {
-        let recipe = match dreamvm_nif::EncodeRecipe::try_from_borrowed(
-            &SelectedOffVmEvalUndefStack {
+        let recipe =
+            match dreamvm_nif::EncodeRecipe::try_from_borrowed(&SelectedOffVmEvalUndefStack {
                 module: &request.module,
                 function: &request.function,
                 arguments: &request.arguments,
-            },
-        ) {
-            Ok(recipe) => recipe,
-            Err(failure) => {
-                drop(failure);
-                self.complete_selected_eval_alias(
-                    request.alias,
-                    dreamvm_process::SelectedEvalCompletion::SystemLimit,
-                );
-                drop(request.arguments);
-                return;
-            }
-        };
+            }) {
+                Ok(recipe) => recipe,
+                Err(failure) => {
+                    drop(failure);
+                    self.complete_selected_eval_alias(
+                        request.alias,
+                        dreamvm_process::SelectedEvalCompletion::SystemLimit,
+                    );
+                    drop(request.arguments);
+                    return;
+                }
+            };
         let Some(sender) = self.kernel.state_mut().take_channel_alias(&request.alias) else {
             drop((request, recipe));
             return;
@@ -9393,10 +9393,7 @@ impl Scheduler {
         pid: &DreamPid,
         target: dreamvm_messaging::ProcessApplyTarget,
         arguments: dreamvm_node_substrate::ProcessApplyArguments,
-    ) -> Result<
-        crate::Task,
-        crate::process_kernel::ProcessApplyAdmissionFailure,
-    > {
+    ) -> Result<crate::Task, crate::process_kernel::ProcessApplyAdmissionFailure> {
         use crate::process_kernel::ProcessApplyAdmissionFailure as Failure;
         use dreamvm_node_substrate::ProcessApplyArguments as Arguments;
         let arity = match &arguments {
@@ -10854,43 +10851,42 @@ impl Scheduler {
         else {
             unreachable!("only a ready device apply route reaches publication")
         };
-        let recipe = match dreamvm_nif::EncodeRecipe::try_from_borrowed(
-            &SelectedDeviceApplyMessage {
+        let recipe =
+            match dreamvm_nif::EncodeRecipe::try_from_borrowed(&SelectedDeviceApplyMessage {
                 token: *token,
                 outcome,
-            },
-        ) {
-            Ok(recipe) => recipe,
-            Err(failure) => {
-                let (roles, rejection, incident) = failure.into_parts();
-                let retry = incident.is_none()
-                    && rejection.is_some_and(|rejection| {
-                        matches!(
-                            rejection,
-                            dreamvm_nif::EncodeRejection::Storage
-                                | dreamvm_nif::EncodeRejection::Plan(
-                                    RegionSetTermBuildRejection::Allocation
-                                )
-                        )
-                    });
-                let retirement_incident = retire_selected_device_apply_value(roles);
-                let encoder_incident = incident.is_some();
-                if let Some(incident) = incident {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                if retirement_incident || encoder_incident {
+            }) {
+                Ok(recipe) => recipe,
+                Err(failure) => {
+                    let (roles, rejection, incident) = failure.into_parts();
+                    let retry = incident.is_none()
+                        && rejection.is_some_and(|rejection| {
+                            matches!(
+                                rejection,
+                                dreamvm_nif::EncodeRejection::Storage
+                                    | dreamvm_nif::EncodeRejection::Plan(
+                                        RegionSetTermBuildRejection::Allocation
+                                    )
+                            )
+                        });
+                    let retirement_incident = retire_selected_device_apply_value(roles);
+                    let encoder_incident = incident.is_some();
+                    if let Some(incident) = incident {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    if retirement_incident || encoder_incident {
+                        return SelectedDeviceApplySettlement::Settled;
+                    }
+                    if retry {
+                        return SelectedDeviceApplySettlement::Retry;
+                    }
+                    tracing::error!(
+                        target: "dreamvm_sched::file_device",
+                        "selected device apply-result preparation failed structurally"
+                    );
                     return SelectedDeviceApplySettlement::Settled;
                 }
-                if retry {
-                    return SelectedDeviceApplySettlement::Retry;
-                }
-                tracing::error!(
-                    target: "dreamvm_sched::file_device",
-                    "selected device apply-result preparation failed structurally"
-                );
-                return SelectedDeviceApplySettlement::Settled;
-            }
-        };
+            };
         let (owned, plan) = recipe.into_parts();
         #[cfg(test)]
         let publication_fault = self.io.selected_device_apply_publication_fault.take();
@@ -11210,20 +11206,19 @@ impl Scheduler {
     ) {
         // OTP error_handler:raise_undef_exception/3 retains the requested MFA
         // and original arguments in the first frame, even without an export.
-        let recipe = match dreamvm_nif::EncodeRecipe::try_from_borrowed(
-            &SelectedOffVmEvalUndefStack {
+        let recipe =
+            match dreamvm_nif::EncodeRecipe::try_from_borrowed(&SelectedOffVmEvalUndefStack {
                 module: &request.module,
                 function: &request.function,
                 arguments: &request.arguments,
-            },
-        ) {
-            Ok(recipe) => recipe,
-            Err(failure) => {
-                drop(failure);
-                self.restore_selected_fiber_eval_request(fiber, request);
-                return;
-            }
-        };
+            }) {
+                Ok(recipe) => recipe,
+                Err(failure) => {
+                    drop(failure);
+                    self.restore_selected_fiber_eval_request(fiber, request);
+                    return;
+                }
+            };
         let (owned, plan) = recipe.into_parts();
         match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
             self.kernel.state().term_domain_lease(),
@@ -17930,6 +17925,121 @@ mod immediate_service_wake_tests {
             dreamvm_bif_erlang::BifTable::new(),
         )
         .expect("qualified test VM clock")
+    }
+
+    #[test]
+    fn hard_load_reply_fold_retains_service_for_its_captured_arrival_suffix() {
+        let outcome = std::thread::Builder::new()
+            .name("hard-load-control-prefix".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+        use dreamvm_process::ResidentOwner;
+        let mut scheduler = scheduler();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "selected_send_destinations",
+        ))
+        .expect("parse committed receive fixture");
+        let portable = dreamvm_ir::lower(
+            &beam,
+            scheduler.arc_environment().bifs.bif_table.as_ref(),
+        )
+        .expect("lower committed receive fixture");
+        let module = scheduler
+            .activate_portable_module(Arc::new(portable))
+            .expect("activate exact receive fixture owner");
+        let requester = scheduler.spawn_activated_module(
+            module,
+            crate::EntryPoint {
+                function: scheduler.atom_table().intern("receive_two").unwrap(),
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        let mut waiting = false;
+        for _ in 0..32 {
+            if matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &requester) {
+                waiting = true;
+                break;
+            }
+        }
+        assert!(waiting, "the real fixture parks before control service");
+        let first_target = scheduler.test_admit_resident(SpawnOpts::default());
+        let second_target = scheduler.test_admit_resident(SpawnOpts::default());
+        let (first_ack, first_wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let (second_ack, second_wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let module = scheduler.atom_table().intern("selected_send_destinations").unwrap();
+        scheduler.kernel.with_resident_mut(&requester, |process| {
+            process.rare_mut().pending_purge_scan = Some(dreamvm_process::PendingPurgeScan {
+                module,
+                is_hard: true,
+                purpose: dreamvm_process::PendingPurgePurpose::ResumeLoadBinary,
+                had_old: true,
+                replies: vec![
+                    (first_target, first_wait.clone()),
+                    (second_target, second_wait.clone()),
+                ],
+                completion: None,
+            });
+        });
+        assert!(scheduler.kernel.restore_pending_trap_retry(
+            &requester,
+            Box::pin(std::future::pending()),
+        ).is_ok());
+
+        let publish_reply = |scheduler: &mut Scheduler, ack| {
+            scheduler.kernel.with_resident_owner(|owner| {
+                let route = owner.state().prepare_resident_delivery_route(&requester)
+                    .unwrap().unwrap();
+                let reply = route.prepare_process_liveness_reply(ack).unwrap();
+                assert!(dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    .unwrap());
+            });
+        };
+        publish_reply(&mut scheduler, first_ack);
+        let context = crate::selected_tracer_event::SelectedTracerEventContext::new(&scheduler.env);
+        assert!(matches!(
+            scheduler.kernel.drain_selected_resident_staging_with_tracer_context(
+                &requester,
+                Some(&mut scheduler.io.port_table),
+                &context,
+                scheduler.id.0,
+            ),
+            crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary { .. }
+        ));
+        // The first fence is resident, while its accepted successor remains
+        // staged. Folding the first captures that same suffix as ControlSignals.
+        publish_reply(&mut scheduler, second_ack);
+        assert!(!scheduler.kernel.has_required_inbox_prefix(&requester));
+        scheduler.drain_pending_resident_services();
+        assert_eq!(first_wait.result(), Some(false));
+        assert_eq!(second_wait.result(), None);
+        assert!(scheduler.kernel.has_required_inbox_prefix(&requester));
+        assert!(scheduler.kernel.resident_has_pending_service(&requester),
+            "the captured suffix retains its original General Service");
+
+        // Select the retained retry directly, without a wall-clock sleep.
+        scheduler.kernel.nominate_pending_resident_service(&requester, 0, 0).unwrap();
+        scheduler.drain_pending_resident_services();
+        assert_eq!(second_wait.result(), Some(false));
+        assert!(!scheduler.kernel.has_required_inbox_prefix(&requester));
+        // Prefix completion can refresh the original immediate Service, making
+        // this pass's earlier observation stale. Its existing due cleanup turn
+        // must quiesce without another nomination or a saved Task resumption.
+        if scheduler.kernel.resident_has_pending_service(&requester) {
+            scheduler.drain_pending_resident_services();
+        }
+        assert!(!scheduler.kernel.resident_has_pending_service(&requester));
+        assert_eq!(
+            scheduler.kernel.with_resident(&requester, |process| process.status.clone()),
+            Some(ProcessStatus::TrapWaiting),
+            "control service never resumes the saved interpreter"
+        );
+            })
+            .expect("spawn canonical interpreter stack")
+            .join();
+        if let Err(incident) = outcome {
+            std::panic::resume_unwind(incident);
+        }
     }
 
     #[test]

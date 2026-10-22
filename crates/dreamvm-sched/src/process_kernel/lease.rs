@@ -127,6 +127,26 @@ pub(crate) fn finish_selected_staged_action_lease(
                     return lease.restore_origin();
                 }
             }
+            if lease.process().status == ProcessStatus::Waiting
+                && !lease.process().synchronous_port_call
+                && !lease.process().inbox.has_unscanned_message()
+                && lease.process().receive_timed_out.is_none()
+            {
+                let semantic_resume = lease
+                    .with_active_beam(|scope| {
+                        let (task, _heap, _roots, _resident) = scope.into_parts();
+                        task.has_active_lexical_semantic_workspace()
+                            || task.pending_resident_materialization.is_some()
+                    })
+                    .unwrap_or(true);
+                if !semantic_resume {
+                    // Arrival cleanup can outlive the control it admitted.
+                    // General Service owns remaining controls; an exhausted
+                    // receive resumes only for input, timeout or semantic work.
+                    lease.retain_immediate_general_service();
+                    return lease.restore_origin();
+                }
+            }
             if lease.process().wake_eligible() {
                 lease.process_mut().status = ProcessStatus::Runnable;
             }

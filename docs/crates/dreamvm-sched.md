@@ -7,6 +7,18 @@ ordinary BEAM and interpreter-only compositions retain their existing feature
 boundaries. Unsupported or refused admission preserves canonical dispatch.
 This introduces no alternate process, generation, collection or observer owner.
 
+An arrival Action completing at an exhausted BEAM receive retains the original
+General Service without making bytecode runnable. This also applies to empty
+cleanup after the admitted control has already folded. General Service owns
+remaining controls and observes any message or exit they install. Actual
+mailbox input, timeout and retained semantic continuation work keep their
+existing wake paths; replies retain their original caller ingress.
+
+Suspended signal service reports committed fold and deferred-build progress
+through the same retry receipt as other parked signal consumers. Progress
+retains an immediate Service turn; genuine refusal retains retry backoff.
+The suspension hold continues to prevent ordinary BEAM dispatch.
+
 Required self-signal work remains on its original resident through Dispatcher
 reentry. Service captures the accepted Arrival prefix once and retains the
 same claim through retry, consuming only committed fronts from that fixed
@@ -18,6 +30,13 @@ direct kill retires only the now-unresumable task's scalar self-prefix progress
 and receive coordinate. The same resident stays parked under terminal Service
 through intake refusal, and the original FIFO settles before the kill selects
 its existing retryable exit. Conditional alias and linked exits do not qualify.
+
+Target introspection preserves a completed prefix receipt belonging to an
+interrupted opcode. Its observed receive wait remains snapshot data, while the
+existing General Service republishes the original Task after reply promotion.
+Only that opcode acknowledges its receipt; later Action intake stays deferred
+until then. Introspection build or publication refusal retains its original
+request and Service without executing bytecode.
 
 A BEAM receive match keeps its original lane and seat through this required
 service. Drain-before-scan excludes earlier signal placeholders; later prefix
@@ -3283,6 +3302,10 @@ is:
   backoff. Once ingress drains, the ordinary holder and status policy decides
   whether to service a taskless or parked owner immediately, retain suspension
   or trap state, or publish an ordinary runnable token.
+  A completed control prefix under the current encoding fence excludes deferred
+  payload data from its remaining work. The original payload seats and owners
+  remain intact, so later suspension controls can advance without installing
+  data or running the suspended encoder.
   A taskless fold advances one deferred-message builder slice. Its existing
   Service remains pending while FIFO builders remain, even after that slice
   publishes a message, so later builders retain their owner drive authority.
@@ -7710,7 +7733,10 @@ exceptions remain eligible; terminal and retained-load intake keep their
 existing policies. This extends the introspection prefix boundary without a
 second arrival queue, signal cursor, or cached tracing permission. General
 Service folds an accepted ordinary prefix for a trap-parked task before
-admitting the retained suffix, so an earlier relationship or trapped exit
+admitting the retained suffix. Consuming a BEAM control or admitting its system
+task keeps the same Service immediately eligible for that suffix; a refused
+slice retains allocation-retry backoff without waking an exhausted receive.
+An earlier relationship or trapped exit
 cannot hide a later introspection or fatal-exit request. This does not poll
 the parked native continuation. A live future with an interrupting exit keeps
 its original interruption policy; a no-future wait can expose a trappable EXIT

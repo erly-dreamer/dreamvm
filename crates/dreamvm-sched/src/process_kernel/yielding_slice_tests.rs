@@ -470,7 +470,36 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
             loop {
                 assert!(Instant::now() < deadline, "ETS owner setup deadline");
                 match scheduler.run_one() {
-                    crate::RunResult::Waiting(pid) if pid == owner => break,
+                    crate::RunResult::Waiting(pid) if pid == owner => {
+                        // A sliced insert also reports Waiting while its lexical
+                        // Service owns the next turn. Only the fixture's actual
+                        // receive follows both completed insert publications.
+                        let receiving = scheduler.kernel.with_beam_task(&owner, |task| {
+                            use dreamvm_ir::Instruction;
+                            if task.pending_resident_materialization.is_some() {
+                                return false;
+                            }
+                            let Some(module) = task.interp.current_dispatch_activated_module() else {
+                                return false;
+                            };
+                            module
+                                .atom(module.module().name)
+                                .is_some_and(|name| name.atom().as_str() == "ets_basic_test")
+                                && matches!(
+                                    module.module().instructions.iter().skip(task.interp.ip)
+                                        .find(|instruction| !matches!(instruction,
+                                            Instruction::Label { .. } | Instruction::Line { .. })),
+                                    Some(Instruction::LoopRec { .. })
+                                )
+                        }).unwrap_or(false);
+                        let parked_receive = scheduler.test_with_resident(&owner, |process| {
+                            process.status == dreamvm_process::ProcessStatus::Waiting
+                                && !process.synchronous_port_call
+                        }).unwrap_or(false);
+                        if receiving && parked_receive {
+                            break;
+                        }
+                    }
                     crate::RunResult::Exception(pid, failure) => {
                         panic!("ETS owner {pid:?}: {failure:?}")
                     }

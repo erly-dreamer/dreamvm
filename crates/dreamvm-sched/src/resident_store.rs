@@ -12107,7 +12107,7 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn required_inbox_prefix_work_complete(&self) -> bool {
+    pub(crate) fn required_inbox_prefix_work_complete(&self, encode_fenced: bool) -> bool {
         match *self.required_inbox_prefix {
             RequiredInboxPrefix::Ready(_) => true,
             RequiredInboxPrefix::Draining {
@@ -12125,6 +12125,16 @@ impl ActiveBeamResidentScope<'_> {
                 !self.process.inbox.has_middle_receive_entries()
                     && !self.process.inbox.has_inner_deferred_message()
                     && !self.process.inbox.has_private_receive_signal()
+            }
+            RequiredInboxPrefix::Draining {
+                staged_left: 0,
+                reason: RequiredInboxPrefixReason::ControlSignals,
+            } if encode_fenced => {
+                // Deferred payloads retain their original seats and owners while
+                // encoding is fenced. Only eligible controls keep this service
+                // prefix open; waiting for payload installation would block resume.
+                !self.process.inbox.next_signal_is_private(true)
+                    && !self.process.inbox.has_middle_receive_entries()
             }
             RequiredInboxPrefix::Draining { staged_left: 0, .. } => {
                 !self.process.inbox.has_private_receive_signal()

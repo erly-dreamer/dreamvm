@@ -915,6 +915,9 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    // The progress channel records accepted or consumed source work. The
+    // Boolean return also reports attempted trace service and is not a retry
+    // admission witness.
     pub(crate) fn drain_selected_signals_with_progress(
         &mut self,
         pid: &DreamPid,
@@ -971,7 +974,9 @@ impl ProcessKernel {
                             let prefix = resident.has_required_inbox_prefix();
                             if prefix
                                 && (!resident.required_inbox_prefix_folds_signals()
-                                    || resident.required_inbox_prefix_work_complete())
+                                    || resident.required_inbox_prefix_work_complete(
+                                        heap_scope.is_encode_fenced(),
+                                    ))
                             {
                                 return DeferredMessageSliceOutcome::Absent;
                             }
@@ -2011,11 +2016,11 @@ impl ProcessKernel {
         };
         let completed = lease
             .with_active_beam(|scope| {
-                let (task, _heap, _roots, mut resident) = scope.into_parts();
+                let (task, heap, _roots, mut resident) = scope.into_parts();
                 if resident.required_inbox_prefix_ready() {
                     return true;
                 }
-                if !resident.required_inbox_prefix_work_complete()
+                if !resident.required_inbox_prefix_work_complete(heap.is_encode_fenced())
                     || resident.process().has_selected_receive_trace_holder()
                 {
                     return false;
@@ -2578,7 +2583,7 @@ impl ProcessKernel {
         &mut self,
         resident_pid: &DreamPid,
         allow_selected_system_task_service: bool,
-        #[cfg(feature = "beam")] mut trace_progress: Option<&mut bool>,
+        #[cfg(feature = "beam")] mut service_progress: Option<&mut bool>,
         #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
         #[cfg(feature = "beam")] deliveries: Option<
             &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
@@ -2718,6 +2723,9 @@ impl ProcessKernel {
                     ..
                 } => {
                     progressed = true;
+                    if let Some(progress) = service_progress.as_deref_mut() {
+                        *progress = true;
+                    }
                     if retirement_incident {
                         tracing::error!(
                             target: "dreamvm_sched::http_delivery",
@@ -2886,6 +2894,9 @@ impl ProcessKernel {
                 }) {
                     dreamvm_process::SelectedSignalAdmission::Accepted => {
                         progressed = true;
+                        if let Some(progress) = service_progress.as_deref_mut() {
+                            *progress = true;
+                        }
                     }
                     dreamvm_process::SelectedSignalAdmission::NotFront => {
                         unreachable!("the resident request probe retains the boxed front")
@@ -2940,6 +2951,9 @@ impl ProcessKernel {
                     match admission {
                         dreamvm_process::SelectedSignalAdmission::Accepted => {
                             progressed = true;
+                            if let Some(progress) = service_progress.as_deref_mut() {
+                                *progress = true;
+                            }
                         }
                         dreamvm_process::SelectedSignalAdmission::NotFront => {
                             unreachable!("the internal system-task probe retains its boxed front")
@@ -3005,6 +3019,10 @@ impl ProcessKernel {
                 SelectedSignalFoldService::Retry => break,
                 SelectedSignalFoldService::Progressed => {
                     progressed = true;
+                    #[cfg(feature = "beam")]
+                    if let Some(progress) = service_progress.as_deref_mut() {
+                        *progress = true;
+                    }
                     continue;
                 }
                 SelectedSignalFoldService::Exited => {
@@ -3103,7 +3121,7 @@ impl ProcessKernel {
                             probe,
                         ) {
                             Ok(Ok(SelectedTraceProbeStep::Advanced)) => {
-                                if let Some(progress) = trace_progress.as_deref_mut() {
+                                if let Some(progress) = service_progress.as_deref_mut() {
                                     *progress = true;
                                 }
                                 None
@@ -3407,6 +3425,10 @@ impl ProcessKernel {
                 .flatten();
             let Some(signal) = signal else { break };
             progressed = true;
+            #[cfg(feature = "beam")]
+            if let Some(progress) = service_progress.as_deref_mut() {
+                *progress = true;
+            }
             match signal {
                 Signal::Exit {
                     reason, link_exit, ..

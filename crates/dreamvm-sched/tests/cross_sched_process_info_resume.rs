@@ -1,46 +1,13 @@
-//! Cross-scheduler `process_info/2` request/reply RESUME primitive (K-A 5f).
+//! Cross-scheduler `process_info/2` replies use the ordinary BEAM receive path.
 //!
-//! # The bug this guards
+//! Explicit placement keeps the requester and target on separate schedulers in
+//! one shared VM. The target owner answers the query, then the requester uses
+//! `erts_internal:await_result` to receive it. General Service constructs the
+//! typed reply before the receive opcode resumes. The first executable slice
+//! after construction must complete the tail call without a direct IO trap.
 //!
-//! At the N=CPU default a process homed on scheduler A frequently introspects a
-//! process homed on a SIBLING scheduler B: `observer`, debuggers, `recon`, and
-//! library polling all call `process_info(OtherPid, Key)` on pids they did not
-//! spawn. The value lives ONLY in B's owning-scheduler state -- the layer-6
-//! `Process` record (`status`, `links`, `message_queue_len`, `memory`,
-//! `registered_name`, ...) and the layer-7 `ProcessImpl` (`current_function`,
-//! `current_stacktrace`, `dictionary`, ...). It cannot be mirrored cheaply, so A
-//! must ASK B and WAIT for the answer.
-//!
-//! Pre-5f, the interp intercept gated on a LOCAL `is_alive` and -- for a
-//! sibling-owned target -- fell through to the generic BIF, which reads A's own
-//! per-scheduler table, MISSES the sibling-owned record, and returns `undefined`
-//! (single key) or wrong values (list / default form). C BEAM returns the real
-//! value. This is a latent correctness bug in the just-shipped N=CPU default.
-//!
-//! # The primitive
-//!
-//! The fix builds the cross-scheduler request/reply RESUME path that the existing
-//! `IntrospectRequest` / `pending_introspect` self-serve machinery left unbuilt
-//! at N>1:
-//!
-//! - the requester registers a per-`req_ref` reply slot (`introspect_reply_waiters`,
-//!   the exact mechanism `io_reply_waiters` uses) and routes a
-//!   `CrossSchedSignal::IntrospectRequest` to the target's home, then TRAPS;
-//! - the owner resolves layer-6 keys against its table WHILE THE TARGET IS PARKED
-//!   (OTP's request-for-other scheduling-state correction) and serves layer-7
-//!   keys at the target's own slot, reusing the SAME builder the self/local case
-//!   uses (so the reply SHAPE is identical);
-//! - the owner routes a `CrossSchedSignal::IntrospectReply` back; A's drain fills
-//!   the slot and the trapped requester resumes.
-//!
-//! # Why these tests are deterministic
-//!
-//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of`
-//! over one shared `Environment`, with an explicit resolver pinning the caller P
-//! to scheduler 0 and the target Q to scheduler 1. Fixed residency keeps both
-//! on those owners. Driving both schedulers a bounded number of slots settles the
-//! request -> serve -> reply -> resume round-trip with no thread races. The
-//! `cross_sched_signal_routing.rs` harness shape.
+//! Bounded scheduler turns make the request, construction and exact reply
+//! publication observable without thread races.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -68,7 +35,7 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
         .expect("placement only tracks pids owned by this VM")
 }
 
-/// A module whose single 0-arity `loop/0` parks forever in `receive` -- a live
+/// A module whose single 0-arity `loop/0` parks forever in `receive`, a live
 /// target with a mailbox + signal queue, never self-consuming. (The
 /// `cross_sched_signal_routing.rs` `recv_loop` shape.)
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
@@ -274,10 +241,11 @@ fn is_atom_named(t: &Term, name: &str) -> bool {
 }
 
 /// An accepted foreign request yields with OTP's await_result continuation.
-/// A reply drained on its next requester slot must execute the tail return
-/// in that same run_one call without parking an IO-style direct trap.
+/// Reply ingress may retain typed construction work before the answer is ready.
+/// The first executable requester slice must complete its tail return without
+/// parking an IO-style direct trap.
 #[test]
-fn sibling_reply_resumes_the_requester_in_the_same_slot() {
+fn constructed_sibling_reply_returns_in_its_first_slice() {
     let (mut scheds, placement) = two_scheds();
     let q = spawn_target_q(&mut scheds, &placement);
     let (module, function) = probe_module(scheds[SCHED_P].atom_table(), "same_slot");
@@ -310,20 +278,80 @@ fn sibling_reply_resumes_the_requester_in_the_same_slot() {
         "the accepted request retains its BEAM await continuation, not an IO trap"
     );
 
-    let _ = scheds[SCHED_Q].run_one();
+    assert_eq!(
+        scheds[SCHED_P].test_with_resident(&p, |process| process.pending_message_len()),
+        Some(0),
+        "the implicit receive marker is a signal, not the owner's reply"
+    );
+    // One owner turn may only admit the selected introspection Service.
+    // Drive that owner alone until its original reply has actually published.
+    // The transferable reply first queues an arrival notice on this scheduler.
+    // Its resident claim is installed when the requester next drains that notice.
+    assert!(
+        scheds[SCHED_P].cross_sched_inbox_is_empty(),
+        "the sibling's reply must be the first queued requester notice"
+    );
+    let mut reply_queued = false;
+    for _ in 0..DRIVE_BUDGET {
+        let step = scheds[SCHED_Q].run_one();
+        assert!(
+            !matches!(
+                step,
+                RunResult::Exception(_, _)
+                    | RunResult::NodeTerminated(_)
+                    | RunResult::HaltRequested(_)
+            ),
+            "the sibling owner must publish its reply: {step:?}"
+        );
+        if !scheds[SCHED_P].cross_sched_inbox_is_empty() {
+            reply_queued = true;
+            break;
+        }
+    }
+    assert!(
+        reply_queued,
+        "the sibling must queue its original reply arrival notice"
+    );
 
-    let resumed = scheds[SCHED_P].run_one();
+    // A published arrival notice precedes construction of its resident reply.
+    // Only that typed owner may delay the first executable await_result slice.
+    let mut tail_return_completed = false;
+    for _ in 0..DRIVE_BUDGET {
+        let resumed = scheds[SCHED_P].run_one();
+        assert!(
+            !scheds[SCHED_P].test_has_parked_direct_process_bif_trap(&p),
+            "the answered BEAM await must not leave a parked direct trap"
+        );
+        match resumed {
+            RunResult::Waiting(ref pid) if pid == &p => {
+                assert_eq!(
+                    scheds[SCHED_P].test_with_resident(&p, |process| (
+                        process.status.clone(),
+                        process.synchronous_port_call,
+                        process.pending_trap.is_some(),
+                    )),
+                    Some((dreamvm_process::ProcessStatus::Waiting, true, false)),
+                    "only the retained reply-construction owner may delay execution"
+                );
+                assert!(
+                    !scheds[SCHED_P].test_has_completed_return(&p),
+                    "a construction wait must precede the completed tail return"
+                );
+            }
+            RunResult::Yielded(ref pid) if pid == &p => {
+                assert!(
+                    scheds[SCHED_P].test_has_completed_return(&p),
+                    "the first executable slice must retain its completed tail return"
+                );
+                tail_return_completed = true;
+                break;
+            }
+            other => panic!("reply construction or the first tail-return slice failed: {other:?}"),
+        }
+    }
     assert!(
-        matches!(resumed, RunResult::Yielded(ref pid) if pid == &p),
-        "the first requester slot after the reply must execute its tail return, got {resumed:?}"
-    );
-    assert!(
-        scheds[SCHED_P].test_has_completed_return(&p),
-        "the same slot must retain the executed tail return for canonical owned publication"
-    );
-    assert!(
-        !scheds[SCHED_P].test_has_parked_direct_process_bif_trap(&p),
-        "the answered BEAM await must not leave a parked direct trap"
+        tail_return_completed,
+        "the original reply must finish construction and its first executable slice within the driver budget"
     );
 
     // Exit publication detaches the completed resident result through its
