@@ -141,6 +141,10 @@ fn check_partition_and_appends(
                         let mut b = [0_u8; 16];
                         b[..8].copy_from_slice(&1_u64.to_be_bytes());
                         b[8..].copy_from_slice(&13273473002673812088_u64.to_be_bytes());
+                        assert!(matches!(
+                            map.snapshot_binary_map_key_pair(&a, &b, 0),
+                            Err(dreamvm_term::RegionSetMapLookupRejection::Limit { .. })
+                        ));
                         let (stored, recomputed, equal) = map
                             .snapshot_binary_map_key_pair(&a, &b, size)
                             .unwrap()

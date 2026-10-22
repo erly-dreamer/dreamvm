@@ -2249,6 +2249,16 @@ apply before key reads; Flat maps admit their complete bounded scan and have
 no stored route hashes. This witness retains no key owner and does not rely
 on the resident-only map-entry visitor for a Store-backed map.
 
+`RegionSetTermRef::visit_map_entries` currently visits only resident-origin
+entries of a HAMT and omits its immutable Store population. Records options,
+records updates and SCTP address decoding still consume this incomplete
+surface. A complete replacement must lend Store and resident fields in the
+original order, then capture arbitrary update values and offending keys in
+the existing call-local retained cohort. Those captures need one fused
+pin/import installation after lexical reads, together with that cohort's
+owner-transfer and postlease retirement contracts. A visitor-only callback
+change cannot supply those ownership and exception boundaries.
+
 `otp_internal_hash.rs` implements the ERTS 29.0.5 internal hash stream for
 qualified scalar and compound sources. Immediates (small integers, atoms,
 nil, local pids and ports) take the `ihash_mix64(tagged)` fast path. Other
