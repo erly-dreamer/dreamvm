@@ -7233,14 +7233,16 @@ impl<'owner> LiveB5Source<'owner> {
                 .can_borrow_literal_origin(origin)
                 .then_some((origin, root));
         }
-        fragment
-            .detached_module_literal_origins()
-            .iter()
-            .find(|entry| {
-                entry.detached_root == root.root_location()
-                    && fragment.can_borrow_literal_origin(&entry.origin)
+        let entries = fragment.detached_module_literal_origins();
+        let index = entries
+            .binary_search_by_key(&root.root_location().same_backing_selector(), |entry| {
+                entry.detached_root.same_backing_selector()
             })
-            .map(|entry| (&entry.origin, entry.source_root))
+            .ok()?;
+        let entry = &entries[index];
+        fragment
+            .can_borrow_literal_origin(&entry.origin)
+            .then_some((&entry.origin, entry.source_root))
     }
 
     fn lookup_borrowed_literal_origin(

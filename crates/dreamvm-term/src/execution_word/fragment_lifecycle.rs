@@ -5030,7 +5030,7 @@ impl SealedUniqueFragment {
         &mut self,
         entries: impl Into<FragmentBox<DetachedModuleLiteralOrigin>>,
     ) -> Result<(), FragmentBuildRejection> {
-        let entries = entries.into();
+        let mut entries = entries.into();
         if !self.backing.detached_module_literal_origins.is_empty()
             || self.backing.activated_module_literal_origin.is_some()
         {
@@ -5046,6 +5046,15 @@ impl SealedUniqueFragment {
                 .fragment_storage
                 .resolve_location(entry.detached_root)
                 .ok_or(FragmentBuildRejection::ManifestLocus)?;
+        }
+        // Keep this exact origin vector searchable by detached root. Sorting
+        // is in place and allocation-free, before accounting or publication.
+        entries.sort_unstable_by_key(|entry| entry.detached_root.same_backing_selector());
+        if entries
+            .windows(2)
+            .any(|pair| pair[0].detached_root == pair[1].detached_root)
+        {
+            return Err(FragmentBuildRejection::ManifestMetadata);
         }
         let requested_bytes = entries
             .len()
