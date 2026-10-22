@@ -7058,13 +7058,26 @@ mod tests {
                 let (construction, service) =
                     execution_word_invocation::build_selected((*plan).clone());
                 let owner = service.upgrade().unwrap();
-                let waiter = pending(owner.request_integer_head(
+                let request = owner.request_integer_head(
                     &module,
                     entry_ip,
                     1,
                     &bifs,
                     declaration(plan.limits()),
-                ));
+                );
+                if let NativeTextRequest::Bypass(reason) = &request {
+                    let error = PreparedIntegerTextArtifactBuild::prepare(
+                        &module,
+                        module.function_at_ip(entry_ip).unwrap(),
+                        &bifs,
+                        plan.runtime().clone(),
+                    )
+                    .err();
+                    panic!(
+                        "saved-parent control {head}: admission {reason:?}, preparation {error:?}"
+                    );
+                }
+                let waiter = pending(request);
                 assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
                 provider = Some(service);
                 Scheduler::with_environment_and_native_code_service(
