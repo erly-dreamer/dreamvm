@@ -1898,14 +1898,14 @@ layout controls do not describe the selected runtime. Offline object emission
 and diagnostic inspection retain real fixture coverage. Scalar ABI
 layouts preserve historical artifact geometry without callable addresses.
 
-Private integer object emission includes an actual three-context entry adapter
-and its closed local call to the ten-argument body. Runtime, code and frame
-prefix headers are checked before body fields are loaded; incompatible or
-missing contexts refuse without reconstructing state. The physical draft uses
-fixed X/Y banks, a bounded two-word parent bank and the four-word exit output.
-These unpublished prefixes select no persistent product or runtime provider.
-The coordinated C5 product, real statepoint fingerprint, generation binding
-and consumed RunLease remain required before mapping can grant invocation.
+Private integer object emission includes a three-context entry adapter
+and its closed local call with ten scalar arguments and three context
+pointers. Runtime, code and frame prefix headers are checked before body
+fields are loaded; incompatible or missing contexts refuse without
+reconstructing state. The selected ABI 2.1 layout uses fixed X/Y banks, a
+bounded two-word parent bank and the four-word exit output. Exact product
+and provider fingerprints, generation binding and a consumed RunLease remain
+required before mapping can grant invocation.
 
 ### Retaining integer statepoints through code generation
 

@@ -52,8 +52,9 @@ The frame fields start at byte 24 and occupy successive eight-byte slots.
 Metadata contains reductions, observed interrupt, semantic source coordinate
 and active parent count. A parent record contains writable caller Y0 followed
 by a non-term return coordinate. There are no owning `Term` fields.
-Concrete providers must satisfy the existing header magic, kind, major,
-minimum minor, size and power-of-two alignment checks after product equality.
+Concrete providers must satisfy header magic, kind, exact major and minor
+version, minimum size and alignment, and power-of-two alignment checks after
+product equality.
 
 ### Bounded machine-child capability
 

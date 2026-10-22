@@ -127,8 +127,8 @@ pub(crate) enum IntegerEntryAdapterError {
 /// Emit and declare the actual public-shape entry in the body's own object.
 ///
 /// All prefixes are checked before loading their body inputs. The closed local
-/// call retains the private ten-argument signature rather than treating it as
-/// the entry ABI. Bad prefixes refuse without publishing a reconstructed state.
+/// call passes ten scalar arguments and three context pointers. Bad prefixes
+/// refuse without publishing a reconstructed state.
 #[allow(
     clippy::result_large_err,
     reason = "retain the original module error inline without allocating a new error owner"
