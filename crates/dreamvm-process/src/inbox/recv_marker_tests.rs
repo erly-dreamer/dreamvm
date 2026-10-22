@@ -252,6 +252,13 @@ fn current_word(inbox: &Inbox) -> ExecutionWord {
         .unwrap()
 }
 
+fn publish_message(inbox: &mut Inbox, word: ExecutionWord) {
+    let reservation = inbox
+        .reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1)
+        .unwrap();
+    inbox.publish_reserved_messages(reservation, Box::new([word]));
+}
+
 #[test]
 fn required_recv_markers_reserve_empty_and_refuse_protected_capacity() {
     let mut inbox = Inbox::new();
@@ -279,7 +286,7 @@ fn required_recv_marker_leaves_later_alias_at_exact_boundary_visible() {
     let proof = dreamvm_term::execution_word_proof();
     let domain = dreamvm_term::VmIdentityDomain::new();
     let mut inbox = Inbox::new();
-    inbox.push_test_message(proof.small(10).unwrap());
+    publish_message(&mut inbox, proof.small(10).unwrap());
     publish_required_marker(&mut inbox, domain.mint_ref([11, 0, 0]).unwrap());
     let alias_value = proof.small(20).unwrap();
     inbox.push_signal(Signal::AliasMsg {
@@ -289,7 +296,7 @@ fn required_recv_marker_leaves_later_alias_at_exact_boundary_visible() {
         token: ResidentInboxMsgToken::Undefined,
         priority: false,
     });
-    inbox.push_test_message(proof.small(30).unwrap());
+    publish_message(&mut inbox, proof.small(30).unwrap());
     apply_next_required_marker(&mut inbox);
     assert_eq!(
         inbox.save_ptr(),
@@ -328,7 +335,7 @@ fn required_recv_marker_preserves_priority_alias_suffix_and_save_first_terminal(
     let proof = dreamvm_term::execution_word_proof();
     let domain = dreamvm_term::VmIdentityDomain::new();
     let mut inbox = Inbox::new();
-    inbox.push_test_message(proof.small(20).unwrap());
+    publish_message(&mut inbox, proof.small(20).unwrap());
     let alias = |value, priority| Signal::AliasMsg {
         alias: domain.mint_ref([value as u32, 0, 0]).unwrap(),
         from: dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
@@ -339,7 +346,7 @@ fn required_recv_marker_preserves_priority_alias_suffix_and_save_first_terminal(
     inbox.push_signal(alias(10, true));
     publish_required_marker(&mut inbox, domain.mint_ref([21, 0, 0]).unwrap());
     inbox.push_signal(alias(30, true));
-    inbox.push_test_message(proof.small(40).unwrap());
+    publish_message(&mut inbox, proof.small(40).unwrap());
     let first = core::num::NonZeroU64::new(1).unwrap();
     assert!(matches!(
         inbox.install_resident_signal_fold_placeholder(false, first),
@@ -393,10 +400,10 @@ fn canceled_required_recv_marker_is_cursor_inert() {
     let proof = dreamvm_term::execution_word_proof();
     let domain = dreamvm_term::VmIdentityDomain::new();
     let mut inbox = Inbox::new();
-    inbox.push_test_message(proof.small(10).unwrap());
+    publish_message(&mut inbox, proof.small(10).unwrap());
     let reference = domain.mint_ref([31, 0, 0]).unwrap();
     publish_required_marker(&mut inbox, reference.clone());
-    inbox.push_test_message(proof.small(20).unwrap());
+    publish_message(&mut inbox, proof.small(20).unwrap());
     inbox.clear_recv_marker(Some(reference.ids().try_into().unwrap()), None);
     let candidate = inbox.current_beam_receive_candidate().unwrap().unwrap();
     inbox

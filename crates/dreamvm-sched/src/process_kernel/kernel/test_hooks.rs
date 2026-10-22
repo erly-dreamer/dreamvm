@@ -463,6 +463,24 @@ impl ProcessKernel {
         function_name: &str,
         arity: u32,
     ) -> bool {
+        self.test_receive_boundary(pid, module_name, function_name, arity, false)
+    }
+
+    /// Qualify the original query helper after its complete selective scan.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_at_process_info_receive_boundary(&self, pid: &DreamPid) -> bool {
+        self.test_receive_boundary(pid, "erts_internal", "await_result", 1, true)
+    }
+
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    fn test_receive_boundary(
+        &self,
+        pid: &DreamPid,
+        module_name: &str,
+        function_name: &str,
+        arity: u32,
+        allow_unmatched: bool,
+    ) -> bool {
         if !matches!(self.residents.resident_has_pending_action(pid), Ok(false))
             || self.with_resident(pid, |process| {
                 matches!(process.status, dreamvm_process::ProcessStatus::Waiting)
@@ -472,7 +490,11 @@ impl ProcessKernel {
                     && !process.has_pending_internal_system_code_checks()
                     && !process.has_pending_system_task_signal()
                     && !process.has_staged_arrival()
-                    && process.inbox.message_len() == 0
+                    && if allow_unmatched {
+                        !process.inbox.has_unscanned_message()
+                    } else {
+                        process.inbox.message_len() == 0
+                    }
             }) != Some(true)
         {
             return false;

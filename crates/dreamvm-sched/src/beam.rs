@@ -5531,6 +5531,13 @@ impl Scheduler {
             .test_at_receive_boundary(pid, module, function, arity)
     }
 
+    /// Observe the real query helper with its unmatched messages retained.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_at_process_info_receive_boundary(&self, pid: &DreamPid) -> bool {
+        self.kernel.test_at_process_info_receive_boundary(pid)
+    }
+
     /// Observe only scalar heap state for one selected resident.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]

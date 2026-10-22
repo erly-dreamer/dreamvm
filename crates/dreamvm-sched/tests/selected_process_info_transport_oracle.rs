@@ -690,25 +690,42 @@ impl Scenario {
     }
 
     fn drive_until_query_waiting(&mut self, requester: &DreamPid) {
-        self.drive_until_status(CALLER_HOME, requester, ProcessStatus::Waiting);
-        assert_eq!(
-            self.schedulers[CALLER_HOME]
-                .test_with_resident(requester, |process| process.pending_trap.is_some()),
-            Some(false),
-            "the real query helper parks in receive without a generic future",
-        );
-        #[cfg(feature = "test-observability")]
-        {
-            assert!(self.schedulers[CALLER_HOME].test_at_receive_boundary(
-                requester,
-                "erts_internal",
-                "await_result",
-                1,
-            ));
-            assert!(
-                !self.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(requester)
-            );
+        for _ in 0..DRIVE_BUDGET {
+            #[cfg(feature = "test-observability")]
+            let parked =
+                self.schedulers[CALLER_HOME].test_at_process_info_receive_boundary(requester);
+            #[cfg(not(feature = "test-observability"))]
+            let parked = self.schedulers[CALLER_HOME].test_with_resident(requester, |process| {
+                process.status == ProcessStatus::Waiting
+                    && process.pending_trap.is_none()
+                    && !process.has_staged_arrival()
+                    && process.pending_signal_len() == 0
+                    && !process.inbox.has_unscanned_message()
+            }) == Some(true);
+            if parked {
+                #[cfg(feature = "test-observability")]
+                assert!(
+                    !self.schedulers[CALLER_HOME]
+                        .test_has_parked_direct_process_bif_trap(requester)
+                );
+                return;
+            }
+            // Waiting is published before required marker ingress is serviced.
+            // Drive only the caller so no target reply can satisfy the helper.
+            match self.schedulers[CALLER_HOME].run_one() {
+                RunResult::Exception(pid, error) if &pid == requester => {
+                    panic!("query caller raised before its helper parked: {error:?}")
+                }
+                RunResult::Exited(pid, reason, _) if &pid == requester => {
+                    panic!("query caller exited before its helper parked: {reason:?}")
+                }
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("node terminated before the query helper parked")
+                }
+                _ => {}
+            }
         }
+        panic!("query caller did not finish helper ingress within the drive budget");
     }
 
     fn drive_until_status(&mut self, home: usize, pid: &DreamPid, want: ProcessStatus) {
@@ -2263,7 +2280,6 @@ fn selected_save_calls_records_real_external_calls_in_process_info() {
     );
 }
 
-
 #[cfg(feature = "test-observability")]
 #[test]
 fn process_info_promotion_refusal_retains_exact_request_and_source() {
@@ -2279,13 +2295,7 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
             atom_list(&["heap_size", "reductions"]),
         ],
     );
-    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::Waiting);
-    assert!(scenario.schedulers[CALLER_HOME].test_at_receive_boundary(
-        &requester,
-        "erts_internal",
-        "await_result",
-        1
-    ));
+    scenario.drive_until_query_waiting(&requester);
     assert_eq!(
         scenario.schedulers[CALLER_HOME]
             .test_with_resident(&requester, |process| process.pending_trap.is_some()),
@@ -2382,11 +2392,11 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
     let rows = proper_list(&reply[3]);
     assert_eq!(rows.len(), 2);
     assert_eq!(
-        *process_info_row_value(&reply[3], "heap_size"),
+        *process_info_row_value(rows[0], "heap_size"),
         Value::Small(original_heap.unwrap().0 as i64)
     );
     assert_eq!(
-        *process_info_row_value(&reply[3], "reductions"),
+        *process_info_row_value(rows[1], "reductions"),
         Value::Small(original_reductions.unwrap() as i64)
     );
     assert!(!scenario.schedulers[TARGET_HOME].test_has_resident_introspect_source(&target));
