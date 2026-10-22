@@ -44,7 +44,10 @@ impl ProcessImpl {
                 retained_pins: Vec::new(),
             },
             effect: Some(dreamvm_process::SelectedProcessBifEffect::ProcessInfo {
-                target, request, item_reductions, force_signal,
+                target,
+                request,
+                item_reductions,
+                force_signal,
             }),
         });
         Ok(())

@@ -1794,13 +1794,15 @@ impl Inbox {
                 }
             }
             self.receive_private_end += 1;
-            if let Some(reference) = marker {
-                if let Some(slot) = self.recv_markers.as_mut().and_then(|table| table.slots.iter_mut()
-                    .find(|slot| matches!(slot.state, RecvMarkerState::RequiredReady { ref_words } if ref_words == reference)))
-                {
-                    slot.ordinary_watermark = index + 1;
-                    slot.priority_watermark = self.priority_receive_private_end;
-                }
+            if let Some(reference) = marker
+                && let Some(slot) = self.recv_markers.as_mut().and_then(|table| {
+                    table.slots.iter_mut().find(|slot| {
+                        matches!(slot.state, RecvMarkerState::RequiredReady { ref_words } if ref_words == reference)
+                    })
+                })
+            {
+                slot.ordinary_watermark = index + 1;
+                slot.priority_watermark = self.priority_receive_private_end;
             }
         } else if priority == 1 {
             let index = self.priority_receive_private_end;

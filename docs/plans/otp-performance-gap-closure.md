@@ -31,9 +31,11 @@ compatibility, and distribution.
 
 ## Continuation boundary
 
-Finish the current iterator and receive-control cut, resolve the discovered
-required-test failures, integrate the accepted source, and qualify both
-repositories before pausing implementation. A later session resumes from
+The iterator and receive-control cut is integrated. The
+[iterator measurement](../perf/runs/map-next-union-2026-10-22.md) accepts its
+incremental gains and explicit control costs. Focused map-source, alias and
+regex checks qualify the discovered local correctness fixes. Complete both
+repository preflights and resolve their failures before pausing implementation. A later session resumes from
 [performance status](../perf/status.md) and the retained source, rather than
 reopening rejected experiments. The October 22 historical comparison is a
 frozen product measurement; subsequent local wins do not update its rows.

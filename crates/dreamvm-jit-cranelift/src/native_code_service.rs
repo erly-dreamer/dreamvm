@@ -7357,7 +7357,10 @@ mod tests {
                 deopt,
                 "{head}({n}, {value}): {counts:?}"
             );
-            assert_eq!(counts.exits[4], 0, "no invalid generated refusal: {counts:?}");
+            assert_eq!(
+                counts.exits[4], 0,
+                "no invalid generated refusal: {counts:?}"
+            );
             assert_eq!(control.calls, 0);
         }
     }

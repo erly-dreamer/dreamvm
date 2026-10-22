@@ -55,13 +55,23 @@ recovery standing; gains from separate campaigns cannot be added together.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [incremental map iterator](runs/map-next-union-2026-10-22.md)
+uses 15.506% to 58.501% less child CPU on its targeted owning Jemalloc
+commands. Full enumeration retains its snapshot producer. Independent control
+confirmations cost +0.395% ordered, +0.629% keys/values and +0.642% physically
+Flat CPU; those small costs are accepted. The 32-entry interval includes zero.
+This closes the measured iterator finding, not original-basket recovery or
+memory qualification.
+
 The selected [construction and subtraction root-order cuts](runs/root-order-consumers-2026-10-22.md)
 use 10.637% and 82.279% less whole-CLI CPU on their nested-key commands,
 with 12.183% and 85.969% fewer instructions. Independent short-control
 confirmations remain consistent with neutral CPU. The unchanged reduction
-corpus produces identical baseline/candidate rows, including an existing
-`re_split` allowance failure. Iterator ordering remains open; these bounded
-results establish neither original-benchmark recovery nor memory savings.
+corpus produced identical baseline/candidate rows at that frozen source,
+including a then-existing `re_split` allowance failure. The later required
+regex checks pass for both backends. These construction/subtraction results
+establish neither original-benchmark recovery nor memory savings; iterator
+qualification has its own selected result above.
 
 The selected [bounded integer machine-child capability](runs/native-machine-child-default-2026-10-22.md)
 uses 23.829% less whole-CLI CPU and 30.433% fewer instructions on the
@@ -75,15 +85,17 @@ The selected [printer root-order cut](runs/printer-root-order-2026-10-21.md)
 uses 5.190% less whole-CLI CPU on the deep-key command. The stable-output
 control costs +1.143% initially and +1.136% in independent confirmation; that
 small regression is accepted for the simpler canonical comparison boundary.
-No whole-runtime or memory-saving claim is made; iterator ordering remains open.
+No whole-runtime or memory-saving claim is made. Iterator qualification has its
+own selected result above.
 
 The [bounded Hybrid schedule merge](runs/hybrid-schedule-merge-2026-10-21.md)
 is rejected against its frozen System/global optimized-libtest baseline.
 Every initial component command costs more CPU; separate confirmations retain
 +2.468% to +20.518% costs. The candidate adds index scratch and changes metadata
 allocation geometry, with overlapping RSS ranges and no memory-saving claim.
-The iterator ordering finding stays open. This is no ordinary CLI, printer,
-Jemalloc or whole-runtime result.
+That rejected schedule does not qualify iterator ordering. The separate
+selected iterator result above owns that evidence. This is no ordinary CLI,
+printer, Jemalloc or whole-runtime result.
 
 The [retained ETF input candidate](runs/retained-etf-decode-input-2026-10-21.md)
 is rejected against the frozen ordinary CLI baseline: confirmed 32 KiB and
