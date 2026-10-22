@@ -3004,6 +3004,10 @@ the scheduler's private floor remains separate from OTP accounting. Popped
 heads remain rooted before fallible comparisons; result chunks publish before
 source roots retire. The separately registered `lists:subtract/2` provider is
 owned by `dreamvm-bif-lists` and does not use this continuation.
+The real subtraction oracle includes independently inserted nested maps above
+the small-map boundary under equal compound keys. Its large-operand case pins
+duplicate multiplicity, first-occurrence order and exact integer/float keys
+while the original receiver probes separately establish suffix identity.
 
 The selected `erts_internal:list_to_integer/2` provider retains only its
 resident list cursor and base root. It implements OTP's private reply protocol:

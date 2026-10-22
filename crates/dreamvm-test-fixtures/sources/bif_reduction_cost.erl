@@ -331,7 +331,27 @@ erlang_subtract_oracle() ->
     {Receipts,
      erlang_subtract_same([keep, x | Tail], [x], 2),
      erlang_subtract_same([keep | lists:seq(1,17)] ++ Tail,
-                         lists:seq(1,17), 18)}.
+                         lists:seq(1,17), 18),
+     erlang_subtract_compound()}.
+
+%% Both spines select the large-operand regime. Independently inserted maps
+%% cross the small-map boundary and occur inside exact compound keys. The
+%% duplicated key has three source occurrences and only two removals, so the
+%% expected result also pins first-occurrence multiplicity and source order.
+erlang_subtract_compound() ->
+    Insert = fun(I, M) -> M#{I => {I, <<I:16>>}} end,
+    InnerA = lists:foldl(Insert, #{}, lists:seq(1,33)),
+    InnerB = lists:foldl(Insert, #{}, lists:reverse(lists:seq(1,33))),
+    KeyA = {InnerA, #{nested => [payload, {leaf, <<1:3>>}]}},
+    KeyB = {InnerB, #{nested => [payload, {leaf, <<1:3>>}]}},
+    Padding = lists:duplicate(12, filler),
+    Left = [before, KeyA, {InnerA, 1}, KeyA, {InnerA, 1.0},
+            after_removal, KeyA] ++ Padding,
+    Right = [KeyB, KeyB, {InnerB, 1.0}] ++ lists:duplicate(14, absent),
+    Expected = [before, {InnerA, 1}, after_removal, KeyA] ++ Padding,
+    Result = erlang:subtract(Left, Right),
+    {not erts_debug:same(InnerA, InnerB), InnerA =:= InnerB,
+     Result =:= Expected}.
 
 erlang_subtract_fresh(L, R) ->
     Parent = self(),

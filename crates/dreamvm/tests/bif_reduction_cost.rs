@@ -591,6 +591,11 @@ fn erlang_subtraction_phase_receipts_and_suffix_identity_match_pinned_otp() {
         "OTP reuses the set-sweep suffix"
     );
 
+    assert!(
+        tuple(&expected_fields[3]).iter().all(bool_atom),
+        "OTP compound control uses distinct equal maps and preserves exact removals"
+    );
+
     let mut vm = build_vm();
     let actual = run(&mut vm, "erlang_subtract_oracle");
     assert_eq!(actual, expected);
