@@ -15,36 +15,46 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         call: dreamvm_interp::ResidentProcessBifCall,
         request: dreamvm_process::SelectedIntrospectRequest,
         item_reductions: u32,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         // Self-origin signal producers retain their original instruction
         // postlude drain. Do not turn an unrelated external signal into a
         // query-owned fold or disturb an active selective-receive candidate.
-        let parsed = task.interp.parse_direct_process_info_request(heap_scope, &call, &request)?;
+        let parsed = task
+            .interp
+            .parse_direct_process_info_request(heap_scope, &call, &request)?;
         let current_slot_spent = task.interp.current_slot_reductions();
-        let prepared = self.prepare_running_selected_introspect_plan(
-            process_bifs,
-            task,
-            heap_scope,
-            Some(port_table),
-            current_slot_spent,
-            &ProcessStatus::Running,
-            parsed,
-            false,
-        ).map_err(|failure| match failure {
-            SelectedIntrospectTargetBuildFailure::Retry => Failure::HolderAllocation,
-            SelectedIntrospectTargetBuildFailure::Fatal => Failure::TerminalInstall,
-            SelectedIntrospectTargetBuildFailure::Contained(_) => Failure::TerminalInstall,
-        })?;
+        let prepared = self
+            .prepare_running_selected_introspect_plan(
+                process_bifs,
+                task,
+                heap_scope,
+                Some(port_table),
+                current_slot_spent,
+                &ProcessStatus::Running,
+                parsed,
+                false,
+            )
+            .map_err(|failure| match failure {
+                SelectedIntrospectTargetBuildFailure::Retry => Failure::HolderAllocation,
+                SelectedIntrospectTargetBuildFailure::Fatal => Failure::TerminalInstall,
+                SelectedIntrospectTargetBuildFailure::Contained(_) => Failure::TerminalInstall,
+            })?;
         let (plan, pins, display) = prepared.ok_or(Failure::TerminalInstall)?;
         debug_assert!(display.is_none());
         let built = self.build_running_resident_stateless_term(task, heap_scope, plan, pins)?;
         // OTP-29.0.5 erl_bif_info.c::process_info_bif builds its snapshot
         // before BUMP_REDS, whose debit clamps at the current allowance.
         let allowance = u32::try_from(task.interp.fcalls.max(0)).unwrap_or(u32::MAX);
-        task.interp.charge_resident_yielding_reductions(item_reductions.min(allowance));
-        task.interp.finish_direct_process_bif_return_build(call, built.built)?;
-        report_running_resident_stateless_build_retirement(built.retirement_incident, "self-process-info");
+        task.interp
+            .charge_resident_yielding_reductions(item_reductions.min(allowance));
+        task.interp
+            .finish_direct_process_bif_return_build(call, built.built)?;
+        report_running_resident_stateless_build_retirement(
+            built.retirement_incident,
+            "self-process-info",
+        );
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
@@ -252,7 +262,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         observed_status: &ProcessStatus,
         mut parsed: dreamvm_interp::SelectedIntrospectParsedRequest,
         display: bool,
-    ) -> Result<Option<(PreparedTermBuildPlan, Vec<RegionSetPinnedTerm>, Option<Vec<u8>>)>, SelectedIntrospectTargetBuildFailure> {
+    ) -> Result<
+        Option<(
+            PreparedTermBuildPlan,
+            Vec<RegionSetPinnedTerm>,
+            Option<Vec<u8>>,
+        )>,
+        SelectedIntrospectTargetBuildFailure,
+    > {
         let heap_observation =
             if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(
                 &parsed,

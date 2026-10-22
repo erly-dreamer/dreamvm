@@ -7246,20 +7246,26 @@ fn retained_binary_pair_has_equal_full_hash_and_distinct_exact_order() {
         .unwrap();
     let mut left = ExecutionWord::nil();
     let mut right = ExecutionWord::nil();
-    assert!(owner
-        .project_owner_tuple_element_into(commit.exported_root, 0, &mut left)
-        .unwrap());
-    assert!(owner
-        .project_owner_tuple_element_into(commit.exported_root, 1, &mut right)
-        .unwrap());
+    assert!(
+        owner
+            .project_owner_tuple_element_into(commit.exported_root, 0, &mut left)
+            .unwrap()
+    );
+    assert!(
+        owner
+            .project_owner_tuple_element_into(commit.exported_root, 1, &mut right)
+            .unwrap()
+    );
     owner
         .with_owner_term_ref_pair(left, right, |left, right| {
             assert!(!left.exact_equal(&right).unwrap());
             assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
             assert_eq!(left.total_cmp(&right).unwrap(), core::cmp::Ordering::Less);
-            assert_eq!(right.total_cmp(&left).unwrap(), core::cmp::Ordering::Greater);
+            assert_eq!(
+                right.total_cmp(&left).unwrap(),
+                core::cmp::Ordering::Greater
+            );
         })
         .unwrap();
     owner.close();
 }
-

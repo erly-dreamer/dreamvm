@@ -838,20 +838,49 @@ impl ProcessImpl {
         use dreamvm_process::SelectedIntrospectRequest as Request;
         let (shape, argument, element) = match request {
             Request::DefaultList => (SelectedIntrospectShape::DefaultList, None, None),
-            Request::CurrentStacktrace => (SelectedIntrospectShape::Named("current_stacktrace"), None, None),
+            Request::CurrentStacktrace => (
+                SelectedIntrospectShape::Named("current_stacktrace"),
+                None,
+                None,
+            ),
             Request::Dictionary => (SelectedIntrospectShape::Named("dictionary"), None, None),
             Request::StackSize => (SelectedIntrospectShape::Named("stack_size"), None, None),
             Request::CatchLevel => (SelectedIntrospectShape::Named("catchlevel"), None, None),
             Request::Label => (SelectedIntrospectShape::Named("label"), None, None),
             Request::Backtrace => (SelectedIntrospectShape::Named("backtrace"), None, None),
-            Request::CurrentFunction => (SelectedIntrospectShape::Named("current_function"), None, None),
-            Request::CurrentLocation => (SelectedIntrospectShape::Named("current_location"), None, None),
-            Request::GcInfo => (SelectedIntrospectShape::Named("garbage_collection_info"), None, None),
-            Request::DictionaryKey { request_argument, tuple_element } => (
-                SelectedIntrospectShape::DictionaryKey, Some(*request_argument), Some(*tuple_element),
+            Request::CurrentFunction => (
+                SelectedIntrospectShape::Named("current_function"),
+                None,
+                None,
             ),
-            Request::OwnerRead { request_argument } => (SelectedIntrospectShape::OwnerRead, Some(*request_argument), None),
-            Request::KeyList { request_argument } => (SelectedIntrospectShape::KeyList, Some(*request_argument), None),
+            Request::CurrentLocation => (
+                SelectedIntrospectShape::Named("current_location"),
+                None,
+                None,
+            ),
+            Request::GcInfo => (
+                SelectedIntrospectShape::Named("garbage_collection_info"),
+                None,
+                None,
+            ),
+            Request::DictionaryKey {
+                request_argument,
+                tuple_element,
+            } => (
+                SelectedIntrospectShape::DictionaryKey,
+                Some(*request_argument),
+                Some(*tuple_element),
+            ),
+            Request::OwnerRead { request_argument } => (
+                SelectedIntrospectShape::OwnerRead,
+                Some(*request_argument),
+                None,
+            ),
+            Request::KeyList { request_argument } => (
+                SelectedIntrospectShape::KeyList,
+                Some(*request_argument),
+                None,
+            ),
             Request::Debugger(_) | Request::TraceInfo { .. } | Request::ProcessDisplay => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
             }
@@ -861,16 +890,20 @@ impl ProcessImpl {
             return Self::parse_selected_introspect_shape(shape, None);
         };
         let word = self.direct_process_bif_argument_word(call, argument)?;
-        scope.with_term_ref(word, |source| {
-            if let Some(element) = element {
-                source.with_tuple_element(element, |key| {
-                    Self::parse_selected_introspect_shape(shape, Some(key))
-                }).map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?
-            } else {
-                Self::parse_selected_introspect_shape(shape, Some(source))
-            }
-        }).map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+        scope
+            .with_term_ref(word, |source| {
+                if let Some(element) = element {
+                    source
+                        .with_tuple_element(element, |key| {
+                            Self::parse_selected_introspect_shape(shape, Some(key))
+                        })
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                        .ok_or(ResidentStatelessBifFailure::TerminalInstall)?
+                } else {
+                    Self::parse_selected_introspect_shape(shape, Some(source))
+                }
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
     }
 
     fn parse_selected_introspect_shape(
@@ -899,67 +932,73 @@ impl ProcessImpl {
                 false
             }
             SelectedIntrospectShape::DictionaryKey => {
-                let pin = source.ok_or(ResidentStatelessBifFailure::StaleRequest)?
-                    .pin().map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let pin = source
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                    .pin()
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 pins.push(pin);
                 keys.push(SelectedIntrospectParsedKey::DictionaryLookup { key_pin: 0 });
                 false
             }
             SelectedIntrospectShape::OwnerRead => {
-                let name = source.ok_or(ResidentStatelessBifFailure::StaleRequest)?
-                    .as_atom().map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let name = source
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                    .as_atom()
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let name = name.ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
                 keys.push(SelectedIntrospectParsedKey::Atom(name));
                 false
             }
             SelectedIntrospectShape::KeyList => {
                 let mut rejected = false;
-                let visit = source.ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                let visit = source
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?
                     .visit_list(usize::MAX, |item| {
-                            let RegionSetListItem::Element(item) = item else {
-                                rejected = true;
-                                return false;
-                            };
-                            match item.as_atom() {
-                                Ok(Some(name)) => {
-                                    keys.push(SelectedIntrospectParsedKey::Atom(name));
-                                    true
-                                }
-                                Ok(None) => {
-                                    let dictionary = item.tuple_arity().ok().flatten() == Some(2)
-                                        && item
-                                            .with_tuple_element(0, |tag| tag.as_atom())
-                                            .ok()
-                                            .flatten()
-                                            .and_then(Result::ok)
-                                            .flatten()
-                                            .is_some_and(|tag| tag.as_str() == "dictionary");
-                                    if !dictionary {
-                                        rejected = true;
-                                        return false;
-                                    }
-                                    let pin = item
-                                        .with_tuple_element(1, |key| key.pin())
+                        let RegionSetListItem::Element(item) = item else {
+                            rejected = true;
+                            return false;
+                        };
+                        match item.as_atom() {
+                            Ok(Some(name)) => {
+                                keys.push(SelectedIntrospectParsedKey::Atom(name));
+                                true
+                            }
+                            Ok(None) => {
+                                let dictionary = item.tuple_arity().ok().flatten() == Some(2)
+                                    && item
+                                        .with_tuple_element(0, |tag| tag.as_atom())
                                         .ok()
                                         .flatten()
-                                        .and_then(Result::ok);
-                                    let Some(pin) = pin else {
-                                        rejected = true;
-                                        return false;
-                                    };
-                                    let key_pin = pins.len();
-                                    pins.push(pin);
-                                    keys.push(SelectedIntrospectParsedKey::DictionaryLookup {
-                                        key_pin,
-                                    });
-                                    true
-                                }
-                                Err(_) => {
+                                        .and_then(Result::ok)
+                                        .flatten()
+                                        .is_some_and(|tag| tag.as_str() == "dictionary");
+                                if !dictionary {
                                     rejected = true;
-                                    false
+                                    return false;
                                 }
+                                let pin = item
+                                    .with_tuple_element(1, |key| key.pin())
+                                    .ok()
+                                    .flatten()
+                                    .and_then(Result::ok);
+                                let Some(pin) = pin else {
+                                    rejected = true;
+                                    return false;
+                                };
+                                let key_pin = pins.len();
+                                pins.push(pin);
+                                keys.push(SelectedIntrospectParsedKey::DictionaryLookup {
+                                    key_pin,
+                                });
+                                true
                             }
-                    }).map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                            Err(_) => {
+                                rejected = true;
+                                false
+                            }
+                        }
+                    })
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
                     return Err(ResidentStatelessBifFailure::TerminalInstall);
                 }

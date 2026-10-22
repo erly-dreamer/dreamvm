@@ -1627,40 +1627,73 @@ fn self_process_info_preserves_selected_receive_candidate() {
         fixture.display(),
     );
     let output = std::process::Command::new(otp.executable("erl").expect("pinned erl executable"))
-        .args(["-noshell", "-eval", &eval]).output().expect("run selected-receive self-query oracle");
-    assert!(output.status.success(), "selected-receive oracle failed: {}", String::from_utf8_lossy(&output.stderr));
+        .args(["-noshell", "-eval", &eval])
+        .output()
+        .expect("run selected-receive self-query oracle");
+    assert!(
+        output.status.success(),
+        "selected-receive oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let expected = dreamvm_test_harness::parse_term_notation(
-        String::from_utf8(output.stdout).expect("OTP notation is UTF-8").trim(),
-    ).expect("parse selected-receive oracle");
+        String::from_utf8(output.stdout)
+            .expect("OTP notation is UTF-8")
+            .trim(),
+    )
+    .expect("parse selected-receive oracle");
     let mut harness = dreamvm_test_harness::Harness::new();
-    harness.load_fixture("receive_self_probe").expect("load selected-receive self-query fixture");
-    harness.load_fixture(FIXTURE).expect("load self-query sender fixture");
+    harness
+        .load_fixture("receive_self_probe")
+        .expect("load selected-receive self-query fixture");
+    harness
+        .load_fixture(FIXTURE)
+        .expect("load self-query sender fixture");
     let result = harness.run_scheduled_etf(FIXTURE, "self_query_receive_probe", &[]);
-    let actual = dreamvm_etf::owned_to_etf(result.expect_ok()).expect("selected-receive result is portable");
-    assert_eq!(actual, expected, "the query preserves the original candidate and unread order");
+    let actual =
+        dreamvm_etf::owned_to_etf(result.expect_ok()).expect("selected-receive result is portable");
+    assert_eq!(
+        actual, expected,
+        "the query preserves the original candidate and unread order"
+    );
 }
 
 #[test]
 fn direct_self_process_info_contract_matches_pinned_otp() {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("the pinned OTP installation is available");
-    otp.require_canonical_beam().expect("the self-query oracle must be C BEAM");
+    otp.require_canonical_beam()
+        .expect("the self-query oracle must be C BEAM");
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
     let eval = format!(
         "{{module,{FIXTURE}}} = code:load_abs(\"{}\"), io:format(\"~w~n\", [{FIXTURE}:self_query_contract()]), halt().",
         fixture.display(),
     );
     let output = std::process::Command::new(otp.executable("erl").expect("pinned erl executable"))
-        .args(["-noshell", "-eval", &eval]).output().expect("run self-query oracle");
-    assert!(output.status.success(), "self-query oracle failed: {}", String::from_utf8_lossy(&output.stderr));
+        .args(["-noshell", "-eval", &eval])
+        .output()
+        .expect("run self-query oracle");
+    assert!(
+        output.status.success(),
+        "self-query oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let expected = dreamvm_test_harness::parse_term_notation(
-        String::from_utf8(output.stdout).expect("OTP notation is UTF-8").trim(),
-    ).expect("parse self-query oracle");
+        String::from_utf8(output.stdout)
+            .expect("OTP notation is UTF-8")
+            .trim(),
+    )
+    .expect("parse self-query oracle");
     let mut harness = dreamvm_test_harness::Harness::new();
-    harness.load_fixture(FIXTURE).expect("load self-query fixture");
+    harness
+        .load_fixture(FIXTURE)
+        .expect("load self-query fixture");
     let result = harness.run_scheduled_etf(FIXTURE, "self_query_contract", &[]);
-    let actual = dreamvm_etf::owned_to_etf(result.expect_ok()).expect("self-query result is portable");
-    assert_eq!(actual, expected, "self query behavior and raw item receipts match OTP");
+    let actual =
+        dreamvm_etf::owned_to_etf(result.expect_ok()).expect("self-query result is portable");
+    assert_eq!(
+        actual, expected,
+        "self query behavior and raw item receipts match OTP"
+    );
 }
 
 #[test]

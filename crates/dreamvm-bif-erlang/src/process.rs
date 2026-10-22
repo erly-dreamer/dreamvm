@@ -137,10 +137,23 @@ pub const PROCESS_INFO_1_COST: u32 = 0;
 /// Default process-info keys selected by OTP's pi_1_keys array.
 #[doc(hidden)]
 pub const PROCESS_INFO_DEFAULT_KEYS: &[&str] = &[
-    "registered_name", "current_function", "initial_call", "status",
-    "message_queue_len", "links", "dictionary", "trap_exit", "error_handler",
-    "priority", "group_leader", "total_heap_size", "heap_size", "stack_size",
-    "reductions", "garbage_collection", "suspending",
+    "registered_name",
+    "current_function",
+    "initial_call",
+    "status",
+    "message_queue_len",
+    "links",
+    "dictionary",
+    "trap_exit",
+    "error_handler",
+    "priority",
+    "group_leader",
+    "total_heap_size",
+    "heap_size",
+    "stack_size",
+    "reductions",
+    "garbage_collection",
+    "suspending",
 ];
 /// Reduction cost for `erlang:function_exported/3`.
 pub const FUNCTION_EXPORTED_COST: u32 = 1;
@@ -3524,7 +3537,11 @@ fn bif_process_info_1_selected<'call>(
                     .expect("a rejected undefined build leaves the exception terminal available")
             });
     }
-    let wait = match process.select_introspection(target, SelectedIntrospectRequest::DefaultList, PROCESS_INFO_DEFAULT_KEYS.len() as u32) {
+    let wait = match process.select_introspection(
+        target,
+        SelectedIntrospectRequest::DefaultList,
+        PROCESS_INFO_DEFAULT_KEYS.len() as u32,
+    ) {
         Ok(wait) => wait,
         Err(()) => {
             return call
@@ -6398,15 +6415,15 @@ fn bif_process_display_selected<'call>(
                     .expect("a refused display result retains its exception terminal")
             });
     };
-    let wait = match process.select_introspection(target, SelectedIntrospectRequest::ProcessDisplay, 0)
-    {
-        Ok(wait) => wait,
-        Err(()) => {
-            return call
-                .raise(ExceptionSpec::RustPanic)
-                .expect("a refused display effect retains its exception terminal");
-        }
-    };
+    let wait =
+        match process.select_introspection(target, SelectedIntrospectRequest::ProcessDisplay, 0) {
+            Ok(wait) => wait,
+            Err(()) => {
+                return call
+                    .raise(ExceptionSpec::RustPanic)
+                    .expect("a refused display effect retains its exception terminal");
+            }
+        };
     dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
         match wait.await {
             dreamvm_resources::ResidentIntrospectResult::Undefined => {

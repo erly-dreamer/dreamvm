@@ -1759,18 +1759,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }),
             ) if target == self.process().pid
                 && requester == target
-                && process_table.entry_view(call.bif().slot()).is_some_and(|entry| {
-                    entry.native_impl == "dreamvm-bif-erlang"
-                        && entry.module == "erlang"
-                        && entry.function == "process_info"
-                        && matches!(entry.arity, 1 | 2)
-                }) => {
+                && process_table
+                    .entry_view(call.bif().slot())
+                    .is_some_and(|entry| {
+                        entry.native_impl == "dreamvm-bif-erlang"
+                            && entry.module == "erlang"
+                            && entry.function == "process_info"
+                            && matches!(entry.arity, 1 | 2)
+                    }) =>
+            {
                 // No request or reply has been published. These rootless
                 // channel ends hold no user result or detached source.
                 drop(future);
                 drop(ack);
                 return self.settle_running_self_process_info(
-                    task, heap_scope, process_table, port_table, call, request, item_reductions,
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    request,
+                    item_reductions,
                 );
             }
             (invocation, Some(dreamvm_process::SelectedProcessBifEffect::Apply(mut request))) => {
