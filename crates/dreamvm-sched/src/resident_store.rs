@@ -1021,28 +1021,63 @@ impl ResidentExecution {
     }
 }
 
-/// Progress of the original resident's required self-signal prefix.
-/// The fixed count excludes arrivals accepted after Service begins. No
-/// bytecode producer runs while that same Service retains the obligation.
+/// The one rootless progress owner for an exact resident's required prefix.
+/// Its fixed count excludes later arrivals. A completed instruction fetch
+/// retains its receipt until that same instruction acknowledges it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelfSignalDrain {
+pub(crate) enum RequiredInboxPrefix {
     Idle,
     Requested,
     #[cfg(any(feature = "beam", test))]
     Draining {
+        reason: RequiredInboxPrefixReason,
         staged_left: usize,
     },
+    #[cfg(any(feature = "beam", test))]
+    Ready(dreamvm_process::ResidentInboxFetchKind),
 }
 
-impl SelfSignalDrain {
-    fn is_pending(self) -> bool {
+#[cfg(any(feature = "beam", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequiredInboxPrefixReason {
+    SelfSignals,
+    Fetch(dreamvm_process::ResidentInboxFetchKind),
+    ControlSignals,
+}
+
+impl RequiredInboxPrefix {
+    pub(crate) fn is_pending(self) -> bool {
         !matches!(self, Self::Idle)
+    }
+
+    pub(crate) fn needs_service(self) -> bool {
+        match self {
+            Self::Idle => false,
+            #[cfg(any(feature = "beam", test))]
+            Self::Ready(_) => false,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn is_ready(self) -> bool {
+        #[cfg(any(feature = "beam", test))]
+        if matches!(self, Self::Ready(_)) {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn folds_signals(self) -> bool {
+        !matches!(self,
+            Self::Draining { reason: RequiredInboxPrefixReason::Fetch(dreamvm_process::ResidentInboxFetchKind::Free), .. }
+                | Self::Ready(dreamvm_process::ResidentInboxFetchKind::Free))
     }
 
     fn request(&mut self) {
         #[cfg(any(feature = "beam", test))]
         assert!(
-            !matches!(self, Self::Draining { .. }),
+            !matches!(self, Self::Draining { .. } | Self::Ready(_)),
             "a self-signal producer cannot execute inside its retained Service"
         );
         *self = Self::Requested;
@@ -1108,7 +1143,7 @@ pub(crate) struct ResidentBodyContents {
     pub(crate) startup_cleanup: Option<ExactChildCleanup>,
     pending_self_gc: bool,
     pending_self_system_task: bool,
-    pending_self_signal_drain: SelfSignalDrain,
+    required_inbox_prefix: RequiredInboxPrefix,
     /// Move-only scheduler attachment half of one selected owner-exit retry.
     pub(crate) pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
     /// Coalesced stable-ingress and selected system-task retry nomination.
@@ -1331,7 +1366,7 @@ impl ResidentBody {
             startup_cleanup,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
 
             pending_owner_exit,
 
@@ -1352,7 +1387,7 @@ impl ResidentBody {
         let _: &Option<ExactChildCleanup> = startup_cleanup;
         let _: &bool = pending_self_gc;
         let _: &bool = pending_self_system_task;
-        let _: &SelfSignalDrain = pending_self_signal_drain;
+        let _: &RequiredInboxPrefix = required_inbox_prefix;
 
         let _: &Option<crate::process_kernel::PendingSelectedResidentTerminal> = pending_owner_exit;
 
@@ -1430,7 +1465,7 @@ impl ResidentBody {
                     startup_cleanup,
                     pending_self_gc: false,
                     pending_self_system_task: false,
-                    pending_self_signal_drain: SelfSignalDrain::Idle,
+                    required_inbox_prefix: RequiredInboxPrefix::Idle,
 
                     pending_owner_exit: None,
 
@@ -1641,7 +1676,7 @@ pub(crate) struct ResidentBodyOwnerOriginalMetadata {
     startup_cleanup: Option<ExactChildCleanup>,
     pending_self_gc: bool,
     pending_self_system_task: bool,
-    pending_self_signal_drain: SelfSignalDrain,
+    required_inbox_prefix: RequiredInboxPrefix,
     pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
     pending_service: Option<PendingResidentServiceRetry>,
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
@@ -1658,7 +1693,7 @@ pub(crate) struct ResidentBodyOwnerMetadata {
     startup_cleanup: Option<ExactChildCleanup>,
     pending_self_gc: bool,
     pending_self_system_task: bool,
-    pending_self_signal_drain: SelfSignalDrain,
+    required_inbox_prefix: RequiredInboxPrefix,
     pending_service: Option<PendingResidentServiceRetry>,
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
     terminals: crate::process_kernel::ResidentBodyTerminalsFlight,
@@ -1680,7 +1715,7 @@ impl ResidentBodyOwnerOriginalMetadata {
             startup_cleanup,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
             pending_owner_exit,
             pending_service,
             pending_relationship_trace,
@@ -1696,7 +1731,7 @@ impl ResidentBodyOwnerOriginalMetadata {
             startup_cleanup,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
             pending_owner_exit,
             pending_service,
             pending_relationship_trace,
@@ -1726,7 +1761,7 @@ impl ResidentBodyOwnerOriginalMetadata {
             startup_cleanup,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
             pending_owner_exit,
             pending_service,
             pending_relationship_trace,
@@ -1748,7 +1783,7 @@ impl ResidentBodyOwnerOriginalMetadata {
                 startup_cleanup,
                 pending_self_gc,
                 pending_self_system_task,
-                pending_self_signal_drain,
+                required_inbox_prefix,
                 pending_service,
                 pending_relationship_trace,
                 process,
@@ -1774,7 +1809,7 @@ impl ResidentBodyOwnerMetadata {
             startup_cleanup,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
             pending_service,
             pending_relationship_trace,
             process,
@@ -1791,7 +1826,7 @@ impl ResidentBodyOwnerMetadata {
             startup_cleanup,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
             pending_owner_exit,
             pending_service,
             pending_relationship_trace,
@@ -2500,7 +2535,7 @@ impl ResidentStore {
             startup_cleanup,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
             pending_owner_exit,
             pending_service,
             pending_relationship_trace,
@@ -2517,7 +2552,7 @@ impl ResidentStore {
             startup_cleanup,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
             pending_owner_exit,
             pending_service,
             pending_relationship_trace,
@@ -5848,15 +5883,12 @@ impl ResidentStore {
     pub(crate) fn resident_self_signal_drain(
         &self,
         pid: &Pid,
-    ) -> Result<Option<(bool, bool)>, ResidentSeatError> {
+    ) -> Result<Option<RequiredInboxPrefix>, ResidentSeatError> {
         let Some(address) = self.live_observation_address(pid)? else {
             return Ok(None);
         };
-        let state = self.resident_body(address).pending_self_signal_drain;
-        Ok(Some((
-            state.is_pending(),
-            matches!(state, SelfSignalDrain::Draining { .. }),
-        )))
+        let state = self.resident_body(address).required_inbox_prefix;
+        Ok(Some(state))
     }
 
     #[cfg(any(feature = "beam", test))]
@@ -9581,7 +9613,7 @@ impl<'store> RunLease<'store> {
             startup_cleanup,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
 
             pending_owner_exit: _,
 
@@ -9601,7 +9633,7 @@ impl<'store> RunLease<'store> {
         let _: &Option<ExactChildCleanup> = startup_cleanup;
         let _: &bool = pending_self_gc;
         let _: &bool = pending_self_system_task;
-        let _: &SelfSignalDrain = pending_self_signal_drain;
+        let _: &RequiredInboxPrefix = required_inbox_prefix;
 
         let _: &Option<PendingResidentServiceRetry> = pending_service;
         #[cfg(feature = "beam")]
@@ -9678,7 +9710,7 @@ impl<'store> RunLease<'store> {
             startup_cleanup,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
 
             pending_owner_exit: _,
 
@@ -9716,7 +9748,7 @@ impl<'store> RunLease<'store> {
                     startup_cleanup,
                     pending_self_gc,
                     pending_self_system_task,
-                    pending_self_signal_drain,
+                    required_inbox_prefix,
                     pending_service,
                     process,
                     store,
@@ -10217,7 +10249,7 @@ impl<'store> RunLease<'store> {
                 startup_cleanup: _,
             pending_self_gc,
             pending_self_system_task,
-            pending_self_signal_drain,
+            required_inbox_prefix,
             pending_owner_exit: _,
             pending_service,
             deferred_owner_exit: _,
@@ -10245,7 +10277,7 @@ impl<'store> RunLease<'store> {
                     startup_cleanup,
                     pending_self_gc,
                     pending_self_system_task,
-                    pending_self_signal_drain,
+                    required_inbox_prefix,
                     pending_service,
                     process,
                     store,
@@ -10851,12 +10883,12 @@ impl<'store> RunLease<'store> {
 
     #[cfg(test)]
     pub(crate) fn request_self_signal_drain(&mut self) {
-        self.body_mut().pending_self_signal_drain.request();
+        self.body_mut().required_inbox_prefix.request();
     }
 
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn has_self_signal_drain(&self) -> bool {
-        self.body().pending_self_signal_drain.is_pending()
+        self.body().required_inbox_prefix.is_pending()
     }
 
     /// Visit one exact peer while retaining the current resident lease.
@@ -11307,7 +11339,7 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     startup_cleanup: &'scope mut Option<ExactChildCleanup>,
     pending_self_gc: &'scope mut bool,
     pending_self_system_task: &'scope mut bool,
-    pending_self_signal_drain: &'scope mut SelfSignalDrain,
+    required_inbox_prefix: &'scope mut RequiredInboxPrefix,
 
     pending_service: &'scope mut Option<PendingResidentServiceRetry>,
     process: &'scope mut Process,
@@ -11533,7 +11565,7 @@ impl ActiveBeamResidentScope<'_> {
             || self.store.queued_count() != 0
             || *self.pending_self_gc
             || *self.pending_self_system_task
-            || self.pending_self_signal_drain.is_pending()
+            || self.required_inbox_prefix.is_pending()
             || self.pending_service.is_some()
             || self.has_current_pending_action()
         {
@@ -11864,39 +11896,103 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     pub(crate) fn request_self_signal_drain(&mut self) {
-        self.pending_self_signal_drain.request();
+        self.required_inbox_prefix.request();
     }
 
     pub(crate) fn has_self_signal_drain(&self) -> bool {
-        self.pending_self_signal_drain.is_pending()
+        self.required_inbox_prefix.is_pending()
+    }
+
+    pub(crate) fn required_inbox_prefix_needs_service(&self) -> bool {
+        self.required_inbox_prefix.needs_service()
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn begin_self_signal_drain(&mut self, staged_left: usize) {
-        if matches!(self.pending_self_signal_drain, SelfSignalDrain::Requested) {
-            *self.pending_self_signal_drain = SelfSignalDrain::Draining { staged_left };
+    pub(crate) fn acknowledge_current_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> bool {
+        if let RequiredInboxPrefix::Ready(ready) = *self.required_inbox_prefix {
+            assert_eq!(ready, kind, "only the original opcode acknowledges its fetch");
+            *self.required_inbox_prefix = RequiredInboxPrefix::Idle;
+            true
+        } else {
+            false
         }
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn begin_current_inbox_fetch(
+        &mut self,
+        key: &dreamvm_process::LocalPidKey,
+        kind: dreamvm_process::ResidentInboxFetchKind,
+    ) -> dreamvm_process::ResidentInboxFetchStep {
+        use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
+        assert_eq!(ResidentKey::from_local_key(&self.store.identity_domain, key), Some(self.address.key),
+            "an inbox fetch names its exact current resident");
+        match *self.required_inbox_prefix {
+            RequiredInboxPrefix::Ready(ready) => {
+                assert_eq!(ready, kind, "only the original opcode acknowledges its fetch");
+                *self.required_inbox_prefix = RequiredInboxPrefix::Idle;
+                ResidentInboxFetchStep::Complete { charge: false }
+            }
+            RequiredInboxPrefix::Idle => {
+                let owner = self.process.take_arrival_owner_claim();
+                let staged_left = owner.as_ref().map_or(0, |owner| owner.pending_len());
+                if let Some(owner) = owner {
+                    self.process.restore_arrival_owner_claim(owner);
+                }
+                self.process.inbox.fetch_normalized_receive_prefix();
+                let charge = kind == ResidentInboxFetchKind::Receive;
+                if staged_left == 0 {
+                    ResidentInboxFetchStep::Complete { charge }
+                } else {
+                    *self.required_inbox_prefix = RequiredInboxPrefix::Draining {
+                        reason: RequiredInboxPrefixReason::Fetch(kind),
+                        staged_left,
+                    };
+                    ResidentInboxFetchStep::Service { charge }
+                }
+            }
+            _ => ResidentInboxFetchStep::Service { charge: false },
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn begin_self_signal_drain(&mut self, staged_left: usize) {
+        if matches!(self.required_inbox_prefix, RequiredInboxPrefix::Requested) {
+            *self.required_inbox_prefix = RequiredInboxPrefix::Draining { reason: RequiredInboxPrefixReason::SelfSignals, staged_left };
+            self.process.inbox.fetch_normalized_receive_prefix();
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn required_inbox_prefix_folds_signals(&self) -> bool {
+        self.required_inbox_prefix.folds_signals()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn required_inbox_prefix_ready(&self) -> bool {
+        self.required_inbox_prefix.is_ready()
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn self_signal_drain_requested(&self) -> bool {
-        matches!(self.pending_self_signal_drain, SelfSignalDrain::Requested)
+        matches!(self.required_inbox_prefix, RequiredInboxPrefix::Requested)
     }
 
     #[cfg(feature = "beam")]
     pub(crate) fn self_signal_drain_frontier_reached(&self) -> bool {
         matches!(
-            self.pending_self_signal_drain,
-            SelfSignalDrain::Draining { staged_left: 0 }
+            self.required_inbox_prefix,
+            RequiredInboxPrefix::Draining { staged_left: 0, .. } | RequiredInboxPrefix::Ready(_)
         )
     }
 
     #[cfg(feature = "beam")]
     pub(crate) fn commit_self_signal_drain_front(&mut self) {
-        if let SelfSignalDrain::Draining { staged_left } = self.pending_self_signal_drain {
+        if let RequiredInboxPrefix::Draining { staged_left, .. } = self.required_inbox_prefix {
             *staged_left = staged_left
                 .checked_sub(1)
                 .expect("one required arrival front belongs to the captured prefix");
+            self.process.inbox.fetch_normalized_receive_prefix();
         }
     }
 
@@ -11904,13 +12000,17 @@ impl ActiveBeamResidentScope<'_> {
     /// Only its scalar prefix progress retires; accepted sources keep their FIFO.
     #[cfg(feature = "beam")]
     pub(crate) fn cancel_self_signal_drain_for_terminal(&mut self) {
-        *self.pending_self_signal_drain = SelfSignalDrain::Idle;
+        *self.required_inbox_prefix = RequiredInboxPrefix::Idle;
     }
 
     #[cfg(feature = "beam")]
     pub(crate) fn complete_self_signal_drain(&mut self) {
         assert!(self.self_signal_drain_frontier_reached());
-        *self.pending_self_signal_drain = SelfSignalDrain::Idle;
+        *self.required_inbox_prefix = match *self.required_inbox_prefix {
+            RequiredInboxPrefix::Draining { reason: RequiredInboxPrefixReason::Fetch(kind), .. }
+                | RequiredInboxPrefix::Ready(kind) => RequiredInboxPrefix::Ready(kind),
+            _ => RequiredInboxPrefix::Idle,
+        };
     }
 
     pub(crate) fn with_peer_process_address_mut<R>(
@@ -11980,7 +12080,7 @@ impl ActiveBeamResidentScope<'_> {
                 }
                 _ => None,
             };
-            let front_publication_ready = !peer.pending_self_signal_drain.is_pending() && matches!(
+            let front_publication_ready = !peer.required_inbox_prefix.is_pending() && matches!(
                 &peer.execution,
                 ResidentExecution::Active(ActiveExecution::Beam(task))
                     if !task.as_ref().interp.has_active_resident_receive_candidate()
@@ -12039,7 +12139,7 @@ impl ActiveBeamResidentScope<'_> {
             ResidentExecution::Active(ActiveExecution::Beam(task)) => Some(task.interp.stack_words),
             _ => None,
         };
-        let ready = !body.pending_self_signal_drain.is_pending()
+        let ready = !body.required_inbox_prefix.is_pending()
             && !pending_special
             && action.insert
             && action.address == address
@@ -13087,7 +13187,7 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
         startup_cleanup,
         pending_self_gc: _,
         pending_self_system_task: _,
-        pending_self_signal_drain: _,
+        required_inbox_prefix: _,
 
         pending_owner_exit,
 
@@ -15645,7 +15745,7 @@ mod tests {
             .lease(address)
             .expect("the same resident reenters");
         assert!(lease.has_self_signal_drain());
-        lease.body_mut().pending_self_signal_drain = SelfSignalDrain::Draining { staged_left: 0 };
+        lease.body_mut().required_inbox_prefix = RequiredInboxPrefix::Draining { reason: RequiredInboxPrefixReason::SelfSignals, staged_left: 0 };
         lease
             .restore_origin()
             .expect("retain the original completion purpose");
@@ -15654,7 +15754,7 @@ mod tests {
             .lease(address)
             .expect("the same Service resumes");
         assert!(lease.has_self_signal_drain());
-        lease.body_mut().pending_self_signal_drain = SelfSignalDrain::Idle;
+        lease.body_mut().required_inbox_prefix = RequiredInboxPrefix::Idle;
         assert!(!lease.has_self_signal_drain());
         lease.finish_parked();
     }

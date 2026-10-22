@@ -3,6 +3,29 @@
 use super::*;
 
 impl<'a> ResidentOps<'a> {
+    /// Begin or acknowledge the original instruction's outer-queue fetch.
+    /// Prefix progress belongs to the existing resident Service owner.
+    #[doc(hidden)]
+    pub fn begin_exact_current_inbox_fetch(
+        &mut self,
+        kind: ResidentInboxFetchKind,
+    ) -> ResidentInboxFetchStep {
+        let current = self.current.expect("an inbox fetch requires the exact current resident");
+        self.backend.begin_current_inbox_fetch(current.key, kind)
+    }
+
+    /// Consume only the completed fetch retained for this original opcode.
+    #[doc(hidden)]
+    pub fn acknowledge_exact_current_inbox_fetch(&mut self, kind: ResidentInboxFetchKind) -> bool {
+        self.backend.acknowledge_current_inbox_fetch(kind)
+    }
+
+    /// Inspect the existing BEAM cursor inside its owner-fetched prefix.
+    #[doc(hidden)]
+    pub fn exact_current_has_private_receive_candidate(&self) -> bool {
+        self.read_current_process(|process| process.is_some_and(|process| process.inbox.has_private_receive_candidate()))
+    }
+
     /// Try the original slot's non-suspending same-owner send consumer.
     /// A miss publishes nothing and leaves owning settlement available.
     #[doc(hidden)]

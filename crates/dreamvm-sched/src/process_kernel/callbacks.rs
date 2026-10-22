@@ -351,6 +351,43 @@ impl ResidentAccess<'_> {
             Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
         }
     }
+
+    fn required_inbox_prefix_needs_service(&self) -> bool {
+        match self {
+            Self::Current(lease) => lease.required_inbox_prefix_needs_service(),
+            Self::Unleased(_) => false,
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn required_inbox_prefix_ready(&self) -> bool {
+        match self {
+            Self::Current(lease) => lease.required_inbox_prefix_ready(),
+            Self::Unleased(_) => false,
+        }
+    }
+
+    fn begin_current_inbox_fetch(
+        &mut self,
+        key: &dreamvm_process::LocalPidKey,
+        kind: dreamvm_process::ResidentInboxFetchKind,
+    ) -> dreamvm_process::ResidentInboxFetchStep {
+        #[cfg(feature = "beam")]
+        if let Self::Current(lease) = self {
+            return lease.begin_current_inbox_fetch(key, kind);
+        }
+        let _ = (key, kind);
+        Self::no_leased_owner("an instruction inbox fetch")
+    }
+
+    fn acknowledge_current_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> bool {
+        #[cfg(feature = "beam")]
+        if let Self::Current(lease) = self {
+            return lease.acknowledge_current_inbox_fetch(kind);
+        }
+        let _ = kind;
+        false
+    }
 }
 
 pub(crate) struct ResidentCallbackContext<'context, 'store> {
@@ -591,6 +628,8 @@ impl ResidentCallbackContext<'_, '_> {
                 arm_pending_self_gc: Self::arm_pending_self_gc,
                 arm_pending_self_system_task: Self::arm_pending_self_system_task,
                 arm_pending_self_signal_drain: Self::arm_pending_self_signal_drain,
+                begin_current_inbox_fetch: Self::begin_current_inbox_fetch,
+                acknowledge_current_inbox_fetch: Self::acknowledge_current_inbox_fetch,
 
                 queue_dist_monitor: Self::queue_dist_monitor,
                 queue_dist_demonitor: Self::queue_dist_demonitor,
@@ -1982,7 +2021,7 @@ impl ResidentCallbackContext<'_, '_> {
         if preemptible && (self.residents.take_self_gc() || self.residents.take_self_system_task())
         {
             ResidentInstructionAction::Yield
-        } else if self.residents.has_self_signal_drain() {
+        } else if self.residents.required_inbox_prefix_needs_service() {
             ResidentInstructionAction::DrainSignals
         } else {
             ResidentInstructionAction::Continue
@@ -1999,6 +2038,18 @@ impl ResidentCallbackContext<'_, '_> {
 
     fn arm_pending_self_signal_drain(&mut self) {
         self.residents.request_self_signal_drain();
+    }
+
+    fn begin_current_inbox_fetch(
+        &mut self,
+        key: &dreamvm_process::LocalPidKey,
+        kind: dreamvm_process::ResidentInboxFetchKind,
+    ) -> dreamvm_process::ResidentInboxFetchStep {
+        self.residents.begin_current_inbox_fetch(key, kind)
+    }
+
+    fn acknowledge_current_inbox_fetch(&mut self, kind: dreamvm_process::ResidentInboxFetchKind) -> bool {
+        self.residents.acknowledge_current_inbox_fetch(kind)
     }
 
     fn queue_dist_monitor(&mut self, pending: dreamvm_process::PendingDistMonitor) {

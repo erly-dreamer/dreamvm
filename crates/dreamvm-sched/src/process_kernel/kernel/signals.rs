@@ -1921,7 +1921,7 @@ impl ProcessKernel {
             .resident_self_signal_drain(pid)
             .ok()
             .flatten()
-            .is_some_and(|(pending, _)| pending)
+            .is_some_and(|state| state.is_pending())
     }
 
     #[cfg(feature = "beam")]
@@ -1930,7 +1930,19 @@ impl ProcessKernel {
             .resident_self_signal_drain(pid)
             .ok()
             .flatten()
-            .is_some_and(|(_, draining)| draining)
+            .is_some_and(|state| state.needs_service() && state.folds_signals())
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn required_inbox_prefix_ready(&self, pid: &DreamPid) -> bool {
+        self.residents.resident_self_signal_drain(pid).ok().flatten()
+            .is_some_and(|state| state.is_ready())
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn required_inbox_prefix_folds_signals(&self, pid: &DreamPid) -> bool {
+        self.residents.resident_self_signal_drain(pid).ok().flatten()
+            .is_none_or(|state| state.folds_signals())
     }
 
     /// A counted staged direct kill cannot be ignored or withdrawn. Its
@@ -1975,8 +1987,12 @@ impl ProcessKernel {
         let completed = lease
             .with_active_beam(|scope| {
                 let (task, _heap, _roots, mut resident) = scope.into_parts();
+                if resident.required_inbox_prefix_ready() {
+                    return true;
+                }
                 if !resident.self_signal_drain_frontier_reached()
-                    || resident.process().has_pending_signals()
+                    || (resident.required_inbox_prefix_folds_signals()
+                        && resident.process().has_pending_signals())
                     || resident.process().has_deferred_message_builders()
                     || resident.process().has_selected_receive_trace_holder()
                 {

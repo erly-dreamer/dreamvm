@@ -6891,6 +6891,7 @@ impl Scheduler {
                     // state. Retained source/provider phases end the deferral;
                     // terminal controls keep their original precedence.
                     if !retained_load_binary_barrier
+                        && (terminal_signal_pending || !active_kernel.required_inbox_prefix_ready())
                         && (!gc_source_frozen || terminal_signal_pending)
                         && (terminal_signal_pending
                             || active_kernel.has_required_self_signal_drain()

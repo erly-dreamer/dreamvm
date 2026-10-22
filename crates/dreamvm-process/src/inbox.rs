@@ -1117,6 +1117,10 @@ pub struct Inbox {
 
     /// Selected scan cursor for the independent priority-message lane.
     priority_save_ptr: usize,
+    /// Owner-fetched prefix of each normalized lane. A copied incoming root
+    /// can already be resident without belonging to OTP's private queue.
+    receive_private_end: usize,
+    priority_receive_private_end: usize,
     /// Packed count of [`InboxEntry::Message`] entries and the exact number of
     /// in-place term slots [`Self::visit_roots_mut`] will expose from on-heap
     /// messages and their live sequence-trace labels.
@@ -1288,6 +1292,8 @@ impl Inbox {
             save_ptr: 0,
 
             priority_save_ptr: 0,
+            receive_private_end: 0,
+            priority_receive_private_end: 0,
 
             message_counts: InboxMessageCounts::default(),
             deferred_message_count: 0,
@@ -1319,6 +1325,7 @@ impl Inbox {
             fragment_words: 0,
         });
         self.signal_floor = self.entries.len();
+        self.receive_private_end = self.entries.len();
     }
 
     #[cfg(test)]
@@ -1332,6 +1339,7 @@ impl Inbox {
             publication_epoch: None,
             fragment_words: 0,
         });
+        self.priority_receive_private_end = self.priority_messages.len();
     }
 }
 
@@ -1455,7 +1463,7 @@ impl Inbox {
             if index < self.save_ptr {
                 self.save_ptr -= 1;
             }
-            self.adjust_markers_for_ordinary_removal(index);
+            self.adjust_receive_for_ordinary_removal(index);
         }
         self.signal_floor = self
             .entries
@@ -1625,6 +1633,25 @@ impl Inbox {
     }
 
     // -- internal helpers ---------------------------------------------------
+
+    /// Fetch the already normalized owner prefix into the private queue.
+    /// The required resident prefix owner excludes later Arrival fronts while
+    /// its captured intake is being installed. This moves no roots or cursor.
+    #[doc(hidden)]
+    pub fn fetch_normalized_receive_prefix(&mut self) {
+        self.receive_private_end = self.entries.len();
+        self.priority_receive_private_end = self.priority_messages.len();
+    }
+
+    /// Whether the existing BEAM save cursor has a private message to inspect.
+    /// Native mailbox scans retain their independent whole-inbox contract.
+    #[doc(hidden)]
+    pub fn has_private_receive_candidate(&self) -> bool {
+        self.priority_save_ptr < self.priority_receive_private_end
+            || self
+                .first_message_index_from(self.save_ptr)
+                .is_some_and(|index| index < self.receive_private_end)
+    }
 
     /// Scan ordinary messages without crossing an unfinished arrival placeholder.
     #[inline]
@@ -1989,7 +2016,7 @@ impl Inbox {
                 if candidate.index < self.priority_save_ptr {
                     self.priority_save_ptr -= 1;
                 }
-                self.adjust_markers_for_priority_removal(candidate.index);
+                self.adjust_receive_for_priority_removal(candidate.index);
                 removed
             }
             ResidentReceiveLane::Ordinary => {
@@ -2007,7 +2034,7 @@ impl Inbox {
                 if candidate.index < self.signal_floor {
                     self.signal_floor -= 1;
                 }
-                self.adjust_markers_for_ordinary_removal(candidate.index);
+                self.adjust_receive_for_ordinary_removal(candidate.index);
                 removed
             }
         };
@@ -2040,38 +2067,18 @@ impl Inbox {
         &self,
         target: &mut ExecutionWord,
     ) -> Result<Option<ResidentReceiveCandidate>, ResidentReceiveCandidateRejection> {
-        let generation = self.receive_generation()?;
-        let (lane, index, entry) = if self.priority_save_ptr < self.priority_messages.len() {
-            let index = self.priority_save_ptr;
-            (
-                ResidentReceiveLane::Priority,
-                index,
-                self.priority_messages
-                    .get(index)
-                    .expect("the selected priority receive candidate remains in bounds"),
-            )
-        } else {
-            let Some(index) = self.first_message_index_from(self.save_ptr) else {
-                return Ok(None);
-            };
-            (
-                ResidentReceiveLane::Ordinary,
-                index,
-                self.entries
-                    .get(index)
-                    .expect("the selected ordinary receive candidate remains in bounds"),
-            )
+        let Some(candidate) = self.current_beam_receive_candidate()? else {
+            return Ok(None);
+        };
+        let entry = match candidate.lane {
+            ResidentReceiveLane::Priority => &self.priority_messages[candidate.index],
+            ResidentReceiveLane::Ordinary => &self.entries[candidate.index],
         };
         let InboxEntry::Message { term, .. } = entry else {
-            unreachable!("a selected receive coordinate identifies one message")
+            unreachable!("a selected private receive coordinate identifies one message")
         };
         *target = *term;
-        Ok(Some(ResidentReceiveCandidate {
-            lane,
-            index,
-            generation,
-            role: ResidentReceiveCandidateRole::BeamMatch,
-        }))
+        Ok(Some(candidate))
     }
 
     pub(crate) fn current_resident_receive_candidate(
@@ -2136,11 +2143,24 @@ impl Inbox {
     pub fn current_beam_receive_candidate(
         &self,
     ) -> Result<Option<ResidentReceiveCandidate>, ResidentReceiveCandidateRejection> {
-        let candidate = self.next_resident_receive_candidate()?;
-        Ok(candidate.map(|mut candidate| {
-            candidate.role = ResidentReceiveCandidateRole::BeamMatch;
-            candidate
-        }))
+        let generation = self.receive_generation()?;
+        let (lane, index) = if self.priority_save_ptr < self.priority_receive_private_end {
+            (ResidentReceiveLane::Priority, self.priority_save_ptr)
+        } else {
+            let Some(index) = self.first_message_index_from(self.save_ptr)
+                .filter(|index| *index < self.receive_private_end) else {
+                return Ok(None);
+            };
+            (ResidentReceiveLane::Ordinary, index)
+        };
+        let candidate = ResidentReceiveCandidate {
+            lane,
+            index,
+            generation,
+            role: ResidentReceiveCandidateRole::BeamMatch,
+        };
+        self.validate_resident_receive_candidate(&candidate)?;
+        Ok(Some(candidate))
     }
 
     /// Validate the original seat before its required self-signal Service.
@@ -2267,7 +2287,7 @@ impl Inbox {
                     unreachable!("the prevalidated priority candidate remains a message")
                 };
                 self.remove_message_counts(1, message_gc_root_count(token));
-                self.adjust_markers_for_priority_removal(candidate.index);
+                self.adjust_receive_for_priority_removal(candidate.index);
                 removed
             }
             ResidentReceiveLane::Ordinary => {
@@ -2275,7 +2295,7 @@ impl Inbox {
                     .entries
                     .remove(candidate.index)
                     .expect("the prevalidated ordinary candidate remains installed");
-                self.adjust_markers_for_ordinary_removal(candidate.index);
+                self.adjust_receive_for_ordinary_removal(candidate.index);
                 removed
             }
         };
@@ -2457,6 +2477,8 @@ impl Inbox {
         }) else { return false; };
         self.save_ptr = slot.ordinary_watermark.min(self.entries.len());
         self.priority_save_ptr = slot.priority_watermark.min(self.priority_messages.len());
+        self.receive_private_end = self.receive_private_end.max(self.save_ptr);
+        self.priority_receive_private_end = self.priority_receive_private_end.max(self.priority_save_ptr);
         *slot = RecvMarkerSlot::default();
         true
     }
@@ -2534,7 +2556,8 @@ impl Inbox {
         }
     }
 
-    fn adjust_markers_for_ordinary_removal(&mut self, index: usize) {
+    fn adjust_receive_for_ordinary_removal(&mut self, index: usize) {
+        self.receive_private_end = self.receive_private_end.saturating_sub(usize::from(index < self.receive_private_end));
         let Some(recv_markers) = self.recv_markers.as_mut() else {
             return;
         };
@@ -2545,7 +2568,8 @@ impl Inbox {
         }
     }
 
-    fn adjust_markers_for_priority_removal(&mut self, index: usize) {
+    fn adjust_receive_for_priority_removal(&mut self, index: usize) {
+        self.priority_receive_private_end = self.priority_receive_private_end.saturating_sub(usize::from(index < self.priority_receive_private_end));
         let Some(recv_markers) = self.recv_markers.as_mut() else {
             return;
         };
@@ -2556,7 +2580,10 @@ impl Inbox {
         }
     }
 
-    fn adjust_markers_for_ordinary_insertion(&mut self, index: usize) {
+    fn adjust_receive_for_ordinary_insertion(&mut self, index: usize) {
+        if index < self.receive_private_end {
+            self.receive_private_end += 1;
+        }
         let Some(recv_markers) = self.recv_markers.as_mut() else {
             return;
         };
@@ -2568,6 +2595,19 @@ impl Inbox {
             };
             if !matches!(slot.state, RecvMarkerState::Free) && precedes_boundary {
                 slot.ordinary_watermark += 1;
+            }
+        }
+    }
+
+    fn adjust_markers_for_priority_insertion(&mut self, index: usize) {
+        let Some(table) = self.recv_markers.as_mut() else {
+            return;
+        };
+        for slot in &mut table.slots {
+            if !matches!(slot.state, RecvMarkerState::Free)
+                && index < slot.priority_watermark
+            {
+                slot.priority_watermark += 1;
             }
         }
     }
@@ -2602,6 +2642,8 @@ impl Inbox {
             priority_messages,
             save_ptr,
             priority_save_ptr,
+            receive_private_end,
+            priority_receive_private_end,
             message_counts,
             deferred_message_count,
             signal_count,
@@ -2617,6 +2659,8 @@ impl Inbox {
         let _: &mut VecDeque<InboxEntry> = priority_messages;
         let _: &mut usize = save_ptr;
         let _: &mut usize = priority_save_ptr;
+        let _: &mut usize = receive_private_end;
+        let _: &mut usize = priority_receive_private_end;
         let _: &mut InboxMessageCounts = message_counts;
         let _: &mut usize = deferred_message_count;
         let _: &mut usize = signal_count;
@@ -2717,7 +2761,7 @@ impl Inbox {
                 .expect("resident inbox receive generation exhausted");
             self.priority_save_ptr = 0;
             self.save_ptr = 0;
-            self.adjust_markers_for_priority_removal(index);
+            self.adjust_receive_for_priority_removal(index);
             return true;
         }
 
@@ -2841,7 +2885,7 @@ impl Inbox {
                     .queued_on_heap_fragment_words
                     .saturating_sub(fragment_words);
                 self.remove_message_counts(1, message_gc_root_count(&token));
-                self.adjust_markers_for_priority_removal(prepared.priority_kept.len());
+                self.adjust_receive_for_priority_removal(prepared.priority_kept.len());
                 removed += 1;
             } else {
                 prepared.priority_kept.push_back(entry);
@@ -2866,7 +2910,7 @@ impl Inbox {
                     .queued_on_heap_fragment_words
                     .saturating_sub(fragment_words);
                 self.remove_message_counts(1, message_gc_root_count(&token));
-                self.adjust_markers_for_ordinary_removal(prepared.ordinary_kept.len());
+                self.adjust_receive_for_ordinary_removal(prepared.ordinary_kept.len());
                 removed += 1;
             } else {
                 if matches!(entry, InboxEntry::Signal(_)) {
@@ -2943,7 +2987,7 @@ impl Inbox {
         if i < self.signal_floor {
             self.signal_floor -= 1;
         }
-        self.adjust_markers_for_ordinary_removal(i);
+        self.adjust_receive_for_ordinary_removal(i);
 
         entry
     }
@@ -3569,7 +3613,7 @@ impl Inbox {
         if index < self.save_ptr {
             self.save_ptr -= 1;
         }
-        self.adjust_markers_for_ordinary_removal(index);
+        self.adjust_receive_for_ordinary_removal(index);
     }
 
     /// Whether any signal is pending (either queue).

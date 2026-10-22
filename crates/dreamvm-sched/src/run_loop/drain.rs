@@ -1116,12 +1116,16 @@ impl Scheduler {
             return false;
         }
         if self.kernel.has_required_self_signal_drain(pid) {
-            let _ = self.kernel.drain_selected_signals_with_progress(
-                pid,
-                &mut self.io.port_table,
-                &self.env.socket_delivery_registry,
-                trace_progress,
-            );
+            if !self.kernel.required_inbox_prefix_ready(pid)
+                && self.kernel.required_inbox_prefix_folds_signals(pid)
+            {
+                let _ = self.kernel.drain_selected_signals_with_progress(
+                    pid,
+                    &mut self.io.port_table,
+                    &self.env.socket_delivery_registry,
+                    trace_progress,
+                );
+            }
             if self.kernel.resident_has_pending_owner_exit(pid)
                 || !self.kernel.resident_is_alive(pid)
             {

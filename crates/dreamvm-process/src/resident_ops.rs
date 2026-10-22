@@ -178,6 +178,33 @@ pub enum ResidentInstructionAction {
     DrainSignals,
 }
 
+/// The existing resident prefix owner serves either a receive fetch or a
+/// VM operation whose outer-queue fetch has no receive-helper debit.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentInboxFetchKind {
+    /// The exhausted private receive cursor fetches the outer queue.
+    Receive,
+    /// A marker, self observation or hibernate fetches the outer queue.
+    Free,
+}
+
+/// Admission or acknowledgment of one exact current-resident fetch.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentInboxFetchStep {
+    /// The original prefix is private and the opcode may continue.
+    Complete {
+        /// This invocation began a receive-driven fetch and owes its debit.
+        charge: bool,
+    },
+    /// The same instruction waits for its existing resident prefix Service.
+    Service {
+        /// This invocation began a receive-driven fetch and owes its debit.
+        charge: bool,
+    },
+}
+
 trait ResidentBackend: ResidentSemanticBackend {
     fn try_fitting_owner_local_effect(
         &mut self,

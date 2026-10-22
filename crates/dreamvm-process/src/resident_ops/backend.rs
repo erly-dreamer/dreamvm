@@ -171,6 +171,8 @@ declare_resident_semantic_callbacks! {
         fn arm_pending_self_gc() -> ();
         fn arm_pending_self_system_task() -> ();
         fn arm_pending_self_signal_drain() -> ();
+        fn begin_current_inbox_fetch(key: &LocalPidKey, kind: ResidentInboxFetchKind) -> ResidentInboxFetchStep;
+        fn acknowledge_current_inbox_fetch(kind: ResidentInboxFetchKind) -> bool;
 
         fn queue_dist_monitor(pending: PendingDistMonitor) -> ();
         fn queue_dist_demonitor(pending: PendingDistDemonitor) -> ();
@@ -1066,6 +1068,27 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn arm_pending_self_signal_drain(&mut self) {
         self.pending_self_signal_drain = true;
+    }
+
+    fn begin_current_inbox_fetch(
+        &mut self,
+        key: &LocalPidKey,
+        kind: ResidentInboxFetchKind,
+    ) -> ResidentInboxFetchStep {
+        let Some(process) = self.get_mut_by_local_key(key) else {
+            return ResidentInboxFetchStep::Service { charge: false };
+        };
+        // The constructed table backend completes synchronous resident work;
+        // its caller must first service any actual accepted Arrival source.
+        if process.has_staged_arrival() {
+            return ResidentInboxFetchStep::Service { charge: false };
+        }
+        process.inbox.fetch_normalized_receive_prefix();
+        ResidentInboxFetchStep::Complete { charge: kind == ResidentInboxFetchKind::Receive }
+    }
+
+    fn acknowledge_current_inbox_fetch(&mut self, _kind: ResidentInboxFetchKind) -> bool {
+        false
     }
 
     fn queue_dist_monitor(&mut self, pending: PendingDistMonitor) {

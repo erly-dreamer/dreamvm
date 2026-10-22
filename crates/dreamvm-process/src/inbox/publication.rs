@@ -187,6 +187,8 @@ pub(super) struct InboxPublicationSnapshot {
     priority_messages_capacity: usize,
     pub(super) save_ptr: usize,
     pub(super) priority_save_ptr: usize,
+    pub(super) receive_private_end: usize,
+    pub(super) priority_receive_private_end: usize,
     pub(super) message_counts: u64,
     pub(super) deferred_message_count: usize,
     pub(super) signal_count: usize,
@@ -215,6 +217,8 @@ impl InboxPublicationSnapshot {
             priority_messages_capacity: self.priority_messages_capacity,
             save_ptr: self.save_ptr,
             priority_save_ptr: self.priority_save_ptr,
+            receive_private_end: self.receive_private_end,
+            priority_receive_private_end: self.priority_receive_private_end,
             message_counts,
             deferred_message_count: self.deferred_message_count,
             signal_count: self.signal_count,
@@ -231,6 +235,8 @@ impl InboxPublicationSnapshot {
             priority_messages_capacity: self.priority_messages_capacity,
             save_ptr: self.save_ptr,
             priority_save_ptr: self.priority_save_ptr,
+            receive_private_end: self.receive_private_end,
+            priority_receive_private_end: self.priority_receive_private_end,
             message_counts: self.message_counts,
             deferred_message_count: self.deferred_message_count,
             signal_count,
@@ -2352,6 +2358,17 @@ impl Inbox {
             } else {
                 snapshot.priority_save_ptr
             },
+            receive_private_end: if index < snapshot.receive_private_end {
+                if priority {
+                    snapshot.receive_private_end - 1
+                } else {
+                    snapshot.receive_private_end.checked_add(message_count - 1).ok_or(())?
+                }
+            } else {
+                snapshot.receive_private_end
+            },
+            priority_receive_private_end: snapshot.priority_receive_private_end
+                + usize::from(priority && index < snapshot.receive_private_end),
             message_counts: after_counts.0,
             deferred_message_count: snapshot
                 .deferred_message_count
@@ -2472,7 +2489,7 @@ impl Inbox {
             self.entries
                 .remove(reservation.index)
                 .expect("the original placeholder remains");
-            self.adjust_markers_for_ordinary_removal(reservation.index);
+            self.adjust_receive_for_ordinary_removal(reservation.index);
             // Deferred data can finish after later priority publications. Its
             // original epoch restores that accepted order; no new receive marker
             // can be created while this owner's pending data blocks bytecode.
@@ -2486,6 +2503,7 @@ impl Inbox {
                 })
                 .unwrap_or(self.priority_messages.len());
             self.priority_messages.insert(index, entry);
+            self.adjust_markers_for_priority_insertion(index);
         } else {
             self.entries[reservation.index] = entry;
         }
@@ -2499,12 +2517,14 @@ impl Inbox {
                     fragment_words: 0,
                 },
             );
-            self.adjust_markers_for_ordinary_insertion(reservation.index + offset);
+            self.adjust_receive_for_ordinary_insertion(reservation.index + offset);
         }
         let final_state = reservation.final_state;
         reservation.reservation.finish();
         self.save_ptr = final_state.save_ptr;
         self.priority_save_ptr = final_state.priority_save_ptr;
+        self.receive_private_end = final_state.receive_private_end;
+        self.priority_receive_private_end = final_state.priority_receive_private_end;
         self.message_counts.0 = final_state.message_counts;
         self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
@@ -2586,6 +2606,10 @@ impl Inbox {
             } else {
                 snapshot.priority_save_ptr
             },
+            receive_private_end: snapshot.receive_private_end
+                - usize::from(priority && index < snapshot.receive_private_end),
+            priority_receive_private_end: snapshot.priority_receive_private_end
+                + usize::from(priority && index < snapshot.receive_private_end),
             message_counts: after_counts.0,
             deferred_message_count: snapshot.deferred_message_count,
             signal_count,
@@ -2737,13 +2761,20 @@ impl Inbox {
             } if *installed == reservation.generation
         ));
         if reservation.priority {
+            let private = reservation.index < self.receive_private_end;
             let removed = self
                 .entries
                 .remove(reservation.index)
                 .expect("one signal-fold priority terminal retains its marker");
             assert!(matches!(removed, InboxEntry::Signal(_)));
-            self.adjust_markers_for_ordinary_removal(reservation.index);
-            self.priority_messages.push_back(entry);
+            self.adjust_receive_for_ordinary_removal(reservation.index);
+            let index = if private {
+                self.priority_receive_private_end
+            } else {
+                self.priority_messages.len()
+            };
+            self.priority_messages.insert(index, entry);
+            self.adjust_markers_for_priority_insertion(index);
         } else {
             self.entries[reservation.index] = entry;
         }
@@ -2751,6 +2782,8 @@ impl Inbox {
         reservation.reservation.finish();
         self.save_ptr = final_state.save_ptr;
         self.priority_save_ptr = final_state.priority_save_ptr;
+        self.receive_private_end = final_state.receive_private_end;
+        self.priority_receive_private_end = final_state.priority_receive_private_end;
         self.message_counts.0 = final_state.message_counts;
         self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
@@ -2801,6 +2834,8 @@ impl Inbox {
             priority_messages_capacity: self.priority_messages.capacity(),
             save_ptr: self.save_ptr,
             priority_save_ptr: self.priority_save_ptr,
+            receive_private_end: self.receive_private_end,
+            priority_receive_private_end: self.priority_receive_private_end,
             message_counts: self.message_counts.0,
             deferred_message_count: self.deferred_message_count,
             signal_count: self.signal_count,
@@ -3148,6 +3183,8 @@ impl Inbox {
         credit.reservation.finish();
         self.save_ptr = final_state.save_ptr;
         self.priority_save_ptr = final_state.priority_save_ptr;
+        self.receive_private_end = final_state.receive_private_end;
+        self.priority_receive_private_end = final_state.priority_receive_private_end;
         self.message_counts.0 = final_state.message_counts;
         self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
@@ -3848,6 +3885,8 @@ impl Inbox {
         };
         self.save_ptr = final_state.save_ptr;
         self.priority_save_ptr = final_state.priority_save_ptr;
+        self.receive_private_end = final_state.receive_private_end;
+        self.priority_receive_private_end = final_state.priority_receive_private_end;
         self.message_counts.0 = final_state.message_counts;
         self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;

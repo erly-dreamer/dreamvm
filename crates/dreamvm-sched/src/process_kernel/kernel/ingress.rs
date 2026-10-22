@@ -448,7 +448,9 @@ impl ProcessKernel {
                                 if resident.self_signal_drain_frontier_reached() {
                                     return ResidentStagedDrainTransaction::Drained { retirement_incident: false };
                                 }
-                                if resident.process().has_pending_signals() {
+                                if resident.required_inbox_prefix_folds_signals()
+                                    && resident.process().has_pending_signals()
+                                {
                                     return ResidentStagedDrainTransaction::SignalBoundary { retirement_incident: false };
                                 }
                             }
@@ -498,6 +500,8 @@ impl ProcessKernel {
                                     }
                                 };
                                 let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service | ResidentStagedDrainIntent::SelfSignalDrain)
+                                    && (!matches!(intent, ResidentStagedDrainIntent::SelfSignalDrain)
+                                        || resident.required_inbox_prefix_folds_signals())
                                     && front
                                     .is_signal()
                                     && !matches!(

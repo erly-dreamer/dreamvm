@@ -1980,6 +1980,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.context.residents.has_self_signal_drain()
     }
 
+    pub(crate) fn required_inbox_prefix_ready(&self) -> bool {
+        self.context.residents.required_inbox_prefix_ready()
+    }
+
     fn drain_current_selected_staging(
         &mut self,
         task: &mut crate::Task,

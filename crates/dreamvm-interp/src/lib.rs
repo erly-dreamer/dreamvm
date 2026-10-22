@@ -21204,7 +21204,6 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
                 return Ok(DispatchStep::Continue);
             };
-            drain_signals(ctx)?;
             let destination = match self.process.reserve_operand_destination(*dst) {
                 Ok(destination) => destination,
                 Err(_) => {
@@ -21214,6 +21213,29 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                     });
                 }
             };
+            let fetched = ctx.resident_ops.acknowledge_exact_current_inbox_fetch(
+                dreamvm_process::ResidentInboxFetchKind::Receive,
+            );
+            if !fetched {
+                drain_signals(ctx)?;
+                if !ctx.resident_ops.exact_current_has_private_receive_candidate() {
+                    let step = ctx.resident_ops.begin_exact_current_inbox_fetch(
+                        dreamvm_process::ResidentInboxFetchKind::Receive,
+                    );
+                    let (charge, service) = match step {
+                        dreamvm_process::ResidentInboxFetchStep::Complete { charge } => (charge, false),
+                        dreamvm_process::ResidentInboxFetchStep::Service { charge } => (charge, true),
+                    };
+                    if charge {
+                        // OTP receive_helper charges each outer-queue fetch,
+                        // including an empty attempt, before inspecting it.
+                        self.process.charge_reductions(4);
+                    }
+                    if service {
+                        return Err(InterpError::ResidentSignalServiceBoundary);
+                    }
+                }
+            }
             let target = self.process.prepared_operand_destination_slot(destination);
             let candidate = ctx
                 .resident_ops
