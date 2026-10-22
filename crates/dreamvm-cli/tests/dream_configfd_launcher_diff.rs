@@ -396,7 +396,11 @@ fn on_demand_distribution_validates_the_seeded_registrar_before_admission() {
     assert_unnamed_registrar(
         "[{kernel,[{epmd_module,42}]}].",
         &[],
-        "{error,_}=net_kernel:start([kernel_ondemand_probe,shortnames]),false=is_alive(),io:format(\"CONFIG_REJECTED~n\"),halt().",
+        concat!(
+            "{error,{{{invalid_parameter_value,epmd_module,42},_},_}}=Error=",
+            "net_kernel:start([kernel_ondemand_probe,shortnames]),false=is_alive(),",
+            "io:format(\"CONFIG_REJECTED ~tp~n\",[Error]),halt().",
+        ),
         "invalid_parameter_value",
     );
 }
