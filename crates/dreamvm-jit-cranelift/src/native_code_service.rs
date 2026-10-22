@@ -7286,10 +7286,10 @@ mod tests {
             ("scale", 1, -1, false),
             ("scale", 1, FIXNUM_MAX / 3, false),
             ("scale", 1, FIXNUM_MIN / 3, false),
-            // The first operation runs in bytecode before the tail entry.
-            // These controls qualify unchanged refusal of its boxed result.
-            ("scale", 1, FIXNUM_MAX / 3 + 1, false),
-            ("scale", 1, FIXNUM_MIN / 3 - 1, false),
+            // The selected entry runs the first multiply. An out-of-range
+            // Small result deoptimizes before publication; bytecode computes it.
+            ("scale", 1, FIXNUM_MAX / 3 + 1, true),
+            ("scale", 1, FIXNUM_MIN / 3 - 1, true),
             ("scale", 2, 1, false),
             ("scale", 2, FIXNUM_MAX / 9, false),
             ("double", 2, FIXNUM_MIN / 4, false),
@@ -7357,12 +7357,7 @@ mod tests {
                 deopt,
                 "{head}({n}, {value}): {counts:?}"
             );
-            if head == "scale" && n == 1 && value.unsigned_abs() > (FIXNUM_MAX / 3) as u64 {
-                assert!(
-                    counts.exits[4] > 0,
-                    "boxed result refuses without mutation: {counts:?}"
-                );
-            }
+            assert_eq!(counts.exits[4], 0, "no invalid generated refusal: {counts:?}");
             assert_eq!(control.calls, 0);
         }
     }

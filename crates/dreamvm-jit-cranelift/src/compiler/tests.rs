@@ -1588,8 +1588,8 @@ const TEXT_ARTIFACT_BUDGET_GOLDENS: &[TextArtifactBudgetGolden] = &[
         material_inventory_bytes: 0,
         relocation_inventory_bytes: 0,
         retained_schema_bytes: 1_000,
-        retained_heap_bytes: 2_100,
-        retained_requested_bytes: 6_196,
+        retained_heap_bytes: 2_172,
+        retained_requested_bytes: 6_268,
         material_payload_bytes: 0,
         relocation_field_bytes: 0,
         p1_build_scratch_peak_bytes: 1_336,
@@ -1620,8 +1620,8 @@ const TEXT_ARTIFACT_BUDGET_GOLDENS: &[TextArtifactBudgetGolden] = &[
         material_inventory_bytes: 0,
         relocation_inventory_bytes: 1_040,
         retained_schema_bytes: 3_384,
-        retained_heap_bytes: 5_427,
-        retained_requested_bytes: 25_907,
+        retained_heap_bytes: 5_499,
+        retained_requested_bytes: 25_979,
         material_payload_bytes: 0,
         relocation_field_bytes: 52,
         p1_build_scratch_peak_bytes: 5_550,
@@ -1652,8 +1652,8 @@ const TEXT_ARTIFACT_BUDGET_GOLDENS: &[TextArtifactBudgetGolden] = &[
         material_inventory_bytes: 0,
         relocation_inventory_bytes: 80,
         retained_schema_bytes: 792,
-        retained_heap_bytes: 1_823,
-        retained_requested_bytes: 5_919,
+        retained_heap_bytes: 1_895,
+        retained_requested_bytes: 5_991,
         material_payload_bytes: 0,
         relocation_field_bytes: 4,
         p1_build_scratch_peak_bytes: 804,
@@ -1691,8 +1691,8 @@ const TEXT_ARTIFACT_BUDGET_GOLDENS: &[TextArtifactBudgetGolden] = &[
         material_inventory_bytes: 320,
         relocation_inventory_bytes: 240,
         retained_schema_bytes: 1_608,
-        retained_heap_bytes: 3_149,
-        retained_requested_bytes: 11_341,
+        retained_heap_bytes: 3_221,
+        retained_requested_bytes: 11_413,
         material_payload_bytes: 254,
         relocation_field_bytes: 12,
         p1_build_scratch_peak_bytes: 3_064,
@@ -1856,8 +1856,10 @@ fn text_artifact_budget_observation_matches_exact_goldens_and_conserves_drop() {
             "{} budget",
             golden.fixture
         );
+        // The selected machine-child commitment is retained in every artifact:
+        // its two 32-byte digests, Option tag and owner alignment add 72 bytes.
         assert_eq!(
-            actuals.metadata.concrete_owner_bytes, 104,
+            actuals.metadata.concrete_owner_bytes, 176,
             "{} budget",
             golden.fixture
         );
