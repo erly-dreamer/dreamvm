@@ -1668,7 +1668,7 @@ mod tests {
     }
 
     fn load_io_dependencies(sched: &mut Scheduler) {
-        for name in ["erlang", "erts_internal", "lists"] {
+        for name in ["erlang", "lists"] {
             let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
                 .expect("pinned I/O dependency fixture present");
             let repr = dreamvm_loader::parse_beam(bytes).expect("parse pinned I/O dependency");

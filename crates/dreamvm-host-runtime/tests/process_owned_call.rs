@@ -69,16 +69,9 @@ fn runtime_with_user_slots(user_slots: Option<u32>) -> SchedulerRuntime {
     .into_iter()
     .map(dreamvm_test_fixtures::fixture_bytes)
     .chain(
-        [
-            "gen_server",
-            "gen",
-            "erlang",
-            "erts_internal",
-            "lists",
-            "proc_lib",
-        ]
-        .into_iter()
-        .map(|name| dreamvm_test_fixtures::otp_fixture_bytes(name).unwrap()),
+        ["gen_server", "gen", "erlang", "lists", "proc_lib"]
+            .into_iter()
+            .map(|name| dreamvm_test_fixtures::otp_fixture_bytes(name).unwrap()),
     ) {
         let module =
             dreamvm_ir::lower(&dreamvm_loader::parse_beam(bytes).unwrap(), &table).unwrap();

@@ -45,9 +45,9 @@ fn side(name: &str, epmd: SocketAddr) -> Side {
     let module = dreamvm_ir::lower(&repr, &bifs).expect("lower the bench module");
     let mut scheduler =
         Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
-    for wrapper in ["erlang", "erts_internal"] {
+    {
         let repr = dreamvm_loader::parse_beam(
-            dreamvm_test_fixtures::otp_fixture_bytes(wrapper).expect("pinned OTP wrapper"),
+            dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned OTP wrapper"),
         )
         .expect("parse the pinned wrapper");
         let lowered = dreamvm_ir::lower(&repr, &BifTable::new()).expect("lower the wrapper");

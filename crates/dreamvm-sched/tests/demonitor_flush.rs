@@ -102,16 +102,7 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.clone());
 
-    let helper_path = otp
-        .app_ebin("erts")
-        .expect("pinned OTP erts application")
-        .join("erts_internal.beam");
-    let helper_bytes = std::fs::read(helper_path).expect("read pinned erts_internal.beam");
-    let helper_repr = dreamvm_loader::parse_beam(&helper_bytes).expect("parse pinned flush helper");
-    let helper = lower(&helper_repr, &BifTable::new()).expect("lower pinned flush helper");
-    sched
-        .activate_portable_module(Arc::new(helper))
-        .expect("activate exact pinned flush helper owner");
+    // Scheduler construction already admits the pinned OTP flush helper.
 
     let bytes = std::fs::read(dir.join("demonitor_flush_fired.beam")).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");

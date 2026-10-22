@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-22T20:12:17Z"
-git_commit       = "730d14897ad56bc400015f4de621ce28ff136166"
+generated_at     = "2026-10-22T22:25:03Z"
+git_commit       = "e9af7518389fe56efdff4f40514bad59ca1f5ed3"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -235,7 +235,7 @@ hibernate_entry = "b3b6dd65be0503a44258a376fec3abb8e4c208fd1ea12bf4f935e6584fb5e
 hibernate_reclaim = "06316fce3fe49f83d47786530578aecaa5f5ec867ea4bd0abe5ff53c05d0a501"
 ho_bif_oracle = "526f0f5af76b36ac4b20f541153ec9dc08ac1dec4c670ac93451626d3a74242e"
 ho_bif_oracle_ext = "0ef6c90a0b4e4b642ab4c5890ca86e3f72e6ccfa527f2220b21d6f8d967f2a97"
-ho_bif_preempt = "868595919b0c2258b44196d86d0e8e884a5cea72ba60abd9b027e163591e0e13"
+ho_bif_preempt = "693e66e43e7cce8713b9d6f7c692af7916ca9b86206e5ab85000c6e3b80ad4db"
 hooks_SUITE = "267f5c8d41b582d111392c5d7d3ae6f81c8960b1acd8783b47f5593a397fc329"
 httpc_client_deep = "621058692bfb8db7c9fd409cfdf3a6d7e5efc7c6586339a831a653485a9cebdd"
 httpc_surface = "444e8bc6e36cca406992a5b51b7ab8b5e62626d6fe2c0b95424b19123e66369f"

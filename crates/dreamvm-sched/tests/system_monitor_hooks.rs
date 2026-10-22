@@ -61,7 +61,7 @@ fn run_fixture_function(fixture_name: &str, function: &str) -> Term {
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
     let mut sched = Scheduler::new(atom_table, bif_table.clone()).expect("qualified test VM clock");
-    for name in ["erlang", "erts_internal", "lists"] {
+    for name in ["erlang", "lists"] {
         let bytes = dreamvm_test_fixtures::fixture_bytes(&format!("otp/{name}"));
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse OTP module");
         let module = lower(&repr, &bif_table).expect("lower OTP module");

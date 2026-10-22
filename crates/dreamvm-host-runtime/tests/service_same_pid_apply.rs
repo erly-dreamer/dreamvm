@@ -1101,7 +1101,7 @@ impl HandleCall<MaxHeapKill> for UncaughtService {
 #[test]
 fn active_child_max_heap_kill_skips_service_terminate_and_resume() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let runtime = runtime_with_modules(&["process_flag_heap_policy"], &["erlang", "erts_internal"]);
+    let runtime = runtime_with_modules(&["process_flag_heap_policy"], &["erlang"]);
     let continuation_drops = Arc::new(AtomicUsize::new(0));
     let resumes = Arc::new(AtomicUsize::new(0));
     let state_drops = Arc::new(AtomicUsize::new(0));

@@ -39,7 +39,6 @@ fn scheduler(runtime: &tokio::runtime::Runtime) -> Scheduler {
         "gen_server",
         "proc_lib",
         "erlang",
-        "erts_internal",
         "lists",
         "ets",
         "maps",

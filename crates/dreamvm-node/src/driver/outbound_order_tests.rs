@@ -67,9 +67,9 @@ impl Wire {
         let mut scheduler =
             Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         // group_leader/2 and friends run through the pinned OTP wrappers.
-        for name in ["erlang", "erts_internal"] {
+        {
             let repr = dreamvm_loader::parse_beam(
-                dreamvm_test_fixtures::otp_fixture_bytes(name).expect("pinned wrapper fixture"),
+                dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned wrapper fixture"),
             )
             .expect("parse the pinned wrapper");
             let wrapper = dreamvm_ir::lower(&repr, &selected_test_bif_table())
@@ -790,9 +790,9 @@ impl FleetWire {
         let module = dreamvm_ir::lower(&repr, &bifs).expect("lower dist_signal_order");
         let mut scheduler =
             Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
-        for name in ["erlang", "erts_internal"] {
+        {
             let repr = dreamvm_loader::parse_beam(
-                dreamvm_test_fixtures::otp_fixture_bytes(name).expect("pinned wrapper fixture"),
+                dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned wrapper fixture"),
             )
             .expect("parse wrapper");
             let wrapper =

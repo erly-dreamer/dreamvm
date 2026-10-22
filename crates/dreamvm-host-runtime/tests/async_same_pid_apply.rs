@@ -180,7 +180,7 @@ fn same_pid_apply_preserves_priority_mail_and_trace_takeover() {
 
     let runtime = runtime_with_loaded_modules(
         &["convergence_apply_mailbox", "convergence_apply_pdict"],
-        &["lists", "erlang", "erts_internal"],
+        &["lists", "erlang"],
         None,
     );
     let node = runtime.node();
@@ -2363,7 +2363,7 @@ fn old_parent_code_remains_live_while_nested_child_runs_another_module() {
             "convergence_apply_mailbox",
             "convergence_mixed_target",
         ],
-        &["lists", "erlang", "erts_internal"],
+        &["lists", "erlang"],
         None,
     );
     let (finished, finished_rx) = std::sync::mpsc::channel();
@@ -2777,7 +2777,7 @@ fn assert_cached_policy_home_lifecycle(
             "convergence_apply_mailbox",
             "convergence_mixed_target",
         ],
-        &["lists", "erlang", "erts_internal"],
+        &["lists", "erlang"],
         None,
     );
     let node = runtime.node().clone();

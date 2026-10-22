@@ -389,32 +389,28 @@ fn sibling_soft_purge_refuses_once_then_succeeds_with_exact_cpc_accounting() {
         .expect("CPC is observational and leaves its target alive");
     assert_eq!(
         post_service,
-        (ProcessStatus::Runnable, false, false, 0, true, 0, 2),
-        "CPC completion preserves the original arrival Run nomination and exact scan charge"
+        (ProcessStatus::Waiting, false, false, 0, true, 0, 2),
+        "owner-served CPC keeps the receive parked and charges only its exact scan"
     );
     assert!(scenario.old_generation_is_present());
 
-    // The CPC owner service ends before the arrival's ordinary Run nomination.
-    // The same saved receive continuation must execute and park again. Its
-    // bytecode reductions are distinct from the exact CPC charge above.
-    let reparks = (0..DRIVE_BUDGET).any(|_| {
-        if scenario.schedulers[HOLDER_HOME]
-            .test_with_resident(&scenario.holder, |process| process.status.clone())
-            == Some(ProcessStatus::Waiting)
-        {
-            return true;
-        }
-        match scenario.schedulers[HOLDER_HOME].run_one() {
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("node terminated while the original old-frame receive reparks")
-            }
-            _ => {}
-        }
-        false
-    });
+    // The observational reply does not start another receive attempt. Drive
+    // the original owner's cleanup turn and reject any holder bytecode slice;
+    // the later real stop message remains responsible for resuming its frame.
+    let cleanup = scenario.schedulers[HOLDER_HOME].run_one();
     assert!(
-        reparks,
-        "the original old-frame holder must repark within its existing budget"
+        !matches!(&cleanup,
+            RunResult::Waiting(pid) | RunResult::Yielded(pid)
+                | RunResult::Exited(pid, _, _) | RunResult::Exception(pid, _)
+                if pid == &scenario.holder),
+        "CPC cleanup must not dispatch the saved receive: {cleanup:?}"
+    );
+    assert!(
+        !matches!(
+            cleanup,
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_)
+        ),
+        "the CPC owner's cleanup preserves the node"
     );
     let post_repark = scenario.schedulers[HOLDER_HOME]
         .test_with_resident(&scenario.holder, |process| {
@@ -431,10 +427,16 @@ fn sibling_soft_purge_refuses_once_then_succeeds_with_exact_cpc_accounting() {
                     .get(ProcessExecutionRootKind::ResidentIntrospectSource),
             )
         })
-        .expect("the same old-frame holder survives its original receive continuation");
+        .expect("the same old-frame holder survives observational cleanup");
     assert_eq!(
         post_repark,
         (ProcessStatus::Waiting, false, false, 0, true, 0)
+    );
+    assert_eq!(
+        scenario.schedulers[HOLDER_HOME]
+            .test_with_resident(&scenario.holder, |process| process.reductions - before),
+        Some(2),
+        "cleanup spends no receive-fetch or holder bytecode reductions"
     );
     assert!(scenario.old_generation_is_present());
 

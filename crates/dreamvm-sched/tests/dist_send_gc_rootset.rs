@@ -28,9 +28,9 @@ fn parked_remote_send_survives_slot_boundary_gc() {
     let module: DreamModule = lower(&repr, &bifs).expect("lower remote-send fixture");
     let mut sched =
         Scheduler::new(AtomTable::default(), bifs.clone()).expect("qualified test VM clock");
-    for name in ["erlang", "erts_internal"] {
+    {
         let repr = dreamvm_loader::parse_beam(
-            dreamvm_test_fixtures::otp_fixture_bytes(name).expect("pinned wrapper fixture"),
+            dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned wrapper fixture"),
         )
         .expect("parse pinned self-GC wrapper");
         let wrapper: DreamModule = lower(&repr, &bifs).expect("lower pinned self-GC wrapper");

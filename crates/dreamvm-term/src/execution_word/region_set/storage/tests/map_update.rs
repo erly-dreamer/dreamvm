@@ -373,10 +373,29 @@ fn map_update_candidate_equality_queries_resident_overlay_before_base() {
         .unwrap();
     assert_eq!(class.unwrap(), LexicalTermClass::Map { pairs: 36 });
     assert_eq!(bounded_len.unwrap(), 36);
-    assert!(matches!(
-        generic_hash,
-        Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
-    ));
+    let expected_root =
+        PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                core::iter::once(7)
+                    .chain(100..133)
+                    .map(|value| (persistent_small(value), persistent_small(value + 1)))
+                    .chain([
+                        (
+                            PersistentRoot::inline(PortableImmediate::nil()),
+                            persistent_small(90),
+                        ),
+                        (persistent_small(8), persistent_small(80)),
+                    ])
+                    .collect(),
+            )
+            .unwrap(),
+        )));
+    assert_eq!(
+        generic_hash.unwrap(),
+        store.map_update_hash_for_test(&expected_root).unwrap(),
+        "hybrid hashing includes the base and resident overlay despite the forced route collision"
+    );
     let receipt = owner
         .prepare_map_update_semantic_plan_receipt(&domain.lease, source, 31, 0)
         .unwrap();

@@ -1,11 +1,9 @@
-//! Real OTP higher-order functions preserve receive parking, scheduler
-//! interleaving, and callback exception semantics.
+//! Loaded OTP lists/maps preserve callback results and exception semantics.
 //!
-//! The committed fixture runs genuine `lists` and `maps` bytecode with local
-//! and external funs. Its sibling cases also exercise OTP's `erlang:spawn/1`
-//! wrapper, resolved through the pinned OTP code path. Park tests check exact
-//! results, interleaving tests require sibling progress before completion, and
-//! exception tests retain the original class and reason assertions.
+//! Zero-timeout receives complete inline and do not prove receive parking.
+//! The external update_with callback performs bounded work and records a
+//! sibling marker inside the call to prove scheduler preemption. Exception
+//! tests retain exact class and reason assertions against OTP 29.0.5.
 //!
 //! The fixture is compiled against the mise-pinned OTP toolchain.
 
@@ -70,7 +68,7 @@ fn atom(t: &EtfTerm) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Park survival -- one per continuation group.
+// 1. Callback results with inline zero-timeout receives.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -173,10 +171,8 @@ fn update_with4_updater_park_resumes() {
     assert_eq!((int(&e[0]), int(&e[1])), (101, 2));
 }
 
-/// The external-fun (`fun ?MODULE:bump/1`) updater path: a park inside an
-/// external `fun M:F/A` must trap+resume, not run inline. Pre-fix the
-/// synchronous fallback drove the external fun via a recursive `dispatch_loop`
-/// call, so the park tripped `apply_fun_interp_fault`.
+/// Check the external updater result with an inline zero-timeout receive.
+/// This case does not prove receive parking or callback preemption.
 #[test]
 fn update_with3_external_fun_updater_park_resumes() {
     let mut vm = build_vm();
@@ -185,13 +181,11 @@ fn update_with3_external_fun_updater_park_resumes() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Interleaving -- the long sort yields, so the sibling makes progress.
+// 2. Sort smoke check and external callback preemption.
 // ---------------------------------------------------------------------------
 
-/// A long `lists:sort/2` must NOT monopolise the scheduler: the sibling's
-/// `tick` markers are present in the parent mailbox by the time the sort
-/// returns. Pre-#54 the sort ran as one giant non-preemptible BIF call and
-/// zero markers arrived until it finished; post-#54 it yields and interleaves.
+/// Check the sort result and sibling markers collected after sibling shutdown.
+/// This case alone does not isolate progress during the sort call.
 #[test]
 fn long_sort_interleaves_with_sibling() {
     let mut vm = build_vm();
@@ -202,17 +196,15 @@ fn long_sort_interleaves_with_sibling() {
     assert_eq!(int(&e[1]), 4000, "sort last must be the largest element");
     assert!(
         int(&e[2]) > 0,
-        "sibling must have interleaved at least one marker before the sort \
-         returned (got {}); a value of 0 means the sort monopolised the slot \
-         (pre-#54 behaviour)",
+        "sibling must produce at least one marker before shutdown completes (got {})",
         int(&e[2])
     );
 }
 
-/// A long-running external-fun updater (`fun ?MODULE:spin/1`, many parks) must
-/// yield so the sibling interleaves at least one `tick` before update_with
-/// returns. Pre-fix the external fun ran inline (synchronous recursive
-/// dispatch) and monopolised the slot -- zero markers arrived.
+/// The real external callback performs enough recursive work to exceed a
+/// reduction quantum while preserving its exact 200 bumps. Its sibling is
+/// admitted before the call and starts marker production inside the callback.
+/// The callback records a tick before returning through maps:update_with.
 #[test]
 fn update_with_external_fun_interleaves_with_sibling() {
     let mut vm = build_vm();
@@ -224,22 +216,17 @@ fn update_with_external_fun_interleaves_with_sibling() {
     );
     assert!(
         int(&e[1]) > 0,
-        "sibling must interleave at least one marker before update_with returns \
-         (got {}); 0 means the external fun monopolised the slot (synchronous \
-         fallback, pre-fix behaviour)",
+        "sibling must produce a marker before the external callback returns (got {})",
         int(&e[1])
     );
 }
 
 // ---------------------------------------------------------------------------
-// 3. Mid-iteration exception -- class/reason fidelity, partial result discarded.
+// 3. Callback exceptions retain exact class and reason.
 // ---------------------------------------------------------------------------
 
-/// `lists:sort(fun(_,_) -> error(boom) end, [..])` raises `error:boom`.
-/// The comparator runs through the normal dispatch loop, so the raise
-/// propagates with the correct class/reason and the partially-built sort state
-/// is dropped with the discarded continuation (no partial value escapes).
-/// OTP 29.0.5: `error:boom`.
+/// The loaded lists:sort/2 propagates the comparator's error:boom.
+/// Check the exact exception class and reason against OTP 29.0.5.
 #[test]
 fn sort_comparator_raise_propagates_error_boom() {
     let mut vm = build_vm();
@@ -248,8 +235,7 @@ fn sort_comparator_raise_propagates_error_boom() {
     assert_eq!(atom(&e[1]), "boom", "reason must be boom (matches OTP)");
 }
 
-/// Same for a `filtermap/2` callback that raises -- exercises the Group-A
-/// resume path's exception unwind.
+/// The loaded lists:filtermap/2 propagates the callback's error:splat.
 #[test]
 fn filtermap_callback_raise_propagates_error_splat() {
     let mut vm = build_vm();
@@ -258,26 +244,9 @@ fn filtermap_callback_raise_propagates_error_splat() {
     assert_eq!(atom(&e[1]), "splat");
 }
 
-/// C11 (the inets_probe copying-collector UAF) regression. The exact failing
-/// shape from OTP inets httpd header customisation: `lists:filtermap/2` over
-/// CONS-bearing elements (`{Key, [Value...]}` tuples) where the user closure
-/// allocates per call (forcing a slot-boundary minor GC mid-iteration), then the
-/// result spine is fully consumed (`GetList` + element read).
-///
-/// Pre-fix, the parked filtermap continuation's `input` snapshot shared the
-/// caller's young arena cons cells and was NOT in the GC rootset at the
-/// PRE-INSTALL slot-boundary collection (it lived in the un-rooted
-/// `ApplyFunRequested` error value). A collection there reclaimed a snapshot
-/// element out from under the continuation -- a use-after-free that, under the
-/// C4 flip, corrupted the customised header list (the `op_select_val` poison
-/// crash in `http_request:headers/3`). The fix detaches the continuation
-/// into an owned continuation graph before that GC. This test drives the same shape with a deterministic
-/// answer so a regressed element surfaces as a wrong sum (or a hard crash under
-/// `DREAMVM_GC_LEAK_POISON`).
-///
-/// `Pairs` is built at runtime and passed as an arg so erlc cannot constant-fold
-/// the filtermap to a literal (a folded filtermap never exercises the dispatch
-/// trap+resume path -- the constant-folding fixture lesson).
+/// Check cons-bearing runtime input through loaded lists:filtermap/2 while
+/// callbacks allocate, then consume the complete result and check its sum.
+/// Passing runtime input prevents constant folding of the filtermap input.
 #[test]
 fn filtermap_cons_gc_survives_no_dangling_under_flip() {
     let vm = build_vm();
