@@ -7437,7 +7437,7 @@ fn selected_union_stored_compound_hash_matches_retained_key_in_base_and_overlay(
         } else {
             hamt_descriptor_for_store(&parent, 2)
         };
-        let mut owner = RegionSetOwner::build(
+        let owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young: FreshDirectInput::empty(),
