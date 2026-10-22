@@ -5606,6 +5606,43 @@ impl ProcessImpl {
         self.charge_raw_reductions(reductions);
     }
 
+    /// Charge the original light-BIF tail return after a successful terminal.
+    ///
+    /// The completion consumer calls this once before retiring the wrapper.
+    /// Retained sentinel returns only restore control; they do not charge again.
+    #[doc(hidden)]
+    pub fn charge_resident_yielding_tail_return(&mut self) {
+        let origin = self
+            .yielding_bif
+            .as_ref()
+            .and_then(|holder| holder.origin.as_ref())
+            .map(|origin| (origin.bif, origin.site));
+        if let Some((bif, site)) = origin {
+            self.charge_resident_stateless_tail_return(bif, site);
+        }
+    }
+
+    /// Charge a consumed successful canonical stateless tail terminal once.
+    pub(crate) fn charge_resident_stateless_tail_return(
+        &mut self,
+        bif: BifRef,
+        site: ResidentStatelessBifSite,
+    ) {
+        if matches!(
+            site,
+            ResidentStatelessBifSite::CallExtOnly | ResidentStatelessBifSite::NifStartBifIntercept
+        ) && self
+            .bif_table
+            .as_ref()
+            .and_then(|table| table.saved_call_dispatch(bif))
+            == Some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary)
+        {
+            // OTP-29.0.5 emu/bif_instrs.tab: call_light_bif_only executes
+            // $return() on success, after the separate light-BIF entry debit.
+            self.charge_raw_reductions(StandardCost::cost(&Instruction::Return));
+        }
+    }
+
     /// Charge selected system-task work against this running slot.
     #[doc(hidden)]
     pub fn charge_resident_system_task_reductions(&mut self, reductions: u32) {

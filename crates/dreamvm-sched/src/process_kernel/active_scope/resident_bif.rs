@@ -148,6 +148,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if matches!(terminal, dreamvm_error::YieldingResumeTerminal::Returned) {
                     task.interp.complete_selected_call_trace_yielding_result()?;
                     task.interp.complete_selected_match_spec_yielding_result()?;
+                    task.interp.charge_resident_yielding_tail_return();
                     task.interp.complete_direct_yielding_tail_return();
                 }
                 task.interp.retire_resident_yielding_bif();

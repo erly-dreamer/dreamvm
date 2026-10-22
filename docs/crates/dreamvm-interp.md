@@ -3609,6 +3609,13 @@ An Atom or Nil against a different class is a terminal mismatch. Congruent
 classes and compound descendants proceed through the synchronous equality
 kernel under their original source loans.
 
+Successful canonical stateless light-BIF tail calls, whether immediate or
+yielding, pay their original Return debit once at terminal completion. The
+original instruction/site metadata distinguishes these calls from non-tail,
+inline and synthetic continuations. Retained sentinel control restoration
+does not debit the return again; process and synthetic origins without that
+canonical metadata retain their separate completion authority.
+
 Synchronous yielding-root exact hash and equality readers preserve local
 semantic scratch allocation refusal as `Allocation`; malformed owner or
 root projections remain `Projection`. Map iteration borrows these readers

@@ -19151,6 +19151,10 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
                         ResidentStatelessBifSite::CallExtOnly
                         | ResidentStatelessBifSite::NifStartBifIntercept => {
                             debug_assert!(holder.tail);
+                            if let ResidentBifTarget::Stateless(bif) = holder.target {
+                                self.process
+                                    .charge_resident_stateless_tail_return(bif, holder.site);
+                            }
                             let step = self.tail_return_step()?;
                             if matches!(step, DispatchStep::Continue)
                                 && self.check_post_bif_gc_yield()
