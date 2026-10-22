@@ -46,8 +46,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .saturating_add(work_reductions)
                 .min(allowance),
         );
+        let tail_return = call.heavy_tail_return_reductions(process_bifs);
         task.interp
             .finish_direct_process_bif_return_build(call, built.built)?;
+        task.interp.charge_resident_yielding_reductions(tail_return);
         report_running_resident_stateless_build_retirement(
             built.retirement_incident,
             "self-process-info",

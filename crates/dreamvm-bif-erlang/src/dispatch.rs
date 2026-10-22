@@ -331,7 +331,7 @@ pub enum SavedCallDispatch {
     YieldInstruction,
 }
 
-fn original_saved_call_dispatch(
+pub(crate) fn original_saved_call_dispatch(
     module: &str,
     function: &str,
     arity: u32,

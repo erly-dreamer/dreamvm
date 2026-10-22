@@ -10283,6 +10283,61 @@ fn debugger_inspection_apply_bif_prebody() {
 }
 
 #[test]
+fn heavy_tail_return_receipt_requires_original_call_and_unsettled_reply() {
+    let table = ProcessBifTable::new();
+    let index = table
+        .lookup("erlang", "process_info", 1)
+        .and_then(|index| table.selected_index(index))
+        .unwrap();
+    let module = minimal_module(vec![Instruction::Return]);
+    let mut process = make_process();
+    process.seed_activated_dispatch_module(&module);
+    let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+    let mut call = process
+        .prepare_direct_process_bif_call(
+            index,
+            ResidentStatelessBifSite::CallExtOnly,
+            Register::X(0),
+            Label::NO_FAIL,
+            true,
+            owner,
+            1,
+        )
+        .unwrap();
+    assert_eq!(call.heavy_tail_return_reductions(&table), 1);
+    call.tail = false;
+    assert_eq!(call.heavy_tail_return_reductions(&table), 0);
+    call.tail = true;
+    for site in [
+        ResidentStatelessBifSite::CallExt,
+        ResidentStatelessBifSite::Bif,
+        ResidentStatelessBifSite::GcBif,
+        ResidentStatelessBifSite::NifStartBifIntercept,
+    ] {
+        call.site = site;
+        assert_eq!(call.heavy_tail_return_reductions(&table), 0);
+    }
+    call.site = ResidentStatelessBifSite::CallExtOnly;
+    process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
+        call,
+        stage: ParkedResidentProcessBifTrapStage::Awaiting,
+        fallback: None,
+    });
+    assert_eq!(process.parked_heavy_tail_return_reductions(&table), 1);
+    process
+        .parked_direct_process_bif_trap
+        .as_mut()
+        .unwrap()
+        .stage = ParkedResidentProcessBifTrapStage::Returned;
+    assert_eq!(process.parked_heavy_tail_return_reductions(&table), 0);
+    process.parked_direct_process_bif_trap = None;
+    // A paid native Return can arm the same control-only flag. It cannot
+    // supply an absent original process-BIF call or acquire another debit.
+    process.direct_tail_return_pending = true;
+    assert_eq!(process.parked_heavy_tail_return_reductions(&table), 0);
+}
+
+#[test]
 fn debugger_inspection_awaiting_process_bif_trap() {
     let process_bifs = ProcessBifTable::new();
     let index = process_bifs

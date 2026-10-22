@@ -6682,6 +6682,19 @@ impl ProcessBifTable {
         self.inspection.get(idx).copied()
     }
 
+    /// Classify the original registration through the shared OTP call policy.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn saved_call_dispatch(&self, idx: ProcessBifIndex) -> Option<crate::SavedCallDispatch> {
+        let entry = self.entry_view(idx.slot())?;
+        Some(crate::dispatch::original_saved_call_dispatch(
+            entry.module,
+            entry.function,
+            entry.arity,
+            entry.native_impl,
+        ))
+    }
+
     /// Borrow the source-free Rustler callback metadata for one canonical slot.
     ///
     /// This is declaration metadata, not invocation authority. The caller must
@@ -6874,3 +6887,39 @@ impl Default for ProcessBifTable {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod original_process_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn custom_provider_cannot_inherit_heavy_wrapper_policy_from_its_mfa() {
+        let registration = PROCESS_BIF_REGISTRY
+            .iter()
+            .find(|row| row.module == "erlang" && row.function == "process_info" && row.arity == 1)
+            .copied()
+            .unwrap();
+        let original = ProcessBifTable::build([registration], EmbeddedBifCostOverlay::EMPTY);
+        let index = original
+            .selected_index(original.lookup("erlang", "process_info", 1).unwrap())
+            .unwrap();
+        assert_eq!(
+            original.saved_call_dispatch(index),
+            Some(crate::SavedCallDispatch::Heavy)
+        );
+        let custom = ProcessBifTable::build(
+            [ProcessBifRegistration {
+                native_impl: "custom-provider",
+                ..registration
+            }],
+            EmbeddedBifCostOverlay::EMPTY,
+        );
+        let index = custom
+            .selected_index(custom.lookup("erlang", "process_info", 1).unwrap())
+            .unwrap();
+        assert_eq!(
+            custom.saved_call_dispatch(index),
+            Some(crate::SavedCallDispatch::Unclassified)
+        );
+    }
+}
