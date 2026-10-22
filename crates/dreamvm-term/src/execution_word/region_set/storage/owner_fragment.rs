@@ -2454,6 +2454,91 @@ impl RegionSetOwner {
             ));
         }
 
+        // A selected map-value cohort may interleave retained resident roots
+        // with newly imported roots. Append a fitting identity graph through
+        // the same checked tail, then project outputs in selection order.
+        if imported_append_allowed
+            && let MultiFragmentOutputPlan::GetMapElements(selected) = &*output_plan
+            && next_direct <= source.descriptor.young_capacity
+            && next_descriptor <= source.descriptor.cold_capacity
+            && plans.iter().all(Self::is_identity_fragment_graph)
+            && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
+                &source,
+                &plans,
+                next_descriptor - source.descriptor.cold_len,
+            )?
+        {
+            import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
+            let mut exported_roots = Vec::new();
+            exported_roots
+                .try_reserve_exact(selected.roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            if !has_exact_capacity(&exported_roots, selected.roots.len()) {
+                return Err(FragmentHeapCopyRejection::Allocation);
+            }
+            for root in selected.roots.iter() {
+                let word = match root {
+                    GetMapElementsBuildRoot::Resident { root_ordinal } => existing_roots
+                        .get(*root_ordinal)
+                        .copied()
+                        .ok_or(FragmentHeapCopyRejection::InvalidRoot)?,
+                    GetMapElementsBuildRoot::Imported(PersistentMapPairBuildRoot::Inline(word)) => {
+                        *word
+                    }
+                    GetMapElementsBuildRoot::Imported(PersistentMapPairBuildRoot::Fragment {
+                        source: ordinal,
+                        root,
+                    }) => {
+                        let plan = plans
+                            .get(*ordinal)
+                            .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                        let object = plan
+                            .exported()
+                            .get(*root)
+                            .and_then(|index| plan.objects().get(*index))
+                            .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                        fragment_object_word(object, source.core)?
+                    }
+                };
+                exported_roots.push(word);
+            }
+            let exported_roots = finish_exact_box(exported_roots, selected.roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let literal_origins =
+                source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
+            let records = Self::prepare_fragment_tail_records(
+                &source,
+                fragments,
+                &mut plans,
+                &record_plans,
+                copy_faults,
+            )?;
+            let (mut tail, starts, _) = Self::prepare_direct_fragment_tail(
+                &source,
+                fragments,
+                &plans,
+                next_direct,
+                exported_root_count,
+                copy_faults,
+            )?;
+            tail.records = records;
+            tail.cold_end = next_descriptor;
+            tail.placement = new_placement;
+            let source_root_counts = finish_exact_box(root_counts, source_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            return Ok((
+                PreparedFragmentCopy::DirectGraphAppend(PreparedDirectFragmentAppend {
+                    imported_allocation_words,
+                    literal_origins,
+                    tail,
+                    starts,
+                    exported_roots,
+                    binary_vheap_base,
+                }),
+                source_root_counts,
+            ));
+        }
+
         let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
         if !source
             .young_range_is_vacant(

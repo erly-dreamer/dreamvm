@@ -2098,6 +2098,12 @@ replacement fallback, including retained-graph validation. Selected fault
 tests retain that original replacement transaction and its precommit and
 retirement observations.
 
+GetMapElements installs fitting imported tuple, cons, PID and reference value
+graphs through the same checked tail. Its selected outputs keep their original
+resident and imported order, including repeated roots; the retained root
+cohort stays at its published coordinates. New binary leases and capacity
+misses keep the complete-root replacement path and its binary accounting.
+
 A qualified resident tuple view can copy a selected child directly into a
 pre-reserved unpublished slot under the same immutable published-source
 borrow. Tuple geometry and the selected child's direct locus or external
@@ -2193,6 +2199,15 @@ tuples or funs retain copied imports. Qualified Resource and MagicRef shells
 are admitted at three semantic words per original source locus, independently
 of shared payload ownership. Temporary sealing of a nested Store is not
 evidence of literal origin.
+
+Hybrid detachment also materializes fully runtime FlatMap heads reached through
+its captured fields. The original source coordinate selects one opaque map
+carrier for both a direct cohort role and a nested compound field; equal,
+independently allocated heads remain distinct. Eligibility excludes maps
+beneath a literal source and maps containing literal descendants, preserving
+the original literal occurrence copier. These mixed and literal graphs retain
+the existing cross-capture map-alias limitation. Generic nonmap aliases across
+independently sealed Hybrid fields remain outside this qualified map-head cut.
 
 [Term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
 own the remaining private scaling changes and unused proof machinery.

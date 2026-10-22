@@ -4703,14 +4703,18 @@ impl<'owner> RegionSetTermRef<'owner> {
         candidate_limit: usize,
     ) -> Result<Option<([Option<u64>; 2], [u64; 2], bool)>, RegionSetMapLookupRejection> {
         let socket = SocketMessageSource {
-            live: self.semantic_source().map_err(map_live_semantic_rejection)?,
+            live: self
+                .semantic_source()
+                .map_err(map_live_semantic_rejection)?,
         };
-        let SemanticValue::Object(map) = socket.root_value().map_err(map_live_semantic_rejection)?
+        let SemanticValue::Object(map) =
+            socket.root_value().map_err(map_live_semantic_rejection)?
         else {
             return Ok(None);
         };
-        let SemanticObjectHeader::Map { pair_count, .. } =
-            socket.object_header(map).map_err(map_live_semantic_rejection)?
+        let SemanticObjectHeader::Map { pair_count, .. } = socket
+            .object_header(map)
+            .map_err(map_live_semantic_rejection)?
         else {
             return Ok(None);
         };
@@ -4732,35 +4736,55 @@ impl<'owner> RegionSetTermRef<'owner> {
             )) = map
                 && reference.kind == DescriptorRecordKind::HamtMap
             {
-                let descriptor = socket.live.owner.project_hamt_descriptor(reference)
+                let descriptor = socket
+                    .live
+                    .owner
+                    .project_hamt_descriptor(reference)
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let hash = MapKeyHash64::from_raw(hash_scalar(
-                    &FixedMapKeyState, &key.scalar(), &mut SemanticWork::default(),
-                ).map_err(map_live_semantic_rejection)?);
-                let base = descriptor.store.borrowed_candidates(hash)
+                let hash = MapKeyHash64::from_raw(
+                    hash_scalar(
+                        &FixedMapKeyState,
+                        &key.scalar(),
+                        &mut SemanticWork::default(),
+                    )
+                    .map_err(map_live_semantic_rejection)?,
+                );
+                let base = descriptor
+                    .store
+                    .borrowed_candidates(hash)
                     .map_err(map_live_semantic_rejection)?;
-                let overlay = descriptor.origins.map.borrowed_candidates(hash)
+                let overlay = descriptor
+                    .origins
+                    .map
+                    .borrowed_candidates(hash)
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let count = base.len().checked_add(overlay.len())
+                let count = base
+                    .len()
+                    .checked_add(overlay.len())
                     .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 if count > candidate_limit {
                     return Err(RegionSetMapLookupRejection::Limit {
-                        pair_count: count, limit: candidate_limit,
+                        pair_count: count,
+                        limit: candidate_limit,
                     });
                 }
                 for index in 0..overlay.len() {
-                    let entry = overlay.get(index)
+                    let entry = overlay
+                        .get(index)
                         .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let value = socket.origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)
+                    let value = socket
+                        .origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)
                         .map_err(map_live_semantic_rejection)?;
                     if let Some(binary) = matched(value) {
                         return Ok(Some((Some(entry.hash().get()), binary)));
                     }
                 }
                 for index in 0..base.len() {
-                    let entry = base.get(index)
+                    let entry = base
+                        .get(index)
                         .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let value = socket.persistent_value(entry.key())
+                    let value = socket
+                        .persistent_value(entry.key())
                         .map_err(map_live_semantic_rejection)?;
                     if let Some(binary) = matched(value) {
                         return Ok(Some((Some(entry.hash().get()), binary)));
@@ -4770,11 +4794,13 @@ impl<'owner> RegionSetTermRef<'owner> {
             }
             if pair_count > candidate_limit {
                 return Err(RegionSetMapLookupRejection::Limit {
-                    pair_count, limit: candidate_limit,
+                    pair_count,
+                    limit: candidate_limit,
                 });
             }
             for index in 0..pair_count {
-                let value = socket.object_field_value(map, index)
+                let value = socket
+                    .object_field_value(map, index)
                     .map_err(map_live_semantic_rejection)?;
                 if let Some(binary) = matched(value) {
                     return Ok(Some((None, binary)));
@@ -4782,8 +4808,12 @@ impl<'owner> RegionSetTermRef<'owner> {
             }
             Ok(None)
         };
-        let Some((left_stored, left)) = find(left)? else { return Ok(None) };
-        let Some((right_stored, right)) = find(right)? else { return Ok(None) };
+        let Some((left_stored, left)) = find(left)? else {
+            return Ok(None);
+        };
+        let Some((right_stored, right)) = find(right)? else {
+            return Ok(None);
+        };
         let left = SemanticScalar::Binary(left);
         let right = SemanticScalar::Binary(right);
         let hashes = [
@@ -4793,7 +4823,8 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .map_err(map_live_semantic_rejection)?,
         ];
         Ok(Some((
-            [left_stored, right_stored], hashes,
+            [left_stored, right_stored],
+            hashes,
             scalar_equal_with(&left, &right, SemanticEquality::Exact),
         )))
     }

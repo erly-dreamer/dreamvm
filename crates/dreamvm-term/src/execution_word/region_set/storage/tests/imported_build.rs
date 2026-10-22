@@ -6214,6 +6214,168 @@ fn production_owned_import_batch_commits_distinct_backings_and_same_backing_alia
 }
 
 #[test]
+fn get_map_elements_mixed_roots_append_or_replace_one_complete_cohort() {
+    for fitting in [true, false] {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input(2, DirectStartShape::Cons),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let resident = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        let (owner, roots): (RegionSetOwner, Box<[ExecutionWord]>) = if fitting {
+            let grown = owner
+                .grow_stopped(
+                    Box::new([resident]),
+                    B5Growth {
+                        young_capacity: 16,
+                        old_capacity: 0,
+                        cold_capacity: 0,
+                    },
+                )
+                .unwrap_or_else(|failure| {
+                    panic!("the fitting receiver grows: {:?}", failure.rejection)
+                });
+            (grown.owner, grown.roots)
+        } else {
+            (owner, Box::new([resident]))
+        };
+        let current_resident = roots[0];
+        let before = owner_projection_state(&owner);
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 41,
+            old_binary_words: 43,
+        };
+        let make_plan = || {
+            MultiFragmentOutputPlan::GetMapElements(GetMapElementsBuildPlan {
+                roots: Box::new([
+                    GetMapElementsBuildRoot::Resident { root_ordinal: 0 },
+                    GetMapElementsBuildRoot::Imported(PersistentMapPairBuildRoot::Fragment {
+                        source: 0,
+                        root: 0,
+                    }),
+                    GetMapElementsBuildRoot::Imported(PersistentMapPairBuildRoot::Inline(
+                        ExecutionWord::small(97).unwrap(),
+                    )),
+                    GetMapElementsBuildRoot::Imported(PersistentMapPairBuildRoot::Fragment {
+                        source: 0,
+                        root: 0,
+                    }),
+                    GetMapElementsBuildRoot::Imported(PersistentMapPairBuildRoot::Fragment {
+                        source: 0,
+                        root: 1,
+                    }),
+                    GetMapElementsBuildRoot::Resident { root_ordinal: 0 },
+                ]),
+            })
+        };
+        if fitting {
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(
+                    &domain.lease,
+                    fragments.sealed_two_root_alias_graph().0,
+                )
+                .unwrap();
+            let failure = owner
+                .install_multi_fragment_copy_with_output(
+                    &domain.lease,
+                    roots,
+                    vec![transit],
+                    make_plan(),
+                    base,
+                    &OwnedTermImportBatchFaultSelector::selected(
+                        OwnedTermImportBatchFaultPoint::Copy(
+                            FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+                        ),
+                    ),
+                )
+                .err()
+                .expect("precommit fault refuses without publishing");
+            assert_eq!(owner_projection_state(&failure.owner), before);
+            assert!(failure.retirement_incident.is_none());
+            let owner = failure.owner;
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(
+                    &domain.lease,
+                    fragments.sealed_two_root_alias_graph().0,
+                )
+                .unwrap();
+            let result = owner
+                .install_multi_fragment_copy_with_output(
+                    &domain.lease,
+                    Box::new([current_resident]),
+                    vec![transit],
+                    make_plan(),
+                    base,
+                    &OwnedTermImportBatchFaultSelector::default(),
+                )
+                .unwrap_or_else(|failure| {
+                    panic!("the selected cohort fits: {:?}", failure.rejection)
+                });
+            assert_eq!(
+                owner_projection_state(&result.owner).base_address,
+                before.base_address
+            );
+            assert_eq!(result.existing_roots.as_ref(), &[current_resident]);
+            assert_eq!(result.source_root_counts.as_ref(), &[2]);
+            assert_eq!(result.exported_roots[0], current_resident);
+            assert_eq!(result.exported_roots[0], result.exported_roots[5]);
+            assert_eq!(result.exported_roots[2], ExecutionWord::small(97).unwrap());
+            assert_eq!(result.exported_roots[1], result.exported_roots[3]);
+            assert_ne!(result.exported_roots[1], result.exported_roots[4]);
+            assert_eq!(result.imported_allocation_words, 4);
+            assert_eq!(result.imported_binary_vheap, B5BinaryVHeapScan::default());
+            assert_eq!(
+                result.replacement_young_binary_words,
+                base.young_binary_words
+            );
+            assert_eq!(result.replacement_old_binary_words, base.old_binary_words);
+            result.owner.close();
+        } else {
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(
+                    &domain.lease,
+                    fragments.sealed_two_root_alias_graph().0,
+                )
+                .unwrap();
+            let result = owner
+                .install_multi_fragment_copy_with_output(
+                    &domain.lease,
+                    roots,
+                    vec![transit],
+                    make_plan(),
+                    base,
+                    &OwnedTermImportBatchFaultSelector::default(),
+                )
+                .unwrap_or_else(|failure| {
+                    panic!("the selected cohort replaces: {:?}", failure.rejection)
+                });
+            assert_ne!(
+                owner_projection_state(&result.owner).base_address,
+                before.base_address
+            );
+            assert_eq!(result.exported_roots[0], result.existing_roots[0]);
+            assert_eq!(result.exported_roots[0], result.exported_roots[5]);
+            assert_eq!(result.exported_roots[2], ExecutionWord::small(97).unwrap());
+            assert_eq!(result.exported_roots[1], result.exported_roots[3]);
+            assert_ne!(result.exported_roots[1], result.exported_roots[4]);
+            assert_eq!(result.source_root_counts.as_ref(), &[2]);
+            assert_eq!(result.imported_allocation_words, 4);
+            result.owner.close();
+        }
+    }
+}
+
+#[test]
 fn production_owned_import_batch_faults_retire_every_source_before_publication() {
     use core::convert::Infallible;
 

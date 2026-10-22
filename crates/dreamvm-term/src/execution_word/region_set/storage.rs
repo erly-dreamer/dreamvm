@@ -91,8 +91,9 @@ use detach::{
     advance_detach_hybrid_materializer, detach_binary_mode, detach_direct_plan,
     detach_hybrid_generation, detach_region_set_root_batch, detach_vec_payload_bytes,
     encode_detached_execution_word_with_occurrence, next_detach_manifest_id,
-    prepare_detach_hybrid_materializer, refresh_detach_traversal_after_collection,
-    reserve_detach_vec, trace_region_set_detach_cohort, validate_detach_binary_lease_key,
+    prepare_detach_hybrid_materializer, qualify_detach_flat_map_heads,
+    refresh_detach_traversal_after_collection, reserve_detach_vec, trace_region_set_detach_cohort,
+    validate_detach_binary_lease_key,
 };
 #[cfg(test)]
 use lexical_semantic::validate_lexical_hash_object_arity;
@@ -18336,8 +18337,9 @@ struct RegionSetDetachNode {
     offset: WordOffset,
     binary: Option<RegionSetDetachBinaryMode>,
     manifest: Option<RegionSetDetachManifestMode>,
+    /// Requires the map materializer: a Hybrid or a qualified runtime Flat head.
     hybrid: bool,
-    /// Immutable Store selected for one Hamt manifest. Hybrid sessions replace
+    /// Immutable Store selected for one opaque map manifest. Sessions replace
     /// the borrowed base with their unpublished logical merge before sealing.
     persistent_map: Option<Arc<PersistentMapStore>>,
 }
@@ -18419,10 +18421,9 @@ struct RegionSetDetachTraversal {
     manifest_lease_count: usize,
     work_peak_len: usize,
     work_capacity: usize,
-    /// Hybrid descriptor node ordinals in discovery order.
+    /// Map node ordinals awaiting materialization in discovery order.
     hybrid_nodes: BuildVec<usize>,
-    /// Edges from one Hybrid descriptor to Hybrid descriptors reachable
-    /// through its resident overlay key/value roots.
+    /// Edges to materialized maps reachable through original owning fields.
     hybrid_dependencies: BuildVec<BuildVec<usize>>,
 }
 
@@ -18985,12 +18986,34 @@ fn trace_region_set_detach_source(
                     }
                     continue;
                 }
-                let descriptor = detach_descriptor_plan(
-                    source,
-                    slot_index,
-                    slot.generation,
-                    &mut manifest_lease_count,
-                )?;
+                let materialized_flat = if record_plan.kind == DescriptorRecordKind::ResidentFlatMap
+                {
+                    hybrid_replacements.and_then(|(inventory, replacements)| {
+                        let ordinal = *inventory.index.get(&coordinate)?;
+                        replacements
+                            .iter()
+                            .find(|replacement| replacement.node_ordinal == ordinal)
+                    })
+                } else {
+                    None
+                };
+                let descriptor = if materialized_flat.is_some() {
+                    RegionSetDetachDescriptorPlan {
+                        shape: FragmentObjectShape::HamtMap,
+                        fragment_span: 3,
+                        manifest: Some(RegionSetDetachManifestMode::PersistentMap {
+                            manifest_id: next_detach_manifest_id(&mut manifest_lease_count)?,
+                        }),
+                        field_count: 0,
+                    }
+                } else {
+                    detach_descriptor_plan(
+                        source,
+                        slot_index,
+                        slot.generation,
+                        &mut manifest_lease_count,
+                    )?
+                };
                 reserve_detach_vec(
                     &mut nodes,
                     1,
@@ -19009,8 +19032,9 @@ fn trace_region_set_detach_source(
                 )
                 .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?;
                 let ordinal = nodes.len();
-                let (hybrid, persistent_map) = if record_plan.kind == DescriptorRecordKind::HamtMap
-                {
+                let (hybrid, persistent_map) = if let Some(replacement) = materialized_flat {
+                    (false, Some(Arc::clone(&replacement.store)))
+                } else if record_plan.kind == DescriptorRecordKind::HamtMap {
                     // SAFETY: the exact descriptor plan kind selects one
                     // initialized Hamt descriptor for this source borrow.
                     let descriptor = record.hamt();
@@ -19281,6 +19305,7 @@ fn trace_region_set_detach_source(
         }
     }
 
+    qualify_detach_flat_map_heads(source_view, &mut nodes, &edges, faults)?;
     let mut hybrid_nodes = BuildVec::new_in(allocator.clone());
     if nodes.iter().any(|node| node.hybrid) {
         hybrid_nodes
@@ -20082,7 +20107,10 @@ fn seal_region_set_detach_borrowed_source(
                             )?);
                         }
                     }
-                    (FragmentObjectShape::HamtMap, DescriptorRecordKind::HamtMap) => {
+                    (
+                        FragmentObjectShape::HamtMap,
+                        DescriptorRecordKind::HamtMap | DescriptorRecordKind::ResidentFlatMap,
+                    ) => {
                         let Some(RegionSetDetachManifestMode::PersistentMap { manifest_id }) =
                             node.manifest
                         else {
@@ -20317,7 +20345,7 @@ fn seal_region_set_detach_borrowed_source(
                         }
                         (
                             RegionSetDetachManifestMode::PersistentMap { .. },
-                            DescriptorRecordKind::HamtMap,
+                            DescriptorRecordKind::HamtMap | DescriptorRecordKind::ResidentFlatMap,
                         ) => {
                             RegionSetDetachBinaryManifestEntry::detached_map_head(
                                 Arc::clone(node.persistent_map.as_ref().ok_or(

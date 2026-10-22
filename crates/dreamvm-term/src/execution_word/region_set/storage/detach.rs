@@ -767,25 +767,21 @@ fn persistent_root_from_detach_word(
             if let Some(retained) = detached_roots.get(&node_ordinal) {
                 return Ok(retained.clone());
             }
-            if let Some(descriptor) = owner.map_update_hamt_descriptor(word) {
-                let store = match &descriptor.semantic {
-                    HamtSemanticAuthority::Detached { .. } => Arc::clone(
-                        original_traversal
-                            .nodes
-                            .get(node_ordinal)
-                            .and_then(|node| node.persistent_map.as_ref())
-                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
-                    ),
-                    HamtSemanticAuthority::Hybrid { .. } => Arc::clone(
-                        &replacements
-                            .iter()
-                            .find(|replacement| replacement.node_ordinal == node_ordinal)
-                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-                            .store,
-                    ),
-                };
+            let node = &original_traversal.nodes[node_ordinal];
+            let store = if node.hybrid {
+                Some(
+                    &replacements
+                        .iter()
+                        .find(|replacement| replacement.node_ordinal == node_ordinal)
+                        .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                        .store,
+                )
+            } else {
+                node.persistent_map.as_ref()
+            };
+            if let Some(store) = store {
                 let root = PersistentRoot::from_nested_store_edge(
-                    PersistentNestedStoreEdge::from_shared(store),
+                    PersistentNestedStoreEdge::from_shared(Arc::clone(store)),
                 );
                 if detached_roots.insert(node_ordinal, root.clone()).is_some() {
                     return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
@@ -837,6 +833,141 @@ fn persistent_root_from_detach_word(
             Ok(root)
         }
     }
+}
+
+/// Share only runtime Flat heads whose fields need no literal occurrence copy.
+/// The original adjacency remains available here, before the map DAG replaces it.
+pub(super) fn qualify_detach_flat_map_heads(
+    source: RegionSetDetachSource<'_, '_>,
+    nodes: &mut BuildVec<RegionSetDetachNode>,
+    edges: &BuildVec<BuildVec<usize>>,
+    faults: RegionSetFragmentDetachFaultSelector,
+) -> Result<(), RegionSetFragmentDetachRejection> {
+    if !matches!(source, RegionSetDetachSource::Resident(_))
+        || !nodes.iter().any(|node| node.hybrid)
+        || !nodes
+            .iter()
+            .any(|node| node.shape == FragmentObjectShape::FlatMap)
+    {
+        return Ok(());
+    }
+    let allocator = nodes.allocator().clone();
+    let mut inherited_literal = BuildVec::new_in(allocator.clone());
+    let mut contains_literal = BuildVec::new_in(allocator.clone());
+    let mut states = BuildVec::new_in(allocator.clone());
+    for output in [&mut inherited_literal, &mut contains_literal] {
+        reserve_detach_vec(
+            output,
+            nodes.len(),
+            faults,
+            RegionSetFragmentDetachFaultPoint::ReachableNodeAllocation,
+        )?;
+    }
+    reserve_detach_vec(
+        &mut states,
+        nodes.len(),
+        faults,
+        RegionSetFragmentDetachFaultPoint::ReachableNodeAllocation,
+    )?;
+    for node in nodes.iter() {
+        let literal = source.is_literal(node)?;
+        inherited_literal.push(literal);
+        contains_literal.push(literal);
+    }
+    states.resize(nodes.len(), 0_u8);
+    let mut trace = BuildVec::new_in(allocator.clone());
+    for root in 0..nodes.len() {
+        if states[root] == 2 {
+            continue;
+        }
+        reserve_detach_vec(
+            &mut trace,
+            1,
+            faults,
+            RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+        )?;
+        trace.push((root, false));
+        while let Some((node, complete)) = trace.pop() {
+            if complete {
+                let child_literal = edges[node].iter().any(|child| contains_literal[*child]);
+                contains_literal[node] |= child_literal;
+                states[node] = 2;
+                continue;
+            }
+            match states[node] {
+                2 => continue,
+                1 => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
+                _ => {}
+            }
+            states[node] = 1;
+            let extent = edges[node]
+                .len()
+                .checked_add(1)
+                .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+            reserve_detach_vec(
+                &mut trace,
+                extent,
+                faults,
+                RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+            )?;
+            trace.push((node, true));
+            trace.extend(edges[node].iter().rev().map(|child| (*child, false)));
+        }
+    }
+    let mut pending = BuildVec::new_in(allocator);
+    reserve_detach_vec(
+        &mut pending,
+        nodes.len(),
+        faults,
+        RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+    )?;
+    pending.extend(
+        inherited_literal
+            .iter()
+            .enumerate()
+            .filter_map(|(node, literal)| literal.then_some(node)),
+    );
+    while let Some(node) = pending.pop() {
+        for child in edges[node].iter().copied() {
+            if !inherited_literal[child] {
+                inherited_literal[child] = true;
+                reserve_detach_vec(
+                    &mut pending,
+                    1,
+                    faults,
+                    RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+                )?;
+                pending.push(child);
+            }
+        }
+    }
+    states.fill(0);
+    pending.extend(
+        nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(node, entry)| entry.hybrid.then_some(node)),
+    );
+    while let Some(node) = pending.pop() {
+        if states[node] != 0 {
+            continue;
+        }
+        states[node] = 1;
+        if nodes[node].shape == FragmentObjectShape::FlatMap
+            && !inherited_literal[node]
+            && !contains_literal[node]
+        {
+            nodes[node].hybrid = true;
+        }
+        reserve_detach_vec(
+            &mut pending,
+            edges[node].len(),
+            faults,
+            RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+        )?;
+        pending.extend(edges[node].iter().copied());
+    }
+    Ok(())
 }
 
 pub(super) fn prepare_detach_hybrid_materializer(
@@ -898,6 +1029,7 @@ fn detach_hybrid_role_word(
 
 fn detach_hybrid_start_current(
     owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
     traversal: &RegionSetDetachTraversal,
     hybrid_ordinal: usize,
 ) -> Result<RegionSetDetachHybridCurrent, RegionSetFragmentDetachRejection> {
@@ -911,20 +1043,23 @@ fn detach_hybrid_start_current(
         .filter(|node| node.hybrid)
         .and_then(|node| node.selection.resident_word().ok())
         .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-    let descriptor = owner
-        .map_update_hamt_descriptor(word)
-        .filter(|descriptor| matches!(&descriptor.semantic, HamtSemanticAuthority::Hybrid { .. }))
-        .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-    descriptor
-        .origins
-        .lineage
-        .as_ref()
-        .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+    let store = if let Some(descriptor) = owner.map_update_hamt_descriptor(word) {
+        if !matches!(&descriptor.semantic, HamtSemanticAuthority::Hybrid { .. })
+            || descriptor.origins.lineage.is_none()
+        {
+            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+        }
+        descriptor.store.persistent_term_clone_version()
+    } else if owner.map_update_flat_descriptor(word).is_some() {
+        PersistentMapStore::new_hamt_dynamic(lease.vm_identity_domain())
+    } else {
+        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+    };
     Ok(RegionSetDetachHybridCurrent {
         hybrid_ordinal,
         node_ordinal,
         position: 0,
-        store: descriptor.store.persistent_term_clone_version(),
+        store,
         workspace: PreparedMapUpdateCandidateSemanticWorkspace::new(),
         semantic_roots: BuildVec::new_in(traversal.nodes.allocator().clone()),
         pending_need: None,
@@ -993,7 +1128,9 @@ pub(super) fn advance_detach_hybrid_materializer(
             .order
             .get(hybrid.cursor)
             .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        hybrid.current = Some(detach_hybrid_start_current(owner, traversal, ordinal)?);
+        hybrid.current = Some(detach_hybrid_start_current(
+            owner, lease, traversal, ordinal,
+        )?);
         return Ok(RegionSetFragmentDetachProgress::Pending { work_charged: 1 });
     }
 

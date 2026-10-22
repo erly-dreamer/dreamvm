@@ -7651,3 +7651,312 @@ fn copied_literal_map_heads_remain_distinct_after_fragment_import() {
     }
     owner.close();
 }
+
+#[test]
+fn persistent_detach_joins_flat_map_heads_inside_hybrid_fields() {
+    for pair_count in [1, 40] {
+        for child_first in [false, true] {
+            check_flat_map_head_detach(pair_count, child_first, false, false);
+        }
+    }
+}
+
+#[test]
+fn persistent_detach_keeps_literal_flat_map_occurrence_copying() {
+    for child_first in [false, true] {
+        check_flat_map_head_detach(2, child_first, true, false);
+    }
+}
+
+#[test]
+fn persistent_detach_keeps_runtime_flat_map_literal_descendant_copying() {
+    for child_first in [false, true] {
+        check_flat_map_head_detach(2, child_first, false, true);
+    }
+}
+
+fn check_flat_map_head_detach(
+    pair_count: usize,
+    child_first: bool,
+    literal: bool,
+    literal_descendant: bool,
+) {
+    let domain = Domain::new();
+    let empty = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
+    let flat = || {
+        ResidentDescriptorInput::FlatMap(
+            ResidentFlatMapDescriptor::new(
+                pair_count,
+                FlatMapPhysicalOrder::CanonicalAtBuild,
+                (1..=pair_count as i64)
+                    .flat_map(|key| [ExecutionWord::small(key).unwrap(); 2])
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            )
+            .unwrap(),
+        )
+    };
+    let mut sender = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(flat()), Some(flat())].into_boxed_slice(),
+            hamt_descriptors: vec![hamt_descriptor_for_store(&empty, 2)].into_boxed_slice(),
+            descriptor_capacity: 3,
+        },
+    )
+    .unwrap();
+    let mut parent = external_word(3);
+    let mut raw = external_word(1);
+    let mut twin = external_word(2);
+    if literal {
+        let map = EtfTerm::Map(
+            (1..=pair_count as u8)
+                .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key)))
+                .collect(),
+        );
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&map)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let imported = sender
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([parent, twin]),
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        if let Some(existing) = imported.rewritten_existing_roots {
+            parent = existing[0];
+            twin = existing[1];
+        }
+        raw = imported.exported_roots[0];
+    }
+    if literal_descendant {
+        let leaf = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(7)]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&leaf)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let imported = sender
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([parent]),
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        if let Some(existing) = imported.rewritten_existing_roots {
+            parent = existing[0];
+        }
+        let leaf = imported.exported_roots[0];
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let leaf = builder.existing(roots.get(0).unwrap())?;
+            let first = builder.small(1)?;
+            let second = builder.small(2)?;
+            let pairs = [(first, leaf), (second, leaf)];
+            let budget = || {
+                // The two-key bound includes sorting and the adjacent duplicate check.
+                CanonicalMapBuildBudget::new(
+                    2,
+                    3,
+                    100_000,
+                    MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                )
+            };
+            let raw = builder.canonical_map(&pairs, budget())?;
+            let twin = builder.canonical_map(&pairs, budget())?;
+            let maps = builder.tuple(&[raw, twin])?;
+            builder.select_result(maps)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([1])).unwrap(),
+        )
+        .unwrap();
+        let built = sender
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([parent, leaf]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        if let Some(existing) = built.rewritten_existing_roots {
+            parent = existing[0];
+        }
+        let source = LiveB5Source::open(&sender).unwrap();
+        let DecodedExecutionWord::Direct(reference) = built.exported_root.decode().unwrap() else {
+            panic!("the generated map pair is a tuple");
+        };
+        let (space, index, _) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        raw = source
+            .word(space, index + 1)
+            .unwrap()
+            .decode_execution()
+            .unwrap();
+        twin = source
+            .word(space, index + 2)
+            .unwrap()
+            .decode_execution()
+            .unwrap();
+    }
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let raw = builder.existing(roots.get(0).unwrap())?;
+        let shell = builder.tuple(&[raw])?;
+        builder.select_result(shell)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(3, Box::new([1])).unwrap(),
+    )
+    .unwrap();
+    let shell = sender
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([parent, raw, twin]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let existing = shell
+        .rewritten_existing_roots
+        .unwrap_or_else(|| Box::new([parent, raw, twin]));
+    let key = ExecutionWord::small(41).unwrap();
+    let hash = rooted_hash_for_detach_test(&sender, &domain, key);
+    let receipt = sender
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            91,
+            0,
+            existing[0],
+            3,
+            key,
+            4,
+            shell.exported_root,
+            hash,
+            PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+        )
+        .unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots: roots,
+        result_root_ordinal,
+        ..
+    } = sender
+        .install_prepared_map_update_point(
+            &domain.lease,
+            91,
+            Box::new([
+                existing[0],
+                existing[1],
+                existing[2],
+                key,
+                shell.exported_root,
+            ]),
+            receipt,
+        )
+        .unwrap()
+    else {
+        panic!("the absent key publishes a Hybrid parent");
+    };
+    let parent = roots[result_root_ordinal];
+    let (cohort, raw_index, twin_index, parent_index) = if child_first {
+        (vec![roots[1], roots[2], parent], 0, 1, 2)
+    } else {
+        (vec![parent, roots[1], roots[2]], 1, 2, 0)
+    };
+    let mut session = sender
+        .start_persistent_term_root_batch_detach(&domain.lease, cohort)
+        .unwrap();
+    if literal_descendant {
+        let source_raw = session.roots[raw_index];
+        let node = session
+            .traversal
+            .nodes
+            .iter()
+            .find(|node| node.selection.resident_word().ok() == Some(source_raw))
+            .unwrap();
+        assert_eq!(node.shape, FragmentObjectShape::FlatMap);
+        assert!(!node.hybrid, "literal descendants retain the pair copier");
+    }
+    finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
+    let detached = sender
+        .finish_fragment_root_batch_detach(&domain.lease, session)
+        .unwrap();
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = receiver
+        .install_fragment_root_batch(
+            &domain.lease,
+            Box::new([]),
+            detached.fragment,
+            3,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let raw = installed.exported_roots[raw_index];
+    let twin = installed.exported_roots[twin_index];
+    assert_ne!(raw, twin, "equal independent heads stay distinct");
+    let ResidentDescriptorView::FlatMap(parent) = receiver
+        .project_descriptor(root_descriptor_reference(
+            &receiver,
+            installed.exported_roots[parent_index],
+        ))
+        .unwrap()
+    else {
+        panic!("the single-pair parent imports as FlatMap");
+    };
+    let shell = parent.children.slots[1];
+    let source = LiveB5Source::open(&receiver).unwrap();
+    let DecodedExecutionWord::Direct(reference) = shell.decode().unwrap() else {
+        panic!("the captured field remains a tuple");
+    };
+    let (space, index, _) = source
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let nested = source
+        .word(space, index + 1)
+        .unwrap()
+        .decode_execution()
+        .unwrap();
+    assert_eq!(
+        raw == nested,
+        !literal && !literal_descendant,
+        "runtime map heads alias and literal occurrences retain their copying path"
+    );
+    for copied in [raw, nested] {
+        receiver
+            .with_owner_term_ref_pair(copied, twin, |actual, expected| {
+                assert!(
+                    actual.exact_equal(&expected).unwrap(),
+                    "materialization preserves every association"
+                );
+            })
+            .unwrap();
+        if literal_descendant {
+            let ResidentDescriptorView::FlatMap(map) = receiver
+                .project_descriptor(root_descriptor_reference(&receiver, copied))
+                .unwrap()
+            else {
+                panic!("the two-pair fallback retains FlatMap storage");
+            };
+            assert_ne!(
+                map.children.slots[1], map.children.slots[3],
+                "each repeated literal tuple occurrence receives its own copy"
+            );
+        }
+    }
+}
