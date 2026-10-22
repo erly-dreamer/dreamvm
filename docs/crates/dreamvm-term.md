@@ -851,6 +851,12 @@ fallback. Typed refusal likewise retains that batch; successful source
 retirement contains every final drop. These fitting direct writes do not move
 resident roots; capacity misses still require the complete moving inventory.
 
+Persistent literal-copy expansion assigns each emitted HAMT occurrence its
+own detached Store wrapper. Import memoization can then preserve the physical
+head distinction while ordinary shared source nodes keep their existing
+wrapper and aliasing. Exact values and retained backing remain unchanged;
+this prevents separate copied literal heads from rejoining at import.
+
 Weak literal-origin metadata records exact activation qualification, VM, and
 original Fragment object coordinates alongside surviving resident objects.
 Repeated literal roots and subobjects preserve physical aliases through selected

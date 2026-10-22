@@ -390,6 +390,14 @@ pub(super) fn prepare_source(
         }
         let node_ordinal = nodes.len();
         let mut node = traversal.nodes[original].clone();
+        if literal && let Some(store) = node.persistent_map.as_ref() {
+            // Each expanded literal occurrence emits a distinct physical map
+            // head. Its detached Store wrapper is also the import memo key.
+            node.persistent_map =
+                Some(Arc::new(store.clone_for_detach_head().map_err(|_| {
+                    RegionSetFragmentDetachRejection::AllocationFailure
+                })?));
+        }
         node.offset = WordOffset::new(
             u64::try_from(words).map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
         )

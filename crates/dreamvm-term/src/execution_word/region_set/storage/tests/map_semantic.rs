@@ -7577,3 +7577,76 @@ fn selected_union_stored_compound_hash_matches_retained_key_in_base_and_overlay(
         owner.close();
     }
 }
+
+#[test]
+fn copied_literal_map_heads_remain_distinct_after_fragment_import() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Map(
+        (0_u8..40)
+            .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key)))
+            .collect(),
+    );
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let root = installed.exported_roots[0];
+    for copy_literals in [false, true] {
+        let source = RegionSetDetachSource::Resident(LiveB5Source::open(&owner).unwrap());
+        let roots = [RegionSetDetachSelection::Resident(root); 2];
+        let faults = RegionSetFragmentDetachFaultSelector::default();
+        let traversal = trace_region_set_detach_source(
+            capture_allocator(),
+            source,
+            roots.iter().copied(),
+            faults,
+            copy_literals,
+            None,
+        )
+        .unwrap();
+        let detached = seal_region_set_detach_borrowed_source(
+            source,
+            RegionSetDetachPublication::Resident(&domain.lease),
+            roots.iter().copied(),
+            traversal,
+            faults,
+        )
+        .unwrap();
+        let destination = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = destination
+            .prepare_fragment_heap_copy_transit(&domain.lease, detached.fragment)
+            .unwrap();
+        let imported = destination
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|_| panic!("literal head occurrence import"));
+        assert_eq!(
+            imported.exported_roots[0] == imported.exported_roots[1],
+            !copy_literals
+        );
+        imported
+            .owner
+            .with_owner_term_ref_pair(
+                imported.exported_roots[0],
+                imported.exported_roots[1],
+                |left, right| {
+                    assert!(left.exact_equal(&right).unwrap());
+                },
+            )
+            .unwrap();
+        imported.owner.close();
+    }
+    owner.close();
+}
