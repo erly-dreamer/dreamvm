@@ -348,7 +348,7 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     let mut digest = Sha256::new();
     digest.update(b"DREAM.execution-word-integer.provider-layout.v1\0");
     #[cfg(feature = "integer-machine-child-jit")]
-    digest.update(b"uniform-tagged-arguments.v1\0");
+    digest.update(b"canonical-arguments.scalar-bank-deopt.v1\0");
     digest.update(ABI_MAGIC);
     for requirement in [
         integer_provider_requirements().runtime_ctx(),

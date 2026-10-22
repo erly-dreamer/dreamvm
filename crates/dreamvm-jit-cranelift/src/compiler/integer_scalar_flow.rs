@@ -80,8 +80,42 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
         else {
             return None;
         };
+        let InstructionData::Jump { destination, .. } = function.dfg.insts[parent.dispatch_branch]
+        else {
+            return None;
+        };
+        let coordinate = *function.dfg.inst_results(parent.coordinate_load).first()?;
+        if destination.args(&function.dfg.value_lists).count() != 1
+            || !same(function, destination.args(&function.dfg.value_lists).next()?.as_value()?, coordinate)
+        {
+            return None;
+        }
+        let cfg = ControlFlowGraph::with_function(function);
+        let dom = DominatorTree::with_function(function, &cfg);
+        if !dom.dominates(parent.term_load, parent.dispatch_branch, &function.layout)
+            || !dom.dominates(parent.coordinate_load, parent.dispatch_branch, &function.layout)
+        {
+            return None;
+        }
+        let dispatch = function.layout.inst_block(parent.dispatch_branch)?;
+        let saved = *function.dfg.inst_results(parent.term_load).first()?;
+        let payload = function.layout.block_insts(dispatch).any(|inst| {
+            matches!(function.dfg.insts[inst], InstructionData::Binary { opcode: Opcode::Sshr, args }
+                if same(function, args[0], saved)
+                    && constant(function, args[1]) == Some(u64::from(dreamvm_term::fixnum::TAG_SHIFT)))
+        });
+        if payload {
+            let guard = function.layout.last_inst(parent.block)?;
+            let [accepted, deopt] = small_word_branch(function, guard, saved)?;
+            if accepted != dispatch
+                || cfg.pred_iter(dispatch).map(|pred| pred.inst).collect::<BTreeSet<_>>() != BTreeSet::from([guard])
+                || !draft.exits.iter().any(|exit| exit.block == deopt && exit.source == parent.source && exit.exit as u32 == 3)
+            {
+                return None;
+            }
+        }
         insert(
-            parent.term_load,
+            parent.dispatch_branch,
             Event::Pop(record_index(function, address)?),
         )?;
     }

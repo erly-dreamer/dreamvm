@@ -4697,22 +4697,12 @@ mod tests {
             let child_entry = callee
                 .resolve_exported_function(&erly_symbols::Atom::known("add"), 2)
                 .unwrap();
-            let guard_offset = callee
-                .function_instruction_range(callee.function_at_ip(child_entry).unwrap())
-                .unwrap()
-                .find(|offset| {
-                    matches!(
-                        callee.instructions[*offset],
-                        dreamvm_ir::Instruction::IsInteger { .. }
-                    )
-                })
-                .unwrap();
             let expected_source = dreamvm_ir::InstructionSource {
                 function: dreamvm_ir::FunctionSourceIdentity {
                     module: callee.semantic_identity(),
                     entry: callee.function_at_ip(child_entry).unwrap().entry,
                 },
-                offset: dreamvm_ir::InstructionOffset::new(guard_offset),
+                offset: dreamvm_ir::InstructionOffset::new(child_entry),
             };
             let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
                 std::iter::empty::<(String, String)>(),
@@ -4914,7 +4904,7 @@ mod tests {
                 assert_eq!(
                     native.2,
                     Some((3, native.3)),
-                    "actual entered child deopts at its original integer guard for {acc:?}: {:?}",
+                    "actual entered child deopts at its original entry before unpacking {acc:?}: {:?}",
                     native.4
                 );
             }
@@ -6973,6 +6963,92 @@ mod tests {
             }
         }
         panic!("real tail cycle did not finish within its ordinary slot bound");
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64", target_os = "linux", not(miri),
+        feature = "integer-machine-child-jit"
+    ))]
+    #[test]
+    fn real_scheduler_scalar_parent_preserves_opaque_y_before_return() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+        let big = |value: u64| Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: value.to_le_bytes().to_vec(),
+        });
+        let run = |native: bool| {
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let module = lowered_fixture_module("jit_machine_child", &bifs);
+            let head = erly_symbols::Atom::known("scalar_parent");
+            let entry_ip = module.resolve_exported_function(&head, 1).unwrap();
+            let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+                panic!("committed source");
+            };
+            let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                std::iter::empty::<(String, String)>(),
+            ));
+            let mut provider = None;
+            let mut scheduler = if native {
+                let plan = production_plan(&bifs);
+                let (construction, service) = execution_word_invocation::build_selected((*plan).clone());
+                let owner = service.upgrade().unwrap();
+                let waiter = pending(owner.request_integer_head(
+                    &module, entry_ip, 1, &bifs, declaration(plan.limits()),
+                ));
+                assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+                provider = Some(service);
+                Scheduler::with_environment_and_native_code_service(
+                    dreamvm_atom_table::AtomTable::default(), bifs, environment, construction,
+                ).unwrap()
+            } else {
+                Scheduler::with_environment(
+                    dreamvm_atom_table::AtomTable::default(), bifs, environment,
+                ).unwrap()
+            };
+            let activated = scheduler.activate_portable_module(Arc::clone(&module)).unwrap();
+            let function = scheduler.atom_table().intern("scalar_parent").unwrap();
+            let entry = scheduler.prepare_selected_direct_entry(
+                function, &[big(dreamvm_term::fixnum::FIXNUM_MAX as u64 + 2)],
+            ).unwrap();
+            let pid = scheduler.try_spawn_activated_boot_driver(activated, entry).unwrap();
+            execution_word_invocation::observation::begin(source, 256);
+            let before = scheduler.vm_registries().runtime_metrics.reductions_total();
+            let mut result = None;
+            for _ in 0..10000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                        result = Some(dreamvm_etf::owned_to_etf(value).unwrap());
+                        break;
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => panic!("scalar parent: {error:?}"),
+                    _ => {}
+                }
+            }
+            let result = result.expect("bounded actual saved-parent run");
+            let reductions = scheduler.vm_registries().runtime_metrics.reductions_total() - before;
+            let counts = execution_word_invocation::observation::snapshot();
+            if let Some((stopped, parents, opaque)) = counts.parent_return_stop {
+                assert_eq!(stopped.function.entry, module.function_at_ip(entry_ip).unwrap().entry);
+                assert!(matches!(module.instructions[stopped.offset.index()], dreamvm_ir::Instruction::Return));
+                assert_eq!(parents, 2, "both original boxed Y parents remain unpopped");
+                assert!(opaque, "actual top saved Y remains a non-Small canonical word");
+            }
+            if let Some(service) = provider.and_then(|provider| provider.upgrade()) {
+                service.close();
+                await_closed(&service);
+            }
+            (result, reductions, counts)
+        };
+        let native = run(true);
+        let control = run(false);
+        assert_eq!(native.0, big(dreamvm_term::fixnum::FIXNUM_MAX as u64 * 3 + 3));
+        assert_eq!(native.0, control.0, "opaque parent values survive exact interpreter reconstruction");
+        assert_eq!(native.1, control.1, "the already-paid Return is charged once");
+        assert!(native.2.parent_return_stop.is_some(), "actual sourced Return deopt: {:?}", native.2);
+        assert_eq!(native.2.exits[4], 0, "numeric mismatch never replays Refused");
+        assert_eq!(control.2.calls, 0);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

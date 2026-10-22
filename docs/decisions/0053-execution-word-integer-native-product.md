@@ -97,17 +97,23 @@ already paid. Invalid entered state is an incident, never ordinary replay.
 Synchronous return consumes actual tagged child X0 and remaining budget
 and reuses the admitted child bank without allocating another call seat.
 
-ABI 2.1 uses the existing tagged-word transport for every integer body,
-including closed scalar leaves. Fresh entry accepts canonical argument
-words; a non-Small arithmetic operand deopts at its actual source before
-the operation. Ordinary Refused remains an unchanged input or selector
+ABI 2.1 keeps one canonical-word bank contract for every integer body.
+The existing body selection retains payload SSA for pure scalar groups;
+bodies requiring opaque term transport retain tagged SSA. A payload body's
+fresh or reload input guard deopts before its actual instruction on a
+non-Small word, copying the unchanged canonical bank rather than partially
+unpacked SSA. Restoring an opaque saved Y word also deopts at the actual
+Return source before popping its parent. These cold exits preserve the
+current budget and parent count, including any already-paid Return debit.
+Ordinary Refused remains an unchanged input or selector
 failure, never an expected numeric mismatch after a caller pays entry.
 The completed consumer closes every predecessor of the structural entry
 and canonical selector chain, including its final refusal fallthrough.
 Body code cannot relay an arithmetic mismatch back into that prefix.
-ABI 2.0 retains its existing payload selection. The candidate's transport
-cost must be measured on the matched scalar and Fib controls before any
-performance acceptance.
+ABI 2.0 retains its existing selection and refusal behavior. Product identity
+and preparation purpose do not select competing physical policies. The
+candidate's transport cost must be measured on the matched scalar and Fib
+controls before any performance acceptance.
 
 The independent completed-CLIF consumer must qualify every call, return
 and memory write, including detached instructions; prove address origins,

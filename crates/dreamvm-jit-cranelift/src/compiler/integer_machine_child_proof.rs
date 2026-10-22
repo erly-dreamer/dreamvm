@@ -709,7 +709,7 @@ fn verify_refusal_frontier(
     draft: &IntegerBodyDraft,
     params: &[Value],
     cfg: &ControlFlowGraph,
-) -> Option<()> {
+) -> Option<Block> {
     let function = &draft.context.func;
     let entry = function.layout.blocks().next()?;
     let refused = draft.refusal.block;
@@ -800,7 +800,143 @@ fn verify_refusal_frontier(
     {
         return None;
     }
-    Some(())
+    Some(fresh_load)
+}
+
+/// The scalar body's only canonical-to-payload boundary. A failed unpack
+/// retains the input bank at its real before-instruction source, rather than
+/// publishing partially unpacked SSA values or an ordinary Refused receipt.
+fn verify_canonical_inputs(
+    draft: &IntegerBodyDraft,
+    identity: NativeFunctionIdentity,
+    params: &[Value],
+    cfg: &ControlFlowGraph,
+    fresh: Block,
+) -> Option<()> {
+    use dreamvm_native_statepoint::StatepointLocation;
+    let function = &draft.context.func;
+    let entry_source = draft.execution.iter()
+        .find(|ir| ir.source.entry.0 == identity.entry_label())?
+        .instructions().first()?.source;
+    let mut starts = BTreeSet::new();
+    if function.dfg.insts[function.layout.last_inst(fresh)?].opcode() == Opcode::Brif {
+        starts.insert(fresh);
+    }
+    for site in &draft.publications {
+        if function.dfg.insts[function.layout.last_inst(site.reload_block)?].opcode() == Opcode::Brif {
+            starts.insert(site.reload_block);
+        }
+    }
+    if starts.len() != draft.canonical_inputs.len() {
+        return None;
+    }
+    let address = |location| match location {
+        StatepointLocation::RunningXBank { index } => Some((params[0], i32::from(index) * 8)),
+        StatepointLocation::ActivationWordSpill { word, .. } => Some((params[1], i32::try_from(word).ok()? * 8)),
+        _ => None,
+    };
+    let mut exits = BTreeSet::new();
+    for input in &draft.canonical_inputs {
+        if !starts.remove(&input.input_block) || !exits.insert(input.deopt) || input.loads.is_empty() {
+            return None;
+        }
+        let publication = draft.publications.iter().find(|site| site.source == input.source)?;
+        if input.input_block == fresh {
+            if input.source != entry_source
+                || publication.reduction != dreamvm_native_statepoint::StatepointReductionRule::NoAdditionalCharge
+            {
+                return None;
+            }
+        } else if input.input_block != publication.reload_block
+            || cfg.pred_iter(input.input_block).count() != 1
+        {
+            return None;
+        }
+        if input.loads.len() != publication.values.len() {
+            return None;
+        }
+        let mut block = input.input_block;
+        let mut guards = BTreeSet::new();
+        let mut chain = BTreeSet::new();
+        for (load, expected) in input.loads.iter().zip(&publication.values) {
+            if !chain.insert(block) || function.layout.inst_block(*load) != Some(block) {
+                return None;
+            }
+            // These blocks may only load/unpack and branch. No debit, bank
+            // publication, parent update or child entry can precede failure.
+            if !canonical_input_block(function, block) {
+                return None;
+            }
+            let (base, offset) = address(expected.location)?;
+            let word = *function.dfg.inst_results(*load).first()?;
+            if !same(function, loaded(function, word, offset as usize)?, base) {
+                return None;
+            }
+            let guard = function.layout.last_inst(block)?;
+            let [accepted, rejected] = small_word_branch(function, guard, word)?;
+            if rejected != input.deopt
+                || cfg.pred_iter(accepted).map(|pred| pred.inst).collect::<BTreeSet<_>>() != BTreeSet::from([guard])
+            {
+                return None;
+            }
+            guards.insert(guard);
+            block = accepted;
+        }
+        if chain.contains(&block) || !canonical_input_block(function, block) {
+            return None;
+        }
+        let InstructionData::Jump { destination, .. } = function.dfg.insts[function.layout.last_inst(block)?]
+        else {
+            return None;
+        };
+        if destination.block(&function.dfg.value_lists) != publication.resume_target
+            || cfg.pred_iter(input.deopt).map(|pred| pred.inst).collect::<BTreeSet<_>>() != guards
+        {
+            return None;
+        }
+        let exit = draft.exits.iter().find(|exit| exit.block == input.deopt)?;
+        if exit.source != input.source || exit.exit as u32 != 3 {
+            return None;
+        }
+        for (location, store, word) in &exit.term_stores {
+            let (base, offset) = address(location.location)?;
+            let load = definition(function, *word)?;
+            let dom = DominatorTree::with_function(function, cfg);
+            if !same(function, loaded(function, *word, offset as usize)?, base)
+                || function.layout.inst_block(load) != Some(input.deopt)
+                || !dom.dominates(load, *store, &function.layout)
+            {
+                return None;
+            }
+        }
+    }
+    starts.is_empty().then_some(())
+}
+
+fn canonical_input_block(function: &Function, block: Block) -> bool {
+    function.layout.block_insts(block).all(|inst| matches!(function.dfg.insts[inst].opcode(),
+        Opcode::Iconst | Opcode::Load | Opcode::Band | Opcode::Icmp | Opcode::Sshr | Opcode::Brif | Opcode::Jump))
+}
+
+fn small_word_branch(function: &Function, branch: Inst, word: Value) -> Option<[Block; 2]> {
+    let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else {
+        return None;
+    };
+    let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::Equal, args } = function.dfg.insts[definition(function, arg)?]
+    else {
+        return None;
+    };
+    if constant(function, args[1]) != Some(dreamvm_term::fixnum::SMALL_TAG as u64) {
+        return None;
+    }
+    let InstructionData::Binary { opcode: Opcode::Band, args } = function.dfg.insts[definition(function, args[0])?]
+    else {
+        return None;
+    };
+    if !same(function, args[0], word) || constant(function, args[1]) != Some(dreamvm_term::fixnum::TAG_MASK as u64) {
+        return None;
+    }
+    Some(blocks.map(|edge| edge.block(&function.dfg.value_lists)))
 }
 
 pub(crate) fn verify_body(
@@ -918,7 +1054,8 @@ pub(crate) fn verify_body(
     // No executed debit, call or non-refusal publication may flow into the
     // ordinary input-eligibility refusal. Late failures use the marker block.
     let cfg = ControlFlowGraph::with_function(function);
-    verify_refusal_frontier(draft, params, &cfg)?;
+    let fresh = verify_refusal_frontier(draft, params, &cfg)?;
+    verify_canonical_inputs(draft, identity, params, &cfg, fresh)?;
     let mut pending = Vec::new();
     for index in 0..function.dfg.num_insts() {
         let inst = Inst::from_u32(u32::try_from(index).ok()?);
@@ -2212,7 +2349,7 @@ mod tests {
     }
 
     #[test]
-    fn scalar_leaf_accepts_words_and_deopts_at_its_arithmetic_source() {
+    fn scalar_leaf_accepts_words_and_deopts_before_unpacking() {
         let (draft, identity) = draft("jit_callext_b", "add");
         assert!(verify_body(&draft, identity).is_some());
         let function = &draft.context.func;
@@ -2254,8 +2391,110 @@ mod tests {
                             })
                     })
                 }),
-            "non-Small arithmetic operands have an original-source Deopt"
+            "non-Small bank words have an original-source Deopt"
         );
+    }
+
+    #[test]
+    fn pure_scalar_groups_unpack_only_canonical_input_and_parent_loads() {
+        for (fixture, head) in [("fib", "fib"), ("jit_callext_b", "add")] {
+            let (draft, identity) = draft(fixture, head);
+            assert!(verify_body(&draft, identity).is_some());
+            assert!(!draft.canonical_inputs.is_empty());
+            let function = &draft.context.func;
+            let entry_source = draft.execution.iter()
+                .find(|ir| ir.source.entry.0 == identity.entry_label()).unwrap()
+                .instructions().first().unwrap().source;
+            assert!(draft.canonical_inputs.iter().any(|input| input.source == entry_source));
+            for block in function.layout.blocks() {
+                for inst in function.layout.block_insts(block) {
+                    if let InstructionData::Binary { opcode: Opcode::Band, args } = function.dfg.insts[inst]
+                        && constant(function, args[1]) == Some(dreamvm_term::fixnum::TAG_MASK as u64)
+                    {
+                        assert_eq!(function.dfg.insts[definition(function, args[0]).unwrap()].opcode(), Opcode::Load,
+                            "payload arithmetic adds no repeated tagged-operand checks");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_bank_deopt_needs_exact_copy_guard_and_frontier() {
+        use cranelift_codegen::ir::BlockCall;
+        for mutation in 0..4 {
+            let (mut draft, identity) = draft("jit_callext_b", "add");
+            assert!(verify_body(&draft, identity).is_some());
+            let input = &draft.canonical_inputs[0];
+            let load = input.loads[0];
+            let deopt = input.deopt;
+            match mutation {
+                0 => {
+                    let exit = draft.exits.iter().find(|exit| exit.block == deopt).unwrap();
+                    let word = exit.term_stores[0].2;
+                    let load = definition(&draft.context.func, word).unwrap();
+                    let InstructionData::Load { offset, .. } = &mut draft.context.func.dfg.insts[load] else { unreachable!() };
+                    *offset = 8.into();
+                }
+                1 => {
+                    let InstructionData::Load { offset, .. } = &mut draft.context.func.dfg.insts[load] else { unreachable!() };
+                    *offset = 8.into();
+                }
+                2 => { draft.canonical_inputs.remove(0); }
+                _ => {
+                    let function = &mut draft.context.func;
+                    let block = function.layout.inst_block(load).unwrap();
+                    let guard = function.layout.last_inst(block).unwrap();
+                    let InstructionData::Brif { blocks, .. } = function.dfg.insts[guard] else { unreachable!() };
+                    let arguments: Vec<_> = blocks[1].args(&function.dfg.value_lists).collect();
+                    let relay = function.dfg.make_block();
+                    function.layout.append_block(relay);
+                    FuncCursor::new(function).at_bottom(relay).ins().jump(deopt, &arguments);
+                    draft.scalar_entries.insert(relay, draft.scalar_entries[&block]);
+                    let edge = BlockCall::new(relay, [], &mut function.dfg.value_lists);
+                    let InstructionData::Brif { blocks, .. } = &mut function.dfg.insts[guard] else { unreachable!() };
+                    blocks[1] = edge;
+                    cranelift_codegen::verify_function(function,
+                        &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()))
+                        .expect("canonical-input relay retains valid CLIF");
+                }
+            }
+            assert!(draft.before_instruction_schema().is_ok(), "mutation retains semantic packet: {mutation}");
+            assert!(verify_body(&draft, identity).is_none(), "canonical input mutation {mutation}");
+        }
+    }
+
+    #[test]
+    fn opaque_saved_parent_deopts_before_the_successful_pop() {
+        for mutation in 0..3 {
+            let (mut draft, identity) = draft("fib", "fib");
+            assert!(verify_body(&draft, identity).is_some());
+            let parent = &draft.parent_restores[0];
+            let function = &draft.context.func;
+            let saved = function.dfg.inst_results(parent.term_load)[0];
+            let guard = function.layout.last_inst(parent.block).unwrap();
+            let [_, deopt] = small_word_branch(function, guard, saved).unwrap();
+            let exit = draft.exits.iter().find(|exit| exit.block == deopt).unwrap();
+            assert_eq!(exit.source, parent.source);
+            assert_eq!(exit.exit as u32, 3);
+            match mutation {
+                0 => {
+                    let function = &mut draft.context.func;
+                    let bypass = FuncCursor::new(function).at_inst(guard).ins().iconst(cranelift_codegen::ir::types::I8, 1);
+                    function.dfg.inst_args_mut(guard)[0] = bypass;
+                }
+                1 => { draft.parent_restores[0].dispatch_branch = parent.term_load; }
+                _ => {
+                    let store = exit.scalar_stores.iter().find(|(offset, _)| *offset == 24).unwrap().1;
+                    let InstructionData::Load { arg: address, .. } = function.dfg.insts[parent.term_load] else { unreachable!() };
+                    let InstructionData::Binary { opcode: Opcode::Iadd, args } = function.dfg.insts[definition(function, address).unwrap()] else { unreachable!() };
+                    let InstructionData::Binary { opcode: Opcode::Imul, args } = function.dfg.insts[definition(function, args[1]).unwrap()] else { unreachable!() };
+                    let index = args[0];
+                    draft.context.func.dfg.inst_args_mut(store)[0] = index;
+                }
+            }
+            assert!(verify_body(&draft, identity).is_none(), "parent pop mutation {mutation}");
+        }
     }
 
     #[test]
