@@ -8,7 +8,7 @@
 -export([run/0, compound_hash_iteration/0, iterator_nested_hybrid/0,
          iterator_binary_pair/0, iterator_routed_hybrid/0,
          iterator_receipts/0, enumeration_receipts/0, ordinary_receipts/0,
-         ordered_prefix_validation/0]).
+         ordered_prefix_validation/0, iterator_ordered_point/0]).
 
 run() ->
     %% Larger than DREAM's one-turn snapshot bound so the same fixture also
@@ -96,6 +96,21 @@ iterator_nested_hybrid() ->
     changed = maps:get(First, Updated),
     Expected = lists:sort(walk(Old, [])),
     true.
+
+%% Independent but exactly equal compound keys keep the selected map query
+%% alive across a bounded semantic slice and a requested major collection.
+iterator_ordered_point() ->
+    Stored = [{ordered_point_key(I), {value, I}} || I <- lists:seq(1, 4)],
+    Map = maps:from_list(Stored),
+    Wanted = [ordered_point_key(I) || I <- lists:seq(1, 4)],
+    Expected = [{K, {value, I}} || {K, I} <- lists:zip(Wanted, lists:seq(1, 4))],
+    ExpectedReversed = lists:reverse(Expected),
+    ExpectedReversed =
+        receipt_drain_iterator(erts_internal:map_next(Wanted, Map, iterator), []),
+    true.
+
+ordered_point_key(I) ->
+    {I, maps:from_list([{J, {nested, I, J}} || J <- lists:seq(1, 128)])}.
 
 %% These distinct binaries share DREAM's full retained-root hash. This is
 %% not a claim about OTP's internal hash or packed iterator coordinates.

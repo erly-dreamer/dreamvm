@@ -7605,7 +7605,8 @@ fn copied_literal_map_heads_remain_distinct_after_fragment_import() {
         .unwrap();
     let root = installed.exported_roots[0];
     for copy_literals in [false, true] {
-        let source = RegionSetDetachSource::Resident(LiveB5Source::open(&owner).unwrap());
+        let live = LiveB5Source::open(&owner).unwrap();
+        let source = RegionSetDetachSource::Resident(&live);
         let roots = [RegionSetDetachSelection::Resident(root); 2];
         let faults = RegionSetFragmentDetachFaultSelector::default();
         let traversal = trace_region_set_detach_source(

@@ -28,7 +28,10 @@ struct Probe {
     root_refuse_route_once: bool,
     root_semantic_calls: usize,
     root_snapshots: usize,
+    root_map_value_calls: usize,
     root_map_value_selections: usize,
+    root_refuse_map_value_inventory_once: bool,
+    root_map_value_inventory_refusals: usize,
     root_ordered_snapshots: usize,
     root_refuse_order_once: bool,
     subtract: Option<SubtractProbe>,
@@ -152,6 +155,31 @@ pub(super) fn observe_map_value_selection(destination: &RunningYieldingResumeDes
             probe.root_map_value_selections += 1;
         }
     });
+}
+
+#[cfg(feature = "test-observability")]
+pub(super) fn observe_map_value_query(destination: &RunningYieldingResumeDestination<'_, '_>) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.root_map_value_calls += 1;
+        }
+    });
+}
+
+#[cfg(feature = "test-observability")]
+pub(super) fn take_map_value_inventory_refusal(pid: &DreamPid) -> bool {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.root_order_pid.as_ref() == Some(pid)
+            && core::mem::take(&mut probe.root_refuse_map_value_inventory_once)
+        {
+            probe.root_map_value_inventory_refusals += 1;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub(super) fn observe_printer_snapshot(
@@ -783,10 +811,17 @@ fn real_map_iterator_union_routes_allocation_is_terminal() {
 }
 
 #[cfg(feature = "test-observability")]
+#[test]
+fn real_ordered_map_point_query_survives_gc_and_inventory_retry() {
+    check_map_root_operations(Some("iterator_ordered_point"), false);
+}
+
+#[cfg(feature = "test-observability")]
 fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_once: bool) {
     let iterator = iterator_entry.is_some();
     let binary_pair = iterator_entry == Some("iterator_binary_pair");
     let routed = iterator_entry == Some("iterator_routed_hybrid");
+    let ordered_point = iterator_entry == Some("iterator_ordered_point");
     use erly_etf::Term;
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
@@ -882,7 +917,9 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                     crate::RunResult::Yielded(pid) if pid == caller => {
                         let in_order = PROBE.with(|probe| {
                             let probe = probe.borrow();
-                            if routed {
+                            if ordered_point {
+                                probe.root_map_value_calls > probe.root_map_value_selections
+                            } else if routed {
                                 probe.root_route_calls > 0
                             } else if iterator {
                                 probe.root_snapshots > 0
@@ -897,7 +934,9 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                             gc_before = Some(scheduler.vm_registries().gc_accounting.totals().0);
                             PROBE.with(|probe| {
                                 let mut probe = probe.borrow_mut();
-                                if routed {
+                                if ordered_point {
+                                    probe.root_refuse_map_value_inventory_once = true;
+                                } else if routed {
                                     probe.root_refuse_route_once = refuse_order_once;
                                 } else if binary_pair {
                                     // Construction is complete before this iterator snapshot.
@@ -995,7 +1034,12 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
             PROBE.with(|probe| {
                 let probe = probe.borrow();
                 if iterator {
-                    if routed {
+                    if ordered_point {
+                        assert!(probe.root_map_value_calls > probe.root_map_value_selections);
+                        assert_eq!(probe.root_map_value_selections, 4);
+                        assert_eq!(probe.root_map_value_inventory_refusals, 1);
+                        assert!(!probe.root_refuse_map_value_inventory_once);
+                    } else if routed {
                         assert!(probe.root_route_calls > 0);
                         assert_eq!(probe.root_hash_calls, 0, "stored routes need no key rehash");
                         assert!(!probe.root_refuse_route_once);
@@ -1005,7 +1049,7 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                     if binary_pair {
                         assert!(probe.root_order_calls > 0);
                     }
-                    if !refuse_order_once {
+                    if !refuse_order_once && !ordered_point {
                         assert!(probe.root_order_calls > 0);
                     }
                     assert!(!probe.root_refuse_hash_once);

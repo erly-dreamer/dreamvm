@@ -3080,6 +3080,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         self.task
             .interp
             .validate_resident_yielding_map_value_target(map, key, target)?;
+        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+        yielding_slice_tests::observe_map_value_query(self);
 
         let progress = {
             let lease = self.resident.context.state.term_domain_lease();
@@ -3176,6 +3178,11 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             self.task.parked_apply_task(),
         );
         let atom_table = self.resident.context.state.arc_atom_table();
+        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+        let refuse_inventory =
+            yielding_slice_tests::take_map_value_inventory_refusal(&self.task.interp.pid);
+        #[cfg(not(all(test, feature = "beam", feature = "test-observability")))]
+        let refuse_inventory = false;
         let installed = authority
             .consume(|capability| {
                 self.resident.with_running_root_inventory(
@@ -3191,6 +3198,11 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             &capability,
                             |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                             |admission| {
+                                if refuse_inventory {
+                                    return Err(
+                                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                                    );
+                                }
                                 let inventory = inventory.admit(admission)?;
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
@@ -3206,7 +3218,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .map_err(|_| Failure::RootInventory)?;
         let installed = match installed {
             Ok(installed) => installed,
-            Err(
+            Err(dreamvm_gc::ProcessRegionPersistentMapPairFailure::Inventory(
+                crate::root_inventory::RootInventoryAdmissionError::Allocation,
+            ))
+            | Err(
                 dreamvm_gc::ProcessRegionPersistentMapPairFailure::RootScratchAllocationFailure,
             )
             | Err(dreamvm_gc::ProcessRegionPersistentMapPairFailure::Install(
