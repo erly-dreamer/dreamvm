@@ -1962,6 +1962,10 @@ fn literal_reachability_marks(
     }
     let (mut marks, mut pending, mut origins, bound) =
         new_b5_reachability_trace(source, source.literal_origins.len())?;
+    // These marks identify literal membership only. Store lease charges are
+    // computed by the ordinary reachability trace at their accounting
+    // boundary, so literal marking skips that unrelated census.
+    marks.binary_charge_descriptor_start = source.descriptor.cold_len;
     let mut cursor = 0usize;
     extend_b5_reachability(
         source,
