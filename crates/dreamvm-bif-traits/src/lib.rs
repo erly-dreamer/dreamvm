@@ -39,8 +39,8 @@ pub use selected::{
     RegionSetBoundedMapProjection, RegionSetIntegerSignMagnitude, RegionSetListVisit,
     RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
     RegionTermRefPairVisitor, RegionTermRefVisitor, RegisterCause, ResolvedBifCost, TermNumber,
-    TermRef, TermRefListItem, TermRefWalkEvent, TermScope, TermScopeBackend, bif_cost_arg_len,
-    resolve_bif_cost, resolve_bif_cost_for_pole, take_pending_badfield_record,
+    TermRef, TermRefListItem, TermRefWalkEvent, TermScope, TermScopeBackend, TupleRef,
+    bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole, take_pending_badfield_record,
 };
 #[doc(hidden)]
 pub use term_document::{

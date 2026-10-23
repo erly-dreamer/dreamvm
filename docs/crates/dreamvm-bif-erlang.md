@@ -1044,6 +1044,11 @@ when the input repeats a position many times.
 Selected `erlang:tuple_to_list/1` pins each tuple field and builds the proper
 list tail first in one caller destination. `erlang:list_to_tuple/1` walks only
 a proper list and builds the corresponding tuple under the same root owner.
+Tuple transformations that read several source fields use one branded tuple
+view for the complete field pass. `delete_element/2`, `insert_element/3`,
+`append_element/2`, `setelement/3`, and `tuple_to_list/1` therefore reuse one
+exact tuple coordinate under the same immutable argument source while keeping
+each child lexical until its existing destination transaction.
 Selected `erlang:append_element/2` pins each existing tuple field in order,
 then appends the second argument under one destination build. A non-tuple or
 result beyond OTP's tuple arity limit raises `badarg`; pin or build storage

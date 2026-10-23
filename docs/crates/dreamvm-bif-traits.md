@@ -48,6 +48,9 @@ qualifies the exact source carrier and window under the current lease.
   destination owner. A body can inspect atoms, numbers, binaries, tuples,
   lists, resource payloads, and both equality relations without obtaining a raw
   execution word or another owning value.
+- `TermRef::with_tuple` lends one branded `TupleRef` for related field reads.
+  Its children retain the lexical call brand, so BIFs can pin several fields
+  for one destination build while reusing the tuple's exact source coordinate.
 - `NativeBuild`, `NativePinned`, and the typed build and exception outcomes
   prepare destination-owned results. Prepared roots remain tied to the call
   until installation or a contained failure terminal.
@@ -114,6 +117,10 @@ visitors. The lexical `TermRef` handle is copyable during its callback but is
 neither `Send` nor `Sync`. It cannot reveal a raw word, owner coordinate, or
 root slot. Structured walks are iterative, reserve before mutation, and
 report typed storage or projection failures.
+`TermRef::with_tuple` similarly lends a non-escaping, call-branded tuple view.
+Its `TupleRef::with_element` children retain the same brand needed by
+`NativeCall::pin`, while the underlying term owner validates the exact tuple
+once for the complete field-read callback.
 `TermRef::visit_atom_map_list` visits one named map list under that same call
 borrow, projecting source-free fields without detaching its value. Its socket
 consumer captures only validated source-address bytes for the host syscall.

@@ -3925,7 +3925,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Returns a projection rejection when the root or tuple descriptor is
     /// malformed for this exact owner.
     pub fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
-        self.with_tuple(RegionSetTupleRef::arity)
+        self.with_tuple(|tuple| tuple.arity())
     }
 
     /// Lend one direct tuple element inside this exact owner borrow.

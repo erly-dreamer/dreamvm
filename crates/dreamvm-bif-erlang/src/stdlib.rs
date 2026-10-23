@@ -608,25 +608,37 @@ pub fn bif_delete_element_selected<'call>(
     }
 
     let pins = args.with_term_ref(1, |tuple| {
-        let mut pins = Vec::new();
-        pins.try_reserve_exact(arity - 1)
-            .map_err(|_| SelectedDeleteElementRejection::SystemLimit)?;
-        for ordinal in 0..arity {
-            if ordinal == index {
-                continue;
+        match tuple.with_tuple(|view| {
+            if view.arity() != arity {
+                return Err(SelectedDeleteElementRejection::Invariant);
             }
-            match tuple.with_tuple_element(ordinal, |child| call.pin(child)) {
-                Ok(Some(Ok(pin))) => pins.push(pin),
-                Ok(Some(Err(failure))) => {
-                    return Err(SelectedDeleteElementRejection::Install(failure));
+            let mut pins = Vec::new();
+            pins.try_reserve_exact(arity - 1)
+                .map_err(|_| SelectedDeleteElementRejection::SystemLimit)?;
+            for ordinal in 0..arity {
+                if ordinal == index {
+                    continue;
                 }
-                Err(RegionSetTermProjectionRejection::Allocation) => {
-                    return Err(SelectedDeleteElementRejection::SystemLimit);
+                match view.with_element(ordinal, |child| call.pin(child)) {
+                    Ok(Ok(pin)) => pins.push(pin),
+                    Ok(Err(failure)) => {
+                        return Err(SelectedDeleteElementRejection::Install(failure));
+                    }
+                    Err(RegionSetTermProjectionRejection::Allocation) => {
+                        return Err(SelectedDeleteElementRejection::SystemLimit);
+                    }
+                    Err(_) => return Err(SelectedDeleteElementRejection::Invariant),
                 }
-                Ok(None) | Err(_) => return Err(SelectedDeleteElementRejection::Invariant),
             }
+            Ok(pins)
+        }) {
+            Ok(Some(pins)) => pins,
+            Ok(None) => Err(SelectedDeleteElementRejection::Invariant),
+            Err(RegionSetTermProjectionRejection::Allocation) => {
+                Err(SelectedDeleteElementRejection::SystemLimit)
+            }
+            Err(_) => Err(SelectedDeleteElementRejection::Invariant),
         }
-        Ok(pins)
     });
     let pins = match pins {
         Ok(Ok(pins)) => pins,
@@ -735,22 +747,34 @@ pub fn bif_insert_element_selected<'call>(
     };
 
     let pins = args.with_term_ref(1, |tuple| {
-        let mut pins = Vec::new();
-        pins.try_reserve_exact(arity)
-            .map_err(|_| SelectedAppendElementRejection::SystemLimit)?;
-        for ordinal in 0..arity {
-            match tuple.with_tuple_element(ordinal, |child| call.pin(child)) {
-                Ok(Some(Ok(pin))) => pins.push(pin),
-                Ok(Some(Err(failure))) => {
-                    return Err(SelectedAppendElementRejection::Install(failure));
-                }
-                Err(RegionSetTermProjectionRejection::Allocation) => {
-                    return Err(SelectedAppendElementRejection::SystemLimit);
-                }
-                Ok(None) | Err(_) => return Err(SelectedAppendElementRejection::Invariant),
+        match tuple.with_tuple(|view| {
+            if view.arity() != arity {
+                return Err(SelectedAppendElementRejection::Invariant);
             }
+            let mut pins = Vec::new();
+            pins.try_reserve_exact(arity)
+                .map_err(|_| SelectedAppendElementRejection::SystemLimit)?;
+            for ordinal in 0..arity {
+                match view.with_element(ordinal, |child| call.pin(child)) {
+                    Ok(Ok(pin)) => pins.push(pin),
+                    Ok(Err(failure)) => {
+                        return Err(SelectedAppendElementRejection::Install(failure));
+                    }
+                    Err(RegionSetTermProjectionRejection::Allocation) => {
+                        return Err(SelectedAppendElementRejection::SystemLimit);
+                    }
+                    Err(_) => return Err(SelectedAppendElementRejection::Invariant),
+                }
+            }
+            Ok(pins)
+        }) {
+            Ok(Some(pins)) => pins,
+            Ok(None) => Err(SelectedAppendElementRejection::Invariant),
+            Err(RegionSetTermProjectionRejection::Allocation) => {
+                Err(SelectedAppendElementRejection::SystemLimit)
+            }
+            Err(_) => Err(SelectedAppendElementRejection::Invariant),
         }
-        Ok(pins)
     });
     let pins = match pins {
         Ok(Ok(pins)) => pins,
@@ -828,30 +852,35 @@ pub fn bif_append_element_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let pins = args.with_term_ref(0, |tuple| {
-        let arity = match tuple.tuple_arity() {
-            Ok(Some(arity)) if arity < ERTS_MAX_TUPLE_SIZE as usize => arity,
-            Ok(Some(_) | None) => return Err(SelectedAppendElementRejection::Badarg),
+        match tuple.with_tuple(|view| {
+            let arity = view.arity();
+            if arity >= ERTS_MAX_TUPLE_SIZE as usize {
+                return Err(SelectedAppendElementRejection::Badarg);
+            }
+            let mut pins = Vec::new();
+            pins.try_reserve_exact(arity)
+                .map_err(|_| SelectedAppendElementRejection::SystemLimit)?;
+            for index in 0..arity {
+                match view.with_element(index, |child| call.pin(child)) {
+                    Ok(Ok(pin)) => pins.push(pin),
+                    Ok(Err(failure)) => {
+                        return Err(SelectedAppendElementRejection::Install(failure));
+                    }
+                    Err(RegionSetTermProjectionRejection::Allocation) => {
+                        return Err(SelectedAppendElementRejection::SystemLimit);
+                    }
+                    Err(_) => return Err(SelectedAppendElementRejection::Invariant),
+                }
+            }
+            Ok(pins)
+        }) {
+            Ok(Some(pins)) => pins,
+            Ok(None) => Err(SelectedAppendElementRejection::Badarg),
             Err(RegionSetTermProjectionRejection::Allocation) => {
-                return Err(SelectedAppendElementRejection::SystemLimit);
+                Err(SelectedAppendElementRejection::SystemLimit)
             }
-            Err(_) => return Err(SelectedAppendElementRejection::Invariant),
-        };
-        let mut pins = Vec::new();
-        pins.try_reserve_exact(arity)
-            .map_err(|_| SelectedAppendElementRejection::SystemLimit)?;
-        for index in 0..arity {
-            match tuple.with_tuple_element(index, |child| call.pin(child)) {
-                Ok(Some(Ok(pin))) => pins.push(pin),
-                Ok(Some(Err(failure))) => {
-                    return Err(SelectedAppendElementRejection::Install(failure));
-                }
-                Err(RegionSetTermProjectionRejection::Allocation) => {
-                    return Err(SelectedAppendElementRejection::SystemLimit);
-                }
-                Ok(None) | Err(_) => return Err(SelectedAppendElementRejection::Invariant),
-            }
+            Err(_) => Err(SelectedAppendElementRejection::Invariant),
         }
-        Ok(pins)
     });
     let pins = match pins {
         Ok(Ok(pins)) => pins,
@@ -969,25 +998,37 @@ pub fn bif_setelement_selected<'call>(
     };
 
     let pins = args.with_term_ref(1, |tuple| {
-        let mut pins = Vec::new();
-        pins.try_reserve_exact(arity - 1)
-            .map_err(|_| SelectedSetelementRejection::SystemLimit)?;
-        for ordinal in 0..arity {
-            if ordinal == index {
-                continue;
+        match tuple.with_tuple(|view| {
+            if view.arity() != arity {
+                return Err(SelectedSetelementRejection::Invariant);
             }
-            match tuple.with_tuple_element(ordinal, |child| call.pin(child)) {
-                Ok(Some(Ok(pin))) => pins.push(pin),
-                Ok(Some(Err(failure))) => {
-                    return Err(SelectedSetelementRejection::Install(failure));
+            let mut pins = Vec::new();
+            pins.try_reserve_exact(arity - 1)
+                .map_err(|_| SelectedSetelementRejection::SystemLimit)?;
+            for ordinal in 0..arity {
+                if ordinal == index {
+                    continue;
                 }
-                Err(RegionSetTermProjectionRejection::Allocation) => {
-                    return Err(SelectedSetelementRejection::SystemLimit);
+                match view.with_element(ordinal, |child| call.pin(child)) {
+                    Ok(Ok(pin)) => pins.push(pin),
+                    Ok(Err(failure)) => {
+                        return Err(SelectedSetelementRejection::Install(failure));
+                    }
+                    Err(RegionSetTermProjectionRejection::Allocation) => {
+                        return Err(SelectedSetelementRejection::SystemLimit);
+                    }
+                    Err(_) => return Err(SelectedSetelementRejection::Invariant),
                 }
-                Ok(None) | Err(_) => return Err(SelectedSetelementRejection::Invariant),
             }
+            Ok(pins)
+        }) {
+            Ok(Some(pins)) => pins,
+            Ok(None) => Err(SelectedSetelementRejection::Invariant),
+            Err(RegionSetTermProjectionRejection::Allocation) => {
+                Err(SelectedSetelementRejection::SystemLimit)
+            }
+            Err(_) => Err(SelectedSetelementRejection::Invariant),
         }
-        Ok(pins)
     });
     let pins = match pins {
         Ok(Ok(pins)) => pins,
@@ -5379,26 +5420,28 @@ pub fn bif_tuple_to_list_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let pins = args.with_term_ref(0, |tuple| {
-        let Some(arity) = tuple
-            .tuple_arity()
-            .map_err(SelectedTupleToListRejection::Projection)?
-        else {
-            return Err(SelectedTupleToListRejection::Badarg);
-        };
-        let mut pins = Vec::new();
-        pins.try_reserve_exact(arity)
-            .map_err(|_| SelectedTupleToListRejection::SystemLimit)?;
-        for index in 0..arity {
-            match tuple.with_tuple_element(index, |child| call.pin(child)) {
-                Ok(Some(Ok(pin))) => pins.push(pin),
-                Ok(Some(Err(failure))) => {
-                    return Err(SelectedTupleToListRejection::Install(failure));
+        match tuple.with_tuple(|view| {
+            let arity = view.arity();
+            let mut pins = Vec::new();
+            pins.try_reserve_exact(arity)
+                .map_err(|_| SelectedTupleToListRejection::SystemLimit)?;
+            for index in 0..arity {
+                match view.with_element(index, |child| call.pin(child)) {
+                    Ok(Ok(pin)) => pins.push(pin),
+                    Ok(Err(failure)) => {
+                        return Err(SelectedTupleToListRejection::Install(failure));
+                    }
+                    Err(error) => {
+                        return Err(SelectedTupleToListRejection::Projection(error));
+                    }
                 }
-                Err(error) => return Err(SelectedTupleToListRejection::Projection(error)),
-                Ok(None) => return Err(SelectedTupleToListRejection::Invariant),
             }
+            Ok(pins)
+        }) {
+            Ok(Some(pins)) => pins,
+            Ok(None) => Err(SelectedTupleToListRejection::Badarg),
+            Err(error) => Err(SelectedTupleToListRejection::Projection(error)),
         }
-        Ok(pins)
     });
     let pins = match pins {
         Ok(Ok(pins)) => pins,

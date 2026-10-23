@@ -1484,63 +1484,64 @@ pub(crate) fn parse_resident_ets_set_option(
     word: ExecutionWord,
 ) -> Result<Option<ParsedResidentEtsSetOption>, ()> {
     with_selected_resident_term(context, word, |option| {
-        let Some(parsed) = option.with_tuple(|tuple| {
-            let arity = tuple.arity();
-            if !matches!(arity, 2 | 3) {
-                return Ok(None);
-            }
-            let key = match tuple.with_element(0, |field| field.as_atom()) {
-                Ok(Ok(Some(key))) => key,
-                Ok(Err(_)) => return Err(()),
-                _ => return Ok(None),
-            };
-            match key.as_str() {
-                "protection" if arity == 2 => {
-                    let access = match tuple.with_element(1, |field| field.as_atom()) {
-                        Ok(Ok(Some(atom))) => match atom.as_str() {
-                            "private" => dreamvm_ets::AccessMode::Private,
-                            "protected" => dreamvm_ets::AccessMode::Protected,
-                            "public" => dreamvm_ets::AccessMode::Public,
+        let Some(parsed) = option
+            .with_tuple(|tuple| {
+                let arity = tuple.arity();
+                if !matches!(arity, 2 | 3) {
+                    return Ok(None);
+                }
+                let key = match tuple.with_element(0, |field| field.as_atom()) {
+                    Ok(Ok(Some(key))) => key,
+                    Ok(Err(_)) => return Err(()),
+                    _ => return Ok(None),
+                };
+                match key.as_str() {
+                    "protection" if arity == 2 => {
+                        let access = match tuple.with_element(1, |field| field.as_atom()) {
+                            Ok(Ok(Some(atom))) => match atom.as_str() {
+                                "private" => dreamvm_ets::AccessMode::Private,
+                                "protected" => dreamvm_ets::AccessMode::Protected,
+                                "public" => dreamvm_ets::AccessMode::Public,
+                                _ => return Ok(None),
+                            },
+                            Ok(Err(_)) => return Err(()),
                             _ => return Ok(None),
-                        },
-                        Ok(Err(_)) => return Err(()),
-                        _ => return Ok(None),
-                    };
-                    Ok(Some(ParsedResidentEtsSetOption::Protection(access)))
-                }
-                "heir" => {
-                    let heir = tuple.with_element(
-                        1,
-                        |field| -> Result<Option<Option<Pid>>, ()> {
-                            if arity == 2
-                                && field
-                                    .as_atom()
-                                    .map_err(|_| ())?
-                                    .is_some_and(|atom| atom.as_str() == "none")
-                            {
-                                return Ok(Some(None));
-                            }
-                            Ok(field
-                                .with_pid(Clone::clone)
-                                .map_err(|_| ())?
-                                .filter(|pid| {
-                                    pid.local_parts(registry.identity_domain()).is_some()
-                                })
-                                .map(Some))
-                        },
-                    );
-                    match heir {
-                        Ok(Ok(Some(pid))) => Ok(Some(ParsedResidentEtsSetOption::Heir {
-                            pid,
-                            gift: arity == 3,
-                        })),
-                        Ok(Err(_)) => Err(()),
-                        _ => Ok(None),
+                        };
+                        Ok(Some(ParsedResidentEtsSetOption::Protection(access)))
                     }
+                    "heir" => {
+                        let heir =
+                            tuple.with_element(1, |field| -> Result<Option<Option<Pid>>, ()> {
+                                if arity == 2
+                                    && field
+                                        .as_atom()
+                                        .map_err(|_| ())?
+                                        .is_some_and(|atom| atom.as_str() == "none")
+                                {
+                                    return Ok(Some(None));
+                                }
+                                Ok(field
+                                    .with_pid(Clone::clone)
+                                    .map_err(|_| ())?
+                                    .filter(|pid| {
+                                        pid.local_parts(registry.identity_domain()).is_some()
+                                    })
+                                    .map(Some))
+                            });
+                        match heir {
+                            Ok(Ok(Some(pid))) => Ok(Some(ParsedResidentEtsSetOption::Heir {
+                                pid,
+                                gift: arity == 3,
+                            })),
+                            Ok(Err(_)) => Err(()),
+                            _ => Ok(None),
+                        }
+                    }
+                    _ => Ok(None),
                 }
-                _ => Ok(None),
-            }
-        }).map_err(|_| ())? else {
+            })
+            .map_err(|_| ())?
+        else {
             return Ok(None);
         };
         parsed
@@ -1627,16 +1628,14 @@ pub(crate) fn parse_resident_ets_create_options(
                         }
                     } else {
                         match key.as_str() {
-                            "keypos" => {
-                                match tuple.with_element(1, |field| field.as_small()) {
-                                    Ok(Ok(Some(value))) if value > 0 => {
-                                        options.keypos = usize::try_from(value)
-                                            .expect("a positive signed small fits the host usize");
-                                        true
-                                    }
-                                    _ => false,
+                            "keypos" => match tuple.with_element(1, |field| field.as_small()) {
+                                Ok(Some(value)) if value > 0 => {
+                                    options.keypos = usize::try_from(value)
+                                        .expect("a positive signed small fits the host usize");
+                                    true
                                 }
-                            }
+                                _ => false,
+                            },
                             "read_concurrency" => {
                                 match tuple.with_element(1, |field| field.as_atom()) {
                                     Ok(Ok(Some(value)))
@@ -1666,15 +1665,9 @@ pub(crate) fn parse_resident_ets_create_options(
                                     |field| -> Result<Option<dreamvm_ets::WriteConcurrency>, ()> {
                                         if let Some(value) = field.as_atom().map_err(|_| ())? {
                                             return Ok(match value.as_str() {
-                                                "false" => {
-                                                    Some(dreamvm_ets::WriteConcurrency::Off)
-                                                }
-                                                "true" => {
-                                                    Some(dreamvm_ets::WriteConcurrency::On)
-                                                }
-                                                "auto" => {
-                                                    Some(dreamvm_ets::WriteConcurrency::Auto)
-                                                }
+                                                "false" => Some(dreamvm_ets::WriteConcurrency::Off),
+                                                "true" => Some(dreamvm_ets::WriteConcurrency::On),
+                                                "auto" => Some(dreamvm_ets::WriteConcurrency::Auto),
                                                 _ => None,
                                             });
                                         }
@@ -1696,7 +1689,6 @@ pub(crate) fn parse_resident_ets_create_options(
                                                 let requested = pair
                                                     .with_element(1, |part| part.as_small())
                                                     .map_err(|_| ())?
-                                                    .map_err(|_| ())?
                                                     .filter(|count| (1..=32_768).contains(count));
                                                 Ok(requested.map(|count| {
                                                     let requested = count as u32;
@@ -1717,7 +1709,6 @@ pub(crate) fn parse_resident_ets_create_options(
                                     },
                                 )
                                 .ok()
-                                .flatten()
                                 .and_then(Result::ok)
                                 .flatten()
                                 .is_some_and(|value| {
@@ -1739,24 +1730,20 @@ pub(crate) fn parse_resident_ets_create_options(
                                     true
                                 }),
                             "heir" => tuple
-                                .with_element(
-                                    1,
-                                    |field| -> Result<Option<Pid>, ()> {
-                                        if field
-                                            .as_atom()
-                                            .map_err(|_| ())?
-                                            .is_some_and(|atom| atom.as_str() == "none")
-                                        {
-                                            return Ok(None);
-                                        }
-                                        let pid = field.with_pid(Clone::clone).map_err(|_| ())?;
-                                        Ok(pid.filter(|pid| {
-                                            pid.local_parts(registry.identity_domain()).is_some()
-                                        }))
-                                    },
-                                )
+                                .with_element(1, |field| -> Result<Option<Pid>, ()> {
+                                    if field
+                                        .as_atom()
+                                        .map_err(|_| ())?
+                                        .is_some_and(|atom| atom.as_str() == "none")
+                                    {
+                                        return Ok(None);
+                                    }
+                                    let pid = field.with_pid(Clone::clone).map_err(|_| ())?;
+                                    Ok(pid.filter(|pid| {
+                                        pid.local_parts(registry.identity_domain()).is_some()
+                                    }))
+                                })
                                 .ok()
-                                .flatten()
                                 .and_then(Result::ok)
                                 .is_some_and(|heir| {
                                     options.heir = heir.map(|pid| (pid, None));

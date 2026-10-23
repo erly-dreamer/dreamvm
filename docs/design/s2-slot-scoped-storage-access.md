@@ -202,9 +202,11 @@ and an execution word. `with_tuple` checks one exact direct tuple and lends a
 `RegionSetTupleRef` within the same higher-ranked callback. Its checked
 coordinate and arity serve each requested child through the immutable source;
 the child remains a lexical term view and cannot outlive that read. The
-single-element and arity methods delegate to this view. Selected process-info,
-ETS, interpreter decoding, tracing and resident transport paths use it when
-they read several fields of one tuple.
+single-element and arity methods delegate to this view. Selected
+`delete_element/2`, `insert_element/3`, `append_element/2`, `setelement/3`,
+and `tuple_to_list/1` use one call-branded tuple view for their complete
+field pass. Process-info, ETS, interpreter decoding, tracing and resident
+transport paths use the same view when they read several fields of one tuple.
 
 `LiveRegionSemanticSource` already fills wire identity lazily per operation.
 Class and shape reads do not need it, while identity-bearing operations retain

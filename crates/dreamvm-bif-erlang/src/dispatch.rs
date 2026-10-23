@@ -363,13 +363,21 @@ pub(crate) fn original_saved_call_dispatch(
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectedSmallArithmeticOperator {
+    /// The canonical `erlang:'+'/2` provider.
     Add,
+    /// The canonical `erlang:'-'/2` provider.
     Subtract,
+    /// The canonical `erlang:'*'/2` provider.
     Multiply,
+    /// The canonical `erlang:div/2` provider.
     Divide,
+    /// The canonical `erlang:rem/2` provider.
     Remainder,
+    /// The canonical `erlang:band/2` provider.
     BitAnd,
+    /// The canonical `erlang:bor/2` provider.
     BitOr,
+    /// The canonical `erlang:bxor/2` provider.
     BitXor,
 }
 
@@ -424,12 +432,8 @@ impl BifRowFacts {
             entry.native_impl,
             entry.cost_model,
         );
-        let small_arithmetic_operator = selected_small_arithmetic_operator(
-            entry,
-            cost_provenance,
-        );
-        let callback: dreamvm_bif_traits::BifFn =
-            crate::stdlib::bif_append_op_selected_shim;
+        let small_arithmetic_operator = selected_small_arithmetic_operator(entry, cost_provenance);
+        let callback: dreamvm_bif_traits::BifFn = crate::stdlib::bif_append_op_selected_shim;
         Self {
             call,
             small_arithmetic_operator,
@@ -453,7 +457,10 @@ fn selected_small_arithmetic_operator(
     }
     let (operator, callback): (SelectedSmallArithmeticOperator, dreamvm_bif_traits::BifFn) =
         match entry.function {
-            "+" => (SelectedSmallArithmeticOperator::Add, crate::arith::bif_add_selected_shim),
+            "+" => (
+                SelectedSmallArithmeticOperator::Add,
+                crate::arith::bif_add_selected_shim,
+            ),
             "-" => (
                 SelectedSmallArithmeticOperator::Subtract,
                 crate::arith::bif_sub_selected_shim,
@@ -917,7 +924,8 @@ impl BifTable {
     /// including fixed BIF and GC-BIF instructions.
     #[doc(hidden)]
     pub fn external_call_body_cost(&self, bif: BifRef, declared: u32) -> u32 {
-        if self.row_facts
+        if self
+            .row_facts
             .get(bif.index() as usize)
             .is_some_and(|facts| facts.call.owns_call_entry)
         {
@@ -1033,7 +1041,8 @@ impl BifTable {
                 resolve_registration_cost(self.cost_overlay, &entry);
             entry.cost_model = resolved_model;
             self.invalidate_abi_fingerprint();
-            self.row_facts.push(BifRowFacts::new(&entry, resolved_provenance));
+            self.row_facts
+                .push(BifRowFacts::new(&entry, resolved_provenance));
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved_provenance);
         }
@@ -1096,7 +1105,8 @@ impl BifTable {
                 resolve_registration_cost(self.cost_overlay, &entry);
             entry.cost_model = resolved_model;
             self.invalidate_abi_fingerprint();
-            self.row_facts.push(BifRowFacts::new(&entry, resolved_provenance));
+            self.row_facts
+                .push(BifRowFacts::new(&entry, resolved_provenance));
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved_provenance);
         }
@@ -1770,10 +1780,7 @@ mod call_entry_baseline_tests {
             owning += usize::from(defined);
         }
         assert!(owning > 0, "some canonical light BIFs own their entry");
-        assert_eq!(
-            table.row_facts.len(),
-            table.entries.len() + table.ext.len()
-        );
+        assert_eq!(table.row_facts.len(), table.entries.len() + table.ext.len());
         assert_eq!(table.external_call_body_cost(BifRef::new(u32::MAX), 7), 7);
     }
 }

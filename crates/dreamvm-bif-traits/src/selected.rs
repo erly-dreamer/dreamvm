@@ -11,7 +11,7 @@ use dreamvm_term::{
     PreparedResidentBinaryMatchSource, PreparedResidentBinaryMatchValue, PreparedTermBuildPlan,
     Ref, RegionSetListItem, RegionSetNumber, RegionSetPinnedTerm, RegionSetTermBuildRejection,
     RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
-    RegionSetTermWalkEvent, ResourceRef, TermBuildRootCohort, TermBuilder,
+    RegionSetTermWalkEvent, RegionSetTupleRef, ResourceRef, TermBuildRootCohort, TermBuilder,
 };
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
@@ -169,6 +169,17 @@ pub struct TermRef<'view> {
     original_argument: Option<usize>,
     brand: &'view NativeCallBrand,
     joined: &'view RegionSetTermRef<'view>,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+/// One callback-scoped tuple view borrowed through a lexical BIF argument.
+///
+/// The view retains the call brand for every child, so a selected BIF may
+/// inspect several fields and pin them for one destination build without
+/// requalifying the tuple root for each field.
+pub struct TupleRef<'view> {
+    brand: &'view NativeCallBrand,
+    joined: RegionSetTupleRef<'view>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
@@ -1068,6 +1079,28 @@ impl<'view> TermRef<'view> {
         self.joined.tuple_arity()
     }
 
+    /// Lend one exact tuple's arity and children under the same source read.
+    ///
+    /// Non-tuples return `Ok(None)`. The tuple coordinate and immutable term
+    /// source stay inside the higher-ranked callback; a child view keeps this
+    /// call's brand for operations such as [`NativeCall::pin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn with_tuple<R>(
+        self,
+        read: impl for<'tuple> FnOnce(TupleRef<'tuple>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_tuple(|joined| {
+            read(TupleRef {
+                brand: self.brand,
+                joined,
+                _thread_bound: PhantomData,
+            })
+        })
+    }
+
     /// Lend one exact atom-keyed map field within a synchronous work bound.
     ///
     /// # Errors
@@ -1114,14 +1147,8 @@ impl<'view> TermRef<'view> {
         index: usize,
         read: impl for<'child> FnOnce(TermRef<'child>) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
-        self.joined.with_tuple_element(index, |child| {
-            read(TermRef {
-                original_argument: None,
-                brand: self.brand,
-                joined: &child,
-                _thread_bound: PhantomData,
-            })
-        })
+        self.with_tuple(|tuple| tuple.with_element(index, read))?
+            .transpose()
     }
 
     /// Lend the head and tail of one direct cons cell.
@@ -1213,6 +1240,39 @@ impl<'view> TermRef<'view> {
                 },
             }),
             RegionSetTermWalkEvent::Leave { edge } => visit(TermRefWalkEvent::Leave { edge }),
+        })
+    }
+}
+
+impl TupleRef<'_> {
+    /// Arity qualified by this tuple's exact source coordinate.
+    #[must_use]
+    pub const fn arity(&self) -> usize {
+        self.joined.arity()
+    }
+
+    /// Lend one child under the same immutable source read.
+    ///
+    /// The child remains branded to the lexical BIF call and cannot outlive
+    /// this callback. Indices outside the tuple's exact arity are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for an invalid index or malformed
+    /// resident storage.
+    pub fn with_element<R>(
+        &self,
+        index: usize,
+        read: impl for<'child> FnOnce(TermRef<'child>) -> R,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        let brand = self.brand;
+        self.joined.with_element(index, |child| {
+            read(TermRef {
+                original_argument: None,
+                brand,
+                joined: &child,
+                _thread_bound: PhantomData,
+            })
         })
     }
 }

@@ -1985,16 +1985,14 @@ impl SelectedNativeCrashReportEncode {
                                 let module = tuple.with_element(0, |term| term.as_atom())??;
                                 let function = tuple.with_element(1, |term| term.as_atom())??;
                                 let arity = tuple
-                                    .with_element(2, |term| term.as_small())??
+                                    .with_element(2, |term| term.as_small())?
                                     .and_then(|arity| u32::try_from(arity).ok())
                                     .filter(|arity| *arity <= 255);
                                 Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(
-                                    module
-                                        .zip(function)
-                                        .zip(arity)
-                                        .map(|((m, f), a)| (m, f, a)),
+                                    module.zip(function).zip(arity).map(|((m, f), a)| (m, f, a)),
                                 )
-                            })? else {
+                            })?
+                            else {
                                 return Ok(None);
                             };
                             parsed

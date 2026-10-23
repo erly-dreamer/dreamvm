@@ -649,22 +649,21 @@ pub(crate) fn selected_datetime_fields(
         if tuple.arity() != 2 {
             return Ok(None);
         }
-        let Some((year, month, day)) = tuple
-            .with_element(0, |date| {
-                selected_calendar_triplet(date, [i64::MIN, 1, 1], [i64::MAX, 12, 31])
-            })??
+        let Some((year, month, day)) = tuple.with_element(0, |date| {
+            selected_calendar_triplet(date, [i64::MIN, 1, 1], [i64::MAX, 12, 31])
+        })??
         else {
             return Ok(None);
         };
-        let Some((hour, minute, second)) = tuple
-            .with_element(1, |time| {
-                selected_calendar_triplet(time, [0, 0, 0], [23, 59, 59])
-            })??
+        let Some((hour, minute, second)) = tuple.with_element(1, |time| {
+            selected_calendar_triplet(time, [0, 0, 0], [23, 59, 59])
+        })??
         else {
             return Ok(None);
         };
         Ok(Some((year, month, day, hour, minute, second)))
-    })? else {
+    })?
+    else {
         return Ok(None);
     };
     let Some((year, month, day, hour, minute, second)) = fields? else {
@@ -694,7 +693,7 @@ fn selected_calendar_triplet(
         }
         let mut fields = [0; 3];
         for index in 0..3 {
-            let Some(value) = tuple.with_element(index, |field| field.as_small())?? else {
+            let Some(value) = tuple.with_element(index, |field| field.as_small())? else {
                 return Ok(None);
             };
             if value < min[index] || value > max[index] {
@@ -703,7 +702,8 @@ fn selected_calendar_triplet(
             fields[index] = value;
         }
         Ok(Some((fields[0], fields[1], fields[2])))
-    })? else {
+    })?
+    else {
         return Ok(None);
     };
     fields
