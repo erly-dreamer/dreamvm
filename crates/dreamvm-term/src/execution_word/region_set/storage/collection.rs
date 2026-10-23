@@ -2327,8 +2327,7 @@ pub(super) fn prepare_heap_observation_workspace(
         descriptor
             .validate_vm(source.marker())
             .map_err(DescriptorPayloadRejection::HamtMap)?;
-        let mut events = descriptor.origins.map.physical_events();
-        while let Some(event) = events.next() {
+        for event in descriptor.origins.map.physical_events() {
             if event.allocation_identity().is_some() {
                 allocation_bound = allocation_bound
                     .checked_add(1)

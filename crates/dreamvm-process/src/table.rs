@@ -8413,12 +8413,11 @@ pub fn commit_prepared_resident_delivery_recover(
         return commit_prepared_resident_message_delivery_with(owner, delivery, || true);
     }
     use PreparedResidentLinkDeliveryCommit as Commit;
-    commit_prepared_rootless_signal_delivery_with(owner, delivery, None, |_| {}).map(|result| {
-        match result {
-            Commit::Settled => Ok(true),
-            Commit::Rejected(delivery) | Commit::Retry(delivery) | Commit::Revoked(delivery) => {
-                Err(delivery)
-            }
+    let result = commit_prepared_rootless_signal_delivery_with(owner, delivery, None, |_| {})?;
+    Ok(match result {
+        Commit::Settled => Ok(true),
+        Commit::Rejected(delivery) | Commit::Retry(delivery) | Commit::Revoked(delivery) => {
+            Err(delivery)
         }
     })
 }
@@ -17091,8 +17090,7 @@ mod selected_tests {
         let mut delivery =
             commit_prepared_resident_message_delivery_with(&mut table, delivery, || false)
                 .unwrap()
-                .err()
-                .expect("the original sender admission refuses");
+                .expect_err("the original sender admission refuses");
         assert!(!table.get(&target).unwrap().has_staged_arrival());
         assert!(
             table

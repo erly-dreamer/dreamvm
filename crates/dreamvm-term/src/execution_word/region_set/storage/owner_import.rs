@@ -1424,8 +1424,8 @@ impl RegionSetOwner {
         })();
         match attempt {
             Ok(Some((publication, outputs))) => {
-                if let Some((tail, starts, literal_origins)) = publication {
-                    if let Err((rejection, retirement_incident)) = self
+                if let Some((tail, starts, literal_origins)) = publication
+                    && let Err((rejection, retirement_incident)) = self
                         .commit_prepared_term_tail_with_origin_append(
                             PreparedTermBuildTail {
                                 placement: HeapObjectPlacement::Heap,
@@ -1436,27 +1436,26 @@ impl RegionSetOwner {
                             literal_origins,
                             false,
                         )
-                    {
-                        shared.extend(
-                            sources
-                                .into_iter()
-                                .map(PreparedSharedModuleLiteralImport::from_nonmoving_copy_source),
-                        );
-                        let prepared = PreparedModuleLiteralValueBatch::from_nonmoving_parts(
-                            roles,
-                            shared.into_boxed_slice(),
-                            source_vm,
-                        );
-                        return Err((
-                            prepared,
-                            RegionSetFragmentInstallFailure {
-                                rejection: map_fragment_install_rejection(
-                                    map_fragment_relocation_rejection(rejection),
-                                ),
-                                retirement_incident,
-                            },
-                        ));
-                    }
+                {
+                    shared.extend(
+                        sources
+                            .into_iter()
+                            .map(PreparedSharedModuleLiteralImport::from_nonmoving_copy_source),
+                    );
+                    let prepared = PreparedModuleLiteralValueBatch::from_nonmoving_parts(
+                        roles,
+                        shared.into_boxed_slice(),
+                        source_vm,
+                    );
+                    return Err((
+                        prepared,
+                        RegionSetFragmentInstallFailure {
+                            rejection: map_fragment_install_rejection(
+                                map_fragment_relocation_rejection(rejection),
+                            ),
+                            retirement_incident,
+                        },
+                    ));
                 }
                 #[cfg(test)]
                 if copy_faults.panics_on_source_retirement() {
@@ -1900,10 +1899,10 @@ impl RegionSetOwner {
                     match self.commit_prepared_term_tail_with_literal_origins(tail, None, true) {
                         Ok(workspace) => workspace,
                         Err((rejection, staged_retirement_incident)) => {
-                            let source_retirement_incident =
-                                sources.into_iter().fold(false, |incident, source| {
-                                    source.retire_contained() || incident
-                                });
+                            let mut source_retirement_incident = false;
+                            for source in sources {
+                                source_retirement_incident |= source.retire_contained();
+                            }
                             return Err(RegionSetFragmentInstallFailure {
                                 rejection: map_fragment_install_rejection(
                                     map_fragment_relocation_rejection(rejection),

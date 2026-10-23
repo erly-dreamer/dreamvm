@@ -3742,7 +3742,9 @@ mod monitor_cohort_tests {
         let delivery = if unlink {
             route.prepare_dist_unlink(observer.clone(), unlink_id).ok()
         } else {
-            route.prepare_process_demonitor(other_reference.clone()).ok()
+            route
+                .prepare_process_demonitor(other_reference.clone())
+                .ok()
         }
         .expect("the original relationship signal prepares");
         let mut delivery = delivery;

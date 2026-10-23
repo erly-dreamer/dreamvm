@@ -7990,7 +7990,6 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 HeapObjectPlacement::Fragment,
                 "the young message HAMT remains fragment placed"
             );
-            drop(source);
             let core = owner.core.as_mut().unwrap();
             // Model a surviving old origin shared by this newly fragment-
             // placed HAMT. Minor currently traces it implicitly, so the
