@@ -455,7 +455,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
         return Outcome::Miss;
     };
-    if context.flush_pending_local_monitor(Some(target)).is_err() {
+    if context.pending_local_monitor_for(target).is_some() {
         return Outcome::Miss;
     }
     let Some((target, action)) = route.prepare_owner_local_message_copy(context) else {

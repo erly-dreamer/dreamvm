@@ -170,32 +170,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         target: crate::task::PendingResidentSendTarget,
         policy: dreamvm_interp::SelectedSendPolicy,
     ) -> Result<PreparedSelectedSendDestination, crate::task::PendingResidentSendTarget> {
-        use crate::task::PendingResidentSendTarget as Target;
-        let peer = match &target {
-            Target::Pid(peer)
-            | Target::Registered { target: peer, .. }
-            | Target::LocalRegistered {
-                target: Some(peer), ..
-            } => Some(peer.clone()),
-            Target::Alias(alias) => self.context.state.resolve_alias(alias),
-            _ => None,
-        };
-        if let Some(peer) = peer {
-            // OTP prepends a parked MONITOR only after a message send finds
-            // a live recipient. Sending to an already dead pid leaves it parked.
-            if self
-                .context
-                .state
-                .prepare_resident_delivery_route(&peer)
-                .is_ok_and(|route| route.is_some())
-                && self
-                    .context
-                    .flush_pending_local_monitor(Some(&peer))
-                    .is_err()
-            {
-                return Err(target);
-            }
-        }
         let sender = &self
             .context
             .residents
@@ -844,6 +818,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         priority: bool,
         message: dreamvm_term::ExecutionWord,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
+        if self
+            .process()
+            .rare_opt()
+            .is_some_and(|rare| rare.pending_local_monitor.is_some())
+        {
+            return Ok(route);
+        }
         if let Some((target_pid, action)) =
             route.prepare_owner_local_message_copy(&mut self.context)
         {
@@ -976,7 +957,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         else {
             unreachable!("the selected send dispatcher preserves its exact phase");
         };
-        let destination = if routes.is_empty()
+        let destination = if self.process().rare_opt().is_none_or(|rare| rare.pending_local_monitor.is_none())
+            && routes.is_empty()
             // A trace destination exists even for an ordinary tokenless send.
             // Current tokens still require canonical propagation and events.
             && !(seq_trace_receiver.is_some() && self.process().has_selected_seq_trace_token())
@@ -4545,10 +4527,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut remote_fiber_receipt = None;
         match payload {
             PendingResidentSendPayload::Ready(delivery) => {
-                let committed = dreamvm_process::commit_prepared_resident_signal_delivery(
-                    &mut self.context,
-                    delivery,
-                );
+                let committed = self.context.commit_message_with_pending_monitor(delivery);
+                if let Ok(Err(delivery)) = committed {
+                    drop(postpublication_containment);
+                    return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        admission: None,
+                        completion,
+                        ordinary: Vec::new(),
+                        seq_trace: None,
+                        payload: PendingResidentSendPayload::Ready(delivery),
+                    });
+                }
                 if let Err(incident) = committed {
                     crate::host_attachment::retire_panic_contained(incident);
                     let failure = self.abort_selected_send_completion(

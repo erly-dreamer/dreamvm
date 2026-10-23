@@ -127,8 +127,16 @@ unresolved_does_not_flush(Dead) ->
     {unresolved_does_not_flush, Messages =:= [], length(Mons) =:= 2,
      NameDown, down(Ref, Dead)}.
 
+%% Pin peers to the other actual scheduler in the two-home differential.
+peer(Fun) ->
+    Home = erlang:system_info(schedulers_online),
+    spawn_opt(fun() ->
+        Home = erlang:system_info(scheduler_id),
+        Fun()
+    end, [{scheduler, Home}]).
+
 live_exit() ->
-    Peer = spawn(fun() -> receive stop -> ok end end),
+    Peer = peer(fun() -> receive stop -> ok end end),
     Ref = monitor(process, Peer),
     exit(Peer, kill),
     receive {'DOWN', Ref, process, Peer, killed} -> {live_exit, true}
@@ -143,7 +151,7 @@ self_monitor() ->
      receive {'DOWN', Ref, _, _, _} -> false after 0 -> true end}.
 
 caller_exit() ->
-    Peer = spawn(fun() ->
+    Peer = peer(fun() ->
         receive {inspect, Caller} ->
             {monitored_by, Observers} = process_info(self(), monitored_by),
             Caller ! {after_exit, Observers =:= []}
@@ -169,7 +177,7 @@ unresolved() ->
     {unresolved, Messages =:= [], Mons =:= [{process, Object}], Immediate}.
 
 live_message() ->
-    Peer = spawn(fun() ->
+    Peer = peer(fun() ->
         receive {inspect, Caller} ->
             {monitored_by, Observers} = process_info(self(), monitored_by),
             Caller ! {observed, Observers =:= [Caller]}
@@ -184,7 +192,7 @@ live_message() ->
     end.
 
 resolved_name() ->
-    Peer = spawn(fun() -> receive stop -> ok end end),
+    Peer = peer(fun() -> receive stop -> ok end end),
     true = register(monitor_publication_registered, Peer),
     Ref = monitor(process, monitor_publication_registered),
     {monitors, Mons} = process_info(self(), monitors),

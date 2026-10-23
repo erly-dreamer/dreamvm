@@ -4212,6 +4212,24 @@ impl ProcessKernel {
                 } else if retirement_incident {
                     self.exit_process(observer, ExitReason::SystemLimit);
                 }
+                if !retirement_incident && self.resident_is_alive(observer) {
+                    // A native HostOp has no BEAM turn whose next receive can
+                    // fetch this immediate result. Complete its accepted local
+                    // arrival through the existing native owner before ack.
+                    match self.drain_native_selected_resident_staging(
+                        observer,
+                        ResidentStagedDrainIntent::Service,
+                    ) {
+                        ResidentStagedDrainOutcome::Fatal(fatal) => {
+                            self.finish_resident_staged_fatal(observer, fatal);
+                        }
+                        ResidentStagedDrainOutcome::Drained { .. }
+                        | ResidentStagedDrainOutcome::SignalBoundary { .. } => {
+                            self.drain_native_process_signals(observer);
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(())
             }
         }

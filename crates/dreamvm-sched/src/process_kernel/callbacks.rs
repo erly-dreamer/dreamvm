@@ -2432,10 +2432,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         batch: dreamvm_process::PreparedOwnerLocalArrivalBatch,
     ) -> std::thread::Result<dreamvm_process::OwnerLocalArrivalCommit> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #[cfg(feature = "beam")]
-            if self.flush_pending_local_monitor(Some(target)).is_err() {
-                return dreamvm_process::OwnerLocalArrivalCommit::Rejected(batch);
-            }
             let prepared = match self
                 .residents
                 .prepare_pending_pid(target, crate::resident_store::PendingResidentKind::Action)
@@ -2564,6 +2560,58 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    pub(crate) fn pending_local_monitor_for(
+        &self,
+        target: &DreamPid,
+    ) -> Option<(DreamRef, DreamPid, Option<AtomIndex>)> {
+        let process = self.residents.current_process()?;
+        let rare = process.rare_opt()?;
+        let reference = rare.pending_local_monitor.as_ref()?;
+        let origin = rare.monitors_out.get(reference)?;
+        if origin.process_pid() != Some(target) {
+            return None;
+        }
+        let name = match origin {
+            OutgoingMonitorTarget::Name { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        Some((reference.clone(), process.pid.clone(), name))
+    }
+
+    pub(crate) fn commit_message_with_pending_monitor(
+        &mut self,
+        mut delivery: dreamvm_process::PreparedResidentSignalDelivery,
+    ) -> std::thread::Result<Result<bool, dreamvm_process::PreparedResidentSignalDelivery>> {
+        let pending = self.pending_local_monitor_for(delivery.destination_pid());
+        if pending.is_none() {
+            return dreamvm_process::commit_prepared_resident_signal_delivery(self, delivery)
+                .map(Ok);
+        }
+        if let Some((reference, observer, name)) = &pending
+            && delivery
+                .prepend_process_monitor(reference.clone(), observer.clone(), name.clone())
+                .is_err()
+        {
+            return Ok(Err(delivery));
+        }
+        match dreamvm_process::commit_prepared_resident_delivery_recover(self, delivery)? {
+            Ok(accepted) => {
+                if accepted && let Some((reference, _, _)) = pending {
+                    let rare = self.selected_relationship_process_mut().rare_mut();
+                    assert_eq!(rare.pending_local_monitor.as_ref(), Some(&reference));
+                    rare.pending_local_monitor = None;
+                }
+                Ok(Ok(accepted))
+            }
+            Err(mut delivery) => {
+                if pending.is_some() {
+                    delivery.remove_process_monitor_prefix();
+                }
+                Ok(Err(delivery))
+            }
+        }
+    }
+
     /// Publish the logical turn's parked MONITOR, optionally only to one peer.
     /// The original origin remains the retry source until Action admission and
     /// publication succeed. A lease restoration does not call this terminal.
@@ -2622,6 +2670,7 @@ impl ResidentCallbackContext<'_, '_> {
             return Ok(());
         }
         let route = self.state.prepare_resident_delivery_route(&target)?;
+        let dead_target = route.is_none();
         let delivery = match route {
             Some(route) => route.prepare_process_monitor_with_name(
                 reference.clone(),
@@ -2653,6 +2702,12 @@ impl ResidentCallbackContext<'_, '_> {
                 rare.pending_local_monitor = None;
             }
         });
+        if dead_target && self.residents.is_current_pid(observer) {
+            // proc_queue_signal answers a replaced or explicitly flushed
+            // pending MONITOR using this current sender, unlike a missing-name
+            // DOWN whose NULL sender does not authorize a caller self-fetch.
+            self.residents.request_self_signal_drain();
+        }
         Ok(())
     }
 

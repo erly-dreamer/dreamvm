@@ -3298,24 +3298,28 @@ enum PreparedResidentDeliveryBatch {
 impl PreparedResidentDeliveryBatch {
     fn into_owner_local(self) -> crate::PreparedOwnerLocalArrivalBatch {
         let (batch, messages, signals, high_priority_signals, system_task_requests) = match self {
-            Self::Message(prepared) => (
-                prepared
-                    .try_into_batch()
-                    .unwrap_or_else(|_| panic!("one prepared message retains its exact slot")),
-                1,
-                0,
-                0,
-                0,
-            ),
+            Self::Message(prepared) => {
+                let monitors = prepared.monitor_prefix_len();
+                (
+                    prepared
+                        .try_into_batch()
+                        .unwrap_or_else(|_| panic!("a prepared message retains its exact cohort")),
+                    1,
+                    monitors,
+                    0,
+                    0,
+                )
+            }
             Self::Signal(prepared) => {
+                let signals = 1 + prepared.monitor_prefix_len();
                 let high_priority = usize::from(prepared.is_high_priority());
                 let system_task = usize::from(prepared.is_system_task_request());
                 (
                     prepared
                         .try_into_batch()
-                        .unwrap_or_else(|_| panic!("one prepared signal retains its exact slot")),
+                        .unwrap_or_else(|_| panic!("a prepared signal retains its exact cohort")),
                     0,
-                    1,
+                    signals,
                     high_priority,
                     system_task,
                 )
@@ -3429,6 +3433,39 @@ impl<Local> PreparedResidentDeliveryCommit<Local> {
 }
 
 impl PreparedResidentSignalDelivery {
+    /// Reserve one ordered MONITOR prefix before this delivery's actual effect.
+    /// Refusal preserves the original delivery and leaves publication unchanged.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepend_process_monitor(
+        &mut self,
+        reference: DreamRef,
+        observer: Pid,
+        name: Option<AtomIndex>,
+    ) -> Result<(), ()> {
+        let signal = Signal::Monitor {
+            ref_id: reference,
+            by: observer,
+            registered_name: name,
+        };
+        match &mut self.batch {
+            PreparedResidentDeliveryBatch::Message(batch) => batch.prepend_monitor(signal),
+            PreparedResidentDeliveryBatch::Signal(batch) => batch.prepend_monitor(signal),
+            _ => unreachable!("only an ordered message or process signal carries MONITOR"),
+        }
+        .map_err(|_| ())
+    }
+
+    /// Return a refused delivery to its original one-effect shape.
+    #[doc(hidden)]
+    pub fn remove_process_monitor_prefix(&mut self) {
+        match &mut self.batch {
+            PreparedResidentDeliveryBatch::Message(batch) => batch.remove_monitor_prefix(),
+            PreparedResidentDeliveryBatch::Signal(batch) => batch.remove_monitor_prefix(),
+            _ => unreachable!("only a message or process signal carries MONITOR"),
+        }
+    }
+
     /// Admit owner-local action and storage before a source-free native effect.
     /// A vanished recipient returns `None` without publication. Routed targets
     /// retain their existing allocation-complete preparation unchanged.
@@ -8339,6 +8376,26 @@ fn commit_prepared_resident_signal_delivery_after_source(
             commit_selected_entry(owner, route, trace.try_into_batch())
         }
     }
+}
+
+/// Commit a message or process signal while retaining its complete source on refusal.
+#[doc(hidden)]
+pub fn commit_prepared_resident_delivery_recover(
+    owner: &mut impl ResidentOwner,
+    delivery: PreparedResidentSignalDelivery,
+) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
+    if matches!(&delivery.batch, PreparedResidentDeliveryBatch::Message(_)) {
+        return commit_prepared_resident_message_delivery_with(owner, delivery, || true);
+    }
+    use PreparedResidentLinkDeliveryCommit as Commit;
+    commit_prepared_rootless_signal_delivery_with(owner, delivery, None, |_| {}).map(|result| {
+        match result {
+            Commit::Settled => Ok(true),
+            Commit::Rejected(delivery) | Commit::Retry(delivery) | Commit::Revoked(delivery) => {
+                Err(delivery)
+            }
+        }
+    })
 }
 
 /// Publish a prepared user message only after its original source admission commits.
@@ -17068,6 +17125,83 @@ mod selected_tests {
         let observer = spawn(&mut table);
         let target = spawn(&mut table);
         (table, observer, target)
+    }
+
+    #[test]
+    fn refused_message_publication_keeps_pending_monitor_and_message_private() {
+        let (mut table, observer, target) = table_with_observer_and_target();
+        let reference = table.state.mint_ref();
+        let process = table.get_mut(&observer).unwrap();
+        process
+            .try_reserve_selected_process_monitor_origin()
+            .unwrap();
+        process.commit_selected_process_monitor_origin(reference.clone(), target.clone());
+        process.rare_mut().pending_local_monitor = Some(reference.clone());
+        let message = crate::ResidentStagedMessage::try_from_selected_system_payload(
+            OwnedTerm::portable_atom(Atom::known("request")),
+            dreamvm_resources::SelectedMessageFrom::Process(observer.clone()),
+        )
+        .unwrap();
+        let route = table
+            .state
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap();
+        let mut delivery = route.prepare_user_message(message).ok().unwrap();
+        delivery
+            .prepend_process_monitor(reference.clone(), observer.clone(), None)
+            .unwrap();
+        let mut delivery =
+            commit_prepared_resident_message_delivery_with(&mut table, delivery, || false)
+                .unwrap()
+                .err()
+                .expect("the original sender admission refuses");
+        assert!(!table.get(&target).unwrap().has_staged_arrival());
+        assert!(
+            table
+                .get(&target)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|rare| rare.monitors_in.is_empty())
+        );
+        assert_eq!(
+            table
+                .get(&observer)
+                .unwrap()
+                .rare_opt()
+                .unwrap()
+                .pending_local_monitor
+                .as_ref(),
+            Some(&reference)
+        );
+        // A real schedule-out may publish this monitor before the message is
+        // retried. Return the exact refused message without a stale prefix.
+        delivery.remove_process_monitor_prefix();
+        delivery
+            .prepend_process_monitor(reference.clone(), observer.clone(), None)
+            .unwrap();
+        assert!(matches!(
+            commit_prepared_resident_message_delivery_with(&mut table, delivery, || true),
+            Ok(Ok(true))
+        ));
+        let entries = table
+            .get_mut(&target)
+            .unwrap()
+            .take_arrival_owner_claim()
+            .unwrap()
+            .retire_for_shutdown();
+        let mut entries = entries.into_iter();
+        let Some(crate::StagedEntry::Signal(monitor)) = entries.next() else {
+            panic!("MONITOR precedes the message");
+        };
+        assert!(
+            matches!(monitor.into_resident_signal(), crate::inbox::ResidentStagedSignal::Identity(Signal::Monitor { ref_id, by, .. }) if ref_id == reference && by == observer)
+        );
+        assert!(matches!(
+            entries.next(),
+            Some(crate::StagedEntry::ResidentMessage(_))
+        ));
+        assert!(entries.next().is_none());
     }
 
     fn retired_entry(signal: Signal) -> crate::StagedEntry {

@@ -1095,17 +1095,15 @@ impl PreparedOwnerLocalArrivalBatch {
     /// Recover the original single Link signal after an owner-local refusal.
     /// The admitted batch storage and source entry are retained unchanged.
     pub(crate) fn into_single_signal(mut self) -> PreparedResidentSignalBatch {
-        assert_eq!(
-            (self.messages, self.signals, self.system_task_requests),
-            (0, 1, 0)
-        );
+        assert_eq!(self.messages, 0);
+        assert!((1..=2).contains(&self.signals));
         let entry = self
             .batch
             .pop_prepared()
             .expect("one prepared Link retains one entry");
         assert!(
-            self.batch.is_empty(),
-            "one Link has no additional arrival entries"
+            self.batch.len() <= 1,
+            "only a MONITOR prefix precedes the signal"
         );
         PreparedResidentSignalBatch {
             entry: Some(entry),
@@ -1114,15 +1112,16 @@ impl PreparedOwnerLocalArrivalBatch {
     }
 
     pub(crate) fn into_single_message(mut self) -> PreparedResidentMessageBatch {
-        assert_eq!(
-            (self.messages, self.signals, self.system_task_requests),
-            (1, 0, 0)
-        );
+        assert_eq!((self.messages, self.system_task_requests), (1, 0));
+        assert!(self.signals <= 1);
         let entry = self
             .batch
             .pop_prepared()
             .expect("one message retains one entry");
-        assert!(self.batch.is_empty());
+        assert!(
+            self.batch.len() <= 1,
+            "only a MONITOR prefix precedes a message"
+        );
         assert!(matches!(&entry, StagedEntry::ResidentMessage(_)));
         PreparedResidentMessageBatch {
             entry: Some(entry),
@@ -1137,7 +1136,7 @@ impl PreparedOwnerLocalArrivalBatch {
         high_priority_signals: usize,
         system_task_requests: usize,
     ) -> Self {
-        debug_assert_eq!(messages + signals, 1);
+        debug_assert_eq!(messages + signals, batch.len());
         Self {
             batch,
             messages,
@@ -1152,7 +1151,43 @@ impl PreparedOwnerLocalArrivalBatch {
     }
 }
 
+fn prepend_monitor(
+    batch: &mut PreparedOwnedBatch<StagedEntry>,
+    signal: Signal,
+) -> Result<(), std::collections::TryReserveError> {
+    assert!(matches!(&signal, Signal::Monitor { .. }));
+    assert!(
+        batch.is_empty(),
+        "one publication has at most one pending MONITOR"
+    );
+    let mut cohort = PreparedOwnedBatch::try_with_capacity(2)?;
+    cohort.push_prepared(StagedEntry::Signal(Box::new(
+        StagedSignal::from_identity_signal(signal),
+    )));
+    *batch = cohort;
+    Ok(())
+}
+
 impl PreparedResidentMessageBatch {
+    pub(crate) fn prepend_monitor(
+        &mut self,
+        signal: Signal,
+    ) -> Result<(), std::collections::TryReserveError> {
+        prepend_monitor(&mut self.batch, signal)
+    }
+
+    pub(crate) fn monitor_prefix_len(&self) -> usize {
+        self.batch.len()
+    }
+
+    pub(crate) fn remove_monitor_prefix(&mut self) {
+        if let Some(prefix) = self.batch.pop_prepared() {
+            assert!(matches!(prefix, StagedEntry::Signal(signal)
+                if matches!(signal.0, StagedSignalKind::Monitor { .. })));
+        }
+        assert!(self.batch.is_empty());
+    }
+
     /// Prepare one source-conserving resident user message.
     #[doc(hidden)]
     #[allow(
@@ -1560,6 +1595,25 @@ impl PreparedResidentSystemTaskReplyBatch {
 }
 
 impl PreparedResidentSignalBatch {
+    pub(crate) fn prepend_monitor(
+        &mut self,
+        signal: Signal,
+    ) -> Result<(), std::collections::TryReserveError> {
+        prepend_monitor(&mut self.batch, signal)
+    }
+
+    pub(crate) fn monitor_prefix_len(&self) -> usize {
+        self.batch.len()
+    }
+
+    pub(crate) fn remove_monitor_prefix(&mut self) {
+        if let Some(prefix) = self.batch.pop_prepared() {
+            assert!(matches!(prefix, StagedEntry::Signal(signal)
+                if matches!(signal.0, StagedSignalKind::Monitor { .. })));
+        }
+        assert!(self.batch.is_empty());
+    }
+
     pub(crate) fn is_system_task_request(&self) -> bool {
         matches!(
             self.entry.as_ref(),
@@ -1848,8 +1902,8 @@ impl PreparedResidentSignalCommit<'_> {
             .pop_prepared()
             .expect("one signal occupies one reserved entry");
         assert!(
-            batch.is_empty(),
-            "one signal has no additional source entries"
+            batch.len() <= 1,
+            "only a MONITOR prefix precedes the signal"
         );
         PreparedResidentSignalBatch {
             entry: Some(entry),
@@ -1864,13 +1918,14 @@ impl PreparedResidentSignalCommit<'_> {
             drop(batch);
             return None;
         };
+        let signal_count = batch.len();
         let high_priority = self.high_priority;
         let system_task_request = self.system_task_request;
         self.producer
             .commit_staged_prepared(staged, batch, |staged| {
                 staged.signals = staged
                     .signals
-                    .checked_add(1)
+                    .checked_add(signal_count)
                     .expect("signal count overflowed");
                 staged.high_priority_signals = staged
                     .high_priority_signals
@@ -1913,7 +1968,10 @@ impl PreparedResidentEntryCommit<'_> {
         let entry = batch
             .pop_prepared()
             .expect("one message retains one reserved entry");
-        assert!(batch.is_empty(), "one message has no additional entries");
+        assert!(
+            batch.len() <= 1,
+            "only a MONITOR prefix precedes the message"
+        );
         assert!(matches!(&entry, StagedEntry::ResidentMessage(_)));
         PreparedResidentMessageBatch {
             entry: Some(entry),
@@ -1928,8 +1986,13 @@ impl PreparedResidentEntryCommit<'_> {
             drop(batch);
             return None;
         };
+        let monitor_count = batch.len().saturating_sub(1);
         self.producer
             .commit_staged_prepared(staged, batch, |staged| {
+                staged.signals = staged
+                    .signals
+                    .checked_add(monitor_count)
+                    .expect("signal count overflowed");
                 staged.messages = staged
                     .messages
                     .checked_add(1)
