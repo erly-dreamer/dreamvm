@@ -6542,10 +6542,19 @@ struct PreparedB5CollectionTrace {
     reachability: B5Reachability,
     lease_totals: B5CollectionLeaseTotals,
     excluded: RegionSetCollectionExcludedReachability,
-    // Exact source totals retained as scalars after admission for candidate
-    // occupancy publication. No graph or literal mark buffer is retained for
-    // geometry alone.
-    marked_geometry: Option<(RegionSetHeapWordObservation, usize)>,
+    // Exact source projections retained as scalars after admission. Collection
+    // sizing keeps every marked family charge; committed occupancy keeps the
+    // existing ordinary census families.
+    marked_geometry: Option<B5MarkedCollectionGeometry>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct B5MarkedCollectionGeometry {
+    // Full collection-accounting projection used by limits and sizing.
+    marked_heap_words: RegionSetHeapWordObservation,
+    // Existing committed-stock census omits NativeRecord instances.
+    ordinary_heap_words: RegionSetHeapWordObservation,
+    destination_young_words: usize,
 }
 
 enum PreparedB5CollectionAttempt {
@@ -21468,8 +21477,8 @@ fn reachable_cold_heap_words(
     source: &LiveB5Source<'_>,
     reachability: &B5Reachability,
     literal_marks: Option<&B5Reachability>,
-) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
-    let mut cold = RegionSetHeapWordObservation::default();
+) -> Result<B5ReachableColdHeapWords, B5RelocationRejection> {
+    let mut cold = B5ReachableColdHeapWords::default();
     for index in 0..source.descriptor.cold_len {
         let is_marked = reachability.descriptors.get(index).copied().unwrap_or(0) == 1;
         let is_literal = literal_marks
@@ -21561,11 +21570,24 @@ fn reachable_cold_heap_words(
                 _ => None,
             };
             if let Some(count) = count {
-                cold.include_cold(slot.age, slot.placement, count)?;
+                cold.marked_heap_words
+                    .include_cold(slot.age, slot.placement, count)?;
+                if plan.kind == DescriptorRecordKind::ResidentNativeRecord {
+                    cold.native_record_heap_words
+                        .include_cold(slot.age, slot.placement, count)?;
+                }
             }
         }
     }
     Ok(cold)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct B5ReachableColdHeapWords {
+    // Includes every marked cold family that the collector currently charges.
+    marked_heap_words: RegionSetHeapWordObservation,
+    // A subset removed only when publishing the ordinary committed stock.
+    native_record_heap_words: RegionSetHeapWordObservation,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21577,7 +21599,20 @@ struct B5ReachabilityTotals {
     destination_young_words: usize,
     binary_vheap: B5BinaryVHeapScan,
     young_binary_survivors: B5BinaryVHeapScan,
-    heap_words: RegionSetHeapWordObservation,
+    marked_heap_words: RegionSetHeapWordObservation,
+    native_record_heap_words: RegionSetHeapWordObservation,
+}
+
+impl B5ReachabilityTotals {
+    fn marked_geometry(self) -> Result<B5MarkedCollectionGeometry, B5RelocationRejection> {
+        Ok(B5MarkedCollectionGeometry {
+            marked_heap_words: self.marked_heap_words,
+            ordinary_heap_words: self
+                .marked_heap_words
+                .checked_difference(self.native_record_heap_words)?,
+            destination_young_words: self.destination_young_words,
+        })
+    }
 }
 
 fn b5_trace_traversal_bound(

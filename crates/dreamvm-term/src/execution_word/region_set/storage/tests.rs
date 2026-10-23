@@ -163,6 +163,100 @@ fn committed_heap_stock_tracks_float_direct_append_and_minor_promotion() {
     assert_heap_stock_matches_census(&owner);
 }
 
+#[test]
+fn collection_keeps_native_record_charges_out_of_committed_stock() {
+    let domain = Domain::new();
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+    ] {
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(native_record(1)), Some(native_record(1))]
+                    .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let old_record = &mut owner.core.as_deref_mut().unwrap().cold[1];
+        old_record.age = HeapObjectAge::Old;
+        old_record.placement = HeapObjectPlacement::Heap;
+        assert_eq!(
+            owner.heap_word_observation(),
+            RegionSetHeapWordObservation::default()
+        );
+        assert_heap_stock_matches_census(&owner);
+
+        let mut roots = [nil_word(), external_word(1), external_word(2)];
+        let mut admitted = None;
+        let mut marked = None;
+        owner
+            .compact_stopped_roots_with_admitted_layout(
+                &domain.lease,
+                kind,
+                &mut roots,
+                Some(RegionSetCollectionRootRange::new(1, 2)),
+                |facts| {
+                    admitted = Some(facts);
+                    true
+                },
+                |facts| {
+                    marked = Some(facts);
+                    facts.destination_young_words
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let admitted = admitted.expect("the selected NativeRecord reaches admission");
+        assert_eq!(admitted.young_heap_words_before, 3);
+        assert_eq!(admitted.old_heap_words_before, 3);
+        match kind {
+            RegionSetCollectionKind::Minor => {
+                assert_eq!(admitted.young_heap_words_after, 3);
+                assert_eq!(admitted.old_heap_words_after, 3);
+            }
+            RegionSetCollectionKind::Full => {
+                assert_eq!(admitted.young_heap_words_after, 6);
+                assert_eq!(admitted.old_heap_words_after, 0);
+            }
+            RegionSetCollectionKind::Hibernate => unreachable!(),
+        }
+        let marked = marked.expect("the selected layout receives marked facts");
+        assert_eq!(
+            marked.heap_words_after,
+            RegionSetHeapWordObservation {
+                young_words: if kind == RegionSetCollectionKind::Full {
+                    6
+                } else {
+                    3
+                },
+                young_fragment_words: 0,
+                old_words: if kind == RegionSetCollectionKind::Minor {
+                    3
+                } else {
+                    0
+                },
+                young_survivor_words: if kind == RegionSetCollectionKind::Full {
+                    6
+                } else {
+                    3
+                },
+            }
+        );
+        assert_eq!(
+            owner.heap_word_observation(),
+            RegionSetHeapWordObservation::default()
+        );
+        assert_heap_stock_matches_census(&owner);
+        owner.close();
+    }
+}
+
 trait AmbiguousIfSend<Marker> {
     fn proof() {}
 }

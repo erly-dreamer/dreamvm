@@ -662,7 +662,8 @@ impl RegionSetOwner {
             lease_totals,
             excluded,
             marked_geometry: existing_totals
-                .map(|totals| (totals.heap_words, totals.destination_young_words)),
+                .map(B5ReachabilityTotals::marked_geometry)
+                .transpose()?,
         };
         // Preserve the original exclusion-only max-heap admission frontier.
         // Literal geometry and planner allocation belong only to an allowed
@@ -679,11 +680,12 @@ impl RegionSetOwner {
             Some(totals) => totals,
             None => b5_reachability_totals(&source, &trace.reachability, literals.as_ref(), mode)?,
         };
-        trace.marked_geometry = Some((totals.heap_words, totals.destination_young_words));
+        let geometry = totals.marked_geometry()?;
+        trace.marked_geometry = Some(geometry);
         let floor = select_layout(RegionSetCollectionMarkedFacts {
             excluded,
-            heap_words_after: totals.heap_words.after_collection(mode)?,
-            destination_young_words: totals.destination_young_words,
+            heap_words_after: geometry.marked_heap_words.after_collection(mode)?,
+            destination_young_words: geometry.destination_young_words,
         });
         self.finish_stopped_collection_trace(lease, roots, source, &mut trace, floor, None, faults)
             .map(PreparedB5CollectionAttempt::Ready)
@@ -694,7 +696,7 @@ impl RegionSetOwner {
         source: &LiveB5Source<'_>,
         trace: &mut PreparedB5CollectionTrace,
     ) -> Result<RegionSetCollectionMarkedFacts, B5RelocationRejection> {
-        let (heap_words, destination_young_words) = match trace.marked_geometry {
+        let geometry = match trace.marked_geometry {
             Some(geometry) => geometry,
             None => {
                 let literals = literal_reachability_marks(source)?;
@@ -704,15 +706,15 @@ impl RegionSetOwner {
                     literals.as_ref(),
                     trace.mode,
                 )?;
-                let geometry = (totals.heap_words, totals.destination_young_words);
+                let geometry = totals.marked_geometry()?;
                 trace.marked_geometry = Some(geometry);
                 geometry
             }
         };
         Ok(RegionSetCollectionMarkedFacts {
             excluded: trace.excluded,
-            heap_words_after: heap_words.after_collection(trace.mode)?,
-            destination_young_words,
+            heap_words_after: geometry.marked_heap_words.after_collection(trace.mode)?,
+            destination_young_words: geometry.destination_young_words,
         })
     }
 
@@ -812,14 +814,17 @@ impl RegionSetOwner {
 
         draft.validate_before_publication(descriptor_for_layout)?;
         faults.check(RelocationFaultPoint::BeforeCandidateValidation)?;
-        let candidate_stock = collection.literal_release.is_none().then(|| {
-            trace
-                .marked_geometry
-                .expect("an admitted collection retains its marked occupancy totals")
-                .0
-                .after_collection(mode)
-                .expect("marked occupancy ages fit the admitted owner extents")
-        });
+        let candidate_stock = if collection.literal_release.is_none() {
+            Some(
+                trace
+                    .marked_geometry
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?
+                    .ordinary_heap_words
+                    .after_collection(mode)?,
+            )
+        } else {
+            None
+        };
         let candidate = match candidate_stock {
             Some(stock) => draft.publish_with_heap_word_stock(stock),
             None => draft.publish()?,
@@ -1199,8 +1204,10 @@ fn b5_reachability_totals(
     if source.descriptor.young_survivor_words > source.descriptor.young_len {
         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
     }
+    let cold_words = reachable_cold_heap_words(source, reachability, literal_marks)?;
     let mut totals = B5ReachabilityTotals {
-        heap_words: reachable_cold_heap_words(source, reachability, literal_marks)?,
+        marked_heap_words: cold_words.marked_heap_words,
+        native_record_heap_words: cold_words.native_record_heap_words,
         binary_vheap: reachability.binary_vheap,
         young_binary_survivors: reachability.young_binary_survivors,
         ..B5ReachabilityTotals::default()
@@ -1246,7 +1253,7 @@ fn b5_reachability_totals(
                         .checked_add(physical_words)
                         .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
                 }
-                totals.heap_words.include_cold(
+                totals.marked_heap_words.include_cold(
                     age,
                     source.start_metadata(space, index)?.placement,
                     direct_object_heap_words(source, space, index, end)?,
@@ -1263,7 +1270,12 @@ fn checked_reachability_difference(
     before: B5ReachabilityTotals,
 ) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
     Ok(B5ReachabilityTotals {
-        heap_words: after.heap_words.checked_difference(before.heap_words)?,
+        marked_heap_words: after
+            .marked_heap_words
+            .checked_difference(before.marked_heap_words)?,
+        native_record_heap_words: after
+            .native_record_heap_words
+            .checked_difference(before.native_record_heap_words)?,
         young_direct_words: after
             .young_direct_words
             .checked_sub(before.young_direct_words)
@@ -1315,12 +1327,12 @@ fn excluded_reachability_after_collection(
         ),
     };
     Ok(RegionSetCollectionExcludedReachability {
-        young_heap_words_before: before.heap_words.young_words,
-        young_fragment_words_before: before.heap_words.young_fragment_words,
-        old_heap_words_before: before.heap_words.old_words,
-        young_survivor_words_before: before.heap_words.young_survivor_words,
-        young_heap_words_after: before.heap_words.after_collection(mode)?.young_words,
-        old_heap_words_after: before.heap_words.after_collection(mode)?.old_words,
+        young_heap_words_before: before.marked_heap_words.young_words,
+        young_fragment_words_before: before.marked_heap_words.young_fragment_words,
+        old_heap_words_before: before.marked_heap_words.old_words,
+        young_survivor_words_before: before.marked_heap_words.young_survivor_words,
+        young_heap_words_after: before.marked_heap_words.after_collection(mode)?.young_words,
+        old_heap_words_after: before.marked_heap_words.after_collection(mode)?.old_words,
         young_direct_words_before: before.young_direct_words,
         old_direct_words_before: before.old_direct_words,
         young_binary_words_before: before.binary_vheap.young_words,
