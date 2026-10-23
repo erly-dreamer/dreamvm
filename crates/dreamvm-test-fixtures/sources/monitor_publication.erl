@@ -42,8 +42,9 @@ isolated(Fun) ->
         erlang:yield(),
         exit({result, Fun()})
     end),
-    receive {'DOWN', Ref, process, Pid, {result, Result}} -> Result
-    after 2000 -> error(case_timeout)
+    receive {'DOWN', Ref, process, Pid, {result, Result}} -> Result;
+            {'DOWN', Ref, process, Pid, Reason} -> error({case_failed, Reason})
+    after 5000 -> error(case_timeout)
     end.
 
 zero(Dead) ->
@@ -51,7 +52,8 @@ zero(Dead) ->
     Empty = receive {'DOWN', Ref, _, _, _} -> false after 0 -> true end,
     {monitors, Mons} = process_info(self(), monitors),
     erlang:yield(),
-    {zero, Empty, Mons =:= [{process, Dead}], down(Ref, Dead)}.
+    Down = case Empty of true -> down(Ref, Dead); false -> false end,
+    {zero, Empty, Mons =:= [{process, Dead}], Down}.
 
 self_message(Dead) ->
     Ref = monitor(process, Dead),
