@@ -2,7 +2,8 @@
 
 use dreamvm_bif_traits::{KernelMask, Sig};
 use dreamvm_nif::{
-    Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
+    Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection,
+    OwnedDecodeSession, OwnedTerm,
 };
 use dreamvm_term::{OwnedTermRolePath, OwnedTermRoleSelectionFailure, Pid, Ref};
 use erly_symbols::{Atom, NodeName};
@@ -90,6 +91,17 @@ pub enum Delivery<T> {
     },
     /// An unrecognized envelope or typed protocol mismatch.
     Foreign(OwnedTerm),
+    /// The selected payload could not be projected or retained by its decoder.
+    ///
+    /// `source` is the complete original envelope, so callers can inspect it
+    /// or retry another decoder. A storage refusal is terminal for this
+    /// delivery and does not cause the mailbox owner to retry indefinitely.
+    DecodeRejected {
+        /// Exact original envelope whose payload could not be decoded.
+        source: OwnedTerm,
+        /// Existing codec rejection that prevented delivery.
+        rejection: OwnedDecodeRejection,
+    },
 }
 
 /// One open OTP gen-server envelope with every arbitrary payload retained as
@@ -239,7 +251,7 @@ pub enum OpenGenServerDeliveryProgress {
         /// Work charged by this slice.
         work_charged: usize,
     },
-    /// Source-free host capacity must grow before retry.
+    /// Source-cursor capacity must grow before retry.
     NeedCapacity {
         /// Exact retained classification session.
         session: OpenGenServerDeliverySession,
@@ -1607,6 +1619,10 @@ enum SelectedDeliveryPhase<T: Decode> {
         finish: DecodeFinish,
         roles: Vec<OwnedTermRolePath>,
     },
+    Rejected {
+        source: OwnedTerm,
+        rejection: OwnedDecodeRejection,
+    },
 }
 
 /// One bounded selected mailbox-classification workspace.
@@ -1631,8 +1647,8 @@ pub enum SelectedDeliveryProgress<T: Decode> {
     NeedCapacity {
         /// Exact retained classification session.
         session: SelectedDeliverySession<T>,
-        /// Required capacity class.
-        request: OwnedDecodeCapacityRequest,
+        /// Required total source-cursor work capacity.
+        required_cursor_work: usize,
         /// Work charged before the request.
         work_charged: usize,
     },
@@ -1711,6 +1727,10 @@ impl<T: Decode> SelectedDeliveryProgress<T> {
 
 impl<T: Decode> SelectedDeliverySession<T> {
     /// Grow only the opaque owned-term cursor between bounded slices.
+    ///
+    /// If the requested capacity cannot be reserved, the session becomes a
+    /// terminal source-preserving decode rejection. The next resume returns
+    /// that outcome, including when its work budget is zero.
     pub fn reserve_cursor_capacity(self, required: usize) -> Self {
         let Self { phase, mask, scope } = self;
         let phase = match phase {
@@ -1719,18 +1739,21 @@ impl<T: Decode> SelectedDeliverySession<T> {
                 decode,
                 finish,
                 roles,
-            } => {
-                let decode = match decode.reserve_cursor_capacity(required) {
-                    Ok(session) => session,
-                    Err(failure) => failure.session,
-                };
-                SelectedDeliveryPhase::Typed {
+            } => match decode.reserve_cursor_capacity(required) {
+                Ok(decode) => SelectedDeliveryPhase::Typed {
                     source,
                     decode,
                     finish,
                     roles,
+                },
+                Err(failure) => {
+                    drop(failure.session);
+                    SelectedDeliveryPhase::Rejected {
+                        source,
+                        rejection: OwnedDecodeRejection::Storage,
+                    }
                 }
-            }
+            },
             phase => phase,
         };
         Self { phase, mask, scope }
@@ -1782,19 +1805,32 @@ impl<T: Decode> SelectedDeliverySession<T> {
     /// selected role count or schema.
     pub fn resume(mut self, work_budget: usize) -> SelectedDeliveryProgress<T> {
         if work_budget == 0 {
-            let source = match self.phase {
+            return match self.phase {
+                SelectedDeliveryPhase::Rejected { source, rejection } => {
+                    SelectedDeliveryProgress::Ready {
+                        delivery: Delivery::DecodeRejected { source, rejection },
+                        retired_source: None,
+                        work_charged: 0,
+                    }
+                }
                 SelectedDeliveryPhase::Probe { source, .. }
                 | SelectedDeliveryPhase::Metadata { source, .. }
-                | SelectedDeliveryPhase::Typed { source, .. } => source,
-            };
-            return SelectedDeliveryProgress::Failed {
-                source,
-                work_charged: 0,
+                | SelectedDeliveryPhase::Typed { source, .. } => SelectedDeliveryProgress::Failed {
+                    source,
+                    work_charged: 0,
+                },
             };
         }
         let mut charged = 0;
         loop {
             match self.phase {
+                SelectedDeliveryPhase::Rejected { source, rejection } => {
+                    return SelectedDeliveryProgress::Ready {
+                        delivery: Delivery::DecodeRejected { source, rejection },
+                        retired_source: None,
+                        work_charged: charged,
+                    };
+                }
                 SelectedDeliveryPhase::Probe { source, mut probe } => {
                     if charged == work_budget {
                         self.phase = SelectedDeliveryPhase::Probe { source, probe };
@@ -1982,6 +2018,18 @@ impl<T: Decode> SelectedDeliverySession<T> {
                             request,
                             work_charged,
                         } => {
+                            let work_charged = charged + work_charged;
+                            let OwnedDecodeCapacityRequest::CursorWork(required) = request else {
+                                drop(session);
+                                return SelectedDeliveryProgress::Ready {
+                                    delivery: Delivery::DecodeRejected {
+                                        source,
+                                        rejection: OwnedDecodeRejection::Storage,
+                                    },
+                                    retired_source: None,
+                                    work_charged,
+                                };
+                            };
                             self.phase = SelectedDeliveryPhase::Typed {
                                 source,
                                 decode: session,
@@ -1990,8 +2038,8 @@ impl<T: Decode> SelectedDeliverySession<T> {
                             };
                             return SelectedDeliveryProgress::NeedCapacity {
                                 session: self,
-                                request,
-                                work_charged: charged + work_charged,
+                                required_cursor_work: required,
+                                work_charged,
                             };
                         }
                         OwnedDecodeProgress::Ready {
@@ -2019,18 +2067,15 @@ impl<T: Decode> SelectedDeliverySession<T> {
                         } => {
                             drop(payload);
                             return match rejection {
-                                dreamvm_nif::OwnedDecodeRejection::Typed(_)
-                                | dreamvm_nif::OwnedDecodeRejection::Resource
-                                | dreamvm_nif::OwnedDecodeRejection::PrivateTerm => {
-                                    Self::finish_source(
-                                        source,
-                                        SelectedDeliveryDraft::foreign(),
-                                        self.scope,
-                                        charged + work_charged,
-                                    )
-                                }
-                                _ => SelectedDeliveryProgress::Failed {
+                                OwnedDecodeRejection::Typed(_) => Self::finish_source(
                                     source,
+                                    SelectedDeliveryDraft::foreign(),
+                                    self.scope,
+                                    charged + work_charged,
+                                ),
+                                rejection => SelectedDeliveryProgress::Ready {
+                                    delivery: Delivery::DecodeRejected { source, rejection },
+                                    retired_source: None,
                                     work_charged: charged + work_charged,
                                 },
                             };
@@ -2090,7 +2135,7 @@ mod tests {
     use core::convert::Infallible;
 
     use dreamvm_gc::{ProcessHeap, Rootset};
-    use dreamvm_nif::OwnedDecodeRejection;
+    use dreamvm_nif::{DecodeCursor, DecodeProgress, OwnedDecodeRejection};
     use dreamvm_term::{
         AtomIndex, NodeIdentityReservation, PreparedTermBuildPlan, SchedulerTermLease,
         TermBuildRootMap, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
@@ -2151,12 +2196,9 @@ mod tests {
                 } => session = pending,
                 SelectedDeliveryProgress::NeedCapacity {
                     session: pending,
-                    request: OwnedDecodeCapacityRequest::CursorWork(required),
+                    required_cursor_work,
                     ..
-                } => session = pending.reserve_cursor_capacity(required),
-                SelectedDeliveryProgress::NeedCapacity {
-                    session: pending, ..
-                } => session = pending,
+                } => session = pending.reserve_cursor_capacity(required_cursor_work),
                 SelectedDeliveryProgress::Ready {
                     delivery,
                     retired_source,
@@ -2186,7 +2228,8 @@ mod tests {
         let retained = match &session.phase {
             SelectedDeliveryPhase::Probe { source, .. }
             | SelectedDeliveryPhase::Metadata { source, .. }
-            | SelectedDeliveryPhase::Typed { source, .. } => source,
+            | SelectedDeliveryPhase::Typed { source, .. }
+            | SelectedDeliveryPhase::Rejected { source, .. } => source,
         };
         assert!(retained.has_same_retained_root(source));
     }
@@ -2214,18 +2257,13 @@ mod tests {
                 }
                 SelectedDeliveryProgress::NeedCapacity {
                     session: pending,
-                    request,
+                    required_cursor_work,
                     work_charged,
                 } => {
                     assert!(work_charged <= 1);
                     assert_session_retains_source(&pending, &original);
                     observe(&pending);
-                    session = match request {
-                        OwnedDecodeCapacityRequest::CursorWork(required) => {
-                            pending.reserve_cursor_capacity(required)
-                        }
-                        _ => panic!("unexpected typed-decode capacity request"),
-                    };
+                    session = pending.reserve_cursor_capacity(required_cursor_work);
                 }
                 SelectedDeliveryProgress::Ready {
                     delivery,
@@ -2310,6 +2348,100 @@ mod tests {
                 },
             }
         }
+    }
+
+    struct OutputRefusal;
+
+    impl Decode for OutputRefusal {
+        type State = ();
+
+        fn begin_decode() -> Self::State {}
+
+        fn resume_decode(
+            _state: &mut Self::State,
+            _cursor: &mut DecodeCursor,
+            work_budget: usize,
+        ) -> DecodeProgress<Self> {
+            if work_budget == 0 {
+                return DecodeProgress::Pending { work_charged: 0 };
+            }
+            DecodeProgress::NeedCapacity {
+                work_charged: 1,
+                additional: 1,
+            }
+        }
+    }
+
+    struct PendingDecode;
+
+    impl Decode for PendingDecode {
+        type State = ();
+
+        fn begin_decode() -> Self::State {}
+
+        fn resume_decode(
+            _state: &mut Self::State,
+            _cursor: &mut DecodeCursor,
+            _work_budget: usize,
+        ) -> DecodeProgress<Self> {
+            DecodeProgress::Pending { work_charged: 0 }
+        }
+    }
+
+    fn info_source() -> (OwnedTerm, OwnedFixture) {
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let marker = builder.atom(Atom::known("decode_source_marker"))?;
+            let payload = builder.small(73)?;
+            let message = builder.tuple(&[marker, payload])?;
+            builder.select_result(message)
+        })
+        .expect("canonical selected info message");
+        materialize(VmIdentityDomain::new(), plan)
+    }
+
+    #[test]
+    fn typed_output_refusal_returns_one_delivery_with_the_complete_source() {
+        let (source, _fixture) = info_source();
+        let original = source.clone();
+        let progress = classify::<OutputRefusal>(source, KernelMask::EMPTY).resume(4);
+        let SelectedDeliveryProgress::Ready {
+            delivery:
+                Delivery::DecodeRejected {
+                    source,
+                    rejection: OwnedDecodeRejection::Storage,
+                },
+            retired_source: None,
+            ..
+        } = progress
+        else {
+            panic!("typed output refusal must settle as one source-preserving delivery")
+        };
+        assert!(source.has_same_retained_root(&original));
+    }
+
+    #[test]
+    fn refused_cursor_growth_returns_one_delivery_even_with_zero_resume_budget() {
+        let (source, _fixture) = info_source();
+        let original = source.clone();
+        let pending = match classify::<PendingDecode>(source, KernelMask::EMPTY).resume(4) {
+            SelectedDeliveryProgress::Pending { session, .. } => session,
+            _ => panic!("custom decoder must leave a selected session pending"),
+        };
+        let progress = pending.reserve_cursor_capacity(usize::MAX).resume(0);
+        let SelectedDeliveryProgress::Ready {
+            delivery:
+                Delivery::DecodeRejected {
+                    source,
+                    rejection: OwnedDecodeRejection::Storage,
+                },
+            retired_source: None,
+            ..
+        } = progress
+        else {
+            panic!("cursor refusal must settle as one source-preserving delivery")
+        };
+        assert!(source.has_same_retained_root(&original));
     }
 
     #[test]

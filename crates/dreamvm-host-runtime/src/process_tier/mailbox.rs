@@ -16,17 +16,13 @@ pub(super) fn drive_selected_task_bridge_delivery<T: Decode>(
             }
             SelectedDeliveryProgress::NeedCapacity {
                 session,
-                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                required_cursor_work,
                 ..
             } => {
                 std::thread::yield_now();
                 session
-                    .reserve_cursor_capacity(required)
+                    .reserve_cursor_capacity(required_cursor_work)
                     .resume(TASK_BRIDGE_DELIVERY_WORK_BUDGET)
-            }
-            SelectedDeliveryProgress::NeedCapacity { session, .. } => {
-                std::thread::yield_now();
-                session.resume(TASK_BRIDGE_DELIVERY_WORK_BUDGET)
             }
             SelectedDeliveryProgress::RoleSelectionFailed {
                 failure,

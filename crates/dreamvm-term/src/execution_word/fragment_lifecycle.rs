@@ -3532,13 +3532,13 @@ impl OwnedTermStorage {
 /// Process-independent immutable term authority.
 ///
 /// Portable immediates retain semantic identity without a source VM's packed
-/// word. Compound terms retain one opaque root capability into an immutable
-/// shared Fragment. Cloning this value clones only the immediate identity or
-/// the shared owner capability; final Fragment retirement occurs after the
-/// final clone is dropped.
+/// word. Compound terms retain a checked root into immutable Fragment or
+/// persistent Store backing. Cloning this value clones only the immediate
+/// identity or backing capability; the final backing owner retires after the
+/// last clone is dropped.
 #[doc(hidden)]
 #[derive(Clone)]
-#[must_use = "an owned term retains its portable value or Fragment root"]
+#[must_use = "an owned term retains its portable value or immutable backing root"]
 pub struct OwnedTerm {
     pub(super) storage: OwnedTermStorage,
 }

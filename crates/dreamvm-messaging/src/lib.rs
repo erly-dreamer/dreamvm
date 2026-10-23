@@ -45,16 +45,18 @@
 //! inspects it through a bounded session and returns a [`Delivery`]: a typed
 //! [`Delivery::Call`] when the envelope matches and its payload decodes as the
 //! protocol `T`, or a [`Delivery::Foreign`] carrying the untouched original
-//! owner when it does not.
-//! This keeps protocol mismatches visible to the receiver instead of silently
-//! dropping them.
+//! owner when the payload has another valid shape. If the decoder refuses
+//! projection or output storage, [`Delivery::DecodeRejected`] carries the
+//! complete original envelope and the codec rejection. That refusal is a
+//! terminal receive result, so callers can inspect or retry the source without
+//! the mailbox owner spinning on the same message.
 //!
 //! # Main entry points
 //!
 //! - [`classify`] decodes one mailbox term into a [`Delivery<T>`], recognizing
 //!   the kernel event sources enabled by its [`KernelMask`] argument.
 //! - [`Delivery`] is the result: call, cast, info, down, exit, signal, node,
-//!   pg, or foreign.
+//!   pg, foreign, or a source-preserving decode rejection.
 //! - [`ReplyTo`] is the single-use reply capability carried by
 //!   [`Delivery::Call`].
 //! - [`Request`] and its derive associate a request type with its reply type.

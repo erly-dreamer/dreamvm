@@ -126,7 +126,9 @@ impl ServiceInitContext {
     /// Await the next ordinary mailbox message, or `None` after closure.
     ///
     /// Dropping before owner commit leaves mail unread; after commit it discards
-    /// that delivery. This does not publish initialization readiness.
+    /// that delivery. This does not publish initialization readiness. A typed
+    /// projection or storage refusal is returned as
+    /// `Delivery::DecodeRejected` with the complete message and codec cause.
     pub async fn recv<T: Decode>(&mut self) -> Option<dreamvm_messaging::Delivery<T>> {
         let source = self
             .mailbox

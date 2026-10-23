@@ -6183,8 +6183,8 @@ enum OwnedSemanticMapLookupProgress {
 }
 
 /// An exact selected value retained independently of its comparison schedule.
-/// A nested Store remains an explicit pending materialization source because
-/// `OwnedTerm` has only portable immediate and Fragment storage.
+/// A nested Store edge remains explicit until the selected value becomes its
+/// canonical owned-term backing.
 enum OwnedSemanticRetainedMapValue {
     Owned(OwnedTerm),
     Nested(PersistentNestedStoreEdge),

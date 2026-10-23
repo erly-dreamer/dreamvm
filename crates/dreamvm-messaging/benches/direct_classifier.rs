@@ -123,12 +123,9 @@ fn typed_delivery<T: Decode>(source: OwnedTerm) -> Delivery<T> {
             }
             dreamvm_messaging::SelectedDeliveryProgress::NeedCapacity {
                 session: next,
-                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                required_cursor_work,
                 ..
-            } => session = next.reserve_cursor_capacity(required),
-            dreamvm_messaging::SelectedDeliveryProgress::NeedCapacity { session: next, .. } => {
-                session = next
-            }
+            } => session = next.reserve_cursor_capacity(required_cursor_work),
             progress @ dreamvm_messaging::SelectedDeliveryProgress::RoleSelectionFailed {
                 ..
             } => {

@@ -845,6 +845,10 @@ impl AsyncCtx {
     /// The first call acknowledges initialization. Returns `None` after
     /// process exit or VM shutdown. Unread mail stays visible to BEAM and
     /// standard process introspection until the scheduler commits the receive.
+    /// If typed projection or output storage is refused after commit, the
+    /// returned `Delivery::DecodeRejected` owns the complete original message
+    /// and the codec cause; the receive is terminal and the next receive can
+    /// continue normally.
     ///
     /// # Cancellation
     ///

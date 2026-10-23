@@ -87,7 +87,10 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 In the ordinary runtime, a resumed message is one canonical
 `OwnedTerm`. The fiber advances one bounded messaging decode session and yields
 `Desire::DecodeYield` between work slices without rereading or rebuilding the
-source. Outgoing send, call, timer, eval, import, and exit desires retain only
+source. A typed mismatch stays `Delivery::Foreign`; projection or storage
+refusal returns `Delivery::DecodeRejected` with the complete source and codec
+cause, then the fiber can receive again. Outgoing send, call, timer, eval,
+import, and exit desires retain only
 same-thread `EncodeRecipe` values. The scheduler installs those recipes
 under the sender's exact term scope and routes the resulting owner through the
 common transaction. Eval and import returns arrive as `OwnedTerm`; raises keep
@@ -220,9 +223,12 @@ Only the name recipe is installed for resolution; the request recipe remains
 on the parked original coroutine. A pid result starts the existing monitored
 gen_call. Its reply timeout begins after resolution, including `infinity`.
 Resolver exceptions retain their BEAM details in `CallError::Resolve`; a
-non-pid result is the existing `noproc` failure. Direct calls retain their
-native-only route and borrowed, thread-affine Encode inputs. Native-only
-registry resolution remains unroutable because it has no BEAM engine.
+non-pid result remains the existing `noproc` failure. If decoding the result
+as a pid is refused by projection or storage, `CallError::DecodeRejected`
+keeps that exact result and cause instead of reporting `noproc`. Direct calls
+retain their native-only route and borrowed, thread-affine Encode inputs.
+Native-only registry resolution remains unroutable because it has no BEAM
+engine.
 
 `send` shares the original-process name resolver. Its sealed message stays
 on the coroutine until a pid result enters the existing committed send

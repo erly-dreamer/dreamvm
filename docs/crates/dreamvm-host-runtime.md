@@ -276,8 +276,12 @@ Hosted gen_servers retain canonical `OwnedTerm` messages through their
 pending-message trackers and consume `OpenGenServerDelivery` directly in the
 raw and typed drivers. Callback effects retain semantic send sources for
 construction by the owning scheduler. Async and thread task bridges retain
-the same canonical mailbox payload; this content boundary does not change
-which task or thread executes a native process body.
+the same canonical mailbox payload. Their typed receive adapters return
+`Delivery::DecodeRejected` with that complete payload when projection, output
+storage, or cursor growth is refused. The rejection completes the receive and
+leaves the context usable; it is not converted back into `Foreign` or retried
+in a host loop. This content boundary does not change which task or thread
+executes a native process body.
 
 `Node::send_owned` and `ProcessHandle::send_owned`, plus their blocking twins,
 consume an existing `OwnedTerm` directly into this ingress. Both paths resolve

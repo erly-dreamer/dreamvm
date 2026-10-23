@@ -41,11 +41,14 @@ session owns one canonical source and probes only envelope schema headers
 before advancing the selected typed payload decoder under an explicit work
 budget. Native resource roots use their exact owned decoder; arbitrary reason,
 group, and reply-tag graphs remain opaque same-backing owners. Pending and
-capacity outcomes retain
-the same session. A typed mismatch yields `Delivery::Foreign` with the
-untouched original source. A successful result selects arbitrary nested
-reason, group, and reply-tag values as exact same-backing child owners; a
-projection failure retains the source for retry.
+capacity outcomes retain the same session. A typed mismatch yields
+`Delivery::Foreign` with the untouched original source. Projection and
+storage refusals yield `Delivery::DecodeRejected` with the complete original
+envelope and the existing codec rejection; failed output storage or cursor
+growth does not retry the same message forever. A successful result selects
+arbitrary nested reason, group, and reply-tag values as exact same-backing
+child owners; a rejected projection keeps the source available to the caller
+for another decoder.
 
 `classify_open_gen_server` handles the open OTP call, cast, system, and timer
 envelopes used by the runtime before it selects an application protocol.

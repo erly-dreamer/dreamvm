@@ -1,6 +1,7 @@
 //! Typed replies retain nested resources and opaque values across calls.
 #![cfg(feature = "beam")]
 
+use std::sync::mpsc::channel;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -8,11 +9,14 @@ use std::sync::{
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    HandleCall, NoMessage, Node, ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply,
-    TypedGenServer, Vm, VmConfig, calls,
+    HandleCall, NoMessage, Node, ProcessSpec, ServiceContext, ServiceSpec, ShutdownOutcome,
+    TypedCallReply, TypedGenServer, Vm, VmConfig, calls,
 };
-use dreamvm_messaging::Request;
-use dreamvm_nif::{Bytes, Decode, Encode, EncodeSource, OwnedTerm, Resource};
+use dreamvm_messaging::{Delivery, Request};
+use dreamvm_nif::{
+    Bytes, Decode, DecodeCursor, DecodeProgress, Encode, EncodeSource, OwnedDecodeRejection,
+    OwnedTerm, Resource,
+};
 use erly_symbols::Atom;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,6 +27,28 @@ fn atom(name: &str) -> Atom {
 
 fn small(value: i64) -> OwnedTerm {
     OwnedTerm::portable_small(value).expect("test integer is a canonical immediate")
+}
+
+struct OutputRefusal;
+
+impl Decode for OutputRefusal {
+    type State = ();
+
+    fn begin_decode() -> Self::State {}
+
+    fn resume_decode(
+        _state: &mut Self::State,
+        _cursor: &mut DecodeCursor,
+        work_budget: usize,
+    ) -> DecodeProgress<Self> {
+        if work_budget == 0 {
+            return DecodeProgress::Pending { work_charged: 0 };
+        }
+        DecodeProgress::NeedCapacity {
+            work_charged: 1,
+            additional: 1,
+        }
+    }
 }
 
 fn assert_exactly_equal(node: &Node, left: OwnedTerm, right: OwnedTerm) {
@@ -127,7 +153,7 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
         )
         .expect("detach a resource term for the opaque map");
 
-    let mut pairs = Vec::with_capacity(2_049);
+    let mut pairs = Vec::with_capacity(2_050);
     for value in 0..2_048 {
         pairs.push((small(value), small(value + 1)));
     }
@@ -135,6 +161,19 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
         OwnedTerm::portable_atom(atom("nested_resource")),
         nested_resource_term,
     ));
+    let predicate = node
+        .eval_selected_sources_blocking(
+            "erlang",
+            "make_fun",
+            vec![
+                EncodeSource::from_owned(atom("erlang")),
+                EncodeSource::from_owned(atom("is_atom")),
+                EncodeSource::from_owned(1_i64),
+            ],
+            TIMEOUT,
+        )
+        .expect("build an external fun for the retained map");
+    pairs.push((OwnedTerm::portable_atom(atom("predicate")), predicate));
     let opaque = node
         .eval_selected_sources_blocking(
             "maps",
@@ -200,6 +239,32 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
         .expect("re-encode and decode the retained fields through another call");
     assert_exactly_equal(&node, echoed.opaque.clone(), expected_echo.clone());
     drop(expected_echo);
+    let predicate = node
+        .eval_selected_sources_blocking(
+            "maps",
+            "get",
+            vec![
+                EncodeSource::from_owned(atom("predicate")),
+                EncodeSource::from_owned(echoed.opaque.clone()),
+            ],
+            TIMEOUT,
+        )
+        .expect("select the fun from the echoed opaque map");
+    let predicate_result = node
+        .eval_selected_sources_blocking(
+            "erlang",
+            "apply",
+            vec![
+                EncodeSource::from_owned(predicate),
+                EncodeSource::from_owned(vec![OwnedTerm::portable_atom(atom("retained_fun"))]),
+            ],
+            TIMEOUT,
+        )
+        .expect("invoke the retained map fun after the typed echo");
+    assert_eq!(
+        predicate_result.as_portable_atom().map(Atom::as_str),
+        Some("true")
+    );
     let small_child = node
         .eval_selected_sources_blocking(
             "erlang",
@@ -242,4 +307,87 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
     drop(small_compound_sibling);
     assert_eq!(reply_resource_drops.load(Ordering::SeqCst), 1);
     assert_eq!(nested_resource_drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn fiber_receive_returns_typed_output_refusal_and_keeps_next_receive_live() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("embedded BEAM runtime starts");
+    let node = vm.node().clone();
+    let (result_tx, result_rx) = channel();
+    let process = node
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let first = match fiber.recv::<OutputRefusal>() {
+                Delivery::DecodeRejected {
+                    source,
+                    rejection: OwnedDecodeRejection::Storage,
+                } if source.as_portable_atom().map(Atom::as_str)
+                    == Some("reject_fiber_message") =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            let second = matches!(fiber.recv::<u64>(), Delivery::Info(47));
+            result_tx
+                .send((first, second))
+                .expect("test receiver stays open");
+            Ok(())
+        }))
+        .expect("spawn fiber receiver");
+
+    process
+        .send_blocking(atom("reject_fiber_message"))
+        .expect("send the message whose decoder refuses output storage");
+    process
+        .send_blocking(47_u64)
+        .expect("send the following message");
+    assert_eq!(
+        result_rx
+            .recv_timeout(TIMEOUT)
+            .expect("fiber returns from the refused decode and receives again"),
+        (true, true)
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn task_bridge_receive_returns_typed_output_refusal_and_keeps_context_live() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("embedded BEAM runtime starts");
+    let node = vm.node().clone();
+    let (result_tx, result_rx) = channel();
+    let process = node
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            context.ready();
+            let first = match context.recv::<OutputRefusal>().await {
+                Some(Delivery::DecodeRejected {
+                    source,
+                    rejection: OwnedDecodeRejection::Storage,
+                }) if source.as_portable_atom().map(Atom::as_str)
+                    == Some("reject_task_bridge_message") =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            let second = matches!(context.recv::<u64>().await, Some(Delivery::Info(53)));
+            result_tx
+                .send((first, second))
+                .expect("test receiver stays open");
+            Ok(())
+        }))
+        .expect("spawn TaskBridge receiver");
+
+    process
+        .send_blocking(atom("reject_task_bridge_message"))
+        .expect("send the message whose decoder refuses output storage");
+    process
+        .send_blocking(53_u64)
+        .expect("send the following message");
+    assert_eq!(
+        result_rx
+            .recv_timeout(TIMEOUT)
+            .expect("TaskBridge returns from the refused decode and receives again"),
+        (true, true)
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

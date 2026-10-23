@@ -447,16 +447,10 @@ impl<'y> Fiber<'y> {
                 }
                 SelectedDeliveryProgress::NeedCapacity {
                     session: pending,
-                    request: OwnedDecodeCapacityRequest::CursorWork(required),
+                    required_cursor_work,
                     ..
                 } => {
-                    session = pending.reserve_cursor_capacity(required);
-                    self.yield_decode_slice();
-                }
-                SelectedDeliveryProgress::NeedCapacity {
-                    session: pending, ..
-                } => {
-                    session = pending;
+                    session = pending.reserve_cursor_capacity(required_cursor_work);
                     self.yield_decode_slice();
                 }
                 SelectedDeliveryProgress::Ready {
@@ -660,7 +654,9 @@ impl<'y> Fiber<'y> {
 
     /// Park until the next message and classify it into a typed [`Delivery`]
     /// (`infinity` receive-any from the head of the mailbox queue).
-    /// The first `recv` acks init.
+    /// The first `recv` acks init. Projection or storage refusal returns
+    /// [`Delivery::DecodeRejected`] with the complete original message and
+    /// terminates this decode attempt; a following receive remains usable.
     pub fn recv<T: Decode>(&mut self) -> Delivery<T> {
         self.ack_init();
         match self.park_or_unwind(Desire::MailboxAny { deadline_ms: None }) {
@@ -1237,13 +1233,7 @@ impl<'y> Fiber<'y> {
             other => unreachable!("selected resolver resumed with {other:?}"),
         };
         self.decode_owned::<Pid>(result)
-            .map_err(|error| match error {
-                CallError::Decode { source, .. } | CallError::DecodeRejected { source, .. } => {
-                    retire_contained(source);
-                    CallError::ServerDown(OwnedTerm::portable_atom(Atom::known("noproc")))
-                }
-                error => error,
-            })
+            .map_err(resolve_name_decode_error)
     }
 
     fn gen_call_owned(
@@ -1658,6 +1648,16 @@ impl<'y> Fiber<'y> {
     }
 }
 
+fn resolve_name_decode_error(error: CallError) -> CallError {
+    match error {
+        CallError::Decode { source, .. } => {
+            retire_contained(source);
+            CallError::ServerDown(OwnedTerm::portable_atom(Atom::known("noproc")))
+        }
+        error => error,
+    }
+}
+
 impl FiberImportHost for Fiber<'_> {
     fn invoke_import_fiber(
         &mut self,
@@ -1832,6 +1832,39 @@ mod selected_tests {
         let mut context = Context::from_waker(noop_waker_ref());
         let polled = Pin::new(future).poll(&mut context);
         (polled, channel::take_down())
+    }
+
+    #[test]
+    fn resolver_decode_refusal_keeps_source_and_cause() {
+        let source = OwnedTerm::portable_atom(Atom::known("resolver_value"));
+        let error = resolve_name_decode_error(CallError::DecodeRejected {
+            source,
+            rejection: OwnedDecodeRejection::Storage,
+        });
+        let CallError::DecodeRejected {
+            source,
+            rejection: OwnedDecodeRejection::Storage,
+        } = error
+        else {
+            panic!("storage refusal must not become noproc")
+        };
+        assert_eq!(
+            source.as_portable_atom().map(Atom::as_str),
+            Some("resolver_value")
+        );
+    }
+
+    #[test]
+    fn resolver_typed_pid_mismatch_keeps_noproc_semantics() {
+        let source = OwnedTerm::portable_atom(Atom::known("not_a_pid"));
+        let error = resolve_name_decode_error(CallError::Decode {
+            source,
+            error: dreamvm_nif::ConvError::wrong_type("pid", "atom"),
+        });
+        let CallError::ServerDown(reason) = error else {
+            panic!("typed non-pid registry result must remain noproc")
+        };
+        assert_eq!(reason.as_portable_atom().map(Atom::as_str), Some("noproc"));
     }
 
     #[test]

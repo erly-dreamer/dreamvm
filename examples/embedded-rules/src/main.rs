@@ -138,6 +138,9 @@ fn check_caught(error: ProcessApplyError) -> Result<(), io::Error> {
 fn checked_mail<T>(delivery: Option<Delivery<T>>) -> Result<T, io::Error> {
     match delivery {
         Some(Delivery::Info(value)) => Ok(value),
+        Some(Delivery::DecodeRejected { source, rejection }) => Err(io::Error::other(format!(
+            "process mail decode was rejected: {rejection:?}, source {source:?}"
+        ))),
         _ => Err(io::Error::other("expected ordinary process mail")),
     }
 }

@@ -5887,7 +5887,6 @@ mod detached_reply_tests {
     use core::convert::Infallible;
     use dreamvm_gc::{ProcessHeap, Rootset};
     use dreamvm_messaging::{SelectedDeliveryProgress, SelectedDeliverySession};
-    use dreamvm_nif::OwnedDecodeCapacityRequest;
     use dreamvm_term::{
         AtomIndex, PreparedTermBuildPlan, SchedulerTermLease, TermBuildRootMap, TermDomainOwner,
         VmIdentityRuntimeOwner, atom_registry,
@@ -5960,12 +5959,9 @@ mod detached_reply_tests {
                 } => session = pending,
                 SelectedDeliveryProgress::NeedCapacity {
                     session: pending,
-                    request: OwnedDecodeCapacityRequest::CursorWork(required),
+                    required_cursor_work,
                     ..
-                } => session = pending.reserve_cursor_capacity(required),
-                SelectedDeliveryProgress::NeedCapacity {
-                    session: pending, ..
-                } => session = pending,
+                } => session = pending.reserve_cursor_capacity(required_cursor_work),
                 SelectedDeliveryProgress::Ready {
                     delivery,
                     retired_source,

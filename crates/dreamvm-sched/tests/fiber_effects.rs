@@ -290,15 +290,10 @@ fn classify_owned<T: Decode>(source: dreamvm_term::OwnedTerm) -> Delivery<T> {
             } => session = pending,
             SelectedDeliveryProgress::NeedCapacity {
                 session: pending,
-                request,
+                required_cursor_work,
                 ..
             } => {
-                session = match request {
-                    dreamvm_nif::OwnedDecodeCapacityRequest::CursorWork(required) => {
-                        pending.reserve_cursor_capacity(required)
-                    }
-                    _ => panic!("selected delivery requested unsupported capacity"),
-                };
+                session = pending.reserve_cursor_capacity(required_cursor_work);
             }
             SelectedDeliveryProgress::Ready {
                 delivery,

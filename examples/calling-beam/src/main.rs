@@ -343,18 +343,40 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
         scaled(CALL_TIMEOUT),
     )?;
     let retained = node.spawn_service_blocking(ServiceSpec::typed(|| RetainingService))?;
-    let reply = retained.call_blocking(RetainPayload { payload }, scaled(CALL_TIMEOUT))?;
-    let session = reply.session.with_value(|session| session.0)?;
-    let map_size: usize = node.eval_blocking(
+    let RetainedReply { session, payload } =
+        retained.call_blocking(RetainPayload { payload }, scaled(CALL_TIMEOUT))?;
+    let session_id = session.with_value(|session| session.0)?;
+    let map_size: usize =
+        node.eval_blocking("maps", "size", &[payload.clone()], scaled(CALL_TIMEOUT))?;
+    let predicate = node.eval_selected_sources_blocking(
         "maps",
-        "size",
-        &[reply.payload.clone()],
+        "get",
+        vec![
+            EncodeSource::from_owned(atom("predicate")),
+            EncodeSource::from_owned(payload.clone()),
+        ],
         scaled(CALL_TIMEOUT),
     )?;
-    if session != 7 || map_size != 41 {
+    drop(payload);
+    drop(session);
+    let predicate_result = node.eval_selected_sources_blocking(
+        "erlang",
+        "apply",
+        vec![
+            EncodeSource::from_owned(predicate),
+            EncodeSource::from_owned(vec![atom("retained_fun")]),
+        ],
+        scaled(CALL_TIMEOUT),
+    )?;
+    let predicate_is_true = predicate_result
+        .as_portable_atom()
+        .is_some_and(|value| value.as_str() == "true");
+    if session_id != 7 || map_size != 41 || !predicate_is_true {
         return Err(io::Error::other("the retained reply changed while it was reused").into());
     }
-    println!("   nested retained reply = session {session}, opaque map size {map_size}");
+    println!(
+        "   nested retained reply = session {session_id}, opaque map size {map_size}, retained fun = {predicate_is_true}"
+    );
     Ok(())
 }
 

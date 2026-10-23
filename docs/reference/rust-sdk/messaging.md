@@ -66,6 +66,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Delivery::Foreign(term) => {
                         eprintln!("adder ignored an unexpected message: {term:?}");
                     }
+                    Delivery::DecodeRejected { source, rejection } => {
+                        eprintln!("adder could not decode {source:?}: {rejection:?}");
+                    }
                     _ => {}
                 }
             }
@@ -98,6 +101,9 @@ let spec = ProcessSpec::fiber(move |fiber| {
             Delivery::Foreign(term) => {
                 eprintln!("adder ignored an unexpected message: {term:?}");
             }
+            Delivery::DecodeRejected { source, rejection } => {
+                eprintln!("adder could not decode {source:?}: {rejection:?}");
+            }
             _ => {}
         }
     }
@@ -123,17 +129,21 @@ when possible and recognizes the standard OTP envelopes around it:
 | `Signal`, `NodeUp`, `NodeDown` | subscribed kernel events |
 | `PgJoin { subscription, group, pids }`, `PgLeave { .. }` | group changes after a fiber calls `pg_monitor` |
 | `Foreign(term)` | anything else, retained as an owned term |
+| `DecodeRejected { source, rejection }` | projection or storage refusal with the complete message and codec cause |
 
 If the payload inside a call or cast does not decode as `T`, DREAM returns the
 whole original message as `Foreign`. It does not partially unwrap the envelope.
 In particular, a foreign call has no extracted `ReplyTo`; ignoring it leaves
-the caller to time out.
+the caller to time out. If source projection or output storage is refused,
+DREAM returns `DecodeRejected` instead of retrying indefinitely. This is a
+terminal outcome for that receive; callers can inspect the source, try another
+decoder, then continue receiving.
 
-`Delivery<T>` owns its data. `Foreign`, `Down`, and `Exit` keep detached term
-storage, so a delivery may be held while a fiber suspends. It can also move to
-another task when `T` is `Send`. `Delivery::as_foreign_term()` returns a
-`TermRef` only for `Foreign`; reasons are available from their own owned
-fields.
+`Delivery<T>` owns its data. `Foreign`, `DecodeRejected`, `Down`, and `Exit`
+keep detached term storage, so a delivery may be held while a fiber suspends.
+It can also move to another task when `T` is `Send`.
+`Delivery::as_foreign_term()` returns a `TermRef` only for `Foreign`; rejected
+source and reasons are available from their own owned fields.
 
 The `object` in `Delivery::Down` is the target originally passed to the
 monitor. Match `DownObject::Pid(pid)` for a direct pid monitor or
@@ -447,7 +457,9 @@ shutdown pattern.
 Async and thread homes receive the exact owned mailbox value. Unread messages
 stay in the resident inbox. The owner commits one value through bounded
 detachment; typed delivery classification then completes before the body
-resumes. A deadline prompts the owner and cannot overtake a claimed value.
+resumes. A typed output or cursor capacity refusal completes that receive with
+`Delivery::DecodeRejected`, retaining the exact message and codec cause. A
+deadline prompts the owner and cannot overtake a claimed value.
 Probes retain the same `Empty` and `Closed` results, FIFO ordering, receive
 tracing and pending-message accounting.
 

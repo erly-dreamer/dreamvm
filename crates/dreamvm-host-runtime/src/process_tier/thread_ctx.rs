@@ -492,6 +492,9 @@ impl ThreadCtx {
     ///
     /// The first receive acknowledges readiness. Unread messages stay in this
     /// process's ordinary mailbox. Returns `None` after process or VM closure.
+    /// A typed projection or storage refusal returns
+    /// `Delivery::DecodeRejected` with the complete message and codec cause;
+    /// the next receive remains usable.
     pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let source = self

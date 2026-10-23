@@ -210,8 +210,9 @@ returns `CallError::Apply(ProcessApplyError::Unavailable)`.
 
 The [calling-beam example](../../examples/calling-beam/) also returns a
 `Resource` and an opaque `OwnedTerm` from one typed service call. The retained
-map contains large binaries and an anonymous fun, and the example passes that
-same owner back to BEAM without decoding the map's children.
+map contains large binaries and an anonymous fun. The example passes the same
+map back to `maps:size/1`, extracts its fun, and invokes it through
+`erlang:apply/2` without decoding the map's children into Rust types.
 
 Service callbacks use `TypedCallReply::call` or `TypedAction::call` with a
 state-aware one-shot continuation. Raw `CallReply::call` and `Action::call`
