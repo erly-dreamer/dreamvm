@@ -60,15 +60,14 @@ fn decode_part_ref(
                         .map(Some)
                         .map_err(|_| Failure::HolderAllocation)
                 })
-                .map_err(|_| Failure::ForeignOperand)?
-                .map_err(|error| error)?;
+                .map_err(|_| Failure::ForeignOperand)??;
             Ok(binary_len.map(|binary_len| (module, binary_len)))
         })
         .map_err(|_| Failure::ForeignOperand)?;
     let Some(decoded) = decoded else {
         return Ok(None);
     };
-    let Some((module, binary_len)) = decoded.map_err(|error| error)? else {
+    let Some((module, binary_len)) = decoded? else {
         return Ok(None);
     };
     charge(binary_len.saturating_add(1));
