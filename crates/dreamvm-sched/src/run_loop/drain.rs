@@ -21291,8 +21291,34 @@ mod monitor_unlink_order_tests {
         let mut homes = crate::SchedulerSet::build(primary, 2).into_schedulers();
         let mut sender = homes.remove(0);
         let mut receiver = homes.remove(0);
-        // This live receiver owns its real arrival route but never runs a slot.
-        let peer = receiver.kernel.spawn_resident(SpawnOpts::default());
+        // Claim the receiver home through an ordinary BEAM slot, then leave
+        // the parked peer dormant throughout relationship publication.
+        let parked =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
+                .unwrap();
+        let parked =
+            dreamvm_ir::lower(&parked, receiver.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let parked = receiver.activate_portable_module(Arc::new(parked)).unwrap();
+        let park = receiver.atom_table().intern("park").unwrap();
+        let peer = receiver.spawn_activated_module(
+            parked,
+            crate::EntryPoint {
+                function: park,
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        let mut waiting = false;
+        for _ in 0..32 {
+            if matches!(receiver.run_one(), crate::RunResult::Waiting(ref pid) if pid == &peer) {
+                waiting = true;
+                break;
+            }
+        }
+        assert!(
+            waiting,
+            "the peer parks before any caller signal is published"
+        );
         let repr =
             dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("monitor_publication"))
                 .unwrap();
@@ -21357,6 +21383,8 @@ mod monitor_unlink_order_tests {
                     }
                     _ => panic!("the original UNLINK remains next"),
                 }
+                // Caller exit can append DEMONITOR cleanup. It cannot change
+                // the original publication prefix inspected above.
             })
             .unwrap();
     }
