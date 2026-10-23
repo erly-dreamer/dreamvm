@@ -570,7 +570,7 @@ impl PersistentRoot {
             PersistentRootRepr::PersistentTermValue(source) => {
                 OwnedTermStorage::PersistentTermValue(source)
             }
-            repr @ PersistentRootRepr::NestedMap(_) => return Err(Self { repr }),
+            PersistentRootRepr::NestedMap(edge) => OwnedTermStorage::PersistentMap(edge),
         };
         Ok(super::OwnedTerm { storage })
     }

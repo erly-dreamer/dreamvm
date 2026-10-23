@@ -261,6 +261,22 @@ pub enum OwnedTermNodePublicationRejection {
 }
 
 impl OwnedTermNodeSource {
+    /// Retain this exact node as an owned value without creating a Fragment
+    /// wrapper for a persistent Store root.
+    #[doc(hidden)]
+    pub fn retain_owned_term(&self) -> OwnedTerm {
+        match &self.0 {
+            OwnedTermNodeSourceStorage::Owned(owned) => owned.clone(),
+            OwnedTermNodeSourceStorage::Store(store) => OwnedTerm {
+                storage: OwnedTermStorage::PersistentMap(
+                    super::persistent_map_store::PersistentNestedStoreEdge::from_shared(
+                        Arc::clone(store),
+                    ),
+                ),
+            },
+        }
+    }
+
     /// Publish one canonical node without traversing its descendants.
     /// Store nodes use the existing audited opaque-map Fragment wrapper.
     ///
@@ -304,6 +320,21 @@ pub trait OwnedTermBoundedVisitor {
 
     /// Consume one bounded event before the source advances.
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error>;
+
+    /// Consume an event and optionally prune the subtree that it begins.
+    ///
+    /// The cursor has already reserved and checked the immediate child work
+    /// before this callback. Pruning drops only those pending traversal edges;
+    /// the visitor must retain the qualified node first when it needs the
+    /// original value. Existing visitors continue with the default behavior.
+    #[doc(hidden)]
+    fn visit_with_control(
+        &mut self,
+        event: OwnedTermBoundedVisitEvent,
+    ) -> Result<OwnedTermVisitControl, Self::Error> {
+        self.visit(event)?;
+        Ok(OwnedTermVisitControl::Continue)
+    }
 
     /// Whether this consumer retains exact immutable binary backing ranges.
     fn wants_retained_binary(&self) -> bool {
@@ -356,6 +387,16 @@ pub trait OwnedTermBoundedVisitor {
     fn visit_owned_node(&mut self, _node: OwnedTermNodeSource) -> Result<(), Self::Error> {
         Ok(())
     }
+}
+
+/// Whether one checked cursor event should descend into its current subtree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum OwnedTermVisitControl {
+    /// Continue the ordinary event stream.
+    Continue,
+    /// Drop the not-yet-visited descendants of the current node.
+    SkipCurrentSubtree,
 }
 
 /// Progress from one work-bounded owned-term projection continuation.
@@ -721,6 +762,7 @@ enum BoundedVisitWork {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OwnedTermVisitPurpose {
     Serialization,
+    TypedDecode,
     Diagnostic,
     MemoryMeasurement,
 }
@@ -1043,6 +1085,19 @@ impl OwnedTermVisitCursor {
         }
     }
 
+    /// Retain one source for typed decoding, including qualified resources.
+    ///
+    /// Unlike portable serialization, typed decoding may emit a Resource
+    /// leaf. MagicRef identities retain the ordinary serialization recovery
+    /// behavior because a decoded identity may be encoded again later.
+    #[must_use]
+    pub fn new_for_typed_decode(source: OwnedTerm) -> Self {
+        Self {
+            purpose: OwnedTermVisitPurpose::TypedDecode,
+            ..Self::new(source)
+        }
+    }
+
     /// Observe retained leaves without publishing MagicRef recovery hooks.
     ///
     /// Unlike ownership-only diagnostics, measurement still advances binary
@@ -1152,8 +1207,14 @@ impl OwnedTermVisitCursor {
         }
         macro_rules! emit {
             ($event:expr, $charged:ident) => {{
-                if let Err(error) = visitor.visit($event) {
-                    fail!(OwnedTermVisitCursorRejection::Visitor(error), $charged);
+                match visitor.visit_with_control($event) {
+                    Ok(OwnedTermVisitControl::Continue) => {}
+                    Ok(OwnedTermVisitControl::SkipCurrentSubtree) => {
+                        self.work.truncate(subtree_base);
+                    }
+                    Err(error) => {
+                        fail!(OwnedTermVisitCursorRejection::Visitor(error), $charged);
+                    }
                 }
                 $charged += 1;
             }};
@@ -1189,7 +1250,8 @@ impl OwnedTermVisitCursor {
             }
             let first = match &self.source.storage {
                 OwnedTermStorage::Inline(value) => PortableNode::Inline(value.clone()),
-                OwnedTermStorage::FragmentRoot(_) | OwnedTermStorage::PersistentTermValue(_) => {
+                OwnedTermStorage::FragmentRoot(_)
+                | OwnedTermStorage::PersistentTermValue(_) => {
                     let owner = self
                         .source
                         .storage
@@ -1202,6 +1264,9 @@ impl OwnedTermVisitCursor {
                     };
                     PortableNode::Fragment { owner, resolved }
                 }
+                OwnedTermStorage::PersistentMap(edge) => PortableNode::Store(
+                    edge.clone_for_root().into_map_pair_store(),
+                ),
             };
             self.work.push(BoundedVisitWork::Node(first));
             self.started = true;
@@ -1213,6 +1278,7 @@ impl OwnedTermVisitCursor {
                 self.terminal = true;
                 return Ok(OwnedTermVisitCursorProgress::Ready { work_charged });
             };
+            let subtree_base = self.work.len();
             match task {
                 BoundedVisitWork::End => {
                     emit!(OwnedTermBoundedVisitEvent::End, work_charged);
@@ -1461,7 +1527,11 @@ impl OwnedTermVisitCursor {
                                     fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
                                 }
                             };
-                            if self.purpose != OwnedTermVisitPurpose::Serialization {
+                            if !matches!(
+                                self.purpose,
+                                OwnedTermVisitPurpose::Serialization
+                                    | OwnedTermVisitPurpose::TypedDecode
+                            ) {
                                 // An observation does not publish this identity
                                 // into another owner, so no recovery edge is due.
                             } else if let Some(deferred) = self.deferred_magic.as_mut() {
@@ -3063,6 +3133,7 @@ mod tests {
         for purpose in [
             OwnedTermVisitPurpose::Diagnostic,
             OwnedTermVisitPurpose::MemoryMeasurement,
+            OwnedTermVisitPurpose::TypedDecode,
             OwnedTermVisitPurpose::Serialization,
         ] {
             let mut cursor = match purpose {
@@ -3071,6 +3142,9 @@ mod tests {
                 }
                 OwnedTermVisitPurpose::MemoryMeasurement => {
                     OwnedTermVisitCursor::new_for_memory_measurement(source.clone())
+                }
+                OwnedTermVisitPurpose::TypedDecode => {
+                    OwnedTermVisitCursor::new_for_typed_decode(source.clone())
                 }
                 OwnedTermVisitPurpose::Serialization => OwnedTermVisitCursor::new(source.clone()),
             };
@@ -3105,7 +3179,10 @@ mod tests {
             );
             assert_eq!(
                 saves.load(Ordering::SeqCst),
-                usize::from(purpose == OwnedTermVisitPurpose::Serialization)
+                usize::from(matches!(
+                    purpose,
+                    OwnedTermVisitPurpose::Serialization | OwnedTermVisitPurpose::TypedDecode
+                ))
             );
             work.push(charged);
         }

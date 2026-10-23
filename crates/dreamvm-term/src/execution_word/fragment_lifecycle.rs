@@ -122,7 +122,7 @@ use super::persistent_map::{
 };
 use super::persistent_map_store::{
     ModuleLiteralMapLineage, ModuleLiteralMapLineageOwner, ModuleLiteralMapRepresentation,
-    PersistentMapStore,
+    PersistentMapStore, PersistentNestedStoreEdge,
 };
 use super::structural_fragment::{
     FragmentBinaryProjection, FragmentManifestProjection, FragmentObjectShape,
@@ -3493,11 +3493,22 @@ pub struct DetachedTerm {
     storage: DetachedTermStorage,
 }
 
-#[derive(Clone)]
 pub(super) enum OwnedTermStorage {
     Inline(PortableImmediate),
     FragmentRoot(SharedFragmentRoot),
     PersistentTermValue(Arc<PersistentTermValueSource>),
+    PersistentMap(PersistentNestedStoreEdge),
+}
+
+impl Clone for OwnedTermStorage {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Inline(value) => Self::Inline(value.clone()),
+            Self::FragmentRoot(root) => Self::FragmentRoot(root.clone()),
+            Self::PersistentTermValue(source) => Self::PersistentTermValue(Arc::clone(source)),
+            Self::PersistentMap(edge) => Self::PersistentMap(edge.clone_for_root()),
+        }
+    }
 }
 
 impl OwnedTermStorage {
@@ -3506,13 +3517,14 @@ impl OwnedTermStorage {
             Self::Inline(_) => None,
             Self::FragmentRoot(root) => Some(root),
             Self::PersistentTermValue(source) => Some(&source.root),
+            Self::PersistentMap(_) => None,
         }
     }
 
     fn persistent_value_source(&self) -> Option<&Arc<PersistentTermValueSource>> {
         match self {
             Self::PersistentTermValue(source) => Some(source),
-            Self::Inline(_) | Self::FragmentRoot(_) => None,
+            Self::Inline(_) | Self::FragmentRoot(_) | Self::PersistentMap(_) => None,
         }
     }
 }
@@ -3561,6 +3573,7 @@ pub(super) enum PreparedOwnedTermStorage {
     Inline(DetachedInlineTerm),
     SharedFragmentRoot(SharedFragmentRoot),
     PersistentTermValue(Arc<PersistentTermValueSource>),
+    PersistentMap(PersistentNestedStoreEdge),
 }
 
 /// Move-only owned value prepared for one same-VM process installation.
@@ -3813,6 +3826,9 @@ impl fmt::Debug for OwnedTerm {
                 .debug_tuple("OwnedTerm::PersistentTermValue")
                 .field(&source.root)
                 .finish(),
+            OwnedTermStorage::PersistentMap(_) => {
+                formatter.write_str("OwnedTerm::PersistentMap(..)")
+            }
         }
     }
 }
@@ -3842,6 +3858,7 @@ impl OwnedTermCohort {
             OwnedTermStorage::PersistentTermValue(source) => {
                 source.publication.literal_area_words().is_none() || source.is_published()
             }
+            OwnedTermStorage::PersistentMap(_) => true,
             OwnedTermStorage::FragmentRoot(root) => root
                 .fragment
                 .backing
@@ -3899,16 +3916,46 @@ impl OwnedTermCohort {
 
     fn validate_one_backing(terms: &[OwnedTerm]) -> Result<(), OwnedTermCohortRejection> {
         let mut backing = None;
+        let mut persistent_map = None;
         for term in terms {
-            let Some(root) = term.storage.fragment_root() else {
-                continue;
-            };
-            if let Some(expected) = backing {
-                if !Arc::ptr_eq(expected, &root.fragment.backing) {
-                    return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+            match &term.storage {
+                OwnedTermStorage::Inline(_) => {}
+                OwnedTermStorage::FragmentRoot(root) => {
+                    if persistent_map.is_some() {
+                        return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                    }
+                    if let Some(expected) = backing {
+                        if !Arc::ptr_eq(expected, &root.fragment.backing) {
+                            return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                        }
+                    } else {
+                        backing = Some(&root.fragment.backing);
+                    }
                 }
-            } else {
-                backing = Some(&root.fragment.backing);
+                OwnedTermStorage::PersistentTermValue(source) => {
+                    if persistent_map.is_some() {
+                        return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                    }
+                    if let Some(expected) = backing {
+                        if !Arc::ptr_eq(expected, &source.root.fragment.backing) {
+                            return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                        }
+                    } else {
+                        backing = Some(&source.root.fragment.backing);
+                    }
+                }
+                OwnedTermStorage::PersistentMap(edge) => {
+                    if backing.is_some() {
+                        return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                    }
+                    if let Some(expected) = persistent_map {
+                        if !expected.same_store(edge) {
+                            return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                        }
+                    } else {
+                        persistent_map = Some(edge);
+                    }
+                }
             }
         }
         Ok(())
@@ -4054,6 +4101,12 @@ impl OwnedTerm {
     pub fn has_same_retained_root(&self, other: &Self) -> bool {
         match (self.storage.fragment_root(), other.storage.fragment_root()) {
             (Some(left), Some(right)) => left.same_storage(right),
+            (None, None) => match (&self.storage, &other.storage) {
+                (OwnedTermStorage::PersistentMap(left), OwnedTermStorage::PersistentMap(right)) => {
+                    left.same_store(right)
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -4068,6 +4121,7 @@ impl OwnedTerm {
             OwnedTermStorage::Inline(_) => true,
             OwnedTermStorage::FragmentRoot(root) => root.belongs_to_vm(vm),
             OwnedTermStorage::PersistentTermValue(source) => source.root.belongs_to_vm(vm),
+            OwnedTermStorage::PersistentMap(edge) => edge.belongs_to_vm(vm),
         }
     }
 
@@ -4095,6 +4149,9 @@ impl OwnedTerm {
             }
             OwnedTermStorage::PersistentTermValue(source) => {
                 PersistentRoot::from_persistent_term_source(Arc::clone(source))
+            }
+            OwnedTermStorage::PersistentMap(edge) => {
+                PersistentRoot::from_nested_store_edge(edge.clone_for_root())
             }
         }
     }
@@ -4135,7 +4192,9 @@ impl OwnedTerm {
     pub fn as_portable_small(&self) -> Option<i64> {
         match &self.storage {
             OwnedTermStorage::Inline(value) => value.as_small(),
-            OwnedTermStorage::FragmentRoot(_) | OwnedTermStorage::PersistentTermValue(_) => None,
+            OwnedTermStorage::FragmentRoot(_)
+            | OwnedTermStorage::PersistentTermValue(_)
+            | OwnedTermStorage::PersistentMap(_) => None,
         }
     }
 
@@ -4146,7 +4205,9 @@ impl OwnedTerm {
     pub fn is_portable_nil(&self) -> bool {
         match &self.storage {
             OwnedTermStorage::Inline(value) => value.is_nil(),
-            OwnedTermStorage::FragmentRoot(_) | OwnedTermStorage::PersistentTermValue(_) => false,
+            OwnedTermStorage::FragmentRoot(_)
+            | OwnedTermStorage::PersistentTermValue(_)
+            | OwnedTermStorage::PersistentMap(_) => false,
         }
     }
 
@@ -4162,7 +4223,9 @@ impl OwnedTerm {
     pub fn as_portable_atom(&self) -> Option<&Atom> {
         match &self.storage {
             OwnedTermStorage::Inline(value) => value.as_atom(),
-            OwnedTermStorage::FragmentRoot(_) | OwnedTermStorage::PersistentTermValue(_) => None,
+            OwnedTermStorage::FragmentRoot(_)
+            | OwnedTermStorage::PersistentTermValue(_)
+            | OwnedTermStorage::PersistentMap(_) => None,
         }
     }
 
@@ -4402,6 +4465,9 @@ impl OwnedTerm {
             }
             OwnedTermStorage::PersistentTermValue(source) => {
                 PreparedOwnedTermStorage::PersistentTermValue(source)
+            }
+            OwnedTermStorage::PersistentMap(edge) => {
+                PreparedOwnedTermStorage::PersistentMap(edge)
             }
         };
         Ok(PreparedOwnedTerm { storage })
