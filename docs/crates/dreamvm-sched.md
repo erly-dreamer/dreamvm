@@ -188,6 +188,10 @@ run bytecode. General Service owns ordered signal folding and retained trace,
 build and introspection work. Suspended and exhausted-receive residents can
 need immediate service while remaining ineligible for bytecode. Committed
 progress keeps service eligible; genuine storage refusal retains retry backoff.
+An empty BEAM run lane with already due Service work is not idle. The slot
+driver advances that owner through another bounded pass before reporting an
+Action wait to ordinary, boot or embedded drivers, so an accepted control and
+message cohort cannot wait for an unrelated idle poll between its entries.
 
 Required self-observation and receive service capture a fixed accepted control
 prefix. They consume committed fronts from that claim and leave later arrivals

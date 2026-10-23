@@ -5620,6 +5620,20 @@ impl Scheduler {
             });
         }
 
+        // A bounded Service pass may consume a control prefix and retain its
+        // already accepted message suffix for another immediate pass. That is
+        // runnable system work, even while no BEAM body is eligible. Redrive
+        // its existing owner before an outer driver interprets ActionWait or
+        // Drained as permission to park. Genuine refusal retains a future
+        // retry deadline and therefore keeps its normal backoff.
+        if self
+            .kernel
+            .residents
+            .pending_service_earliest_deadline()
+            .is_some_and(|deadline| deadline <= dreamvm_timer::now_ms())
+        {
+            return None;
+        }
         if let Some(pid) = self.kernel.pending_resident_action_front() {
             return Some(RunResult::ResidentActionWait(pid));
         }

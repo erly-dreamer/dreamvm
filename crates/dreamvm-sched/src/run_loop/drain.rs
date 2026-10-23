@@ -17994,6 +17994,112 @@ mod immediate_service_wake_tests {
     }
 
     #[test]
+    fn due_monitor_message_suffix_runs_before_driver_idle() {
+        let outcome = std::thread::Builder::new()
+            .name("due-monitor-message-suffix".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(due_monitor_message_suffix_runs_before_driver_idle_on_stack)
+            .expect("spawn canonical interpreter stack")
+            .join();
+        if let Err(incident) = outcome {
+            std::panic::resume_unwind(incident);
+        }
+    }
+
+    fn due_monitor_message_suffix_runs_before_driver_idle_on_stack() {
+        use crate::RunResult;
+        use dreamvm_term::OwnedTerm;
+        use erly_symbols::Atom;
+
+        let mut scheduler = scheduler();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "selected_send_destinations",
+        ))
+        .unwrap();
+        let module =
+            dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .unwrap();
+        let target = scheduler.spawn_activated_module(
+            module,
+            crate::EntryPoint {
+                function: scheduler.atom_table().intern("receive_one").unwrap(),
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        let mut waiting = false;
+        for _ in 0..32 {
+            if matches!(scheduler.run_one(), RunResult::Waiting(ref pid) if pid == &target) {
+                waiting = true;
+                break;
+            }
+        }
+        assert!(waiting, "the real receiver parks before publication");
+        let observer = scheduler.kernel.spawn_resident(SpawnOpts::default());
+        let reference = scheduler.kernel.state.mint_ref();
+        let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+            OwnedTerm::portable_atom(Atom::known("monitor_message_suffix")),
+        )
+        .into_local_message(
+            false,
+            dreamvm_resources::SelectedMessageFrom::Process(observer.clone()),
+        );
+        scheduler.kernel.with_resident_owner(|owner| {
+            let mut delivery = owner
+                .state
+                .prepare_resident_delivery_route(&target)
+                .unwrap()
+                .unwrap()
+                .prepare_user_message(message)
+                .unwrap();
+            delivery
+                .prepend_process_monitor(reference.clone(), observer.clone(), None)
+                .unwrap();
+            assert!(matches!(
+                dreamvm_process::commit_prepared_resident_delivery_recover(owner, delivery),
+                Ok(Ok(true))
+            ));
+        });
+        // Intake installs MONITOR first; its Service fold retains the accepted
+        // message suffix. Neither step dispatches the receive continuation.
+        scheduler.drain_resident_signal_wakeups();
+        scheduler.drain_pending_resident_services();
+        assert!(scheduler.kernel.resident_has_staged_ingress(&target));
+        assert!(
+            scheduler
+                .kernel
+                .residents
+                .pending_service_earliest_deadline()
+                .is_some_and(|deadline| deadline <= dreamvm_timer::now_ms())
+        );
+        assert!(
+            scheduler.finish_empty_run_queue(true).is_none(),
+            "an already due suffix is work, not an idle Action wait"
+        );
+        for _ in 0..32 {
+            match scheduler.run_one() {
+                RunResult::Exited(pid, _, value) if pid == target => {
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).unwrap(),
+                        erly_etf::Term::Atom(Atom::known("monitor_message_suffix"))
+                    );
+                    return;
+                }
+                RunResult::ResidentActionWait(pid) => {
+                    panic!("a committed due suffix must progress before driver idle: {pid:?}");
+                }
+                RunResult::Exception(pid, error) if pid == target => {
+                    panic!("the receiver raised: {error:?}");
+                }
+                _ => {}
+            }
+        }
+        panic!("the bounded receiver completes without an idle driver wait");
+    }
+
+    #[test]
     fn hard_load_reply_fold_retains_service_for_its_captured_arrival_suffix() {
         let outcome = std::thread::Builder::new()
             .name("hard-load-control-prefix".into())
