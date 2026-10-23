@@ -296,9 +296,11 @@ impl RegionSetOwner {
                     MessageLiteralSlot::Root(index) => roots[index] = copied,
                     MessageLiteralSlot::Descriptor { index, child } => {
                         self.graft_unread_descriptor_field(index, child, copied);
+                        self.refresh_heap_word_stock_from_oracle();
                     }
                     MessageLiteralSlot::Direct { space, index } => {
                         self.graft_unread_literal_field(space, index, copied);
+                        self.refresh_heap_word_stock_from_oracle();
                     }
                 }
             }

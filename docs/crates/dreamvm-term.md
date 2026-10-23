@@ -339,6 +339,26 @@ literal leases contribute no shell. The same semantic quantities govern
 process inspection, collection sizing and incoming on-heap fit. Exclusive-root
 subtraction must use those quantities rather than physical direct extents.
 
+The committed observation is an O(1) stock of this existing census. Collection
+publication reuses its exact marked totals; other replacement paths without
+those totals seed the stock from the census. Fitting ordinary tails add the
+shallow charge of their new direct objects and selected cold records. Literal
+origin changes and unread literal grafts rebuild it from literal reachability,
+so descendants shared with ordinary roots remain zero-charge as before. The
+stock counts direct objects, normalized BigInts, finite Floats at two words,
+ordinary Ref/PID/Port identities, Fun, FlatMap, and owned BinaryLease shells.
+Borrowed literal leases and literal-reachable descendants contribute zero.
+MagicRef, Resource, MatchContext, MapOrigin, NativeRecord, and HAMT records
+remain outside this census. This is not complete OTP heap accounting; the
+exact census remains available as the test/debug oracle and fallback where an
+existing producer does not already materialize exact occupancy.
+ProcessHeap observations, old-full checks, slot pressure, and contiguous
+on-heap fit use this same stock. Fragment-placed young words remain in
+`young_words` and `young_fragment_words`, outside contiguous fit. Root-range
+observations still trace ordinary and combined reachability and subtract their
+exact difference; unread exclusivity is not estimated from per-message
+receipts.
+
 `erts_debug:flat_size/1` counts logical copied words, repeating shared edges and
 including literals. The global empty tuple contributes zero. Map geometry joins
 Store and resident routes as one logical head. `erts_debug:size_shared/1`

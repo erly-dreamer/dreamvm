@@ -2366,7 +2366,7 @@ impl RegionSetIncomingMessageAllocation {
 
 /// Original process-owned words whose semantic shallow size is qualified.
 ///
-/// Direct objects and normalized boxed integers contribute once per object.
+/// Direct objects and selected cold families contribute once per object.
 /// Other cold families remain outside this census. This is an observation of
 /// the published owner, not cumulative construction work or physical backing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2433,6 +2433,19 @@ impl RegionSetHeapWordObservation {
             young_fragment_words: subtract(self.young_fragment_words, before.young_fragment_words)?,
             old_words: subtract(self.old_words, before.old_words)?,
             young_survivor_words: subtract(self.young_survivor_words, before.young_survivor_words)?,
+        })
+    }
+
+    fn checked_add(self, delta: Self) -> Result<Self, B5RelocationRejection> {
+        let add = |left: usize, right: usize| {
+            left.checked_add(right)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)
+        };
+        Ok(Self {
+            young_words: add(self.young_words, delta.young_words)?,
+            young_fragment_words: add(self.young_fragment_words, delta.young_fragment_words)?,
+            old_words: add(self.old_words, delta.old_words)?,
+            young_survivor_words: add(self.young_survivor_words, delta.young_survivor_words)?,
         })
     }
 
@@ -6527,9 +6540,9 @@ struct PreparedB5CollectionTrace {
     reachability: B5Reachability,
     lease_totals: B5CollectionLeaseTotals,
     excluded: RegionSetCollectionExcludedReachability,
-    // Final original totals already computed for Full/Hibernate exclusion.
-    // Keep the fallible generation conversion after admission. No graph or
-    // literal mark buffer is retained for geometry alone.
+    // Exact source totals retained as scalars after admission for candidate
+    // occupancy publication. No graph or literal mark buffer is retained for
+    // geometry alone.
     marked_geometry: Option<(RegionSetHeapWordObservation, usize)>,
 }
 
@@ -7208,6 +7221,16 @@ struct QualifiedResidentMapOrigin<'owner> {
 impl<'owner> LiveB5Source<'owner> {
     fn open(owner: &'owner RegionSetOwner) -> Result<Self, B5RelocationRejection> {
         Self::open_region_set_detach(owner)
+    }
+
+    fn from_core(core: &'owner RegionSetCore) -> Result<Self, B5RelocationRejection> {
+        core.validate_geometry()?;
+        Ok(Self {
+            core,
+            descriptor: core.descriptor,
+            literal_origins: &core.literal_origins,
+            domain_pinned: false,
+        })
     }
 
     fn geometry(&self) -> SegmentGeometry {
@@ -9530,9 +9553,33 @@ impl B5Draft {
     }
 
     fn publish(mut self) -> RegionSetOwner {
-        RegionSetOwner {
+        let mut owner = RegionSetOwner {
             core: self.core.take(),
-        }
+        };
+        let stock = collection::semantic_heap_observation(&owner, None, None, None)
+            .expect("a validated candidate retains qualified semantic extents")
+            .0;
+        owner
+            .core
+            .as_deref_mut()
+            .expect("a private draft retains its core")
+            .heap_word_stock = stock;
+        owner
+    }
+
+    fn publish_with_heap_word_stock(
+        mut self,
+        stock: RegionSetHeapWordObservation,
+    ) -> RegionSetOwner {
+        let mut owner = RegionSetOwner {
+            core: self.core.take(),
+        };
+        owner
+            .core
+            .as_deref_mut()
+            .expect("a private draft retains its core")
+            .heap_word_stock = stock;
+        owner
     }
 }
 
@@ -9699,14 +9746,15 @@ impl RegionSetOwner {
         self.semantic_direct_word_lens().3
     }
 
-    /// Observe qualified semantic occupancy and the original mature prefix.
+    /// Observe the committed ordinary heap-word stock and original mature prefix.
     ///
-    /// The directory walk borrows each qualified numeric or identity record once. Its slot age
-    /// selects the generation; reference aliases and cumulative construction
-    /// reports do not select occupancy. No graph, workspace or owner is retained.
+    /// The stock follows the current census contract and is maintained at
+    /// publication boundaries. It is not cumulative construction work or a
+    /// complete count of every cold record family. The exact directory census
+    /// remains the publication and test oracle.
     ///
     /// # Panics
-    /// Panics if the published owner or its checked qualified records are invalid.
+    /// Panics if the published owner geometry is invalid.
     #[doc(hidden)]
     #[must_use]
     pub fn heap_word_observation(&self) -> RegionSetHeapWordObservation {
@@ -9717,9 +9765,22 @@ impl RegionSetOwner {
         &self,
         geometry: Option<&SegmentGeometry>,
     ) -> RegionSetHeapWordObservation {
-        collection::semantic_heap_observation(self, None, None, geometry)
-            .expect("published ordinary objects retain qualified semantic extents")
-            .0
+        LiveB5Source::open_detach_in(self, geometry)
+            .expect("published ordinary objects retain qualified semantic extents");
+        self.core
+            .as_deref()
+            .expect("a borrowed RegionSet owner retains one live core")
+            .heap_word_stock
+    }
+
+    fn refresh_heap_word_stock_from_oracle(&mut self) {
+        let stock = collection::semantic_heap_observation(self, None, None, None)
+            .expect("a validated candidate retains qualified semantic extents")
+            .0;
+        self.core
+            .as_deref_mut()
+            .expect("a live RegionSet owner retains one core")
+            .heap_word_stock = stock;
     }
 
     /// Return the list of live refc binaries for `process_info(Pid, binary)`.
@@ -11384,6 +11445,14 @@ impl RegionSetOwner {
             ..descriptor
         };
         core.descriptor = published;
+        let stock = collection::appended_direct_heap_word_stock(
+            core,
+            DirectSpace::Young,
+            descriptor.young_len,
+            next_len,
+        )
+        .expect("a committed rooted snapshot retains its direct object boundaries");
+        core.add_heap_word_stock(stock);
         Some((result, published))
     }
 
@@ -11602,6 +11671,7 @@ impl RegionSetOwner {
             starts,
             records,
         } = tail;
+        let literal_origins_changed = literal_origins.is_some() || !append.is_empty();
         // An all-inline or wholly reused graph has no physical tail to
         // publish. Its initialized core and buffer geometry remain unchanged.
         if words.as_ref().is_empty()
@@ -11673,6 +11743,23 @@ impl RegionSetOwner {
             cold_len: cold_end,
             ..descriptor
         };
+        if !literal_origins_changed {
+            let direct_delta = collection::appended_direct_heap_word_stock(
+                core,
+                DirectSpace::Young,
+                descriptor.young_len,
+                young_end,
+            )
+            .expect("a prepared direct tail retains exact object boundaries");
+            let cold_delta =
+                collection::appended_cold_heap_word_stock(core, descriptor.cold_len, cold_end)
+                    .expect("a prepared cold tail retains its checked semantic extents");
+            core.add_heap_word_stock(direct_delta);
+            core.add_heap_word_stock(cold_delta);
+        }
+        if literal_origins_changed {
+            self.refresh_heap_word_stock_from_oracle();
+        }
     }
 
     fn pin_active_writable_slots(&mut self, slots: &[usize]) {
@@ -11788,6 +11875,10 @@ impl RegionSetOwner {
                 .expect("the prepared origin retains its checked slot and kind");
         }
         core.descriptor.cold_len = new_cold_len;
+        let stock =
+            collection::appended_cold_heap_word_stock(core, descriptor.cold_len, new_cold_len)
+                .expect("a committed map append retains its checked cold extent");
+        core.add_heap_word_stock(stock);
     }
 
     fn map_update_hamt_descriptor_with_open_source<'owner>(

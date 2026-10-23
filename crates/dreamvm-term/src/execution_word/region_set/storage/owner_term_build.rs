@@ -2025,6 +2025,14 @@ impl RegionSetOwner {
                 },
             ..stage.descriptor
         };
+        let stock = collection::appended_direct_heap_word_stock(
+            core,
+            DirectSpace::Young,
+            stage.descriptor.young_len,
+            stage.end,
+        )
+        .expect("a committed staged tuple retains its direct object boundaries");
+        core.add_heap_word_stock(stock);
         RegionSetTermBuildCommit {
             cohort_outputs: None,
             rewritten_existing_roots: None,

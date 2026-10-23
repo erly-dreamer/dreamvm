@@ -1040,11 +1040,11 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             "a prepared mailbox publication reserves the exact typed role slots"
         );
         let base = self.heap.policy.region_set_binary_vheap_base();
-        let (occupied, _) = self
+        let occupied = self
             .heap
             .region
-            .owner()
-            .semantic_direct_young_and_old_word_len();
+            .heap_word_observation()
+            .contiguous_young_words();
         let allocation = dreamvm_term::RegionSetIncomingMessageAllocation::new(
             self.heap
                 .policy

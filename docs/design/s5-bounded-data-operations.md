@@ -13,7 +13,8 @@ the [S2](s2-slot-scoped-storage-access.md) storage contract
 The draft's starting point is historical. Synchronous relations, fenced ETF
 encoding, safe independent RegionSet buffers and selected iterator improvements
 are integrated; they are not new implementation stages. Literal areas,
-semantic-stock accuracy and preserving Minor remain unfinished. The raw
+complete semantic-stock family coverage and preserving Minor remain
+unfinished. The raw
 coallocated kernel is retired. Read the current [Term scope](../crates/dreamvm-term.md)
 and [recovery plan](../plans/otp-performance-gap-closure.md) before using dated
 profiles or physical sketches below. Proposed formats still need reconciliation
@@ -916,6 +917,26 @@ The physical-owner conversion is integrated: independent safe storage under
 one `RegionSetOwner` replaces the former coallocation. The replacement
 collector remains selected, so this does not establish preserving Minor or
 complete literal areas. ADR 0058 grants no new unsafe permission.
+
+The owner now keeps an O(1) committed stock for the existing ordinary
+heap-word census. Collection publication reuses its exact marked totals;
+other replacement paths without those totals seed the stock from the census.
+Fitting direct and cold appends add their selected shallow charges, and
+literal-origin or unread-graft changes recensus complete literal reachability
+before readers see the new stock. This retains literal descendant sharing and
+the ordinary versus combined unread-root query. Ordinary ProcessHeap
+observations, the old-full gate, contiguous slot pressure and on-heap admission
+now read this stock through their existing APIs. Fresh Fragment words remain
+visible in the message-buffer extent and outside contiguous admission.
+Root-filtered unread observation still performs the exact
+combined-minus-ordinary reachability query. Current census coverage is limited to direct objects, normalized
+BigInts, two-word Floats, ordinary Ref/PID/Port identities, Fun, FlatMap and
+owned BinaryLease shells. Borrowed literal leases and literal-reachable
+descendants contribute zero. MagicRef, Resource, MatchContext, MapOrigin,
+NativeRecord and HAMT records remain uncharged here; this is not complete OTP
+heap accounting. The preserved census is its test and replacement-publication
+oracle. These stocks do not remove conservative Old tracing or make the
+replacement Minor collector young-only.
 
 The retired coallocation made young growth change Old's physical offset.
 Independent buffers remove that constraint, but current replacement collection

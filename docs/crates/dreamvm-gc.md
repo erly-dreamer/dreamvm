@@ -611,19 +611,24 @@ Limits are logical collection thresholds rather than Rust allocation
 capacities. Qualified semantic occupancy includes direct objects and normalized
 boxed integers, finite floats and ordinary identity shells. Their canonical
 header, payload or identity quantity contributes once per original object.
-Internal PID and Port values contribute zero. A transient directory walk uses
-each qualified record's allocation age;
-reference aliases add no second box. Subgraphs reachable from imported module
-literals (`literal_origins`) are traced and excluded so their direct words and
-cold descriptors do not contribute to process heap sizes or survivor limits.
-The generic heap observation remains a direct-header
-snapshot; the semantic walk runs for selected GC-info requests and at stopped
-collection boundaries. The header observation's young survivor length reads the
-original direct mature-prefix ordinal from that same descriptor, without
-scanning cold records or reconstructing maturity from current young usage. The
-qualified observation additionally counts numeric and identity survivor slots. Growth
-preserves their original ages, fresh appends leave the mature prefix unchanged,
-and successful collection publishes the new prefix.
+Internal PID and Port values contribute zero. A committed O(1) stock serves
+ordinary process-heap observations, GC-info, collection sizing, the old-full
+Minor gate, contiguous slot pressure and on-heap admission. Fitting appends
+update the stock from exact producer extents. Collection publication reuses
+its exact marked totals; literal release and root-sensitive literal grafts
+use the current census. The stock counts direct objects, normalized BigInts,
+Float at two words, ordinary Ref/PID/Port identities, Fun, FlatMap and owned
+BinaryLease shells. Literal-reachable direct and cold descendants and borrowed
+literal leases contribute zero. MagicRef, Resource, MatchContext, MapOrigin,
+NativeRecord and HAMT records remain outside this census, so it is not complete
+OTP heap accounting. Root-range observations still trace ordinary and combined
+reachability and subtract their exact difference; unread mailbox receipts
+cannot replace that query.
+
+The observation's young survivor length comes from the committed stock,
+including the original direct mature prefix and selected cold survivor slots.
+Growth preserves their original ages, fresh appends leave the mature prefix
+unchanged, and successful collection publishes the new stock and prefix.
 
 The scheduler installs a process's current young occupancy, logical BEAM-stack
 words, and limit on context-in, then clears them on context-out. DREAM keeps the
@@ -631,7 +636,7 @@ Y stack in separate Rust storage, but capacity checks still charge its slots,
 one saved continuation word per Allocate frame, and the selected OTP heap/stack
 guard against the same logical block. The stack quantity changes at frame
 boundaries; term allocation reads it in O(1). The heap seeds occupancy from
-physical words.
+the committed census, whose documented family omissions remain.
 A combined request that ends exactly at the limit fits.
 Crossing the limit requests an early yield so collection can run at the slot
 boundary. Ordinary builders do not yet keep that count fresh throughout
@@ -939,9 +944,11 @@ observations do not establish a population threshold, backlog envelope, or a
 post-collection shrink ratio.
 
 Slot entry arms the young allocation cap from the exact heap's young policy
-limit and checked occupied direct-word extent. This narrow projection does not
-open cold records or copy unrelated collection policy. Collection decisions
-retain the complete ordinary observation, including cold allocation pressure.
+limit and committed contiguous occupancy. The term owner maintains this
+selected-family census at publication boundaries, so slot pressure and the
+ordinary heap snapshot use the same stock without a fresh cold-record walk.
+Fragment-placed words stay outside contiguous fit. Collection decisions retain
+the complete ordinary observation, including cold allocation pressure.
 
 Cold record allocation pressure uses checked occupied typed payload-enum
 seats, excluding vacant reserve, slot metadata and direct regions. This is
@@ -1172,13 +1179,15 @@ Name-based language field projection remains a separate operation.
 
 ## Qualified Message observations
 
-Selected GC-info and GC trace snapshots use the existing per-object age and
-placement observation for normalized boxed integers, finite floats and
-ordinary identity shells. The complete incoming copy quantity remains
-distinct from physical direct storage. Fresh Fragment
-words appear only in the message-buffer quantity; actual collection incorporates
-them before publishing the mature prefix. Simple process-info requests retain
-the ordinary header observation unless they select GC-info.
+Ordinary process-heap snapshots, GC-info and GC trace use the committed
+per-object age and placement stock for normalized boxed integers, finite
+floats and ordinary identity shells. Other cold families remain outside its
+current census, and the selected stock is not complete OTP occupancy. Root-
+filtered process-info still replaces those fields with the exact combined-
+minus-ordinary reachability query. The complete incoming copy quantity remains
+distinct from physical direct storage. Fresh Fragment words appear in the
+message-buffer quantity; actual collection incorporates them before
+publishing the mature prefix.
 
 Running and parked completed-GC wordsize subtract the qualified live generations
 from the same frozen start snapshot's contiguous young, message-buffer and old

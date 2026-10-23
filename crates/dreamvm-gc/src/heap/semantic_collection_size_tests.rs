@@ -50,6 +50,43 @@ fn collect(
 }
 
 #[test]
+fn old_full_gate_includes_committed_cold_float_words() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let float = build(
+        &mut heap,
+        &lease,
+        PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.float(3.5)?;
+            builder.select_result(value)
+        })
+        .unwrap(),
+    );
+    let mut root = float;
+    collect(
+        &mut heap,
+        &lease,
+        RegionSetCollectionKind::Full,
+        Some(&mut root),
+    );
+    collect(
+        &mut heap,
+        &lease,
+        RegionSetCollectionKind::Minor,
+        Some(&mut root),
+    );
+
+    let observation = heap.with_term_scope(|scope| scope.gc_info_observation());
+    assert_eq!(observation.old_len, 2);
+    assert_eq!(heap.observation().old_len, 2);
+    assert_eq!(heap.old_len(), 2);
+    heap.policy.old_limit = 1;
+    assert!(heap.old_full());
+    assert!(heap.minor_escalates_to_major());
+}
+
+#[test]
 fn literal_copy_keeps_zero_binary_credit_until_full_collection() {
     let vm = dreamvm_term::VmIdentityDomain::new();
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(vm.clone());
@@ -226,7 +263,8 @@ fn gc_info_uses_original_integer_age_and_placement_quantities() {
     })
     .unwrap();
     let mut root = build(&mut heap, &lease, plan);
-    assert_eq!(heap.observation().young_len, 3);
+    assert_eq!(heap.observation().young_len, 6);
+    assert_eq!(heap.young_len(), 6);
     let snapshot =
         |heap: &mut ProcessHeap| heap.with_term_scope(|scope| scope.gc_info_observation());
     let fresh = snapshot(&mut heap);
@@ -277,7 +315,8 @@ fn gc_info_uses_original_float_age_and_placement_quantities() {
     })
     .unwrap();
     let mut root = build(&mut heap, &lease, plan);
-    assert_eq!(heap.observation().young_len, 3);
+    assert_eq!(heap.observation().young_len, 5);
+    assert_eq!(heap.young_len(), 5);
     let snapshot = |heap: &mut ProcessHeap| {
         let words = heap.with_term_scope(|scope| scope.gc_info_observation());
         (
@@ -413,8 +452,8 @@ fn semantic_full_sizes_boxed_integers_once_per_original_descriptor() {
     let mut root = build(&mut heap, &lease, plan);
     assert_eq!(
         heap.observation().young_len,
-        121,
-        "direct extents stay physical"
+        301,
+        "the tuple and each original three-word bignum use semantic occupancy"
     );
 
     collect(

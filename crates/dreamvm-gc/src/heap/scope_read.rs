@@ -676,10 +676,11 @@ impl ProcessTermScope<'_> {
         self.policy.committed_allocation_words()
     }
 
-    /// Read the current young limit and occupied words for slot admission.
+    /// Read the current young limit and contiguous occupied words for slot admission.
     ///
-    /// This projection checks the original heap's published direct-word extent
-    /// without opening cold records or projecting unrelated collection policy.
+    /// Occupancy comes from the committed semantic stock. Fragment placement
+    /// is excluded from contiguous admission, and the stock follows the term
+    /// owner's current census coverage.
     ///
     /// # Panics
     ///
@@ -687,8 +688,10 @@ impl ProcessTermScope<'_> {
     #[doc(hidden)]
     #[must_use]
     pub fn young_allocation_pressure_base(&self) -> (usize, usize) {
-        let (young_len, _) = self.region.owner().semantic_direct_young_and_old_word_len();
-        (self.policy.young_limit, young_len)
+        (
+            self.policy.young_limit,
+            self.region.heap_word_observation().contiguous_young_words(),
+        )
     }
 
     /// Retain the original receiver's contiguous fit for one on-heap arrival.
@@ -703,7 +706,7 @@ impl ProcessTermScope<'_> {
         stack_words: usize,
     ) -> Option<dreamvm_term::RegionSetIncomingMessageAllocation> {
         on_heap.then(|| {
-            let (occupied, _) = self.region.owner().semantic_direct_young_and_old_word_len();
+            let occupied = self.region.heap_word_observation().contiguous_young_words();
             let free = self.policy.young_limit.saturating_sub(
                 occupied
                     .saturating_add(stack_words)
@@ -725,29 +728,29 @@ impl ProcessTermScope<'_> {
         )
     }
 
-    /// Capture GC-info counters with the original qualified word quantities.
+    /// Capture GC-info counters from the original committed occupancy stock.
     ///
-    /// This reads boxed numeric age and placement from the same source slots
-    /// used by collection admission; it neither builds terms nor changes them.
-    /// Other cold-family semantic quantities remain unqualified.
+    /// This reads the same O(1) stock as [`observation`](Self::observation),
+    /// without building terms or changing the heap. The stock follows the term
+    /// owner's current census coverage; other cold-family semantic quantities
+    /// remain unqualified.
     ///
     /// # Panics
-    /// Panics if the published owner or its integer records are invalid.
+    /// Panics if the published owner geometry is invalid.
     #[doc(hidden)]
     #[must_use]
     pub fn gc_info_observation(&self) -> ProcessHeapObservation {
         self.observation()
-            .with_heap_words(self.collection_heap_words())
     }
 
-    /// Scan qualified semantic words at a stopped collection or checked-build
-    /// interval's original capacity admission.
+    /// Read the committed qualified semantic stock for policy and reporting.
     ///
-    /// The ordinary observation remains a direct-header snapshot. This walk
-    /// borrows original integer slots and their ages without retaining roots.
+    /// This selected-family stock is maintained by the term owner and retains
+    /// no roots or source graph. Root-filtered reporting continues to use the
+    /// exact reachability query.
     ///
     /// # Panics
-    /// Panics if published heap records are invalid.
+    /// Panics if the published owner geometry is invalid.
     #[doc(hidden)]
     #[must_use]
     pub fn collection_heap_words(&self) -> dreamvm_term::RegionSetHeapWordObservation {

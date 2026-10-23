@@ -87,6 +87,82 @@ use crate::{
     VmIdentityDomain, VmIdentityRuntimeOwner,
 };
 
+fn assert_heap_stock_matches_census(owner: &RegionSetOwner) {
+    let census = collection::semantic_heap_observation(owner, None, None, None)
+        .expect("the fixture retains qualified semantic extents")
+        .0;
+    assert_eq!(owner.heap_word_observation(), census);
+}
+
+#[test]
+fn committed_heap_stock_tracks_float_direct_append_and_minor_promotion() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(0, 8, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.float(3.5)?;
+        builder.select_result(value)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let float = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    assert_eq!(owner.heap_word_observation().young_words, 2);
+    assert_heap_stock_matches_census(&owner);
+
+    let appended = owner
+        .try_append_rooted_snapshot_cons(
+            &[float],
+            0,
+            ExecutionWord::small(9).unwrap(),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .expect("the reserved direct tail fits")
+        .exported_root;
+    assert_eq!(owner.heap_word_observation().young_words, 4);
+    assert_heap_stock_matches_census(&owner);
+
+    let full = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([appended]),
+            B5CollectionMode::Full,
+            None,
+        )
+        .ok()
+        .expect("the retained direct and cold graph survives Full");
+    owner = full.owner;
+    let minor = owner
+        .collect_stopped_for(&domain.lease, full.roots, B5CollectionMode::Minor, None)
+        .ok()
+        .expect("the original survivors promote during Minor");
+    owner = minor.owner;
+    let observation = owner.heap_word_observation();
+    assert_eq!((observation.young_words, observation.old_words), (0, 4));
+    assert_heap_stock_matches_census(&owner);
+}
+
 trait AmbiguousIfSend<Marker> {
     fn proof() {}
 }
@@ -7282,6 +7358,7 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
     let mut roots = [built.exported_root, value, value];
     let before = owner.young_word_len();
     let fragment_before = owner.heap_word_observation().young_fragment_words;
+    assert_heap_stock_matches_census(&owner);
     let (_, release) = version
         .erase(OwnedTerm::portable_small(1).unwrap())
         .unwrap()
@@ -7304,6 +7381,7 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         RegionSetFragmentInstallRejection::PreparationPanicked
     );
     assert_eq!(owner.young_word_len(), before + 2);
+    assert_heap_stock_matches_census(&owner);
     owner
         .copy_retired_message_literals(
             &domain.lease,
@@ -7314,6 +7392,7 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         )
         .unwrap();
     assert_eq!(owner.young_word_len(), before + 6);
+    assert_heap_stock_matches_census(&owner);
     assert!(
         owner
             .contains_retired_persistent_literal_references(&domain.lease, &roots, &release)

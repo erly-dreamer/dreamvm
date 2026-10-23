@@ -661,6 +661,7 @@ impl RegionSetOwner {
             Some(totals) => totals,
             None => b5_reachability_totals(&source, &trace.reachability, literals.as_ref(), mode)?,
         };
+        trace.marked_geometry = Some((totals.heap_words, totals.destination_young_words));
         let floor = select_layout(RegionSetCollectionMarkedFacts {
             excluded,
             heap_words_after: totals.heap_words.after_collection(mode)?,
@@ -786,7 +787,18 @@ impl RegionSetOwner {
 
         draft.validate_before_publication(descriptor_for_layout)?;
         faults.check(RelocationFaultPoint::BeforeCandidateValidation)?;
-        let candidate = draft.publish();
+        let candidate_stock = collection.literal_release.is_none().then(|| {
+            trace
+                .marked_geometry
+                .expect("an admitted collection retains its marked occupancy totals")
+                .0
+                .after_collection(mode)
+                .expect("marked occupancy ages fit the admitted owner extents")
+        });
+        let candidate = match candidate_stock {
+            Some(stock) => draft.publish_with_heap_word_stock(stock),
+            None => draft.publish(),
+        };
         let candidate_source = LiveB5Source::open(&candidate)?;
         let candidate_reachability = trace_b5_collection_reachability(
             &candidate_source,
@@ -1094,6 +1106,63 @@ fn direct_object_heap_words(
         }
     }
     Ok(words)
+}
+
+pub(super) fn appended_direct_heap_word_stock(
+    core: &RegionSetCore,
+    space: DirectSpace,
+    start: usize,
+    end: usize,
+) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
+    let source = LiveB5Source::from_core(core)?;
+    let live_end = direct_live_len(&source, space);
+    if start > end || end > live_end {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    }
+    let mut stock = RegionSetHeapWordObservation::default();
+    let mut index = start;
+    while index < end {
+        let object_end = direct_object_end(&source, space, index)?;
+        if object_end > end {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        let age = match space {
+            DirectSpace::Old => HeapObjectAge::Old,
+            DirectSpace::Young if index < source.descriptor.young_survivor_words => {
+                HeapObjectAge::Survivor
+            }
+            DirectSpace::Young => HeapObjectAge::Fresh,
+        };
+        let metadata = source.start_metadata(space, index)?;
+        stock.include_cold(
+            age,
+            metadata.placement,
+            direct_object_heap_words(&source, space, index, object_end)?,
+        )?;
+        index = object_end;
+    }
+    if index != end {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    }
+    Ok(stock)
+}
+
+pub(super) fn appended_cold_heap_word_stock(
+    core: &RegionSetCore,
+    start: usize,
+    end: usize,
+) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
+    if start > end || end > core.cold.len() {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    }
+    let mut stock = RegionSetHeapWordObservation::default();
+    for slot in &core.cold[start..end] {
+        let words = slot.record.ordinary_heap_words()?;
+        if words != 0 {
+            stock.include_cold(slot.age, slot.placement, words)?;
+        }
+    }
+    Ok(stock)
 }
 
 fn b5_reachability_totals(
@@ -2224,7 +2293,7 @@ impl RegionSetOwner {
             });
         }
         let result = (|| {
-            let (mut visible, _) = semantic_heap_observation(self, None, None, None)?;
+            let mut visible = self.heap_word_observation();
             let mut excluded_binary = [0usize; 2];
             let fragment_words = visible.young_fragment_words;
             if let Some((range, off_heap)) = inbox

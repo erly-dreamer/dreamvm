@@ -248,6 +248,7 @@ pub struct ProcessHeapObservation {
     /// Whether new cold record storage exceeds the ordinary young limit.
     pub cold_allocation_pressure: bool,
     pub old_limit: usize,
+    /// Committed young words in the term owner's selected semantic census.
     pub young_len: usize,
     /// Original mature prefix in the same selected units as `young_len`.
     pub young_survivor_len: usize,
@@ -255,7 +256,7 @@ pub struct ProcessHeapObservation {
     pub young_contiguous_len: usize,
     pub old_len: usize,
     /// Complete semantic Message Fragment extent for a qualified process-info
-    /// memory snapshot. The ordinary header snapshot leaves this at zero.
+    /// memory snapshot. The ordinary heap observation leaves this at zero.
     pub fragment_words: usize,
     pub bin_vheap: usize,
     pub bin_vheap_size: usize,
@@ -278,11 +279,11 @@ pub struct ProcessHeapObservation {
 }
 
 impl ProcessHeapObservation {
-    /// Project already-qualified semantic generation and placement quantities.
+    /// Replace the generation and placement quantities with a qualified view.
     ///
-    /// The ordinary header observation remains unchanged. GC-info and trace
-    /// consumers use the original stopped word observation, including boxed
-    /// numeric slots, without introducing another census or retained cache.
+    /// Ordinary observations already use the term owner's committed occupancy
+    /// stock. Root-filtered observations replace those fields with the exact
+    /// reachability delta, without introducing another census or cache.
     #[doc(hidden)]
     #[must_use]
     pub fn with_heap_words(mut self, words: dreamvm_term::RegionSetHeapWordObservation) -> Self {
@@ -657,8 +658,7 @@ impl ProcessHeapPolicy {
     }
 
     fn old_full(&self, region: &RegionSetOwner) -> bool {
-        let (_, old_len) = region.semantic_direct_young_and_old_word_len();
-        self.old_limit != 0 && old_len >= self.old_limit
+        self.old_limit != 0 && region.heap_word_observation().old_words >= self.old_limit
     }
 
     fn minor_escalates_to_major(&self, region: &RegionSetOwner) -> bool {
@@ -668,10 +668,9 @@ impl ProcessHeapPolicy {
     }
 
     fn observation(&self, region: &RegionSetOwner, cold_words: usize) -> ProcessHeapObservation {
-        let (young_contiguous, young_len, old_len, young_survivor_len) =
-            region.semantic_direct_word_lens();
+        let words = region.heap_word_observation();
         let cold_allocation_words = cold_words.saturating_sub(self.cold_collection_baseline_words);
-        let old_full = self.old_limit != 0 && old_len >= self.old_limit;
+        let old_full = self.old_limit != 0 && words.old_words >= self.old_limit;
         let minor_escalates =
             self.minor_gc_count >= self.max_minor_gcs || old_full || self.binary_old_vheap_full();
         ProcessHeapObservation {
@@ -680,10 +679,10 @@ impl ProcessHeapPolicy {
             cold_allocation_words,
             cold_allocation_pressure: cold_allocation_words > self.young_limit,
             old_limit: self.old_limit,
-            young_len,
-            young_survivor_len,
-            young_contiguous_len: young_contiguous,
-            old_len,
+            young_len: words.young_words,
+            young_survivor_len: words.young_survivor_words,
+            young_contiguous_len: words.contiguous_young_words(),
+            old_len: words.old_words,
             fragment_words: 0,
             bin_vheap: self.bin_vheap(),
             bin_vheap_size: self.bin_vheap_size(),
@@ -1181,15 +1180,16 @@ impl ProcessHeap {
         })
     }
 
-    /// Current young-generation occupancy.
+    /// Current young-generation occupancy in the committed semantic census.
     ///
-    /// Occupancy counts physical BEAM words.
+    /// The term owner maintains the census at publication boundaries. Its
+    /// selected cold families follow the same contract as heap observations.
     pub fn young_len(&self) -> usize {
-        self.region_set.young_word_len()
+        self.region_set.heap_word_observation().young_words
     }
 
     /// Current old-generation occupancy; see [`young_len`](Self::young_len).
     pub fn old_len(&self) -> usize {
-        self.region_set.old_word_len()
+        self.region_set.heap_word_observation().old_words
     }
 }

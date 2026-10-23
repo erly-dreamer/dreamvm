@@ -86,6 +86,42 @@ impl ColdRecord {
         }
     }
 
+    pub(super) fn ordinary_heap_words(&self) -> Result<usize, B5RelocationRejection> {
+        Ok(match self {
+            Self::BigInt(record) => normalized_bigint_heap_words(record.limbs.len())
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+            Self::Float(_) => FLOAT_HEAP_WORDS,
+            Self::Ref(record) => usize::try_from(record.identity.beam_heap_words())
+                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+            Self::Port(record) => usize::try_from(record.identity.beam_heap_words())
+                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+            Self::Pid(record) => usize::try_from(record.identity.beam_heap_words())
+                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+            Self::Fun(record) => record
+                .carrier
+                .heap_words(record.children.len())
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+            Self::FlatMap(record) => {
+                if record.pair_count == 0 {
+                    MAP_HEADER_FLATMAP_WORDS
+                } else {
+                    MAP_HEADER_FLATMAP_WORDS
+                        .checked_add(1)
+                        .and_then(|header| header.checked_add(record.pair_count.checked_mul(2)?))
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
+                }
+            }
+            Self::BinaryLease(record) if !record.borrowed_immutable => 3,
+            Self::BinaryLease(_)
+            | Self::MagicRef(_)
+            | Self::Resource(_)
+            | Self::MapOrigin(_)
+            | Self::MatchContext(_)
+            | Self::NativeRecord(_)
+            | Self::Hamt(_) => 0,
+        })
+    }
+
     pub(super) fn big_int(&self) -> &ResidentBigIntDescriptor {
         match self {
             Self::BigInt(record) => record,
@@ -319,6 +355,9 @@ pub(super) struct RegionSetCore {
     // Exact requested extents of payload boxes currently held by cold records.
     // Publication and withdrawal maintain this scalar for frequent observations.
     boxed_record_bytes: usize,
+    // The ordinary heap-word census, maintained at committed publication
+    // boundaries and read by admission/reporting consumers in constant time.
+    pub(super) heap_word_stock: RegionSetHeapWordObservation,
     pub(super) literal_origins: Vec<ResidentLiteralOrigin>,
 }
 
@@ -351,6 +390,7 @@ impl RegionSetCore {
                 old,
                 cold,
                 boxed_record_bytes: 0,
+                heap_word_stock: RegionSetHeapWordObservation::default(),
                 literal_origins: Vec::new(),
             },
             allocator,
@@ -394,6 +434,13 @@ impl RegionSetCore {
 
     pub(super) fn boxed_record_bytes(&self) -> usize {
         self.boxed_record_bytes
+    }
+
+    pub(super) fn add_heap_word_stock(&mut self, delta: RegionSetHeapWordObservation) {
+        self.heap_word_stock = self
+            .heap_word_stock
+            .checked_add(delta)
+            .expect("prepared heap occupancy fits the admitted owner extents");
     }
 
     pub(super) fn append_record(&mut self, slot: ColdSlot) {

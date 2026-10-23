@@ -219,6 +219,7 @@ fn heap_word_observation_excludes_nested_module_literals() {
         .exported_roots[0];
 
     assert_eq!(sender.heap_word_observation().young_words, 0);
+    assert_heap_stock_matches_census(&sender);
 
     let plan = PreparedTermBuildPlan::build(1, |b, roots| {
         let lit = b.existing(roots.get(0).unwrap())?;
@@ -239,6 +240,7 @@ fn heap_word_observation_excludes_nested_module_literals() {
         .exported_root;
 
     assert_eq!(sender.heap_word_observation().young_words, 3);
+    assert_heap_stock_matches_census(&sender);
 }
 
 #[test]
