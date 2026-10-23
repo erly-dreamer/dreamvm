@@ -457,16 +457,61 @@ fn selected_resource_codec_keeps_one_exact_allocation_and_typed_rejection() {
     let (retry_source, retried) = drive::<Resource<Tracked>>(OwnedDecodeSession::new(rejected));
     assert!(retried.as_resource_ref().ptr_eq(&expected));
     drop((retry_source, retried));
-    match OwnedDecodeSession::<Resource<Tracked>>::new(OwnedTerm::portable_small(7).unwrap())
-        .resume(1)
-    {
-        OwnedDecodeProgress::Failed {
-            rejection: OwnedDecodeRejection::Typed(_),
-            work_charged: 1,
-            ..
-        } => {}
-        _ => panic!("a non-resource term must reject in one bounded step"),
-    }
+    let inline = OwnedTerm::portable_small(7).unwrap();
+    let mut nonresource = OwnedDecodeSession::<Resource<Tracked>>::new(inline);
+    let mut work = 0;
+    let mut slices = 0;
+    let rejected = loop {
+        slices += 1;
+        assert!(slices <= 32, "non-resource mismatch must stay bounded");
+        match nonresource.resume(1) {
+            OwnedDecodeProgress::Pending {
+                session,
+                work_charged,
+            } => {
+                assert!(work_charged <= 1);
+                work += work_charged;
+                nonresource = session;
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                work_charged,
+            } => {
+                assert!(work_charged <= 1);
+                work += work_charged;
+                nonresource = session
+                    .reserve_cursor_capacity(required)
+                    .unwrap_or_else(|failure| failure.session);
+            }
+            OwnedDecodeProgress::Failed {
+                source,
+                rejection: OwnedDecodeRejection::Typed(error),
+                work_charged,
+            } => {
+                assert!(work_charged <= 1);
+                work += work_charged;
+                assert_eq!(
+                    error,
+                    ConvError::wrong_type(std::any::type_name::<Tracked>(), "other")
+                );
+                assert_eq!(source.as_portable_small(), Some(7));
+                break source;
+            }
+            OwnedDecodeProgress::NeedCapacity { .. } => {
+                panic!("resource mismatch does not allocate decoder output")
+            }
+            OwnedDecodeProgress::Ready { .. } => {
+                panic!("a non-resource term must reject")
+            }
+            OwnedDecodeProgress::Failed { rejection, .. } => {
+                panic!("non-resource mismatch must be typed, got {rejection:?}")
+            }
+        }
+    };
+    assert!(work > 0 && work <= 32);
+    let (_retry_source, recovered) = drive::<i64>(OwnedDecodeSession::new(rejected));
+    assert_eq!(recovered, 7);
 
     drop(projected);
     drop(expected);

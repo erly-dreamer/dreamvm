@@ -391,10 +391,10 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
         .eval_selected_sources_blocking(
             "erlang",
             "element",
-            vec![EncodeSource::from_owned(vec![
-                small(1),
-                echoed.small_compound_sibling.clone(),
-            ])],
+            vec![
+                EncodeSource::from_owned(small(1)),
+                EncodeSource::from_owned(echoed.small_compound_sibling.clone()),
+            ],
             TIMEOUT,
         )
         .expect("read the atom inside the retained one-field tuple");

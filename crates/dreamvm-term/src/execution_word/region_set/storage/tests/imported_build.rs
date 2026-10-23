@@ -5955,7 +5955,7 @@ fn persistent_store_sources_reject_before_nonmoving_or_fused_copy_planning() {
         .unwrap_err();
     assert_eq!(
         nonmoving.rejection,
-        RegionSetFragmentInstallRejection::InvalidSource
+        RegionSetFragmentInstallRejection::SourceVmMismatch
     );
     assert!(!nonmoving.retirement_incident);
     assert_eq!(owned.as_ref().unwrap().as_ptr(), original_batch);
@@ -5981,7 +5981,7 @@ fn persistent_store_sources_reject_before_nonmoving_or_fused_copy_planning() {
         .unwrap_err();
     assert_eq!(
         fused.rejection,
-        RegionSetFragmentInstallRejection::InvalidSource
+        RegionSetFragmentInstallRejection::SourceVmMismatch
     );
     assert!(!fused.retirement_incident);
     assert_eq!(owner_projection_state(&destination), before);
