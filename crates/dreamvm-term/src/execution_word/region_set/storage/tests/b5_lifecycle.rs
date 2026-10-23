@@ -163,10 +163,9 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
     let after_first_minor = LiveB5Source::open(&owner).unwrap();
     assert_eq!(after_first_minor.core.cold.as_ptr().addr(), cold_backing);
     assert_eq!(after_first_minor.descriptor.old_len, 0);
-    assert_eq!(after_first_minor.descriptor.old_capacity, 2);
+    assert_eq!(after_first_minor.descriptor.old_capacity, 0);
     assert_eq!(after_first_minor.descriptor.young_len, 2);
-    assert_eq!(after_first_minor.core.old.words.len(), 2);
-    let old_backing = after_first_minor.core.old.words.as_ptr().addr();
+    assert!(after_first_minor.core.old.words.is_empty());
     assert_eq!(after_first_minor.descriptor.cold_len, 2);
     assert_eq!(after_first_minor.core.cold_occupied, 1);
     assert!(after_first_minor.core.young_cold_slots.is_empty());
@@ -193,9 +192,9 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
     owner = second_minor.owner;
     let after_minor = LiveB5Source::open(&owner).unwrap();
     assert_eq!(after_minor.core.cold.as_ptr().addr(), cold_backing);
-    assert_eq!(after_minor.core.old.words.as_ptr().addr(), old_backing);
     assert_eq!(after_minor.descriptor.old_len, 2);
     assert_eq!(after_minor.descriptor.old_capacity, 2);
+    assert_eq!(after_minor.core.old.words.len(), 2);
     assert_eq!(after_minor.descriptor.cold_len, 2);
     assert_eq!(after_minor.core.cold_occupied, 1);
     assert!(after_minor.core.young_cold_slots.is_empty());
@@ -261,6 +260,46 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
             | Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
     ));
     owner.close();
+}
+
+#[test]
+fn b5_minor_keeps_an_existing_old_reservation_when_all_young_words_die() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+            old: direct_input_with_capacity(0, 4, DirectStartShape::Cons),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let before = LiveB5Source::open(&owner).unwrap();
+    let core = core::ptr::from_ref(&*before.core).addr();
+    let old_backing = before.core.old.words.as_ptr().addr();
+    assert_eq!(before.descriptor.old_capacity, 4);
+    drop(before);
+
+    let collected = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([nil_word()]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("Minor keeps the source Old reservation despite a dead Young set");
+    assert_eq!(collected.report.replacement.old_capacity, 4);
+    let after = LiveB5Source::open(&collected.owner).unwrap();
+    assert_eq!(core::ptr::from_ref(&*after.core).addr(), core);
+    assert_eq!(after.core.old.words.as_ptr().addr(), old_backing);
+    assert_eq!(after.descriptor.young_len, 0);
+    assert_eq!(after.descriptor.old_len, 0);
+    assert_eq!(after.descriptor.old_capacity, 4);
+    drop(after);
+    collected.owner.close();
 }
 
 #[test]
@@ -337,9 +376,13 @@ fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
         .ok()
         .expect("a minor retains old cold storage without a caller root");
     assert_eq!(
-        unrooted.report.replacement.cold_len, 1,
-        "the old integer remains while the unrooted newer import is collected"
+        unrooted.report.replacement.cold_len, 2,
+        "Minor keeps the old integer's ordinal and vacates the newer import"
     );
+    let source = LiveB5Source::open(&unrooted.owner).unwrap();
+    assert_eq!(source.core.cold_occupied, 1);
+    assert!(source.core.cold[1].record.is_vacant());
+    drop(source);
     let reference = unrooted
         .owner
         .descriptor_reference(NonZeroU32::MIN)
@@ -367,7 +410,11 @@ fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
         .collect_stopped_for(&domain.lease, Box::new([]), B5CollectionMode::Minor, None)
         .ok()
         .expect("a minor can reclaim an unrooted full-collection survivor");
-    assert!(after_full.owner.is_empty().unwrap());
+    let source = LiveB5Source::open(&after_full.owner).unwrap();
+    assert_eq!(source.descriptor.cold_len, 1);
+    assert_eq!(source.core.cold_occupied, 0);
+    assert!(source.core.cold[0].record.is_vacant());
+    drop(source);
     after_full.owner.close();
 }
 
@@ -1222,7 +1269,7 @@ fn b5_owner_moves_across_threads_with_all_admitted_storage() {
         assert_eq!(retirement_incident, None);
         assert_eq!(
             report.reachable_descriptors,
-            DescriptorRecordKind::ALL.len() - 1
+            DescriptorRecordKind::ALL[1..].len() - 1
         );
         let collected = owner_projection_state(&owner);
         assert_ne!(collected.base_address, relocated.base_address);
@@ -2200,7 +2247,7 @@ fn b5_collection_walks_every_direct_and_rooted_descriptor_family() {
     let (owner, roots) = all_admitted_relocation_fixture(&domain);
     let source = LiveB5Source::open(&owner).unwrap();
     let expected_kinds = source.record_kinds().collect::<Vec<_>>();
-    assert_eq!(expected_kinds.as_slice(), DescriptorRecordKind::ALL);
+    assert_eq!(expected_kinds.as_slice(), DescriptorRecordKind::ALL[1..]);
     let mut roots = roots.into_vec();
     roots.push(external_word(10));
 
@@ -2590,7 +2637,7 @@ fn b5_collection_modes_transition_binary_leases_and_exact_hibernate_storage() {
 }
 
 #[test]
-fn b5_collection_modes_replace_fully_dead_sources_with_header_only_owner() {
+fn b5_collection_modes_preserve_minor_slots_and_replace_dead_full_sources() {
     let domain = Domain::new();
     for mode in [
         B5CollectionMode::Minor,
@@ -2617,15 +2664,26 @@ fn b5_collection_modes_replace_fully_dead_sources_with_header_only_owner() {
                 None,
             )
             .ok()
-            .expect("a fully dead source publishes a fresh header-only owner");
-        assert!(success.owner.is_empty().unwrap());
+            .expect("each collection mode publishes its selected storage policy");
         assert_eq!(
             success.roots.as_ref(),
             [nil_word(), ExecutionWord::small(7).unwrap()]
         );
         assert_eq!(success.report.previous.young_len, 2);
         assert_eq!(success.report.previous.cold_len, 8);
-        assert_eq!(success.report.replacement, CanonicalDescriptor::default());
+        if mode == B5CollectionMode::Minor {
+            let source = LiveB5Source::open(&success.owner).unwrap();
+            assert_eq!(source.descriptor.young_len, 0);
+            assert_eq!(source.descriptor.old_len, 0);
+            assert_eq!(source.descriptor.old_capacity, 0);
+            assert_eq!(source.descriptor.cold_len, 8);
+            assert_eq!(source.core.cold_occupied, 0);
+            assert!(source.core.cold.iter().all(|slot| slot.record.is_vacant()));
+            assert_eq!(success.report.replacement.cold_len, 8);
+        } else {
+            assert!(success.owner.is_empty().unwrap());
+            assert_eq!(success.report.replacement, CanonicalDescriptor::default());
+        }
         assert_eq!(success.retirement_incident, None);
         let lifecycle = test_lifecycle();
         assert_eq!(lifecycle.allocation_attempts, 1);
@@ -4950,7 +5008,7 @@ fn b5_growth_rejects_shrink_noop_and_capacity_overflow_without_mutating_source()
         (
             B5Growth {
                 young_capacity: 6,
-                old_capacity: 4,
+                old_capacity: 6,
                 cold_capacity: 3,
             },
             "noop",
@@ -4958,7 +5016,7 @@ fn b5_growth_rejects_shrink_noop_and_capacity_overflow_without_mutating_source()
         (
             B5Growth {
                 young_capacity: usize::MAX,
-                old_capacity: 4,
+                old_capacity: 6,
                 cold_capacity: 3,
             },
             "overflow",
@@ -4987,7 +5045,7 @@ fn b5_growth_rejects_shrink_noop_and_capacity_overflow_without_mutating_source()
                 "old shrink",
                 B5RelocationRejection::CapacityShrink {
                     section: RelocationSection::Old,
-                    current: 4,
+                    current: 6,
                     requested: 3,
                 },
             )

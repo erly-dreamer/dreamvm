@@ -105,6 +105,8 @@ pub(super) fn physical_requested_bytes(owner: &RegionSetOwner) -> usize {
         + core.old.words.capacity() * size_of::<ObjectStorageWord>()
         + core.old.starts.capacity()
         + core.cold.capacity() * size_of::<physical::ColdSlot>()
+        + core.young_cold_slots.capacity() * size_of::<u32>()
+        + core.free_cold_slots.capacity() * size_of::<u32>()
         + core.literal_origins.capacity() * size_of::<ResidentLiteralOrigin>()
         + physical_boxed_requested_bytes(owner)
 }
@@ -153,6 +155,7 @@ fn fresh_requested_bytes(plan: &B5LayoutPlan) -> usize {
         + descriptor.young_capacity.div_ceil(STARTS_PER_BYTE)
         + descriptor.old_capacity.div_ceil(STARTS_PER_BYTE)
         + descriptor.cold_capacity * size_of::<physical::ColdSlot>()
+        + 2 * descriptor.cold_capacity * size_of::<u32>()
         + plan
             .records
             .iter()
@@ -271,7 +274,7 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     assert_eq!(reserved.occupied_cold_record_words(), 0);
     assert_eq!(
         reserved.requested_bytes().unwrap(),
-        size_of::<RegionSetCore>() + 7 * size_of::<physical::ColdSlot>()
+        size_of::<RegionSetCore>() + 7 * (size_of::<physical::ColdSlot>() + 2 * size_of::<u32>())
     );
     reserved.close();
 
@@ -552,7 +555,7 @@ fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
             .iter()
             .map(|record| record.kind)
             .collect::<Vec<_>>(),
-        DescriptorRecordKind::ALL
+        DescriptorRecordKind::ALL[1..]
     );
     let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
     let source = LiveB5Source::open(&owner).unwrap();
@@ -2861,20 +2864,22 @@ fn collection_lease_receipts_reuse_source_totals_with_exact_generation_charges()
         // The armed fault survived candidate validation, proving that it used
         // the successful source receipt. Consume it before the next case.
         assert!(store.external_lease_census().is_err());
+        let committed = owner.commit_prepared_collection(prepared);
         for slot in 1..=2 {
-            let reference = prepared
-                .candidate
+            let reference = committed
+                .owner
                 .descriptor_reference(NonZeroU32::new(slot).unwrap())
                 .unwrap();
             assert!(Arc::ptr_eq(
-                &prepared
-                    .candidate
+                &committed
+                    .owner
                     .project_hamt_descriptor(reference)
                     .unwrap()
                     .store,
                 &store,
             ));
         }
+        committed.owner.close();
     }
 }
 

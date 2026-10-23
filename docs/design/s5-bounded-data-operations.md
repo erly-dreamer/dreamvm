@@ -11,10 +11,10 @@ the [S2](s2-slot-scoped-storage-access.md) storage contract
 ([ADR 0062](../decisions/0062-native-stack-links-and-helpers.md)).
 
 The draft's starting point is historical. Synchronous relations, fenced ETF
-encoding, safe independent RegionSet buffers and selected iterator improvements
-are integrated; they are not new implementation stages. Literal areas,
-complete semantic-stock family coverage and preserving Minor remain
-unfinished. The raw
+encoding, safe independent RegionSet buffers, the physical Old-preserving
+Minor path and selected iterator improvements are integrated; they are not
+new implementation stages. Literal areas, complete semantic-stock family
+coverage and a later young-only Minor remain unfinished. The raw
 coallocated kernel is retired. Read the current [Term scope](../crates/dreamvm-term.md)
 and [recovery plan](../plans/otp-performance-gap-closure.md) before using dated
 profiles or physical sketches below. Proposed formats still need reconciliation
@@ -910,14 +910,30 @@ Under S4 a BIF with a refusable inline prefix is helper-callable (S4 2.4), so
 `length/1` and `++` on short inputs stop exiting native code as soon as both
 land.
 
-### 3.4 Part D: preserving minor collection
+### 3.4 Part D: physical Old-preserving Minor
 
 #### 3.4.1 Physical layout
 
 The physical-owner conversion is integrated: independent safe storage under
-one `RegionSetOwner` replaces the former coallocation. The replacement
-collector remains selected, so this does not establish preserving Minor or
-complete literal areas. ADR 0058 grants no new unsafe permission.
+one `RegionSetOwner` replaces the former coallocation. The ordinary Minor path
+now preserves its source core and existing Old direct buffer and cold records.
+ADR 0058 grants no new unsafe permission.
+
+Preparation rewrites the complete root inventory, builds the Young survivor
+buffer, and stages Old direct and cold-field patches, slot metadata, dead-slot
+generations and index capacity before commit. Commit retains the original core,
+Old direct backing when present, and stable cold ordinals. If the Old direct
+buffer has zero capacity while Old cold owners exist, preparation reserves the
+first direct Old buffer and installs it in that same core. Dead Young cold
+records become vacant slots. `cold_len` remains the directory extent; occupied
+records, Young enumeration and the LIFO free-slot index remain separate.
+
+When Old direct capacity is nonzero, the physical reservation invariant is
+`old_len + young_len <= old_capacity`. Both lengths are physical extents, so
+Fragment and literal-excluded direct words count. A fitting Young tail keeps
+Old storage. A miss uses the existing complete-root stopped growth and grows
+the Old reserve geometrically to cover the required extent. This reserve is
+independent of semantic Minor/Major policy and heap debits.
 
 The owner now keeps an O(1) committed stock for the existing ordinary
 heap-word census. Collection publication reuses its exact marked totals;
@@ -939,6 +955,12 @@ heap accounting. The preserved census is its test and replacement-publication
 oracle. These stocks do not remove conservative Old tracing or make the
 replacement Minor collector young-only.
 
+The physical Minor cut remains conservative: every occupied Old direct object
+and cold record is still an implicit root whose children are traced. It retains
+unreachable Old garbage and therefore removes Old relocation from the commit,
+not the O(old) traversal or Old semantic and binary-lease charges. Full and
+Hibernate retain their replacement collection paths.
+
 The unread literal producer also exposes a concrete old-to-young edge: a
 Fragment Hamt can qualify an older resident MapOrigin and graft its retired
 literal child to a zero-free Message copy that remains Fragment. A focused
@@ -955,8 +977,9 @@ survivors. The S5 unread-suffix rule is therefore still a collection target,
 not a property delivered by the O(1) stock or the current root-range query.
 
 The retired coallocation made young growth change Old's physical offset.
-Independent buffers remove that constraint, but current replacement collection
-still copies Old and enumerates its occupied objects. The remaining cut is
+Independent buffers remove that constraint, and the physical Minor commit now
+keeps existing Old storage and cold ordinals. The collector still enumerates
+occupied Old objects and records as implicit roots. The remaining cut is
 correct young-only collection, complete accounting and stable metadata growth,
 not another raw-owner replacement.
 
@@ -976,11 +999,11 @@ The selected current core has:
 - the ordinary stopped-root contract.
 
 The existing weak `literal_origins` move unchanged into the core while their
-current producers and readers remain active. The physical conversion retains
-current Minor, Full and Hibernate replacement, generation and placement facts,
-semantic graphs, HAMT Store/overlay ownership and logical work receipts. It
-adds no future young index, promotion chunk or preserving-Minor metadata.
-The young cold-slot index of 3.4.3 belongs to preserving Minor itself.
+current producers and readers remain active. Physical Old-preserving Minor
+retains those origins, semantic graphs, HAMT Store/overlay ownership and
+logical work receipts while keeping stable cold ordinals and separately
+enumerating Young slots. Full and Hibernate retain replacement collection.
+There are no promotion chunks or new per-node custody records.
 
 Young replacement never resizes the existing old buffers. Cold words name a
 slot and checked field offset, not a record address. Ordinary cold admission
@@ -990,8 +1013,8 @@ pages, a box per record, another owner and a range registry are unnecessary.
 Record packing remains private; an unmeasured density or speed improvement is
 not claimed.
 
-The complete literal-area cut in Part E precedes preserving Minor, rather
-than the physical conversion that retains replacement collection. Current
+The complete literal-area cut in Part E precedes a later young-only Minor, not
+the physical preservation path. Current
 module and persistent-value origins exclude arbitrary copied bodies from
 semantic occupancy, while those bodies still occupy process direct words.
 They admit no finite physical-old reservation derived from OTP's old block.
@@ -1049,31 +1072,26 @@ must preserve or revise it before admission. Literal release creates its
 charged old block through the same rule. A real allocation refusal remains
 an allocation refusal; physical shortage cannot masquerade as OTP escalation.
 
-#### 3.4.2 The minor commit
+#### 3.4.2 The physical Minor commit
 
-A minor collection prepares a new young buffer and preserves the existing old
-buffer and cold arena. Every fallible step precedes mutation:
+The selected physical path preserves the source core, its Old direct buffer
+when allocated, and stable cold ordinals. It still traces all occupied Old
+direct objects and cold records as implicit roots. Preparation rewrites the
+complete root inventory, builds the Young survivors and promotion tails, and
+stages changed Old fields, cold fields, metadata, vacant generations and index
+capacity. When Old direct capacity is zero, the first direct Old buffer is
+prepared only if a Young direct object is actually promoted. Every fallible
+step precedes mutation.
 
-```text
-prepare (fallible, no mutation):
-    admit Minor using complete semantic mature extent and old geometry (3.4.6)
-    if OTP creates old storage, allocate its words and starts using 3.4.1
-    allocate the model's new young storage plus exact unread-fragment extent
-    admit the complete writable root inventory and next publication epoch
-    reserve young-only forwarding, scan, cold-update and retirement storage
-    trace ordinary roots, then exclusive off-heap unread roots
-    validate every young field and prepare rewritten roots and cold children
-    assign promoted objects to the old tail and fresh objects to new young
-    prepare custody for each actual Old HAMT output not already retained
-    place exclusive unread objects after the new young high-water mark
-commit (infallible):
-    initialize only the prepared old tail and its start bytes
-    install prepared young cold-child rewrites
-    extract dead young payloads into the admitted retirement cohort
-    publish young storage, roots, extents, geometry and slot/node ages once,
-        with the prior custody chain and its prepared new chunk
-    retire replaced young storage and dead payloads through normal retirement
-```
+Commit appends the prepared promotions to Old, installs the prepared Young
+buffer, applies the staged Old and cold patches, and publishes cold age and
+Young/free-slot indexes. Dead Young cold records become generation-qualified
+vacancies; Old records do not move or become vacant during Minor. The original
+Old garbage and its semantic and binary-lease charges remain until a permitted
+Full or Hibernate collection. This physical cut removes Old replacement from
+the Minor commit but does not remove Old tracing or establish young-only
+collection. Complete-root replacement remains the boundary for ordinary tail
+growth when Old's physical reservation is insufficient.
 
 - **Provenance.** Direct decoding yields an address candidate. Compare it to
   the independently owned young and old ranges; derive the accessed value
@@ -1563,8 +1581,8 @@ retirement. Existing refusal/root/resource lifecycle coverage plus an unwind
 case must prove owner restoration or terminal state and contained single
 retirement. This is the current ownership boundary, not a precursor Box for
 the later physical layout. Any remaining transaction refactor consumes the current safe boxed core
-through this same boundary. The sole node-retention chain belongs to the later preserving-Minor
-consumer, after its complete semantic and mixed-map ownership prerequisites.
+through this same boundary. The node-retention chain still needs its complete
+semantic and mixed-map ownership prerequisites.
 
 The integrated physical cut covered constructors, append/build/import writers,
 lexical readers, segments, stopped relocation, root holders, collectors,
@@ -1579,15 +1597,15 @@ and raw record machinery. Those are completed changes, not prerequisites to
 implement again. Current safe storage and the remaining collector boundary
 are described in the [Term scope](../crates/dreamvm-term.md).
 
-Preserving Minor subsequently deletes Minor-mode old-root enumeration (`collection.rs:452-466`), the minor
-branch of `extend_implicit_old_cold_reachability` (`:865-925`), the `Minor` arms of
-`B5CollectionPlan::prepare` and `replacement_descriptor`
-(`:1135-1149`, `:1300-1316`), `size_limits_after_minor`
-(`sizing.rs:478-494`), the parallel `max_heap_limits` and `MaxHeapSizeLimits`
-sizing, and `old_full`. The coallocation-derived projection/deallocation kernel is already retired.
-No inactive physical peer or unsafe writer is selected. Validate the collector
-cut with property, fault, allocator, density and pinned-OTP checks against the
-actual safe owner; retired tagged-word provenance proof is not current authority.
+A later young-only collector cut, after closing its remaining Old-to-Young
+writers, can delete Minor-mode Old-root enumeration, the Minor branch of
+`extend_implicit_old_cold_reachability`, the Old-root arms in
+`B5CollectionPlan`, and redundant old-space sizing. The current physical Minor
+keeps conservative Old tracing and retained Old garbage. The coallocation-
+derived projection/deallocation kernel is already retired. No inactive
+physical peer or unsafe writer is selected. Validate the physical owner with
+property, fault, allocator, density and pinned-OTP checks; retired tagged-word
+provenance proof is not current authority.
 
 ### 3.5 Part E: literal areas
 
@@ -1908,7 +1926,7 @@ this cut: supported area families use source slots, and any deliberately
 copied family has ordinary charged storage and no origin exemption. The current
 eligibility whitelist and `literal_area_words` census do not themselves prove
 this complete cut. Alias, release and accounting tests must cover every family
-before weak origins are deleted and preserving Minor can follow.
+before weak origins are deleted and a later young-only Minor can follow.
 
 The producer edits `dreamvm-persistent-term`, which the boot track owns, so it
 lands after that track's bounded detach and is coordinated with it (section 9).
@@ -2030,9 +2048,9 @@ section S5:
   only scalar state and `YieldingRootId`s is narrowed to unfenced
   continuations.
 - **ADR 0049, amended.** The safe independent-buffer owner is integrated;
-  Part D no longer needs to replace the retired raw coallocation. Replacement
-  collection and weak literal origins remain.
-  Part E deletes those origins before preserving Minor. Complete
+  Part D no longer needs to replace the retired raw coallocation. Full and
+  Hibernate replacement collection and weak literal origins remain.
+  Part E deletes those origins before a later young-only Minor. Complete
   constructor, reader, writer, collector and retirement cutover replaces the
   selected physical authority without a selector or new unsafe grant. Full and
   Hibernate retain their complete-root replacement and rollback contract.
@@ -2040,8 +2058,10 @@ section S5:
   for general mailbox attachment and public values. Fresh density and
   lifecycle proof qualify the actual replacement.
 - **ADR 0058, clarified.** Independent buffers remove the former coallocation
-  constraint. Preserving Minor still requires its complete young-only traversal,
-  accounting, capacity and retirement cut. No unsafe permission is extended.
+  constraint. Physical Old-preserving Minor is an intermediate cut with
+  conservative Old tracing; a later young-only Minor still needs its complete
+  traversal, edge, accounting, capacity and retirement rules. No unsafe
+  permission is extended.
 - **ADR 0060, related.** The kernel is a segment client and adds no segment
   API beyond the collector's existing accessors.
 - **ADR 0061, amended.** A fenced receiver uses detached arrival ownership
@@ -2324,11 +2344,12 @@ semantic geometry and preserving-Minor consumers below.
 **S5c: literal areas** (after S3 commit 7, S4 commit 6)
 
 The older diagram orders preserving collection before literals. This series
-requires the complete literal producer, carrier, persistent-value and release
-cut before preserving Minor: zero-semantic copied literal bodies cannot fit
-a physical-old bound derived from OTP heap geometry. The current replacement
-collector already traces and compacts cold slots; the current release consumer uses a completed
-Major followed by replacement relocation. Neither requires preserving Minor.
+The complete literal producer, carrier, persistent-value and release cut
+remains part of a later young-only collector: it removes literal-origin
+traversal and closes one set of Old-to-Young edges. The physical
+Old-preserving Minor path already counts literal-excluded direct words in its
+Old reserve, independently of semantic heap charges. The current release
+consumer still uses a completed Major followed by replacement relocation.
 
 12. **feat(runtime)!: name module literals through literal-area slots.**
     `LiteralArea`, `ResidentLiteralArea`, projection, the operand cache,
@@ -2466,8 +2487,9 @@ counter-law test on a real `.beam` fixture and an OTP differential.
    HAMT stores in one `Arc`. Add the source-qualified slot cohort and complete
    block admission/placement rule (3.5.1 to 3.5.3). Retain weak origin metadata
    only for producers not yet converted; delete it after the complete
-   persistent-value and release cut, before preserving Minor. Measure actual owner and slot sizes and retain the
-   `erts_debug:same/2` identity differential (L2). Owners: `dreamvm-term` storage and
+   persistent-value and release cut, before a later young-only Minor. Measure
+   actual owner and slot sizes and retain the `erts_debug:same/2` identity
+   differential (L2). Owners: `dreamvm-term` storage and
    `module_literal.rs`; the loader's activation call site.
 2. **External literal words.** A literal operand becomes an external word
    (source slot plus original offset) instead of

@@ -185,6 +185,15 @@ all-dead ordinary replacement retains only its selected floor. Hibernate
 keeps its intentional exact-live shrink. This geometry does not request
 another collection or change semantic limits, max-heap verdicts or GC charges.
 
+The term owner now preserves its existing Old direct allocation and cold slot
+directory during Minor. A zero-capacity Old direct buffer may still accompany
+Old cold owners; if promotion needs direct reserve, preparation allocates it
+before the same core commits. The physical reserve tracks `old_len + young_len`
+when an Old buffer has capacity, independently of the semantic size policy.
+Minor still traces occupied Old objects as implicit roots, retaining Old
+garbage until Full or Hibernate. This removes Old storage relocation from the
+Minor commit, but does not establish young-only tracing.
+
 ## Process heap contract
 
 [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)

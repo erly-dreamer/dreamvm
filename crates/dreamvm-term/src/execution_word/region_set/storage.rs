@@ -12666,6 +12666,7 @@ impl RegionSetOwner {
             #[cfg(test)]
             faults.check(BuildFaultPoint::AfterDescriptorSlot(index + 1))?;
         }
+        draft.core_mut().rebuild_young_cold_slots();
         #[cfg(test)]
         {
             faults.check(BuildFaultPoint::BeforePublication)?;

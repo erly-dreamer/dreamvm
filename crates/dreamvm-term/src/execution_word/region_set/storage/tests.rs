@@ -4230,6 +4230,7 @@ fn binary_graph_fixture_with_cold_capacity(
         ),
     );
     old.capacity += 2;
+    old.capacity += young.words.len();
 
     let input = FreshB5Input {
         young,

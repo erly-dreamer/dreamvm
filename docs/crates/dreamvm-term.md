@@ -21,9 +21,12 @@ RegionSet uses safe initialized young and old word/start buffers and typed
 cold records. One optional allocator-aware core retains publication geometry,
 weak literal origins and cold storage. Cold records retain stale-reference
 generation separately from Fresh, Survivor or Old allocation age; their kind
-comes from the typed variant. Allocation origins follow buffers through
-replacement and transfer. Raw and coallocated representations grant no current
-unsafe permission.
+comes from the typed variant. The cold directory keeps stable ordinals across
+Minor collection; its `cold_len` is the directory extent, while occupied count,
+Young enumeration and the LIFO vacant-slot index are maintained separately.
+Vacancies retain their generation so reused coordinates reject stale words.
+Allocation origins follow buffers through replacement and transfer. Raw and
+coallocated representations grant no current unsafe permission.
 
 Projection validates the exact live owner, publication, domain and selected
 coordinate. Direct values require a valid range, exact start and object shape;
@@ -401,11 +404,24 @@ scopes do not certify complete VM memory-query coverage.
 
 ## Collection and remaining boundaries
 
-Minor treats every occupied Old direct object and cold record as an implicit
-root and traces their children. This retains unreachable Old garbage and its
-semantic occupancy and binary-lease charges until a permitted Full or
-Hibernate collection reclaims it. Minor promotes prior young survivors while
-marking fresh retained allocations as young survivors.
+Minor collection preserves the source core and its existing Old direct and
+cold storage. It prepares root rewrites, Young survivors, Old-field patches,
+cold-field patches and slot updates before committing. When the Old direct
+buffer has zero capacity but Old cold records exist, a needed first direct Old
+reserve is prepared and installed in that same core. With nonzero Old capacity,
+the physical direct extent satisfies `old_len + young_len <= old_capacity`;
+this includes literal-excluded and Fragment words. Stopped growth keeps the
+reserve when it fits and grows it geometrically at the existing replacement
+boundary when it does not. This storage reservation does not change semantic
+Minor/Major selection or heap debits.
+
+Minor still treats every occupied Old direct object and cold record as an
+implicit root and traces their children. Unreachable Old garbage and its
+semantic occupancy and binary-lease charges remain until a permitted Full or
+Hibernate collection reclaims them, so this is not young-only collection.
+Minor promotes prior young survivors while marking fresh retained allocations
+as young survivors. Dead Young cold slots become generation-qualified holes;
+Minor neither compacts the cold directory nor moves Old cold records.
 Full and Hibernate reset retained ages to young survivor. Age changes publish
 only with the successful replacement. Full preserves admitted young/cold
 capacity and unused record reserve while releasing old-space capacity;
@@ -429,8 +445,9 @@ before returning a boolean to ETS.
 
 Physical scaling work and unused preparation machinery belong to
 [term preparation and ownership](../plans/term-preparation-and-ownership.md).
-Preserving Minor, complete OTP geometry and whole-runtime performance recovery
-remain independent of safe ownership. The
+The physical Old-preserving Minor path is integrated, while young-only Minor,
+complete OTP geometry and whole-runtime performance recovery remain open.
+The
 [safe-owner comparison](../perf/runs/safe-region-owner-2026-10-21.md) records
 physical costs and qualification; it does not establish recovery of the
 original benchmark workloads.
