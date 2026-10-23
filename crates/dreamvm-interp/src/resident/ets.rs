@@ -1452,7 +1452,7 @@ pub(crate) fn parse_resident_ets_page_header(
                             .map_err(|_| ())
                     })
                     .map_err(|_| ())??;
-                let Some((program, reference, payload)) = program else {
+                let Some((program, reference, payload)) = program.flatten() else {
                     return Ok(None);
                 };
                 Ok(Some(ResidentEtsPageHeader {
@@ -1672,25 +1672,31 @@ pub(crate) fn parse_resident_ets_create_options(
                                             });
                                         }
                                         let nested = field
-                                            .with_tuple(|pair| {
-                                                if pair.arity() != 2 {
-                                                    return Ok(None);
-                                                }
-                                                let tag = pair
-                                                    .with_element(0, |part| part.as_atom())
-                                                    .map_err(|_| ())?
-                                                    .map_err(|_| ())?
-                                                    .ok_or(())?;
-                                                if tag.as_str()
-                                                    != "debug_hash_fixed_number_of_locks"
-                                                {
-                                                    return Ok(None);
-                                                }
-                                                let requested = pair
-                                                    .with_element(1, |part| part.as_small())
-                                                    .map_err(|_| ())?
-                                                    .filter(|count| (1..=32_768).contains(count));
-                                                Ok(requested.map(|count| {
+                                            .with_tuple(
+                                                |pair| -> Result<
+                                                    Option<dreamvm_ets::WriteConcurrency>,
+                                                    (),
+                                                > {
+                                                    if pair.arity() != 2 {
+                                                        return Ok(None);
+                                                    }
+                                                    let tag = pair
+                                                        .with_element(0, |part| part.as_atom())
+                                                        .map_err(|_| ())?
+                                                        .map_err(|_| ())?
+                                                        .ok_or(())?;
+                                                    if tag.as_str()
+                                                        != "debug_hash_fixed_number_of_locks"
+                                                    {
+                                                        return Ok(None);
+                                                    }
+                                                    let requested = pair
+                                                        .with_element(1, |part| part.as_small())
+                                                        .map_err(|_| ())?
+                                                        .filter(|count| {
+                                                            (1..=32_768).contains(count)
+                                                        });
+                                                    Ok(requested.map(|count| {
                                                     let requested = count as u32;
                                                     let reduced = 1u32
                                                         << (u32::BITS
@@ -1700,7 +1706,8 @@ pub(crate) fn parse_resident_ets_create_options(
                                                         reduced.max(64),
                                                     )
                                                 }))
-                                            })
+                                                },
+                                            )
                                             .ok()
                                             .flatten()
                                             .and_then(Result::ok)

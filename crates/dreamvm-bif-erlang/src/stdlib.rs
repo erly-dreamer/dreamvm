@@ -5411,7 +5411,6 @@ enum SelectedTupleToListRejection {
     SystemLimit,
     Projection(RegionSetTermProjectionRejection),
     Install(NativeCallInstallRejection),
-    Invariant,
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "tuple_to_list", arity = 1, cost = 1)]
@@ -5458,9 +5457,9 @@ pub fn bif_tuple_to_list_selected<'call>(
         Ok(Err(SelectedTupleToListRejection::Install(failure))) => {
             return selected_setelement_install_failure(call, failure);
         }
-        Ok(Err(SelectedTupleToListRejection::Projection(_)))
-        | Ok(Err(SelectedTupleToListRejection::Invariant))
-        | Err(_) => return selected_setelement_exception(call, ExceptionSpec::RustPanic),
+        Ok(Err(SelectedTupleToListRejection::Projection(_))) | Err(_) => {
+            return selected_setelement_exception(call, ExceptionSpec::RustPanic);
+        }
     };
     let outcome = call.return_built_with_pins(args, &[], &pins, |builder| {
         let mut list = builder.nil()?;
