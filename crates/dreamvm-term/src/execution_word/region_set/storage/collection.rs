@@ -389,7 +389,7 @@ impl RegionSetOwner {
         }
         for update in minor.slot_updates {
             let generation = source.cold[update.slot].generation;
-            source.set_slot_metadata_for_minor_batch(
+            source.set_slot_metadata_without_reindex(
                 update.slot,
                 generation,
                 update.age,

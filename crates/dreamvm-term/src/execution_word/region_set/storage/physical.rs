@@ -550,8 +550,11 @@ impl RegionSetCore {
             .is_some_and(|slot| slot.record.is_vacant())
     }
 
-    /// Update a prepared Minor slot without reindexing each record separately.
-    pub(super) fn set_slot_metadata_for_minor_batch(
+    /// Update slot metadata without searching the Young index.
+    ///
+    /// Callers must preserve the slot's Young/Old classification or rebuild
+    /// the index once after their complete metadata batch.
+    pub(super) fn set_slot_metadata_without_reindex(
         &mut self,
         index: usize,
         generation: DescriptorSlotGeneration,
@@ -594,6 +597,48 @@ impl RegionSetCore {
         record
     }
 
+    /// Restore a reused slot to its prior vacant state during tail rollback.
+    /// Reused Young entries were appended in publication order, so rollback
+    /// removes them from the end without searching the Young index.
+    pub(super) fn restore_reused_slot_after_rollback(
+        &mut self,
+        index: usize,
+        generation: DescriptorSlotGeneration,
+    ) -> ColdRecord {
+        let was_young = {
+            let slot = self
+                .cold
+                .get(index)
+                .expect("the reused slot retains its directory ordinal");
+            assert!(!slot.record.is_vacant());
+            slot.age != HeapObjectAge::Old
+        };
+        let boxed_record_bytes = self.cold[index].record.boxed_requested_bytes();
+        let record = std::mem::replace(&mut self.cold[index].record, ColdRecord::Vacant);
+        if was_young {
+            let index_u32 = u32::try_from(index).expect("cold indices fit their wire slot");
+            assert_eq!(
+                self.young_cold_slots.pop(),
+                Some(index_u32),
+                "rollback withdraws Young records in reverse publication order"
+            );
+        }
+        self.cold[index].generation = generation;
+        self.cold[index].age = HeapObjectAge::Old;
+        self.cold[index].placement = HeapObjectPlacement::Heap;
+        self.free_cold_slots
+            .push(u32::try_from(index).expect("cold indices fit their wire slot"));
+        self.cold_occupied = self
+            .cold_occupied
+            .checked_sub(1)
+            .expect("the withdrawn cold slot is occupied");
+        self.boxed_record_bytes = self
+            .boxed_record_bytes
+            .checked_sub(boxed_record_bytes)
+            .expect("the withdrawn descriptor contributes its exact box extent");
+        record
+    }
+
     pub(super) fn rebuild_young_cold_slots(&mut self) {
         let mut write = 0;
         for read in 0..self.young_cold_slots.len() {
@@ -622,12 +667,11 @@ impl RegionSetCore {
         if slot.age != HeapObjectAge::Old {
             let index_u32 =
                 u32::try_from(self.cold.len()).expect("cold indices fit their wire slot");
-            let position = self
-                .young_cold_slots
-                .iter()
-                .position(|candidate| *candidate == index_u32)
-                .expect("the appended cold slot is present in its young index");
-            self.young_cold_slots.swap_remove(position);
+            assert_eq!(
+                self.young_cold_slots.pop(),
+                Some(index_u32),
+                "tail rollback withdraws Young records in reverse publication order"
+            );
         }
         Some(slot.record)
     }

@@ -12207,7 +12207,7 @@ impl RegionSetOwner {
                     .expect("the appended descriptor remains initialized")
             } else {
                 let generation = core.cold[index].generation;
-                core.vacate_slot(index, generation)
+                core.restore_reused_slot_after_rollback(index, generation)
             };
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop_cold_record(record);
@@ -12663,7 +12663,7 @@ impl RegionSetOwner {
             let core = draft.core_mut();
             let generation = core.cold[index].generation;
             let placement = core.cold[index].placement;
-            core.set_slot_metadata(index, generation, age, placement);
+            core.set_slot_metadata_without_reindex(index, generation, age, placement);
             #[cfg(test)]
             faults.check(BuildFaultPoint::AfterDescriptorSlot(index + 1))?;
         }
@@ -15940,6 +15940,7 @@ fn initialize_relocated_descriptors(
             faults,
         )?;
     }
+    draft.core_mut().rebuild_young_cold_slots();
     Ok(())
 }
 
@@ -16056,7 +16057,7 @@ fn initialize_relocated_descriptor_slot(
     if slot.record.kind() != destination_plan.kind || destination_plan.index != index {
         return Err(B5BuildRejection::MissingDescriptorInput.into());
     }
-    core.set_slot_metadata(index, generation, age, placement);
+    core.set_slot_metadata_without_reindex(index, generation, age, placement);
     faults.check(RelocationFaultPoint::AfterDescriptorSlot(index + 1))
 }
 
@@ -16066,7 +16067,12 @@ fn write_initialized_descriptor_slot_at(
     index: usize,
     metadata: ColdDescriptorSlot,
 ) {
-    core.set_slot_metadata(index, metadata.generation, metadata.age, metadata.placement);
+    core.set_slot_metadata_without_reindex(
+        index,
+        metadata.generation,
+        metadata.age,
+        metadata.placement,
+    );
 }
 
 fn initialize_fragment_descriptor(
