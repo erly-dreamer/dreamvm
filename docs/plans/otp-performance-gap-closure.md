@@ -34,11 +34,13 @@ compatibility, and distribution.
 The iterator and receive-control cut is integrated. The
 [iterator measurement](../perf/runs/map-next-union-2026-10-22.md) accepts its
 incremental gains and explicit control costs. Focused map-source, alias and
-regex checks qualify the discovered local correctness fixes. Complete both
-repository preflights and resolve their failures before pausing implementation. A later session resumes from
+regex checks qualify the discovered local correctness fixes. Implementation is
+paused after the integrated fixes and final validation in both repositories. A
+later session resumes the unfinished S1 to S5 program from
 [performance status](../perf/status.md) and the retained source, rather than
 reopening rejected experiments. The October 22 historical comparison is a
-frozen product measurement; subsequent local wins do not update its rows.
+frozen product measurement; subsequent local wins and correctness checks do
+not update its rows or establish original-basket recovery.
 
 Broader native helper and linked-call coverage, walkable native frames,
 preserving minor collection, literal areas, remaining bounded data operations,

@@ -20,8 +20,10 @@ The [October 22 refresh](runs/runtime-basket-refresh-2026-10-22.md) compares the
 ordinary release product with a reconstructed August 2 historical default,
 including its retained counter lowering. That coherent pre-C1/C3 product is
 the recovery reference. All seventeen measured commands still cost more CPU;
-this does not establish complete benchmark-basket recovery. Selected rows
-follow; the dated record contains all seventeen commands.
+none has recovered against that historical CPU reference in this frozen
+comparison. The performance arc is paused; later correctness checks and local
+improvements do not refresh these rows or establish complete basket recovery.
+Selected rows follow; the dated record contains all seventeen commands.
 
 | Workload | CPU cost vs historical |
 | --- | ---: |

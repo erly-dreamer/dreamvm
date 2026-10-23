@@ -15,12 +15,13 @@ specialized work; the [backlog](backlog.md) owns the wider queue.
 
 ## Performance continuation
 
-The current performance arc is winding down after its in-flight iterator,
-receive-control and validation fixes. Do not open another structural slice
-before integrating that work and completing both DREAM and erly preflights.
-The [performance plan](../plans/otp-performance-gap-closure.md) retains the
-remaining program for a later session. Qualified local improvements do not
-establish original-basket recovery or release acceptance.
+The performance arc is paused after integrating the iterator, receive-control
+and validation fixes and completing final validation in DREAM and erly. Do not
+open another structural slice as part of this closeout. The
+[performance plan](../plans/otp-performance-gap-closure.md) retains the
+unfinished S1 to S5 program, boot, density and scaling work for a later session.
+Qualified local improvements and correctness checks do not establish
+original-basket recovery or release acceptance.
 
 ## Runtime delivery
 
