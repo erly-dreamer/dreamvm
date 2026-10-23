@@ -4530,13 +4530,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let committed = self.context.commit_message_with_pending_monitor(delivery);
                 if let Ok(Err(delivery)) = committed {
                     drop(postpublication_containment);
-                    return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
-                        admission: None,
-                        completion,
-                        ordinary: Vec::new(),
-                        seq_trace: None,
-                        payload: PendingResidentSendPayload::Ready(delivery),
-                    });
+                    return RunningResidentSendSettlement::Retry(
+                        crate::task::PendingResidentSend::Prepared {
+                            admission: None,
+                            completion,
+                            ordinary: Default::default(),
+                            seq_trace: None,
+                            payload: PendingResidentSendPayload::Ready(delivery),
+                        },
+                    );
                 }
                 if let Err(incident) = committed {
                     crate::host_attachment::retire_panic_contained(incident);

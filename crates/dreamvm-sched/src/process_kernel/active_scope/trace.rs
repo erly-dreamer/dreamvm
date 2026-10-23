@@ -2933,6 +2933,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_error::TrapCompletion::Resume(recipe)
         });
         let effect = PreparedSelectedProcessBifEffect {
+            monitor_flush_peer: None,
             request: None,
             failure_reply: None,
             pg_request: None,

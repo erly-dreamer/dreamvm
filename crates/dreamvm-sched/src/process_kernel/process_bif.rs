@@ -5,6 +5,8 @@ use crate::process_kernel::*;
 #[cfg(feature = "beam")]
 pub(crate) struct PreparedSelectedProcessBifEffect {
     pub(crate) request: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    /// Original ordered peer, retained when a missing target selects its reply.
+    pub(crate) monitor_flush_peer: Option<DreamPid>,
     pub(crate) failure_reply: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     pub(crate) pg_request: Option<(
         dreamvm_resources::pg_service::SelectedPgRequestProducer,

@@ -3456,6 +3456,31 @@ impl PreparedResidentSignalDelivery {
         .map_err(|_| ())
     }
 
+    /// Prepend the noproc result of a pending monitor whose target is absent.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepend_process_monitor_down(
+        &mut self,
+        reference: DreamRef,
+        object: crate::MonitorObject,
+    ) -> Result<(), ()> {
+        let mut roots = OwnedTermCohort::reserve_exact_storage(1).map_err(|_| ())?;
+        roots.push(OwnedTerm::portable_atom(Atom::known("noproc")));
+        let roots = OwnedTermCohort::from_preallocated(roots).map_err(|_| ())?;
+        let recipe = crate::ResidentSignalPublicationRecipe::down(reference, object, roots)
+            .expect("one pending monitor owns one noproc reason");
+        let prefix = crate::inbox::PreparedResidentSignalBatch::try_recipe(recipe)
+            .map_err(|_| ())?
+            .into_uncommitted_entry()
+            .expect("a prepared monitor DOWN has one entry");
+        match &mut self.batch {
+            PreparedResidentDeliveryBatch::Message(batch) => batch.prepend_monitor_down(prefix),
+            PreparedResidentDeliveryBatch::Signal(batch) => batch.prepend_monitor_down(prefix),
+            _ => unreachable!("only an ordered process effect carries a monitor result"),
+        }
+        .map_err(|_| ())
+    }
+
     /// Return a refused delivery to its original one-effect shape.
     #[doc(hidden)]
     pub fn remove_process_monitor_prefix(&mut self) {

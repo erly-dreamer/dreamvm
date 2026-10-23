@@ -1151,29 +1151,47 @@ impl PreparedOwnerLocalArrivalBatch {
     }
 }
 
-fn prepend_monitor(
+fn prepend_monitor_entry(
     batch: &mut PreparedOwnedBatch<StagedEntry>,
-    signal: Signal,
+    entry: StagedEntry,
 ) -> Result<(), std::collections::TryReserveError> {
-    assert!(matches!(&signal, Signal::Monitor { .. }));
     assert!(
         batch.is_empty(),
-        "one publication has at most one pending MONITOR"
+        "one publication has at most one pending monitor prefix"
     );
     let mut cohort = PreparedOwnedBatch::try_with_capacity(2)?;
-    cohort.push_prepared(StagedEntry::Signal(Box::new(
-        StagedSignal::from_identity_signal(signal),
-    )));
+    cohort.push_prepared(entry);
     *batch = cohort;
     Ok(())
 }
 
+fn assert_monitor_prefix(prefix: StagedEntry) {
+    let StagedEntry::Signal(signal) = prefix else {
+        panic!("a pending monitor has a signal prefix");
+    };
+    assert!(match &signal.0 {
+        StagedSignalKind::Monitor { .. } => true,
+        StagedSignalKind::Resident(recipe) => recipe.untagged_down_ref().is_some(),
+        _ => false,
+    });
+}
+
 impl PreparedResidentMessageBatch {
+    pub(crate) fn prepend_monitor_down(
+        &mut self,
+        entry: StagedEntry,
+    ) -> Result<(), std::collections::TryReserveError> {
+        prepend_monitor_entry(&mut self.batch, entry)
+    }
+
     pub(crate) fn prepend_monitor(
         &mut self,
         signal: Signal,
     ) -> Result<(), std::collections::TryReserveError> {
-        prepend_monitor(&mut self.batch, signal)
+        prepend_monitor_entry(
+            &mut self.batch,
+            StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal))),
+        )
     }
 
     pub(crate) fn monitor_prefix_len(&self) -> usize {
@@ -1182,8 +1200,7 @@ impl PreparedResidentMessageBatch {
 
     pub(crate) fn remove_monitor_prefix(&mut self) {
         if let Some(prefix) = self.batch.pop_prepared() {
-            assert!(matches!(prefix, StagedEntry::Signal(signal)
-                if matches!(signal.0, StagedSignalKind::Monitor { .. })));
+            assert_monitor_prefix(prefix);
         }
         assert!(self.batch.is_empty());
     }
@@ -1595,11 +1612,21 @@ impl PreparedResidentSystemTaskReplyBatch {
 }
 
 impl PreparedResidentSignalBatch {
+    pub(crate) fn prepend_monitor_down(
+        &mut self,
+        entry: StagedEntry,
+    ) -> Result<(), std::collections::TryReserveError> {
+        prepend_monitor_entry(&mut self.batch, entry)
+    }
+
     pub(crate) fn prepend_monitor(
         &mut self,
         signal: Signal,
     ) -> Result<(), std::collections::TryReserveError> {
-        prepend_monitor(&mut self.batch, signal)
+        prepend_monitor_entry(
+            &mut self.batch,
+            StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal))),
+        )
     }
 
     pub(crate) fn monitor_prefix_len(&self) -> usize {
@@ -1608,8 +1635,7 @@ impl PreparedResidentSignalBatch {
 
     pub(crate) fn remove_monitor_prefix(&mut self) {
         if let Some(prefix) = self.batch.pop_prepared() {
-            assert!(matches!(prefix, StagedEntry::Signal(signal)
-                if matches!(signal.0, StagedSignalKind::Monitor { .. })));
+            assert_monitor_prefix(prefix);
         }
         assert!(self.batch.is_empty());
     }
@@ -3576,5 +3602,105 @@ impl Inbox {
         slot.payload = None;
         slot.installed = false;
         slot.fragment_words = 0;
+    }
+}
+
+#[cfg(test)]
+mod monitor_cohort_tests {
+    use super::*;
+    use crate::ResidentOwner;
+
+    #[test]
+    fn monitor_prefix_refusal_keeps_the_original_signal_and_sender() {
+        let mut table =
+            crate::ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let mut spawn = || {
+            let reservation = table
+                .reserve_direct_process(crate::SpawnOpts::default())
+                .unwrap();
+            let pid = reservation.pid().clone();
+            reservation.publish(&mut table);
+            pid
+        };
+        let observer = spawn();
+        let target = spawn();
+        let reference = table.state().mint_ref();
+        let process = table.get_mut(&observer).unwrap();
+        process
+            .try_reserve_selected_process_monitor_origin()
+            .unwrap();
+        process.commit_selected_process_monitor_origin(reference.clone(), target.clone());
+        process.rare_mut().pending_local_monitor = Some(reference.clone());
+        let other_reference = table.state().mint_ref();
+        let delivery = table
+            .state_mut()
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap()
+            .prepare_process_demonitor(other_reference)
+            .unwrap();
+        let mut delivery = delivery;
+        delivery
+            .prepend_process_monitor(reference.clone(), observer.clone(), None)
+            .unwrap();
+        let mut sender_committed = false;
+        FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(|failure| failure.set(true));
+        let result = crate::commit_prepared_rootless_signal_delivery_with(
+            &mut table,
+            delivery,
+            None,
+            |_| sender_committed = true,
+        )
+        .unwrap();
+        let crate::PreparedResidentLinkDeliveryCommit::Retry(mut delivery) = result else {
+            panic!("Action storage refusal retains the original cohort");
+        };
+        assert!(!sender_committed);
+        assert!(!table.get(&target).unwrap().has_staged_arrival());
+        assert_eq!(
+            table
+                .get(&observer)
+                .unwrap()
+                .rare_opt()
+                .unwrap()
+                .pending_local_monitor
+                .as_ref(),
+            Some(&reference)
+        );
+        delivery.remove_process_monitor_prefix();
+        delivery
+            .prepend_process_monitor(reference.clone(), observer.clone(), None)
+            .unwrap();
+        assert!(matches!(
+            crate::commit_prepared_rootless_signal_delivery_with(
+                &mut table,
+                delivery,
+                None,
+                |_| sender_committed = true,
+            ),
+            Ok(crate::PreparedResidentLinkDeliveryCommit::Settled)
+        ));
+        assert!(sender_committed);
+        let entries = table
+            .get_mut(&target)
+            .unwrap()
+            .take_arrival_owner_claim()
+            .unwrap()
+            .retire_for_shutdown();
+        let mut entries = entries.into_iter();
+        let Some(StagedEntry::Signal(first)) = entries.next() else {
+            panic!("the monitor remains first");
+        };
+        assert!(
+            matches!(first.into_resident_signal(), ResidentStagedSignal::Identity(Signal::Monitor { ref_id, .. }) if ref_id == reference)
+        );
+        let Some(StagedEntry::Signal(second)) = entries.next() else {
+            panic!("the triggering signal remains second");
+        };
+        assert!(matches!(
+            second.into_resident_signal(),
+            ResidentStagedSignal::Identity(Signal::Demonitor { .. })
+        ));
+        assert!(entries.next().is_none());
     }
 }

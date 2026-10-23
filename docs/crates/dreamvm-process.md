@@ -179,8 +179,10 @@ The outgoing monitor origin also owns the optional reference of a local
 MONITOR parked by a logical BEAM turn. Its target, registered-name identity,
 custom tag, alias and priority stay in the existing origin maps. The reference
 is scalar detached metadata in GC and complete-owner transfer. Publication
-preadmits local Action storage before consuming its signal; refusal retains
-the original origin for scheduler retry. Matching cancellation clears the
+preadmits local Action storage before consuming its signal. A pending MONITOR
+and the triggering message or process signal share one prepared arrival batch;
+refusal returns the original trigger without publishing either entry. Its
+origin remains the scheduler's retry source. Matching cancellation clears the
 pending reference together with the origin.
 
 ## Root and publication contracts

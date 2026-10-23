@@ -494,11 +494,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             _ => None,
         };
-        if let Some((pid, _)) = &local {
-            self.context
-                .flush_pending_local_monitor(Some(pid))
-                .map_err(|_| Failure::TerminalInstall)?;
-        }
+        let ordered_peer = local.as_ref().map(|(pid, _)| pid.clone());
         let destination = if let Some((pid, alias)) = local {
             match self
                 .context
@@ -602,6 +598,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
         let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
         if matches!(destination, Destination::Noop) {
+            if let Some(peer) = ordered_peer {
+                self.context
+                    .flush_pending_local_monitor(Some(&peer))
+                    .map_err(|_| Failure::HolderAllocation)?;
+            }
             task.interp
                 .finish_direct_process_bif_return_atom(heap_scope, call, &result)?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
@@ -695,11 +696,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         match receipt {
             Receipt::Local(delivery, self_target) => {
-                if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
-                    &mut self.context,
-                    delivery,
-                ) {
-                    retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
+                match self
+                    .context
+                    .commit_signal_with_pending_monitor(delivery, None, None, |_| {})
+                {
+                    Ok(dreamvm_process::PreparedResidentLinkDeliveryCommit::Settled) => {}
+                    Ok(_) => return Err(Failure::HolderAllocation),
+                    Err(incident) => retain_first_panic(
+                        Err(incident),
+                        &mut containment.terminal.holder_drop_panic,
+                    ),
                 }
                 if self_target {
                     self.context.residents.request_self_signal_drain();
@@ -741,6 +747,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentStatelessBifStagedTerminal,
         };
         use dreamvm_process::inbox::ResidentRelationshipTraceOperation as Operation;
+        let ordered_peer = (!unlink).then(|| target.as_ref().ok().cloned()).flatten();
         // An accepted local link can freeze set_on_link inheritance before its
         // trace callback completes. Keep the original sender admission until
         // actual enqueue and source one-shot clearing, never target consumption.
@@ -889,6 +896,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                     None,
                 )?;
+                if let Some(peer) = &ordered_peer {
+                    self.context
+                        .flush_pending_local_monitor(Some(peer))
+                        .map_err(|_| Failure::HolderAllocation)?;
+                }
                 if !matches!(settlement, RunningSelectedProcessBifSettlement::Continue) {
                     return Ok(settlement);
                 }
@@ -1062,32 +1074,29 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     Box::new(error) as crate::host_attachment::HostPanic
                                 })?;
                         }
-                        let committed =
-                            dreamvm_process::commit_prepared_resident_link_delivery_with(
-                                &mut self.context,
-                                delivery
-                                    .take()
-                                    .expect("the original target entry is unpublished"),
-                                permit,
-                                |owner| {
-                                    if let Some(source) = source {
-                                        let flags = sessions
-                                            .as_deref_mut()
-                                            .expect("the original source sessions remain qualified")
-                                            .commit_selected_link_trace_source(observer, source);
-                                        use dreamvm_process::ResidentOwner;
-                                        owner
-                                            .with_resident_mut(observer, |process| {
-                                                process.flags.trace_flags = flags;
-                                            })
-                                            .expect(
-                                                "the original sender retains its current owner",
-                                            );
-                                    }
-                                    parent_commit(owner);
-                                    drop(sessions.take());
-                                },
-                            )?;
+                        let committed = self.context.commit_signal_with_pending_monitor(
+                            delivery
+                                .take()
+                                .expect("the original target entry is unpublished"),
+                            Some(target),
+                            permit,
+                            |owner| {
+                                if let Some(source) = source {
+                                    let flags = sessions
+                                        .as_deref_mut()
+                                        .expect("the original source sessions remain qualified")
+                                        .commit_selected_link_trace_source(observer, source);
+                                    use dreamvm_process::ResidentOwner;
+                                    owner
+                                        .with_resident_mut(observer, |process| {
+                                            process.flags.trace_flags = flags;
+                                        })
+                                        .expect("the original sender retains its current owner");
+                                }
+                                parent_commit(owner);
+                                drop(sessions.take());
+                            },
+                        )?;
                         match committed {
                             Outcome::Revoked(original) => {
                                 *delivery = Some(original);
@@ -1101,15 +1110,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Outcome::Rejected(original) => {
                                 *delivery = Some(original);
                                 drop(sessions.take());
-                                let committed =
-                                    dreamvm_process::commit_prepared_resident_link_delivery_with(
-                                        &mut self.context,
-                                        fallback
-                                            .take()
-                                            .expect("the exact target-loss fallback remains owned"),
-                                        permit,
-                                        parent_commit,
-                                    )?;
+                                let committed = self.context.commit_signal_with_pending_monitor(
+                                    fallback
+                                        .take()
+                                        .expect("the exact target-loss fallback remains owned"),
+                                    Some(target),
+                                    permit,
+                                    parent_commit,
+                                )?;
                                 match committed {
                                     Outcome::Revoked(original) => {
                                         *fallback = Some(original);
@@ -1132,11 +1140,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     PreparedSelectedCallerLinkRoute::Immediate(delivery) => {
                         drop(sessions.take());
-                        match dreamvm_process::commit_prepared_resident_link_delivery_with(
-                            &mut self.context,
+                        match self.context.commit_signal_with_pending_monitor(
                             delivery
                                 .take()
                                 .expect("the original immediate entry remains owned"),
+                            Some(target),
                             permit,
                             parent_commit,
                         )? {
@@ -1281,9 +1289,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .map_err(|_| Failure::TerminalInstall)?;
             return Ok(Prepared::Priority { target, priority });
         }
-        self.context
-            .flush_pending_local_monitor(Some(&target))
-            .map_err(|_| Failure::TerminalInstall)?;
         let exact_local = target.local_parts(self.identity_domain()).is_some();
         let stale_local = !exact_local && self.context.state.is_local_node(&target.node_atom());
         if unlink {
@@ -1541,6 +1546,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 dreamvm_error::TrapCompletion::Resume(recipe)
             });
             let effect = PreparedSelectedProcessBifEffect {
+                monitor_flush_peer: None,
                 request: None,
                 failure_reply: None,
                 pg_request: None,
@@ -2165,9 +2171,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 reference,
                 save_calls,
             }) => {
-                self.context
-                    .flush_pending_local_monitor(Some(&target))
-                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                 let route = self
                     .context
                     .state
@@ -2201,6 +2204,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             task.interp.share_remote_flag_source(&call)?,
                         );
                         let effect = PreparedSelectedProcessBifEffect {
+                            monitor_flush_peer: Some(target.clone()),
                             request: Some(request),
                             failure_reply: None,
                             pg_request: None,
@@ -2949,16 +2953,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::PreparedResidentLinkDeliveryCommit as Commit;
-        self.context
-            .flush_pending_local_monitor(Some(&target))
-            .map_err(|_| Failure::HolderAllocation)?;
         let target_route = self
             .context
             .state
             .prepare_resident_delivery_route(&target)
             .map_err(|_| Failure::HolderAllocation)?;
         if target_route.is_none() {
-            return self.finish_running_missing_process_info(task, heap_scope, call, force_signal);
+            return self.finish_running_missing_process_info(
+                task,
+                heap_scope,
+                call,
+                force_signal,
+                force_signal.then_some(&target),
+            );
         }
         // Every fallible caller continuation and marker reservation precedes
         // both ordered publication and target visibility.
@@ -3005,12 +3012,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if !self.process_mut().inbox.reserve_required_recv_marker(words) {
             return Err(Failure::HolderAllocation);
         }
-        let marker_commit = dreamvm_process::commit_prepared_rootless_signal_delivery_with(
-            &mut self.context,
-            marker,
-            None,
-            |_| {},
-        );
+        let marker_commit =
+            self.context
+                .commit_signal_with_pending_monitor(marker, None, None, |_| {});
         match marker_commit {
             Ok(Commit::Settled) => {}
             Ok(Commit::Rejected(_) | Commit::Retry(_) | Commit::Revoked(_)) => {
@@ -3029,12 +3033,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
             }
         }
-        let accepted = dreamvm_process::commit_prepared_rootless_signal_delivery_with(
-            &mut self.context,
-            delivery,
-            None,
-            |_| {},
-        );
+        let accepted =
+            self.context
+                .commit_signal_with_pending_monitor(delivery, None, None, |_| {});
         match accepted {
             Ok(Commit::Settled) => {
                 task.interp
@@ -3054,7 +3055,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 self.process_mut()
                     .inbox
                     .clear_recv_marker(Some(words), None);
-                self.finish_running_missing_process_info(task, heap_scope, call, true)
+                self.finish_running_missing_process_info(
+                    task,
+                    heap_scope,
+                    call,
+                    true,
+                    Some(&target),
+                )
             }
             Ok(Commit::Retry(_) | Commit::Revoked(_)) => {
                 self.process_mut()
@@ -3078,6 +3085,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         reset_save: bool,
+        pending_peer: Option<&DreamPid>,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
         let atom = self
@@ -3088,6 +3096,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
         task.interp
             .prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
+        if let Some(peer) = pending_peer {
+            self.context
+                .flush_pending_local_monitor(Some(peer))
+                .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
+        }
         if reset_save {
             self.process_mut().inbox.reset_save();
             task.interp.authorize_current_receive_cursor();
@@ -3116,16 +3129,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 dreamvm_process::process_bif::SelectedGroupLeaderOperation::Request {
                     target, ..
                 },
-            ) => Some(target),
+            ) => Some(target.clone()),
             _ => None,
         };
-        if let Some(target) = ordered_peer {
-            self.context
-                .flush_pending_local_monitor(Some(target))
-                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-        }
-
-        match effect {
+        let prepared = match effect {
             dreamvm_process::SelectedProcessBifEffect::Apply(_)
             | dreamvm_process::SelectedProcessBifEffect::RustlerCall(_) => {
                 // A callback purpose must consume its control terminal in its
@@ -3185,6 +3192,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     None => None,
                 };
                 Ok(PreparedSelectedProcessBifEffect {
+                    monitor_flush_peer: None,
                     request: None,
                     failure_reply: None,
                     pg_request: Some((producer, group)),
@@ -3198,6 +3206,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 start.push_prepared(crate::io::SelectedTraceDeliveredStart::new(request));
                 Ok(PreparedSelectedProcessBifEffect {
+                    monitor_flush_peer: None,
                     request: None,
                     failure_reply: None,
                     pg_request: None,
@@ -3255,6 +3264,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     self_target,
                 )?;
                 Ok(PreparedSelectedProcessBifEffect {
+                    monitor_flush_peer: None,
                     request: None,
                     failure_reply: None,
                     pg_request: None,
@@ -3273,6 +3283,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .context
                     .prepare_selected_process_demonitor(reference, flush)?;
                 Ok(PreparedSelectedProcessBifEffect {
+                    monitor_flush_peer: None,
                     request: None,
                     failure_reply: None,
                     pg_request: None,
@@ -3294,6 +3305,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 }
                 Ok(PreparedSelectedProcessBifEffect {
+                    monitor_flush_peer: None,
                     request: None,
                     failure_reply: None,
                     pg_request: None,
@@ -3322,6 +3334,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     // Request retirement returns the caller's no-timer default.
                     drop(ack);
                     return Ok(PreparedSelectedProcessBifEffect {
+                        monitor_flush_peer: None,
                         request: None,
                         failure_reply: None,
                         pg_request: None,
@@ -3357,6 +3370,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .prepare_recipient_timer_arm(request.deadline, payload, request.kind, ack)
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 Ok(PreparedSelectedProcessBifEffect {
+                    monitor_flush_peer: None,
                     request: Some(delivery),
                     failure_reply: None,
                     pg_request: None,
@@ -3438,6 +3452,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     _ => return Err(ResidentStatelessBifFailure::TerminalInstall),
                 };
                 Ok(PreparedSelectedProcessBifEffect {
+                    monitor_flush_peer: None,
                     request,
                     failure_reply,
                     pg_request: None,
@@ -3587,6 +3602,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 if request_exists {
                     Ok(PreparedSelectedProcessBifEffect {
+                        monitor_flush_peer: None,
                         request: Some(
                             route
                                 .expect("accepted target retains its route")
@@ -3607,6 +3623,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     })
                 } else {
                     Ok(PreparedSelectedProcessBifEffect {
+                        monitor_flush_peer: None,
                         request: None,
                         failure_reply: Some(reply),
                         pg_request: None,
@@ -3682,6 +3699,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     None => (None, Some(reply)),
                 };
                 Ok(PreparedSelectedProcessBifEffect {
+                    monitor_flush_peer: None,
                     request,
                     failure_reply,
                     pg_request: None,
@@ -3716,6 +3734,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     )
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 Ok(PreparedSelectedProcessBifEffect {
+                    monitor_flush_peer: None,
                     request: Some(request),
                     failure_reply: None,
                     pg_request: None,
@@ -3750,6 +3769,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 match request_route {
                     Some(route) => Ok(PreparedSelectedProcessBifEffect {
+                        monitor_flush_peer: None,
                         request: Some(
                             route
                                 .prepare_process_boolean_query(query, reply)
@@ -3761,6 +3781,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         relationship: None,
                     }),
                     None => Ok(PreparedSelectedProcessBifEffect {
+                        monitor_flush_peer: None,
                         request: None,
                         failure_reply: Some(reply),
                         pg_request: None,
@@ -3800,6 +3821,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
                 match request_route {
                     Some(route) => Ok(PreparedSelectedProcessBifEffect {
+                        monitor_flush_peer: None,
                         request: Some(
                             route
                                 .prepare_introspect_request(items, reply, observe_self_as_running)
@@ -3811,6 +3833,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         relationship: None,
                     }),
                     None => Ok(PreparedSelectedProcessBifEffect {
+                        monitor_flush_peer: None,
                         request: None,
                         failure_reply: Some(reply),
                         pg_request: None,
@@ -3866,6 +3889,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 cancel,
                 ack,
             } => Ok(PreparedSelectedProcessBifEffect {
+                monitor_flush_peer: None,
                 request: None,
                 failure_reply: None,
                 pg_request: None,
@@ -3878,7 +3902,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ack,
                 }),
             }),
-        }
+        };
+        prepared.map(|mut prepared| {
+            prepared.monitor_flush_peer = ordered_peer;
+            prepared
+        })
     }
 
     fn commit_prepared_selected_process_bif_effect(
@@ -3890,12 +3918,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         clock_retirement: &mut Option<dreamvm_process::clock_monitor::ClockMonitorLocator>,
     ) -> Result<Option<crate::io::SelectedTraceDeliveredStartBatch>, ()> {
         let PreparedSelectedProcessBifEffect {
+            monitor_flush_peer,
             request,
             failure_reply,
             pg_request,
             trace_delivered,
             relationship,
         } = effect;
+        if request.is_none()
+            && let Some(peer) = &monitor_flush_peer
+        {
+            // The typed no-target outcome and its continuation are admitted.
+            // There is no target signal left to co-publish with this flush.
+            self.context.flush_pending_local_monitor(Some(peer))?;
+        }
         if let Some(relationship) = relationship {
             match relationship {
                 PreparedSelectedProcessBifRelationship::TimeOffsetDemonitor {
@@ -4022,13 +4058,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             producer.publish(group)?;
         }
         if let Some(request) = request {
-            match dreamvm_process::commit_prepared_resident_signal_delivery(
-                &mut self.context,
-                request,
-            ) {
-                Ok(true) => return Ok(trace_delivered),
-                Ok(false) => {}
-                Err(_) => return Err(()),
+            use dreamvm_process::PreparedResidentLinkDeliveryCommit as Commit;
+            match self
+                .context
+                .commit_signal_with_pending_monitor(request, None, None, |_| {})
+            {
+                Ok(Commit::Settled) => return Ok(trace_delivered),
+                Ok(Commit::Rejected(_)) => {
+                    if let Some(peer) = &monitor_flush_peer {
+                        self.context.flush_pending_local_monitor(Some(peer))?;
+                    }
+                }
+                Ok(Commit::Retry(_) | Commit::Revoked(_)) | Err(_) => return Err(()),
             }
         }
         if let Some(reply) = failure_reply {

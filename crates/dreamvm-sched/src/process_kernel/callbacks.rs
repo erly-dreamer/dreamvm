@@ -2560,6 +2560,18 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    fn monitor_target_is_live(&self, target: &DreamPid) -> bool {
+        self.read_process(target, |process| {
+            process.map(|process| {
+                !matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                )
+            })
+        })
+        .unwrap_or_else(|| self.state.live_set_handle().contains(target))
+    }
+
     pub(crate) fn pending_local_monitor_for(
         &self,
         target: &DreamPid,
@@ -2582,7 +2594,10 @@ impl ResidentCallbackContext<'_, '_> {
         &mut self,
         mut delivery: dreamvm_process::PreparedResidentSignalDelivery,
     ) -> std::thread::Result<Result<bool, dreamvm_process::PreparedResidentSignalDelivery>> {
-        let pending = self.pending_local_monitor_for(delivery.destination_pid());
+        let pending = self
+            .monitor_target_is_live(delivery.destination_pid())
+            .then(|| self.pending_local_monitor_for(delivery.destination_pid()))
+            .flatten();
         if pending.is_none() {
             return dreamvm_process::commit_prepared_resident_signal_delivery(self, delivery)
                 .map(Ok);
@@ -2610,6 +2625,90 @@ impl ResidentCallbackContext<'_, '_> {
                 Ok(Err(delivery))
             }
         }
+    }
+
+    /// Couple the parked request to an admitted ordered process signal.
+    /// A dead-target fallback carries its DOWN on the caller's same batch.
+    pub(crate) fn commit_signal_with_pending_monitor(
+        &mut self,
+        mut delivery: dreamvm_process::PreparedResidentSignalDelivery,
+        peer: Option<&DreamPid>,
+        permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+        sender_commit: impl FnOnce(&mut Self),
+    ) -> std::thread::Result<dreamvm_process::PreparedResidentLinkDeliveryCommit> {
+        use dreamvm_process::PreparedResidentLinkDeliveryCommit as Outcome;
+        let pending =
+            self.pending_local_monitor_for(peer.unwrap_or_else(|| delivery.destination_pid()));
+        let notification = pending
+            .as_ref()
+            .is_some_and(|(_, observer, _)| delivery.destination_pid() == observer);
+        if let Some((reference, observer, name)) = &pending {
+            let admitted = if notification {
+                let origin = self
+                    .selected_relationship_process()
+                    .rare_opt()
+                    .unwrap()
+                    .monitors_out
+                    .get(reference)
+                    .unwrap();
+                let object = match origin {
+                    OutgoingMonitorTarget::Pid(target) => {
+                        dreamvm_process::MonitorObject::Pid(target.clone())
+                    }
+                    OutgoingMonitorTarget::Name { name, node, .. } => {
+                        dreamvm_process::MonitorObject::Name {
+                            name: name.clone(),
+                            node: node.clone(),
+                        }
+                    }
+                    _ => unreachable!("a parked monitor targets one local process"),
+                };
+                delivery.prepend_process_monitor_down(reference.clone(), object)
+            } else {
+                delivery.prepend_process_monitor(reference.clone(), observer.clone(), name.clone())
+            };
+            if admitted.is_err() {
+                return Ok(Outcome::Retry(delivery));
+            }
+        }
+        let reference = pending.as_ref().map(|(reference, _, _)| reference.clone());
+        let outcome = dreamvm_process::commit_prepared_rootless_signal_delivery_with(
+            self,
+            delivery,
+            permit,
+            |owner| {
+                if let Some(reference) = reference {
+                    let rare = owner.selected_relationship_process_mut().rare_mut();
+                    assert_eq!(rare.pending_local_monitor.as_ref(), Some(&reference));
+                    rare.pending_local_monitor = None;
+                    if notification {
+                        owner.residents.request_self_signal_drain();
+                    }
+                }
+                sender_commit(owner);
+            },
+        )?;
+        Ok(match outcome {
+            Outcome::Settled => Outcome::Settled,
+            Outcome::Rejected(mut delivery) => {
+                if pending.is_some() {
+                    delivery.remove_process_monitor_prefix();
+                }
+                Outcome::Rejected(delivery)
+            }
+            Outcome::Retry(mut delivery) => {
+                if pending.is_some() {
+                    delivery.remove_process_monitor_prefix();
+                }
+                Outcome::Retry(delivery)
+            }
+            Outcome::Revoked(mut delivery) => {
+                if pending.is_some() {
+                    delivery.remove_process_monitor_prefix();
+                }
+                Outcome::Revoked(delivery)
+            }
+        })
     }
 
     /// Publish the logical turn's parked MONITOR, optionally only to one peer.
@@ -2669,7 +2768,13 @@ impl ResidentCallbackContext<'_, '_> {
         if peer.is_some_and(|peer| peer != &target) {
             return Ok(());
         }
-        let route = self.state.prepare_resident_delivery_route(&target)?;
+        // A retained route is not liveness: closing local bodies and their
+        // ingress may outlive the process. OTP looks up the process at flush.
+        let route = if self.monitor_target_is_live(&target) {
+            self.state.prepare_resident_delivery_route(&target)?
+        } else {
+            None
+        };
         let dead_target = route.is_none();
         let delivery = match route {
             Some(route) => route.prepare_process_monitor_with_name(
@@ -2843,8 +2948,6 @@ impl ResidentCallbackContext<'_, '_> {
             )?;
             return Ok(PreparedSelectedProcessMonitor::Immediate { origin, down });
         };
-        self.flush_pending_local_monitor(None)
-            .map_err(|_| Failure::TerminalInstall)?;
         // OTP parks a local process MONITOR before looking up its target.
         // The target can disappear before this logical turn publishes it.
         Ok(PreparedSelectedProcessMonitor::Local { origin })
@@ -3088,10 +3191,6 @@ impl ResidentCallbackContext<'_, '_> {
             }
             None => (None, None),
         };
-        if let Some(target) = &target {
-            self.flush_pending_local_monitor(Some(target))
-                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-        }
         let (target, delivery) = match target {
             Some(target) if dreamvm_process::ResidentOwner::home_is_local(self, &target) => {
                 (Some(target), None)
@@ -3135,6 +3234,12 @@ impl ResidentCallbackContext<'_, '_> {
                 setup,
                 options,
             } => {
+                if matches!(&setup, PreparedSelectedProcessMonitor::Local { .. }) {
+                    // The replacement origin, return and option storage are
+                    // admitted. After this flush the new pending-slot install
+                    // cannot refuse or leave a partially installed alias.
+                    self.flush_pending_local_monitor(None)?;
+                }
                 let PreparedSelectedProcessMonitorOptions {
                     priority,
                     tag,
@@ -3171,8 +3276,20 @@ impl ResidentCallbackContext<'_, '_> {
                     self.state.commit_selected_dist_demonitor(distribution);
                 }
                 if let Some(delivery) = delivery {
-                    dreamvm_process::commit_prepared_resident_signal_delivery(self, delivery)
-                        .map_err(|_| ())?;
+                    let peer = delivery.destination_pid().clone();
+                    match self
+                        .commit_signal_with_pending_monitor(delivery, None, None, |_| {})
+                        .map_err(|_| ())?
+                    {
+                        dreamvm_process::PreparedResidentLinkDeliveryCommit::Settled => {}
+                        dreamvm_process::PreparedResidentLinkDeliveryCommit::Rejected(_) => {
+                            self.flush_pending_local_monitor(Some(&peer))?
+                        }
+                        _ => return Err(()),
+                    }
+                } else if let Some(target) = &target {
+                    // The direct existing target withdrawal cannot refuse.
+                    self.flush_pending_local_monitor(Some(target))?;
                 }
                 if let Some(reference) = reference {
                     let observer = self.selected_relationship_process().pid.clone();
