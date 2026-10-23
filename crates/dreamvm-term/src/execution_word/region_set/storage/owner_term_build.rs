@@ -2056,7 +2056,10 @@ impl RegionSetOwner {
         &mut self,
         tail: PreparedTermBuildTail<'_, Words>,
     ) {
-        self.commit_prepared_term_tail_with_literal_origins(tail, None);
+        let workspace = self
+            .commit_prepared_term_tail_with_literal_origins(tail, None, false)
+            .expect("an origin-free tail has no fallible census after preparation");
+        debug_assert!(workspace.is_none());
     }
 
     pub(super) fn commit_prepared_term_tail_with_literal_origins<
@@ -2065,8 +2068,14 @@ impl RegionSetOwner {
         &mut self,
         tail: PreparedTermBuildTail<'_, Words>,
         literal_origins: Option<Vec<ResidentLiteralOrigin>>,
-    ) {
-        self.commit_prepared_term_tail_with_origin_append(tail, literal_origins, Vec::new());
+        retain_workspace: bool,
+    ) -> Result<Option<collection::B5HeapObservationWorkspace>, (B5RelocationRejection, bool)> {
+        self.commit_prepared_term_tail_with_origin_append(
+            tail,
+            literal_origins,
+            Vec::new(),
+            retain_workspace,
+        )
     }
 
     // Prototype a direct physical discharge of an already sealed cursor-only

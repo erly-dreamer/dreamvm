@@ -2256,6 +2256,126 @@ pub(super) fn semantic_heap_observation(
     Ok((words, binaries))
 }
 
+pub(super) struct B5HeapObservationWorkspace {
+    trace: PreparedB5ReachabilityTrace,
+    root_bound: usize,
+}
+
+impl core::fmt::Debug for B5HeapObservationWorkspace {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("B5HeapObservationWorkspace")
+    }
+}
+
+/// Prepare exact occupancy tracing storage for a candidate owner. Hamt
+/// allocation identities are counted without scratch so the later trace can
+/// reuse its complete set capacity after publication.
+pub(super) fn prepare_heap_observation_workspace(
+    owner: &RegionSetOwner,
+) -> Result<B5HeapObservationWorkspace, B5RelocationRejection> {
+    let source = LiveB5Source::open_detach_in(owner, None)?;
+    let root_bound = source.literal_origins.len();
+    let mut trace = new_b5_reachability_trace(&source, root_bound)?;
+    let mut allocation_bound = 0usize;
+    for index in 0..source.descriptor.cold_len {
+        let (_, plan, record) = source.record_pointer(index)?;
+        if plan.kind != DescriptorRecordKind::HamtMap {
+            continue;
+        }
+        let descriptor = record.hamt();
+        descriptor
+            .validate_vm(source.marker())
+            .map_err(DescriptorPayloadRejection::HamtMap)?;
+        let mut events = descriptor.origins.map.physical_events();
+        while let Some(event) = events.next() {
+            if event.allocation_identity().is_some() {
+                allocation_bound = allocation_bound
+                    .checked_add(1)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            }
+        }
+    }
+    trace
+        .2
+        .try_reserve(allocation_bound)
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    trace.0.binary_charge_descriptor_start = source.descriptor.cold_len;
+    Ok(B5HeapObservationWorkspace { trace, root_bound })
+}
+
+/// Recompute only the exact ordinary word stock. The workspace is prepared
+/// against the candidate's full extents and reused after a field graft; the
+/// trace does not perform unrelated binary lease census work.
+pub(super) fn semantic_heap_word_stock_with_workspace(
+    owner: &RegionSetOwner,
+    workspace: &mut B5HeapObservationWorkspace,
+) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
+    let source = LiveB5Source::open_detach_in(owner, None)?;
+    let (marks, pending, origins, traversal_bound) = &mut workspace.trace;
+    if source.literal_origins.len() > workspace.root_bound
+        || marks.young_object_starts.len() != source.descriptor.young_len
+        || marks.old_object_starts.len() != source.descriptor.old_len
+        || marks.descriptors.len() != source.descriptor.cold_len
+    {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    }
+    marks.young_object_starts.fill(0);
+    marks.old_object_starts.fill(0);
+    marks.descriptors.fill(0);
+    marks.binary_charge_descriptor_start = source.descriptor.cold_len;
+    marks.binary_vheap = B5BinaryVHeapScan::default();
+    marks.young_binary_survivors = B5BinaryVHeapScan::default();
+    pending.clear();
+    origins.clear();
+    let mut cursor = 0usize;
+    extend_b5_reachability(
+        &source,
+        marks,
+        pending,
+        &mut cursor,
+        origins,
+        *traversal_bound,
+        source
+            .literal_origins
+            .iter()
+            .enumerate()
+            .map(|(index, origin)| (origin.word, RelocationWordLocation::Root(index))),
+        None,
+    )?;
+
+    let mut words = RegionSetHeapWordObservation::default();
+    for (space, len) in [
+        (DirectSpace::Young, source.descriptor.young_len),
+        (DirectSpace::Old, source.descriptor.old_len),
+    ] {
+        let mut index = 0usize;
+        while index < len {
+            let end = direct_object_end(&source, space, index)?;
+            let metadata = source.start_metadata(space, index)?;
+            let _word = source.direct_root_word(space, index)?;
+            if marks.object_marks(space)[index] != 1 {
+                let count = direct_object_heap_words(&source, space, index, end)?;
+                let age = match space {
+                    DirectSpace::Old => HeapObjectAge::Old,
+                    DirectSpace::Young if index < source.descriptor.young_survivor_words => {
+                        HeapObjectAge::Survivor
+                    }
+                    DirectSpace::Young => HeapObjectAge::Fresh,
+                };
+                words.include_cold(age, metadata.placement, count)?;
+            }
+            index = end;
+        }
+    }
+    for index in 0..source.descriptor.cold_len {
+        let (slot, _, record) = source.record_pointer(index)?;
+        if marks.descriptors[index] == 0 {
+            words.include_cold(slot.age, slot.placement, record.ordinary_heap_words()?)?;
+        }
+    }
+    Ok(words)
+}
+
 impl RegionSetOwner {
     /// Observe current semantic words and binary descriptors under complete roots.
     ///

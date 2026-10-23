@@ -1189,7 +1189,20 @@ impl RegionSetOwner {
             replacement_old_binary_words,
             retirement_incident,
             placed_in_fragment,
-        ) = self.commit_prepared_fragment_copy(prepared, existing_roots);
+            _,
+        ) = match self.commit_prepared_fragment_copy(prepared, existing_roots, false) {
+            Ok(commit) => commit,
+            Err((existing_roots, rejection, staged_incident)) => {
+                let source_incident = Self::retire_fragment_copy_sources(sources)
+                    .then_some(B5RetirementIncident::FragmentSource);
+                return Err(FragmentHeapCopyFailure {
+                    owner: self,
+                    existing_roots,
+                    rejection,
+                    retirement_incident: staged_incident.or(source_incident),
+                });
+            }
+        };
         #[cfg(test)]
         update_test_lifecycle(|snapshot| {
             snapshot.fragment_copy_commits += 1;
@@ -1365,7 +1378,29 @@ impl RegionSetOwner {
             replacement_old_binary_words,
             retirement_incident,
             placed_in_fragment,
-        ) = self.commit_prepared_fragment_copy(prepared, existing_roots);
+            heap_observation_workspace,
+        ) = match self.commit_prepared_fragment_copy(
+            prepared,
+            existing_roots,
+            matches!(
+                &output_plan,
+                MultiFragmentOutputPlan::ExportSelectedRoots {
+                    incoming_message_copy: Some(message),
+                    ..
+                } if message.observe_heap_after_commit
+            ),
+        ) {
+            Ok(commit) => commit,
+            Err((_, rejection, staged_incident)) => {
+                let source_incident = Self::retire_fragment_copy_sources(sources)
+                    .then_some(B5RetirementIncident::FragmentSource);
+                return Err(MultiFragmentHeapCopyFailure {
+                    owner: self,
+                    rejection,
+                    retirement_incident: staged_incident.or(source_incident),
+                });
+            }
+        };
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.fragment_copy_commits += 1);
         let source_incident = Self::retire_fragment_copy_sources(sources)
@@ -1381,6 +1416,7 @@ impl RegionSetOwner {
             replacement_old_binary_words,
             retirement_incident: retirement_incident.or(source_incident),
             placed_in_fragment,
+            heap_observation_workspace,
         })
     }
 
@@ -1392,28 +1428,71 @@ impl RegionSetOwner {
         &mut self,
         prepared: PreparedFragmentCopy,
         original_roots: Box<[ExecutionWord]>,
-    ) -> (
-        Box<[ExecutionWord]>,
-        Box<[ExecutionWord]>,
-        B5BinaryVHeapScan,
-        usize,
-        usize,
-        usize,
-        Option<B5RetirementIncident>,
-        bool,
-    ) {
+        retain_workspace: bool,
+    ) -> Result<
+        (
+            Box<[ExecutionWord]>,
+            Box<[ExecutionWord]>,
+            B5BinaryVHeapScan,
+            usize,
+            usize,
+            usize,
+            Option<B5RetirementIncident>,
+            bool,
+            Option<collection::B5HeapObservationWorkspace>,
+        ),
+        (
+            Box<[ExecutionWord]>,
+            FragmentHeapCopyRejection,
+            Option<B5RetirementIncident>,
+        ),
+    > {
         match prepared {
             PreparedFragmentCopy::Replacement(prepared) => {
                 let mut candidate = prepared.candidate;
+                let placed_in_fragment =
+                    matches!(prepared.placement, HeapObjectPlacement::Fragment)
+                        && prepared.imported_allocation_words > 0;
+                let heap_observation_workspace = if retain_workspace {
+                    let mut workspace =
+                        match collection::prepare_heap_observation_workspace(&candidate) {
+                            Ok(workspace) => workspace,
+                            Err(rejection) => {
+                                return Err((
+                                    original_roots,
+                                    map_fragment_relocation_rejection(rejection),
+                                    None,
+                                ));
+                            }
+                        };
+                    let stock = match collection::semantic_heap_word_stock_with_workspace(
+                        &candidate,
+                        &mut workspace,
+                    ) {
+                        Ok(stock) => stock,
+                        Err(rejection) => {
+                            return Err((
+                                original_roots,
+                                map_fragment_relocation_rejection(rejection),
+                                None,
+                            ));
+                        }
+                    };
+                    candidate
+                        .core
+                        .as_deref_mut()
+                        .expect("the replacement candidate retains one core")
+                        .heap_word_stock = stock;
+                    Some(workspace)
+                } else {
+                    None
+                };
                 let incident = self.commit_stopped_replacement(
                     &mut candidate,
                     prepared.retirement,
                     "a validated Fragment copy publishes one handle",
                 );
-                let placed_in_fragment =
-                    matches!(prepared.placement, HeapObjectPlacement::Fragment)
-                        && prepared.imported_allocation_words > 0;
-                (
+                Ok((
                     prepared.existing_roots,
                     prepared.exported_roots,
                     prepared.imported_binary_vheap,
@@ -1422,18 +1501,33 @@ impl RegionSetOwner {
                     prepared.replacement_old_binary_words,
                     incident,
                     placed_in_fragment,
-                )
+                    heap_observation_workspace,
+                ))
             }
             PreparedFragmentCopy::DirectGraphAppend(prepared) => {
                 let tail = PreparedTermBuildTail {
                     starts: PreparedTermTailStarts::Borrowed(&prepared.starts),
                     ..prepared.tail
                 };
-                self.commit_prepared_term_tail_with_literal_origins(tail, prepared.literal_origins);
+                let heap_observation_workspace = match self
+                    .commit_prepared_term_tail_with_literal_origins(
+                        tail,
+                        prepared.literal_origins,
+                        retain_workspace,
+                    ) {
+                    Ok(workspace) => workspace,
+                    Err((rejection, retirement_incident)) => {
+                        return Err((
+                            original_roots,
+                            map_fragment_relocation_rejection(rejection),
+                            retirement_incident.then_some(B5RetirementIncident::StagedDestination),
+                        ));
+                    }
+                };
                 let placed_in_fragment =
                     matches!(prepared.tail.placement, HeapObjectPlacement::Fragment)
                         && prepared.imported_allocation_words > 0;
-                (
+                Ok((
                     original_roots,
                     prepared.exported_roots,
                     B5BinaryVHeapScan::default(),
@@ -1442,7 +1536,8 @@ impl RegionSetOwner {
                     prepared.binary_vheap_base.old_binary_words,
                     None,
                     placed_in_fragment,
-                )
+                    heap_observation_workspace,
+                ))
             }
             PreparedFragmentCopy::EmptyMapAppend(mut prepared) => {
                 // All allocation, shape, extent, root, fault and binding
@@ -1457,11 +1552,22 @@ impl RegionSetOwner {
                 prepared.tail.records[0].1 = Some(PreparedTermBuildTailRecord::Resident(
                     ColdRecord::FlatMap(record),
                 ));
-                self.commit_prepared_term_tail_with_literal_origins(
-                    prepared.tail,
-                    prepared.literal_origins,
-                );
-                (
+                let heap_observation_workspace = match self
+                    .commit_prepared_term_tail_with_literal_origins(
+                        prepared.tail,
+                        prepared.literal_origins,
+                        retain_workspace,
+                    ) {
+                    Ok(workspace) => workspace,
+                    Err((rejection, retirement_incident)) => {
+                        return Err((
+                            original_roots,
+                            map_fragment_relocation_rejection(rejection),
+                            retirement_incident.then_some(B5RetirementIncident::StagedDestination),
+                        ));
+                    }
+                };
+                Ok((
                     original_roots,
                     prepared.exported_roots,
                     B5BinaryVHeapScan::default(),
@@ -1470,7 +1576,8 @@ impl RegionSetOwner {
                     prepared.binary_vheap_base.old_binary_words,
                     None,
                     false,
-                )
+                    heap_observation_workspace,
+                ))
             }
         }
     }
@@ -1924,6 +2031,7 @@ impl RegionSetOwner {
                 Some(IncomingOwnedMessageCopy {
                     allocation: plan.message_purpose.allocation(),
                     payload: None,
+                    observe_heap_after_commit: false,
                 })
             }
             _ => None,

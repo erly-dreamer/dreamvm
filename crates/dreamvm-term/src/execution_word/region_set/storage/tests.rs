@@ -7923,6 +7923,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 &release,
             )
             .unwrap();
+        assert_heap_stock_matches_census(&owner);
         if let Some(origin_index) = old_map_origin {
             let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
             let copied = source

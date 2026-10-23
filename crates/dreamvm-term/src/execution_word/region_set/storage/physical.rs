@@ -453,6 +453,15 @@ impl RegionSetCore {
         self.boxed_record_bytes = boxed_record_bytes;
     }
 
+    pub(super) fn pop_record(&mut self) -> Option<ColdRecord> {
+        let slot = self.cold.pop()?;
+        self.boxed_record_bytes = self
+            .boxed_record_bytes
+            .checked_sub(slot.record.boxed_requested_bytes())
+            .expect("the withdrawn descriptor contributes its exact box extent");
+        Some(slot.record)
+    }
+
     /// Requested extents of the actual owning containers, excluding external
     /// payload backing. Vector capacity denotes real allocated elements here.
     pub(super) fn requested_bytes(&self) -> usize {

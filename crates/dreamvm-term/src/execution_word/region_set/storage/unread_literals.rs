@@ -251,6 +251,14 @@ impl RegionSetOwner {
                 )
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?
                 .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)));
+                let prepared = if matches!(
+                    graft.slot,
+                    MessageLiteralSlot::Descriptor { .. } | MessageLiteralSlot::Direct { .. }
+                ) {
+                    prepared.with_post_import_heap_observation()
+                } else {
+                    prepared
+                };
                 #[cfg(test)]
                 let fault = (fail_after == Some(copied_prefix)).then_some(
                     OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
@@ -292,15 +300,24 @@ impl RegionSetOwner {
                     roots.copy_from_slice(rewritten);
                 }
                 let copied = commit.exported_roots[0];
+                let mut heap_observation_workspace = commit.heap_observation_workspace;
                 match graft.slot {
                     MessageLiteralSlot::Root(index) => roots[index] = copied,
                     MessageLiteralSlot::Descriptor { index, child } => {
                         self.graft_unread_descriptor_field(index, child, copied);
-                        self.refresh_heap_word_stock_from_oracle();
+                        self.refresh_heap_word_stock_with_workspace(
+                            heap_observation_workspace.as_mut().expect(
+                                "unread field grafts pre-admit their exact census workspace",
+                            ),
+                        );
                     }
                     MessageLiteralSlot::Direct { space, index } => {
                         self.graft_unread_literal_field(space, index, copied);
-                        self.refresh_heap_word_stock_from_oracle();
+                        self.refresh_heap_word_stock_with_workspace(
+                            heap_observation_workspace.as_mut().expect(
+                                "unread field grafts pre-admit their exact census workspace",
+                            ),
+                        );
                     }
                 }
             }

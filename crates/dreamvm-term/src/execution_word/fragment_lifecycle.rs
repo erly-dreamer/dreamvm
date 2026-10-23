@@ -3634,6 +3634,7 @@ pub struct PreparedOwnedTermImportBatch {
 pub(super) struct IncomingOwnedMessageCopy {
     pub(super) allocation: Option<super::RegionSetIncomingMessageAllocation>,
     pub(super) payload: Option<(usize, usize)>,
+    pub(super) observe_heap_after_commit: bool,
 }
 
 /// Qualified immutable object origin, without callable code or tracing roots.
@@ -4440,7 +4441,16 @@ impl PreparedOwnedTermImportBatch {
         self.incoming_message_copy = Some(IncomingOwnedMessageCopy {
             allocation,
             payload,
+            observe_heap_after_commit: false,
         });
+        self
+    }
+
+    pub(super) fn with_post_import_heap_observation(mut self) -> Self {
+        self.incoming_message_copy
+            .as_mut()
+            .expect("an incoming message copy is selected before its observation")
+            .observe_heap_after_commit = true;
         self
     }
 

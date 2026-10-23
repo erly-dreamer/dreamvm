@@ -403,6 +403,7 @@ impl RegionSetOwner {
                             placed_in_fragment: success.placed_in_fragment,
                         },
                         retirement_incident: success.retirement_incident.is_some(),
+                        heap_observation_workspace: success.heap_observation_workspace,
                     });
                     (success.owner, result)
                 }
@@ -1424,15 +1425,38 @@ impl RegionSetOwner {
         match attempt {
             Ok(Some((publication, outputs))) => {
                 if let Some((tail, starts, literal_origins)) = publication {
-                    self.commit_prepared_term_tail_with_origin_append(
-                        PreparedTermBuildTail {
-                            placement: HeapObjectPlacement::Heap,
-                            starts: PreparedTermTailStarts::Borrowed(&starts),
-                            ..tail
-                        },
-                        None,
-                        literal_origins,
-                    );
+                    if let Err((rejection, retirement_incident)) = self
+                        .commit_prepared_term_tail_with_origin_append(
+                            PreparedTermBuildTail {
+                                placement: HeapObjectPlacement::Heap,
+                                starts: PreparedTermTailStarts::Borrowed(&starts),
+                                ..tail
+                            },
+                            None,
+                            literal_origins,
+                            false,
+                        )
+                    {
+                        shared.extend(
+                            sources
+                                .into_iter()
+                                .map(PreparedSharedModuleLiteralImport::from_nonmoving_copy_source),
+                        );
+                        let prepared = PreparedModuleLiteralValueBatch::from_nonmoving_parts(
+                            roles,
+                            shared.into_boxed_slice(),
+                            source_vm,
+                        );
+                        return Err((
+                            prepared,
+                            RegionSetFragmentInstallFailure {
+                                rejection: map_fragment_install_rejection(
+                                    map_fragment_relocation_rejection(rejection),
+                                ),
+                                retirement_incident,
+                            },
+                        ));
+                    }
                 }
                 #[cfg(test)]
                 if copy_faults.panics_on_source_retirement() {
@@ -1455,6 +1479,7 @@ impl RegionSetOwner {
                         placed_in_fragment: false,
                     },
                     retirement_incident,
+                    heap_observation_workspace: None,
                 }))
             }
             other => {
@@ -1864,18 +1889,45 @@ impl RegionSetOwner {
         })();
         match attempt {
             Ok(Some((tail, starts, outputs, imported_allocation_words, root_count))) => {
-                // Keep the prepared backing owners live while original roles retire.
-                // Their final backing drops remain in contained source retirement.
-                drop(
-                    owned
-                        .take()
-                        .expect("a successful fit consumes the original batch"),
-                );
-                self.commit_prepared_term_tail(PreparedTermBuildTail {
+                let tail = PreparedTermBuildTail {
                     starts: PreparedTermTailStarts::Borrowed(&starts),
                     ..tail
-                });
+                };
+                let heap_observation_workspace = if incoming_message_copy
+                    .is_some_and(|message| message.observe_heap_after_commit)
+                {
+                    match self.commit_prepared_term_tail_with_literal_origins(tail, None, true) {
+                        Ok(workspace) => workspace,
+                        Err((rejection, staged_retirement_incident)) => {
+                            let source_retirement_incident =
+                                sources.into_iter().fold(false, |incident, source| {
+                                    source.retire_contained() || incident
+                                });
+                            return Err(RegionSetFragmentInstallFailure {
+                                rejection: map_fragment_install_rejection(
+                                    map_fragment_relocation_rejection(rejection),
+                                ),
+                                retirement_incident: staged_retirement_incident
+                                    || source_retirement_incident,
+                            });
+                        }
+                    }
+                } else {
+                    self.commit_prepared_term_tail(tail);
+                    None
+                };
+                // Keep original roles live until publication succeeds. Their
+                // drops remain contained with the prepared source retirement.
                 let mut retirement_incident = false;
+                let original = owned
+                    .take()
+                    .expect("a successful fit consumes the original batch");
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(original);
+                })) {
+                    retirement_incident = true;
+                    core::mem::forget(payload);
+                }
                 for source in sources {
                     retirement_incident |= source.retire_contained();
                 }
@@ -1893,6 +1945,7 @@ impl RegionSetOwner {
                             && imported_allocation_words > 0,
                     },
                     retirement_incident,
+                    heap_observation_workspace,
                 }))
             }
             Ok(None) => Ok(None),
@@ -2022,6 +2075,7 @@ impl RegionSetOwner {
                     placed_in_fragment: false,
                 },
                 retirement_incident: false,
+                heap_observation_workspace: None,
             });
         }
 
@@ -2178,6 +2232,7 @@ impl RegionSetOwner {
                             placed_in_fragment: success.placed_in_fragment,
                         },
                         retirement_incident: success.retirement_incident.is_some(),
+                        heap_observation_workspace: success.heap_observation_workspace,
                     });
                     (success.owner, result)
                 }
@@ -3018,15 +3073,31 @@ impl RegionSetOwner {
                 constructed_objects,
                 constructed_words,
             ))) => {
-                self.commit_prepared_term_tail_with_origin_append(
-                    PreparedTermBuildTail {
-                        placement: HeapObjectPlacement::Heap,
-                        starts: PreparedTermTailStarts::Borrowed(&starts),
-                        ..tail
-                    },
-                    None,
-                    literal_origins,
-                );
+                if let Err((rejection, retirement_incident)) = self
+                    .commit_prepared_term_tail_with_origin_append(
+                        PreparedTermBuildTail {
+                            placement: HeapObjectPlacement::Heap,
+                            starts: PreparedTermTailStarts::Borrowed(&starts),
+                            ..tail
+                        },
+                        None,
+                        literal_origins,
+                        false,
+                    )
+                {
+                    shared.extend(sources.into_iter().map(|source| {
+                        PreparedImportedTermBuildSource::ModuleLiteral(
+                            PreparedSharedModuleLiteralImport::from_nonmoving_copy_source(source),
+                        )
+                    }));
+                    prepared.imported.shared = shared.into_boxed_slice();
+                    let rejection = if retirement_incident {
+                        RegionSetFragmentInstallRejection::PreparationPanicked
+                    } else {
+                        map_fragment_install_rejection(map_fragment_relocation_rejection(rejection))
+                    };
+                    return Err((prepared, rejection));
+                }
                 let mut retirement_incident = false;
                 for source in sources {
                     retirement_incident |= source.retire_contained();
@@ -3635,6 +3706,7 @@ impl RegionSetOwner {
                     placed_in_fragment: false,
                 },
                 retirement_incident: false,
+                heap_observation_workspace: None,
             });
         }
 
@@ -3784,6 +3856,7 @@ impl RegionSetOwner {
                             placed_in_fragment: success.placed_in_fragment,
                         },
                         retirement_incident: success.retirement_incident.is_some(),
+                        heap_observation_workspace: success.heap_observation_workspace,
                     });
                     (success.owner, result)
                 }

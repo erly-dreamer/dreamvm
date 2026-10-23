@@ -2678,6 +2678,8 @@ pub struct RegionSetOwnedTermCohortInstallCommit {
     pub report: RegionSetFragmentInstallReport,
     /// A contained owner panicked while retiring after publication.
     pub retirement_incident: bool,
+    /// Pre-admitted census storage for one immediately following unread graft.
+    pub(super) heap_observation_workspace: Option<collection::B5HeapObservationWorkspace>,
 }
 
 /// Irreversible installation of one opaque mailbox payload and optional
@@ -6625,6 +6627,7 @@ struct MultiFragmentHeapCopySuccess {
     retirement_incident: Option<B5RetirementIncident>,
     imported_allocation_words: usize,
     placed_in_fragment: bool,
+    heap_observation_workspace: Option<collection::B5HeapObservationWorkspace>,
 }
 
 struct MultiFragmentHeapCopyFailure {
@@ -6793,6 +6796,7 @@ struct B5RetirementPlan {
 enum B5RetirementIncident {
     Descriptor(usize),
     FragmentSource,
+    StagedDestination,
 }
 
 const COLLECTION_UNMAPPED: usize = usize::MAX;
@@ -9773,16 +9777,6 @@ impl RegionSetOwner {
             .heap_word_stock
     }
 
-    fn refresh_heap_word_stock_from_oracle(&mut self) {
-        let stock = collection::semantic_heap_observation(self, None, None, None)
-            .expect("a validated candidate retains qualified semantic extents")
-            .0;
-        self.core
-            .as_deref_mut()
-            .expect("a live RegionSet owner retains one core")
-            .heap_word_stock = stock;
-    }
-
     /// Return the list of live refc binaries for `process_info(Pid, binary)`.
     #[doc(hidden)]
     #[must_use]
@@ -11660,7 +11654,8 @@ impl RegionSetOwner {
         tail: PreparedTermBuildTail<'_, Words>,
         literal_origins: Option<Vec<ResidentLiteralOrigin>>,
         append: Vec<(usize, ResidentLiteralOrigin)>,
-    ) {
+        retain_workspace: bool,
+    ) -> Result<Option<collection::B5HeapObservationWorkspace>, (B5RelocationRejection, bool)> {
         let PreparedTermBuildTail {
             placement,
             publication,
@@ -11669,7 +11664,7 @@ impl RegionSetOwner {
             cold_end,
             words,
             starts,
-            records,
+            mut records,
         } = tail;
         let literal_origins_changed = literal_origins.is_some() || !append.is_empty();
         // An all-inline or wholly reused graph has no physical tail to
@@ -11682,11 +11677,23 @@ impl RegionSetOwner {
         {
             assert_eq!(young_end, descriptor.young_len);
             assert_eq!(cold_end, descriptor.cold_len);
-            return;
+            if retain_workspace {
+                let mut workspace = collection::prepare_heap_observation_workspace(self)
+                    .map_err(|rejection| (rejection, false))?;
+                let stock =
+                    collection::semantic_heap_word_stock_with_workspace(self, &mut workspace)
+                        .map_err(|rejection| (rejection, false))?;
+                self.core
+                    .as_deref_mut()
+                    .expect("a live RegionSet owner retains one core")
+                    .heap_word_stock = stock;
+                return Ok(Some(workspace));
+            }
+            return Ok(None);
         }
         let core = self
             .core
-            .as_mut()
+            .as_deref()
             .expect("a prepared tail retains its original core");
         assert!(
             core.marker.same_domain(&publication)
@@ -11700,50 +11707,69 @@ impl RegionSetOwner {
         assert_eq!(words.as_ref().len(), young_end - descriptor.young_len);
         assert_eq!(starts.len(), words.as_ref().len());
         assert_eq!(records.len(), cold_end - descriptor.cold_len);
+        let mut appended_origin_indices = Vec::new();
+        appended_origin_indices
+            .try_reserve_exact(append.len())
+            .map_err(|_| (B5RelocationRejection::TraversalAllocationFailure, false))?;
         let young_fragment_words = descriptor.young_fragment_words
             + if placement == HeapObjectPlacement::Fragment {
                 young_end - descriptor.young_len
             } else {
                 0
             };
-        for (ordinal, (plan, record, mut slot)) in records.into_iter().enumerate() {
-            assert_eq!(slot.age, HeapObjectAge::Fresh);
-            slot.placement = placement;
-            let record =
-                match record.expect("every prepared tail record is filled before publication") {
+        let mut replaced_literal_origins = None;
+        {
+            let core = self
+                .core
+                .as_deref_mut()
+                .expect("a prepared tail retains its original core");
+            for (ordinal, (plan, record, mut slot)) in records.iter_mut().enumerate() {
+                assert_eq!(slot.age, HeapObjectAge::Fresh);
+                slot.placement = placement;
+                let record = match record
+                    .take()
+                    .expect("every prepared tail record is filled before publication")
+                {
                     PreparedTermBuildTailRecord::Resident(record) => record,
                     PreparedTermBuildTailRecord::Hamt(record) => ColdRecord::Hamt(record),
                     PreparedTermBuildTailRecord::PendingBigInt { .. } => {
                         unreachable!("pending bigint limbs move before tail publication")
                     }
                 };
-            write_resident_descriptor_record_at(core, plan, record)
-                .expect("the prepared record retains its checked slot and kind");
-            write_initialized_descriptor_slot_at(core, descriptor.cold_len + ordinal, slot);
+                write_resident_descriptor_record_at(core, *plan, record)
+                    .expect("the prepared record retains its checked slot and kind");
+                write_initialized_descriptor_slot_at(core, descriptor.cold_len + ordinal, *slot);
+            }
+            if let Some(origins) = literal_origins {
+                replaced_literal_origins =
+                    Some(core::mem::replace(&mut core.literal_origins, origins));
+            }
+            assert!(append.len() <= core.literal_origins.capacity() - core.literal_origins.len());
+            for (index, entry) in append {
+                core.literal_origins.insert(index, entry);
+                appended_origin_indices.push(index);
+            }
+            core.young.words[descriptor.young_len..young_end].copy_from_slice(words.as_ref());
+            for offset in 0..starts.len() {
+                core.young
+                    .set_start(
+                        descriptor.young_len + offset,
+                        DirectStartMetadata::allocated(starts.at(offset), placement),
+                    )
+                    .expect("the prepared tail retains its admitted start range");
+            }
+            core.descriptor = CanonicalDescriptor {
+                young_len: young_end,
+                young_fragment_words,
+                cold_len: cold_end,
+                ..descriptor
+            };
         }
-        if let Some(origins) = literal_origins {
-            core.literal_origins = origins;
-        }
-        assert!(append.len() <= core.literal_origins.capacity() - core.literal_origins.len());
-        for (index, entry) in append {
-            core.literal_origins.insert(index, entry);
-        }
-        core.young.words[descriptor.young_len..young_end].copy_from_slice(words.as_ref());
-        for offset in 0..starts.len() {
-            core.young
-                .set_start(
-                    descriptor.young_len + offset,
-                    DirectStartMetadata::allocated(starts.at(offset), placement),
-                )
-                .expect("the prepared tail retains its admitted start range");
-        }
-        core.descriptor = CanonicalDescriptor {
-            young_len: young_end,
-            young_fragment_words,
-            cold_len: cold_end,
-            ..descriptor
-        };
-        if !literal_origins_changed {
+        if !literal_origins_changed && !retain_workspace {
+            let core = self
+                .core
+                .as_deref_mut()
+                .expect("a live RegionSet owner retains one core");
             let direct_delta = collection::appended_direct_heap_word_stock(
                 core,
                 DirectSpace::Young,
@@ -11757,9 +11783,103 @@ impl RegionSetOwner {
             core.add_heap_word_stock(direct_delta);
             core.add_heap_word_stock(cold_delta);
         }
-        if literal_origins_changed {
-            self.refresh_heap_word_stock_from_oracle();
+        if literal_origins_changed || retain_workspace {
+            let mut workspace = match collection::prepare_heap_observation_workspace(self) {
+                Ok(workspace) => workspace,
+                Err(rejection) => {
+                    let retirement_incident = self.rollback_prepared_term_tail(
+                        descriptor,
+                        young_end,
+                        &mut replaced_literal_origins,
+                        appended_origin_indices,
+                    );
+                    return Err((rejection, retirement_incident));
+                }
+            };
+            let candidate_stock =
+                match collection::semantic_heap_word_stock_with_workspace(self, &mut workspace) {
+                    Ok(stock) => stock,
+                    Err(rejection) => {
+                        let retirement_incident = self.rollback_prepared_term_tail(
+                            descriptor,
+                            young_end,
+                            &mut replaced_literal_origins,
+                            appended_origin_indices,
+                        );
+                        return Err((rejection, retirement_incident));
+                    }
+                };
+            self.core
+                .as_deref_mut()
+                .expect("a live RegionSet owner retains one core")
+                .heap_word_stock = candidate_stock;
+            return Ok(retain_workspace.then_some(workspace));
         }
+        Ok(None)
+    }
+
+    fn rollback_prepared_term_tail(
+        &mut self,
+        descriptor: CanonicalDescriptor,
+        young_end: usize,
+        replaced_literal_origins: &mut Option<Vec<ResidentLiteralOrigin>>,
+        appended_origin_indices: Vec<usize>,
+    ) -> bool {
+        let mut retirement_incident = false;
+        let core = self
+            .core
+            .as_deref_mut()
+            .expect("a live RegionSet owner retains one core");
+        core.descriptor = descriptor;
+        for index in descriptor.young_len..young_end {
+            core.young.words[index] = ObjectStorageWord::uninitialized();
+            core.young
+                .set_start(index, DirectStartMetadata::heap(DirectStartShape::Vacant))
+                .expect("the prepared tail retains its admitted start range");
+        }
+        while core.cold.len() > descriptor.cold_len {
+            let record = core
+                .pop_record()
+                .expect("the appended descriptor remains initialized");
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop_cold_record(record);
+            })) {
+                retirement_incident = true;
+                core::mem::forget(payload);
+            }
+        }
+        if let Some(previous) = replaced_literal_origins.take() {
+            let candidate = core::mem::replace(&mut core.literal_origins, previous);
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(candidate)))
+            {
+                retirement_incident = true;
+                core::mem::forget(payload);
+            }
+        } else {
+            for index in appended_origin_indices.into_iter().rev() {
+                let entry = core.literal_origins.remove(index);
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(entry)))
+                {
+                    retirement_incident = true;
+                    core::mem::forget(payload);
+                }
+            }
+        }
+        retirement_incident
+    }
+
+    fn refresh_heap_word_stock_with_workspace(
+        &mut self,
+        workspace: &mut collection::B5HeapObservationWorkspace,
+    ) {
+        let stock = collection::semantic_heap_word_stock_with_workspace(self, workspace)
+            .expect("a validated unread graft fits its pre-admitted census workspace");
+        self.core
+            .as_deref_mut()
+            .expect("a live RegionSet owner retains one core")
+            .heap_word_stock = stock;
     }
 
     fn pin_active_writable_slots(&mut self, slots: &[usize]) {
