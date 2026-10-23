@@ -9810,7 +9810,10 @@ fn remap_prepared_term_build_tail_slots(
                     .origins
                     .map
                     .rewrite_shared_topology(&mut memo, &mut |key, value| {
-                        let rewrite_token = |token: &ResidentMapOriginToken| {
+                        let rewrite_token = |token: &ResidentMapOriginToken| -> Result<
+                            ResidentMapOriginToken,
+                            B5RelocationRejection,
+                        > {
                             let (word, generation) = remap_cold_append_word(
                                 source,
                                 first_logical_slot,
@@ -15919,6 +15922,9 @@ fn initialize_relocated_descriptors(
                 ResidentDescriptorInput::NativeRecord(ResidentNativeRecordDescriptor {
                     children: ResidentChildren::new(children),
                 })
+            }
+            DescriptorRecordKind::Vacant => {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
             }
         };
         faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(

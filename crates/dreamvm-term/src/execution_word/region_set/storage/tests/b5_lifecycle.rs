@@ -169,7 +169,7 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
     let old_backing = after_first_minor.core.old.words.as_ptr().addr();
     assert_eq!(after_first_minor.descriptor.cold_len, 2);
     assert_eq!(after_first_minor.core.cold_occupied, 1);
-    assert_eq!(after_first_minor.core.young_cold_slots.as_slice(), []);
+    assert!(after_first_minor.core.young_cold_slots.is_empty());
     assert_eq!(after_first_minor.core.free_cold_slots.as_slice(), [1]);
     assert!(after_first_minor.core.cold[1].record.is_vacant());
     assert_eq!(
@@ -198,7 +198,7 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
     assert_eq!(after_minor.descriptor.old_capacity, 2);
     assert_eq!(after_minor.descriptor.cold_len, 2);
     assert_eq!(after_minor.core.cold_occupied, 1);
-    assert_eq!(after_minor.core.young_cold_slots.as_slice(), []);
+    assert!(after_minor.core.young_cold_slots.is_empty());
     assert_eq!(after_minor.core.free_cold_slots.as_slice(), [1]);
     assert!(after_minor.core.cold[1].record.is_vacant());
     assert_eq!(
@@ -1812,12 +1812,13 @@ fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
     assert_eq!(overlap.deallocations, 0);
     assert_eq!(overlap.initialized_records_dropped, 0);
 
+    assert!(prepared.in_place_minor.is_none());
     let PreparedB5Collection {
         mut candidate,
         roots,
         report,
         retirement,
-        in_place_minor: None,
+        ..
     } = prepared;
     let retirement_incident = owner.commit_stopped_replacement(
         &mut candidate,

@@ -1266,6 +1266,9 @@ impl RegionSetOwner {
                                         work_charged
                                     );
                                 }
+                                DescriptorRecordKind::Vacant => {
+                                    return Err(RegionSetPortableHashRejection::Projection);
+                                }
                                 DescriptorRecordKind::ResidentResource
                                 | DescriptorRecordKind::ResidentMatchContext
                                 | DescriptorRecordKind::ResidentMapOrigin

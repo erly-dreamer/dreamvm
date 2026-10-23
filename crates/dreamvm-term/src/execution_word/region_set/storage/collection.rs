@@ -945,7 +945,7 @@ impl RegionSetOwner {
         let replacement_descriptor =
             collection.replacement_descriptor(&source, young_capacity_floor)?;
         if collection.preserve_old && mode == B5CollectionMode::Minor {
-            return prepare_in_place_minor_collection(
+            return Self::prepare_in_place_minor_collection(
                 lease,
                 &source,
                 roots,
@@ -1163,7 +1163,7 @@ fn prepare_in_place_minor_collection(
         .try_reserve_exact(promoted_words_len)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
     promoted_words.resize_with(promoted_words_len, ObjectStorageWord::uninitialized);
-    rewrite_collected_direct_words(
+    Self::rewrite_collected_direct_words(
         source,
         &collection.young_survivors,
         collection,
@@ -1200,7 +1200,7 @@ fn prepare_in_place_minor_collection(
     old_word_patches
         .try_reserve_exact(source.descriptor.old_len)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-    rewrite_collected_direct_words(
+    Self::rewrite_collected_direct_words(
         source,
         &collection.old,
         collection,
@@ -1216,7 +1216,13 @@ fn prepare_in_place_minor_collection(
     )?;
 
     let (cold_word_patches, hamt_origin_patches, slot_updates, dead_slots) =
-        prepare_in_place_minor_cold_patches(source, draft.core(), collection, faults, &mut work)?;
+        Self::prepare_in_place_minor_cold_patches(
+            source,
+            draft.core(),
+            collection,
+            faults,
+            &mut work,
+        )?;
     let free_slots_needed = source
         .core
         .free_cold_slots

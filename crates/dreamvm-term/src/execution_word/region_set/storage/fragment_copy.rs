@@ -4609,24 +4609,23 @@ impl FragmentCopyPlan {
         first_descriptor_slot: usize,
         record_plans: &[DescriptorRecordPlan],
     ) -> Result<(), FragmentHeapCopyRejection> {
-        let assign = |slot: &mut usize| {
+        let assign = |slot: usize| -> Result<usize, FragmentHeapCopyRejection> {
             let Some(ordinal) = slot.checked_sub(first_descriptor_slot) else {
-                return Ok(());
+                return Ok(slot);
             };
-            *slot = record_plans
+            let plan = record_plans
                 .get(ordinal)
-                .ok_or(FragmentHeapCopyRejection::InvalidReference)?
-                .index;
-            Ok(())
+                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+            Ok(plan.index)
         };
-        for object in &mut self.objects {
-            if object.reused.is_none()
-                && let FragmentCopyPlacement::Cold { zero_based_slot } = &mut object.placement
-            {
-                assign(zero_based_slot)?;
+        for object in self.objects.iter_mut() {
+            if object.reused.is_none() {
+                if let FragmentCopyPlacement::Cold { zero_based_slot } = &mut object.placement {
+                    *zero_based_slot = assign(*zero_based_slot)?;
+                }
             }
             if let Some(slot) = &mut object.binary_lease_slot {
-                assign(slot)?;
+                *slot = assign(*slot)?;
             }
         }
         Ok(())
