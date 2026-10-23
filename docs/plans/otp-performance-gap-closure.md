@@ -37,9 +37,10 @@ projections are design hypotheses, not current costs or completion estimates.
 Use current source and matched measurements to choose the highest-value
 remaining boundary. Large work is not a reason to substitute an easier task.
 
-1. Finish recurring slot/call overhead: current-process identity and operand
-   coordinate reuse, immutable BIF classification and call-site facts.
-   Preserve dynamic costs, panic containment, reductions and trace boundaries.
+1. Attribute and remove remaining recurring slot/call work on the retained
+   workloads. Immutable BIF row facts, current-process target selection and
+   scoped tuple coordinate reuse are integrated. Preserve dynamic costs, panic
+   containment, reductions and trace boundaries while finishing real consumers.
 2. Preserve physical Old storage and complete young-data collection through
    actual roots, literal, binary and cold-owner consumers. Extend ordinary
    stock coverage only with its matching semantic census and real consumers.
@@ -91,8 +92,12 @@ its status. [S2](../design/s2-slot-scoped-storage-access.md) is accepted under
 [ADR 0060](../decisions/0060-slot-scoped-storage-access.md), not a new
 implementation stage. The resident slot-request cell and typed heap lender
 serve interpreter, native and fitting-effect consumers; the old per-instruction
-callback and erased lender are deleted. Remaining operation costs belong to
-their current identity, operand and immutable call-fact consumers.
+callback and erased lender are deleted. Selected BIF rows retain their
+resolved cost/provider identity and immutable classification. Current-process
+queries avoid owned target reconstruction, and multi-field BIF/interpreter
+tuple reads reuse their checked coordinate. Remaining operation costs belong
+to their actual consumers and measured execution boundaries; these cuts do not
+establish numerical recovery.
 
 Finish the remaining [S3 effect boundaries](../design/s3-effects-commit-in-place.md):
 

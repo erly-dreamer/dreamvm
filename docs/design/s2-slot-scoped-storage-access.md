@@ -333,9 +333,10 @@ debit, and signal-fetch boundary do not move.
 - that the literal area is deferred to S5, and the flagged heap-size
   divergence.
 
-No new unsafe. The segment's source constructor copies integers and reuses
-the existing `live_header` dereference. Appends reuse the existing audited
-writer at `storage.rs:11398-11426`. ADR 0013's tagged-word kernel is untouched.
+The selected segment uses safe initialized buffers and typed cold records.
+Its scoped reads and fitting appends reuse that owner without new unsafe code.
+The former ADR 0013 tagged-word kernel is retired and grants no permission
+to restore it.
 
 ## 7. Scheduler-local accounting
 
@@ -448,9 +449,11 @@ Each item says what a missed qualification would look like.
 
 The selected segment, typed lender and resident request-cell consumers are
 integrated. Use the [working loop](../process/loop.md) for coherent batches and
-focused checks. Remaining identity, operand and call-fact costs live in the
-[performance plan](../plans/otp-performance-gap-closure.md); reopening an old
-commit sequence does not define their implementation boundaries.
+focused checks. Immutable BIF row facts, current-process target selection and
+scoped tuple reads serve their actual dispatch and interpreter consumers. The
+[performance plan](../plans/otp-performance-gap-closure.md) owns remaining
+execution costs; reopening an old commit sequence does not define their
+implementation boundaries.
 
 ## 11. Expected gain
 
