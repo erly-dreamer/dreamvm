@@ -13,6 +13,12 @@ run() ->
              fun() -> second_monitor(Dead, OtherDead) end,
              fun() -> signal_flush(Dead) end,
              fun() -> cancel(Dead) end,
+             fun() -> reduction_boundary(Dead) end,
+             fun() -> link_flush(Dead) end,
+             fun() -> unresolved_does_not_flush(Dead) end,
+             fun live_exit/0,
+             fun self_monitor/0,
+             fun caller_exit/0,
              fun unresolved/0,
              fun live_message/0,
              fun resolved_name/0,
@@ -93,10 +99,74 @@ cancel(Dead) ->
     Empty = receive {'DOWN', Ref, _, _, _} -> false after 0 -> true end,
     {cancel, Active, Empty}.
 
+reduction_boundary(Dead) ->
+    Ref = monitor(process, Dead),
+    spin(5000),
+    {reduction_boundary, down(Ref, Dead)}.
+
+spin(0) -> ok;
+spin(N) -> spin(N - 1).
+
+link_flush(Dead) ->
+    process_flag(trap_exit, true),
+    Ref = monitor(process, Dead),
+    true = link(Dead),
+    {messages, Messages} = process_info(self(), messages),
+    {link_flush, Messages =:= [{'DOWN', Ref, process, Dead, noproc},
+                              {'EXIT', Dead, noproc}]}.
+
+unresolved_does_not_flush(Dead) ->
+    Ref = monitor(process, Dead),
+    NameRef = monitor(process, monitor_publication_missing_name),
+    Object = {monitor_publication_missing_name, node()},
+    {messages, Messages} = process_info(self(), messages),
+    {monitors, Mons} = process_info(self(), monitors),
+    NameDown = receive {'DOWN', NameRef, process, Object, noproc} -> true
+               after 0 -> false end,
+    erlang:yield(),
+    {unresolved_does_not_flush, Messages =:= [], length(Mons) =:= 2,
+     NameDown, down(Ref, Dead)}.
+
+live_exit() ->
+    Peer = spawn(fun() -> receive stop -> ok end end),
+    Ref = monitor(process, Peer),
+    exit(Peer, kill),
+    receive {'DOWN', Ref, process, Peer, killed} -> {live_exit, true}
+    after 2000 -> error(live_exit_timeout)
+    end.
+
+self_monitor() ->
+    Ref = monitor(process, self()),
+    {monitors, Mons} = process_info(self(), monitors),
+    erlang:yield(),
+    {self_monitor, Mons =:= [],
+     receive {'DOWN', Ref, _, _, _} -> false after 0 -> true end}.
+
+caller_exit() ->
+    Peer = spawn(fun() ->
+        receive {inspect, Caller} ->
+            {monitored_by, Observers} = process_info(self(), monitored_by),
+            Caller ! {after_exit, Observers =:= []}
+        after 2000 -> error(exit_peer_timeout)
+        end
+    end),
+    {Caller, Ref} = spawn_monitor(fun() -> monitor(process, Peer), ok end),
+    receive {'DOWN', Ref, process, Caller, normal} -> ok
+    after 2000 -> error(caller_exit_timeout)
+    end,
+    Peer ! {inspect, self()},
+    receive {after_exit, Empty} -> {caller_exit, Empty}
+    after 2000 -> error(exit_observe_timeout)
+    end.
+
 unresolved() ->
     Ref = monitor(process, monitor_publication_missing_name),
     Object = {monitor_publication_missing_name, node()},
-    {unresolved, down(Ref, Object)}.
+    {messages, Messages} = process_info(self(), messages),
+    {monitors, Mons} = process_info(self(), monitors),
+    Immediate = receive {'DOWN', Ref, process, Object, noproc} -> true
+                after 0 -> false end,
+    {unresolved, Messages =:= [], Mons =:= [{process, Object}], Immediate}.
 
 live_message() ->
     Peer = spawn(fun() ->

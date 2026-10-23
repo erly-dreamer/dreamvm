@@ -139,6 +139,23 @@ message removal honors the existing GC-desired yield before further bytecode.
 
 ## Arrivals, signals, and wake invariants
 
+A logical BEAM turn parks one outgoing local process MONITOR in its existing
+origin metadata before looking up the target. This applies to live and dead
+pids and resolved local names. Another local process monitor, a same-target
+non-message signal, a message to that live target, or actual schedule-out
+publishes it. Self-sends and messages to an already dead target do not.
+Dispatcher reentry and same-turn native restoration retain the pending request;
+quiet native budget refill declines it. The completed-slot FIFO retains the
+original result and close across publication refusal before another BEAM body
+runs. Demonitor cancels an unpublished request without a target withdrawal.
+
+Unresolved local names publish their noproc DOWN immediately without arming a
+caller self-fetch. Receive can fetch it; self introspection alone need not.
+Native HostOp acknowledgements retain their separate immediate-publication
+contract. These rules follow pinned OTP `proc_queue_signal`,
+`erts_proc_sig_send_pending` and `prepend_pending_sig_maybe`; the unsettled
+`monitor_publication_oracle` complements settled effect-script coverage.
+
 There is one logical resident mailbox and accepted arrival order across BEAM
 and Rust execution modes. Cross-home producers resolve an exact PID route,
 admit a complete message/control batch to lazy `ArrivalIngress`, then post a

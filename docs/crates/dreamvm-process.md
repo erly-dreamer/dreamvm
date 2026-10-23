@@ -175,6 +175,14 @@ is ignored. A `killed` link signal remains ordinary and trappable. Port exits
 read current `trap_exit` at fold, converting in place or selecting full teardown.
 A self fatal Port signal arms drain before another instruction is observable.
 
+The outgoing monitor origin also owns the optional reference of a local
+MONITOR parked by a logical BEAM turn. Its target, registered-name identity,
+custom tag, alias and priority stay in the existing origin maps. The reference
+is scalar detached metadata in GC and complete-owner transfer. Publication
+preadmits local Action storage before consuming its signal; refusal retains
+the original origin for scheduler retry. Matching cancellation clears the
+pending reference together with the origin.
+
 ## Root and publication contracts
 
 Resident messages store one `ExecutionWord`; a live sequence label is a second

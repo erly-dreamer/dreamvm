@@ -12730,6 +12730,28 @@ impl Scheduler {
         &mut self,
         slot: crate::PendingSelectedCompletedSlot,
     ) -> RunResult {
+        // Every same-turn dispatcher, materialization and native return has
+        // already resumed above. This holder is the actual schedule-out edge:
+        // no other BEAM body may run until its parked MONITOR is published.
+        // Refusal retains the original result and close in the existing FIFO.
+        let observer = match &slot.driven.value.0 {
+            RunResult::Yielded(pid)
+            | RunResult::Waiting(pid)
+            | RunResult::ResidentActionWait(pid) => Some(pid.clone()),
+            _ => None,
+        };
+        if slot.driven.prepared_terminal.is_none()
+            && observer.as_ref().is_some_and(|observer| {
+                self.kernel
+                    .with_resident_owner(|owner| {
+                        owner.flush_pending_local_monitor_for(observer, None)
+                    })
+                    .is_err()
+            })
+        {
+            self.pending_profile_events.push_completed_slot(slot);
+            return RunResult::ProfileDeliveryWait;
+        }
         let crate::PendingSelectedCompletedSlot {
             driven,
             on_load_effect,

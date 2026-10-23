@@ -127,22 +127,19 @@ record must not contribute agreement claims.
 
 <a id="1-the-interop-buildout"></a>
 
-### Unsettled signal ordering differs from OTP for self-directed effects
+### Unsettled self-alias ordering needs a focused differential
 
 `crates/dreamvm-cli/tests/dream_effect_script_diff.rs` settles every step, so
-it compares delivered effects. Without that pause it finds two divergences
-that predate it, both about a signal a process sends to itself and the
-process's own immediate state:
+it compares delivered effects. Its historical unsettled self-alias divergence
+needs a current reproduction: an alias send followed by `unalias/1` without a
+receive between let DREAM deliver a message that OTP discarded. The current
+receiver checks alias lifetime at fold time, so the historical failure alone
+does not establish a remaining defect. Compare that unsettled shape against
+the pinned OTP before changing its owner or lifting the generator's pause.
 
-- `monitor/3` on a dead pid: OTP queues the `noproc` DOWN behind later
-  self-sends and keeps the monitor listed until the signal queue is fetched;
-  DREAM delivers the DOWN in program order and drops the monitor at once.
-- An alias send to one's own alias followed by `unalias/1` with no receive
-  between: OTP drops the message (the unalias wins over the signal in
-  transit); DREAM delivers it.
-
-Settle the ordering rule against OTP's signal-queue fetch points, then lift
-the pause for the shapes that match.
+Local monitor publication has its own unsettled real-BEAM differential in
+`monitor_publication_oracle`. Its contract is outgoing MONITOR publication,
+including live targets, rather than an alternative signal-fetch rule.
 
 ### The interop buildout
 

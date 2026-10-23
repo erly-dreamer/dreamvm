@@ -4706,6 +4706,11 @@ pub struct ProcessRareState {
     /// contract (two-half invariant) documented on the former inline field.
     pub monitors_out: RefRegistryMap<OutgoingMonitorTarget>,
 
+    /// The local process MONITOR parked by the current logical BEAM turn.
+    /// Target identity and every option remain in the canonical origin maps.
+    /// Scheduler lease restoration alone does not publish this request.
+    pub pending_local_monitor: Option<DreamRef>,
+
     /// Selected custom DOWN tags owned by this monitor origin.
     ///
     /// The default runtime keeps detached compatibility terms in the physical
@@ -4931,6 +4936,7 @@ impl ProcessRareState {
             priority_links,
             priority_port_links,
             monitors_out,
+            pending_local_monitor,
 
             selected_monitor_tags,
             priority_monitors_out,
@@ -5019,6 +5025,7 @@ impl ProcessRareState {
         let _: &PidRegistrySet = priority_links;
         let _: &PortRegistrySet = priority_port_links;
         let _: &RefRegistryMap<OutgoingMonitorTarget> = monitors_out;
+        let _: &Option<DreamRef> = pending_local_monitor;
 
         let _: &RefRegistryMap<OwnedTerm> = selected_monitor_tags;
         let _: &RefRegistrySet = priority_monitors_out;
@@ -5128,6 +5135,7 @@ impl ProcessRareState {
             priority_links: PidRegistrySet::new(identity_domain.clone()),
             priority_port_links: PortRegistrySet::new(identity_domain.clone()),
             monitors_out: RefRegistryMap::new(identity_domain.clone()),
+            pending_local_monitor: None,
 
             selected_monitor_tags: RefRegistryMap::new(identity_domain.clone()),
             priority_monitors_out: RefRegistrySet::new(identity_domain.clone()),
@@ -10458,7 +10466,11 @@ impl Process {
         &mut self,
         monitor_ref: &DreamRef,
     ) -> Option<OutgoingMonitorTarget> {
-        self.rare_opt_mut()?.monitors_out.remove(monitor_ref)
+        let rare = self.rare_opt_mut()?;
+        if rare.pending_local_monitor.as_ref() == Some(monitor_ref) {
+            rare.pending_local_monitor = None;
+        }
+        rare.monitors_out.remove(monitor_ref)
     }
 
     /// Read the original DOWN purpose while its payload remains deferred.
@@ -10623,6 +10635,9 @@ impl Process {
     #[doc(hidden)]
     pub fn commit_selected_process_demonitor_origin(&mut self, monitor_ref: &DreamRef) -> bool {
         self.rare_opt_mut().is_some_and(|rare| {
+            if rare.pending_local_monitor.as_ref() == Some(monitor_ref) {
+                rare.pending_local_monitor = None;
+            }
             let active = rare.monitors_out.remove(monitor_ref).is_some();
             rare.priority_monitors_out.remove(monitor_ref);
             rare.alias_monitors_out.remove(monitor_ref);
@@ -12549,6 +12564,7 @@ struct ProcessRareOwnerFlight {
     priority_links: PidRegistrySet,
     priority_port_links: PortRegistrySet,
     monitors_out: RefRegistryMap<OutgoingMonitorTarget>,
+    pending_local_monitor: Option<DreamRef>,
     selected_monitor_tags: RefRegistryMap<OwnedTerm>,
     priority_monitors_out: RefRegistrySet,
     alias_monitors_out: RefRegistryMap<AliasMonitorMode>,
@@ -12680,6 +12696,7 @@ impl ProcessRareStateBox {
             priority_links,
             priority_port_links,
             monitors_out,
+            pending_local_monitor,
             selected_monitor_tags,
             priority_monitors_out,
             alias_monitors_out,
@@ -12761,6 +12778,7 @@ impl ProcessRareStateBox {
             priority_links,
             priority_port_links,
             monitors_out,
+            pending_local_monitor,
             selected_monitor_tags,
             priority_monitors_out,
             alias_monitors_out,
@@ -12871,6 +12889,7 @@ impl ProcessRareOwnerFlight {
             priority_links,
             priority_port_links,
             monitors_out,
+            pending_local_monitor,
             selected_monitor_tags,
             priority_monitors_out,
             alias_monitors_out,
@@ -12951,6 +12970,7 @@ impl ProcessRareOwnerFlight {
             priority_links,
             priority_port_links,
             monitors_out,
+            pending_local_monitor,
             selected_monitor_tags,
             priority_monitors_out,
             alias_monitors_out,

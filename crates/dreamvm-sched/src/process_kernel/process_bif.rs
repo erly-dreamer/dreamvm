@@ -106,10 +106,6 @@ pub(crate) enum PreparedSelectedProcessMonitor {
     },
     Local {
         origin: OutgoingMonitorTarget,
-        target: DreamPid,
-        registered_name: Option<AtomIndex>,
-        monitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
-        noproc: dreamvm_process::PreparedResidentSignalDelivery,
     },
     Remote {
         origin: OutgoingMonitorTarget,

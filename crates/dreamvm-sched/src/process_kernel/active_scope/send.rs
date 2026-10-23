@@ -170,6 +170,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         target: crate::task::PendingResidentSendTarget,
         policy: dreamvm_interp::SelectedSendPolicy,
     ) -> Result<PreparedSelectedSendDestination, crate::task::PendingResidentSendTarget> {
+        use crate::task::PendingResidentSendTarget as Target;
+        let peer = match &target {
+            Target::Pid(peer)
+            | Target::Registered { target: peer, .. }
+            | Target::LocalRegistered {
+                target: Some(peer), ..
+            } => Some(peer.clone()),
+            Target::Alias(alias) => self.context.state.resolve_alias(alias),
+            _ => None,
+        };
+        if let Some(peer) = peer {
+            // OTP prepends a parked MONITOR only after a message send finds
+            // a live recipient. Sending to an already dead pid leaves it parked.
+            if self
+                .context
+                .state
+                .prepare_resident_delivery_route(&peer)
+                .is_ok_and(|route| route.is_some())
+                && self
+                    .context
+                    .flush_pending_local_monitor(Some(&peer))
+                    .is_err()
+            {
+                return Err(target);
+            }
+        }
         let sender = &self
             .context
             .residents

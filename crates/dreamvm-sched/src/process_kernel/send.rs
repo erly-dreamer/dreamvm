@@ -455,6 +455,9 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
         return Outcome::Miss;
     };
+    if context.flush_pending_local_monitor(Some(target)).is_err() {
+        return Outcome::Miss;
+    }
     let Some((target, action)) = route.prepare_owner_local_message_copy(context) else {
         return Outcome::Miss;
     };
@@ -764,7 +767,7 @@ fn try_dispatcher_relationship(
                 dreamvm_process::process_bif::SelectedMonitorTarget::Pid(target),
                 vm,
             ) {
-                Ok(setup @ PreparedSelectedProcessMonitor::Local { monitor: None, .. }) => setup,
+                Ok(setup @ PreparedSelectedProcessMonitor::Local { .. }) => setup,
                 _ => return Outcome::Miss,
             };
             let options = match context

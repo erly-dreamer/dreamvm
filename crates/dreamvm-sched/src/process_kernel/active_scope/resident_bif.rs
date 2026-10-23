@@ -9,7 +9,7 @@ struct RunningSocketRegistrySender<'borrow, 'scope> {
     from: dreamvm_term::Pid,
     prepared: Option<
         Option<
-            dreamvm_process::PreparedResidentSourceFreeMessageDelivery<
+            dreamvm_process::PreparedResidentDeliveryCommit<
                 crate::resident_store::PreparedPendingResident,
             >,
         >,

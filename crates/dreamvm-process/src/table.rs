@@ -3393,17 +3393,17 @@ pub struct PreparedResidentSignalDelivery {
     batch: PreparedResidentDeliveryBatch,
 }
 
-/// One source-free message with its original owner-local allocation admitted.
-/// Routed messages retain their existing route, producer and wake transaction.
+/// One signal or source-free message with its local Action storage admitted.
+/// Routed deliveries retain their original producer and wake transaction.
 #[doc(hidden)]
-#[must_use = "a prepared source-free message must commit or retire"]
-pub struct PreparedResidentSourceFreeMessageDelivery<Local> {
+#[must_use = "a prepared resident delivery must commit or retire"]
+pub struct PreparedResidentDeliveryCommit<Local> {
     delivery: PreparedResidentSignalDelivery,
     local: Option<(Local, Option<crate::PreparedOwnerLocalArrivalStorage>)>,
 }
 
-impl<Local> PreparedResidentSourceFreeMessageDelivery<Local> {
-    /// Commit the original message after its producer has accepted the effect.
+impl<Local> PreparedResidentDeliveryCommit<Local> {
+    /// Commit the original delivery after its producer has accepted the effect.
     ///
     /// # Errors
     /// Returns an exact postpublication incident for the original caller owner.
@@ -3443,8 +3443,7 @@ impl PreparedResidentSignalDelivery {
     pub fn prepare_source_free_message_commit<O: ResidentOwner>(
         self,
         owner: &mut O,
-    ) -> Result<Option<PreparedResidentSourceFreeMessageDelivery<O::PreparedOwnerLocalArrival>>, ()>
-    {
+    ) -> Result<Option<PreparedResidentDeliveryCommit<O::PreparedOwnerLocalArrival>>, ()> {
         assert!(
             matches!(self.batch, PreparedResidentDeliveryBatch::Message(_)),
             "source-free preadmission owns one message"
@@ -3458,11 +3457,38 @@ impl PreparedResidentSignalDelivery {
         } else {
             None
         };
-        Ok(Some(PreparedResidentSourceFreeMessageDelivery {
+        Ok(Some(PreparedResidentDeliveryCommit {
             delivery: self,
             local,
         }))
     }
+    /// Admit local Action storage before publishing a retained signal.
+    /// Refusal leaves the producer's original semantic source unchanged.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_signal_commit<O: ResidentOwner>(
+        self,
+        owner: &mut O,
+    ) -> Result<Option<PreparedResidentDeliveryCommit<O::PreparedOwnerLocalArrival>>, ()> {
+        assert!(matches!(
+            self.batch,
+            PreparedResidentDeliveryBatch::Signal(_)
+        ));
+        let local = if let PreparedResidentDeliveryTarget::OwnerLocal(target) = &self.route {
+            let storage = crate::PreparedOwnerLocalArrivalStorage::try_new().map_err(|_| ())?;
+            let Some(prepared) = owner.prepare_owner_local_arrival(target)? else {
+                return Ok(None);
+            };
+            Some((prepared, Some(storage)))
+        } else {
+            None
+        };
+        Ok(Some(PreparedResidentDeliveryCommit {
+            delivery: self,
+            local,
+        }))
+    }
+
     /// Borrow the exact PID of this original admitted delivery target.
     #[doc(hidden)]
     #[must_use]
@@ -5564,6 +5590,11 @@ pub fn prepare_selected_owner_exit<DetachError>(
             let monitors_out = process.rare_opt().map_or_else(Vec::new, |rare| {
                 rare.monitors_out
                     .iter()
+                    // An unpublished local request has no target half to
+                    // withdraw. Its origin and options retire with this body.
+                    .filter(|(reference, _)| {
+                        rare.pending_local_monitor.as_ref() != Some(*reference)
+                    })
                     .map(|(reference, target)| (reference.clone(), target.clone()))
                     .collect()
             });

@@ -494,6 +494,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             _ => None,
         };
+        if let Some((pid, _)) = &local {
+            self.context
+                .flush_pending_local_monitor(Some(pid))
+                .map_err(|_| Failure::TerminalInstall)?;
+        }
         let destination = if let Some((pid, alias)) = local {
             match self
                 .context
@@ -1276,6 +1281,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .map_err(|_| Failure::TerminalInstall)?;
             return Ok(Prepared::Priority { target, priority });
         }
+        self.context
+            .flush_pending_local_monitor(Some(&target))
+            .map_err(|_| Failure::TerminalInstall)?;
         let exact_local = target.local_parts(self.identity_domain()).is_some();
         let stale_local = !exact_local && self.context.state.is_local_node(&target.node_atom());
         if unlink {
@@ -2157,6 +2165,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 reference,
                 save_calls,
             }) => {
+                self.context
+                    .flush_pending_local_monitor(Some(&target))
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                 let route = self
                     .context
                     .state
@@ -2938,6 +2949,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::PreparedResidentLinkDeliveryCommit as Commit;
+        self.context
+            .flush_pending_local_monitor(Some(&target))
+            .map_err(|_| Failure::HolderAllocation)?;
         let target_route = self
             .context
             .state
@@ -3091,6 +3105,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         effect: dreamvm_process::SelectedProcessBifEffect,
     ) -> Result<PreparedSelectedProcessBifEffect, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_interp::ResidentStatelessBifFailure;
+
+        use dreamvm_process::SelectedProcessBifEffect as Effect;
+        let ordered_peer = match &effect {
+            Effect::SystemTask { target, .. }
+            | Effect::ProcessSuspension { target, .. }
+            | Effect::ProcessLiveness { target, .. }
+            | Effect::Introspection { target, .. }
+            | Effect::GroupLeader(
+                dreamvm_process::process_bif::SelectedGroupLeaderOperation::Request {
+                    target, ..
+                },
+            ) => Some(target),
+            _ => None,
+        };
+        if let Some(target) = ordered_peer {
+            self.context
+                .flush_pending_local_monitor(Some(target))
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        }
 
         match effect {
             dreamvm_process::SelectedProcessBifEffect::Apply(_)

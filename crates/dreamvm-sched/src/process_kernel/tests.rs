@@ -9789,7 +9789,7 @@ fn deferred_dead_monitor_has_no_down_until_commit() {
             .with_resident(&observer, |observer| observer.inbox.message_len())
             .expect("observer remains alive"),
         1,
-        "a completed monitor retains BEAM's immediate noproc DOWN"
+        "native HostOp acknowledgement follows immediate noproc DOWN publication"
     );
 }
 
