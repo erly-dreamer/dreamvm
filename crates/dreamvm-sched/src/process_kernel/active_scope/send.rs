@@ -4518,6 +4518,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .or(local_containment)
             .expect("the exact local or retained containment precedes publication");
 
+        let mut payload = payload;
+        let pending_monitor = if let PendingResidentSendPayload::Ready(delivery) = &mut payload {
+            match self.context.prepare_message_pending_monitor(delivery) {
+                Ok(reference) => reference,
+                Err(()) => {
+                    drop(postpublication_containment);
+                    return RunningResidentSendSettlement::Retry(
+                        crate::task::PendingResidentSend::Prepared {
+                            admission: None,
+                            completion,
+                            ordinary,
+                            seq_trace,
+                            payload,
+                        },
+                    );
+                }
+            }
+        } else {
+            None
+        };
         if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
             crate::host_attachment::retire_panic_contained(incident);
             let failure =
@@ -4527,8 +4547,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut remote_fiber_receipt = None;
         match payload {
             PendingResidentSendPayload::Ready(delivery) => {
-                let committed = self.context.commit_message_with_pending_monitor(delivery);
+                let committed = self
+                    .context
+                    .commit_message_with_pending_monitor(delivery, pending_monitor);
                 if let Ok(Err(delivery)) = committed {
+                    // Trace publication already committed. The retained Ready
+                    // payload retries destination admission, with empty trace
+                    // receipts so neither events nor source work repeat.
                     drop(postpublication_containment);
                     return RunningResidentSendSettlement::Retry(
                         crate::task::PendingResidentSend::Prepared {

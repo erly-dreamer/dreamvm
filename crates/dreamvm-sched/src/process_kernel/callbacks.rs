@@ -2590,38 +2590,42 @@ impl ResidentCallbackContext<'_, '_> {
         Some((reference.clone(), process.pid.clone(), name))
     }
 
+    pub(crate) fn prepare_message_pending_monitor(
+        &self,
+        delivery: &mut dreamvm_process::PreparedResidentSignalDelivery,
+    ) -> Result<Option<DreamRef>, ()> {
+        if !self.monitor_target_is_live(delivery.destination_pid()) {
+            return Ok(None);
+        }
+        let Some((reference, observer, name)) =
+            self.pending_local_monitor_for(delivery.destination_pid())
+        else {
+            return Ok(None);
+        };
+        delivery.prepend_process_monitor(reference.clone(), observer, name)?;
+        Ok(Some(reference))
+    }
+
     pub(crate) fn commit_message_with_pending_monitor(
         &mut self,
-        mut delivery: dreamvm_process::PreparedResidentSignalDelivery,
+        delivery: dreamvm_process::PreparedResidentSignalDelivery,
+        reference: Option<DreamRef>,
     ) -> std::thread::Result<Result<bool, dreamvm_process::PreparedResidentSignalDelivery>> {
-        let pending = self
-            .monitor_target_is_live(delivery.destination_pid())
-            .then(|| self.pending_local_monitor_for(delivery.destination_pid()))
-            .flatten();
-        if pending.is_none() {
+        if reference.is_none() {
             return dreamvm_process::commit_prepared_resident_signal_delivery(self, delivery)
                 .map(Ok);
         }
-        if let Some((reference, observer, name)) = &pending
-            && delivery
-                .prepend_process_monitor(reference.clone(), observer.clone(), name.clone())
-                .is_err()
-        {
-            return Ok(Err(delivery));
-        }
         match dreamvm_process::commit_prepared_resident_delivery_recover(self, delivery)? {
             Ok(accepted) => {
-                if accepted && let Some((reference, _, _)) = pending {
+                if accepted {
                     let rare = self.selected_relationship_process_mut().rare_mut();
-                    assert_eq!(rare.pending_local_monitor.as_ref(), Some(&reference));
+                    assert_eq!(rare.pending_local_monitor, reference);
                     rare.pending_local_monitor = None;
                 }
                 Ok(Ok(accepted))
             }
             Err(mut delivery) => {
-                if pending.is_some() {
-                    delivery.remove_process_monitor_prefix();
-                }
+                delivery.remove_process_monitor_prefix();
                 Ok(Err(delivery))
             }
         }
