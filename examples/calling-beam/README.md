@@ -26,6 +26,11 @@ resolution. Late replies to an expired alias are discarded, and the target
 service keeps running. Dropping a dispatched call future terminates its
 caller. Thread bodies use the same context method without `.await`.
 
+The same example returns an open BEAM value beside a Rust `Resource` in a
+typed service reply. The value is a large map with binary payloads and an
+anonymous fun. The reply keeps it as `OwnedTerm`, then sends that owner back
+to `maps:size/1` without projecting the map's children into Rust types.
+
 ## Run it
 
 OTP and Elixir come from filesystem roots, so there is no build step of its
@@ -56,6 +61,7 @@ Expected output:
    scheduler fiber  = Total { cents: 850 }
    Node::eval_mfa   = Total { cents: 850 }
    process service call = 42, same pid = true
+   nested retained reply = session 7, opaque map size 41
 4. what failure looks like
    raised     -> ImportError::Raised(error)
    timed out  -> EvalError::Timeout

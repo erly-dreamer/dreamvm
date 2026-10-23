@@ -2,8 +2,7 @@
 
 use dreamvm_bif_traits::{KernelMask, Sig};
 use dreamvm_nif::{
-    Decode, NodeId, NodeKind, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
-    OwnedTerm, TermDocument,
+    Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
 };
 use dreamvm_term::{OwnedTermRolePath, OwnedTermRoleSelectionFailure, Pid, Ref};
 use erly_symbols::{Atom, NodeName};
@@ -1837,37 +1836,6 @@ impl<T: Decode> SelectedDeliverySession<T> {
                                 .into_roles()
                                 .pop()
                                 .expect("one typed payload role");
-                            if let Some((_, EnvelopeHeader::MagicRef(reference))) =
-                                probe.headers.iter().find(|(path, _)| *path == payload)
-                            {
-                                // The one-node document is the complete scalar
-                                // announcement already validated by the root
-                                // cursor. A mismatch must not publish recovery
-                                // associations for an untouched foreign owner.
-                                use dreamvm_bif_traits::{TermDocumentParts, TermNode};
-                                let document =
-                                    TermDocument::from_bounded_visit(TermDocumentParts {
-                                        nodes: vec![TermNode {
-                                            kind: NodeKind::Reference(reference.clone()),
-                                            parent: None,
-                                            first_child: None,
-                                            last_child: None,
-                                            next_sibling: None,
-                                        }],
-                                        root: NodeId(0),
-                                        limbs: Vec::new(),
-                                        bytes: Vec::new(),
-                                        native_field_names: Vec::new(),
-                                    });
-                                if T::begin_decode(&document, document.root()).is_err() {
-                                    return Self::finish_source(
-                                        source,
-                                        SelectedDeliveryDraft::foreign(),
-                                        self.scope,
-                                        charged,
-                                    );
-                                }
-                            }
                             self.phase = SelectedDeliveryPhase::Typed {
                                 source,
                                 decode: OwnedDecodeSession::new(payload_source),

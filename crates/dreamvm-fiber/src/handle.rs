@@ -197,7 +197,22 @@ pub enum CallError {
     ServerDown(OwnedTerm),
     /// The reply arrived but did not decode into `R::Reply`: a protocol
     /// mismatch where the server answered a shape the caller does not expect.
-    Decode(dreamvm_nif::ConvError),
+    /// `source` is the exact detached reply, so callers can inspect it or try
+    /// another decoder without repeating the request.
+    Decode {
+        /// Exact reply value whose typed conversion failed.
+        source: OwnedTerm,
+        /// Typed shape mismatch.
+        error: dreamvm_nif::ConvError,
+    },
+    /// The reply could not be projected or retained by the selected decoder.
+    /// `source` remains available for inspection or a later retry.
+    DecodeRejected {
+        /// Exact reply value whose typed conversion was rejected.
+        source: OwnedTerm,
+        /// Projection, resource, or storage rejection.
+        rejection: dreamvm_nif::OwnedDecodeRejection,
+    },
     /// The reply did not have the protocol shape required by the operation.
     InvalidReply,
     /// The reply deadline elapsed with no reply and no `DOWN`.
@@ -212,7 +227,10 @@ impl std::fmt::Display for CallError {
             Self::Resolve(error) => write!(f, "call destination resolver failed: {error}"),
             Self::EncodingUnavailable => f.write_str("call request encoding could not be prepared"),
             Self::ServerDown(reason) => write!(f, "call server exited: {reason:?}"),
-            Self::Decode(error) => write!(f, "call reply decode failed: {error}"),
+            Self::Decode { error, .. } => write!(f, "call reply decode failed: {error}"),
+            Self::DecodeRejected { rejection, .. } => {
+                write!(f, "call reply decode was rejected: {rejection:?}")
+            }
             Self::InvalidReply => f.write_str("call reply had an invalid protocol shape"),
             Self::Timeout => f.write_str("call timed out"),
         }
@@ -223,7 +241,7 @@ impl std::error::Error for CallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Unroutable(error) => Some(error),
-            Self::Decode(error) => Some(error),
+            Self::Decode { error, .. } => Some(error),
             Self::Resolve(error) => Some(error),
             _ => None,
         }
@@ -309,8 +327,21 @@ pub enum EvalError {
         /// Exact stacktrace supplied by the runner.
         stacktrace: OwnedTerm,
     },
-    /// The return value did not decode into the requested Rust type.
-    Decode(dreamvm_nif::ConvError),
+    /// The return value did not decode into the requested Rust type. The exact
+    /// source remains available for inspection or another decoder.
+    Decode {
+        /// Exact detached eval result whose typed conversion failed.
+        source: OwnedTerm,
+        /// Typed shape mismatch.
+        error: dreamvm_nif::ConvError,
+    },
+    /// The returned source could not be projected or retained by the decoder.
+    DecodeRejected {
+        /// Exact detached eval result whose conversion was rejected.
+        source: OwnedTerm,
+        /// Projection, resource, or storage rejection.
+        rejection: dreamvm_nif::OwnedDecodeRejection,
+    },
 }
 
 impl std::fmt::Display for EvalError {
@@ -345,7 +376,10 @@ impl std::fmt::Display for EvalError {
                 f,
                 "eval raised {class:?}: reason {reason:?}, stacktrace {stacktrace:?}"
             ),
-            Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
+            Self::Decode { error, .. } => write!(f, "eval reply decode failed: {error}"),
+            Self::DecodeRejected { rejection, .. } => {
+                write!(f, "eval reply decode was rejected: {rejection:?}")
+            }
         }
     }
 }
@@ -357,7 +391,7 @@ impl std::error::Error for EvalError {
                 Some(source)
             }
 
-            Self::Decode(error) => Some(error),
+            Self::Decode { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -534,17 +568,25 @@ impl<'y> Fiber<'y> {
                     session: pending,
                     request: OwnedDecodeCapacityRequest::CursorWork(required),
                     ..
-                } => {
-                    session = pending
-                        .reserve_cursor_capacity(required)
-                        .unwrap_or_else(|failure| failure.session);
-                    self.yield_decode_slice();
-                }
+                } => match pending.reserve_cursor_capacity(required) {
+                    Ok(reserved) => {
+                        session = reserved;
+                        self.yield_decode_slice();
+                    }
+                    Err(failure) => {
+                        return Err(CallError::DecodeRejected {
+                            source: failure.session.into_source(),
+                            rejection: dreamvm_nif::OwnedDecodeRejection::Storage,
+                        });
+                    }
+                },
                 OwnedDecodeProgress::NeedCapacity {
                     session: pending, ..
                 } => {
-                    session = pending;
-                    self.yield_decode_slice();
+                    return Err(CallError::DecodeRejected {
+                        source: pending.into_source(),
+                        rejection: dreamvm_nif::OwnedDecodeRejection::Storage,
+                    });
                 }
                 OwnedDecodeProgress::Ready { source, value, .. } => {
                     retire_contained(source);
@@ -554,10 +596,11 @@ impl<'y> Fiber<'y> {
                     source, rejection, ..
                 } => {
                     let result = match rejection {
-                        OwnedDecodeRejection::Typed(error) => CallError::Decode(error),
-                        _ => CallError::InvalidReply,
+                        OwnedDecodeRejection::Typed(error) => {
+                            CallError::Decode { source, error }
+                        }
+                        rejection => CallError::DecodeRejected { source, rejection },
                     };
-                    retire_contained(source);
                     return Err(result);
                 }
             }
@@ -1197,7 +1240,9 @@ impl<'y> Fiber<'y> {
         };
         self.decode_owned::<Pid>(result)
             .map_err(|error| match error {
-                CallError::Decode(_) => {
+                CallError::Decode { source, .. }
+                | CallError::DecodeRejected { source, .. } => {
+                    retire_contained(source);
                     CallError::ServerDown(OwnedTerm::portable_atom(Atom::known("noproc")))
                 }
                 error => error,
@@ -1453,13 +1498,7 @@ impl<'y> Fiber<'y> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let outcome = self.eval_raw_owned(module, function, args, timeout)?;
-        self.decode_owned(outcome).map_err(|error| match error {
-            CallError::Decode(error) => EvalError::Decode(error),
-            _ => EvalError::Decode(dreamvm_nif::ConvError::wrong_type(
-                "typed eval result",
-                "undecodable selected term",
-            )),
-        })
+        self.decode_owned(outcome).map_err(call_decode_to_eval_error)
     }
 
     /// Selected counterpart of [`Self::eval_mfa`] using destination recipes.
@@ -1489,13 +1528,7 @@ impl<'y> Fiber<'y> {
             args,
             timeout,
         )?;
-        self.decode_owned(outcome).map_err(|error| match error {
-            CallError::Decode(error) => EvalError::Decode(error),
-            _ => EvalError::Decode(dreamvm_nif::ConvError::wrong_type(
-                "typed eval result",
-                "undecodable selected term",
-            )),
-        })
+        self.decode_owned(outcome).map_err(call_decode_to_eval_error)
     }
 
     /// Selected open-term eval using canonical owners as recipe roles.
@@ -1655,8 +1688,21 @@ impl FiberImportHost for Fiber<'_> {
                     },
                     reg,
                 ),
-                EvalError::Decode(error) => ImportError::Decode(error),
+                EvalError::Decode { source, error } => ImportError::Decode { source, error },
+                EvalError::DecodeRejected { source, rejection } => {
+                    ImportError::DecodeRejected { source, rejection }
+                }
             })
+    }
+}
+
+fn call_decode_to_eval_error(error: CallError) -> EvalError {
+    match error {
+        CallError::Decode { source, error } => EvalError::Decode { source, error },
+        CallError::DecodeRejected { source, rejection } => {
+            EvalError::DecodeRejected { source, rejection }
+        }
+        _ => unreachable!("owned result decoding returns only decode failures"),
     }
 }
 

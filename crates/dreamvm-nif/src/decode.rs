@@ -1,13 +1,493 @@
 //! Resumable and bounded term decoding states and sessions.
 
-use dreamvm_bif_traits::{TermDocument, TermNodeId as NodeId, TermNodeKind as NodeKind};
 use dreamvm_term::{
-    OwnedTerm, OwnedTermVisitCursorCapacityRejection, Pid, Port, Ref, RegionSetTermBuildRejection,
+    OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermNodeSource,
+    OwnedTermVisitControl, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
+    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, Pid, Port, Ref,
+    RegionSetTermBuildRejection,
 };
 use erly_symbols::Atom;
+use std::convert::Infallible;
 
 use crate::traits::Decode;
 use crate::types::{Bytes, ConvError};
+
+/// One checked event consumed by a typed decoder.
+pub type DecodeEvent = OwnedTermBoundedVisitEvent;
+
+/// Current value event and an optional exact retained source node.
+pub struct DecodeCursorValue {
+    event: DecodeEvent,
+    retained: Option<OwnedTerm>,
+}
+
+impl DecodeCursorValue {
+    /// Borrow the current semantic event.
+    pub fn event(&self) -> &DecodeEvent {
+        &self.event
+    }
+
+    /// Take the exact retained node requested before its descendants were
+    /// visited.
+    pub fn take_retained(&mut self) -> Option<OwnedTerm> {
+        self.retained.take()
+    }
+
+}
+
+/// Progress from one pull on the existing bounded owned-term cursor.
+#[must_use = "cursor progress must be consumed or resumed"]
+pub enum DecodeCursorProgress {
+    /// One semantic event is available through [`DecodeCursor::current`].
+    Value {
+        /// Work charged to obtain this event.
+        work_charged: usize,
+    },
+    /// One internal cursor operation completed without an event.
+    Pending {
+        /// Work charged by this pull.
+        work_charged: usize,
+    },
+    /// The source work stack needs this total capacity before it can continue.
+    NeedCapacity {
+        /// Work charged before requesting capacity.
+        work_charged: usize,
+        /// Required total work-stack capacity.
+        required: usize,
+    },
+    /// The complete semantic event stream is exhausted.
+    Ready {
+        /// Work charged by this pull.
+        work_charged: usize,
+    },
+    /// Source projection rejected while preserving the original owner.
+    Failed {
+        /// Exact projection failure.
+        rejection: OwnedDecodeRejection,
+        /// Work charged before failure.
+        work_charged: usize,
+    },
+}
+
+struct PullOneVisitor {
+    retain_current: bool,
+    node: Option<OwnedTermNodeSource>,
+    event: Option<DecodeEvent>,
+}
+
+impl OwnedTermBoundedVisitor for PullOneVisitor {
+    type Error = Infallible;
+
+    fn visit(&mut self, event: DecodeEvent) -> Result<(), Self::Error> {
+        self.event = Some(event);
+        Ok(())
+    }
+
+    fn visit_with_control(
+        &mut self,
+        event: DecodeEvent,
+    ) -> Result<OwnedTermVisitControl, Self::Error> {
+        self.visit(event)?;
+        Ok(if self.retain_current && self.node.is_some() {
+            OwnedTermVisitControl::SkipCurrentSubtree
+        } else {
+            OwnedTermVisitControl::Continue
+        })
+    }
+
+    fn retain_owned_nodes(&self) -> bool {
+        self.retain_current
+    }
+
+    fn visit_owned_node(&mut self, node: OwnedTermNodeSource) -> Result<(), Self::Error> {
+        self.node = Some(node);
+        Ok(())
+    }
+}
+
+/// Pull adapter over the source-owning term cursor.
+///
+/// It retains at most the current event and optional selected node. Each pull
+/// advances at most one charged cursor unit, so caller work budgets remain
+/// explicit and one opaque field can skip its descendants before traversal.
+pub struct DecodeCursor {
+    visit: OwnedTermVisitCursor,
+    current: Option<DecodeCursorValue>,
+}
+
+/// State for incrementally discarding one unknown value subtree.
+#[derive(Default)]
+pub struct DecodeSkipState {
+    phase: DecodeSkipPhase,
+}
+
+#[derive(Default)]
+enum DecodeSkipPhase {
+    #[default]
+    Start,
+    Container(usize),
+    BigInt,
+    Binary,
+    Done,
+}
+
+impl DecodeCursor {
+    fn new(source: OwnedTerm) -> Self {
+        Self {
+            visit: OwnedTermVisitCursor::new_for_typed_decode(source),
+            current: None,
+        }
+    }
+
+    /// Pull one event, retaining its exact source node when requested.
+    pub fn next(&mut self, retain_current: bool) -> DecodeCursorProgress {
+        if self.current.is_some() {
+            return DecodeCursorProgress::Value { work_charged: 0 };
+        }
+        let mut visitor = PullOneVisitor {
+            retain_current,
+            node: None,
+            event: None,
+        };
+        match self.visit.resume(&mut visitor, 1) {
+            Err(failure) => DecodeCursorProgress::Failed {
+                rejection: cursor_rejection(failure.rejection),
+                work_charged: failure.work_charged,
+            },
+            Ok(progress) => {
+                if let Some(event) = visitor.event {
+                    let retained = visitor.node.map(|node| node.retain_owned_term());
+                    self.current = Some(DecodeCursorValue {
+                        event,
+                        retained,
+                    });
+                    return DecodeCursorProgress::Value { work_charged: 1 };
+                }
+                match progress {
+                    OwnedTermVisitCursorProgress::Pending { work_charged } => {
+                        DecodeCursorProgress::Pending { work_charged }
+                    }
+                    OwnedTermVisitCursorProgress::NeedCapacity {
+                        work_charged,
+                        required,
+                    } => DecodeCursorProgress::NeedCapacity {
+                        work_charged,
+                        required,
+                    },
+                    OwnedTermVisitCursorProgress::Ready { work_charged } => {
+                        DecodeCursorProgress::Ready { work_charged }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Borrow the current event without advancing the source cursor.
+    pub fn current(&self) -> Option<&DecodeCursorValue> {
+        self.current.as_ref()
+    }
+
+    fn current_mut(&mut self) -> Option<&mut DecodeCursorValue> {
+        self.current.as_mut()
+    }
+
+    /// Consume the current event and any retained node owner.
+    pub fn consume(&mut self) -> Option<DecodeCursorValue> {
+        self.current.take()
+    }
+
+    /// Skip exactly one value, including all descendants, under a work budget.
+    pub fn skip_value(
+        &mut self,
+        state: &mut DecodeSkipState,
+        work_budget: usize,
+    ) -> DecodeCursorProgress {
+        if matches!(state.phase, DecodeSkipPhase::Done) {
+            return DecodeCursorProgress::Ready { work_charged: 0 };
+        }
+        if work_budget == 0 {
+            return DecodeCursorProgress::Pending { work_charged: 0 };
+        }
+        let mut work_charged = 0;
+        while work_charged < work_budget {
+            match self.next(false) {
+                DecodeCursorProgress::Value {
+                    work_charged: work,
+                } => {
+                    work_charged += work;
+                    let Some(value) = self.current.as_ref() else {
+                        return DecodeCursorProgress::Failed {
+                            rejection: OwnedDecodeRejection::Projection,
+                            work_charged,
+                        };
+                    };
+                    let event = value.event();
+                    let done = match &mut state.phase {
+                        DecodeSkipPhase::Start => match event {
+                            DecodeEvent::BeginTuple { .. }
+                            | DecodeEvent::BeginCons
+                            | DecodeEvent::BeginMap { .. }
+                            | DecodeEvent::BeginFun(_)
+                            | DecodeEvent::BeginNativeRecord { .. } => {
+                                state.phase = DecodeSkipPhase::Container(1);
+                                false
+                            }
+                            DecodeEvent::BeginBigInt { .. } => {
+                                state.phase = DecodeSkipPhase::BigInt;
+                                false
+                            }
+                            DecodeEvent::BeginBinary { .. } => {
+                                state.phase = DecodeSkipPhase::Binary;
+                                false
+                            }
+                            _ => {
+                                state.phase = DecodeSkipPhase::Done;
+                                true
+                            }
+                        },
+                        DecodeSkipPhase::Container(depth) => match event {
+                            DecodeEvent::BeginTuple { .. }
+                            | DecodeEvent::BeginCons
+                            | DecodeEvent::BeginMap { .. }
+                            | DecodeEvent::BeginFun(_)
+                            | DecodeEvent::BeginNativeRecord { .. } => {
+                                let Some(next_depth) = depth.checked_add(1) else {
+                                    return DecodeCursorProgress::Failed {
+                                        rejection: OwnedDecodeRejection::Storage,
+                                        work_charged,
+                                    };
+                                };
+                                *depth = next_depth;
+                                false
+                            }
+                            DecodeEvent::End => {
+                                *depth -= 1;
+                                if *depth == 0 {
+                                    state.phase = DecodeSkipPhase::Done;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        },
+                        DecodeSkipPhase::BigInt => {
+                            if matches!(event, DecodeEvent::EndBigInt) {
+                                state.phase = DecodeSkipPhase::Done;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        DecodeSkipPhase::Binary => {
+                            if matches!(event, DecodeEvent::EndBinary) {
+                                state.phase = DecodeSkipPhase::Done;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        DecodeSkipPhase::Done => true,
+                    };
+                    self.consume();
+                    if done {
+                        return DecodeCursorProgress::Ready { work_charged };
+                    }
+                }
+                DecodeCursorProgress::Pending { work_charged: work } => {
+                    work_charged += work;
+                }
+                DecodeCursorProgress::NeedCapacity {
+                    work_charged: work,
+                    required,
+                } => {
+                    return DecodeCursorProgress::NeedCapacity {
+                        work_charged: work_charged + work,
+                        required,
+                    };
+                }
+                DecodeCursorProgress::Ready { work_charged: work } => {
+                    return DecodeCursorProgress::Failed {
+                        rejection: OwnedDecodeRejection::Projection,
+                        work_charged: work_charged + work,
+                    };
+                }
+                DecodeCursorProgress::Failed {
+                    rejection,
+                    work_charged: work,
+                } => {
+                    return DecodeCursorProgress::Failed {
+                        rejection,
+                        work_charged: work_charged + work,
+                    };
+                }
+            }
+        }
+        DecodeCursorProgress::Pending { work_charged }
+    }
+
+    /// Grow the existing cursor's checked traversal stack between pulls.
+    pub fn reserve_capacity(
+        &mut self,
+        required: usize,
+    ) -> Result<(), OwnedTermVisitCursorCapacityRejection> {
+        self.visit.reserve_work_capacity(required)
+    }
+
+    fn into_source(self) -> OwnedTerm {
+        self.visit.into_source()
+    }
+
+    fn publish_magic_and_into_source(
+        self,
+    ) -> Result<OwnedTerm, (OwnedTerm, dreamvm_term::MagicReferenceSaveError)> {
+        let (source, deferred) = self.visit.into_source_and_deferred_magic();
+        for publication in deferred {
+            if let Err(error) = publication.publish() {
+                return Err((source, error));
+            }
+        }
+        Ok(source)
+    }
+}
+
+/// Result of scanning one key from a selected protocol map.
+#[doc(hidden)]
+pub enum DecodeMapFieldProgress {
+    /// One atom key is ready for the derived field dispatcher.
+    Key { atom: Atom, work_charged: usize },
+    /// The map and its end marker are complete.
+    Ready { work_charged: usize },
+    /// More cursor work remains.
+    Pending { work_charged: usize },
+    /// The checked cursor needs a larger work stack.
+    NeedCapacity { work_charged: usize, required: usize },
+    /// The source has a non-atom key or malformed map shape.
+    Failed { error: ConvError, work_charged: usize },
+    /// Source projection failed before key validation.
+    Rejected { rejection: OwnedDecodeRejection, work_charged: usize },
+}
+
+/// Linear scanner used by derived named structs.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct DecodeMapFieldCursor {
+    phase: u8,
+    remaining: usize,
+}
+
+impl DecodeMapFieldCursor {
+    /// Read the next atom key, skipping no value automatically.
+    pub fn next_key(
+        &mut self,
+        cursor: &mut DecodeCursor,
+        work_budget: usize,
+    ) -> DecodeMapFieldProgress {
+        let mut charged = 0;
+        while charged < work_budget {
+            match self.phase {
+                0 => {
+                    let progress = cursor.next(false);
+                    if let Err(progress) = cursor_wait(progress, charged) {
+                        return match progress {
+                            DecodeProgress::Pending { work_charged } => DecodeMapFieldProgress::Pending { work_charged },
+                            DecodeProgress::NeedCursorCapacity { work_charged, required } => DecodeMapFieldProgress::NeedCapacity { work_charged, required },
+                            DecodeProgress::Rejected { rejection, work_charged } => DecodeMapFieldProgress::Rejected { rejection, work_charged },
+                            _ => unreachable!("cursor wait only returns source progress"),
+                        };
+                    }
+                    let event = cursor.current().expect("map begin event").event();
+                    let DecodeEvent::BeginMap { pair_count } = event else {
+                        let observed = event_name(event);
+                        cursor.consume();
+                        return DecodeMapFieldProgress::Failed {
+                            error: ConvError::wrong_type("map", observed),
+                            work_charged: charged + 1,
+                        };
+                    };
+                    self.remaining = *pair_count;
+                    self.phase = if self.remaining == 0 { 3 } else { 1 };
+                    cursor.consume();
+                    charged += 1;
+                }
+                1 => {
+                    let progress = cursor.next(false);
+                    if let Err(progress) = cursor_wait(progress, charged) {
+                        return match progress {
+                            DecodeProgress::Pending { work_charged } => DecodeMapFieldProgress::Pending { work_charged },
+                            DecodeProgress::NeedCursorCapacity { work_charged, required } => DecodeMapFieldProgress::NeedCapacity { work_charged, required },
+                            DecodeProgress::Rejected { rejection, work_charged } => DecodeMapFieldProgress::Rejected { rejection, work_charged },
+                            _ => unreachable!("cursor wait only returns source progress"),
+                        };
+                    }
+                    let event = cursor.current().expect("map key event").event();
+                    let DecodeEvent::Atom(atom) = event else {
+                        let observed = event_name(event);
+                        cursor.consume();
+                        return DecodeMapFieldProgress::Failed {
+                            error: ConvError::wrong_type("atom map key", observed),
+                            work_charged: charged + 1,
+                        };
+                    };
+                    let atom = atom.clone();
+                    cursor.consume();
+                    self.phase = 2;
+                    return DecodeMapFieldProgress::Key { atom, work_charged: charged + 1 };
+                }
+                2 => return DecodeMapFieldProgress::Pending { work_charged: charged },
+                3 => {
+                    let progress = cursor.next(false);
+                    if let Err(progress) = cursor_wait(progress, charged) {
+                        return match progress {
+                            DecodeProgress::Pending { work_charged } => DecodeMapFieldProgress::Pending { work_charged },
+                            DecodeProgress::NeedCursorCapacity { work_charged, required } => DecodeMapFieldProgress::NeedCapacity { work_charged, required },
+                            DecodeProgress::Rejected { rejection, work_charged } => DecodeMapFieldProgress::Rejected { rejection, work_charged },
+                            _ => unreachable!("cursor wait only returns source progress"),
+                        };
+                    }
+                    if matches!(cursor.current().map(|value| value.event()), Some(DecodeEvent::End)) {
+                        cursor.consume();
+                        self.phase = 4;
+                        return DecodeMapFieldProgress::Ready { work_charged: charged + 1 };
+                    }
+                    let observed = cursor.current().map_or("missing map end", |value| event_name(value.event()));
+                    cursor.consume();
+                    return DecodeMapFieldProgress::Failed {
+                        error: ConvError::wrong_type("complete map", observed),
+                        work_charged: charged + 1,
+                    };
+                }
+                4 => return DecodeMapFieldProgress::Ready { work_charged: charged },
+                _ => unreachable!("map scanner phase is constructed internally"),
+            }
+        }
+        DecodeMapFieldProgress::Pending { work_charged: charged }
+    }
+
+    /// Finish the current key's value and make the next key available.
+    pub fn finish_value(&mut self) {
+        debug_assert_eq!(self.phase, 2);
+        self.remaining -= 1;
+        self.phase = if self.remaining == 0 { 3 } else { 1 };
+    }
+}
+
+fn cursor_rejection(
+    rejection: OwnedTermVisitCursorRejection<Infallible>,
+) -> OwnedDecodeRejection {
+    match rejection {
+        OwnedTermVisitCursorRejection::EmptyWorkBudget => OwnedDecodeRejection::EmptyWorkBudget,
+        OwnedTermVisitCursorRejection::Visitor(error) => match error {},
+        OwnedTermVisitCursorRejection::Storage => OwnedDecodeRejection::Storage,
+        OwnedTermVisitCursorRejection::Projection => OwnedDecodeRejection::Projection,
+        OwnedTermVisitCursorRejection::Resource => OwnedDecodeRejection::Resource,
+        OwnedTermVisitCursorRejection::PrivateTerm => OwnedDecodeRejection::PrivateTerm,
+        OwnedTermVisitCursorRejection::MagicReferenceSave(_) => {
+            OwnedDecodeRejection::MagicReference
+        }
+        OwnedTermVisitCursorRejection::Terminal => OwnedDecodeRejection::Terminal,
+    }
+}
 
 /// Progress from one bounded typed decode workspace.
 #[must_use = "typed decode progress must be resumed or settled"]
@@ -16,6 +496,13 @@ pub enum DecodeProgress<T> {
     Pending {
         /// Work charged by this slice.
         work_charged: usize,
+    },
+    /// The checked source cursor needs a larger work stack.
+    NeedCursorCapacity {
+        /// Work charged before requesting capacity.
+        work_charged: usize,
+        /// Required total cursor capacity.
+        required: usize,
     },
     /// Host-only typed output storage must grow before retry.
     NeedCapacity {
@@ -38,6 +525,13 @@ pub enum DecodeProgress<T> {
         /// Work charged before rejection.
         work_charged: usize,
     },
+    /// Source projection failed before typed shape validation completed.
+    Rejected {
+        /// Exact source projection failure.
+        rejection: OwnedDecodeRejection,
+        /// Work charged before rejection.
+        work_charged: usize,
+    },
 }
 
 /// Map an identity-qualification failure to the build rejection for `kind`.
@@ -54,6 +548,19 @@ pub(crate) fn identity_rejection(
 }
 
 impl<T> DecodeProgress<T> {
+    /// Add work already charged by a parent decoder to every outcome.
+    #[doc(hidden)]
+    pub fn with_work_offset(self, offset: usize) -> Self {
+        match self {
+            Self::Pending { work_charged } => Self::Pending { work_charged: offset + work_charged },
+            Self::NeedCursorCapacity { work_charged, required } => Self::NeedCursorCapacity { work_charged: offset + work_charged, required },
+            Self::NeedCapacity { work_charged, additional } => Self::NeedCapacity { work_charged: offset + work_charged, additional },
+            Self::Ready { value, work_charged } => Self::Ready { value, work_charged: offset + work_charged },
+            Self::Failed { error, work_charged } => Self::Failed { error, work_charged: offset + work_charged },
+            Self::Rejected { rejection, work_charged } => Self::Rejected { rejection, work_charged: offset + work_charged },
+        }
+    }
+
     /// Forward every non-final outcome unchanged and settle a `Ready` value
     /// through `ready`, which also receives the work charged by this slice.
     pub fn and_then_ready<U>(
@@ -62,6 +569,13 @@ impl<T> DecodeProgress<T> {
     ) -> DecodeProgress<U> {
         match self {
             Self::Pending { work_charged } => DecodeProgress::Pending { work_charged },
+            Self::NeedCursorCapacity {
+                work_charged,
+                required,
+            } => DecodeProgress::NeedCursorCapacity {
+                work_charged,
+                required,
+            },
             Self::NeedCapacity {
                 work_charged,
                 additional,
@@ -80,53 +594,109 @@ impl<T> DecodeProgress<T> {
                 error,
                 work_charged,
             },
+            Self::Rejected {
+                rejection,
+                work_charged,
+            } => DecodeProgress::Rejected {
+                rejection,
+                work_charged,
+            },
         }
     }
 }
 
-/// One-shot scalar decoder state.
+/// State shared by one scalar decoder.
 #[doc(hidden)]
+#[derive(Default)]
 pub struct ScalarDecodeState {
-    node: NodeId,
     terminal: bool,
 }
 
-fn begin_scalar(node: NodeId) -> ScalarDecodeState {
-    ScalarDecodeState {
-        node,
-        terminal: false,
+fn event_name(event: &DecodeEvent) -> &'static str {
+    match event {
+        DecodeEvent::Resource => "resource",
+        DecodeEvent::Small(_) | DecodeEvent::BeginBigInt { .. } => "integer",
+        DecodeEvent::Atom(_) => "atom",
+        DecodeEvent::Nil => "nil",
+        DecodeEvent::Float(_) => "float",
+        DecodeEvent::BigIntLimb(_) | DecodeEvent::EndBigInt => "integer continuation",
+        DecodeEvent::Reference(_) => "reference",
+        DecodeEvent::Port(_) => "port",
+        DecodeEvent::Pid(_) => "pid",
+        DecodeEvent::BeginBinary { .. } | DecodeEvent::BinaryChunk { .. } | DecodeEvent::EndBinary => {
+            "binary"
+        }
+        DecodeEvent::BeginTuple { .. } => "tuple",
+        DecodeEvent::BeginCons => "list",
+        DecodeEvent::BeginMap { .. } => "map",
+        DecodeEvent::BeginFun(_) => "fun",
+        DecodeEvent::BeginNativeRecord { .. } | DecodeEvent::NativeRecordField { .. }
+        | DecodeEvent::NativeRecordValue { .. } => "native record",
+        DecodeEvent::End => "container end",
     }
 }
 
-macro_rules! impl_scalar_decode {
-    ($ty:ty, $expected:literal, $pattern:pat => $value:expr) => {
+fn cursor_wait<T>(progress: DecodeCursorProgress, charged: usize) -> Result<(), DecodeProgress<T>> {
+    match progress {
+        DecodeCursorProgress::Value { work_charged } => {
+            let _ = work_charged;
+            Ok(())
+        }
+        DecodeCursorProgress::Pending { work_charged } => {
+            Err(DecodeProgress::Pending { work_charged: charged + work_charged })
+        }
+        DecodeCursorProgress::NeedCapacity { work_charged, required } => {
+            Err(DecodeProgress::NeedCursorCapacity {
+                work_charged: charged + work_charged,
+                required,
+            })
+        }
+        DecodeCursorProgress::Ready { work_charged } => Err(DecodeProgress::Rejected {
+            rejection: OwnedDecodeRejection::Projection,
+            work_charged: charged + work_charged,
+        }),
+        DecodeCursorProgress::Failed { rejection, work_charged } => {
+            Err(DecodeProgress::Rejected {
+                rejection,
+                work_charged: charged + work_charged,
+            })
+        }
+    }
+}
+
+macro_rules! scalar_decode {
+    ($ty:ty, $expected:literal, $retain:expr, $convert:expr) => {
         impl Decode for $ty {
             type State = ScalarDecodeState;
+            const RETAINS_CURRENT_NODE: bool = $retain;
 
-            fn begin_decode(
-                _document: &TermDocument,
-                node: NodeId,
-            ) -> Result<Self::State, ConvError> {
-                Ok(begin_scalar(node))
+            fn begin_decode() -> Self::State {
+                ScalarDecodeState::default()
             }
 
             fn resume_decode(
                 state: &mut Self::State,
-                document: &TermDocument,
+                cursor: &mut DecodeCursor,
                 work_budget: usize,
             ) -> DecodeProgress<Self> {
-                if work_budget == 0 || state.terminal {
+                if state.terminal || work_budget == 0 {
                     return DecodeProgress::Pending { work_charged: 0 };
                 }
+                let progress = cursor.next(Self::RETAINS_CURRENT_NODE);
+                let work_charged = match cursor_wait(progress, 0) {
+                    Ok(()) => cursor.current().map_or(0, |_| 1),
+                    Err(progress) => return progress,
+                };
+                let event = cursor.current().expect("value progress retains its event").event();
                 state.terminal = true;
-                match document.kind(state.node) {
-                    Some($pattern) => DecodeProgress::Ready {
-                        value: $value,
-                        work_charged: 1,
-                    },
-                    _ => DecodeProgress::Failed {
-                        error: ConvError::wrong_type($expected, document.kind_name(state.node)),
-                        work_charged: 1,
+                let result = ($convert)(event);
+                let observed = event_name(event);
+                cursor.consume();
+                match result {
+                    Some(value) => DecodeProgress::Ready { value, work_charged },
+                    None => DecodeProgress::Failed {
+                        error: ConvError::wrong_type($expected, observed),
+                        work_charged,
                     },
                 }
             }
@@ -134,463 +704,570 @@ macro_rules! impl_scalar_decode {
     };
 }
 
-impl_scalar_decode!(Atom, "atom", NodeKind::Atom(value) => value.clone());
-impl_scalar_decode!((), "empty tuple", NodeKind::Tuple { arity: 0 } => ());
-impl_scalar_decode!(Pid, "pid", NodeKind::Pid(value) => value.clone());
-impl_scalar_decode!(Port, "port", NodeKind::Port(value) => value.clone());
-impl_scalar_decode!(Ref, "reference", NodeKind::Reference(value) => value.clone());
-impl_scalar_decode!(f64, "float", NodeKind::Float(value) => f64::from_bits(*value));
-impl_scalar_decode!(f32, "float", NodeKind::Float(value) => f64::from_bits(*value) as f32);
+scalar_decode!(Atom, "atom", false, |event: &DecodeEvent| match event {
+    DecodeEvent::Atom(atom) => Some(atom.clone()),
+    _ => None,
+});
+scalar_decode!(Pid, "pid", false, |event: &DecodeEvent| match event {
+    DecodeEvent::Pid(value) => Some(value.clone()),
+    _ => None,
+});
+scalar_decode!(Port, "port", false, |event: &DecodeEvent| match event {
+    DecodeEvent::Port(value) => Some(value.clone()),
+    _ => None,
+});
+scalar_decode!(Ref, "reference", false, |event: &DecodeEvent| match event {
+    DecodeEvent::Reference(value) => Some(value.clone()),
+    _ => None,
+});
+scalar_decode!(f64, "float", false, |event: &DecodeEvent| match event {
+    DecodeEvent::Float(value) => Some(*value),
+    _ => None,
+});
+scalar_decode!(f32, "float", false, |event: &DecodeEvent| match event {
+    DecodeEvent::Float(value) => Some(*value as f32),
+    _ => None,
+});
 
 impl Decode for bool {
     type State = ScalarDecodeState;
 
-    fn begin_decode(_document: &TermDocument, node: NodeId) -> Result<Self::State, ConvError> {
-        Ok(begin_scalar(node))
+    fn begin_decode() -> Self::State {
+        ScalarDecodeState::default()
     }
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        if work_budget == 0 || state.terminal {
+        if state.terminal || work_budget == 0 {
             return DecodeProgress::Pending { work_charged: 0 };
         }
+        let progress = cursor.next(false);
+        let work_charged = match cursor_wait(progress, 0) {
+            Ok(()) => cursor.current().map_or(0, |_| 1),
+            Err(progress) => return progress,
+        };
+        let event = cursor.current().expect("value progress retains its event").event();
+        let value = match event {
+            DecodeEvent::Atom(atom) if atom.as_str() == "true" => Some(true),
+            DecodeEvent::Atom(atom) if atom.as_str() == "false" => Some(false),
+            _ => None,
+        };
+        let observed = event_name(event);
         state.terminal = true;
-        match document.kind(state.node) {
-            Some(NodeKind::Atom(atom)) if atom.as_str() == "true" => DecodeProgress::Ready {
-                value: true,
-                work_charged: 1,
-            },
-            Some(NodeKind::Atom(atom)) if atom.as_str() == "false" => DecodeProgress::Ready {
-                value: false,
-                work_charged: 1,
-            },
-            _ => DecodeProgress::Failed {
-                error: ConvError::wrong_type(
-                    "boolean atom true or false",
-                    document.kind_name(state.node),
-                ),
-                work_charged: 1,
+        cursor.consume();
+        match value {
+            Some(value) => DecodeProgress::Ready { value, work_charged },
+            None => DecodeProgress::Failed {
+                error: ConvError::wrong_type("boolean atom true or false", observed),
+                work_charged,
             },
         }
     }
 }
 
-fn decode_machine_integer<T>(
-    state: &mut ScalarDecodeState,
-    document: &TermDocument,
+#[doc(hidden)]
+pub struct IntegerDecodeState {
+    phase: u8,
+    sign: Option<dreamvm_term::FragmentBigIntSign>,
+    limb: u64,
+}
+
+impl Default for IntegerDecodeState {
+    fn default() -> Self { Self { phase: 0, sign: None, limb: 0 } }
+}
+
+fn decode_integer<T: TryFrom<i128>>(
+    state: &mut IntegerDecodeState,
+    cursor: &mut DecodeCursor,
     work_budget: usize,
     expected: &'static str,
-) -> DecodeProgress<T>
-where
-    T: TryFrom<i128>,
-{
-    if work_budget == 0 || state.terminal {
+) -> DecodeProgress<T> {
+    if state.phase == 4 || work_budget == 0 {
         return DecodeProgress::Pending { work_charged: 0 };
     }
-    state.terminal = true;
-    let value = match document.kind(state.node) {
-        Some(NodeKind::Small(value)) => i128::from(*value),
-        Some(NodeKind::BigInt { sign, limbs }) => {
-            let Some([limb]) = document.limbs(*limbs) else {
-                return DecodeProgress::Failed {
-                    error: ConvError::wrong_type(expected, "integer outside target range"),
-                    work_charged: 1,
+            let mut charged = 0;
+    while charged < work_budget {
+        let progress = cursor.next(false);
+        if let Err(progress) = cursor_wait(progress, charged) { return progress; }
+        let event = cursor.current().expect("integer event").event();
+        match (state.phase, event) {
+            (0, DecodeEvent::Small(value)) => {
+                let value = i128::from(*value);
+                cursor.consume();
+                state.phase = 4;
+                return match T::try_from(value) {
+                    Ok(value) => DecodeProgress::Ready { value, work_charged: charged + 1 },
+                    Err(_) => DecodeProgress::Failed { error: ConvError::wrong_type(expected, "integer outside target range"), work_charged: charged + 1 },
                 };
-            };
-            let magnitude = i128::from(*limb);
-            if matches!(sign, dreamvm_bif_traits::FragmentBigIntSign::Negative) {
-                -magnitude
-            } else {
-                magnitude
             }
+            (0, DecodeEvent::BeginBigInt { sign, limb_count: 1 }) => {
+                state.sign = Some(*sign);
+                state.phase = 1;
+                cursor.consume();
+                charged += 1;
+            }
+            (0, DecodeEvent::BeginBigInt { .. }) => {
+                cursor.consume();
+                state.phase = 4;
+                return DecodeProgress::Failed { error: ConvError::wrong_type(expected, "integer outside target range"), work_charged: charged + 1 };
+            }
+            (0, other) => {
+                let observed = event_name(other);
+                cursor.consume();
+                state.phase = 4;
+                return DecodeProgress::Failed { error: ConvError::wrong_type(expected, observed), work_charged: charged + 1 };
+            }
+            (1, DecodeEvent::BigIntLimb(limb)) => {
+                state.limb = *limb;
+                state.phase = 2;
+                cursor.consume();
+                charged += 1;
+            }
+            (1, other) => {
+                let observed = event_name(other); cursor.consume(); state.phase = 4;
+                return DecodeProgress::Failed { error: ConvError::wrong_type(expected, observed), work_charged: charged + 1 };
+            }
+            (2, DecodeEvent::EndBigInt) => {
+                cursor.consume(); state.phase = 4;
+                let magnitude = i128::from(state.limb);
+                let value = if matches!(state.sign, Some(dreamvm_term::FragmentBigIntSign::Negative)) { -magnitude } else { magnitude };
+                return match T::try_from(value) {
+                    Ok(value) => DecodeProgress::Ready { value, work_charged: charged + 1 },
+                    Err(_) => DecodeProgress::Failed { error: ConvError::wrong_type(expected, "integer outside target range"), work_charged: charged + 1 },
+                };
+            }
+            (2, other) => {
+                let observed = event_name(other); cursor.consume(); state.phase = 4;
+                return DecodeProgress::Failed { error: ConvError::wrong_type(expected, observed), work_charged: charged + 1 };
+            }
+            _ => return DecodeProgress::Pending { work_charged: charged },
         }
-        _ => {
-            return DecodeProgress::Failed {
-                error: ConvError::wrong_type(expected, document.kind_name(state.node)),
-                work_charged: 1,
-            };
-        }
-    };
-    match T::try_from(value) {
-        Ok(value) => DecodeProgress::Ready {
-            value,
-            work_charged: 1,
-        },
-        Err(_) => DecodeProgress::Failed {
-            error: ConvError::wrong_type(expected, "integer outside target range"),
-            work_charged: 1,
-        },
     }
+    DecodeProgress::Pending { work_charged: charged }
 }
 
-macro_rules! impl_signed_decode {
-    ($($ty:ty),* $(,)?) => {$(
+macro_rules! signed_decode {
+    ($($ty:ty),* $(,)?) => {$ (
         impl Decode for $ty {
-            type State = ScalarDecodeState;
-
-            fn begin_decode(
-                _document: &TermDocument,
-                node: NodeId,
-            ) -> Result<Self::State, ConvError> {
-                Ok(begin_scalar(node))
-            }
-
+            type State = IntegerDecodeState;
+            fn begin_decode() -> Self::State { IntegerDecodeState::default() }
             fn resume_decode(
                 state: &mut Self::State,
-                document: &TermDocument,
+                cursor: &mut DecodeCursor,
                 work_budget: usize,
             ) -> DecodeProgress<Self> {
-                decode_machine_integer(state, document, work_budget, stringify!($ty))
+                decode_integer(state, cursor, work_budget, stringify!($ty))
             }
         }
     )*};
 }
 
-impl_signed_decode!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+signed_decode!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
-/// Bounded binary decoder state used by `Bytes` and `String`.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct UnitDecodeState(u8);
+
+impl Decode for () {
+    type State = UnitDecodeState;
+
+    fn begin_decode() -> Self::State { UnitDecodeState::default() }
+
+    fn resume_decode(
+        state: &mut Self::State,
+        cursor: &mut DecodeCursor,
+        work_budget: usize,
+    ) -> DecodeProgress<Self> {
+        let mut charged = 0;
+        while charged < work_budget {
+            let progress = cursor.next(false);
+            if let Err(progress) = cursor_wait(progress, charged) { return progress; }
+            let event = cursor.current().expect("value event").event();
+            match (state.0, event) {
+                (0, DecodeEvent::BeginTuple { arity: 0 }) => {
+                    cursor.consume();
+                    state.0 = 1;
+                    charged += 1;
+                }
+                (1, DecodeEvent::End) => {
+                    cursor.consume();
+                    state.0 = 2;
+                    return DecodeProgress::Ready { value: (), work_charged: charged + 1 };
+                }
+                _ => {
+                    let observed = event_name(event);
+                    cursor.consume();
+                    return DecodeProgress::Failed {
+                        error: ConvError::wrong_type("empty tuple", observed),
+                        work_charged: charged + 1,
+                    };
+                }
+            }
+        }
+        DecodeProgress::Pending { work_charged: charged }
+    }
+}
+
 #[doc(hidden)]
 pub struct BytesDecodeState {
-    node: NodeId,
-    offset: usize,
+    phase: u8,
     bytes: Vec<u8>,
+}
+
+impl Default for BytesDecodeState {
+    fn default() -> Self { Self { phase: 0, bytes: Vec::new() } }
 }
 
 impl Decode for Bytes {
     type State = BytesDecodeState;
 
-    fn begin_decode(document: &TermDocument, node: NodeId) -> Result<Self::State, ConvError> {
-        let Some((_, bit_len)) = document.binary_parts(node) else {
-            return Err(ConvError::wrong_type("binary", document.kind_name(node)));
-        };
-        if !bit_len.is_multiple_of(8) {
-            return Err(ConvError::wrong_type("whole-byte binary", "bitstring"));
-        }
-        Ok(Self::State {
-            node,
-            offset: 0,
-            bytes: Vec::new(),
-        })
-    }
+    fn begin_decode() -> Self::State { BytesDecodeState::default() }
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        if work_budget == 0 {
-            return DecodeProgress::Pending { work_charged: 0 };
-        }
-        let Some((source, _)) = document.binary_parts(state.node) else {
-            return DecodeProgress::Failed {
-                error: ConvError::wrong_type("binary", "invalid binary range"),
-                work_charged: 0,
-            };
-        };
-        let remaining = source.len().saturating_sub(state.offset);
-        let chunks = remaining.div_ceil(8).min(work_budget);
-        let copy_len = remaining.min(chunks.saturating_mul(8));
-        if state.bytes.try_reserve(copy_len).is_err() {
-            return DecodeProgress::NeedCapacity {
-                work_charged: 0,
-                additional: copy_len,
-            };
-        }
-        state
-            .bytes
-            .extend_from_slice(&source[state.offset..state.offset + copy_len]);
-        state.offset += copy_len;
-        if state.offset == source.len() {
-            DecodeProgress::Ready {
-                value: Bytes(std::mem::take(&mut state.bytes)),
-                work_charged: chunks.max(1),
+        let mut charged = 0;
+        while charged < work_budget {
+            let progress = cursor.next(false);
+            if let Err(progress) = cursor_wait(progress, charged) { return progress; }
+            let event = cursor.current().expect("binary event").event();
+            match (state.phase, event) {
+                (0, DecodeEvent::BeginBinary { bit_len, .. }) => {
+                    if !bit_len.is_multiple_of(8) {
+                        cursor.consume();
+                        return DecodeProgress::Failed {
+                            error: ConvError::wrong_type("whole-byte binary", "bitstring"),
+                            work_charged: charged + 1,
+                        };
+                    }
+                    let Some(size) = usize::try_from(bit_len / 8).ok() else {
+                        return DecodeProgress::NeedCapacity {
+                            work_charged: charged,
+                            additional: usize::MAX,
+                        };
+                    };
+                    if state.bytes.try_reserve(size).is_err() {
+                        return DecodeProgress::NeedCapacity { work_charged: charged, additional: size };
+                    }
+                    cursor.consume();
+                    state.phase = 1;
+                    charged += 1;
+                }
+                (1, DecodeEvent::BinaryChunk { bits, width }) => {
+                    if !width.is_multiple_of(8) {
+                        cursor.consume();
+                        return DecodeProgress::Failed {
+                            error: ConvError::wrong_type("whole-byte binary", "bitstring"),
+                            work_charged: charged + 1,
+                        };
+                    }
+                    let byte_count = usize::from(*width / 8);
+                    let bytes = bits.to_be_bytes();
+                    state.bytes.extend_from_slice(&bytes[..byte_count]);
+                    cursor.consume();
+                    charged += 1;
+                }
+                (1, DecodeEvent::EndBinary) => {
+                    cursor.consume();
+                    state.phase = 2;
+                    return DecodeProgress::Ready {
+                        value: Bytes(std::mem::take(&mut state.bytes)),
+                        work_charged: charged + 1,
+                    };
+                }
+                _ => {
+                    let observed = event_name(event);
+                    cursor.consume();
+                    return DecodeProgress::Failed {
+                        error: ConvError::wrong_type("binary", observed),
+                        work_charged: charged + 1,
+                    };
+                }
             }
-        } else {
-            DecodeProgress::Pending {
-                work_charged: chunks,
-            }
         }
+        DecodeProgress::Pending { work_charged: charged }
     }
 }
 
-/// Bounded UTF-8 string decoder state.
 #[doc(hidden)]
 pub struct StringDecodeState(BytesDecodeState);
 
 impl Decode for String {
     type State = StringDecodeState;
 
-    fn begin_decode(document: &TermDocument, node: NodeId) -> Result<Self::State, ConvError> {
-        Bytes::begin_decode(document, node).map(StringDecodeState)
-    }
+    fn begin_decode() -> Self::State { StringDecodeState(BytesDecodeState::default()) }
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        match Bytes::resume_decode(&mut state.0, document, work_budget) {
+        match Bytes::resume_decode(&mut state.0, cursor, work_budget) {
             DecodeProgress::Pending { work_charged } => DecodeProgress::Pending { work_charged },
-            DecodeProgress::NeedCapacity {
-                work_charged,
-                additional,
-            } => DecodeProgress::NeedCapacity {
-                work_charged,
-                additional,
-            },
-            DecodeProgress::Ready {
-                value,
-                work_charged,
-            } => match String::from_utf8(value.into_vec()) {
-                Ok(value) => DecodeProgress::Ready {
-                    value,
-                    work_charged,
-                },
+            DecodeProgress::NeedCursorCapacity { work_charged, required } => DecodeProgress::NeedCursorCapacity { work_charged, required },
+            DecodeProgress::NeedCapacity { work_charged, additional } => DecodeProgress::NeedCapacity { work_charged, additional },
+            DecodeProgress::Ready { value, work_charged } => match String::from_utf8(value.into_vec()) {
+                Ok(value) => DecodeProgress::Ready { value, work_charged },
                 Err(_) => DecodeProgress::Failed {
-                    error: ConvError::wrong_type("UTF-8 binary", "non-UTF-8 binary"),
-                    work_charged,
+                    error: ConvError::wrong_type("UTF-8 binary", "non-UTF-8 binary"), work_charged,
                 },
             },
-            DecodeProgress::Failed {
-                error,
-                work_charged,
-            } => DecodeProgress::Failed {
-                error,
+            DecodeProgress::Failed { error, work_charged } => DecodeProgress::Failed { error, work_charged },
+            DecodeProgress::Rejected { rejection, work_charged } => DecodeProgress::Rejected { rejection, work_charged },
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct OwnedTermDecodeState;
+
+impl Decode for OwnedTerm {
+    type State = OwnedTermDecodeState;
+    const RETAINS_CURRENT_NODE: bool = true;
+
+    fn begin_decode() -> Self::State { OwnedTermDecodeState }
+
+    fn resume_decode(
+        _state: &mut Self::State,
+        cursor: &mut DecodeCursor,
+        work_budget: usize,
+    ) -> DecodeProgress<Self> {
+        if work_budget == 0 { return DecodeProgress::Pending { work_charged: 0 }; }
+        let progress = cursor.next(true);
+        let work_charged = match cursor_wait(progress, 0) {
+            Ok(()) => cursor.current().map_or(0, |_| 1),
+            Err(progress) => return progress,
+        };
+        let value = cursor.current_mut().and_then(DecodeCursorValue::take_retained);
+        cursor.consume();
+        match value {
+            Some(value) => DecodeProgress::Ready { value, work_charged },
+            None => DecodeProgress::Rejected {
+                rejection: OwnedDecodeRejection::Projection,
                 work_charged,
             },
         }
     }
 }
 
-/// Bounded optional-value decoder state.
+#[doc(hidden)]
+pub struct ResourceDecodeState<T>(std::marker::PhantomData<T>);
+
+impl<T: dreamvm_resources::ResourceState> Decode for dreamvm_resources::Resource<T> {
+    type State = ResourceDecodeState<T>;
+    const RETAINS_CURRENT_NODE: bool = true;
+
+    fn begin_decode() -> Self::State { ResourceDecodeState(std::marker::PhantomData) }
+
+    fn resume_decode(
+        _state: &mut Self::State,
+        cursor: &mut DecodeCursor,
+        work_budget: usize,
+    ) -> DecodeProgress<Self> {
+        if work_budget == 0 { return DecodeProgress::Pending { work_charged: 0 }; }
+        let progress = cursor.next(true);
+        let work_charged = match cursor_wait(progress, 0) {
+            Ok(()) => cursor.current().map_or(0, |_| 1),
+            Err(progress) => return progress,
+        };
+        let retained = cursor.current_mut().and_then(DecodeCursorValue::take_retained);
+        cursor.consume();
+        match retained {
+            Some(source) => match source.as_resource_ref() {
+                Ok(Some(resource)) => match Self::from_resource_ref(&resource) {
+                    Ok(value) => DecodeProgress::Ready { value, work_charged },
+                    Err(_) => DecodeProgress::Failed {
+                        error: ConvError::wrong_type(std::any::type_name::<T>(), "resource"),
+                        work_charged,
+                    },
+                },
+                Ok(None) => DecodeProgress::Failed {
+                    error: ConvError::wrong_type(std::any::type_name::<T>(), "other"),
+                    work_charged,
+                },
+                Err(_) => DecodeProgress::Rejected {
+                    rejection: OwnedDecodeRejection::Projection,
+                    work_charged,
+                },
+            },
+            None => DecodeProgress::Rejected {
+                rejection: OwnedDecodeRejection::Projection,
+                work_charged,
+            },
+        }
+    }
+}
+
 #[doc(hidden)]
 pub enum OptionDecodeState<T: Decode> {
-    /// The shape has not been inspected yet.
-    Start(NodeId),
-    /// A non-nil value is being decoded.
+    Start,
     Some(T::State),
-    /// The value was already returned.
     Terminal,
 }
 
 impl<T: Decode> Decode for Option<T> {
     type State = OptionDecodeState<T>;
+    const RETAINS_CURRENT_NODE: bool = T::RETAINS_CURRENT_NODE;
 
-    fn begin_decode(_document: &TermDocument, node: NodeId) -> Result<Self::State, ConvError> {
-        Ok(OptionDecodeState::Start(node))
-    }
+    fn begin_decode() -> Self::State { OptionDecodeState::Start }
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        if work_budget == 0 {
-            return DecodeProgress::Pending { work_charged: 0 };
-        }
-        if let OptionDecodeState::Start(node) = state {
-            if matches!(document.kind(*node), Some(NodeKind::Atom(value)) if value.as_str() == "nil")
-            {
-                *state = OptionDecodeState::Terminal;
-                return DecodeProgress::Ready {
-                    value: None,
-                    work_charged: 1,
-                };
-            }
-            let child = match T::begin_decode(document, *node) {
-                Ok(child) => child,
-                Err(error) => {
-                    *state = OptionDecodeState::Terminal;
-                    return DecodeProgress::Failed {
-                        error,
-                        work_charged: 1,
-                    };
-                }
+        if work_budget == 0 { return DecodeProgress::Pending { work_charged: 0 }; }
+        let mut charged = 0;
+        if matches!(state, OptionDecodeState::Start) {
+            let progress = cursor.next(T::RETAINS_CURRENT_NODE);
+            charged = match cursor_wait(progress, 0) {
+                Ok(()) => cursor.current().map_or(0, |_| 1),
+                Err(progress) => return progress,
             };
-            *state = OptionDecodeState::Some(child);
+            if matches!(cursor.current().map(|value| value.event()), Some(DecodeEvent::Nil)) {
+                cursor.consume();
+                *state = OptionDecodeState::Terminal;
+                return DecodeProgress::Ready { value: None, work_charged: charged };
+            }
+            if matches!(
+                cursor.current().map(|value| value.event()),
+                Some(DecodeEvent::Atom(atom)) if atom.as_str() == "nil"
+            ) {
+                cursor.consume();
+                *state = OptionDecodeState::Terminal;
+                return DecodeProgress::Ready { value: None, work_charged: charged };
+            }
+            *state = OptionDecodeState::Some(T::begin_decode());
         }
-        match state {
-            OptionDecodeState::Some(child) => {
-                match T::resume_decode(child, document, work_budget) {
-                    DecodeProgress::Ready {
-                        value,
-                        work_charged,
-                    } => {
-                        *state = OptionDecodeState::Terminal;
-                        DecodeProgress::Ready {
-                            value: Some(value),
-                            work_charged,
-                        }
-                    }
-                    DecodeProgress::Pending { work_charged } => {
-                        DecodeProgress::Pending { work_charged }
-                    }
-                    DecodeProgress::NeedCapacity {
-                        work_charged,
-                        additional,
-                    } => DecodeProgress::NeedCapacity {
-                        work_charged,
-                        additional,
-                    },
-                    DecodeProgress::Failed {
-                        error,
-                        work_charged,
-                    } => {
-                        *state = OptionDecodeState::Terminal;
-                        DecodeProgress::Failed {
-                            error,
-                            work_charged,
-                        }
-                    }
-                }
+        let OptionDecodeState::Some(child) = state else {
+            return DecodeProgress::Pending { work_charged: 0 };
+        };
+        let remaining = work_budget.saturating_sub(charged);
+        if remaining == 0 {
+            return DecodeProgress::Pending { work_charged: charged };
+        }
+        match T::resume_decode(child, cursor, remaining) {
+            DecodeProgress::Ready { value, work_charged } => {
+                *state = OptionDecodeState::Terminal;
+                DecodeProgress::Ready { value: Some(value), work_charged: charged + work_charged }
             }
-            OptionDecodeState::Start(_) | OptionDecodeState::Terminal => {
-                DecodeProgress::Pending { work_charged: 0 }
-            }
+            DecodeProgress::Pending { work_charged } => DecodeProgress::Pending { work_charged: charged + work_charged },
+            DecodeProgress::NeedCursorCapacity { work_charged, required } => DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
+            DecodeProgress::NeedCapacity { work_charged, additional } => DecodeProgress::NeedCapacity { work_charged: charged + work_charged, additional },
+            DecodeProgress::Failed { error, work_charged } => DecodeProgress::Failed { error, work_charged: charged + work_charged },
+            DecodeProgress::Rejected { rejection, work_charged } => DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
         }
     }
 }
 
-/// Bounded proper-list decoder state.
 #[doc(hidden)]
 pub struct VecDecodeState<T: Decode> {
-    cursor: NodeId,
-    head_state: Option<T::State>,
+    phase: u8,
+    close_depth: usize,
+    head: Option<T::State>,
     values: Vec<T>,
-    terminal: bool,
 }
 
 impl<T: Decode> Decode for Vec<T> {
     type State = VecDecodeState<T>;
 
-    fn begin_decode(_document: &TermDocument, node: NodeId) -> Result<Self::State, ConvError> {
-        Ok(VecDecodeState {
-            cursor: node,
-            head_state: None,
-            values: Vec::new(),
-            terminal: false,
-        })
+    fn begin_decode() -> Self::State {
+        VecDecodeState { phase: 0, close_depth: 0, head: None, values: Vec::new() }
     }
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        let mut work_charged = 0usize;
-        while work_charged < work_budget && !state.terminal {
-            match document.kind(state.cursor) {
-                Some(NodeKind::Nil) => {
-                    state.terminal = true;
-                    work_charged += 1;
-                    return DecodeProgress::Ready {
-                        value: std::mem::take(&mut state.values),
-                        work_charged,
-                    };
-                }
-                Some(NodeKind::Cons) => {}
-                _ => {
-                    state.terminal = true;
-                    return DecodeProgress::Failed {
-                        error: ConvError::wrong_type(
-                            "proper list",
-                            document.kind_name(state.cursor),
-                        ),
-                        work_charged: work_charged + 1,
-                    };
-                }
-            }
-            let Some(head) = document.child_at(state.cursor, 0) else {
-                state.terminal = true;
-                return DecodeProgress::Failed {
-                    error: ConvError::wrong_type("complete cons", "missing head"),
-                    work_charged,
-                };
-            };
-            let Some(tail) = document.child_at(state.cursor, 1) else {
-                state.terminal = true;
-                return DecodeProgress::Failed {
-                    error: ConvError::wrong_type("complete cons", "missing tail"),
-                    work_charged,
-                };
-            };
-            if state.head_state.is_none() {
-                if state.values.try_reserve(1).is_err() {
-                    return DecodeProgress::NeedCapacity {
-                        work_charged,
-                        additional: 1,
-                    };
-                }
-                match T::begin_decode(document, head) {
-                    Ok(child) => state.head_state = Some(child),
-                    Err(error) => {
-                        state.terminal = true;
-                        return DecodeProgress::Failed {
-                            error,
-                            work_charged,
-                        };
+        let mut charged = 0;
+        while charged < work_budget {
+            match state.phase {
+                0 | 2 => {
+                    let progress = cursor.next(false);
+                    if let Err(progress) = cursor_wait(progress, charged) { return progress; }
+                    let event = cursor.current().expect("list event").event();
+                    match event {
+                        DecodeEvent::BeginCons => {
+                            if state.values.try_reserve(1).is_err() {
+                                return DecodeProgress::NeedCapacity { work_charged: charged, additional: 1 };
+                            }
+                            cursor.consume();
+                            state.close_depth = match state.close_depth.checked_add(1) {
+                                Some(depth) => depth,
+                                None => return DecodeProgress::Failed { error: ConvError::wrong_type("proper list", "too deep"), work_charged: charged + 1 },
+                            };
+                            state.head = Some(T::begin_decode());
+                            state.phase = 1;
+                            charged += 1;
+                        }
+                        DecodeEvent::Nil if state.close_depth == 0 => {
+                            cursor.consume();
+                            return DecodeProgress::Ready { value: std::mem::take(&mut state.values), work_charged: charged + 1 };
+                        }
+                        DecodeEvent::Nil => {
+                            cursor.consume();
+                            state.phase = 3;
+                            charged += 1;
+                        }
+                        _ => {
+                            let observed = event_name(event);
+                            cursor.consume();
+                            return DecodeProgress::Failed { error: ConvError::wrong_type("proper list", observed), work_charged: charged + 1 };
+                        }
                     }
                 }
-            }
-            match T::resume_decode(
-                state.head_state.as_mut().expect("list element decoder"),
-                document,
-                work_budget - work_charged,
-            ) {
-                DecodeProgress::Pending {
-                    work_charged: child,
-                } => {
-                    work_charged += child;
-                    return DecodeProgress::Pending { work_charged };
+                1 => match T::resume_decode(state.head.as_mut().expect("list element state"), cursor, work_budget - charged) {
+                    DecodeProgress::Ready { value, work_charged } => {
+                        charged += work_charged;
+                        state.values.push(value);
+                        state.head = None;
+                        state.phase = 2;
+                    }
+                    DecodeProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged: charged + work_charged },
+                    DecodeProgress::NeedCursorCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
+                    DecodeProgress::NeedCapacity { work_charged, additional } => return DecodeProgress::NeedCapacity { work_charged: charged + work_charged, additional },
+                    DecodeProgress::Failed { error, work_charged } => return DecodeProgress::Failed { error, work_charged: charged + work_charged },
+                    DecodeProgress::Rejected { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
+                },
+                3 => {
+                    let progress = cursor.next(false);
+                    if let Err(progress) = cursor_wait(progress, charged) { return progress; }
+                    match cursor.current().expect("list end").event() {
+                        DecodeEvent::End => {
+                            cursor.consume();
+                            state.close_depth -= 1;
+                            state.phase = if state.close_depth == 0 { 4 } else { 3 };
+                            charged += 1;
+                        }
+                        event => {
+                            let observed = event_name(event);
+                            cursor.consume();
+                            return DecodeProgress::Failed { error: ConvError::wrong_type("proper list end", observed), work_charged: charged + 1 };
+                        }
+                    }
                 }
-                DecodeProgress::NeedCapacity {
-                    work_charged: child,
-                    additional,
-                } => {
-                    work_charged += child;
-                    return DecodeProgress::NeedCapacity {
-                        work_charged,
-                        additional,
-                    };
-                }
-                DecodeProgress::Ready {
-                    value,
-                    work_charged: child,
-                } => {
-                    work_charged += child;
-                    state.values.push(value);
-                    state.head_state = None;
-                    state.cursor = tail;
-                }
-                DecodeProgress::Failed {
-                    error,
-                    work_charged: child,
-                } => {
-                    state.terminal = true;
-                    return DecodeProgress::Failed {
-                        error,
-                        work_charged: work_charged + child,
-                    };
-                }
+                4 => return DecodeProgress::Ready { value: std::mem::take(&mut state.values), work_charged: charged },
+                _ => unreachable!("list decoder phase is constructed internally"),
             }
         }
-        DecodeProgress::Pending { work_charged }
+        DecodeProgress::Pending { work_charged: charged }
     }
 }
 
-/// Bounded generic map decoder state over one retained semantic document.
 #[doc(hidden)]
 pub struct HashMapDecodeState<K: Decode, V: Decode, S> {
-    cursor: Option<NodeId>,
+    phase: u8,
     remaining: usize,
     key_state: Option<K::State>,
     value_state: Option<V::State>,
     key: Option<K>,
-    value: Option<V>,
-    values: Option<std::collections::HashMap<K, V, S>>,
+    values: std::collections::HashMap<K, V, S>,
 }
 
 impl<K, V, S> Decode for std::collections::HashMap<K, V, S>
@@ -601,295 +1278,194 @@ where
 {
     type State = HashMapDecodeState<K, V, S>;
 
-    fn begin_decode(document: &TermDocument, node: NodeId) -> Result<Self::State, ConvError> {
-        let remaining = document
-            .map_pair_count(node)
-            .ok_or_else(|| ConvError::wrong_type("map", document.kind_name(node)))?;
-        Ok(HashMapDecodeState {
-            cursor: document.first_child(node),
-            remaining,
-            key_state: None,
-            value_state: None,
-            key: None,
-            value: None,
-            values: Some(std::collections::HashMap::with_hasher(S::default())),
-        })
+    fn begin_decode() -> Self::State {
+        HashMapDecodeState { phase: 0, remaining: 0, key_state: None, value_state: None, key: None, values: std::collections::HashMap::with_hasher(S::default()) }
     }
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        let mut work_charged = 0;
-        while work_charged < work_budget && state.values.is_some() {
-            if state.remaining == 0 {
-                if state.cursor.is_some() {
-                    return DecodeProgress::Failed {
-                        error: ConvError::wrong_type("complete map", "extra child"),
-                        work_charged: work_charged + 1,
+        let mut charged = 0;
+        while charged < work_budget {
+            match state.phase {
+                0 => {
+                    let progress = cursor.next(false);
+                    if let Err(progress) = cursor_wait(progress, charged) { return progress; }
+                    let event = cursor.current().expect("map event").event();
+                    let DecodeEvent::BeginMap { pair_count } = event else {
+                        let observed = event_name(event);
+                        cursor.consume();
+                        return DecodeProgress::Failed { error: ConvError::wrong_type("map", observed), work_charged: charged + 1 };
                     };
-                }
-                return DecodeProgress::Ready {
-                    value: state.values.take().expect("active map decoder"),
-                    work_charged: work_charged + 1,
-                };
-            }
-            let Some(cursor) = state.cursor else {
-                return DecodeProgress::Failed {
-                    error: ConvError::wrong_type("complete map", "missing child"),
-                    work_charged: work_charged + 1,
-                };
-            };
-            if state.value.is_some() {
-                // Capacity was admitted before either child began. No child
-                // decoder or user output is replayed when storage refuses.
-                state.values.as_mut().expect("active map decoder").insert(
-                    state.key.take().expect("decoded map key"),
-                    state.value.take().expect("decoded map value"),
-                );
-                state.cursor = document.next_sibling(cursor);
-                state.remaining -= 1;
-                work_charged += 1;
-                continue;
-            }
-            if state.key.is_none() {
-                if state.key_state.is_none() {
-                    if state
-                        .values
-                        .as_mut()
-                        .expect("active map decoder")
-                        .try_reserve(1)
-                        .is_err()
-                    {
-                        return DecodeProgress::NeedCapacity {
-                            work_charged,
-                            additional: 1,
-                        };
+                    if state.values.try_reserve(*pair_count).is_err() {
+                        return DecodeProgress::NeedCapacity { work_charged: charged, additional: *pair_count };
                     }
-                    state.key_state = match K::begin_decode(document, cursor) {
-                        Ok(child) => Some(child),
-                        Err(error) => {
-                            return DecodeProgress::Failed {
-                                error,
-                                work_charged: work_charged + 1,
-                            };
+                    state.remaining = *pair_count;
+                    state.phase = if *pair_count == 0 { 3 } else { 1 };
+                    cursor.consume();
+                    charged += 1;
+                }
+                1 => {
+                    if state.key_state.is_none() { state.key_state = Some(K::begin_decode()); }
+                    match K::resume_decode(state.key_state.as_mut().expect("map key state"), cursor, work_budget - charged) {
+                        DecodeProgress::Ready { value, work_charged } => { charged += work_charged; state.key = Some(value); state.key_state = None; state.phase = 2; }
+                        DecodeProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged: charged + work_charged },
+                        DecodeProgress::NeedCursorCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
+                        DecodeProgress::NeedCapacity { work_charged, additional } => return DecodeProgress::NeedCapacity { work_charged: charged + work_charged, additional },
+                        DecodeProgress::Failed { error, work_charged } => return DecodeProgress::Failed { error, work_charged: charged + work_charged },
+                        DecodeProgress::Rejected { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
+                    }
+                }
+                2 => {
+                    if state.value_state.is_none() { state.value_state = Some(V::begin_decode()); }
+                    match V::resume_decode(state.value_state.as_mut().expect("map value state"), cursor, work_budget - charged) {
+                        DecodeProgress::Ready { value, work_charged } => {
+                            charged += work_charged;
+                            state.values.insert(state.key.take().expect("decoded map key"), value);
+                            state.value_state = None;
+                            state.remaining -= 1;
+                            state.phase = if state.remaining == 0 { 3 } else { 1 };
                         }
-                    };
-                    work_charged += 1;
-                    continue;
-                }
-                match K::resume_decode(
-                    state.key_state.as_mut().expect("map key decoder"),
-                    document,
-                    work_budget - work_charged,
-                ) {
-                    DecodeProgress::Ready {
-                        value,
-                        work_charged: child,
-                    } => {
-                        state.key = Some(value);
-                        state.key_state = None;
-                        work_charged += child;
-                    }
-                    DecodeProgress::Pending {
-                        work_charged: child,
-                    } => {
-                        return DecodeProgress::Pending {
-                            work_charged: work_charged + child,
-                        };
-                    }
-                    DecodeProgress::NeedCapacity {
-                        work_charged: child,
-                        additional,
-                    } => {
-                        return DecodeProgress::NeedCapacity {
-                            work_charged: work_charged + child,
-                            additional,
-                        };
-                    }
-                    DecodeProgress::Failed {
-                        error,
-                        work_charged: child,
-                    } => {
-                        return DecodeProgress::Failed {
-                            error,
-                            work_charged: work_charged + child,
-                        };
+                        DecodeProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged: charged + work_charged },
+                        DecodeProgress::NeedCursorCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
+                        DecodeProgress::NeedCapacity { work_charged, additional } => return DecodeProgress::NeedCapacity { work_charged: charged + work_charged, additional },
+                        DecodeProgress::Failed { error, work_charged } => return DecodeProgress::Failed { error, work_charged: charged + work_charged },
+                        DecodeProgress::Rejected { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
                     }
                 }
-                continue;
-            }
-            if state.value_state.is_none() {
-                let Some(value_node) = document.next_sibling(cursor) else {
-                    return DecodeProgress::Failed {
-                        error: ConvError::wrong_type("complete map", "missing value"),
-                        work_charged: work_charged + 1,
-                    };
-                };
-                state.value_state = match V::begin_decode(document, value_node) {
-                    Ok(child) => Some(child),
-                    Err(error) => {
-                        return DecodeProgress::Failed {
-                            error,
-                            work_charged: work_charged + 1,
-                        };
+                3 => {
+                    let progress = cursor.next(false);
+                    if let Err(progress) = cursor_wait(progress, charged) { return progress; }
+                    if matches!(cursor.current().map(|value| value.event()), Some(DecodeEvent::End)) {
+                        cursor.consume();
+                        return DecodeProgress::Ready { value: std::mem::take(&mut state.values), work_charged: charged + 1 };
                     }
-                };
-                state.cursor = Some(value_node);
-                work_charged += 1;
-                continue;
-            }
-            match V::resume_decode(
-                state.value_state.as_mut().expect("map value decoder"),
-                document,
-                work_budget - work_charged,
-            ) {
-                DecodeProgress::Ready {
-                    value,
-                    work_charged: child,
-                } => {
-                    state.value = Some(value);
-                    state.value_state = None;
-                    work_charged += child;
+                    let observed = cursor.current().map_or("missing map end", |value| event_name(value.event()));
+                    cursor.consume();
+                    return DecodeProgress::Failed { error: ConvError::wrong_type("complete map", observed), work_charged: charged + 1 };
                 }
-                DecodeProgress::Pending {
-                    work_charged: child,
-                } => {
-                    return DecodeProgress::Pending {
-                        work_charged: work_charged + child,
-                    };
-                }
-                DecodeProgress::NeedCapacity {
-                    work_charged: child,
-                    additional,
-                } => {
-                    return DecodeProgress::NeedCapacity {
-                        work_charged: work_charged + child,
-                        additional,
-                    };
-                }
-                DecodeProgress::Failed {
-                    error,
-                    work_charged: child,
-                } => {
-                    return DecodeProgress::Failed {
-                        error,
-                        work_charged: work_charged + child,
-                    };
-                }
+                _ => unreachable!("map decoder phase is constructed internally"),
             }
         }
-        DecodeProgress::Pending { work_charged }
+        DecodeProgress::Pending { work_charged: charged }
+    }
+}
+
+/// Continuation for tuple children after a tagged tuple's tag has been read.
+#[doc(hidden)]
+pub trait DecodeTupleFields: Sized {
+    /// Move-only state for the tuple's child decoders.
+    type State;
+
+    /// Begin decoding after the enclosing tuple header has already been read.
+    fn begin_tuple_fields() -> Self::State;
+
+    /// Decode the child values and consume the enclosing tuple's end marker.
+    fn resume_tuple_fields(
+        state: &mut Self::State,
+        cursor: &mut DecodeCursor,
+        work_budget: usize,
+    ) -> DecodeProgress<Self>;
+}
+
+#[doc(hidden)]
+#[derive(Default)]
+pub struct EmptyTupleFieldsState(bool);
+
+impl DecodeTupleFields for () {
+    type State = EmptyTupleFieldsState;
+
+    fn begin_tuple_fields() -> Self::State { EmptyTupleFieldsState::default() }
+
+    fn resume_tuple_fields(
+        state: &mut Self::State,
+        cursor: &mut DecodeCursor,
+        work_budget: usize,
+    ) -> DecodeProgress<Self> {
+        if state.0 { return DecodeProgress::Pending { work_charged: 0 }; }
+        if work_budget == 0 { return DecodeProgress::Pending { work_charged: 0 }; }
+        let progress = cursor.next(false);
+        if let Err(progress) = cursor_wait(progress, 0) { return progress; }
+        if matches!(cursor.current().map(|value| value.event()), Some(DecodeEvent::End)) {
+            cursor.consume();
+            state.0 = true;
+            DecodeProgress::Ready { value: (), work_charged: 1 }
+        } else {
+            let observed = cursor.current().map_or("missing tuple end", |value| event_name(value.event()));
+            cursor.consume();
+            DecodeProgress::Failed { error: ConvError::wrong_type("complete tuple", observed), work_charged: 1 }
+        }
     }
 }
 
 macro_rules! impl_tuple_decode {
     ($state:ident; $(($ty:ident, $index:tt)),+ $(,)?) => {
-        /// Bounded tuple decoder state.
         #[doc(hidden)]
-        pub struct $state<$($ty: Decode),+> {
-            nodes: [NodeId; impl_tuple_decode!(@count $($ty),+)],
-            phase: usize,
-            states: ($(Option<$ty::State>,)+),
-            values: ($(Option<$ty>,)+),
+        pub struct $state<$($ty: Decode),+> { phase: usize, states: ($(Option<$ty::State>,)+), values: ($(Option<$ty>,)+) }
+
+        impl<$($ty: Decode),+> DecodeTupleFields for ($($ty,)+) {
+            type State = $state<$($ty),+>;
+            fn begin_tuple_fields() -> Self::State {
+                $state { phase: 1, states: ($(None::<$ty::State>,)+), values: ($(None::<$ty>,)+) }
+            }
+            fn resume_tuple_fields(state: &mut Self::State, cursor: &mut DecodeCursor, work_budget: usize) -> DecodeProgress<Self> {
+                let mut charged = 0;
+                while charged < work_budget {
+                    $(if state.phase == $index + 1 {
+                        if state.states.$index.is_none() { state.states.$index = Some($ty::begin_decode()); }
+                        match $ty::resume_decode(state.states.$index.as_mut().expect("tuple child state"), cursor, work_budget - charged) {
+                            DecodeProgress::Ready { value, work_charged } => { charged += work_charged; state.values.$index = Some(value); state.states.$index = None; state.phase += 1; }
+                            progress @ DecodeProgress::Pending { .. } => return progress.with_work_offset(charged),
+                            progress @ DecodeProgress::NeedCursorCapacity { .. } => return progress.with_work_offset(charged),
+                            progress @ DecodeProgress::NeedCapacity { .. } => return progress.with_work_offset(charged),
+                            progress @ DecodeProgress::Failed { .. } => return progress.with_work_offset(charged),
+                            progress @ DecodeProgress::Rejected { .. } => return progress.with_work_offset(charged),
+                        }
+                    })+
+                    if state.phase == impl_tuple_decode!(@count $($ty),+) + 1 {
+                        let progress = cursor.next(false);
+                        if let Err(progress) = cursor_wait(progress, charged) { return progress; }
+                        if matches!(cursor.current().map(|value| value.event()), Some(DecodeEvent::End)) {
+                            cursor.consume();
+                            state.phase += 1;
+                            return DecodeProgress::Ready { value: ($(state.values.$index.take().expect("decoded tuple field"),)+), work_charged: charged + 1 };
+                        }
+                        let observed = cursor.current().map_or("missing tuple end", |value| event_name(value.event())); cursor.consume();
+                        return DecodeProgress::Failed { error: ConvError::wrong_type("complete tuple", observed), work_charged: charged + 1 };
+                    }
+                }
+                DecodeProgress::Pending { work_charged: charged }
+            }
         }
 
         impl<$($ty: Decode),+> Decode for ($($ty,)+) {
             type State = $state<$($ty),+>;
-
-            fn begin_decode(
-                document: &TermDocument,
-                node: NodeId,
-            ) -> Result<Self::State, ConvError> {
-                const ARITY: usize = impl_tuple_decode!(@count $($ty),+);
-                let Some(NodeKind::Tuple { arity: ARITY }) = document.kind(node) else {
-                    return Err(ConvError::wrong_type("tuple", document.kind_name(node)));
-                };
-                Ok($state {
-                    nodes: [$(document.child_at(node, $index).ok_or_else(||
-                        ConvError::wrong_type("complete tuple", "missing tuple field")
-                    )?,)+],
-                    phase: 0,
-                    states: ($(None::<$ty::State>,)+),
-                    values: ($(None::<$ty>,)+),
-                })
+            fn begin_decode() -> Self::State {
+                let mut state = <Self as DecodeTupleFields>::begin_tuple_fields();
+                state.phase = 0;
+                state
             }
-
-            fn resume_decode(
-                state: &mut Self::State,
-                document: &TermDocument,
-                work_budget: usize,
-            ) -> DecodeProgress<Self> {
-                let mut work_charged = 0usize;
-                while work_charged < work_budget {
-                    $(
-                        if state.phase == $index {
-                            if state.states.$index.is_none() {
-                                match $ty::begin_decode(document, state.nodes[$index]) {
-                                    Ok(child) => state.states.$index = Some(child),
-                                    Err(error) => return DecodeProgress::Failed {
-                                        error,
-                                        work_charged,
-                                    },
-                                }
-                            }
-                            let remaining = work_budget - work_charged;
-                            match $ty::resume_decode(
-                                state.states.$index.as_mut().expect("tuple field decoder"),
-                                document,
-                                remaining,
-                            ) {
-                                DecodeProgress::Pending { work_charged: child } => {
-                                    work_charged += child;
-                                    return DecodeProgress::Pending { work_charged };
-                                }
-                                DecodeProgress::NeedCapacity {
-                                    work_charged: child,
-                                    additional,
-                                } => {
-                                    work_charged += child;
-                                    return DecodeProgress::NeedCapacity {
-                                        work_charged,
-                                        additional,
-                                    };
-                                }
-                                DecodeProgress::Ready {
-                                    value,
-                                    work_charged: child,
-                                } => {
-                                    work_charged += child;
-                                    state.values.$index = Some(value);
-                                    state.states.$index = None;
-                                    state.phase += 1;
-                                }
-                                DecodeProgress::Failed {
-                                    error,
-                                    work_charged: child,
-                                } => {
-                                    work_charged += child;
-                                    return DecodeProgress::Failed {
-                                        error,
-                                        work_charged,
-                                    };
-                                }
-                            }
-                        }
-                    )+
-                    if state.phase == impl_tuple_decode!(@count $($ty),+) {
-                        return DecodeProgress::Ready {
-                            value: ($(state.values.$index.take().expect("decoded tuple field"),)+),
-                            work_charged,
-                        };
+            fn resume_decode(state: &mut Self::State, cursor: &mut DecodeCursor, work_budget: usize) -> DecodeProgress<Self> {
+                if work_budget == 0 { return DecodeProgress::Pending { work_charged: 0 }; }
+                let mut charged = 0;
+                if state.phase == 0 {
+                    let progress = cursor.next(false);
+                    if let Err(progress) = cursor_wait(progress, 0) { return progress; }
+                    let event = cursor.current().expect("tuple event").event();
+                    let arity = impl_tuple_decode!(@count $($ty),+);
+                    if !matches!(event, DecodeEvent::BeginTuple { arity: observed } if *observed == arity) {
+                        let observed = event_name(event); cursor.consume();
+                        return DecodeProgress::Failed { error: ConvError::wrong_type("tuple with matching arity", observed), work_charged: 1 };
                     }
+                    cursor.consume(); state.phase = 1; charged = 1;
                 }
-                DecodeProgress::Pending { work_charged }
+                <Self as DecodeTupleFields>::resume_tuple_fields(state, cursor, work_budget - charged).with_work_offset(charged)
             }
         }
     };
-    (@count $head:ident $(,$tail:ident)*) => {
-        1usize $(+ { let _ = stringify!($tail); 1usize })*
-    };
+    (@count $head:ident $(,$tail:ident)*) => { 1usize $(+ { let _ = stringify!($tail); 1usize })* };
 }
 
 impl_tuple_decode!(TupleDecodeState1; (A, 0));
@@ -900,10 +1476,7 @@ impl_tuple_decode!(TupleDecodeState5; (A, 0), (B, 1), (C, 2), (D, 3), (E, 4));
 impl_tuple_decode!(TupleDecodeState6; (A, 0), (B, 1), (C, 2), (D, 3), (E, 4), (F, 5));
 impl_tuple_decode!(TupleDecodeState7; (A, 0), (B, 1), (C, 2), (D, 3), (E, 4), (F, 5), (G, 6));
 
-/// Alias for [`VecDecodeState`].
 pub type ListDecodeState<T> = VecDecodeState<T>;
-
-/// Alias for [`HashMapDecodeState`].
 pub type MapEntryDecodeState<K, V, S> = HashMapDecodeState<K, V, S>;
 
 /// Why one bounded owned decode could not finish.
@@ -911,14 +1484,13 @@ pub type MapEntryDecodeState<K, V, S> = HashMapDecodeState<K, V, S>;
 pub enum OwnedDecodeRejection {
     /// The caller supplied no work budget.
     EmptyWorkBudget,
-    /// The destination semantic document rejected the event stream.
+    /// The optional source-free document consumer rejected the event stream.
     Document(dreamvm_bif_traits::TermDocumentRejection),
     /// Host-only traversal or semantic output storage was unavailable.
     Storage,
     /// The immutable source failed its sealed projection contract.
     Projection,
-    /// A resource reached a source-free decoder rather than the exact
-    /// top-level resource decoder.
+    /// A resource could not be projected from the retained source.
     Resource,
     /// An internal-only term family reached the public native boundary.
     PrivateTerm,
@@ -967,13 +1539,9 @@ pub use dreamvm_bif_traits::TermDocumentProgress as OwnedTermDocumentProgress;
 #[doc(hidden)]
 pub use dreamvm_bif_traits::TermDocumentSession as OwnedTermDocumentSession;
 
-enum OwnedDecodePhase<T: Decode> {
-    Visiting(OwnedTermDocumentSession),
-    Decoding {
-        source: OwnedTerm,
-        document: TermDocument,
-        state: T::State,
-    },
+struct OwnedDecodePhase<T: Decode> {
+    cursor: DecodeCursor,
+    state: T::State,
 }
 
 /// Move-only bounded semantic decode session retaining one exact source.
@@ -986,7 +1554,10 @@ impl<T: Decode> OwnedDecodeSession<T> {
     /// Retain `source` without reading it or allocating traversal storage.
     pub fn new(source: OwnedTerm) -> Self {
         Self {
-            phase: OwnedDecodePhase::Visiting(OwnedTermDocumentSession::new(source)),
+            phase: OwnedDecodePhase {
+                cursor: DecodeCursor::new(source),
+                state: T::begin_decode(),
+            },
         }
     }
 
@@ -1031,10 +1602,7 @@ impl<T: Decode> OwnedDecodeSession<T> {
 
     /// Recover the exact source retained by this session.
     pub fn into_source(self) -> OwnedTerm {
-        match self.phase {
-            OwnedDecodePhase::Visiting(session) => session.into_source(),
-            OwnedDecodePhase::Decoding { source, .. } => source,
-        }
+        self.phase.cursor.into_source()
     }
 
     /// Grow the opaque source cursor between source-read continuations.
@@ -1051,23 +1619,13 @@ impl<T: Decode> OwnedDecodeSession<T> {
         self,
         required: usize,
     ) -> Result<Self, OwnedDecodeCapacityFailure<T>> {
-        match self.phase {
-            OwnedDecodePhase::Visiting(session) => {
-                match session.reserve_cursor_capacity(required) {
-                    Ok(session) => Ok(Self {
-                        phase: OwnedDecodePhase::Visiting(session),
-                    }),
-                    Err(failure) => Err(OwnedDecodeCapacityFailure {
-                        session: Self {
-                            phase: OwnedDecodePhase::Visiting(failure.session),
-                        },
-                        rejection: failure.rejection,
-                    }),
-                }
-            }
-            phase @ OwnedDecodePhase::Decoding { .. } => Err(OwnedDecodeCapacityFailure {
-                session: Self { phase },
-                rejection: OwnedTermVisitCursorCapacityRejection::Terminal,
+        let Self { phase } = self;
+        let OwnedDecodePhase { mut cursor, state } = phase;
+        match cursor.reserve_capacity(required) {
+            Ok(()) => Ok(Self { phase: OwnedDecodePhase { cursor, state } }),
+            Err(rejection) => Err(OwnedDecodeCapacityFailure {
+                session: Self { phase: OwnedDecodePhase { cursor, state } },
+                rejection,
             }),
         }
     }
@@ -1081,128 +1639,53 @@ impl<T: Decode> OwnedDecodeSession<T> {
                 work_charged: 0,
             };
         }
-        match self.phase {
-            OwnedDecodePhase::Visiting(session) => {
-                if let Some(decoded) = T::decode_owned_root(session.source()) {
-                    let source = session.into_source();
-                    return match decoded {
-                        Ok(value) => OwnedDecodeProgress::Ready {
-                            source,
-                            value,
-                            work_charged: 1,
-                        },
-                        Err(rejection) => OwnedDecodeProgress::Failed {
-                            source,
-                            rejection,
-                            work_charged: 1,
-                        },
-                    };
-                }
-                match session.resume(work_budget) {
-                    OwnedTermDocumentProgress::Pending {
-                        session,
-                        work_charged,
-                    } => OwnedDecodeProgress::Pending {
-                        session: Self {
-                            phase: OwnedDecodePhase::Visiting(session),
-                        },
-                        work_charged,
-                    },
-                    OwnedTermDocumentProgress::NeedCapacity {
-                        session,
-                        request,
-                        work_charged,
-                    } => OwnedDecodeProgress::NeedCapacity {
-                        session: Self {
-                            phase: OwnedDecodePhase::Visiting(session),
-                        },
-                        request: match request {
-                            OwnedTermDocumentCapacityRequest::CursorWork(required) => {
-                                OwnedDecodeCapacityRequest::CursorWork(required)
-                            }
-                            OwnedTermDocumentCapacityRequest::DocumentWork(required) => {
-                                OwnedDecodeCapacityRequest::DocumentWork(required)
-                            }
-                        },
-                        work_charged,
-                    },
-                    OwnedTermDocumentProgress::Ready {
-                        source,
-                        document,
-                        work_charged,
-                    } => match T::begin_decode(&document, document.root()) {
-                        Ok(state) => OwnedDecodeProgress::Pending {
-                            session: Self {
-                                phase: OwnedDecodePhase::Decoding {
-                                    source,
-                                    document,
-                                    state,
-                                },
-                            },
-                            work_charged,
-                        },
-                        Err(error) => OwnedDecodeProgress::Failed {
-                            source,
-                            rejection: OwnedDecodeRejection::Typed(error),
-                            work_charged,
-                        },
-                    },
-                    OwnedTermDocumentProgress::Failed {
-                        source,
-                        rejection,
-                        work_charged,
-                    } => OwnedDecodeProgress::Failed {
-                        source,
-                        rejection: OwnedDecodeRejection::from(rejection),
-                        work_charged,
-                    },
+        let Self { phase } = self;
+        let OwnedDecodePhase { mut cursor, mut state } = phase;
+        match T::resume_decode(&mut state, &mut cursor, work_budget) {
+            DecodeProgress::Pending { work_charged } => OwnedDecodeProgress::Pending {
+                session: Self { phase: OwnedDecodePhase { cursor, state } },
+                work_charged,
+            },
+            DecodeProgress::NeedCursorCapacity { work_charged, required } => {
+                OwnedDecodeProgress::NeedCapacity {
+                    session: Self { phase: OwnedDecodePhase { cursor, state } },
+                    request: OwnedDecodeCapacityRequest::CursorWork(required),
+                    work_charged,
                 }
             }
-            OwnedDecodePhase::Decoding {
-                source,
-                document,
-                mut state,
-            } => match T::resume_decode(&mut state, &document, work_budget) {
-                DecodeProgress::Pending { work_charged } => OwnedDecodeProgress::Pending {
-                    session: Self {
-                        phase: OwnedDecodePhase::Decoding {
-                            source,
-                            document,
-                            state,
-                        },
-                    },
-                    work_charged,
-                },
-                DecodeProgress::NeedCapacity {
-                    work_charged,
-                    additional,
-                } => OwnedDecodeProgress::NeedCapacity {
-                    session: Self {
-                        phase: OwnedDecodePhase::Decoding {
-                            source,
-                            document,
-                            state,
-                        },
-                    },
+            DecodeProgress::NeedCapacity { work_charged, additional } => {
+                OwnedDecodeProgress::NeedCapacity {
+                    session: Self { phase: OwnedDecodePhase { cursor, state } },
                     request: OwnedDecodeCapacityRequest::TypedOutput(additional),
                     work_charged,
-                },
-                DecodeProgress::Ready {
-                    value,
-                    work_charged,
-                } => OwnedDecodeProgress::Ready {
-                    source,
-                    value,
-                    work_charged,
-                },
-                DecodeProgress::Failed {
-                    error,
-                    work_charged,
-                } => OwnedDecodeProgress::Failed {
-                    source,
-                    rejection: OwnedDecodeRejection::Typed(error),
-                    work_charged,
-                },
+                }
+            }
+            DecodeProgress::Ready { value, work_charged } => {
+                match cursor.publish_magic_and_into_source() {
+                    Ok(source) => OwnedDecodeProgress::Ready {
+                        source,
+                        value,
+                        work_charged,
+                    },
+                    Err((source, _error)) => {
+                        drop(value);
+                        OwnedDecodeProgress::Failed {
+                            source,
+                            rejection: OwnedDecodeRejection::MagicReference,
+                            work_charged,
+                        }
+                    }
+                }
+            }
+            DecodeProgress::Failed { error, work_charged } => OwnedDecodeProgress::Failed {
+                source: cursor.into_source(),
+                rejection: OwnedDecodeRejection::Typed(error),
+                work_charged,
+            },
+            DecodeProgress::Rejected { rejection, work_charged } => OwnedDecodeProgress::Failed {
+                source: cursor.into_source(),
+                rejection,
+                work_charged,
             },
         }
     }

@@ -202,9 +202,16 @@ bound arbitrary registry code. Expired reply aliases reject late replies;
 the target service keeps running. Calling yourself follows BEAM's
 `calling_self` exception. Caught BEAM failures return `CallError::Apply` with
 their exact class, reason and stacktrace; reply conversion failures retain the
-usual decode error. Dropping a dispatched call future terminates the caller,
+exact reply source on `CallError::Decode` or `CallError::DecodeRejected`, so
+you can inspect it or try another decoder without repeating the request.
+Dropping a dispatched call future terminates the caller,
 just as dropping a dispatched apply does. A runtime without BEAM execution
 returns `CallError::Apply(ProcessApplyError::Unavailable)`.
+
+The [calling-beam example](../../examples/calling-beam/) also returns a
+`Resource` and an opaque `OwnedTerm` from one typed service call. The retained
+map contains large binaries and an anonymous fun, and the example passes that
+same owner back to BEAM without decoding the map's children.
 
 Service callbacks use `TypedCallReply::call` or `TypedAction::call` with a
 state-aware one-shot continuation. Raw `CallReply::call` and `Action::call`

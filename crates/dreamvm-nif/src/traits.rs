@@ -1,6 +1,5 @@
 //! Public conversion traits for Rust values and BEAM terms.
 
-use dreamvm_bif_traits::{TermDocument, TermNodeId as NodeId};
 use dreamvm_resources::{Resource, ResourceState};
 use dreamvm_term::{BuiltTerm, OwnedTerm, RegionSetTermBuildRejection};
 
@@ -45,26 +44,21 @@ pub trait Decode: Sized {
     /// Move-only resumable decoder state.
     type State;
 
-    /// Decode a purpose-specific owned root before source-free visitation.
+    /// Whether this decoder may retain the exact current source node.
     ///
-    /// Most types use the semantic document below. A native resource is an
-    /// exact manifest owner and cannot enter that source-free document.
-    #[doc(hidden)]
-    fn decode_owned_root(_source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
-        None
-    }
+    /// Opaque leaves such as [`OwnedTerm`] and [`Resource`] request this before
+    /// the cursor visits children. Containers normally return `false` and
+    /// request retention only through their active child decoder.
+    const RETAINS_CURRENT_NODE: bool = false;
 
-    /// Start decoding one semantic node without source access.
-    ///
-    /// # Errors
-    ///
-    /// Returns a shape mismatch if the node cannot initialize this decoder.
-    fn begin_decode(document: &TermDocument, node: NodeId) -> Result<Self::State, ConvError>;
+    /// Create the move-only state for one new value.
+    fn begin_decode() -> Self::State;
 
-    /// Advance typed decoding under a positive work budget.
+    /// Advance typed decoding from the current pull cursor under a positive
+    /// work budget.
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self>;
 }
@@ -78,39 +72,3 @@ impl<T: ResourceState> Encode for Resource<T> {
     }
 }
 
-impl<T: ResourceState> Decode for Resource<T> {
-    type State = std::convert::Infallible;
-
-    fn decode_owned_root(source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
-        let projected = source
-            .as_resource_ref()
-            .map_err(|_| OwnedDecodeRejection::Projection)
-            .and_then(|resource| {
-                let resource = resource.ok_or_else(|| {
-                    OwnedDecodeRejection::Typed(ConvError::wrong_type(
-                        std::any::type_name::<T>(),
-                        "other",
-                    ))
-                })?;
-                Resource::from_resource_ref(&resource).map_err(|_| {
-                    OwnedDecodeRejection::Typed(ConvError::wrong_type(
-                        std::any::type_name::<T>(),
-                        "resource",
-                    ))
-                })
-            });
-        Some(projected)
-    }
-
-    fn begin_decode(_document: &TermDocument, _node: NodeId) -> Result<Self::State, ConvError> {
-        Err(ConvError::wrong_type(std::any::type_name::<T>(), "other"))
-    }
-
-    fn resume_decode(
-        state: &mut Self::State,
-        _document: &TermDocument,
-        _work_budget: usize,
-    ) -> DecodeProgress<Self> {
-        match *state {}
-    }
-}

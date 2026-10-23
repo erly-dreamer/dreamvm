@@ -43,9 +43,12 @@ typed mismatch from projection, capacity and ownership failures through
 
 Rustler-compatible NIF wrappers reject invalid arguments with `error:badarg`.
 At Rust-facing call and eval boundaries, typed success-value mismatches become
-`CallError::Decode`, `EvalError::Decode`, or `ImportError::Decode`. A non-typed
-import result-decode failure currently maps to `EncodingUnavailable`; the
-wrapper does not return its source value.
+`CallError::Decode`, `EvalError::Decode`, or `ImportError::Decode`. These
+variants carry the exact failed `OwnedTerm` in `source` beside the `ConvError`.
+Projection and storage refusals use `DecodeRejected` with the same retained
+source. Applications can inspect it or try another decoder without executing
+BEAM code again. `EncodingUnavailable` describes argument preparation, not
+reply conversion.
 
 A typed gen_server has an open BEAM mailbox. If a call does not match its
 declared protocol, the default policy stops with the exact owned reason
@@ -96,7 +99,8 @@ actually raises.
 ## Calls are message protocols
 
 `Node::call` sends a gen_call message and waits for a typed reply. A malformed
-success value becomes `CallError::Decode`. An invalid gen-call envelope becomes
+success value becomes `CallError::Decode { source, error }`, retaining the exact
+reply with its mismatch. An invalid gen-call envelope becomes
 `CallError::InvalidReply`, which retains the complete reply as an `OwnedTerm`.
 A timeout becomes `CallError::Timeout`. Calls monitor the resolved local or
 remote server before request delivery. An absent pid or name returns

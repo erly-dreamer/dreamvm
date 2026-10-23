@@ -116,7 +116,7 @@ pub use execution_word::{
     OwnedTermNodePublicationRejection, OwnedTermNodeSource, OwnedTermPublicationRejection,
     OwnedTermRolePath, OwnedTermRoleSelection, OwnedTermRoleSelectionFailure,
     OwnedTermRoleSelectionRejection, OwnedTermTermBuildPreparationRejection, OwnedTermVisitCursor,
-    OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
+    OwnedTermVisitControl, OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
     OwnedTermVisitCursorRejection, OwnedTermVisitEvent, OwnedTermVisitFailure, OwnedTermVisitor,
     PersistentMapMutation, PersistentMapStore, PersistentRoot, PortableImmediate,
     PortableImmediateRejection, PreparedGetMapElementsSelectionBatch,

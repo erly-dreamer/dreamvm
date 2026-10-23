@@ -1094,6 +1094,7 @@ impl OwnedTermVisitCursor {
     pub fn new_for_typed_decode(source: OwnedTerm) -> Self {
         Self {
             purpose: OwnedTermVisitPurpose::TypedDecode,
+            deferred_magic: Some(Vec::new()),
             ..Self::new(source)
         }
     }
@@ -2358,6 +2359,9 @@ impl OwnedTerm {
                     owner: root,
                     resolved,
                 }
+            }
+            OwnedTermStorage::PersistentMap(edge) => {
+                PortableNode::Store(edge.into_map_pair_store())
             }
         };
         let mut work = Vec::new();

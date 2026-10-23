@@ -21,6 +21,7 @@ use dreamvm_native::codec::{
 use dreamvm_native::imports::{ImportError, beam_module};
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::{EvalError, Mfa, ProcessSpec};
+use dreamvm_native::resources::{Resource, resource};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -79,6 +80,14 @@ defmodule CallingBeam.Orders do
   def boom(reason) do
     raise ArgumentError, message: reason
   end
+
+  def opaque do
+    Map.put(
+      Map.new(1..40, fn key -> {key, :binary.copy(<<key>>, 2048)} end),
+      :predicate,
+      fn value -> is_atom(value) end
+    )
+  end
 end
 "#;
 
@@ -88,6 +97,23 @@ end
 #[term(tuple)]
 struct Total {
     cents: i64,
+}
+
+#[resource(name = "calling_beam_session")]
+struct Session(usize);
+
+#[derive(Clone, Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(RetainedReply)]
+struct RetainPayload {
+    payload: OwnedTerm,
+}
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct RetainedReply {
+    session: Resource<Session>,
+    payload: OwnedTerm,
 }
 
 /// Body-less signatures become typed Rust functions. The module attribute
@@ -306,7 +332,54 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
     assert_eq!(&caller, process.pid());
     assert_eq!(count, 42);
     println!("   process service call = {count}, same pid = true");
+
+    // Keep a native resource and an opaque, Store-backed BEAM map in one
+    // ordinary typed reply. The opaque field includes a large binary map and
+    // an anonymous fun, then goes back into BEAM without decoding its shape.
+    let payload = node.eval_terms_blocking(
+        "Elixir.CallingBeam.Orders",
+        "opaque",
+        Vec::new(),
+        scaled(CALL_TIMEOUT),
+    )?;
+    let retained = node.spawn_service_blocking(ServiceSpec::typed(|| RetainingService))?;
+    let reply = retained.call_blocking(
+        RetainPayload { payload },
+        scaled(CALL_TIMEOUT),
+    )?;
+    let session = reply.session.with_value(|session| session.0)?;
+    let map_size: usize = node.eval_blocking(
+        "maps",
+        "size",
+        &[reply.payload.clone()],
+        scaled(CALL_TIMEOUT),
+    )?;
+    if session != 7 || map_size != 41 {
+        return Err(io::Error::other("the retained reply changed while it was reused").into());
+    }
+    println!("   nested retained reply = session {session}, opaque map size {map_size}");
     Ok(())
+}
+
+struct RetainingService;
+
+impl TypedGenServer for RetainingService {
+    type Calls = RetainPayload;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<RetainPayload> for RetainingService {
+    fn handle_call(
+        &mut self,
+        request: RetainPayload,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<RetainedReply, Self> {
+        TypedCallReply::Reply(RetainedReply {
+            session: Resource::new(Session(7)),
+            payload: request.payload,
+        })
+    }
 }
 
 /// Section 4: every way the call itself can fail, as a typed Rust value.

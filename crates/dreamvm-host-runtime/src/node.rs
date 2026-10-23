@@ -62,8 +62,8 @@ use dreamvm_nif::imports::{
 use dreamvm_nif::{BeamException, ConvError, Decode, Encode, OwnedTerm};
 
 use dreamvm_nif::{
-    DecodeProgress, EncodeContext, NodeId, NodeKind, OwnedDecodeCapacityRequest,
-    OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession, TermDocument,
+    DecodeProgress, EncodeContext, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
+    OwnedDecodeRejection, OwnedDecodeSession,
 };
 #[cfg(feature = "beam")]
 use dreamvm_nif::{EncodeSource, SemanticTermDocument, SemanticTermDocumentSource};
@@ -84,10 +84,7 @@ use dreamvm_sched::{
     ChildReceipt as PendingChildReceipt, ChildSpawnError, ProcessLinkWitness, SpawnChildRequest,
 };
 
-use dreamvm_term::{
-    OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermRolePath, OwnedTermVisitCursor,
-    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
-};
+use dreamvm_term::OwnedTermRolePath;
 
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};
 
@@ -244,8 +241,12 @@ pub enum EvalError {
     /// frame's module and function when they can be projected. The full
     /// exception remains available even when that diagnostic context is absent.
     Raised(BeamException),
-    /// The reply arrived but did not decode into the requested Rust type.
-    Decode(ConvError),
+    /// The reply arrived but did not decode into the requested Rust type. The
+    /// exact owned source is retained for inspection or retry.
+    Decode { source: OwnedTerm, error: ConvError },
+    /// Source projection or bounded storage refused the reply. The exact
+    /// owned source remains available to the caller.
+    DecodeRejected { source: OwnedTerm, rejection: OwnedDecodeRejection },
     /// The VM reply did not have the protocol shape required by the operation.
     /// The complete unexpected reply is detached for inspection.
     InvalidReply(OwnedTerm),
@@ -279,7 +280,8 @@ impl std::fmt::Display for EvalError {
                     None => Ok(()),
                 }
             }
-            Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
+            Self::Decode { error, .. } => write!(f, "eval reply decode failed: {error}"),
+            Self::DecodeRejected { rejection, .. } => write!(f, "eval reply could not be projected: {rejection:?}"),
             Self::InvalidReply(reply) => write!(
                 f,
                 "invalid eval reply (expected a tagged eval result): {reply:?}"
@@ -295,7 +297,7 @@ impl std::error::Error for EvalError {
                 Some(source)
             }
             Self::Raised(exception) => Some(exception),
-            Self::Decode(error) => Some(error),
+            Self::Decode { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -4476,8 +4478,12 @@ pub enum CallError {
     /// The monitored server exited before replying. Carries the exact BEAM
     /// monitor reason (`noproc` for an absent local pid or name).
     ServerDown(OwnedTerm),
-    /// The reply did not decode into the requested reply type.
-    Decode(ConvError),
+    /// The reply did not decode into the requested reply type. The exact
+    /// owned source remains available for inspection or retry.
+    Decode { source: OwnedTerm, error: ConvError },
+    /// Source projection or bounded storage refused the reply. The exact
+    /// owned source remains available to the caller.
+    DecodeRejected { source: OwnedTerm, rejection: OwnedDecodeRejection },
     /// The reply did not have the `{Tag, Reply}` gen-call shape. The complete
     /// unexpected reply is detached for inspection.
     InvalidReply(OwnedTerm),
@@ -4499,7 +4505,8 @@ impl std::fmt::Display for CallError {
             Self::CodecUnavailable => f.write_str("call codec workspace unavailable"),
             Self::Timeout => write!(f, "call timed out"),
             Self::ServerDown(reason) => write!(f, "call server exited: {reason:?}"),
-            Self::Decode(error) => write!(f, "call reply decode failed: {error}"),
+            Self::Decode { error, .. } => write!(f, "call reply decode failed: {error}"),
+            Self::DecodeRejected { rejection, .. } => write!(f, "call reply could not be projected: {rejection:?}"),
             Self::InvalidReply(reply) => {
                 write!(f, "invalid call reply (expected {{Tag, Reply}}): {reply:?}")
             }
@@ -4513,7 +4520,7 @@ impl std::error::Error for CallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Apply(error) => Some(error),
-            Self::Decode(error) => Some(error),
+            Self::Decode { error, .. } => Some(error),
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
             _ => None,
@@ -4784,140 +4791,87 @@ enum SelectedCallReply<T> {
 }
 
 enum SelectedCallReplyDecodeState<T: Decode> {
+    Start,
+    SkipCaller(dreamvm_nif::DecodeSkipState),
     Reply(T::State),
-    Invalid,
+    End(Option<T>),
     Terminal,
 }
 
 impl<T: Decode> Decode for SelectedCallReply<T> {
     type State = SelectedCallReplyDecodeState<T>;
 
-    fn decode_owned_root(source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
-        struct ReplyShape;
-        impl OwnedTermBoundedVisitor for ReplyShape {
-            type Error = bool;
-
-            fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), bool> {
-                Err(matches!(
-                    event,
-                    OwnedTermBoundedVisitEvent::BeginTuple { arity: 2 }
-                ))
-            }
-        }
-
-        // Inspect only the envelope root before giving a purpose-specific
-        // decoder the exact child owner. Its payload need not be source-free.
-        let mut cursor = OwnedTermVisitCursor::new(source.clone());
-        loop {
-            match cursor.resume(&mut ReplyShape, 1) {
-                Ok(OwnedTermVisitCursorProgress::Pending { .. }) => {}
-                Ok(OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => {
-                    if cursor.reserve_work_capacity(required).is_err() {
-                        return Some(Err(OwnedDecodeRejection::Storage));
-                    }
-                }
-                Err(failure) => match failure.rejection {
-                    OwnedTermVisitCursorRejection::Visitor(false) => {
-                        return Some(Ok(SelectedCallReply::Invalid));
-                    }
-                    OwnedTermVisitCursorRejection::Visitor(true) => break,
-                    OwnedTermVisitCursorRejection::Storage => {
-                        return Some(Err(OwnedDecodeRejection::Storage));
-                    }
-                    _ => return Some(Err(OwnedDecodeRejection::Projection)),
-                },
-                _ => return Some(Err(OwnedDecodeRejection::Projection)),
-            }
-        }
-
-        let path = match OwnedTermRolePath::root().tuple_field(1) {
-            Ok(path) => path,
-            Err(_) => return Some(Err(OwnedDecodeRejection::Storage)),
-        };
-        let mut paths = Vec::new();
-        if paths.try_reserve_exact(1).is_err() {
-            return Some(Err(OwnedDecodeRejection::Storage));
-        }
-        paths.push(path);
-        let roles = match source
-            .clone()
-            .select_same_backing_roles(paths.into_boxed_slice())
-        {
-            Ok(roles) => roles,
-            Err(failure) => {
-                return Some(Err(match failure.rejection {
-                    dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
-                        OwnedDecodeRejection::Storage
-                    }
-                    _ => OwnedDecodeRejection::Projection,
-                }));
-            }
-        };
-        let Some(reply) = roles.into_roles().pop() else {
-            return Some(Err(OwnedDecodeRejection::Projection));
-        };
-        T::decode_owned_root(&reply).map(|decoded| decoded.map(SelectedCallReply::Reply))
-    }
-
-    fn begin_decode(document: &TermDocument, root: NodeId) -> Result<Self::State, ConvError> {
-        if !matches!(document.kind(root), Some(NodeKind::Tuple { arity: 2 })) {
-            return Ok(SelectedCallReplyDecodeState::Invalid);
-        }
-        let Some(reply) = document.child_at(root, 1) else {
-            return Ok(SelectedCallReplyDecodeState::Invalid);
-        };
-        T::begin_decode(document, reply).map(SelectedCallReplyDecodeState::Reply)
+    fn begin_decode() -> Self::State {
+        SelectedCallReplyDecodeState::Start
     }
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut dreamvm_nif::DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        if work_budget == 0 {
-            return DecodeProgress::Pending { work_charged: 0 };
-        }
-        match state {
-            SelectedCallReplyDecodeState::Invalid => {
-                *state = SelectedCallReplyDecodeState::Terminal;
-                DecodeProgress::Ready {
-                    value: SelectedCallReply::Invalid,
-                    work_charged: 1,
-                }
-            }
-            SelectedCallReplyDecodeState::Reply(reply) => {
-                match T::resume_decode(reply, document, work_budget) {
-                    DecodeProgress::Ready {
-                        value,
-                        work_charged,
-                    } => {
+        let mut charged = 0;
+        while charged < work_budget {
+            match state {
+                SelectedCallReplyDecodeState::Start => {
+                    match cursor.next(false) {
+                        dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
+                        dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged: charged + work_charged },
+                        dreamvm_nif::DecodeCursorProgress::NeedCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
+                        dreamvm_nif::DecodeCursorProgress::Failed { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
+                        dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => return DecodeProgress::Rejected { rejection: OwnedDecodeRejection::Projection, work_charged: charged + work_charged },
+                    }
+                    let valid = matches!(cursor.current().map(|value| value.event()), Some(dreamvm_nif::DecodeEvent::BeginTuple { arity: 2 }));
+                    cursor.consume();
+                    charged += 1;
+                    if !valid {
                         *state = SelectedCallReplyDecodeState::Terminal;
-                        DecodeProgress::Ready {
-                            value: SelectedCallReply::Reply(value),
-                            work_charged,
-                        }
+                        return DecodeProgress::Ready { value: SelectedCallReply::Invalid, work_charged: charged };
                     }
-                    DecodeProgress::Pending { work_charged } => {
-                        DecodeProgress::Pending { work_charged }
-                    }
-                    DecodeProgress::NeedCapacity {
-                        work_charged,
-                        additional,
-                    } => DecodeProgress::NeedCapacity {
-                        work_charged,
-                        additional,
-                    },
-                    DecodeProgress::Failed {
-                        error,
-                        work_charged,
-                    } => DecodeProgress::Failed {
-                        error,
-                        work_charged,
-                    },
+                    *state = SelectedCallReplyDecodeState::SkipCaller(dreamvm_nif::DecodeSkipState::default());
                 }
+                SelectedCallReplyDecodeState::SkipCaller(skip) => match cursor.skip_value(skip, work_budget - charged) {
+                    dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => {
+                        charged += work_charged;
+                        *state = SelectedCallReplyDecodeState::Reply(T::begin_decode());
+                    }
+                    dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged: charged + work_charged },
+                    dreamvm_nif::DecodeCursorProgress::NeedCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
+                    dreamvm_nif::DecodeCursorProgress::Failed { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
+                    dreamvm_nif::DecodeCursorProgress::Value { .. } => unreachable!("skip consumes the caller field"),
+                },
+                SelectedCallReplyDecodeState::Reply(reply) => match T::resume_decode(reply, cursor, work_budget - charged) {
+                    DecodeProgress::Ready { value, work_charged } => {
+                        charged += work_charged;
+                        *state = SelectedCallReplyDecodeState::End(Some(value));
+                    }
+                    progress => return progress.with_work_offset(charged),
+                },
+                SelectedCallReplyDecodeState::End(value) => {
+                    match cursor.next(false) {
+                        dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
+                        dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged: charged + work_charged },
+                        dreamvm_nif::DecodeCursorProgress::NeedCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
+                        dreamvm_nif::DecodeCursorProgress::Failed { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
+                        dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => return DecodeProgress::Rejected { rejection: OwnedDecodeRejection::Projection, work_charged: charged + work_charged },
+                    }
+                    let ended = matches!(cursor.current().map(|value| value.event()), Some(dreamvm_nif::DecodeEvent::End));
+                    cursor.consume();
+                    charged += 1;
+                    if ended {
+                        let value = value.take().expect("typed reply value");
+                        *state = SelectedCallReplyDecodeState::Terminal;
+                        return DecodeProgress::Ready { value: SelectedCallReply::Reply(value), work_charged: charged };
+                    }
+                    return DecodeProgress::Failed {
+                        error: ConvError::wrong_type("complete alias reply tuple", "incomplete tuple"),
+                        work_charged: charged,
+                    };
+                }
+                SelectedCallReplyDecodeState::Terminal => return DecodeProgress::Pending { work_charged: charged },
             }
-            SelectedCallReplyDecodeState::Terminal => DecodeProgress::Pending { work_charged: 0 },
         }
+        DecodeProgress::Pending { work_charged: charged }
     }
 }
 
@@ -4950,18 +4904,23 @@ fn decode_selected_call_value<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm
                 request: OwnedDecodeCapacityRequest::CursorWork(required),
                 ..
             } => {
-                session = pending
-                    .reserve_cursor_capacity(required)
-                    .map_err(|failure| {
-                        drop(failure.session.into_source());
-                        CallError::CodecUnavailable
-                    })?;
+                session = match pending.reserve_cursor_capacity(required) {
+                    Ok(session) => session,
+                    Err(failure) => {
+                        return Err(CallError::DecodeRejected {
+                            source: failure.session.into_source(),
+                            rejection: OwnedDecodeRejection::Storage,
+                        });
+                    }
+                };
             }
             OwnedDecodeProgress::NeedCapacity {
                 session: pending, ..
             } => {
-                drop(pending.into_source());
-                return Err(CallError::CodecUnavailable);
+                return Err(CallError::DecodeRejected {
+                    source: pending.into_source(),
+                    rejection: OwnedDecodeRejection::Storage,
+                });
             }
             OwnedDecodeProgress::Ready { source, value, .. } => {
                 return Ok((source, value));
@@ -4971,12 +4930,10 @@ fn decode_selected_call_value<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm
                 rejection: OwnedDecodeRejection::Typed(error),
                 ..
             } => {
-                drop(source);
-                return Err(CallError::Decode(error));
+                return Err(CallError::Decode { source, error });
             }
-            OwnedDecodeProgress::Failed { source, .. } => {
-                drop(source);
-                return Err(CallError::CodecUnavailable);
+            OwnedDecodeProgress::Failed { source, rejection, .. } => {
+                return Err(CallError::DecodeRejected { source, rejection });
             }
         }
     }
@@ -5054,109 +5011,68 @@ enum SelectedCompileRoot {
 
 #[cfg(feature = "beam")]
 struct SelectedCompileRootState {
-    root: NodeId,
-    terminal: bool,
+    phase: u8,
+    arity: usize,
 }
 
 #[cfg(feature = "beam")]
 impl Decode for SelectedCompileRoot {
     type State = SelectedCompileRootState;
 
-    fn decode_owned_root(source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
-        enum RootVisitor {
-            Start,
-            Tuple { arity: usize },
-        }
-
-        impl OwnedTermBoundedVisitor for RootVisitor {
-            type Error = SelectedCompileRoot;
-
-            fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
-                match self {
-                    Self::Start => match event {
-                        OwnedTermBoundedVisitEvent::Nil => Err(SelectedCompileRoot::Nil),
-                        OwnedTermBoundedVisitEvent::BeginCons => Err(SelectedCompileRoot::Cons),
-                        OwnedTermBoundedVisitEvent::BeginTuple { arity: 0 } => {
-                            Err(SelectedCompileRoot::UntaggedTuple)
-                        }
-                        OwnedTermBoundedVisitEvent::BeginTuple { arity } => {
-                            *self = Self::Tuple { arity };
-                            Ok(())
-                        }
-                        _ => Err(SelectedCompileRoot::Other),
-                    },
-                    Self::Tuple { arity } => match event {
-                        OwnedTermBoundedVisitEvent::Atom(tag) => {
-                            Err(SelectedCompileRoot::Tagged { tag, arity: *arity })
-                        }
-                        _ => Err(SelectedCompileRoot::UntaggedTuple),
-                    },
-                }
-            }
-        }
-
-        let mut visitor = RootVisitor::Start;
-        let mut cursor = OwnedTermVisitCursor::new(source.clone());
-        loop {
-            match cursor.resume(&mut visitor, 1) {
-                Ok(OwnedTermVisitCursorProgress::Pending { .. }) => {}
-                Ok(OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => {
-                    if cursor.reserve_work_capacity(required).is_err() {
-                        return Some(Err(OwnedDecodeRejection::Storage));
-                    }
-                }
-                Err(failure) => match failure.rejection {
-                    OwnedTermVisitCursorRejection::Visitor(value) => {
-                        return Some(Ok(value));
-                    }
-                    OwnedTermVisitCursorRejection::Storage => {
-                        return Some(Err(OwnedDecodeRejection::Storage));
-                    }
-                    _ => return Some(Err(OwnedDecodeRejection::Projection)),
-                },
-                _ => return Some(Err(OwnedDecodeRejection::Projection)),
-            }
-        }
-    }
-
-    fn begin_decode(_document: &TermDocument, root: NodeId) -> Result<Self::State, ConvError> {
-        Ok(SelectedCompileRootState {
-            root,
-            terminal: false,
-        })
+    fn begin_decode() -> Self::State {
+        SelectedCompileRootState { phase: 0, arity: 0 }
     }
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut dreamvm_nif::DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        if work_budget == 0 || state.terminal {
+        if work_budget == 0 || state.phase == 2 {
             return DecodeProgress::Pending { work_charged: 0 };
         }
-        state.terminal = true;
-        let value = match document.kind(state.root) {
-            Some(NodeKind::Tuple { arity }) => {
-                let tag =
-                    document
-                        .child_at(state.root, 0)
-                        .and_then(|child| match document.kind(child) {
-                            Some(NodeKind::Atom(tag)) => Some(tag.clone()),
-                            _ => None,
-                        });
-                match tag {
-                    Some(tag) => SelectedCompileRoot::Tagged { tag, arity: *arity },
-                    None => SelectedCompileRoot::UntaggedTuple,
-                }
+        let mut charged = 0;
+        while charged < work_budget {
+            match cursor.next(false) {
+                dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
+                dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged: charged + work_charged },
+                dreamvm_nif::DecodeCursorProgress::NeedCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
+                dreamvm_nif::DecodeCursorProgress::Failed { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
+                dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => return DecodeProgress::Rejected { rejection: OwnedDecodeRejection::Projection, work_charged: charged + work_charged },
             }
-            Some(NodeKind::Cons) => SelectedCompileRoot::Cons,
-            Some(NodeKind::Nil) => SelectedCompileRoot::Nil,
-            _ => SelectedCompileRoot::Other,
-        };
-        DecodeProgress::Ready {
-            value,
-            work_charged: 1,
+            let event = cursor.current().expect("compile reply root event").event();
+            if state.phase == 0 {
+                let value = match event {
+                    dreamvm_nif::DecodeEvent::Nil => Some(SelectedCompileRoot::Nil),
+                    dreamvm_nif::DecodeEvent::BeginCons => Some(SelectedCompileRoot::Cons),
+                    dreamvm_nif::DecodeEvent::BeginTuple { arity: 0 } => Some(SelectedCompileRoot::UntaggedTuple),
+                    dreamvm_nif::DecodeEvent::BeginTuple { arity } => {
+                        state.arity = *arity;
+                        state.phase = 1;
+                        None
+                    }
+                    _ => Some(SelectedCompileRoot::Other),
+                };
+                cursor.consume();
+                charged += 1;
+                if let Some(value) = value {
+                    state.phase = 2;
+                    return DecodeProgress::Ready { value, work_charged: charged };
+                }
+            } else {
+                let value = match event {
+                    dreamvm_nif::DecodeEvent::Atom(tag) => SelectedCompileRoot::Tagged {
+                        tag: tag.clone(),
+                        arity: state.arity,
+                    },
+                    _ => SelectedCompileRoot::UntaggedTuple,
+                };
+                cursor.consume();
+                state.phase = 2;
+                return DecodeProgress::Ready { value, work_charged: charged + 1 };
+            }
         }
+        DecodeProgress::Pending { work_charged: charged }
     }
 }
 
@@ -5448,7 +5364,10 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
             source: Box::new(error),
         },
         EvalError::VmStopped => ImportError::VmStopped,
-        EvalError::Decode(error) => ImportError::Decode(error),
+        EvalError::Decode { source, error } => ImportError::Decode { source, error },
+        EvalError::DecodeRejected { source, rejection } => {
+            ImportError::DecodeRejected { source, rejection }
+        }
         EvalError::InvalidReply(reply) => ImportError::InvalidReply(reply),
     }
 }
@@ -5563,18 +5482,23 @@ fn decode_eval_owned<T: Decode>(source: OwnedTerm) -> Result<T, EvalError> {
                 request: OwnedDecodeCapacityRequest::CursorWork(required),
                 ..
             } => {
-                session = pending
-                    .reserve_cursor_capacity(required)
-                    .map_err(|failure| {
-                        drop(failure.session.into_source());
-                        EvalError::EncodingUnavailable
-                    })?;
+                session = match pending.reserve_cursor_capacity(required) {
+                    Ok(session) => session,
+                    Err(failure) => {
+                        return Err(EvalError::DecodeRejected {
+                            source: failure.session.into_source(),
+                            rejection: OwnedDecodeRejection::Storage,
+                        });
+                    }
+                };
             }
             OwnedDecodeProgress::NeedCapacity {
                 session: pending, ..
             } => {
-                drop(pending.into_source());
-                return Err(EvalError::EncodingUnavailable);
+                return Err(EvalError::DecodeRejected {
+                    source: pending.into_source(),
+                    rejection: OwnedDecodeRejection::Storage,
+                });
             }
             OwnedDecodeProgress::Ready { source, value, .. } => {
                 drop(source);
@@ -5585,12 +5509,10 @@ fn decode_eval_owned<T: Decode>(source: OwnedTerm) -> Result<T, EvalError> {
                 rejection: OwnedDecodeRejection::Typed(error),
                 ..
             } => {
-                drop(source);
-                return Err(EvalError::Decode(error));
+                return Err(EvalError::Decode { source, error });
             }
-            OwnedDecodeProgress::Failed { source, .. } => {
-                drop(source);
-                return Err(EvalError::EncodingUnavailable);
+            OwnedDecodeProgress::Failed { source, rejection, .. } => {
+                return Err(EvalError::DecodeRejected { source, rejection });
             }
         }
     }

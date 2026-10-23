@@ -196,31 +196,45 @@ fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
 }
 
 // The drain observes ordering and reply capabilities, then discards message
-// values after the runtime's bounded semantic-document projection completes.
+// values through the same bounded cursor used by typed decoders.
 struct DrainInput;
 
 impl Decode for DrainInput {
-    type State = ();
+    type State = dreamvm_native::codec::DecodeSkipState;
 
-    fn begin_decode(
-        _: &dreamvm_native::codec::TermDocument,
-        _: dreamvm_native::codec::NodeId,
-    ) -> Result<Self::State, dreamvm_native::codec::ConvError> {
-        Ok(())
+    fn begin_decode() -> Self::State {
+        Self::State::default()
     }
 
     fn resume_decode(
-        _: &mut Self::State,
-        _: &dreamvm_native::codec::TermDocument,
+        state: &mut Self::State,
+        cursor: &mut dreamvm_native::codec::DecodeCursor,
         budget: usize,
     ) -> dreamvm_native::codec::DecodeProgress<Self> {
-        if budget == 0 {
-            dreamvm_native::codec::DecodeProgress::Pending { work_charged: 0 }
-        } else {
-            dreamvm_native::codec::DecodeProgress::Ready {
-                value: Self,
-                work_charged: 1,
+        use dreamvm_native::codec::{DecodeCursorProgress, DecodeProgress};
+        match cursor.skip_value(state, budget) {
+            DecodeCursorProgress::Pending { work_charged } => {
+                DecodeProgress::Pending { work_charged }
             }
+            DecodeCursorProgress::NeedCapacity {
+                work_charged,
+                required,
+            } => DecodeProgress::NeedCursorCapacity {
+                work_charged,
+                required,
+            },
+            DecodeCursorProgress::Ready { work_charged } => DecodeProgress::Ready {
+                value: Self,
+                work_charged,
+            },
+            DecodeCursorProgress::Value { .. } => unreachable!("skip consumes every event"),
+            DecodeCursorProgress::Failed {
+                rejection,
+                work_charged,
+            } => DecodeProgress::Rejected {
+                rejection,
+                work_charged,
+            },
         }
     }
 }

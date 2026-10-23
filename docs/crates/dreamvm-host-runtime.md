@@ -296,6 +296,12 @@ keeps the same module identity beside the eval failure. Display implementations
 summarize these values, but application code can use the atom or decode the
 original `OwnedTerm` without parsing text.
 
+Typed result conversion also retains that exact detached source. `CallError`'s
+and `EvalError`'s `Decode` variants carry it beside the shape error, while
+`DecodeRejected` carries it beside projection or storage refusal. Retained
+`OwnedTerm` fields share the source backing; a small child can keep large
+sibling payloads and resources alive until its last owner is dropped.
+
 Selected resolution distinguishes a semantic non-pid reply from local result
 projection or capacity failure. `ResolveError::ResultUnavailable` returns the
 exact unconsumed result for the latter. A successfully decoded pid is not

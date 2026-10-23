@@ -10,8 +10,8 @@ use std::{
 };
 
 use dreamvm_nif::{
-    ConvError, Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
-    DecodeProgress, NodeId, NodeKind, TermDocument,
+    ConvError, Decode, DecodeCursor, DecodeCursorProgress, DecodeProgress,
+    OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession,
 };
 use dreamvm_resources::{ResidentIntrospectReplyWait, ResidentIntrospectResult};
 use dreamvm_term::{
@@ -115,41 +115,99 @@ enum Link {
 }
 
 impl Decode for Link {
-    type State = (NodeId, bool);
+    type State = bool;
 
-    fn begin_decode(
-        _: &TermDocument,
-        node: NodeId,
-    ) -> Result<Self::State, ConvError> {
-        Ok((node, false))
-    }
+    fn begin_decode() -> Self::State { false }
 
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        if work_budget == 0 || state.1 {
+        if work_budget == 0 || *state {
             return DecodeProgress::Pending { work_charged: 0 };
         }
-        state.1 = true;
-        let value = match document.kind(state.0) {
-            Some(NodeKind::Pid(pid)) => Self::Process(pid.clone()),
-            Some(NodeKind::Port(_)) => Self::Port,
-            _ => {
-                return DecodeProgress::Failed {
-                    error: ConvError::wrong_type(
-                        "process or port link",
-                        document.kind_name(state.0),
-                    ),
-                    work_charged: 1,
-                };
-            }
+        let work_charged = match pull_event(cursor.next(false), 0) {
+            Ok(work_charged) => work_charged,
+            Err(progress) => return progress,
         };
-        DecodeProgress::Ready {
-            value,
-            work_charged: 1,
+        let event = cursor.current().expect("link event is retained").event();
+        let (value, observed) = match event {
+            dreamvm_nif::DecodeEvent::Pid(pid) => (Some(Self::Process(pid.clone())), "pid"),
+            dreamvm_nif::DecodeEvent::Port(_) => (Some(Self::Port), "port"),
+            _ => (None, link_event_name(event)),
+        };
+        cursor.consume();
+        *state = true;
+        match value {
+            Some(value) => DecodeProgress::Ready {
+                value,
+                work_charged,
+            },
+            None => DecodeProgress::Failed {
+                error: ConvError::wrong_type("process or port link", observed),
+                work_charged,
+            },
         }
+    }
+}
+
+fn link_event_name(event: &dreamvm_nif::DecodeEvent) -> &'static str {
+    match event {
+        dreamvm_nif::DecodeEvent::Resource => "resource",
+        dreamvm_nif::DecodeEvent::Small(_) | dreamvm_nif::DecodeEvent::BeginBigInt { .. } => {
+            "integer"
+        }
+        dreamvm_nif::DecodeEvent::Atom(_) => "atom",
+        dreamvm_nif::DecodeEvent::Nil => "nil",
+        dreamvm_nif::DecodeEvent::Float(_) => "float",
+        dreamvm_nif::DecodeEvent::BigIntLimb(_) | dreamvm_nif::DecodeEvent::EndBigInt => {
+            "integer continuation"
+        }
+        dreamvm_nif::DecodeEvent::Reference(_) => "reference",
+        dreamvm_nif::DecodeEvent::Port(_) => "port",
+        dreamvm_nif::DecodeEvent::Pid(_) => "pid",
+        dreamvm_nif::DecodeEvent::BeginBinary { .. }
+        | dreamvm_nif::DecodeEvent::BinaryChunk { .. }
+        | dreamvm_nif::DecodeEvent::EndBinary => "binary",
+        dreamvm_nif::DecodeEvent::BeginTuple { .. } => "tuple",
+        dreamvm_nif::DecodeEvent::BeginCons => "list",
+        dreamvm_nif::DecodeEvent::BeginMap { .. } => "map",
+        dreamvm_nif::DecodeEvent::BeginFun(_) => "fun",
+        dreamvm_nif::DecodeEvent::BeginNativeRecord { .. }
+        | dreamvm_nif::DecodeEvent::NativeRecordField { .. }
+        | dreamvm_nif::DecodeEvent::NativeRecordValue { .. } => "native record",
+        dreamvm_nif::DecodeEvent::End => "container end",
+    }
+}
+
+fn pull_event<T>(
+    progress: DecodeCursorProgress,
+    charged: usize,
+) -> Result<usize, DecodeProgress<T>> {
+    match progress {
+        DecodeCursorProgress::Value { work_charged } => Ok(charged + work_charged),
+        DecodeCursorProgress::Pending { work_charged } => Err(DecodeProgress::Pending {
+            work_charged: charged + work_charged,
+        }),
+        DecodeCursorProgress::NeedCapacity {
+            work_charged,
+            required,
+        } => Err(DecodeProgress::NeedCursorCapacity {
+            work_charged: charged + work_charged,
+            required,
+        }),
+        DecodeCursorProgress::Ready { work_charged } => Err(DecodeProgress::Rejected {
+            rejection: OwnedDecodeRejection::Projection,
+            work_charged: charged + work_charged,
+        }),
+        DecodeCursorProgress::Failed {
+            rejection,
+            work_charged,
+        } => Err(DecodeProgress::Rejected {
+            rejection,
+            work_charged: charged + work_charged,
+        }),
     }
 }
 
@@ -186,48 +244,53 @@ enum RpcCheck {
 }
 
 impl Decode for RpcCheck {
-    type State = Option<Self>;
-    fn begin_decode(
-        document: &TermDocument,
-        node: NodeId,
-    ) -> Result<Self::State, ConvError> {
-        let pair = matches!(
-            document.kind(node),
-            Some(NodeKind::Tuple { arity: 2 })
-        );
-        let badrpc = pair && document
-            .child_at(node, 0)
-            .and_then(|child| document.kind(child))
-            .is_some_and(
-                |kind| matches!(kind, NodeKind::Atom(atom) if atom.as_str() == "badrpc"),
-            );
-        let value = if !badrpc {
-            Self::Ordinary
-        } else if document
-            .child_at(node, 1)
-            .and_then(|child| document.kind(child))
-            .is_some_and(
-                |kind| matches!(kind, NodeKind::Atom(atom) if atom.as_str() == "nodedown"),
-            )
-        {
-            Self::NodeDown
-        } else {
-            Self::BadRpc
-        };
-        Ok(Some(value))
-    }
+    type State = u8;
+
+    fn begin_decode() -> Self::State { 0 }
+
     fn resume_decode(
         state: &mut Self::State,
-        _: &TermDocument,
+        cursor: &mut DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        if work_budget < 3 {
-            return DecodeProgress::Pending { work_charged: 0 };
+        let mut work_charged = 0;
+        while work_charged < work_budget {
+            let pulled = match pull_event(cursor.next(false), work_charged) {
+                Ok(pulled) => pulled,
+                Err(progress) => return progress,
+            };
+            let event = cursor.current().expect("RPC header event is retained").event();
+            let terminal = match *state {
+                0 => {
+                    *state = 1;
+                    (!matches!(event, dreamvm_nif::DecodeEvent::BeginTuple { arity: 2 }))
+                        .then_some(Self::Ordinary)
+                }
+                1 => {
+                    *state = 2;
+                    (!matches!(event, dreamvm_nif::DecodeEvent::Atom(atom) if atom.as_str() == "badrpc"))
+                        .then_some(Self::Ordinary)
+                }
+                2 => {
+                    *state = 3;
+                    Some(if matches!(event, dreamvm_nif::DecodeEvent::Atom(atom) if atom.as_str() == "nodedown") {
+                        Self::NodeDown
+                    } else {
+                        Self::BadRpc
+                    })
+                }
+                _ => return DecodeProgress::Pending { work_charged: 0 },
+            };
+            cursor.consume();
+            work_charged = pulled;
+            if let Some(value) = terminal {
+                return DecodeProgress::Ready {
+                    value,
+                    work_charged,
+                };
+            }
         }
-        DecodeProgress::Ready {
-            value: state.take().expect("one fixed RPC check"),
-            work_charged: 3,
-        }
+        DecodeProgress::Pending { work_charged }
     }
 }
 

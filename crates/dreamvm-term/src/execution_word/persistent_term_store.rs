@@ -1182,6 +1182,7 @@ fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {
         OwnedTermStorage::PersistentTermValue(source) => {
             PersistentRoot::from_persistent_term_source(source)
         }
+        OwnedTermStorage::PersistentMap(edge) => PersistentRoot::from_nested_store_edge(edge),
     }
 }
 

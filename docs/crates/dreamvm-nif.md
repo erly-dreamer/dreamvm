@@ -21,11 +21,12 @@ to read a process heap outside its destination scope.
   form a recipe directly and move its existing inert transfer into ingress.
   Owned off-thread calls can retain the exact `Send` Rust value in
   `EncodeSource` until scheduler admission.
-- `Decode` advances `OwnedDecodeSession<T>` under an explicit work budget.
-  Pending, capacity, and failure outcomes retain the exact `OwnedTerm` source
-  or the session that owns it. `SemanticTermDocumentSession` produces
-  an immutable host document when an open-ended canonical value must be kept
-  outside the VM.
+- `Decode` pulls from the existing checked owned-term cursor under an explicit
+  work budget. It can keep the exact current node as `OwnedTerm` or
+  `Resource<T>` and skip its descendants. Pending, capacity, and failure
+  outcomes retain the exact source or the session that owns it.
+  `SemanticTermDocumentSession` remains an explicit consumer for callers that
+  need a source-free host document.
 - Machine integer decoders accept canonical small and bounded bignum values
   across their Rust target range. The numeric conversion inspects at most one
   64-bit magnitude limb and retains normal target-range rejection; document
@@ -35,12 +36,16 @@ to read a process heap outside its destination scope.
   proper list. Native `ByteList` and `IoData` wrappers are not implemented.
 - Generic `HashMap<K, V, S>` values use the canonical map builder. Decoding
   retains partial keys, values, and output across bounded child steps and
-  fallible storage admission. Constant-size document sibling links prevent
-  repeated scans of earlier map children.
+  fallible storage admission. Derived named structs scan atom keys once in
+  input order and skip unknown values without decoding their descendants.
 - `Resource<T>` and the resource derives expose typed native resources.
-  Selected top-level decoding projects the manifest-joined allocation from
-  the owned Fragment root. Nested resources cannot enter the source-free
-  semantic document.
+  Selected decoding projects each requested resource from the retained source
+  and its manifest. Resources work at nested fields and in containers without
+  putting resource authority into `TermDocument` or portable ETF.
+- `OwnedTerm` implements both `Encode` and `Decode`. It retains an arbitrary
+  exact source node, including a persistent Store map edge, so derived open
+  payloads can cross map-backing boundaries. Store edges are materialized
+  through the existing owner-import admission path before installation.
 - `#[beam_module]` generates isolated blocking, async, and fiber imports.
   Explicit `#[import(process)]` generates exclusive Async, Thread, Fiber and
   borrowed service-init wrappers. Generated argument guards seal a proper argument list
@@ -82,12 +87,21 @@ large subbinaries preserve the original allocation while small checked ranges
 copy. An unchanged native-resource binary preserves its resource lease even
 when its visible payload is small or empty.
 
-`OwnedDecodeSession<T>` owns its source, visit cursor, and generated decoder
-state. Its bounded steps never invent a replacement owner on retry. A
-completed `SemanticTermDocument` contains only canonical identities
-and immutable host storage, so it cannot grant a process-heap projection.
-Magic-reference recovery may publish a weak association after a completed
-source projection; it is not another value owner.
+`OwnedDecodeSession<T>` owns its exact source, the checked visit cursor, and
+decoder state. Its bounded steps never invent a replacement owner on retry.
+Custom decoders use that same cursor, not a second traversal authority.
+Accepted retained roles share the canonical immutable backing and manifest.
+A small opaque child may consequently keep a sibling resource, binary, or fun
+alive until the last owner is dropped. A completed `SemanticTermDocument`
+contains only canonical identities and immutable host storage, so it cannot
+grant a process-heap projection. Magic-reference recovery publishes only
+after typed decoding succeeds; that weak association is not another value
+owner.
+
+Typed decode errors preserve the exact source. `OwnedDecodeSession::drive`
+returns it with `OwnedDecodeRejection`; host call, eval, Fiber, and import
+errors carry it in their decode variants so a caller can inspect or retry the
+conversion without running BEAM code again.
 
 ## BEAM shapes
 

@@ -1383,24 +1383,19 @@ impl TypedReplyContext {
 pub enum NoMessage {}
 
 impl Decode for NoMessage {
-    type State = core::convert::Infallible;
+    type State = ();
 
-    fn begin_decode(
-        document: &dreamvm_nif::TermDocument,
-        node: dreamvm_nif::NodeId,
-    ) -> Result<Self::State, ConvError> {
-        Err(ConvError::wrong_type(
-            "no message",
-            document.kind_name(node),
-        ))
-    }
+    fn begin_decode() -> Self::State {}
 
     fn resume_decode(
-        state: &mut Self::State,
-        _document: &dreamvm_nif::TermDocument,
+        _state: &mut Self::State,
+        _cursor: &mut dreamvm_nif::DecodeCursor,
         _work_budget: usize,
     ) -> dreamvm_nif::DecodeProgress<Self> {
-        match *state {}
+        dreamvm_nif::DecodeProgress::Failed {
+            error: ConvError::wrong_type("no message", "term"),
+            work_charged: 0,
+        }
     }
 }
 
@@ -2321,8 +2316,7 @@ pub(crate) fn decode_selected_owned<T: Decode>(
             OwnedDecodeProgress::NeedCapacity {
                 session: pending, ..
             } => {
-                session = pending;
-                std::thread::yield_now();
+                return Err(pending.into_source());
             }
             OwnedDecodeProgress::Ready { source, value, .. } => return Ok((source, value)),
             OwnedDecodeProgress::Failed { source, .. } => return Err(source),
@@ -2797,16 +2791,13 @@ mod selected_decode_tests {
     impl Decode for NonSendScratchDecoded {
         type State = Rc<Cell<u8>>;
 
-        fn begin_decode(
-            _document: &dreamvm_nif::TermDocument,
-            _node: dreamvm_nif::NodeId,
-        ) -> Result<Self::State, ConvError> {
-            Ok(Rc::new(Cell::new(0)))
+        fn begin_decode() -> Self::State {
+            Rc::new(Cell::new(0))
         }
 
         fn resume_decode(
             state: &mut Self::State,
-            _document: &dreamvm_nif::TermDocument,
+            _cursor: &mut dreamvm_nif::DecodeCursor,
             work_budget: usize,
         ) -> dreamvm_nif::DecodeProgress<Self> {
             assert!(work_budget > 0, "the host always supplies positive work");

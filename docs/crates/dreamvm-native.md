@@ -107,8 +107,8 @@ use dreamvm_native::prelude::*;
 The prelude intentionally contains only the common vocabulary for those paths.
 Named modules expose the complete API by purpose:
 
-- protocol derives and the `Bytes` binary and `OwnedTerm` dynamic-value escape
-  hatches used by the checked examples;
+- protocol derives with nested `Resource<T>` and `OwnedTerm` fields, plus the
+  `Bytes` binary and dynamic-value escape hatches;
 - typed service callbacks and receive-loop process bodies;
 - canonical process identity and the `Node` / `ProcessHandle` host handles; and
 - embedded VM startup and shutdown.
@@ -117,6 +117,11 @@ Bundle assembly, BIF authoring, typed imports, resources, distribution,
 supervision policy, raw ETF callbacks, and detailed error matching use their
 named module. This boundary follows the maintained examples and external SDK
 consumer; it is not a requirement that every public item be glob-importable.
+
+Typed decode errors from calls, evals, imports, and Fibers carry the exact
+failed source for inspection or another decode. A small retained field can
+keep its whole immutable backing, including large sibling payloads, alive
+until that owner is dropped; the codec does not copy every field automatically.
 
 - `codec` converts Rust values to and from BEAM terms. It owns the `Encode`
   and `Decode` facade paths and derive macros, which require no direct

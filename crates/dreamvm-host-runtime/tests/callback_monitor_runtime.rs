@@ -16,13 +16,10 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_messaging::{ProcessEffectError, ProcessMonitor, Request};
 use dreamvm_nif::{
-    ConvError, Decode, DecodeProgress, Encode, EncodeContext, NodeId, OwnedDecodeCapacityRequest,
-    OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession, OwnedTerm, TermDocument,
+    ConvError, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
+    OwnedDecodeRejection, OwnedDecodeSession, OwnedTerm,
 };
-use dreamvm_term::{
-    OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermRolePath, OwnedTermVisitCursor,
-    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, Pid as DreamPid, Ref as DreamRef,
-};
+use dreamvm_term::{OwnedTermRolePath, Pid as DreamPid, Ref as DreamRef};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -95,7 +92,7 @@ impl TypedGenServer for Target {
     }
 }
 
-#[derive(Debug, Clone, Encode)]
+#[derive(Debug, Clone, Encode, Decode)]
 #[term(tag = "DOWN")]
 struct DownNotice {
     reference: DreamRef,
@@ -108,7 +105,7 @@ struct DownNotice {
 #[term(tuple)]
 struct CallbackReady;
 
-#[derive(Debug, Clone, Encode)]
+#[derive(Debug, Clone, Encode, Decode)]
 #[term(tag = "monitor_snapshot")]
 struct MonitorSnapshot {
     ready: bool,
@@ -119,7 +116,7 @@ struct MonitorSnapshot {
 
 #[derive(Encode, Decode, Request)]
 #[term(tuple)]
-#[reply(MonitorSnapshotReceipt)]
+#[reply(MonitorSnapshot)]
 struct GetMonitorSnapshot;
 
 struct TypedMonitorService {
@@ -191,8 +188,8 @@ impl HandleCall<GetMonitorSnapshot> for TypedMonitorService {
         &mut self,
         _request: GetMonitorSnapshot,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<MonitorSnapshotReceipt, Self> {
-        TypedCallReply::Reply(MonitorSnapshotReceipt(MonitorSnapshot {
+    ) -> TypedCallReply<MonitorSnapshot, Self> {
+        TypedCallReply::Reply(MonitorSnapshot {
             ready: self.ready,
             monitor: self
                 .monitor
@@ -200,7 +197,7 @@ impl HandleCall<GetMonitorSnapshot> for TypedMonitorService {
                 .map(|monitor| monitor.reference().clone()),
             down: self.down.clone(),
             error: self.error.clone(),
-        }))
+        })
     }
 }
 
@@ -396,80 +393,11 @@ fn decode_down(source: OwnedTerm) -> Result<DownNotice, OwnedDecodeRejection> {
     })
 }
 
-struct MonitorSnapshotReceipt(MonitorSnapshot);
-
-fn decode_snapshot_option<T: Decode>(source: OwnedTerm) -> Result<Option<T>, OwnedDecodeRejection> {
-    // The raw callback explicitly uses atom nil; typed Option encodes list nil.
-    // Keep both existing producer shapes without changing their wire values.
-    match try_decode_owned::<Option<Atom>>(source.clone()) {
-        Ok(None) => return Ok(None),
-        Ok(Some(atom)) if atom.as_str() == "nil" => return Ok(None),
-        _ => {}
-    }
-    try_decode_owned(source).map(Some)
-}
-
-impl Encode for MonitorSnapshotReceipt {
-    fn owned_role_count(&self) -> usize {
-        self.0.owned_role_count()
-    }
-    fn encode<'build>(
-        &self,
-        context: &mut EncodeContext<'build, '_>,
-    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.0.encode(context)
-    }
-}
-
-impl Decode for MonitorSnapshotReceipt {
-    type State = std::convert::Infallible;
-    // This receipt retains the arbitrary DOWN reason as an exact child owner;
-    // a source-free typed document cannot carry that ownership capability.
-    fn decode_owned_root(source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
-        Some((|| {
-            assert_tuple(source, 5)?;
-            if try_decode_owned::<Atom>(child(source, 0)?)?.as_str() != "monitor_snapshot" {
-                return Err(shape_error());
-            }
-            let down = child(source, 3)?;
-            let down = if assert_tuple(&down, 5).is_ok() {
-                Some(decode_down(down)?)
-            } else {
-                let absent: Option<Atom> = decode_snapshot_option(down)?;
-                if absent.is_some() {
-                    return Err(shape_error());
-                }
-                None
-            };
-            Ok(Self(MonitorSnapshot {
-                ready: try_decode_owned(child(source, 1)?)?,
-                monitor: decode_snapshot_option(child(source, 2)?)?,
-                down,
-                error: decode_snapshot_option(child(source, 4)?)?,
-            }))
-        })())
-    }
-    fn begin_decode(_document: &TermDocument, _node: NodeId) -> Result<Self::State, ConvError> {
-        Err(ConvError::wrong_type(
-            "owned monitor snapshot",
-            "source-free document",
-        ))
-    }
-    fn resume_decode(
-        state: &mut Self::State,
-        _document: &TermDocument,
-        _work_budget: usize,
-    ) -> DecodeProgress<Self> {
-        match *state {}
-    }
-}
-
 async fn typed_snapshot(process: &ProcessHandle) -> MonitorSnapshot {
     process
         .call(GetMonitorSnapshot, TIMEOUT)
         .await
         .expect("typed monitor service answers")
-        .0
 }
 
 async fn raw_snapshot(process: &ProcessHandle) -> MonitorSnapshot {
@@ -477,12 +405,11 @@ async fn raw_snapshot(process: &ProcessHandle) -> MonitorSnapshot {
         .call(GetRawMonitorSnapshot, TIMEOUT)
         .await
         .expect("raw monitor service answers")
-        .0
 }
 
 #[derive(Encode, Request)]
 #[term(tuple)]
-#[reply(MonitorSnapshotReceipt)]
+#[reply(MonitorSnapshot)]
 struct GetRawMonitorSnapshot;
 
 async fn wait_for_snapshot<F, Fut>(

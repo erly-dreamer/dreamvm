@@ -293,7 +293,9 @@ shared deadline. It returns one `FiberMultiCallOutcome` per input pid, in input
 order. Repeated pids keep separate slots, and replies arriving out of order do
 not reorder the result. Each slot contains either the decoded reply or the same
 `FiberCallError` a single call would return: the exact server-down reason,
-timeout, unroutable destination, or decoding error.
+timeout, unroutable destination, or decoding error. A decode mismatch or
+projection refusal carries the exact failed reply, so the caller can inspect
+it or retry with another type without sending another request.
 
 ## Choose the right destination type
 

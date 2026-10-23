@@ -654,6 +654,46 @@ impl RegionSetOwner {
                     retirement_incident: commit.retirement_incident,
                 })
             }
+            PreparedOwnedTermStorage::PersistentMap(edge) => {
+                let mut terms = Vec::new();
+                terms
+                    .try_reserve_exact(1)
+                    .map_err(|_| RegionSetFragmentInstallFailure {
+                        rejection: RegionSetFragmentInstallRejection::AllocationFailure,
+                        retirement_incident: false,
+                    })?;
+                terms.push(OwnedTerm {
+                    storage: crate::execution_word::fragment_lifecycle::OwnedTermStorage::PersistentMap(edge),
+                });
+                let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                    terms,
+                    |_atom| -> Result<AtomIndex, core::convert::Infallible> {
+                        unreachable!("a persistent map source is compound")
+                    },
+                )
+                .map_err(|rejection| RegionSetFragmentInstallFailure {
+                    rejection: match rejection {
+                        crate::OwnedTermImportBatchPreparationRejection::Storage => {
+                            RegionSetFragmentInstallRejection::AllocationFailure
+                        }
+                        _ => RegionSetFragmentInstallRejection::OwnerStorageInvariant,
+                    },
+                    retirement_incident: false,
+                })?;
+                let commit = self.install_prepared_same_vm_owned_term_import_batch(
+                    lease,
+                    existing_roots,
+                    prepared,
+                    binary_vheap_base,
+                )?;
+                assert_eq!(commit.exported_roots.len(), 1);
+                Ok(RegionSetDetachedTermInstallCommit {
+                    rewritten_existing_roots: commit.rewritten_existing_roots,
+                    exported_root: commit.exported_roots[0],
+                    report: commit.report,
+                    retirement_incident: commit.retirement_incident,
+                })
+            }
         }
     }
 
@@ -3673,6 +3713,19 @@ impl RegionSetOwner {
             }
         }
 
+        let prepared = match prepared.materialize_store_sources(lease) {
+            Ok(prepared) => prepared,
+            Err((prepared, rejection)) => {
+                let (_, shared) = prepared.into_import_parts();
+                let rejection = match rejection {
+                    crate::OwnedTermImportBatchPreparationRejection::Storage => {
+                        FragmentHeapCopyRejection::Allocation
+                    }
+                    _ => FragmentHeapCopyRejection::InvalidRoot,
+                };
+                return Err(reject_pretransit_sources(shared, rejection));
+            }
+        };
         let incoming_message_copy = prepared.incoming_message_copy;
         let (roles, shared) = prepared.into_import_parts();
         let mut shared = Some(shared);

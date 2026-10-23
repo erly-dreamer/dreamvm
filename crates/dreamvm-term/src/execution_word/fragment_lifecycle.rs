@@ -3623,9 +3623,20 @@ fn same_shared_import_binding(
 }
 
 pub(super) struct PreparedSharedOwnedTermImport {
-    fragment: SharedImmutableFragment,
-    roots: Box<[ResolvedFragmentRoot]>,
-    persistent_value_source: Option<Arc<PersistentTermValueSource>>,
+    source: PreparedSharedOwnedTermImportSource,
+}
+
+enum PreparedSharedOwnedTermImportSource {
+    Empty,
+    Fragment {
+        fragment: SharedImmutableFragment,
+        roots: Box<[ResolvedFragmentRoot]>,
+        persistent_value_source: Option<Arc<PersistentTermValueSource>>,
+    },
+    PersistentMap {
+        edge: PersistentNestedStoreEdge,
+        root_count: usize,
+    },
 }
 
 /// Ordered owned values prepared for one atomic same-VM multi-source import.
@@ -4271,10 +4282,16 @@ impl OwnedTerm {
         mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<PreparedOwnedTermImportBatch, OwnedTermImportBatchPreparationRejection<ResolveError>>
     {
-        struct SharedBuilder {
-            fragment: SharedImmutableFragment,
-            roots: Vec<ResolvedFragmentRoot>,
-            persistent_value_source: Option<Arc<PersistentTermValueSource>>,
+        enum SharedBuilder {
+            Fragment {
+                fragment: SharedImmutableFragment,
+                roots: Vec<ResolvedFragmentRoot>,
+                persistent_value_source: Option<Arc<PersistentTermValueSource>>,
+            },
+            PersistentMap {
+                edge: PersistentNestedStoreEdge,
+                root_count: usize,
+            },
         }
 
         if terms.is_empty() {
@@ -4323,13 +4340,18 @@ impl OwnedTerm {
                     let resolved = root
                         .resolve()
                         .map_err(|_| OwnedTermImportBatchPreparationRejection::InvalidSharedRoot)?;
-                    let source = shared.iter().position(|candidate| {
-                        same_shared_import_binding(
-                            &candidate.fragment,
-                            candidate.persistent_value_source.as_ref(),
+                    let source = shared.iter().position(|candidate| match candidate {
+                        SharedBuilder::Fragment {
+                            fragment,
+                            persistent_value_source: candidate_source,
+                            ..
+                        } => same_shared_import_binding(
+                            fragment,
+                            candidate_source.as_ref(),
                             &root.fragment,
                             persistent_value_source,
-                        )
+                        ),
+                        SharedBuilder::PersistentMap { .. } => false,
                     });
                     let source = match source {
                         Some(source) => source,
@@ -4338,7 +4360,7 @@ impl OwnedTerm {
                                 .try_reserve(1)
                                 .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
                             let source = shared.len();
-                            shared.push(SharedBuilder {
+                            shared.push(SharedBuilder::Fragment {
                                 fragment: root.fragment.clone(),
                                 roots: Vec::new(),
                                 persistent_value_source: persistent_value_source.map(Arc::clone),
@@ -4346,12 +4368,48 @@ impl OwnedTerm {
                             source
                         }
                     };
-                    let roots = &mut shared[source].roots;
+                    let SharedBuilder::Fragment { roots, .. } = &mut shared[source] else {
+                        unreachable!("Fragment source search selects only Fragment backings")
+                    };
                     roots
                         .try_reserve(1)
                         .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
                     let selected = roots.len();
                     roots.push(resolved);
+                    roles.push(PreparedOwnedTermImportRole::SharedRoot {
+                        source,
+                        root: selected,
+                    });
+                }
+                OwnedTermStorage::PersistentMap(edge) => {
+                    let source = shared.iter().position(|candidate| match candidate {
+                        SharedBuilder::PersistentMap {
+                            edge: candidate, ..
+                        } => candidate.same_store(edge),
+                        SharedBuilder::Fragment { .. } => false,
+                    });
+                    let source = match source {
+                        Some(source) => source,
+                        None => {
+                            shared
+                                .try_reserve(1)
+                                .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
+                            let source = shared.len();
+                            shared.push(SharedBuilder::PersistentMap {
+                                edge: edge.clone_for_root(),
+                                root_count: 0,
+                            });
+                            source
+                        }
+                    };
+                    let SharedBuilder::PersistentMap { root_count, .. } = &mut shared[source]
+                    else {
+                        unreachable!("Store source search selects only Store backings")
+                    };
+                    let selected = *root_count;
+                    *root_count = root_count
+                        .checked_add(1)
+                        .ok_or(OwnedTermImportBatchPreparationRejection::Storage)?;
                     roles.push(PreparedOwnedTermImportRole::SharedRoot {
                         source,
                         root: selected,
@@ -4369,20 +4427,32 @@ impl OwnedTerm {
             return Err(OwnedTermImportBatchPreparationRejection::Storage);
         }
         for source in shared {
-            let root_count = source.roots.len();
-            let mut exact_roots = Vec::new();
-            exact_roots
-                .try_reserve_exact(root_count)
-                .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
-            if exact_roots.capacity() != root_count {
-                return Err(OwnedTermImportBatchPreparationRejection::Storage);
-            }
-            exact_roots.extend(source.roots);
-            exact_shared.push(PreparedSharedOwnedTermImport {
-                fragment: source.fragment,
-                roots: exact_roots.into_boxed_slice(),
-                persistent_value_source: source.persistent_value_source,
-            });
+            let source = match source {
+                SharedBuilder::Fragment {
+                    fragment,
+                    roots,
+                    persistent_value_source,
+                } => {
+                    let root_count = roots.len();
+                    let mut exact_roots = Vec::new();
+                    exact_roots
+                        .try_reserve_exact(root_count)
+                        .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
+                    if exact_roots.capacity() != root_count {
+                        return Err(OwnedTermImportBatchPreparationRejection::Storage);
+                    }
+                    exact_roots.extend(roots);
+                    PreparedSharedOwnedTermImportSource::Fragment {
+                        fragment,
+                        roots: exact_roots.into_boxed_slice(),
+                        persistent_value_source,
+                    }
+                }
+                SharedBuilder::PersistentMap { edge, root_count } => {
+                    PreparedSharedOwnedTermImportSource::PersistentMap { edge, root_count }
+                }
+            };
+            exact_shared.push(PreparedSharedOwnedTermImport { source });
         }
         Ok(PreparedOwnedTermImportBatch {
             incoming_message_copy: None,
@@ -4528,35 +4598,105 @@ impl PreparedOwnedTermImportBatch {
     ) {
         (self.roles, self.shared)
     }
+
+    pub(super) fn materialize_store_sources(
+        mut self,
+        lease: &super::SchedulerTermLease,
+    ) -> Result<
+        Self,
+        (
+            Self,
+            OwnedTermImportBatchPreparationRejection<core::convert::Infallible>,
+        ),
+    > {
+        for index in 0..self.shared.len() {
+            if let Err(rejection) = self.shared[index].materialize_persistent_map(lease) {
+                return Err((self, rejection));
+            }
+        }
+        Ok(self)
+    }
 }
 
 impl PreparedSharedOwnedTermImport {
+    pub(super) fn materialize_persistent_map(
+        &mut self,
+        lease: &super::SchedulerTermLease,
+    ) -> Result<(), OwnedTermImportBatchPreparationRejection<core::convert::Infallible>> {
+        let source = std::mem::replace(&mut self.source, PreparedSharedOwnedTermImportSource::Empty);
+        self.source = match source {
+            PreparedSharedOwnedTermImportSource::Fragment {
+                fragment,
+                roots,
+                persistent_value_source,
+            } => PreparedSharedOwnedTermImportSource::Fragment {
+                fragment,
+                roots,
+                persistent_value_source,
+            },
+            PreparedSharedOwnedTermImportSource::PersistentMap { edge, root_count } => {
+                match materialize_persistent_map_import(edge, root_count, lease) {
+                    Ok((fragment, roots)) => PreparedSharedOwnedTermImportSource::Fragment {
+                        fragment,
+                        roots,
+                        persistent_value_source: None,
+                    },
+                    Err((edge, rejection)) => {
+                        self.source = PreparedSharedOwnedTermImportSource::PersistentMap {
+                            edge,
+                            root_count,
+                        };
+                        return Err(rejection);
+                    }
+                }
+            }
+            PreparedSharedOwnedTermImportSource::Empty => {
+                unreachable!("a prepared source is not observed during materialization")
+            }
+        };
+        Ok(())
+    }
+
     pub(super) fn qualify_persistent_value_source(
         &mut self,
         source: &Arc<PersistentTermValueSource>,
     ) -> bool {
-        if self.persistent_value_source.is_some()
-            || !self.fragment.backing.vm().same_vm(source.root.vm())
-        {
+        let PreparedSharedOwnedTermImportSource::Fragment {
+            fragment,
+            persistent_value_source,
+            ..
+        } = &mut self.source
+        else {
+            return false;
+        };
+        if persistent_value_source.is_some() || !fragment.backing.vm().same_vm(source.root.vm()) {
             return false;
         }
-        self.persistent_value_source = Some(Arc::clone(source));
+        *persistent_value_source = Some(Arc::clone(source));
         true
     }
 
     fn into_copy_source_parts(self) -> (FragmentHeapCopyBacking, FragmentHeapCopyRootSelection) {
-        let roots = match self.persistent_value_source {
+        let PreparedSharedOwnedTermImportSource::Fragment {
+            fragment,
+            roots,
+            persistent_value_source,
+        } = self.source
+        else {
+            unreachable!("persistent Store sources materialize before copy planning")
+        };
+        let roots = match persistent_value_source {
             Some(source) => FragmentHeapCopyRootSelection::PersistentValueCohort {
-                roots: self.roots,
+                roots,
                 origin: ImmutableLiteralSourceOrigin::persistent_value(
                     &source,
-                    self.fragment.identity(),
+                    fragment.identity(),
                 ),
                 source,
             },
-            None => FragmentHeapCopyRootSelection::OwnedCohort(self.roots),
+            None => FragmentHeapCopyRootSelection::OwnedCohort(roots),
         };
-        (FragmentHeapCopyBacking::Shared(self.fragment), roots)
+        (FragmentHeapCopyBacking::Shared(fragment), roots)
     }
 
     pub(super) fn into_nonmoving_copy_source(self) -> FragmentHeapCopySource {
@@ -4569,11 +4709,31 @@ impl PreparedSharedOwnedTermImport {
     }
 
     pub(super) fn retire_contained(self) -> bool {
-        self.into_nonmoving_copy_source().retire_contained()
+        let Self { source } = self;
+        match source {
+            fragment @ PreparedSharedOwnedTermImportSource::Fragment { .. } => {
+                Self { source: fragment }
+                    .into_nonmoving_copy_source()
+                    .retire_contained()
+            }
+            PreparedSharedOwnedTermImportSource::PersistentMap { edge, .. } => {
+                drop(edge);
+                false
+            }
+            PreparedSharedOwnedTermImportSource::Empty => {
+                unreachable!("an import source is not retired while moving")
+            }
+        }
     }
 
     pub(super) fn root_count(&self) -> usize {
-        self.roots.len()
+        match &self.source {
+            PreparedSharedOwnedTermImportSource::Fragment { roots, .. } => roots.len(),
+            PreparedSharedOwnedTermImportSource::PersistentMap { root_count, .. } => *root_count,
+            PreparedSharedOwnedTermImportSource::Empty => {
+                unreachable!("an import source is not observed while moving")
+            }
+        }
     }
 
     pub(super) fn reject_heap_copy_destination(
@@ -4599,6 +4759,87 @@ impl PreparedSharedOwnedTermImport {
             roots,
         }
     }
+}
+
+fn materialize_persistent_map_import(
+    edge: PersistentNestedStoreEdge,
+    root_count: usize,
+    lease: &super::SchedulerTermLease,
+) -> Result<
+    (SharedImmutableFragment, Box<[ResolvedFragmentRoot]>),
+    (
+        PersistentNestedStoreEdge,
+        OwnedTermImportBatchPreparationRejection<core::convert::Infallible>,
+    ),
+> {
+    if root_count == 0 {
+        return Err((
+            edge,
+            OwnedTermImportBatchPreparationRejection::InvalidSharedRoot,
+        ));
+    }
+    let mut roots = Vec::new();
+    roots.try_reserve_exact(root_count).map_err(|_| {
+        (
+            edge.clone_for_root(),
+            OwnedTermImportBatchPreparationRejection::Storage,
+        )
+    })?;
+    if roots.capacity() != root_count {
+        return Err((
+            edge,
+            OwnedTermImportBatchPreparationRejection::Storage,
+        ));
+    }
+    let (fragment, _) = match super::region_set::seal_nested_store_owned_fragment(lease, &edge) {
+        Ok(fragment) => fragment,
+        Err(rejection) => {
+            let rejection = match rejection {
+                super::RegionSetFragmentDetachRejection::AllocationFailure => {
+                    OwnedTermImportBatchPreparationRejection::Storage
+                }
+                _ => OwnedTermImportBatchPreparationRejection::InvalidSharedRoot,
+            };
+            return Err((edge, rejection));
+        }
+    };
+    let detached = match fragment.into_detached_root(0) {
+        Ok(root) => root,
+        Err(_) => {
+            return Err((
+                edge,
+                OwnedTermImportBatchPreparationRejection::InvalidSharedRoot,
+            ));
+        }
+    };
+    let owned = match detached.into_owned() {
+        Ok(owned) => owned,
+        Err(_) => {
+            return Err((
+                edge,
+                OwnedTermImportBatchPreparationRejection::InvalidSharedRoot,
+            ));
+        }
+    };
+    let OwnedTermStorage::FragmentRoot(root) = owned.storage else {
+        return Err((
+            edge,
+            OwnedTermImportBatchPreparationRejection::InvalidSharedRoot,
+        ));
+    };
+    let resolved = match root.resolve() {
+        Ok(resolved) => resolved,
+        Err(_) => {
+            return Err((
+                edge,
+                OwnedTermImportBatchPreparationRejection::InvalidSharedRoot,
+            ));
+        }
+    };
+    for _ in 0..root_count {
+        roots.push(resolved);
+    }
+    Ok((root.fragment.clone(), roots.into_boxed_slice()))
 }
 
 type SelectedModuleLiteralRoot = (

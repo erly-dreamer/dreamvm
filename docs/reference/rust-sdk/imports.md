@@ -349,8 +349,9 @@ match pricing::quote(
     Err(ImportError::Raised(exception)) => {
         eprintln!("BEAM code raised: {exception}");
     }
-    Err(ImportError::Decode(error)) => {
+    Err(ImportError::Decode { source, error }) => {
         eprintln!("unexpected return term: {error}");
+        inspect_or_retry_decode(source);
     }
     Err(error) => eprintln!("import failed: {error}"),
 }
@@ -363,9 +364,11 @@ The variants are:
   stacktrace;
 - `Timeout`: the host's timeout elapsed;
 - `Unavailable`: the selected process context has no BEAM engine;
-- `EncodingUnavailable`: argument sealing or a non-typed result decode
-  operation failed;
-- `Decode`: the success term did not decode as the declared Rust type;
+- `EncodingUnavailable`: argument sealing could not prepare a request;
+- `Decode`: the success term did not decode as the declared Rust type; the
+  exact term remains available in `source`;
+- `DecodeRejected`: projection or storage refused the result, with the exact
+  term available in `source`;
 - `Dispatch`: the call could not be submitted to the VM;
 - `VmStopped`: the VM stopped before replying; and
 - `InvalidReply`: the runtime returned an invalid transport envelope and the

@@ -439,7 +439,15 @@ async fn multi_call_scatters_and_gathers_partial_results() {
         outcomes[2].destination().as_local_name().map(Atom::as_str),
         Some("wrong_reply")
     );
-    assert!(matches!(outcomes[2].result(), Err(CallError::Decode(_))));
+    match outcomes[2].result() {
+        Err(CallError::Decode { source, .. }) => assert_eq!(
+            decode_owned::<Atom>(source.clone())
+                .expect("failed decode preserves the exact reply")
+                .as_str(),
+            "not_an_integer"
+        ),
+        other => panic!("wrong reply must retain its exact source, got {other:?}"),
+    }
     assert_eq!(
         outcomes[3]
             .destination()
@@ -529,7 +537,7 @@ fn multi_call_blocking_preserves_input_order_across_mixed_outcomes() {
         outcomes[2].destination().as_local_name().map(Atom::as_str),
         Some("mwrong_reply")
     );
-    assert!(matches!(outcomes[2].result(), Err(CallError::Decode(_))));
+    assert!(matches!(outcomes[2].result(), Err(CallError::Decode { .. })));
     assert!(outcomes[3].destination().as_global().is_some());
     assert!(matches!(outcomes[3].result(), Err(CallError::Resolve(_))));
 

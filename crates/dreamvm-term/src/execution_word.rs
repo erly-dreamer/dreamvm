@@ -156,7 +156,8 @@ pub use owned_term_visit::{
     OwnedTermFunHeader, OwnedTermNativeRecordHeader, OwnedTermNodePublicationRejection,
     OwnedTermNodeSource, OwnedTermRolePath, OwnedTermRoleSelection, OwnedTermRoleSelectionFailure,
     OwnedTermRoleSelectionRejection, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
-    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, OwnedTermVisitEvent,
+    OwnedTermVisitControl, OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
+    OwnedTermVisitEvent,
     OwnedTermVisitFailure, OwnedTermVisitor,
 };
 pub use persistent_map::{PersistentRoot, PortableImmediate, PortableImmediateRejection};

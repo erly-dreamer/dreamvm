@@ -1404,6 +1404,7 @@ fn owned_into_ets_root(owned: OwnedTerm) -> PersistentRoot {
         OwnedTermStorage::PersistentTermValue(source) => {
             PersistentRoot::from_persistent_term_source(source)
         }
+        OwnedTermStorage::PersistentMap(edge) => PersistentRoot::from_nested_store_edge(edge),
     }
 }
 
@@ -1415,7 +1416,9 @@ fn ets_root_into_owned(root: PersistentRoot) -> Result<OwnedTerm, ResidentEtsSet
         PersistentMapPairRoot::Fragment(root) => Ok(OwnedTerm {
             storage: OwnedTermStorage::FragmentRoot(root),
         }),
-        PersistentMapPairRoot::NestedMap(_) => Err(ResidentEtsSetStoreRejection::Invariant),
+        PersistentMapPairRoot::NestedMap(edge) => Ok(OwnedTerm {
+            storage: OwnedTermStorage::PersistentMap(edge),
+        }),
     }
 }
 

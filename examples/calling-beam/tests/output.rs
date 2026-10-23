@@ -64,6 +64,7 @@ const EXPECTED: &str = "\
    scheduler fiber  = Total { cents: 850 }
    Node::eval_mfa   = Total { cents: 850 }
    process service call = 42, same pid = true
+   nested retained reply = session 7, opaque map size 41
 4. what failure looks like
    raised     -> ImportError::Raised(error)
    timed out  -> EvalError::Timeout

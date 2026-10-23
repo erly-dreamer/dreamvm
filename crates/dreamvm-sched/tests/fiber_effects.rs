@@ -2829,7 +2829,17 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
 
         let (server, result) = outcomes.next().expect("decode slot").into_parts();
         assert_eq!(server, expected_servers[2]);
-        assert!(matches!(result, Err(CallError::Decode(_))));
+        let Err(CallError::Decode { source, .. }) = result else {
+            panic!("a mismatched reply must preserve its source: {result:?}");
+        };
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(source).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("wrong_pong")),
+                erly_etf::Term::SmallInteger(7),
+                erly_etf::Term::SmallInteger(1),
+            ]),
+        );
         assert!(outcomes.next().is_none());
         normal_completion()
     };

@@ -1,14 +1,14 @@
 # First-class Rust/BEAM interoperability
 
-Status: active design for typed value/call composition; other API sketches
-remain proposed. This page describes future capability, not available
-API. It informs the functionality side of
+Status: retained-source typed decoding and nested owned-value composition are
+implemented in the current candidate; typed call cohorts and the other API
+sketches remain proposed. This page distinguishes current behavior from future
+capability. It informs the functionality side of
 [runtime delivery](runtime-architecture-ceiling-removal.md); it neither
 reorders OTP parity work nor adds a performance campaign. Documentation effect:
-future design only. Implementation must update the affected public guides,
-checked mixed-language examples, SDK reference, and rustdoc with each usable
-slice. Current-code examples below are labeled; every proposed API remains a
-design sketch without a compile or lifecycle proof.
+the codec's public reference, guide, examples, and rustdoc describe the current
+candidate. Remaining proposed APIs need their own usable examples and lifecycle
+proofs before they become available.
 
 ## Make existing workflows compose
 
@@ -28,7 +28,7 @@ original owner, and a returned Rust value grants no ambient heap authority.
 
 | Priority | Useful result | Smallest coherent change | Larger change justified only by a consumer |
 | --- | --- | --- | --- |
-| First | Typed dynamic calls and protocol envelopes retain values, native handles, and actionable failures | Typed argument cohorts and decode-result helpers; complete nested owned-role decoding | A source-aware typed decoder replacing the source-free-only assumption |
+| First | Typed dynamic calls and protocol envelopes retain values, native handles, and actionable failures | One bounded pull decoder handles nested resources, opaque terms, Store edges, and source-preserving failures | Typed argument cohorts remain an API refinement, not a second decoder or owner |
 | Next | Service logic can express sequential work under its original pid and state | Keep existing actions and deferred replies; add a lending serialized async adapter where it removes real nesting | Complete the same service-request contract across homes using existing monitored request owners |
 | Alongside captured funs | Ordinary Rust functions are easy to expose and discover from BEAM | Optional typed `#[bif]` adapter and an opt-in real module companion | Native callable/provider integration with the existing generation owner |
 | Consumer-driven | Embedding, selection, and child completion need less lifecycle glue | Checked retained-operation idioms, explicit birth monitor receipt, optional body-and-stop helper | Broader build-plan extraction only when CLI and Rust embedding share a real producer |
@@ -96,11 +96,10 @@ improve. The macro flag or an implicit current process must not quietly choose
 caller identity. Preserve caught versus process-terminal application and
 service-request semantics rather than flattening them into one call verb.
 
-The more consequential gap is compositional decoding. This desired protocol
-cannot currently be derived into a working decoder:
+The retained-source decoder now supports this protocol shape:
 
 ```rust
-// Proposed composition; Session is an ordinary registered resource type.
+// Session is an ordinary registered resource type.
 #[derive(Encode, Decode)]
 struct Job {
     id: u64,
@@ -113,50 +112,41 @@ let job: Job = process.apply_typed_caught(&target, ()).await?;
 worker.send(job).await?; // Forward the payload and local handle together.
 ```
 
-[`Decode::decode_owned_root`](../../crates/dreamvm-nif/src/traits.rs) has a
-top-level resource hook, but `Resource<T>::begin_decode` rejects source-free
-nodes. `OwnedTerm` implements `Encode`, not `Decode`. A derived envelope cannot
-currently decode an opaque payload or nested resource merely because the
-standalone handle works. Proposed `Fun<Args, R>` must also work as a field,
-list member, or service argument; a top-level-only codec would repeat this gap.
-The raw-service escape hatch converts through ETF and
-[rejects resource-bearing requests](../../crates/dreamvm-host-runtime/tests/service_spec.rs),
-so changing to raw callbacks is not an equivalent solution. Whole owned-term
-foreign hooks remain useful when the application deliberately handles the
-entire open protocol itself.
+`Decode` drives the existing checked owned-term cursor directly. `Resource<T>`
+and `OwnedTerm` retain the exact current source before visiting descendants,
+including when nested in tuples, lists, maps, derived fields, and enum payloads.
+`OwnedTerm` also retains the canonical persistent Store map edge, so an opaque
+field works across backing boundaries. Store materialization happens under
+the existing owner-import admission and refusal path; the codec adds no second
+map owner or scheduler authority. `TermDocument` remains an explicit
+source-free representation and is not used to authorize native resources.
 
-Prefer an admitted source-aware decode context in the existing codec owner.
-Decode scalar structure while retaining the exact source and semantic paths
-for requested opaque leaves. Select those leaves as real owned roles through
-the Fragment/manifest authority, then project resources from their actual
-retained allocation. The existing
-[`OwnedTermRolePath` and `select_same_backing_roles`](../../crates/dreamvm-term/src/execution_word/owned_term_visit.rs)
-provide a starting point with exact-source recovery on refusal. They reject
-persistent-map cross-backing paths today; complete that consumer before
-claiming general nested protocols. Do not silently restrict the public codec
-to small maps or copy through ETF.
+Derived named structs scan map keys once in input order. The active field
+decoder consumes its value; unknown values are skipped as a subtree. Required,
+optional, defaulted, renamed, and enum fields keep their existing wire rules.
+Custom `Decode` implementations use the same public `DecodeCursor`, with a
+concrete skip state for unknown values. There is no separate decoder cursor or
+visitor pause protocol.
 
-A clean-sheet typed decoder would always receive a bounded source capability,
-with scalar reads and explicit retained-leaf operations. The minimal design can
-join source roles to current derived decoder state instead. Both keep portable
-source-free documents for consumers that actually need host documents; neither
-puts resource authority into such a document or revives an owning `Term`
-backend. Output roles preserve aliases, VM provenance, and resource identity.
-A small retained field may retain a larger backing, so document and test that
-lifetime instead of promising either zero-copy or immediate whole-parent
-reclamation. Bounded selective detachment remains an owning-layer choice.
+Typed shape errors and source projection or storage refusals retain the exact
+original `OwnedTerm`. `OwnedDecodeSession::drive` returns it on failure;
+host call/eval, Fiber, and import errors carry it for inspection or a second
+decode without repeating BEAM execution. Cursor stack growth is an explicit
+retry; output storage refusal is terminal in consumers that cannot preadmit a
+specific retry step. The Fiber decoder yields between bounded cursor slices.
 
-Hide routine decoder driving behind typed APIs and an owned-result helper,
-while keeping the resumable session available. `drive` slices internal work but
-does not yield its host thread; async and scheduler consumers still need their
-appropriate cooperative driver. Preserve typed storage/projection failures and
-the exact original result on mismatch. A caller should be able to inspect or
-decode the returned value differently without repeating an effectful BEAM
-operation. Current
-[`imports::decode_owned`](../../crates/dreamvm-nif/src/imports.rs) drops the
-source on failure and maps non-typed result-decode failures to
-`EncodingUnavailable`; a refined boundary must distinguish result conversion
-from argument preparation and runtime admission.
+Retaining a small field keeps its immutable backing, which may include a large
+sibling binary, resource, or fun. This is tested and documented as the
+retained-source lifetime contract. Decoding does not copy each child to promise
+prompt sibling retirement. Portable ETF remains strict and cannot serialize a
+native resource merely because an in-VM decoder can retain it. `ConvError`
+still reports expected and observed shapes without a public nested path API.
+
+Typed argument cohorts remain a possible API simplification. They must keep
+`apply`, isolated `eval`, and monitored service `call` distinct, retain each
+original input once, and return a typed result without making a source-free
+document mandatory. Whole owned-term hooks also remain useful when an
+application deliberately handles an entire open protocol itself.
 
 Use one shared structured BEAM-exception payload where possible, with distinct
 operational errors for eval, apply, import, and service calls. Include target,

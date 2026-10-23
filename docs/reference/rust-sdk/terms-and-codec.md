@@ -115,6 +115,7 @@ remain supported.
 | `Option<T>` | `T` or the atom `nil` |
 | `HashMap<K, V, S>` | map |
 | `Resource<T>` | local opaque resource term |
+| `OwnedTerm` | any retained BEAM term, including an opaque nested field |
 
 `i128`, `u128` and `BigInt` support encoding; the built-in integer decoders
 target the machine types listed above. `BTreeMap` has no built-in codec.
@@ -198,8 +199,36 @@ Same-VM binary and resource backing can remain shared.
 Typed replies and messages normally use `Decode` to produce application
 values. An owned BEAM result can instead be obtained with
 `Node::eval_terms_blocking`, or its asynchronous `Node::eval_terms`
-counterpart. These APIs retain the result's exact VM provenance. `OwnedTerm` implements `Encode`, not `Decode`; it cannot yet be a decoded
-opaque field inside a derived protocol. It is not a process heap view.
+counterpart. These APIs retain the result's exact VM provenance. `OwnedTerm`
+also implements `Decode`, so a derived protocol can keep an open payload
+beside typed fields:
+
+```rust
+use dreamvm_native::prelude::*;
+use dreamvm_native::resources::Resource;
+
+// Session is a registered resource type in this VM.
+#[derive(Encode, Decode)]
+#[term(tuple)]
+struct Job {
+    id: u64,
+    session: Resource<Session>,
+    payload: OwnedTerm,
+}
+```
+
+The decoder reads the tuple or map structure it needs and retains the exact
+source for `Resource<T>` and `OwnedTerm` fields. Opaque payloads can contain
+maps, funs, binaries, resources, or any other owned term. This is local
+in-VM ownership, not portable ETF serialization of a native resource. A
+resource still must belong to the destination VM when encoded.
+
+Retaining a field keeps its original immutable backing. A small opaque field
+can therefore keep a large sibling binary or resource alive until the last
+retained field is dropped. Decoding does not copy every selected field to
+release unrelated siblings sooner; use an explicit bounded copy only when an
+application needs that lifetime tradeoff. `OwnedTerm` is not a process heap
+view.
 
 Consume a retained value through `ProcessHandle::send_owned` or
 `Node::send_owned`. Cancellation before ingress or a rejected send retires the
@@ -207,9 +236,13 @@ submitted owner; a successful send transfers it into queued work. Keep a clone
 only when the application needs another owner.
 
 For a manual codec, `Encode::encode` stages values through
-`EncodeContext` and returns `BuiltTerm`. `Decode` advances through a
-`TermDocument` under the runtime's work budget. Derives and native API
-verbs normally handle these mechanisms for application code.
+`EncodeContext` and returns `BuiltTerm`. A custom `Decode` implementation
+advances a `DecodeCursor` over the exact source under the runtime's work
+budget. It can retain the current `OwnedTerm` or skip an unknown subtree
+without decoding its descendants. `TermDocument` remains available when an
+application explicitly needs a portable, source-free host representation.
+Derives and native API verbs normally handle these mechanisms for application
+code.
 
 Dynamic atoms use `Node::intern_atom`, and fresh references use
 `Node::make_ref`. A returned reference retains its VM identity and implements
@@ -301,10 +334,10 @@ Resources are local handles, not serialized values. ETF encoding and Erlang
 distribution reject resource terms. Send portable data or a pid/reference
 protocol when another node needs to interact with the resource.
 
-Selected owned-result decoding supports `Resource<T>` as the complete
-result. Nested resources in derived structs, lists or maps are not supported
-by the source-free decoder. Keep an opaque result owned or use an explicit
-resource result instead. Lexical native BIFs project arguments through
+Typed decoding supports `Resource<T>` at the root or nested inside derived
+structs, lists, maps, and tuples. An opaque `OwnedTerm` field
+can retain nested resource terms without projecting their Rust type. Lexical
+native BIFs project arguments through
 `BifArgs` and `NativeCall`; they do not generate typed Rust argument conversion.
 See [Native functions](native-functions.md).
 
@@ -327,8 +360,9 @@ pending, capacity and failure outcomes. Its synchronous `drive` helper returns
 `(OwnedTerm, T)` on success or `(OwnedTerm, OwnedDecodeRejection)` on failure,
 so the caller can inspect or decode the same result without replaying BEAM
 code. The helper drives bounded steps synchronously; it does not yield the
-host thread. Generated import wrappers consume their result source and do not
-return it on decode failure.
+host thread. Typed call, eval, Fiber, and import errors retain the exact failed
+result in their `source` field. A caller can inspect or try a different
+decoder without repeating an effectful operation.
 
 Rustler-compatible NIF argument decode failures become `error:badarg`.
 DREAM-native lexical functions validate projected arguments and select their

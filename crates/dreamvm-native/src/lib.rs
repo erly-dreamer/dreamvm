@@ -295,13 +295,21 @@ pub mod codec {
     //! [`EncodeContext`] and returns a [`BuiltTerm`] or a typed
     //! [`RegionSetTermBuildRejection`]. The context keeps destination ownership
     //! inside the runtime.
-    //! A manual [`Decode`] implementation advances through a
-    //! [`TermDocument`] using its [`NodeId`] and reports
-    //! [`DecodeProgress`] under the runtime's work budget.
+    //! A manual [`Decode`] implementation reads [`DecodeEvent`] values from
+    //! [`DecodeCursor`] and reports [`DecodeProgress`] under the runtime's
+    //! work budget. It can retain an opaque value without visiting its
+    //! descendants, or use [`DecodeSkipState`] to discard an unknown value.
+    //! A nested retained value shares its immutable backing, so a small field
+    //! can keep large sibling payloads alive until its last owner is dropped.
+    //! Typed call, eval and import errors keep the exact failed source beside
+    //! the conversion error.
     //!
     pub use dreamvm_nif::selected_traits::{Decode, Encode};
     pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
-    pub use dreamvm_nif::{DecodeProgress, EncodeContext, NodeId, TermDocument};
+    pub use dreamvm_nif::{
+        DecodeCursor, DecodeCursorProgress, DecodeEvent, DecodeProgress, DecodeSkipState,
+        EncodeContext, NodeId, TermDocument,
+    };
     pub use dreamvm_nif::{
         EncodeSource, OwnedDecodeCapacityFailure, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
         OwnedDecodeRejection, OwnedDecodeSession,

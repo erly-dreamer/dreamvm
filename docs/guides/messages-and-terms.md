@@ -150,9 +150,18 @@ struct Wrapper {
 }
 ```
 
+`OwnedTerm` works as a nested `Decode` field, so a typed envelope can retain an
+open payload beside ordinary values and registered resources. The decoder
+skips the payload's descendants and keeps its exact immutable source; it does
+not turn a native resource into portable ETF data.
+
 The borrow/own split is the same distinction Rust makes everywhere, applied to
 term memory: `TermRef` is tied to the scope that produced it, and `OwnedTerm`
 is what you need the moment the term outlives that scope.
+
+A retained child shares the source backing. Keeping a small payload can keep a
+large sibling binary or resource alive until that payload is dropped. DREAM
+does not copy every opaque field to shorten that lifetime.
 
 ## Typed requests and replies
 

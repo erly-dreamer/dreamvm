@@ -25,6 +25,13 @@ bounded field state as map structs. Field renames, missing optional fields,
 defaults, and ignored unknown atom keys retain those map semantics. Tuple tag
 and arity validation stays in the bounded tuple decoder.
 
+Derived map structs read atom keys once in input order. A matched field starts
+its decoder at the current source position; an unknown value is skipped as one
+subtree, and a required field is checked when the map ends. Nested
+`Resource<T>` and `OwnedTerm` fields therefore request their retained owner
+before the cursor visits descendants. This path uses the existing checked
+cursor and returns the exact source on typed failure.
+
 ## Scope
 
 Derive macros, each with a `Native*` twin:

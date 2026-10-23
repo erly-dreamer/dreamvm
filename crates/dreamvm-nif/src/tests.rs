@@ -202,11 +202,6 @@ fn selected_option_codec_distinguishes_nil_atom_from_empty_list() {
             )),
             Some(_) => {}
         }
-        let mut state = Option::<Vec<u8>>::begin_decode(&document, document.root()).unwrap();
-        assert!(matches!(
-            Option::<Vec<u8>>::resume_decode(&mut state, &document, 0),
-            DecodeProgress::Pending { work_charged: 0 }
-        ));
         let (_, actual) = drive::<Option<Vec<u8>>>(OwnedDecodeSession::new(source));
         assert_eq!(actual, expected);
     }
@@ -251,25 +246,15 @@ fn selected_machine_integer_decode_rejects_values_outside_target_range() {
         let (roles, plan) = recipe.into_parts();
         assert!(roles.is_empty());
         let (source, _fixture) = materialize(plan);
-        let (_, document) = project_document(OwnedTermDocumentSession::new(source));
-        let mut state = i64::begin_decode(&document, document.root()).unwrap();
         assert!(matches!(
-            i64::resume_decode(&mut state, &document, 1),
-            DecodeProgress::Failed {
-                work_charged: 1,
-                ..
-            }
+            OwnedDecodeSession::<i64>::drive(source, 1),
+            Err((_, OwnedDecodeRejection::Typed(_)))
         ));
     }
     let source = OwnedTerm::portable_small(-1).expect("negative canonical immediate");
-    let (_, document) = project_document(OwnedTermDocumentSession::new(source));
-    let mut state = u64::begin_decode(&document, document.root()).unwrap();
     assert!(matches!(
-        u64::resume_decode(&mut state, &document, 1),
-        DecodeProgress::Failed {
-            work_charged: 1,
-            ..
-        }
+        OwnedDecodeSession::<u64>::drive(source, 1),
+        Err((_, OwnedDecodeRejection::Typed(_)))
     ));
 }
 
@@ -619,46 +604,81 @@ fn selected_hash_map_decode_preserves_children_under_small_work_slices() {
     let (roles, plan) = recipe.into_parts();
     assert!(roles.is_empty());
     let (source, _fixture) = materialize(plan);
-    let (_source, document) = project_document(OwnedTermDocumentSession::new(source));
+    let original_source = source.clone();
     type Map = std::collections::HashMap<String, Vec<u64>>;
-    let mut state = Map::begin_decode(&document, document.root()).expect("begin generic map");
+    let mut session = OwnedDecodeSession::<Map>::new(source.clone());
     let mut yielded = false;
     loop {
-        match Map::resume_decode(&mut state, &document, 1) {
-            DecodeProgress::Pending { work_charged } => {
+        match session.resume(1) {
+            OwnedDecodeProgress::Pending {
+                session: pending,
+                work_charged,
+            } => {
                 assert!(work_charged <= 1);
                 yielded = true;
+                session = pending;
             }
-            DecodeProgress::Ready {
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => {
+                session = pending
+                    .reserve_cursor_capacity(required)
+                    .unwrap_or_else(|_| panic!("small map cursor admission"));
+            }
+            OwnedDecodeProgress::Ready {
+                source,
                 value,
                 work_charged,
+                ..
             } => {
                 assert!(work_charged <= 1);
                 assert!(yielded);
                 assert_eq!(value, expected);
+                drop(source);
                 break;
             }
-            DecodeProgress::NeedCapacity { .. } => {
+            OwnedDecodeProgress::NeedCapacity { .. } => {
                 panic!("small map storage admission")
             }
-            DecodeProgress::Failed { error, .. } => {
-                panic!("generic map rejected: {error}")
+            OwnedDecodeProgress::Failed { rejection, .. } => {
+                panic!("generic map rejected: {rejection:?}")
             }
         }
     }
     type Wrong = std::collections::HashMap<String, u64>;
-    let mut state = Wrong::begin_decode(&document, document.root()).expect("map shape");
+    let mut session = OwnedDecodeSession::<Wrong>::new(source);
     loop {
-        match Wrong::resume_decode(&mut state, &document, 1) {
-            DecodeProgress::Pending { work_charged } => assert!(work_charged <= 1),
-            DecodeProgress::Failed {
-                error,
+        match session.resume(1) {
+            OwnedDecodeProgress::Pending {
+                session: pending,
                 work_charged,
             } => {
                 assert!(work_charged <= 1);
+                session = pending;
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => {
+                session = pending
+                    .reserve_cursor_capacity(required)
+                    .unwrap_or_else(|_| panic!("wrong map cursor admission"));
+            }
+            OwnedDecodeProgress::Failed {
+                source,
+                rejection: OwnedDecodeRejection::Typed(error),
+                work_charged,
+                ..
+            } => {
+                assert!(work_charged <= 1);
                 assert_eq!(error, ConvError::wrong_type("u64", "cons"));
+                assert_eq!(source, original_source);
                 break;
             }
+            OwnedDecodeProgress::NeedCapacity { .. } => panic!("wrong map output capacity"),
             _ => panic!("list cannot decode as an integer map value"),
         }
     }

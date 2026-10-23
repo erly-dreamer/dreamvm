@@ -1,8 +1,7 @@
 use super::*;
-use dreamvm_nif::{ConvError, Decode, DecodeProgress, NodeId, OwnedDecodeRejection, TermDocument};
+use dreamvm_nif::{Decode, DecodeCursor, DecodeProgress, OwnedDecodeRejection};
 use dreamvm_resources::Resource;
 use std::{
-    convert::Infallible,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -37,29 +36,75 @@ impl Drop for Decoded {
     }
 }
 impl Decode for Decoded {
-    type State = Infallible;
-    fn decode_owned_root(source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
-        Resource::<Tracked>::decode_owned_root(source)
-            .map(|result| result.map(|resource| Self { resource }))
+    type State = <Resource<Tracked> as Decode>::State;
+    const RETAINS_CURRENT_NODE: bool = true;
+
+    fn begin_decode() -> Self::State {
+        Resource::<Tracked>::begin_decode()
     }
-    fn begin_decode(_: &TermDocument, _: NodeId) -> Result<Infallible, ConvError> {
-        Err(ConvError::wrong_type("resource", "other"))
-    }
-    fn resume_decode(state: &mut Infallible, _: &TermDocument, _: usize) -> DecodeProgress<Self> {
-        match *state {}
+
+    fn resume_decode(
+        state: &mut Self::State,
+        cursor: &mut DecodeCursor,
+        work_budget: usize,
+    ) -> DecodeProgress<Self> {
+        match Resource::<Tracked>::resume_decode(state, cursor, work_budget) {
+            DecodeProgress::Ready {
+                value,
+                work_charged,
+            } => DecodeProgress::Ready {
+                value: Self { resource: value },
+                work_charged,
+            },
+            DecodeProgress::Pending { work_charged } => {
+                DecodeProgress::Pending { work_charged }
+            }
+            DecodeProgress::NeedCursorCapacity {
+                work_charged,
+                required,
+            } => DecodeProgress::NeedCursorCapacity {
+                work_charged,
+                required,
+            },
+            DecodeProgress::NeedCapacity {
+                work_charged,
+                additional,
+            } => DecodeProgress::NeedCapacity {
+                work_charged,
+                additional,
+            },
+            DecodeProgress::Failed {
+                error,
+                work_charged,
+            } => DecodeProgress::Failed {
+                error,
+                work_charged,
+            },
+            DecodeProgress::Rejected {
+                rejection,
+                work_charged,
+            } => DecodeProgress::Rejected {
+                rejection,
+                work_charged,
+            },
+        }
     }
 }
 struct StorageRefusal;
 impl Decode for StorageRefusal {
-    type State = Infallible;
-    fn decode_owned_root(_: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
-        Some(Err(OwnedDecodeRejection::Storage))
-    }
-    fn begin_decode(_: &TermDocument, _: NodeId) -> Result<Infallible, ConvError> {
-        Err(ConvError::wrong_type("resource", "other"))
-    }
-    fn resume_decode(state: &mut Infallible, _: &TermDocument, _: usize) -> DecodeProgress<Self> {
-        match *state {}
+    type State = ();
+
+    fn begin_decode() -> Self::State {}
+
+    fn resume_decode(
+        _state: &mut Self::State,
+        _cursor: &mut DecodeCursor,
+        _work_budget: usize,
+    ) -> DecodeProgress<Self> {
+        DecodeProgress::Rejected {
+            rejection: OwnedDecodeRejection::Storage,
+            work_charged: 0,
+        }
     }
 }
 struct Capture(Arc<Drops>);

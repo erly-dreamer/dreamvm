@@ -202,7 +202,11 @@ demonitor paths as BEAM code. A remote registered name stays a name target on
 `MONITOR_P`, `REG_SEND`, and `DEMONITOR_P`; DREAM does not invent a pid for it.
 `multi_call` returns one ordered outcome per input pid, including duplicates,
 and retains the exact server-down reason, timeout, unroutable destination, or
-reply-decoding error for each slot. In the ordinary runtime, a request
+reply-decoding error for each slot. A typed decode mismatch or projection
+refusal keeps the exact reply in its error variant, so a caller can inspect or
+retry it without repeating the call. Decoding advances in bounded slices and
+parks the fiber between slices; refused typed output storage returns a
+source-preserving storage error. In the ordinary runtime, a request
 recipe rejection produces `CallError::EncodingUnavailable` for every slot
 before the multi-call desire becomes visible.
 A peer disconnect or remote process exit returns `CallError::ServerDown` with
