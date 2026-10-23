@@ -2,7 +2,7 @@
 %% OTP authority: erl_proc_sig_queue.c::proc_queue_signal and
 %% erts_proc_sig_send_pending; erl_message.c::prepend_pending_sig.
 -module(monitor_publication).
--export([run/0]).
+-export([run/0, unlink_order/1]).
 
 run() ->
     Dead = dead(),
@@ -10,6 +10,7 @@ run() ->
     Cases = [fun() -> zero(Dead) end,
              fun() -> self_message(Dead) end,
              fun() -> dead_message(Dead) end,
+             fun() -> unlinked_does_not_flush(Dead) end,
              fun() -> second_monitor(Dead, OtherDead) end,
              fun() -> gc_service(Dead) end,
              fun() -> signal_flush(Dead) end,
@@ -77,6 +78,24 @@ dead_message(Dead) ->
     {messages, Messages} = process_info(self(), messages),
     erlang:yield(),
     {dead_message, Messages =:= [], down(Ref, Dead)}.
+
+unlinked_does_not_flush(Dead) ->
+    Ref = monitor(process, Dead),
+    true = unlink(Dead),
+    {messages, Messages} = process_info(self(), messages),
+    {monitors, Mons} = process_info(self(), monitors),
+    erlang:yield(),
+    {unlinked_does_not_flush, Messages =:= [], Mons =:= [{process, Dead}],
+     down(Ref, Dead)}.
+
+%% The scheduler regression leaves Peer dormant and inspects its original
+%% accepted arrivals. A later caller schedule-out cannot hide UNLINK preceding
+%% MONITOR, unlike an eventual monitored_by query after receive.
+unlink_order(Peer) ->
+    true = link(Peer),
+    monitor(process, Peer),
+    true = unlink(Peer),
+    ok.
 
 second_monitor(Dead, OtherDead) ->
     First = monitor(process, Dead),

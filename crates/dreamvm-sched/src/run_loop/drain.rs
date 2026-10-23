@@ -21274,3 +21274,90 @@ mod port_link_tests;
 #[cfg(all(test, feature = "beam", feature = "fault-inject"))]
 #[path = "linked_setup_tests.rs"]
 mod linked_setup_tests;
+
+#[cfg(all(test, feature = "beam"))]
+mod monitor_unlink_order_tests {
+    /// Inspect accepted signal order before the receiver executes. A later caller
+    /// schedule-out may publish a missed MONITOR, but cannot repair its position.
+    #[test]
+    fn beam_unlink_publishes_pending_monitor_before_original_unlink() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_process::{ResidentStagedSignal, Signal, SpawnOpts, StagedEntry};
+        use std::sync::Arc;
+
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let primary = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+        let mut homes = crate::SchedulerSet::build(primary, 2).into_schedulers();
+        let mut sender = homes.remove(0);
+        let mut receiver = homes.remove(0);
+        // This live receiver owns its real arrival route but never runs a slot.
+        let peer = receiver.kernel.spawn_resident(SpawnOpts::default());
+        let repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("monitor_publication"))
+                .unwrap();
+        let module =
+            dreamvm_ir::lower(&repr, sender.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = sender.activate_portable_module(Arc::new(module)).unwrap();
+        let function = sender.atom_table().intern("unlink_order").unwrap();
+        let entry = sender
+            .prepare_selected_direct_entry(function, &[erly_etf::Term::Pid(peer.to_erly())])
+            .unwrap();
+        let caller = sender.spawn_activated_module(module, entry, SpawnOpts::default());
+        let mut exited = false;
+        for _ in 0..128 {
+            match sender.run_one() {
+                crate::RunResult::Exited(pid, _, _) if pid == caller => {
+                    exited = true;
+                    break;
+                }
+                crate::RunResult::Exception(pid, error) if pid == caller => {
+                    panic!("the original unlink fixture raised: {error:?}");
+                }
+                _ => {}
+            }
+        }
+        assert!(exited, "the bounded unlink sender completes");
+        // Attach the accepted owner claim without executing/folding the receiver.
+        assert!(receiver.drain_scheduler_inbox());
+        receiver
+            .kernel
+            .with_resident_mut(&peer, |process| {
+                let owner = process
+                    .take_arrival_owner_claim()
+                    .expect("the peer retains arrivals");
+                let mut drain =
+                    dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                let mut signals = Vec::new();
+                while let Some(front) = drain.claim_front() {
+                    for entry in front.seal_admission_and_retire() {
+                        let StagedEntry::Signal(signal) = entry else {
+                            panic!("the fixture sends only relationship signals");
+                        };
+                        signals.push(signal.into_resident_signal());
+                    }
+                }
+                let mut signals = signals.into_iter();
+                assert!(
+                    matches!(
+                        signals.next(),
+                        Some(ResidentStagedSignal::Identity(Signal::Link { .. }))
+                    ),
+                    "the original link establishes the relationship"
+                );
+                match signals.next() {
+                    Some(ResidentStagedSignal::Identity(Signal::Monitor { by, .. })) => {
+                        assert_eq!(by, caller, "MONITOR must precede the actual UNLINK");
+                    }
+                    _ => panic!("MONITOR must precede the actual UNLINK"),
+                }
+                match signals.next() {
+                    Some(ResidentStagedSignal::Identity(Signal::Unlink { from, .. })) => {
+                        assert_eq!(from, caller, "the original UNLINK remains next");
+                    }
+                    _ => panic!("the original UNLINK remains next"),
+                }
+            })
+            .unwrap();
+    }
+}

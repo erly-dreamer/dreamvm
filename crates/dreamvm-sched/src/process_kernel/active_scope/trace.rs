@@ -2190,7 +2190,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             });
             let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.commit_running_selected_link_with_call(
+                self.commit_running_selected_relationship_with_call(
                     task,
                     heap_scope,
                     pending

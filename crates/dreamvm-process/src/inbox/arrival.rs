@@ -3698,6 +3698,15 @@ mod monitor_cohort_tests {
 
     #[test]
     fn monitor_prefix_refusal_keeps_the_original_signal_and_sender() {
+        check_monitor_prefix_refusal(false);
+    }
+
+    #[test]
+    fn monitor_unlink_refusal_keeps_the_original_id_and_sender_link() {
+        check_monitor_prefix_refusal(true);
+    }
+
+    fn check_monitor_prefix_refusal(unlink: bool) {
         let mut table =
             crate::ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
         let mut spawn = || {
@@ -3717,14 +3726,25 @@ mod monitor_cohort_tests {
             .unwrap();
         process.commit_selected_process_monitor_origin(reference.clone(), target.clone());
         process.rare_mut().pending_local_monitor = Some(reference.clone());
+        let unlink_id = 7;
+        if unlink {
+            let process = table.get_mut(&observer).unwrap();
+            process.try_reserve_selected_process_link().unwrap();
+            process.commit_selected_process_link(target.clone());
+            process.try_reserve_selected_process_unlink().unwrap();
+        }
         let other_reference = table.state().mint_ref();
-        let delivery = table
+        let route = table
             .state_mut()
             .prepare_resident_delivery_route(&target)
             .unwrap()
-            .unwrap()
-            .prepare_process_demonitor(other_reference)
             .unwrap();
+        let delivery = if unlink {
+            route.prepare_dist_unlink(observer.clone(), unlink_id)
+        } else {
+            route.prepare_process_demonitor(other_reference.clone())
+        }
+        .unwrap();
         let mut delivery = delivery;
         delivery
             .prepend_process_monitor(reference.clone(), observer.clone(), None)
@@ -3735,13 +3755,36 @@ mod monitor_cohort_tests {
             &mut table,
             delivery,
             None,
-            |_| sender_committed = true,
+            |owner| {
+                sender_committed = true;
+                if unlink {
+                    owner
+                        .get_mut(&observer)
+                        .unwrap()
+                        .commit_selected_process_unlink(target.clone(), unlink_id);
+                }
+                owner
+                    .get_mut(&observer)
+                    .unwrap()
+                    .rare_mut()
+                    .pending_local_monitor = None;
+            },
         )
         .unwrap();
         let crate::PreparedResidentLinkDeliveryCommit::Retry(mut delivery) = result else {
             panic!("Action storage refusal retains the original cohort");
         };
         assert!(!sender_committed);
+        if unlink {
+            assert_eq!(
+                table
+                    .get(&observer)
+                    .unwrap()
+                    .selected_process_link_state(&target),
+                (true, false),
+                "refusal preserves the original active link"
+            );
+        }
         assert!(!table.get(&target).unwrap().has_staged_arrival());
         assert_eq!(
             table
@@ -3762,11 +3805,52 @@ mod monitor_cohort_tests {
                 &mut table,
                 delivery,
                 None,
-                |_| sender_committed = true,
+                |owner| {
+                    sender_committed = true;
+                    if unlink {
+                        owner
+                            .get_mut(&observer)
+                            .unwrap()
+                            .commit_selected_process_unlink(target.clone(), unlink_id);
+                    }
+                    owner
+                        .get_mut(&observer)
+                        .unwrap()
+                        .rare_mut()
+                        .pending_local_monitor = None;
+                },
             ),
             Ok(crate::PreparedResidentLinkDeliveryCommit::Settled)
         ));
         assert!(sender_committed);
+        assert!(
+            table
+                .get(&observer)
+                .unwrap()
+                .rare_opt()
+                .unwrap()
+                .pending_local_monitor
+                .is_none()
+        );
+        if unlink {
+            assert_eq!(
+                table
+                    .get(&observer)
+                    .unwrap()
+                    .selected_process_link_state(&target),
+                (true, true)
+            );
+            assert_eq!(
+                table
+                    .get(&observer)
+                    .unwrap()
+                    .rare_opt()
+                    .unwrap()
+                    .links_unlinking
+                    .get(&target),
+                Some(&unlink_id)
+            );
+        }
         let owner = table
             .get_mut(&target)
             .unwrap()
@@ -3787,10 +3871,16 @@ mod monitor_cohort_tests {
         let Some(StagedEntry::Signal(second)) = entries.next() else {
             panic!("the triggering signal remains second");
         };
-        assert!(matches!(
-            second.into_resident_signal(),
-            ResidentStagedSignal::Identity(Signal::Demonitor { .. })
-        ));
+        match second.into_resident_signal() {
+            ResidentStagedSignal::Identity(Signal::Unlink { from, id }) if unlink => {
+                assert_eq!(from, observer);
+                assert_eq!(id, unlink_id);
+            }
+            ResidentStagedSignal::Identity(Signal::Demonitor { ref_id }) if !unlink => {
+                assert_eq!(ref_id, other_reference);
+            }
+            _ => panic!("the original triggering signal and correlation remain second"),
+        }
         assert!(entries.next().is_none());
     }
 }

@@ -150,7 +150,9 @@ A logical BEAM turn parks one outgoing local process MONITOR in its existing
 origin metadata before looking up the target. This applies to live and dead
 pids and resolved local names. Another resolved local process monitor, a same-target
 non-message signal, a message to that live target, or actual schedule-out
-publishes it. Self-sends and messages to an already dead target do not.
+publishes it. An actual local UNLINK retains its original call and correlation
+until the MONITOR/UNLINK cohort and caller unlink mutation commit together;
+unlinking an unlinked peer emits no signal and leaves the monitor pending. Self-sends and messages to an already dead target do not.
 Dispatcher reentry, retained signal/materialization Service and same-turn native
 restoration retain the pending request; quiet native budget refill declines it.
 The completed-slot holder carries its original Service or schedule-out purpose,

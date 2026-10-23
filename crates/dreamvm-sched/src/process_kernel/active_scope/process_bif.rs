@@ -842,7 +842,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp
             .charge_reductions(u32::try_from(trace.work_charged).unwrap_or(u32::MAX));
         trace.work_charged = 0;
-        if lifecycle.is_some() && !matches!(&prepared, Prepared::Exception(_)) {
+        // A local unlink also retains its original call until the complete
+        // MONITOR/UNLINK batch and sender mutation are admitted. No-op unlinks
+        // emit no signal and must not publish a parked monitor.
+        let local_unlink = match &prepared {
+            Prepared::Unlink {
+                delivery: Some(_), ..
+            } => true,
+            Prepared::Remove { target } => target.local_parts(self.identity_domain()).is_some(),
+            _ => false,
+        };
+        if (lifecycle.is_some() || local_unlink) && !matches!(&prepared, Prepared::Exception(_)) {
             let result = self
                 .context
                 .state
@@ -987,13 +997,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    /// Publish the original local sender under one accepted lifecycle loan.
+    /// Publish the original local relationship and finish its admitted call.
     /// The prepared carrier retains every unused entry until postlease cleanup.
     #[allow(
         clippy::too_many_arguments,
         reason = "the original call and prepared sender sources share one exact publication loan"
     )]
-    pub(crate) fn commit_running_selected_link_with_call(
+    pub(crate) fn commit_running_selected_relationship_with_call(
         &mut self,
         task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -1039,6 +1049,77 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         SelectedCallerLinkPublication::Revoked
                     },
                 )
+            }
+            Prepared::Remove { target } => {
+                // A previously linked local target disappeared before route
+                // preparation. OTP's attempted UNLINK still flushes its parked
+                // MONITOR, unlike unlink on an already unlinked peer.
+                if self
+                    .context
+                    .flush_pending_local_monitor(Some(target))
+                    .is_err()
+                {
+                    return Ok(SelectedCallerLinkPublication::Retry);
+                }
+                self.process_mut().take_selected_process_link(target);
+                finish();
+                drop(sessions.take());
+                Ok(SelectedCallerLinkPublication::Committed)
+            }
+            Prepared::Unlink {
+                target,
+                id,
+                delivery,
+                distribution,
+            } => {
+                assert!(
+                    distribution.is_none(),
+                    "only a local unlink retains its call"
+                );
+                let committed = self.context.commit_signal_with_pending_monitor(
+                    delivery
+                        .take()
+                        .expect("the original unlink remains unpublished"),
+                    Some(target),
+                    permit,
+                    |owner| {
+                        use dreamvm_process::ResidentOwner;
+                        owner
+                            .with_resident_mut(observer, |process| {
+                                process.commit_selected_process_unlink(target.clone(), *id);
+                            })
+                            .expect("the admitted unlink sender remains its current owner");
+                        finish();
+                    },
+                )?;
+                drop(sessions.take());
+                match committed {
+                    Outcome::Settled => Ok(SelectedCallerLinkPublication::Committed),
+                    Outcome::Retry(original) => {
+                        *delivery = Some(original);
+                        Ok(SelectedCallerLinkPublication::Retry)
+                    }
+                    Outcome::Revoked(original) => {
+                        *delivery = Some(original);
+                        Ok(SelectedCallerLinkPublication::Revoked)
+                    }
+                    Outcome::Rejected(original) => {
+                        // The target closed after preparation. OTP still flushes
+                        // its pending MONITOR before removing the absent link.
+                        // Retain the original unlink until that flush admits.
+                        *delivery = Some(original);
+                        if self
+                            .context
+                            .flush_pending_local_monitor(Some(target))
+                            .is_err()
+                        {
+                            return Ok(SelectedCallerLinkPublication::Retry);
+                        }
+                        self.process_mut().take_selected_process_link(target);
+                        finish();
+                        Ok(SelectedCallerLinkPublication::Committed)
+                    }
+                }
             }
             Prepared::Link {
                 target,
@@ -1170,7 +1251,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             }
-            _ => unreachable!("only the original local link uses this publication boundary"),
+            _ => unreachable!("only an original local relationship uses this publication boundary"),
         }
     }
 
@@ -1201,14 +1282,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } => {
                 self.process_mut()
                     .commit_selected_process_unlink(target.clone(), id);
-                if let Some(delivery) = delivery
-                    && !dreamvm_process::commit_prepared_resident_signal_delivery(
-                        &mut self.context,
-                        delivery,
-                    )?
-                {
-                    self.process_mut().take_selected_process_link(&target);
-                }
+                assert!(
+                    delivery.is_none(),
+                    "a local unlink retains its original call"
+                );
                 if let Some(distribution) = distribution {
                     self.context.state.commit_selected_dist_unlink(distribution);
                 }
