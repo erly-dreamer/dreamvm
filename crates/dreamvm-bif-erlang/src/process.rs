@@ -3428,7 +3428,11 @@ fn selected_process_info_target(
 ) -> Result<dreamvm_process::SelectedProcessInfoTarget, ExceptionSpec> {
     match args.with_term_ref(0, |target| {
         target.with_pid(|target| {
-            if process.current_pid() == Some(target) {
+            if selected_process_info_target_is_current(
+                target,
+                process.current_pid(),
+                process.identity_domain(),
+            ) {
                 dreamvm_process::SelectedProcessInfoTarget::Current
             } else {
                 dreamvm_process::SelectedProcessInfoTarget::Pid(target.clone())
@@ -3439,6 +3443,17 @@ fn selected_process_info_target(
         Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
         Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
     }
+}
+
+fn selected_process_info_target_is_current(
+    target: &Pid,
+    current: Option<&Pid>,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
+) -> bool {
+    let Some(target_parts) = target.local_parts(identity_domain) else {
+        return false;
+    };
+    current.and_then(|current| current.local_parts(identity_domain)) == Some(target_parts)
 }
 
 /// `erlang:process_info/2` reads one process-information item or an ordered list.
@@ -3885,25 +3900,28 @@ fn selected_timer_access_options(
                 return false;
             };
             let parsed_option = (|| {
-                if option
-                    .tuple_arity()
+                let Some(fields) = option
+                    .with_tuple(|tuple| {
+                        if tuple.arity() != 2 {
+                            return Err(SelectedSpawnParseFailure::Badarg);
+                        }
+                        let key = tuple
+                            .with_element(0, |value| value.as_atom())
+                            .map_err(selected_spawn_projection_failure)?
+                            .map_err(selected_spawn_projection_failure)?
+                            .ok_or(SelectedSpawnParseFailure::Badarg)?;
+                        let value = tuple
+                            .with_element(1, |value| value.as_atom())
+                            .map_err(selected_spawn_projection_failure)?
+                            .map_err(selected_spawn_projection_failure)?
+                            .ok_or(SelectedSpawnParseFailure::Badarg)?;
+                        Ok((key, value))
+                    })
                     .map_err(selected_spawn_projection_failure)?
-                    != Some(2)
-                {
+                else {
                     return Err(SelectedSpawnParseFailure::Badarg);
-                }
-                let key = option
-                    .with_tuple_element(0, |value| value.as_atom())
-                    .map_err(selected_spawn_projection_failure)?
-                    .ok_or(SelectedSpawnParseFailure::Invariant)?
-                    .map_err(selected_spawn_projection_failure)?
-                    .ok_or(SelectedSpawnParseFailure::Badarg)?;
-                let value = option
-                    .with_tuple_element(1, |value| value.as_atom())
-                    .map_err(selected_spawn_projection_failure)?
-                    .ok_or(SelectedSpawnParseFailure::Invariant)?
-                    .map_err(selected_spawn_projection_failure)?
-                    .ok_or(SelectedSpawnParseFailure::Badarg)?;
+                };
+                let (key, value) = fields?;
                 let value = match value.as_str() {
                     "true" => true,
                     "false" => false,
@@ -4063,26 +4081,29 @@ fn selected_timer_options(args: BifArgs<'_>) -> Result<bool, ExceptionSpec> {
         options.visit_list(usize::MAX, |item| match item {
             TermRefListItem::Element(option) => {
                 let parsed = (|| {
-                    if option
-                        .tuple_arity()
+                    let Some(fields) = option
+                        .with_tuple(|tuple| {
+                            if tuple.arity() != 2 {
+                                return Err(ExceptionSpec::BadOption);
+                            }
+                            let key = tuple
+                                .with_element(0, |key| key.as_atom())
+                                .map_err(crate::arith::selected_projection_exception)?
+                                .map_err(crate::arith::selected_projection_exception)?;
+                            let value = tuple
+                                .with_element(1, |value| value.as_atom())
+                                .map_err(crate::arith::selected_projection_exception)?
+                                .map_err(crate::arith::selected_projection_exception)?;
+                            Ok((key, value))
+                        })
                         .map_err(crate::arith::selected_projection_exception)?
-                        != Some(2)
-                    {
+                    else {
                         return Err(ExceptionSpec::BadOption);
-                    }
-                    let key = option
-                        .with_tuple_element(0, |key| key.as_atom())
-                        .map_err(crate::arith::selected_projection_exception)?
-                        .ok_or(ExceptionSpec::RustPanic)?
-                        .map_err(crate::arith::selected_projection_exception)?;
+                    };
+                    let (key, value) = fields?;
                     if key.is_none_or(|key| key.as_str() != "abs") {
                         return Err(ExceptionSpec::BadOption);
                     }
-                    let value = option
-                        .with_tuple_element(1, |value| value.as_atom())
-                        .map_err(crate::arith::selected_projection_exception)?
-                        .ok_or(ExceptionSpec::RustPanic)?
-                        .map_err(crate::arith::selected_projection_exception)?;
                     match value.as_ref().map(Atom::as_str) {
                         Some("true") => absolute = true,
                         Some("false") => absolute = false,
@@ -6925,6 +6946,31 @@ impl Default for ProcessBifTable {
 #[cfg(test)]
 mod original_process_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn process_info_self_target_requires_local_pid_provenance() {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let current = identity_domain.mint_pid(17, 2).unwrap();
+        let external_same_wire = Pid::external(current.to_erly());
+        assert_eq!(external_same_wire, current, "PID equality is wire based");
+        assert!(selected_process_info_target_is_current(
+            &current,
+            Some(&current),
+            &identity_domain
+        ));
+        assert!(!selected_process_info_target_is_current(
+            &external_same_wire,
+            Some(&current),
+            &identity_domain
+        ));
+
+        let stale_local = identity_domain.mint_pid(18, 2).unwrap();
+        assert!(!selected_process_info_target_is_current(
+            &stale_local,
+            Some(&current),
+            &identity_domain
+        ));
+    }
 
     #[test]
     fn custom_provider_cannot_inherit_heavy_wrapper_policy_from_its_mfa() {

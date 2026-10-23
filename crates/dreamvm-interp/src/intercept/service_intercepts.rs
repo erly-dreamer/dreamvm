@@ -2189,9 +2189,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             return false;
                         }
                         let is_debug = tuple
-                            .with_element(0, |tag| {
-                                tag.atom_name_is("debug_level").unwrap_or(false)
-                            })
+                            .with_element(0, |tag| tag.atom_name_is("debug_level").unwrap_or(false))
                             .unwrap_or(false);
                         let is_int = tuple
                             .with_element(1, |lvl| {

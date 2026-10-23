@@ -15,9 +15,7 @@ pub(crate) fn selected_port_bang_operation(
                             return Ok(dreamvm_port::ResidentPortBang::BadSignal);
                         }
                         let connected = message
-                            .with_element(0, |value| {
-                                value.with_pid(Clone::clone).map_err(|_| ())
-                            })
+                            .with_element(0, |value| value.with_pid(Clone::clone).map_err(|_| ()))
                             .map_err(|_| ())?
                             .map_err(|_| ())?
                             .ok_or(())?;
@@ -26,9 +24,7 @@ pub(crate) fn selected_port_bang_operation(
                                 if let Some(atom) = operation.as_atom().map_err(|_| ())?
                                     && atom.as_str() == "close"
                                 {
-                                    return Ok(dreamvm_port::ResidentPortBang::Close {
-                                        connected,
-                                    });
+                                    return Ok(dreamvm_port::ResidentPortBang::Close { connected });
                                 }
                                 let Some(operation) = operation
                                     .with_tuple(|operation| {
@@ -45,17 +41,15 @@ pub(crate) fn selected_port_bang_operation(
                                             return Ok(dreamvm_port::ResidentPortBang::BadSignal);
                                         };
                                         match tag.as_str() {
-                                            "command" => Ok(
-                                                dreamvm_port::ResidentPortBang::Command {
+                                            "command" => {
+                                                Ok(dreamvm_port::ResidentPortBang::Command {
                                                     connected,
-                                                },
-                                            ),
+                                                })
+                                            }
                                             "connect" => {
                                                 let new_owner = operation
                                                     .with_element(1, |value| {
-                                                        value
-                                                            .with_pid(Clone::clone)
-                                                            .map_err(|_| ())
+                                                        value.with_pid(Clone::clone).map_err(|_| ())
                                                     })
                                                     .map_err(|_| ())?
                                                     .map_err(|_| ())?
@@ -156,10 +150,10 @@ pub(crate) fn selected_local_tcp_connect_head(args: BifArgs<'_>, arity: usize) -
                     tuple.arity() == 2
                         && tuple
                             .with_element(0, |tag| {
-                        tag.as_atom()
-                            .ok()
-                            .flatten()
-                            .is_some_and(|atom| atom.as_str() == "local")
+                                tag.as_atom()
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|atom| atom.as_str() == "local")
                             })
                             .unwrap_or(false)
                 })

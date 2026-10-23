@@ -6399,25 +6399,29 @@ fn selected_float_option(
         }
         return Ok(());
     }
-    if value
-        .tuple_arity()
+    let Some(fields) = value
+        .with_tuple(|tuple| {
+            if tuple.arity() != 2 {
+                return Err(ExceptionSpec::Badarg);
+            }
+            let tag = tuple
+                .with_element(0, |child| child.as_atom())
+                .map_err(crate::arith::selected_projection_exception)?
+                .map_err(crate::arith::selected_projection_exception)?
+                .ok_or(ExceptionSpec::Badarg)?;
+            // OTP's `is_small(tp[2])` rejects bignums even when their value fits i64.
+            let precision = tuple
+                .with_element(1, |child| child.as_small())
+                .map_err(crate::arith::selected_projection_exception)?
+                .map_err(crate::arith::selected_projection_exception)?
+                .ok_or(ExceptionSpec::Badarg)?;
+            Ok((tag, precision))
+        })
         .map_err(crate::arith::selected_projection_exception)?
-        != Some(2)
-    {
+    else {
         return Err(ExceptionSpec::Badarg);
-    }
-    let tag = value
-        .with_tuple_element(0, |child| child.as_atom())
-        .map_err(crate::arith::selected_projection_exception)?
-        .ok_or(ExceptionSpec::RustPanic)?
-        .map_err(crate::arith::selected_projection_exception)?
-        .ok_or(ExceptionSpec::Badarg)?;
-    // OTP's `is_small(tp[2])` rejects bignums even when their value fits i64.
-    let precision = value
-        .with_tuple_element(1, |child| child.as_small())
-        .map_err(crate::arith::selected_projection_exception)?
-        .ok_or(ExceptionSpec::RustPanic)?
-        .ok_or(ExceptionSpec::Badarg)?;
+    };
+    let (tag, precision) = fields?;
     options.format = match tag.as_str() {
         "decimals" => SelectedFloatFormat::Fixed(precision),
         "scientific" => SelectedFloatFormat::Scientific(precision),

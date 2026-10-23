@@ -964,23 +964,27 @@ impl ProcessImpl {
                                 true
                             }
                             Ok(None) => {
-                                let dictionary = item.tuple_arity().ok().flatten() == Some(2)
-                                    && item
-                                        .with_tuple_element(0, |tag| tag.as_atom())
-                                        .ok()
-                                        .flatten()
-                                        .and_then(Result::ok)
-                                        .flatten()
-                                        .is_some_and(|tag| tag.as_str() == "dictionary");
-                                if !dictionary {
-                                    rejected = true;
-                                    return false;
-                                }
                                 let pin = item
-                                    .with_tuple_element(1, |key| key.pin())
+                                    .with_tuple(|tuple| {
+                                        if tuple.arity() != 2 {
+                                            return None;
+                                        }
+                                        let dictionary = tuple
+                                            .with_element(0, |tag| tag.as_atom())
+                                            .ok()
+                                            .and_then(Result::ok)
+                                            .flatten()
+                                            .is_some_and(|tag| tag.as_str() == "dictionary");
+                                        dictionary.then(|| {
+                                            tuple
+                                                .with_element(1, |key| key.pin())
+                                                .ok()
+                                                .and_then(Result::ok)
+                                        })?
+                                    })
                                     .ok()
                                     .flatten()
-                                    .and_then(Result::ok);
+                                    .flatten();
                                 let Some(pin) = pin else {
                                     rejected = true;
                                     return false;
