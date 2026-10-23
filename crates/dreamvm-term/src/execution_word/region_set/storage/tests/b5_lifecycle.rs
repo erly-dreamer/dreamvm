@@ -5068,7 +5068,10 @@ fn b5_empty_first_growth_preserves_zero_live_lengths_and_canonical_spare_capacit
     assert_eq!(source.descriptor.old_len, 0);
     assert_eq!(source.descriptor.cold_len, 0);
     assert_eq!(source.descriptor.young_capacity, 6);
-    assert_eq!(source.descriptor.old_capacity, 5);
+    assert_eq!(
+        source.descriptor.old_capacity, 10,
+        "the requested Old reserve doubles when it cannot hold the selected Young tail"
+    );
     assert_eq!(source.descriptor.cold_capacity, 4);
     for index in 0..source.descriptor.young_capacity {
         assert_eq!(
