@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compare fixed-work release executables with pinned A/A and interleaved A/B.
 
-Workloads must print work_digest=<value> and enforce their own correctness checks.
+Workloads must print work_digest=<value> and enforce their own correctness checks,
+or match the complete output supplied through --expected-stdout.
 Hardware counters, task CPU time and raw output are retained in the JSON artifact.
 This runner does not decide acceptance or certify that the host is quiet.
 """
@@ -9,10 +10,12 @@ This runner does not decide acceptance or certify that the host is quiet.
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 from pathlib import Path
 import re
+import signal
 import statistics
 import subprocess
 import time
@@ -54,6 +57,10 @@ def main():
     parser.add_argument("--task-cpu", choices=("perf-task-clock", "wait4-total"), default="perf-task-clock",
                         help="use scheduled perf task-clock, or wait4 child user-plus-system CPU")
     parser.add_argument("--reps", type=int, default=7)
+    parser.add_argument("--expected-stdout", type=Path,
+                        help="file containing the complete expected stdout, including newlines")
+    parser.add_argument("--timeout", type=float, default=120,
+                        help="per-invocation deadline in seconds, including wrapper startup")
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -66,6 +73,10 @@ def main():
         parser.error("--output must be outside DREAM and erly checkouts")
     if args.reps < 1:
         parser.error("use a positive repetition count")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("use a finite positive timeout")
+    expected_stdout = (args.expected_stdout.read_bytes()
+                       if args.expected_stdout is not None else None)
     env = dict(os.environ, LC_ALL="C")
     for assignment in args.env:
         key, value = assignment.split("=", 1)
@@ -83,14 +94,42 @@ def main():
                    *([sys.executable, str(Path(__file__).with_name("perf-peak-rss.py").resolve())] if args.peak_rss or args.task_cpu == "wait4-total" else []),
                    str(binary.resolve()), *arguments]
         cpu_before = cpu_snapshot()
-        result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+        process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE,
+                                   start_new_session=True)
+        try:
+            stdout, stderr = process.communicate(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = process.communicate()
+            raise RuntimeError(
+                f"{phase}/{leg}/{repetition} exceeded {args.timeout}s; "
+                f"stdout={stdout!r}, stderr={stderr!r}"
+            ) from None
+        # Check the original bytes below; escape non-text output only for the
+        # human-readable capture retained outside the repository.
+        result = subprocess.CompletedProcess(
+            command, process.returncode,
+            stdout.decode("utf-8", errors="backslashreplace"),
+            stderr.decode("utf-8", errors="backslashreplace"),
+        )
+        result.check_returncode()
         cpu_after = cpu_snapshot()
-        observed = re.search(r"work_digest=([^\s]+)", result.stdout)
-        if observed is None:
-            raise RuntimeError("workload did not supply a correctness digest")
-        if digest is not None and observed[1] != digest:
+        if expected_stdout is not None:
+            if stdout != expected_stdout:
+                raise RuntimeError(f"unexpected complete stdout: {stdout!r}")
+            observed_digest = hashlib.sha256(stdout).hexdigest()
+        else:
+            observed = re.search(r"work_digest=([^\s]+)", result.stdout)
+            if observed is None:
+                raise RuntimeError("workload did not supply a correctness digest")
+            observed_digest = observed[1]
+        if digest is not None and observed_digest != digest:
             raise RuntimeError("work differs between comparison legs")
-        digest = observed[1]
+        digest = observed_digest
         metrics = {}
         for line in result.stderr.splitlines():
             fields = line.split(";")
@@ -154,6 +193,8 @@ def main():
                                           ranges={leg: [min(v), max(v)] for leg, v in samples.items()})
     artifact = dict(environment_before=environment_before,
                     environment_after=environment_snapshot(), cpu=args.cpu, task_cpu=args.task_cpu, peak_rss=args.peak_rss, env=args.env, arguments=arguments, work_digest=digest,
+                    output_check="complete-stdout" if expected_stdout is not None else "work-digest",
+                    timeout_seconds=args.timeout,
                     binaries={leg: dict(path=str(path.resolve()),
                                         sha256=hashlib.sha256(path.read_bytes()).hexdigest())
                               for leg, path in (("A", args.baseline), ("B", args.candidate))},

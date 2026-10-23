@@ -36,6 +36,13 @@ and recorded OTP version do not describe the current product.
    incidental environment details. Do not commit raw or compressed JSON/JSONL,
    logs, profiles, or host inventories. Resume agents as soon as measurement ends.
 
+For fixed-work executable comparisons, `scripts/perf-fixed-compare.py` accepts
+either a workload's checked `work_digest` or `--expected-stdout FILE` containing
+the complete expected output, including newlines. The latter supports ordinary
+CLI commands without wrapping their measured execution. Each invocation has a
+`--timeout` deadline (120 seconds by default); expiry kills its process group
+and fails the comparison. Keep the output artifact outside the repositories.
+
 A narrow improvement does not close an original benchmark row on a different
 input or establish full-runtime recovery. The
 [performance plan](../plans/otp-performance-gap-closure.md) defines that boundary.
