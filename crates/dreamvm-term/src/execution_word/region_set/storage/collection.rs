@@ -4,9 +4,11 @@
 
 use super::*;
 
-/// Keep the complete physical direct extent available in OLD once that
-/// buffer has been allocated. Semantic heap charge excludes literal and
-/// Fragment words, so it cannot serve as this storage bound.
+/// Reserve OLD for the selected Young tail at moving allocation boundaries.
+/// In-place Minor callers pass the retained Young extent when Old already
+/// exists, or the selected Young capacity when Minor creates Old for the first
+/// time. Semantic heap charge excludes literal and Fragment words, so it
+/// cannot serve as this storage bound.
 pub(super) fn physical_old_capacity(
     current: usize,
     old_len: usize,
@@ -392,9 +394,6 @@ impl RegionSetOwner {
                 _ => panic!("prepared child patches retain their typed source field"),
             }
         }
-        for (index, origins) in minor.hamt_origin_patches {
-            source.cold[index].record.hamt_mut().origins = origins;
-        }
         for update in minor.slot_updates {
             let generation = source.cold[update.slot].generation;
             source.set_slot_metadata_without_reindex(
@@ -599,7 +598,7 @@ impl RegionSetOwner {
         let old_capacity = physical_old_capacity(
             growth.old_capacity,
             source.descriptor.old_len,
-            source.descriptor.young_len,
+            growth.young_capacity,
         )?;
         let replacement_descriptor = CanonicalDescriptor {
             young_len: source.descriptor.young_len,
@@ -1229,7 +1228,7 @@ impl RegionSetOwner {
             },
         )?;
 
-        let (cold_word_patches, hamt_origin_patches, slot_updates, dead_slots) =
+        let (cold_word_patches, slot_updates, dead_slots) =
             Self::prepare_in_place_minor_cold_patches(
                 source,
                 draft.core(),
@@ -1304,7 +1303,6 @@ impl RegionSetOwner {
                 old_start_updates,
                 old_word_patches,
                 cold_word_patches,
-                hamt_origin_patches,
                 slot_updates,
                 dead_slots,
             }),
@@ -1491,21 +1489,17 @@ impl RegionSetOwner {
     ) -> Result<
         (
             Vec<PreparedB5MinorColdWordPatch>,
-            Vec<(usize, Arc<ResidentMapOriginOverlay>)>,
             Vec<PreparedB5MinorSlotUpdate>,
             Vec<(usize, DescriptorSlotGeneration)>,
         ),
         B5RelocationRejection,
     > {
         let mut cold_word_patches = Vec::new();
-        let mut hamt_origin_patches = Vec::new();
         let mut slot_updates = Vec::new();
         let mut dead_slots = Vec::new();
         dead_slots
             .try_reserve_exact(source.core.young_cold_slots.len())
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-        let mut origin_rewrite_memo = OtpHamtTopologyRewriteMemo::default();
-
         let mut prepare_slot = |index: usize| -> Result<(), B5RelocationRejection> {
             let mapped = collection
                 .cold
@@ -1606,16 +1600,10 @@ impl RegionSetOwner {
                     descriptor
                         .validate_vm(source.marker())
                         .map_err(DescriptorPayloadRejection::HamtMap)?;
-                    let origins = Arc::new(rewrite_resident_map_origin_overlay(
-                        source,
-                        descriptor,
-                        collection,
-                        &mut origin_rewrite_memo,
-                    )?);
-                    hamt_origin_patches
-                        .try_reserve(1)
-                        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-                    hamt_origin_patches.push((index, origins));
+                    // Minor retains every cold slot at its original ordinal
+                    // and generation, so resident-origin tokens keep naming
+                    // the same map-origin records. The overlay itself remains
+                    // the original immutable Arc.
                     binary_generation =
                         Some(collection.relocated_binary_generation(index, slot.age));
                 }
@@ -1686,12 +1674,7 @@ impl RegionSetOwner {
                 prepare_slot(index)?;
             }
         }
-        Ok((
-            cold_word_patches,
-            hamt_origin_patches,
-            slot_updates,
-            dead_slots,
-        ))
+        Ok((cold_word_patches, slot_updates, dead_slots))
     }
 
     /// Record scalar physical backing at an owning collection checkpoint.
@@ -2452,11 +2435,23 @@ impl B5CollectionPlan {
         let (young_capacity, old_capacity) = match self.mode {
             B5CollectionMode::Preserve => (
                 source.descriptor.young_capacity.max(young_len),
-                source.descriptor.old_capacity.max(old_len),
+                physical_old_capacity(
+                    source.descriptor.old_capacity,
+                    old_len,
+                    source.descriptor.young_capacity.max(young_len),
+                )?,
             ),
             B5CollectionMode::Minor => (
                 source.descriptor.young_capacity.max(young_capacity_floor),
-                physical_old_capacity(source.descriptor.old_capacity, old_len, young_len)?,
+                physical_old_capacity(
+                    source.descriptor.old_capacity,
+                    old_len,
+                    if source.descriptor.old_capacity == 0 {
+                        source.descriptor.young_capacity.max(young_capacity_floor)
+                    } else {
+                        young_len
+                    },
+                )?,
             ),
             B5CollectionMode::Full => (
                 source

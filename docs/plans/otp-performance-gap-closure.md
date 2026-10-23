@@ -148,9 +148,11 @@ independent execution tier and oracle.
   areas, carrier mappings, accounting exclusion and purge/release consumers.
   Existing literal-origin optimizations do not establish that cutover.
 - Complete OTP heap geometry with accurate shared-map and persistent-value
-  stocks, then preserve old storage through Minor without visiting old object
-  words or cold children. The safe physical owner is integrated; its current
-  replacement collector is not preserving Minor.
+  stocks, then remove Old traversal from the physical Old-preserving Minor
+  path. That path now retains the source Old buffer, stable cold slots and all
+  Old strong owners while conservatively tracing Old objects and children.
+  True young-only traversal still depends on closing its Old-to-Young writers,
+  literal-release edges and binary-vheap escalation rules.
 
 Committed ordinary occupancy now serves reporting and policy through the
 existing selected-family census. Native-record admission charges retain their

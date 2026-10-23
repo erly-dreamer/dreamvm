@@ -912,7 +912,7 @@ impl RegionSetOwner {
             let old_capacity = collection::physical_old_capacity(
                 descriptor.old_capacity,
                 descriptor.old_len,
-                needed,
+                capacity,
             )
             .map_err(map_term_build_relocation_rejection)?;
             let (grown_roots, growth_retirement_incident) = self.with_owned(|owner| match owner
@@ -2691,9 +2691,12 @@ impl RegionSetOwner {
         } else {
             descriptor.young_capacity
         };
-        let old_capacity =
-            collection::physical_old_capacity(descriptor.old_capacity, descriptor.old_len, needed)
-                .map_err(map_term_build_relocation_rejection)?;
+        let old_capacity = collection::physical_old_capacity(
+            descriptor.old_capacity,
+            descriptor.old_len,
+            capacity,
+        )
+        .map_err(map_term_build_relocation_rejection)?;
         if capacity == descriptor.young_capacity && old_capacity == descriptor.old_capacity {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }

@@ -5691,7 +5691,7 @@ fn fragment_heap_copy_preserves_inhabited_destination_and_root_cohort() {
         &domain.lease,
         FreshB5Input {
             young: direct_input_with_capacity(3, 5, DirectStartShape::Boxed),
-            old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
+            old: direct_input_with_capacity(2, 7, DirectStartShape::Cons),
             resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
             hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
@@ -5700,6 +5700,7 @@ fn fragment_heap_copy_preserves_inhabited_destination_and_root_cohort() {
     .unwrap();
     let source = LiveB5Source::open(&owner).unwrap();
     let before = source.descriptor;
+    assert!(before.old_capacity >= before.old_len + before.young_capacity);
     let before_base = super::b5_families::physical_identity(&owner);
     let young = owner
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)

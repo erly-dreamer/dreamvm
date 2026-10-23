@@ -6615,7 +6615,6 @@ struct PreparedB5Minor {
     old_start_updates: Vec<(usize, DirectStartMetadata)>,
     old_word_patches: Vec<(usize, ObjectStorageWord)>,
     cold_word_patches: Vec<PreparedB5MinorColdWordPatch>,
-    hamt_origin_patches: Vec<(usize, Arc<ResidentMapOriginOverlay>)>,
     slot_updates: Vec<PreparedB5MinorSlotUpdate>,
     dead_slots: Vec<(usize, DescriptorSlotGeneration)>,
 }
@@ -12731,6 +12730,11 @@ impl RegionSetOwner {
             .cold_len
             .checked_add(plan.cold_descriptors)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let young_capacity = if young_len > source.descriptor.young_capacity {
+            Self::term_build_growth_capacity(source.descriptor, plan.direct_words)?
+        } else {
+            source.descriptor.young_capacity
+        };
         let descriptor = CanonicalDescriptor {
             young_len,
             young_fragment_words: source
@@ -12743,16 +12747,12 @@ impl RegionSetOwner {
                 })
                 .ok_or(RegionSetTermBuildRejection::Capacity)?,
             young_survivor_words: source.descriptor.young_survivor_words,
-            young_capacity: if young_len > source.descriptor.young_capacity {
-                Self::term_build_growth_capacity(source.descriptor, plan.direct_words)?
-            } else {
-                source.descriptor.young_capacity
-            },
+            young_capacity,
             old_len: source.descriptor.old_len,
             old_capacity: collection::physical_old_capacity(
                 source.descriptor.old_capacity,
                 source.descriptor.old_len,
-                young_len,
+                young_capacity,
             )
             .map_err(map_term_build_relocation_rejection)?,
             cold_len,

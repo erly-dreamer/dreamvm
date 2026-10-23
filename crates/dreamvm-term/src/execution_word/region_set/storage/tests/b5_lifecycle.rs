@@ -145,6 +145,7 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
     let cold_backing = before.core.cold.as_ptr().addr();
     let store_pointer = Arc::as_ptr(&before.core.cold[0].record.hamt().store);
     let store_count = Arc::strong_count(&before.core.cold[0].record.hamt().store);
+    let origins_pointer = Arc::as_ptr(&before.core.cold[0].record.hamt().origins);
     assert_eq!(before.descriptor.old_capacity, 0);
     assert_eq!(before.descriptor.cold_len, 2);
     drop(before);
@@ -178,6 +179,10 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
     let retained_store = &after_first_minor.core.cold[0].record.hamt().store;
     assert_eq!(Arc::as_ptr(retained_store), store_pointer);
     assert_eq!(Arc::strong_count(retained_store), store_count);
+    assert_eq!(
+        Arc::as_ptr(&after_first_minor.core.cold[0].record.hamt().origins),
+        origins_pointer
+    );
     drop(after_first_minor);
 
     let second_minor = owner
@@ -193,7 +198,10 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
     let after_minor = LiveB5Source::open(&owner).unwrap();
     assert_eq!(after_minor.core.cold.as_ptr().addr(), cold_backing);
     assert_eq!(after_minor.descriptor.old_len, 2);
-    assert_eq!(after_minor.descriptor.old_capacity, 2);
+    assert_eq!(
+        after_minor.descriptor.old_capacity,
+        after_minor.descriptor.old_len + after_minor.descriptor.young_capacity
+    );
     assert_eq!(after_minor.core.old.words.len(), 2);
     assert_eq!(after_minor.descriptor.cold_len, 2);
     assert_eq!(after_minor.core.cold_occupied, 1);
@@ -207,6 +215,10 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
     let retained_store = &after_minor.core.cold[0].record.hamt().store;
     assert_eq!(Arc::as_ptr(retained_store), store_pointer);
     assert_eq!(Arc::strong_count(retained_store), store_count);
+    assert_eq!(
+        Arc::as_ptr(&after_minor.core.cold[0].record.hamt().origins),
+        origins_pointer
+    );
     drop(after_minor);
     let current_map = owner
         .descriptor_reference(NonZeroU32::new(1).unwrap())
@@ -356,6 +368,12 @@ fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
         .owner
         .install_fragment_copy(&domain.lease, grown.roots, transit)
         .unwrap_or_else(|_| panic!("a later fresh boxed integer is imported"));
+    let imported_source = LiveB5Source::open(&imported.owner).unwrap();
+    let imported_generations = [
+        imported_source.core.cold[1].generation,
+        imported_source.core.cold[2].generation,
+    ];
+    drop(imported_source);
     let second = imported
         .owner
         .collect_stopped_for(
@@ -369,19 +387,28 @@ fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
         )
         .ok()
         .expect("the original integer matures while the fresh import stays young");
-    assert_eq!(second.report.replacement.cold_len, 2);
+    assert_eq!(second.report.replacement.cold_len, 3);
     let unrooted = second
         .owner
         .collect_stopped_for(&domain.lease, Box::new([]), B5CollectionMode::Minor, None)
         .ok()
         .expect("a minor retains old cold storage without a caller root");
     assert_eq!(
-        unrooted.report.replacement.cold_len, 2,
-        "Minor keeps the old integer's ordinal and vacates the newer import"
+        unrooted.report.replacement.cold_len, 3,
+        "Minor keeps the old integer's ordinal and vacates newer import slots"
     );
     let source = LiveB5Source::open(&unrooted.owner).unwrap();
     assert_eq!(source.core.cold_occupied, 1);
     assert!(source.core.cold[1].record.is_vacant());
+    assert!(source.core.cold[2].record.is_vacant());
+    assert_eq!(
+        source.core.cold[1].generation,
+        imported_generations[0].successor().unwrap()
+    );
+    assert_eq!(
+        source.core.cold[2].generation,
+        imported_generations[1].successor().unwrap()
+    );
     drop(source);
     let reference = unrooted
         .owner
@@ -488,7 +515,7 @@ fn b5_minor_refusal_preserves_original_survivor_and_cold_ages() {
     for fault in [
         RelocationFaultPoint::AfterReachability,
         RelocationFaultPoint::AfterDescriptor,
-        RelocationFaultPoint::AfterDescriptorRecord(1),
+        RelocationFaultPoint::AfterRootRewrite(1),
         RelocationFaultPoint::BeforeCandidateValidation,
         RelocationFaultPoint::AfterCandidateValidation,
         RelocationFaultPoint::BeforeSwap,
@@ -4626,7 +4653,7 @@ fn b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority() {
             fixture.roots,
             B5Growth {
                 young_capacity: 27,
-                old_capacity: 12,
+                old_capacity: before.descriptor.old_capacity + 12,
                 cold_capacity: 9,
             },
             RelocationFaultPoint::AfterDescriptorPayloadClone(1),
@@ -4656,7 +4683,7 @@ fn b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority() {
             roots,
             B5Growth {
                 young_capacity: 27,
-                old_capacity: 12,
+                old_capacity: before.descriptor.old_capacity + 12,
                 cold_capacity: 9,
             },
         )
@@ -6150,6 +6177,14 @@ proptest! {
             old_capacity: old_capacity + old_growth,
             cold_capacity: cold_capacity + cold_growth,
         };
+        let required_old_capacity = old_len + growth.young_capacity;
+        let expected_old_capacity = if growth.old_capacity == 0 && old_len == 0 {
+            0
+        } else if required_old_capacity <= growth.old_capacity {
+            growth.old_capacity
+        } else {
+            required_old_capacity.max(growth.old_capacity.saturating_mul(2))
+        };
         let success = owner
             .grow_stopped(roots.clone(), growth)
             .ok()
@@ -6167,7 +6202,7 @@ proptest! {
                 young_survivor_words: 0,
                 young_capacity: growth.young_capacity,
                 old_len,
-                old_capacity: growth.old_capacity,
+                old_capacity: expected_old_capacity,
                 cold_len: flat_pairs.len(),
                 cold_capacity: growth.cold_capacity,
             }
@@ -6183,7 +6218,7 @@ proptest! {
                 Ok(ObjectStorageControl::Uninitialized)
             ));
         }
-        for index in old_len..growth.old_capacity {
+        for index in old_len..expected_old_capacity {
             prop_assert_eq!(
                 source.start(DirectSpace::Old, index).unwrap(),
                 DirectStartShape::Vacant

@@ -677,7 +677,9 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
     );
     assert_eq!(
         fresh_requested_bytes(&two) - fresh_requested_bytes(&one),
-        size_of::<physical::ColdSlot>() + size_of::<ContainedMagicRefDescriptor>()
+        size_of::<physical::ColdSlot>()
+            + 2 * size_of::<u32>()
+            + size_of::<ContainedMagicRefDescriptor>()
     );
     assert_eq!(one.records[0].index, 0);
     assert_eq!(two.records[0].index, 0);
@@ -1210,7 +1212,7 @@ fn b5_resource_owner_has_exact_layout_identity_and_explicit_close_separation() {
     );
     assert_eq!(
         fresh_requested_bytes(&two_plan) - fresh_requested_bytes(&resource_plan),
-        size_of::<physical::ColdSlot>()
+        size_of::<physical::ColdSlot>() + 2 * size_of::<u32>()
     );
     assert_eq!(two_plan.records[0].index, 0);
     assert_eq!(two_plan.records[1].index, 1);

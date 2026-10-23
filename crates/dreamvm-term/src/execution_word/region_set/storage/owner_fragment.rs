@@ -2289,7 +2289,7 @@ impl RegionSetOwner {
             old_capacity: collection::physical_old_capacity(
                 source.descriptor.old_capacity,
                 source.descriptor.old_len,
-                next_direct,
+                young_capacity,
             )
             .map_err(map_fragment_relocation_rejection)?,
             cold_len: next_descriptor,

@@ -924,9 +924,11 @@ buffer, and stages Old direct and cold-field patches, slot metadata, dead-slot
 generations and index capacity before commit. Commit retains the original core,
 Old direct backing when present, and stable cold ordinals. If the Old direct
 buffer has zero capacity while Old cold owners exist, preparation reserves the
-first direct Old buffer and installs it in that same core. Dead Young cold
-records become vacant slots. `cold_len` remains the directory extent; occupied
-records, Young enumeration and the LIFO free-slot index remain separate.
+first direct Old buffer for the selected Young capacity and installs it in that
+same core. An already allocated Old buffer keeps its reservation through
+in-place Minor. Dead Young cold records become vacant slots. `cold_len` remains
+the directory extent; occupied records, Young enumeration and the LIFO
+free-slot index remain separate.
 
 When Old direct capacity is nonzero, the physical reservation invariant is
 `old_len + young_len <= old_capacity`. Both lengths are physical extents, so
@@ -2381,23 +2383,22 @@ consumer still uses a completed Major followed by replacement relocation.
     `ResidentLiteralOrigin` and origin rewrite authority when the last
     immutable producer and release consumer have switched.
 
-**S5d: preserving minor collection** (after S4 commit 4 and complete S5c)
+**S5d: young-only minor traversal** (after S4 commit 4 and complete S5c)
 
-16. **perf(runtime)!: preserve old storage through every admitted Minor.**
-    Young cold-slot index, vacancy and generation reuse, physical Old
-    preservation with the current conservative Old trace as an explicit
-    intermediate boundary, young-only preparation and commit after closing
-    every Old-to-young writer, exact physical-old bound, unread suffix and
-    actual queue-mode conversion; 3.4.7 deletions; property 8.4 and Miri
-    8.6. Final laws: zero old object-word and cold-child visits, bounded
-    shallow coordinate checks, stable old storage through independent young
-    growth. The Old MapOrigin unread-graft regression must retain the Old
-    origin and Fragment child until its writer is corrected or barriered.
-    Files: term collector; gc
+16. **perf(runtime)!: stop Minor traversal at the retained Old boundary.**
+    The physical path already preserves Old storage, cold slot ordinals and
+    generations, with conservative Old tracing as an explicit intermediate
+    boundary. This cut removes that traversal only after closing every
+    Old-to-Young writer, literal-release edge, binary-vheap escalation rule,
+    unread suffix and actual queue-mode conversion; it also completes 3.4.7
+    deletions, property 8.4 and Miri 8.6. Final laws: zero old object-word
+    and cold-child visits, bounded shallow coordinate checks, and stable Old
+    storage through independent Young growth. The Old MapOrigin unread-graft
+    regression must retain its Old origin and Fragment child until its writer
+    is corrected or barriered. Files: term collector; gc
     `heap/collection.rs`; scheduler queue-mode conversion and root-range
     consumers, including native homes; slot traversal scratch. Qualify this
-    preserving-Minor candidate after complete S5c and semantic stocks; the
-    physical owner conversion has its separate acceptance above.
+    young-only candidate after complete S5c and semantic stocks.
 17. **docs: accept ADR 0063.** ADR statuses (0041, 0049, 0058, 0061 status
     lines; decisions README); scope docs for `dreamvm-term`, `dreamvm-gc`,
     `dreamvm-interp`, `dreamvm-sched`, `dreamvm-bif-erlang`,
