@@ -233,7 +233,7 @@ pub use region_set::{
     RegionSetResidentListCell, RegionSetRootAdmissionView, RegionSetScalarBinaryMatch,
     RegionSetSegment, RegionSetSegmentMut, RegionSetSegmentState, RegionSetSemanticPairLoan,
     RegionSetSemanticWorkspaceTransferRejection, RegionSetTermBuildRejection,
-    RegionSetTermProjectionRejection, RegionSetTermReadLoan, RegionSetTermRef,
+    RegionSetTermProjectionRejection, RegionSetTermReadLoan, RegionSetTermRef, RegionSetTupleRef,
     RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags,
     ResidentBinaryMatchSource, RetainedBinaryRange, SelectedTermBuildProgress,

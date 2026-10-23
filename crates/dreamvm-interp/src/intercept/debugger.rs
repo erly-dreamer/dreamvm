@@ -757,31 +757,37 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
             let terms = self.proc_ctx.as_deref()?.term_context?;
             let spec = with_selected_resident_term(terms, self.process.x_regs[0], |spec| {
-                if spec.tuple_arity().map_err(|_| ())? != Some(3) {
-                    return Err(());
-                }
-                let module = spec
-                    .with_tuple_element(0, |value| value.as_atom().map_err(|_| ()))
-                    .map_err(|_| ())?
-                    .ok_or(())??
-                    .ok_or(())?;
-                let function = spec
-                    .with_tuple_element(1, |value| value.as_atom().map_err(|_| ()))
-                    .map_err(|_| ())?
-                    .ok_or(())??
-                    .ok_or(())?;
-                let function = (function.as_str() != "_").then_some(function);
-                let function_arity = spec
-                    .with_tuple_element(2, |value| {
-                        if let Some(atom) = value.as_atom().map_err(|_| ())? {
-                            return (atom.as_str() == "_").then_some(None).ok_or(());
+                let decoded = spec
+                    .with_tuple(|tuple| {
+                        if tuple.arity() != 3 {
+                            return Err(());
                         }
-                        let value = value.as_small().ok_or(())?;
-                        u32::try_from(value).map(Some).map_err(|_| ())
+                        let module = tuple
+                            .with_element(0, |value| value.as_atom().map_err(|_| ()))
+                            .map_err(|_| ())?
+                            .map_err(|_| ())?
+                            .ok_or(())?;
+                        let function = tuple
+                            .with_element(1, |value| value.as_atom().map_err(|_| ()))
+                            .map_err(|_| ())?
+                            .map_err(|_| ())?
+                            .ok_or(())?;
+                        let function = (function.as_str() != "_").then_some(function);
+                        let function_arity = tuple
+                            .with_element(2, |value| {
+                                if let Some(atom) = value.as_atom().map_err(|_| ())? {
+                                    return (atom.as_str() == "_").then_some(None).ok_or(());
+                                }
+                                let value = value.as_small().ok_or(())?;
+                                u32::try_from(value).map(Some).map_err(|_| ())
+                            })
+                            .map_err(|_| ())?
+                            .map_err(|_| ())?;
+                        Ok((module, function, function_arity))
                     })
                     .map_err(|_| ())?
                     .ok_or(())??;
-                Ok((module, function, function_arity))
+                Ok(decoded)
             });
             let (module, want_func, want_arity) = match spec {
                 Ok(spec) => spec,

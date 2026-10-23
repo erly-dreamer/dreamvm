@@ -321,7 +321,8 @@ pub use process_bif::{
     SelectedLocalSpawnAliasMode, SelectedLocalSpawnLink, SelectedLocalSpawnMonitor,
     SelectedLocalSpawnReply, SelectedLocalSpawnRequest, SelectedNativeSpawnRequest,
     SelectedProcessApply, SelectedProcessApplyContinuation, SelectedProcessBifEffect,
-    SelectedProcessBifFn, SelectedProcessFlag, SelectedProcessSuspensionOperation,
+    SelectedProcessBifFn, SelectedProcessFlag, SelectedProcessInfoTarget,
+    SelectedProcessSuspensionOperation,
     SelectedSpawnTagPath, SelectedTraceDeliveredRequest, SelectedTraceDeliveredTarget,
 };
 

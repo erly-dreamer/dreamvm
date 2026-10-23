@@ -1978,25 +1978,26 @@ impl SelectedNativeCrashReportEncode {
                 Some("$initial_call") => {
                     initial_call = heap
                         .with_term_ref(value, |term| {
-                            if term.tuple_arity()? != Some(3) {
+                            let Some(parsed) = term.with_tuple(|tuple| {
+                                if tuple.arity() != 3 {
+                                    return Ok(None);
+                                }
+                                let module = tuple.with_element(0, |term| term.as_atom())??;
+                                let function = tuple.with_element(1, |term| term.as_atom())??;
+                                let arity = tuple
+                                    .with_element(2, |term| term.as_small())??
+                                    .and_then(|arity| u32::try_from(arity).ok())
+                                    .filter(|arity| *arity <= 255);
+                                Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(
+                                    module
+                                        .zip(function)
+                                        .zip(arity)
+                                        .map(|((m, f), a)| (m, f, a)),
+                                )
+                            })? else {
                                 return Ok(None);
-                            }
-                            let module = term
-                                .with_tuple_element(0, |term| term.as_atom())?
-                                .transpose()?
-                                .flatten();
-                            let function = term
-                                .with_tuple_element(1, |term| term.as_atom())?
-                                .transpose()?
-                                .flatten();
-                            let arity = term
-                                .with_tuple_element(2, |term| term.as_small())?
-                                .flatten()
-                                .and_then(|arity| u32::try_from(arity).ok())
-                                .filter(|arity| *arity <= 255);
-                            Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(
-                                module.zip(function).zip(arity).map(|((m, f), a)| (m, f, a)),
-                            )
+                            };
+                            parsed
                         })
                         .map_err(|_| ())?
                         .map_err(|_| ())?;

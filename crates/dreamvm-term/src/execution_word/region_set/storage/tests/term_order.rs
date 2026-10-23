@@ -33,9 +33,21 @@ fn with_pair_in(
         .exported_root;
     owner
         .with_owner_term_ref(root, |pair| {
-            pair.with_tuple_element(0, |left| {
-                pair.with_tuple_element(1, |right| check(left, right))
-                    .unwrap()
+            pair.with_tuple(|tuple| {
+                assert_eq!(tuple.arity(), 2);
+                assert!(matches!(
+                    tuple.with_element(2, |_| ()),
+                    Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                        index: 2,
+                        arity: 2
+                    })
+                ));
+                tuple
+                    .with_element(0, |left| {
+                        tuple
+                            .with_element(1, |right| check(left, right))
+                            .unwrap();
+                    })
                     .unwrap();
             })
             .unwrap()

@@ -3870,58 +3870,27 @@ impl<'owner> RegionSetTermRef<'owner> {
             .map_err(map_live_semantic_rejection)
     }
 
-    /// Project the arity of one direct tuple.
+    /// Lend one tuple's checked coordinate for several projections.
     ///
-    /// Returns `Ok(None)` for every other term family.
-    ///
-    /// # Errors
-    ///
-    /// Returns a projection rejection when the root or tuple descriptor is
-    /// malformed for this exact owner.
-    pub fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
-        if self.word == ExecutionWord::empty_tuple() {
-            qualified_immediate_term_class(self.owner, self.word, self.source)
-                .map_err(map_live_semantic_rejection)?;
-            return Ok(Some(0));
-        }
-        let decoded = self
-            .word
-            .decode()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let DecodedExecutionWord::Direct(reference) = decoded else {
-            return Ok(None);
-        };
-        if reference.kind() != DirectKind::Boxed {
-            return Ok(None);
-        }
-        self.with_published_source(|source| {
-            Ok(self
-                .direct_tuple_in_source(source, reference)?
-                .map(|(_, _, arity)| arity))
-        })
-    }
-
-    /// Lend one direct tuple element inside this exact owner borrow.
-    ///
-    /// Returns `Ok(None)` for every other term family. The child view cannot
-    /// escape the higher-ranked callback.
+    /// The coordinate remains qualified only while this immutable source
+    /// borrow is live. Non-tuples return `Ok(None)`.
     ///
     /// # Errors
-    ///
-    /// Returns a projection rejection for malformed tuple storage or an index
-    /// outside the tuple's exact arity.
-    pub fn with_tuple_element<R>(
+    /// Returns a projection rejection for malformed tuple storage.
+    pub fn with_tuple<R>(
         &self,
-        index: usize,
-        read: impl for<'child> FnOnce(RegionSetTermRef<'child>) -> R,
+        read: impl for<'loan> FnOnce(RegionSetTupleRef<'loan>) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
         if self.word == ExecutionWord::empty_tuple() {
             qualified_immediate_term_class(self.owner, self.word, self.source)
                 .map_err(map_live_semantic_rejection)?;
-            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
-                index,
+            return Ok(Some(read(RegionSetTupleRef {
+                owner: self.owner,
+                source: self.source,
+                coordinate: None,
                 arity: 0,
-            });
+                _thread_bound: PhantomData,
+            })));
         }
         let decoded = self
             .word
@@ -3938,25 +3907,43 @@ impl<'owner> RegionSetTermRef<'owner> {
             else {
                 return Ok(None);
             };
-            if index >= arity {
-                return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
-                    index,
-                    arity,
-                });
-            }
-            let stored = source
-                .word(space, start + 1 + index)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let word = stored
-                .decode_execution()
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            Ok(Some(read(RegionSetTermRef {
+            Ok(Some(read(RegionSetTupleRef {
                 owner: self.owner,
-                word,
                 source: Some(source),
+                coordinate: Some((space, start)),
+                arity,
                 _thread_bound: PhantomData,
             })))
         })
+    }
+
+    /// Project the arity of one direct tuple.
+    ///
+    /// Returns `Ok(None)` for every other term family.
+    ///
+    /// # Errors
+    /// Returns a projection rejection when the root or tuple descriptor is
+    /// malformed for this exact owner.
+    pub fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        self.with_tuple(RegionSetTupleRef::arity)
+    }
+
+    /// Lend one direct tuple element inside this exact owner borrow.
+    ///
+    /// Returns `Ok(None)` for every other term family. The child view cannot
+    /// escape the higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed tuple storage or an index
+    /// outside the tuple's exact arity.
+    pub fn with_tuple_element<R>(
+        &self,
+        index: usize,
+        read: impl for<'child> FnOnce(RegionSetTermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.with_tuple(|tuple| tuple.with_element(index, read))?
+            .transpose()
     }
 
     /// Copy one tuple child into an unpublished slot under this exact read loan.
@@ -5073,5 +5060,49 @@ impl<'owner> RegionSetTermRef<'owner> {
         let arity = usize::try_from(header.payload_words())
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         Ok(Some((space, start, arity)))
+    }
+}
+
+impl RegionSetTupleRef<'_> {
+    /// Arity proven by this exact tuple coordinate.
+    #[must_use]
+    pub const fn arity(&self) -> usize {
+        self.arity
+    }
+
+    /// Lend one tuple child through the same immutable source.
+    ///
+    /// # Errors
+    /// Returns a projection rejection when the index is outside this tuple or
+    /// its checked storage is malformed.
+    pub fn with_element<R>(
+        &self,
+        index: usize,
+        read: impl for<'child> FnOnce(RegionSetTermRef<'child>) -> R,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        if index >= self.arity {
+            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                index,
+                arity: self.arity,
+            });
+        }
+        let (space, start) = self
+            .coordinate
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let source = self
+            .source
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let stored = source
+            .word(space, start + 1 + index)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let word = stored
+            .decode_execution()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(read(RegionSetTermRef {
+            owner: self.owner,
+            word,
+            source: Some(source),
+            _thread_bound: PhantomData,
+        }))
     }
 }

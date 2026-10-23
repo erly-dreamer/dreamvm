@@ -359,31 +359,142 @@ pub(crate) fn original_saved_call_dispatch(
     }
 }
 
-/// Whether the authored call instruction owns a registration's entry baseline:
-/// an ordinary canonical light BIF whose declared cost is the constant one. A
-/// custom provider, a heavy or yield export and a variable cost keep their full
-/// declared charge.
-fn owns_call_entry_baseline(entry: &BifRegistration) -> bool {
-    owns_call_entry_baseline_for(
-        entry.module,
-        entry.function,
-        entry.arity,
-        entry.native_impl,
-        entry.cost_model,
-    )
+/// Selected small integer operation proved by one immutable stateless BIF row.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedSmallArithmeticOperator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 
-/// [`owns_call_entry_baseline`] for a row known by its parts.
-pub(crate) fn owns_call_entry_baseline_for(
-    module: &str,
-    function: &str,
+impl SelectedSmallArithmeticOperator {
+    const fn expected_cost(self) -> u32 {
+        match self {
+            Self::Add | Self::Subtract | Self::Multiply | Self::Divide | Self::Remainder => 2,
+            Self::BitAnd | Self::BitOr | Self::BitXor => 1,
+        }
+    }
+}
+
+/// Immutable call classifications shared by stateless and process BIF rows.
+#[derive(Clone, Copy)]
+pub(super) struct BifCallFacts {
+    pub(super) saved_call_dispatch: SavedCallDispatch,
+    pub(super) owns_call_entry: bool,
+}
+
+impl BifCallFacts {
+    pub(super) fn new(
+        module: &str,
+        function: &str,
+        arity: u32,
+        native_impl: &str,
+        cost_model: dreamvm_bif_traits::BifCostModel,
+    ) -> Self {
+        let saved_call_dispatch =
+            original_saved_call_dispatch(module, function, arity, native_impl);
+        Self {
+            saved_call_dispatch,
+            owns_call_entry: saved_call_dispatch == SavedCallDispatch::Ordinary
+                && cost_model.constant() == Some(1),
+        }
+    }
+}
+
+/// Immutable classifications derived once from one resolved stateless row.
+#[derive(Clone, Copy)]
+struct BifRowFacts {
+    call: BifCallFacts,
+    small_arithmetic_operator: Option<SelectedSmallArithmeticOperator>,
+    argument_forwarding: bool,
+}
+
+impl BifRowFacts {
+    fn new(entry: &BifRegistration, cost_provenance: ResolvedBifCostProvenance) -> Self {
+        let call = BifCallFacts::new(
+            entry.module,
+            entry.function,
+            entry.arity,
+            entry.native_impl,
+            entry.cost_model,
+        );
+        let small_arithmetic_operator = selected_small_arithmetic_operator(
+            entry,
+            cost_provenance,
+        );
+        let callback: dreamvm_bif_traits::BifFn =
+            crate::stdlib::bif_append_op_selected_shim;
+        Self {
+            call,
+            small_arithmetic_operator,
+            argument_forwarding: entry.module == "erlang"
+                && entry.function == "++"
+                && entry.arity == 2
+                && std::ptr::fn_addr_eq(entry.func, callback),
+        }
+    }
+}
+
+fn selected_small_arithmetic_operator(
+    entry: &BifRegistration,
+    cost_provenance: ResolvedBifCostProvenance,
+) -> Option<SelectedSmallArithmeticOperator> {
+    if entry.module != "erlang"
+        || entry.arity != 2
+        || cost_provenance != ResolvedBifCostProvenance::SourceExplicit
+    {
+        return None;
+    }
+    let (operator, callback): (SelectedSmallArithmeticOperator, dreamvm_bif_traits::BifFn) =
+        match entry.function {
+            "+" => (SelectedSmallArithmeticOperator::Add, crate::arith::bif_add_selected_shim),
+            "-" => (
+                SelectedSmallArithmeticOperator::Subtract,
+                crate::arith::bif_sub_selected_shim,
+            ),
+            "*" => (
+                SelectedSmallArithmeticOperator::Multiply,
+                crate::arith::bif_mul_selected_shim,
+            ),
+            "div" => (
+                SelectedSmallArithmeticOperator::Divide,
+                crate::arith::bif_div_selected_shim,
+            ),
+            "rem" => (
+                SelectedSmallArithmeticOperator::Remainder,
+                crate::arith::bif_rem_selected_shim,
+            ),
+            "band" => (
+                SelectedSmallArithmeticOperator::BitAnd,
+                crate::bitwise::bif_band_selected_shim,
+            ),
+            "bor" => (
+                SelectedSmallArithmeticOperator::BitOr,
+                crate::bitwise::bif_bor_selected_shim,
+            ),
+            "bxor" => (
+                SelectedSmallArithmeticOperator::BitXor,
+                crate::bitwise::bif_bxor_selected_shim,
+            ),
+            _ => return None,
+        };
+    (entry.cost_model.constant() == Some(operator.expected_cost())
+        && std::ptr::fn_addr_eq(entry.func, callback))
+    .then_some(operator)
+}
+
+#[derive(Clone, Copy)]
+struct ProcessBifSymbol {
+    module: &'static str,
+    function: &'static str,
     arity: u32,
-    native_impl: &str,
-    cost_model: dreamvm_bif_traits::BifCostModel,
-) -> bool {
-    original_saved_call_dispatch(module, function, arity, native_impl)
-        == SavedCallDispatch::Ordinary
-        && cost_model.constant() == Some(1)
+    saved_call_dispatch: SavedCallDispatch,
 }
 
 /// BIF dispatch table built from the inventory-collected BIF registrations
@@ -418,12 +529,9 @@ pub struct BifTable {
     entries: Vec<BifRegistration>,
     /// Construction-time resolution result parallel to `entries`.
     entry_cost_provenance: Vec<ResolvedBifCostProvenance>,
-    /// Per registration, in `BifRef` order across `entries` then `ext`: whether
-    /// an authored call instruction owns this BIF's fixed-one entry baseline
-    /// (see [`BifTable::external_call_body_cost`]). Decided once when the row is
-    /// registered, because the answer is a function of the row alone and the
-    /// call path asks on every call.
-    owns_call_entry: Vec<bool>,
+    /// Pure classifications in `BifRef` order across `entries` then `ext`.
+    /// They are derived from each resolved row once, at registration time.
+    row_facts: Vec<BifRowFacts>,
     /// Runtime-added entries (from [`BifTable::extend_entries`]), indexed at N..M.
     ///
     /// Extensions use the same complete descriptor as inventory entries. This
@@ -453,7 +561,7 @@ pub struct BifTable {
     /// deliberately unspecified. This vector is populated by the same ordered
     /// registry walk that assigns sentinel offsets, so one handle has exactly
     /// one canonical MFA or no symbol at all.
-    process_symbols: Vec<(&'static str, &'static str, u32)>,
+    process_symbols: Vec<ProcessBifSymbol>,
     /// Pre-computed set of [`BifRef`] handles for the process-dictionary BIFs.
     ///
     /// Populated at construction time from the known pdict MFAs:
@@ -584,7 +692,7 @@ impl BifTable {
             enabled.iter().map(|tag| (*tag).to_string()).collect();
         let mut entries = Vec::with_capacity(raw.len());
         let mut entry_cost_provenance = Vec::with_capacity(raw.len());
-        let mut owns_call_entry = Vec::with_capacity(raw.len());
+        let mut row_facts = Vec::with_capacity(raw.len());
         for (idx, reg) in raw.iter().enumerate() {
             let bif_ref = BifRef::new(idx as u32);
             let admitted = match reg.capability {
@@ -632,7 +740,10 @@ impl BifTable {
                 origin: reg.origin,
             });
             entry_cost_provenance.push(resolved_provenance);
-            owns_call_entry.push(owns_call_entry_baseline(&entries[entries.len() - 1]));
+            row_facts.push(BifRowFacts::new(
+                &entries[entries.len() - 1],
+                resolved_provenance,
+            ));
         }
 
         // Pre-compute the pdict BifRef set. These are the MFAs that the
@@ -674,7 +785,7 @@ impl BifTable {
             nif_by_mfa,
             entries,
             entry_cost_provenance,
-            owns_call_entry,
+            row_facts,
             ext: Vec::new(),
             ext_cost_provenance: Vec::new(),
             cost_overlay,
@@ -779,26 +890,22 @@ impl BifTable {
     /// saved-call dispatch. A yield export remains ordinary at dynamic sites.
     #[doc(hidden)]
     pub fn saved_call_dispatch(&self, bif: BifRef) -> Option<SavedCallDispatch> {
-        if let Some(entry) = self.entry_view(bif) {
-            return Some(original_saved_call_dispatch(
-                entry.module,
-                entry.function,
-                entry.arity,
-                entry.native_impl,
-            ));
+        if self.entry_view(bif).is_some() {
+            return self
+                .row_facts
+                .get(bif.index() as usize)
+                .map(|facts| facts.call.saved_call_dispatch);
         }
         let offset = bif.index().checked_sub(PROCESS_BIF_SENTINEL_BASE)? as usize;
-        let &(module, function, arity) = self.process_symbols.get(offset)?;
+        let symbol = self.process_symbols.get(offset)?;
         let entry = crate::process::PROCESS_BIF_REGISTRY.get(offset)?;
-        if module != entry.module || function != entry.function || arity != entry.arity {
+        if symbol.module != entry.module
+            || symbol.function != entry.function
+            || symbol.arity != entry.arity
+        {
             return None;
         }
-        Some(original_saved_call_dispatch(
-            entry.module,
-            entry.function,
-            entry.arity,
-            entry.native_impl,
-        ))
+        Some(symbol.saved_call_dispatch)
     }
 
     /// Exclude the fixed-one entry baseline of an ordinary canonical BIF.
@@ -810,11 +917,9 @@ impl BifTable {
     /// including fixed BIF and GC-BIF instructions.
     #[doc(hidden)]
     pub fn external_call_body_cost(&self, bif: BifRef, declared: u32) -> u32 {
-        if self
-            .owns_call_entry
+        if self.row_facts
             .get(bif.index() as usize)
-            .copied()
-            .unwrap_or(false)
+            .is_some_and(|facts| facts.call.owns_call_entry)
         {
             declared.saturating_sub(1)
         } else {
@@ -928,7 +1033,7 @@ impl BifTable {
                 resolve_registration_cost(self.cost_overlay, &entry);
             entry.cost_model = resolved_model;
             self.invalidate_abi_fingerprint();
-            self.owns_call_entry.push(owns_call_entry_baseline(&entry));
+            self.row_facts.push(BifRowFacts::new(&entry, resolved_provenance));
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved_provenance);
         }
@@ -991,7 +1096,7 @@ impl BifTable {
                 resolve_registration_cost(self.cost_overlay, &entry);
             entry.cost_model = resolved_model;
             self.invalidate_abi_fingerprint();
-            self.owns_call_entry.push(owns_call_entry_baseline(&entry));
+            self.row_facts.push(BifRowFacts::new(&entry, resolved_provenance));
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved_provenance);
         }
@@ -1215,36 +1320,19 @@ impl BifTable {
             })
     }
 
-    /// Identify a fitting-Small opcode provider without bypassing a replacement row.
+    /// Return the fitting-Small opcode provider proved by this exact row.
     ///
     /// Only the original arithmetic callbacks qualify. This does not admit an
     /// operand or apply to external calls.
     #[doc(hidden)]
     #[must_use]
-    pub fn selected_small_arithmetic_operator(&self, bif: BifRef) -> Option<&'static str> {
-        let entry = self.entry_view(bif)?;
-        if entry.module != "erlang"
-            || entry.arity != 2
-            || entry.resolved_cost_provenance != ResolvedBifCostProvenance::SourceExplicit
-        {
-            return None;
-        }
-        let (operator, callback, expected_cost): (&'static str, dreamvm_bif_traits::BifFn, u32) =
-            match entry.function {
-                "+" => ("+", crate::arith::bif_add_selected_shim, 2),
-                "-" => ("-", crate::arith::bif_sub_selected_shim, 2),
-                "*" => ("*", crate::arith::bif_mul_selected_shim, 2),
-                "div" => ("div", crate::arith::bif_div_selected_shim, 2),
-                "rem" => ("rem", crate::arith::bif_rem_selected_shim, 2),
-                "band" => ("band", crate::bitwise::bif_band_selected_shim, 1),
-                "bor" => ("bor", crate::bitwise::bif_bor_selected_shim, 1),
-                "bxor" => ("bxor", crate::bitwise::bif_bxor_selected_shim, 1),
-                _ => return None,
-            };
-        if entry.cost_model.constant() != Some(expected_cost) {
-            return None;
-        }
-        std::ptr::fn_addr_eq(entry.func, callback).then_some(operator)
+    pub fn selected_small_arithmetic_operator(
+        &self,
+        bif: BifRef,
+    ) -> Option<SelectedSmallArithmeticOperator> {
+        self.row_facts
+            .get(bif.index() as usize)?
+            .small_arithmetic_operator
     }
 
     /// Check the source-selected `counters:add/3` implementation without
@@ -1286,14 +1374,9 @@ impl BifTable {
     #[doc(hidden)]
     #[must_use]
     pub fn is_selected_argument_forwarding(&self, bif: BifRef) -> bool {
-        let Some(entry) = self.entry_view(bif) else {
-            return false;
-        };
-        let callback: dreamvm_bif_traits::BifFn = crate::stdlib::bif_append_op_selected_shim;
-        entry.module == "erlang"
-            && entry.function == "++"
-            && entry.arity == 2
-            && std::ptr::fn_addr_eq(entry.func, callback)
+        self.row_facts
+            .get(bif.index() as usize)
+            .is_some_and(|facts| facts.argument_forwarding)
     }
 
     /// Audit a source-selected pure return of one original argument.
@@ -1510,7 +1593,20 @@ impl BifTable {
                     sentinel,
                 );
             }
-            self.process_symbols.push((module, function, arity));
+            let entry = crate::process::PROCESS_BIF_REGISTRY
+                .get(offset)
+                .expect("the process symbol walk follows its registration registry");
+            self.process_symbols.push(ProcessBifSymbol {
+                module,
+                function,
+                arity,
+                saved_call_dispatch: original_saved_call_dispatch(
+                    module,
+                    function,
+                    arity,
+                    entry.native_impl,
+                ),
+            });
         }
     }
 }
@@ -1633,11 +1729,11 @@ impl BifSymbolizer for BifTable {
         }
 
         let offset = bif.index().checked_sub(PROCESS_BIF_SENTINEL_BASE)?;
-        let (module, function, arity) = self.process_symbols.get(offset as usize)?;
+        let symbol = self.process_symbols.get(offset as usize)?;
         Some(erly_symbols::Mfa::new(
-            Atom::from_utf8(module.as_bytes()).ok()?,
-            Atom::from_utf8(function.as_bytes()).ok()?,
-            *arity,
+            Atom::from_utf8(symbol.module.as_bytes()).ok()?,
+            Atom::from_utf8(symbol.function.as_bytes()).ok()?,
+            symbol.arity,
         ))
     }
 }
@@ -1650,14 +1746,13 @@ impl BifSymbolizer for BifTable {
 mod call_entry_baseline_tests {
     use super::*;
 
-    /// The precomputed per-registration answer equals the definition it
-    /// replaced (an ordinary canonical light BIF with constant cost one) for
-    /// every registration, and a reference outside the table owns nothing.
+    /// Derived call facts equal their row definition for each inventory row,
+    /// and a reference outside the table owns nothing.
     #[test]
     fn precomputed_call_entry_baseline_matches_its_definition() {
         let table = BifTable::new();
         let mut owning = 0;
-        for index in 0..table.owns_call_entry.len() {
+        for index in 0..table.row_facts.len() {
             let bif = BifRef::new(index as u32);
             let view = table
                 .entry_view(bif)
@@ -1676,7 +1771,7 @@ mod call_entry_baseline_tests {
         }
         assert!(owning > 0, "some canonical light BIFs own their entry");
         assert_eq!(
-            table.owns_call_entry.len(),
+            table.row_facts.len(),
             table.entries.len() + table.ext.len()
         );
         assert_eq!(table.external_call_body_cost(BifRef::new(u32::MAX), 7), 7);
@@ -2011,11 +2106,54 @@ mod selected_tests {
         );
 
         let plus = disabled.lookup("erlang", "+", 2).unwrap();
+        assert_eq!(
+            disabled.selected_small_arithmetic_operator(plus),
+            Some(SelectedSmallArithmeticOperator::Add)
+        );
+        let append = disabled.lookup("erlang", "++", 2).unwrap();
+        assert!(disabled.is_selected_argument_forwarding(append));
         let connect = disabled
             .lookup("dreamvm_internal", "connect_node", 1)
             .unwrap();
         assert!(disabled.bif_may_trap(connect));
         assert!(!disabled.bif_may_trap(plus));
+
+        let capability_ref = (0..disabled.inventory_len())
+            .map(|index| BifRef::new(index as u32))
+            .find(|bif| {
+                let row = disabled.entry_view(*bif).expect("dense inventory row");
+                row.module == "selected_capability_probe" && row.function == "run"
+            })
+            .expect("capability row keeps its dense slot while disabled");
+        assert_eq!(
+            disabled.saved_call_dispatch(capability_ref),
+            Some(SavedCallDispatch::Unclassified)
+        );
+        assert_eq!(disabled.external_call_body_cost(capability_ref, 7), 7);
+
+        let mut extension = BifTable::new();
+        extension.extend_entries([registration(
+            "row_fact_extension",
+            raises_badarg,
+            BifCostModel::Constant(1),
+        )]);
+        let extension_ref = extension
+            .lookup("selected_dispatch_probe", "row_fact_extension", 0)
+            .expect("extension row resolves");
+        assert_eq!(
+            extension.row_facts.len(),
+            extension.entries.len() + extension.ext.len()
+        );
+        assert_eq!(
+            extension.saved_call_dispatch(extension_ref),
+            Some(SavedCallDispatch::Unclassified)
+        );
+        assert_eq!(extension.external_call_body_cost(extension_ref, 7), 7);
+        assert_eq!(
+            extension.selected_small_arithmetic_operator(extension_ref),
+            None
+        );
+        assert!(!extension.is_selected_argument_forwarding(extension_ref));
     }
 
     #[test]

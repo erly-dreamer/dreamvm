@@ -2183,30 +2183,34 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 if value.atom_name_is("soft_restart").unwrap_or(false) {
                     return Ok(true);
                 }
-                if value.tuple_arity().ok().flatten() == Some(2) {
-                    let is_debug = value
-                        .with_tuple_element(0, |tag| {
-                            tag.atom_name_is("debug_level").unwrap_or(false)
-                        })
-                        .ok()
-                        .flatten()
-                        .unwrap_or(false);
-                    let is_int = value
-                        .with_tuple_element(1, |lvl| {
-                            matches!(
-                                lvl.as_number(),
-                                Ok(Some(
-                                    dreamvm_term::RegionSetNumber::Small(_)
-                                        | dreamvm_term::RegionSetNumber::BigInt(_)
-                                ))
-                            )
-                        })
-                        .ok()
-                        .flatten()
-                        .unwrap_or(false);
-                    if is_debug && is_int {
-                        return Ok(true);
-                    }
+                let control_pair = value
+                    .with_tuple(|tuple| {
+                        if tuple.arity() != 2 {
+                            return false;
+                        }
+                        let is_debug = tuple
+                            .with_element(0, |tag| {
+                                tag.atom_name_is("debug_level").unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        let is_int = tuple
+                            .with_element(1, |lvl| {
+                                matches!(
+                                    lvl.as_number(),
+                                    Ok(Some(
+                                        dreamvm_term::RegionSetNumber::Small(_)
+                                            | dreamvm_term::RegionSetNumber::BigInt(_)
+                                    ))
+                                )
+                            })
+                            .unwrap_or(false);
+                        is_debug && is_int
+                    })
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                if control_pair {
+                    return Ok(true);
                 }
                 Ok(false)
             })

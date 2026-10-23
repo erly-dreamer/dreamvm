@@ -1860,37 +1860,41 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             && matches!(entry.arity, 1 | 2)
                     }) =>
             {
-                if target == self.process().pid {
-                    if !self.context.residents.prepare_self_snapshot() {
-                        task.interp.defer_direct_process_info_completion(
+                match target {
+                    dreamvm_process::SelectedProcessInfoTarget::Current => {
+                        if !self.context.residents.prepare_self_snapshot() {
+                            task.interp.defer_direct_process_info_completion(
+                                call,
+                                dreamvm_process::SelectedProcessInfoTarget::Current,
+                                request,
+                                item_reductions,
+                                force_signal,
+                            )?;
+                            return Ok(RunningSelectedProcessBifSettlement::Continue);
+                        }
+                        return self.settle_running_self_process_info(
+                            task,
+                            heap_scope,
+                            process_table,
+                            port_table,
                             call,
-                            target,
                             request,
                             item_reductions,
                             force_signal,
-                        )?;
-                        return Ok(RunningSelectedProcessBifSettlement::Continue);
+                        );
                     }
-                    return self.settle_running_self_process_info(
-                        task,
-                        heap_scope,
-                        process_table,
-                        port_table,
-                        call,
-                        request,
-                        item_reductions,
-                        force_signal,
-                    );
+                    dreamvm_process::SelectedProcessInfoTarget::Pid(target) => {
+                        return self.settle_running_foreign_process_info(
+                            task,
+                            heap_scope,
+                            process_table,
+                            call,
+                            target,
+                            request,
+                            force_signal,
+                        );
+                    }
                 }
-                return self.settle_running_foreign_process_info(
-                    task,
-                    heap_scope,
-                    process_table,
-                    call,
-                    target,
-                    request,
-                    force_signal,
-                );
             }
             (invocation, Some(dreamvm_process::SelectedProcessBifEffect::Apply(mut request))) => {
                 let marker_matches = matches!(invocation,

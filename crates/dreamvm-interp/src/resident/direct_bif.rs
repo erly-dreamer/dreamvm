@@ -31,7 +31,7 @@ impl ProcessImpl {
     pub fn defer_direct_process_info_completion(
         &mut self,
         call: ResidentProcessBifCall,
-        target: dreamvm_term::Pid,
+        target: dreamvm_process::SelectedProcessInfoTarget,
         request: dreamvm_process::SelectedIntrospectRequest,
         item_reductions: u32,
         force_signal: bool,

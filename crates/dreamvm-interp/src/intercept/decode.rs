@@ -177,41 +177,45 @@ pub(crate) fn decode_selected_virtual_file_time_option(
                 result = SelectedVirtualFileTimeOption::Malformed;
                 return false;
             };
-            let tuple_arity = match item.tuple_arity() {
-                Ok(arity) => arity,
-                Err(_) => {
-                    result = SelectedVirtualFileTimeOption::Malformed;
-                    return false;
+            let time_option = match item.with_tuple(|tuple| {
+                if tuple.arity() != 2 {
+                    return None;
                 }
-            };
-            if tuple_arity == Some(2) {
-                let is_time = item
-                    .with_tuple_element(0, |key| {
+                let is_time = tuple
+                    .with_element(0, |key| {
                         key.as_atom()
                             .ok()
                             .flatten()
                             .is_some_and(|atom| atom.as_str() == "time")
                     })
                     .ok()
-                    .flatten()
                     .unwrap_or(false);
-                if is_time {
-                    let valid = item
-                        .with_tuple_element(1, |value| {
-                            value.as_atom().ok().flatten().is_some_and(|atom| {
-                                matches!(atom.as_str(), "local" | "universal" | "posix")
-                            })
+                if !is_time {
+                    return None;
+                }
+                let valid = tuple
+                    .with_element(1, |value| {
+                        value.as_atom().ok().flatten().is_some_and(|atom| {
+                            matches!(atom.as_str(), "local" | "universal" | "posix")
                         })
-                        .ok()
-                        .flatten()
-                        .unwrap_or(false);
-                    result = if valid {
-                        SelectedVirtualFileTimeOption::Valid
-                    } else {
-                        SelectedVirtualFileTimeOption::Badarg
-                    };
+                    })
+                    .ok()
+                    .unwrap_or(false);
+                Some(valid)
+            }) {
+                Ok(time_option) => time_option,
+                Err(_) => {
+                    result = SelectedVirtualFileTimeOption::Malformed;
                     return false;
                 }
+            };
+            if let Some(Some(valid)) = time_option {
+                result = if valid {
+                    SelectedVirtualFileTimeOption::Valid
+                } else {
+                    SelectedVirtualFileTimeOption::Badarg
+                };
+                return false;
             } else if item
                 .as_atom()
                 .ok()
@@ -359,23 +363,36 @@ pub(crate) fn decode_selected_send_designator(
             });
         }
 
-        let Some(arity) = value.tuple_arity().map_err(|_| ())? else {
+        let Some(parsed) = value
+            .with_tuple(|tuple| {
+                if tuple.arity() != 2 {
+                    return Err(SelectedSendDesignator::MalformedTuple);
+                }
+                let Some(name) = tuple
+                    .with_element(0, |field| field.as_atom())
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+                else {
+                    return Err(SelectedSendDesignator::MalformedTuple);
+                };
+                let Some(node) = tuple
+                    .with_element(1, |field| field.as_atom())
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+                else {
+                    return Err(SelectedSendDesignator::MalformedTuple);
+                };
+                Ok((name, node))
+            })
+            .map_err(|_| ())?
+        else {
             return Ok(SelectedSendDesignator::InvalidTraceable);
         };
-        if arity != 2 {
-            return Ok(SelectedSendDesignator::MalformedTuple);
-        }
-        let name = match value.with_tuple_element(0, |field| field.as_atom()) {
-            Ok(Some(Ok(Some(name)))) => name,
-            Ok(Some(Ok(None)) | Some(Err(_)) | None) | Err(_) => {
-                return Ok(SelectedSendDesignator::MalformedTuple);
-            }
-        };
-        let node = match value.with_tuple_element(1, |field| field.as_atom()) {
-            Ok(Some(Ok(Some(node)))) => node,
-            Ok(Some(Ok(None)) | Some(Err(_)) | None) | Err(_) => {
-                return Ok(SelectedSendDesignator::MalformedTuple);
-            }
+        let (name, node) = match parsed {
+            Ok(parsed) => parsed,
+            Err(malformed) => return Ok(malformed),
         };
         if services.is_local_node(&node) {
             let lookup = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
@@ -440,38 +457,45 @@ pub(crate) fn decode_selected_trace_pattern_subject(
                 dreamvm_trace::registry::SelectedMessageTraceClass::Send,
             ));
         }
-        if subject.tuple_arity().map_err(|_| ())? != Some(3) {
-            return Err(());
-        }
-        let module = subject
-            .with_tuple_element(0, |value| value.as_atom())
-            .map_err(|_| ())?
-            .ok_or(())?
-            .map_err(|_| ())?
-            .ok_or(())?;
-        let function = subject
-            .with_tuple_element(1, |value| value.as_atom())
-            .map_err(|_| ())?
-            .ok_or(())?
-            .map_err(|_| ())?
-            .ok_or(())?;
-        let arity = subject
-            .with_tuple_element(2, |value| {
-                if value.atom_name_is("_").map_err(|_| ())? {
+        let Some(parsed) = subject
+            .with_tuple(|tuple| {
+                if tuple.arity() != 3 {
                     return Ok(None);
                 }
-                let value = value.as_small().ok_or(())?;
-                // OTP's signed small range is narrower than the execution
-                // word's range. A boxed OTP arity is invalid, not unmatched.
-                if !(-(1_i64 << 59)..(1_i64 << 59)).contains(&value) {
-                    return Err(());
-                }
-                // Signed small arities outside the callable range match no
-                // functions. Keep them distinct from the wildcard sentinel.
-                Ok(Some(u32::try_from(value).unwrap_or(u32::MAX - 1)))
+                let module = tuple
+                    .with_element(0, |value| value.as_atom())
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?
+                    .ok_or(())?;
+                let function = tuple
+                    .with_element(1, |value| value.as_atom())
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?
+                    .ok_or(())?;
+                let arity = tuple
+                    .with_element(2, |value| {
+                        if value.atom_name_is("_").map_err(|_| ())? {
+                            return Ok(None);
+                        }
+                        let value = value.as_small().ok_or(())?;
+                        // OTP's signed small range is narrower than the execution
+                        // word's range. A boxed OTP arity is invalid, not unmatched.
+                        if !(-(1_i64 << 59)..(1_i64 << 59)).contains(&value) {
+                            return Err(());
+                        }
+                        // Signed small arities outside the callable range match no
+                        // functions. Keep them distinct from the wildcard sentinel.
+                        Ok(Some(u32::try_from(value).unwrap_or(u32::MAX - 1)))
+                    })
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                Ok(Some((module, function, arity)))
             })
             .map_err(|_| ())?
-            .ok_or(())??;
+        else {
+            return Err(());
+        };
+        let (module, function, arity) = parsed?.ok_or(())?;
         let module_wild = module.as_str() == "_";
         let function_wild = function.as_str() == "_";
         if (module_wild && (!function_wild || arity.is_some()))

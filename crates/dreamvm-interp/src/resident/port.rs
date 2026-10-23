@@ -9,49 +9,78 @@ pub(crate) fn selected_port_bang_operation(
     let decoded = args
         .with_term_ref(index, |message| {
             let decode = || -> Result<dreamvm_port::ResidentPortBang, ()> {
-                if message.tuple_arity().map_err(|_| ())? != Some(2) {
-                    return Ok(dreamvm_port::ResidentPortBang::BadSignal);
-                }
-                let connected = message
-                    .with_tuple_element(0, |value| value.with_pid(Clone::clone).map_err(|_| ()))
-                    .map_err(|_| ())?
-                    .ok_or(())??
-                    .ok_or(())?;
-                message
-                    .with_tuple_element(1, |operation| {
-                        if let Some(atom) = operation.as_atom().map_err(|_| ())?
-                            && atom.as_str() == "close"
-                        {
-                            return Ok(dreamvm_port::ResidentPortBang::Close { connected });
-                        }
-                        if operation.tuple_arity().map_err(|_| ())? != Some(2) {
+                let Some(message) = message
+                    .with_tuple(|message| {
+                        if message.arity() != 2 {
                             return Ok(dreamvm_port::ResidentPortBang::BadSignal);
                         }
-                        let tag = operation
-                            .with_tuple_element(0, |value| value.as_atom().map_err(|_| ()))
+                        let connected = message
+                            .with_element(0, |value| {
+                                value.with_pid(Clone::clone).map_err(|_| ())
+                            })
                             .map_err(|_| ())?
-                            .ok_or(())??
+                            .map_err(|_| ())?
                             .ok_or(())?;
-                        match tag.as_str() {
-                            "command" => Ok(dreamvm_port::ResidentPortBang::Command { connected }),
-                            "connect" => {
-                                let new_owner = operation
-                                    .with_tuple_element(1, |value| {
-                                        value.with_pid(Clone::clone).map_err(|_| ())
+                        message
+                            .with_element(1, |operation| {
+                                if let Some(atom) = operation.as_atom().map_err(|_| ())?
+                                    && atom.as_str() == "close"
+                                {
+                                    return Ok(dreamvm_port::ResidentPortBang::Close {
+                                        connected,
+                                    });
+                                }
+                                let Some(operation) = operation
+                                    .with_tuple(|operation| {
+                                        if operation.arity() != 2 {
+                                            return Ok(dreamvm_port::ResidentPortBang::BadSignal);
+                                        }
+                                        let tag = operation
+                                            .with_element(0, |value| {
+                                                value.as_atom().map_err(|_| ())
+                                            })
+                                            .map_err(|_| ())?
+                                            .map_err(|_| ())?;
+                                        let Some(tag) = tag else {
+                                            return Ok(dreamvm_port::ResidentPortBang::BadSignal);
+                                        };
+                                        match tag.as_str() {
+                                            "command" => Ok(
+                                                dreamvm_port::ResidentPortBang::Command {
+                                                    connected,
+                                                },
+                                            ),
+                                            "connect" => {
+                                                let new_owner = operation
+                                                    .with_element(1, |value| {
+                                                        value
+                                                            .with_pid(Clone::clone)
+                                                            .map_err(|_| ())
+                                                    })
+                                                    .map_err(|_| ())?
+                                                    .map_err(|_| ())?
+                                                    .ok_or(())?;
+                                                Ok(dreamvm_port::ResidentPortBang::Connect {
+                                                    connected,
+                                                    new_owner,
+                                                })
+                                            }
+                                            _ => Ok(dreamvm_port::ResidentPortBang::BadSignal),
+                                        }
                                     })
                                     .map_err(|_| ())?
-                                    .ok_or(())??
-                                    .ok_or(())?;
-                                Ok(dreamvm_port::ResidentPortBang::Connect {
-                                    connected,
-                                    new_owner,
-                                })
-                            }
-                            _ => Ok(dreamvm_port::ResidentPortBang::BadSignal),
-                        }
+                                else {
+                                    return Ok(dreamvm_port::ResidentPortBang::BadSignal);
+                                };
+                                operation
+                            })
+                            .map_err(|_| ())?
                     })
                     .map_err(|_| ())?
-                    .ok_or(())?
+                else {
+                    return Ok(dreamvm_port::ResidentPortBang::BadSignal);
+                };
+                message
             };
             decode()
         })
@@ -95,17 +124,19 @@ pub(crate) fn selected_socket_backend_wrapper(
             .is_some_and(|atom| atom.as_str() == expected)
     };
     args.with_term_ref(0, |value| {
-        value.tuple_arity().ok().flatten() == Some(3)
-            && value
-                .with_tuple_element(0, |tag| atom_is(tag, "$inet"))
-                .ok()
-                .flatten()
-                == Some(true)
-            && value
-                .with_tuple_element(1, |handler| handler.as_atom().ok().flatten().is_some())
-                .ok()
-                .flatten()
-                == Some(true)
+        value
+            .with_tuple(|tuple| {
+                tuple.arity() == 3
+                    && tuple
+                        .with_element(0, |tag| atom_is(tag, "$inet"))
+                        .unwrap_or(false)
+                    && tuple
+                        .with_element(1, |handler| handler.as_atom().ok().flatten().is_some())
+                        .unwrap_or(false)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(false)
     })
     .unwrap_or(false)
 }
@@ -120,17 +151,21 @@ pub(crate) fn selected_local_tcp_listen_head(args: BifArgs<'_>) -> bool {
 pub(crate) fn selected_local_tcp_connect_head(args: BifArgs<'_>, arity: usize) -> bool {
     let local_address = args
         .with_term_ref(0, |address| {
-            address.tuple_arity().ok().flatten() == Some(2)
-                && address
-                    .with_tuple_element(0, |tag| {
+            address
+                .with_tuple(|tuple| {
+                    tuple.arity() == 2
+                        && tuple
+                            .with_element(0, |tag| {
                         tag.as_atom()
                             .ok()
                             .flatten()
                             .is_some_and(|atom| atom.as_str() == "local")
-                    })
-                    .ok()
-                    .flatten()
-                    == Some(true)
+                            })
+                            .unwrap_or(false)
+                })
+                .ok()
+                .flatten()
+                .unwrap_or(false)
         })
         .unwrap_or(false);
     let zero_port = args

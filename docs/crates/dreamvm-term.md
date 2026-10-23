@@ -32,6 +32,13 @@ A copied word from another owner cannot qualify a payload. Children remain
 under their enclosing qualified source. No semantic view survives owner
 mutation, collection or resident handoff.
 
+`RegionSetTermRef::with_tuple` checks the exact tuple once and lends a
+`RegionSetTupleRef` only for the read callback. Its arity and coordinate stay
+under the same immutable source, so related field projections reuse that
+checked tuple without turning each child into a cached root. `tuple_arity` and
+`with_tuple_element` remain the single-query conveniences over this scoped
+view.
+
 `RegionSetSegment` and callback-scoped read loans may reuse qualified geometry
 and an immutable source within one exclusive scope. Mutation invalidates that
 geometry. Higher-ranked callbacks prevent projected values and readers from

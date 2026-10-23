@@ -837,6 +837,27 @@ pub enum SelectedDebuggerOperation {
     Unregister { pid: Pid, session: i64 },
 }
 
+/// Target identity for one selected `process_info` request.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectedProcessInfoTarget {
+    /// The process executing the request, already projected by the scheduler.
+    Current,
+    /// A distinct canonical process identity.
+    Pid(Pid),
+}
+
+impl SelectedProcessInfoTarget {
+    /// Borrow the explicit target PID, if this is not the current process.
+    #[doc(hidden)]
+    pub fn pid(&self) -> Option<&Pid> {
+        match self {
+            Self::Current => None,
+            Self::Pid(pid) => Some(pid),
+        }
+    }
+}
+
 /// One purpose-bound post-call effect selected by a lexical process BIF.
 ///
 /// After panic and terminal validation, the scheduler prepares every required
@@ -984,7 +1005,7 @@ pub enum SelectedProcessBifEffect {
     },
     /// Execute canonical process-info under its real BEAM consumer.
     ProcessInfo {
-        target: Pid,
+        target: SelectedProcessInfoTarget,
         request: SelectedIntrospectRequest,
         item_reductions: u32,
         /// OTP enters send_signal before target lookup for these keys.
@@ -2260,7 +2281,7 @@ impl<'resident> ProcessBifContext<'resident> {
         {
             return ProcessBifLiveness::Remote;
         }
-        let Some(requester) = self.residents.current_pid().cloned() else {
+        let Some(requester) = self.residents.current_pid() else {
             return ProcessBifLiveness::Dispatch;
         };
         if target.local_parts(self.residents.identity_domain())
@@ -2271,6 +2292,7 @@ impl<'resident> ProcessBifContext<'resident> {
         if self.effect.is_some() {
             return ProcessBifLiveness::Dispatch;
         }
+        let requester = requester.clone();
         let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
         self.effect = Some(SelectedProcessBifEffect::ProcessLiveness {
             query: crate::ProcessBooleanQuery::Alive,
@@ -2385,16 +2407,18 @@ impl<'resident> ProcessBifContext<'resident> {
     #[allow(clippy::result_unit_err)]
     pub fn select_process_info(
         &mut self,
-        target: Pid,
+        target: SelectedProcessInfoTarget,
         request: SelectedIntrospectRequest,
         item_reductions: u32,
         force_signal: bool,
     ) -> Result<(), ()> {
-        if self.effect.is_some()
-            || target
+        let target_is_local = match &target {
+            SelectedProcessInfoTarget::Current => self.residents.current_pid().is_some(),
+            SelectedProcessInfoTarget::Pid(target) => target
                 .local_parts(self.residents.identity_domain())
-                .is_none()
-        {
+                .is_some(),
+        };
+        if self.effect.is_some() || !target_is_local {
             return Err(());
         }
         self.effect = Some(SelectedProcessBifEffect::ProcessInfo {

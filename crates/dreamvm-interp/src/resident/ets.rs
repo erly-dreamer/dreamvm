@@ -1388,82 +1388,88 @@ pub(crate) fn parse_resident_ets_page_header(
     hash: bool,
 ) -> Result<Option<ResidentEtsPageHeader>, ()> {
     with_selected_resident_term(context, word, |term| {
-        if term.tuple_arity().map_err(|_| ())? != Some(if hash { 6 } else { 8 }) {
-            return Ok(None);
-        }
-        let limit = term
-            .with_tuple_element(if hash { 2 } else { 3 }, |field| field.as_small())
+        let Some(parsed) = term
+            .with_tuple(|tuple| {
+                if tuple.arity() != if hash { 6 } else { 8 } {
+                    return Ok(None);
+                }
+                let limit = tuple
+                    .with_element(if hash { 2 } else { 3 }, |field| field.as_small())
+                    .map_err(|_| ())?;
+                let reverse = if hash {
+                    Some(0)
+                } else {
+                    tuple
+                        .with_element(6, |field| field.as_small())
+                        .map_err(|_| ())?
+                };
+                let overflow_count = tuple
+                    .with_element(if hash { 5 } else { 7 }, |field| field.as_small())
+                    .map_err(|_| ())?;
+                let (Some(limit), Some(reverse), Some(overflow_count)) =
+                    (limit, reverse, overflow_count)
+                else {
+                    return Ok(None);
+                };
+                let slot = if hash {
+                    if limit < 0 || overflow_count < 0 {
+                        return Ok(None);
+                    }
+                    let slot = tuple
+                        .with_element(1, |field| field.as_small())
+                        .map_err(|_| ())?;
+                    match slot {
+                        Some(-1) => 16,
+                        Some(slot) if (0..=16).contains(&slot) => slot as usize,
+                        _ => return Ok(None),
+                    }
+                } else {
+                    0
+                };
+                let overflow = tuple
+                    .with_element(if hash { 4 } else { 5 }, |field| {
+                        Ok::<_, ()>(
+                            field.is_nil() || field.with_cons(|_, _| ()).map_err(|_| ())?.is_some(),
+                        )
+                    })
+                    .map_err(|_| ())??;
+                if !overflow {
+                    return Ok(None);
+                }
+                let program = tuple
+                    .with_element(if hash { 3 } else { 4 }, |field| {
+                        field
+                            .with_magic_ref(|identity, payload| {
+                                dreamvm_ets::SelectedEtsCompiledMatchSpec::from_reference(
+                                    registry.identity_domain(),
+                                    identity,
+                                    Some(payload),
+                                )
+                                .map(|program| {
+                                    (Arc::clone(program), identity.clone(), payload.clone())
+                                })
+                            })
+                            .map_err(|_| ())
+                    })
+                    .map_err(|_| ())??;
+                let Some((program, reference, payload)) = program else {
+                    return Ok(None);
+                };
+                Ok(Some(ResidentEtsPageHeader {
+                    limit,
+                    reverse,
+                    overflow_count,
+                    slot,
+                    program,
+                    reference,
+                    payload,
+                }))
+            })
             .map_err(|_| ())?
-            .flatten();
-        let reverse = if hash {
-            Some(0)
-        } else {
-            term.with_tuple_element(6, |field| field.as_small())
-                .map_err(|_| ())?
-                .flatten()
-        };
-        let overflow_count = term
-            .with_tuple_element(if hash { 5 } else { 7 }, |field| field.as_small())
-            .map_err(|_| ())?
-            .flatten();
-        let (Some(limit), Some(reverse), Some(overflow_count)) = (limit, reverse, overflow_count)
         else {
             return Ok(None);
         };
-        let slot = if hash {
-            if limit < 0 || overflow_count < 0 {
-                return Ok(None);
-            }
-            let slot = term
-                .with_tuple_element(1, |field| field.as_small())
-                .map_err(|_| ())?
-                .flatten();
-            match slot {
-                Some(-1) => 16,
-                Some(slot) if (0..=16).contains(&slot) => slot as usize,
-                _ => return Ok(None),
-            }
-        } else {
-            0
-        };
-        let overflow = term
-            .with_tuple_element(if hash { 4 } else { 5 }, |field| {
-                Ok::<_, ()>(field.is_nil() || field.with_cons(|_, _| ()).map_err(|_| ())?.is_some())
-            })
-            .map_err(|_| ())?
-            .transpose()?;
-        if overflow != Some(true) {
-            return Ok(None);
-        }
-        let program = term
-            .with_tuple_element(if hash { 3 } else { 4 }, |field| {
-                field
-                    .with_magic_ref(|identity, payload| {
-                        dreamvm_ets::SelectedEtsCompiledMatchSpec::from_reference(
-                            registry.identity_domain(),
-                            identity,
-                            Some(payload),
-                        )
-                        .map(|program| (Arc::clone(program), identity.clone(), payload.clone()))
-                    })
-                    .map_err(|_| ())
-            })
-            .map_err(|_| ())?
-            .transpose()?
-            .flatten()
-            .flatten();
-        let Some((program, reference, payload)) = program else {
-            return Ok(None);
-        };
-        Ok(Some(ResidentEtsPageHeader {
-            limit,
-            reverse,
-            overflow_count,
-            slot,
-            program,
-            reference,
-            payload,
-        }))
+        parsed
     })
 }
 
@@ -1478,64 +1484,66 @@ pub(crate) fn parse_resident_ets_set_option(
     word: ExecutionWord,
 ) -> Result<Option<ParsedResidentEtsSetOption>, ()> {
     with_selected_resident_term(context, word, |option| {
-        let arity = match option.tuple_arity().map_err(|_| ())? {
-            Some(arity @ (2 | 3)) => arity,
-            _ => return Ok(None),
-        };
-        let key = match option
-            .with_tuple_element(0, |field| field.as_atom())
-            .map_err(|_| ())?
-        {
-            Some(Ok(Some(key))) => key,
-            Some(Err(_)) => return Err(()),
-            _ => return Ok(None),
-        };
-        match key.as_str() {
-            "protection" if arity == 2 => {
-                let access = match option
-                    .with_tuple_element(1, |field| field.as_atom())
-                    .map_err(|_| ())?
-                {
-                    Some(Ok(Some(atom))) => match atom.as_str() {
-                        "private" => dreamvm_ets::AccessMode::Private,
-                        "protected" => dreamvm_ets::AccessMode::Protected,
-                        "public" => dreamvm_ets::AccessMode::Public,
+        let Some(parsed) = option.with_tuple(|tuple| {
+            let arity = tuple.arity();
+            if !matches!(arity, 2 | 3) {
+                return Ok(None);
+            }
+            let key = match tuple.with_element(0, |field| field.as_atom()) {
+                Ok(Ok(Some(key))) => key,
+                Ok(Err(_)) => return Err(()),
+                _ => return Ok(None),
+            };
+            match key.as_str() {
+                "protection" if arity == 2 => {
+                    let access = match tuple.with_element(1, |field| field.as_atom()) {
+                        Ok(Ok(Some(atom))) => match atom.as_str() {
+                            "private" => dreamvm_ets::AccessMode::Private,
+                            "protected" => dreamvm_ets::AccessMode::Protected,
+                            "public" => dreamvm_ets::AccessMode::Public,
+                            _ => return Ok(None),
+                        },
+                        Ok(Err(_)) => return Err(()),
                         _ => return Ok(None),
-                    },
-                    Some(Err(_)) => return Err(()),
-                    _ => return Ok(None),
-                };
-                Ok(Some(ParsedResidentEtsSetOption::Protection(access)))
-            }
-            "heir" => {
-                let heir = option
-                    .with_tuple_element(1, |field| -> Result<Option<Option<Pid>>, ()> {
-                        if arity == 2
-                            && field
-                                .as_atom()
-                                .map_err(|_| ())?
-                                .is_some_and(|atom| atom.as_str() == "none")
-                        {
-                            return Ok(Some(None));
-                        }
-                        Ok(field
-                            .with_pid(Clone::clone)
-                            .map_err(|_| ())?
-                            .filter(|pid| pid.local_parts(registry.identity_domain()).is_some())
-                            .map(Some))
-                    })
-                    .map_err(|_| ())?;
-                match heir {
-                    Some(Ok(Some(pid))) => Ok(Some(ParsedResidentEtsSetOption::Heir {
-                        pid,
-                        gift: arity == 3,
-                    })),
-                    Some(Err(_)) => Err(()),
-                    _ => Ok(None),
+                    };
+                    Ok(Some(ParsedResidentEtsSetOption::Protection(access)))
                 }
+                "heir" => {
+                    let heir = tuple.with_element(
+                        1,
+                        |field| -> Result<Option<Option<Pid>>, ()> {
+                            if arity == 2
+                                && field
+                                    .as_atom()
+                                    .map_err(|_| ())?
+                                    .is_some_and(|atom| atom.as_str() == "none")
+                            {
+                                return Ok(Some(None));
+                            }
+                            Ok(field
+                                .with_pid(Clone::clone)
+                                .map_err(|_| ())?
+                                .filter(|pid| {
+                                    pid.local_parts(registry.identity_domain()).is_some()
+                                })
+                                .map(Some))
+                        },
+                    );
+                    match heir {
+                        Ok(Ok(Some(pid))) => Ok(Some(ParsedResidentEtsSetOption::Heir {
+                            pid,
+                            gift: arity == 3,
+                        })),
+                        Ok(Err(_)) => Err(()),
+                        _ => Ok(None),
+                    }
+                }
+                _ => Ok(None),
             }
-            _ => Ok(None),
-        }
+        }).map_err(|_| ())? else {
+            return Ok(None);
+        };
+        parsed
     })
 }
 
@@ -1590,151 +1598,180 @@ pub(crate) fn parse_resident_ets_create_options(
                 }
                 return !rejected;
             }
-            let arity = match option.tuple_arity() {
-                Ok(Some(arity @ (2 | 3))) => arity,
-                _ => {
-                    rejected = true;
-                    return false;
-                }
-            };
-            let key = match option.with_tuple_element(0, |field| field.as_atom()) {
-                Ok(Some(Ok(Some(key)))) => key,
-                _ => {
-                    rejected = true;
-                    return false;
-                }
-            };
-            let parsed = if arity == 3 {
-                if key.as_str() != "heir" {
-                    false
-                } else {
-                    match option
-                        .with_tuple_element(1, |field| field.with_pid(Clone::clone).map_err(|_| ()))
-                    {
-                        Ok(Some(Ok(Some(pid))))
-                            if pid.local_parts(registry.identity_domain()).is_some() =>
-                        {
-                            options.heir = Some((pid, None));
-                            heir_data_option = Some(current_ordinal);
-                            true
-                        }
-                        _ => false,
+            let parsed = option
+                .with_tuple(|tuple| -> Result<bool, ()> {
+                    let arity = tuple.arity();
+                    if !matches!(arity, 2 | 3) {
+                        return Ok(false);
                     }
-                }
-            } else {
-                match key.as_str() {
-                    "keypos" => match option.with_tuple_element(1, |field| field.as_small()) {
-                        Ok(Some(Some(value))) if value > 0 => {
-                            options.keypos = usize::try_from(value)
-                                .expect("a positive signed small fits the host usize");
-                            true
-                        }
-                        _ => false,
-                    },
-                    "read_concurrency" => {
-                        match option.with_tuple_element(1, |field| field.as_atom()) {
-                            Ok(Some(Ok(Some(value))))
-                                if matches!(value.as_str(), "true" | "false") =>
-                            {
-                                options.read_concurrency = value.as_str() == "true";
-                                true
+                    let key = match tuple.with_element(0, |field| field.as_atom()) {
+                        Ok(Ok(Some(key))) => key,
+                        _ => return Ok(false),
+                    };
+                    let parsed = if arity == 3 {
+                        if key.as_str() != "heir" {
+                            false
+                        } else {
+                            match tuple.with_element(1, |field| {
+                                field.with_pid(Clone::clone).map_err(|_| ())
+                            }) {
+                                Ok(Ok(Some(pid)))
+                                    if pid.local_parts(registry.identity_domain()).is_some() =>
+                                {
+                                    options.heir = Some((pid, None));
+                                    heir_data_option = Some(current_ordinal);
+                                    true
+                                }
+                                _ => false,
                             }
-                            _ => false,
                         }
-                    }
-                    "decentralized_counters" => {
-                        match option.with_tuple_element(1, |field| field.as_atom()) {
-                            Ok(Some(Ok(Some(value))))
-                                if matches!(value.as_str(), "true" | "false") =>
-                            {
-                                decentralized_counters_option = Some(value.as_str() == "true");
-                                true
-                            }
-                            _ => false,
-                        }
-                    }
-                    "write_concurrency" => option
-                        .with_tuple_element(
-                            1,
-                            |field| -> Result<Option<dreamvm_ets::WriteConcurrency>, ()> {
-                                if let Some(value) = field.as_atom().map_err(|_| ())? {
-                                    return Ok(match value.as_str() {
-                                        "false" => Some(dreamvm_ets::WriteConcurrency::Off),
-                                        "true" => Some(dreamvm_ets::WriteConcurrency::On),
-                                        "auto" => Some(dreamvm_ets::WriteConcurrency::Auto),
-                                        _ => None,
-                                    });
-                                }
-                                if field.tuple_arity().map_err(|_| ())? != Some(2) {
-                                    return Ok(None);
-                                }
-                                let tag = field
-                                    .with_tuple_element(0, |part| part.as_atom())
-                                    .map_err(|_| ())?
-                                    .ok_or(())?
-                                    .map_err(|_| ())?
-                                    .ok_or(())?;
-                                if tag.as_str() != "debug_hash_fixed_number_of_locks" {
-                                    return Ok(None);
-                                }
-                                let requested = field
-                                    .with_tuple_element(1, |part| part.as_small())
-                                    .map_err(|_| ())?
-                                    .flatten()
-                                    .filter(|count| (1..=32_768).contains(count));
-                                Ok(requested.map(|count| {
-                                    let requested = count as u32;
-                                    let reduced =
-                                        1u32 << (u32::BITS - 1 - requested.leading_zeros());
-                                    dreamvm_ets::WriteConcurrency::ExplicitLocks(reduced.max(64))
-                                }))
-                            },
-                        )
-                        .ok()
-                        .flatten()
-                        .and_then(Result::ok)
-                        .flatten()
-                        .is_some_and(|value| {
-                            match value {
-                                dreamvm_ets::WriteConcurrency::Auto
-                                | dreamvm_ets::WriteConcurrency::ExplicitLocks(_) => {
-                                    is_decentralized_counters = true;
-                                }
-                                dreamvm_ets::WriteConcurrency::On => {
-                                    if options.table_type != dreamvm_ets::TableType::OrderedSet {
-                                        is_decentralized_counters = false;
+                    } else {
+                        match key.as_str() {
+                            "keypos" => {
+                                match tuple.with_element(1, |field| field.as_small()) {
+                                    Ok(Ok(Some(value))) if value > 0 => {
+                                        options.keypos = usize::try_from(value)
+                                            .expect("a positive signed small fits the host usize");
+                                        true
                                     }
+                                    _ => false,
                                 }
-                                dreamvm_ets::WriteConcurrency::Off => {}
                             }
-                            options.write_concurrency = value;
-                            true
-                        }),
-                    "heir" => option
-                        .with_tuple_element(1, |field| -> Result<Option<Pid>, ()> {
-                            if field
-                                .as_atom()
-                                .map_err(|_| ())?
-                                .is_some_and(|atom| atom.as_str() == "none")
-                            {
-                                return Ok(None);
+                            "read_concurrency" => {
+                                match tuple.with_element(1, |field| field.as_atom()) {
+                                    Ok(Ok(Some(value)))
+                                        if matches!(value.as_str(), "true" | "false") =>
+                                    {
+                                        options.read_concurrency = value.as_str() == "true";
+                                        true
+                                    }
+                                    _ => false,
+                                }
                             }
-                            let pid = field.with_pid(Clone::clone).map_err(|_| ())?;
-                            Ok(pid.filter(|pid| {
-                                pid.local_parts(registry.identity_domain()).is_some()
-                            }))
-                        })
-                        .ok()
-                        .flatten()
-                        .and_then(Result::ok)
-                        .is_some_and(|heir| {
-                            options.heir = heir.map(|pid| (pid, None));
-                            heir_data_option = None;
-                            true
-                        }),
-                    _ => false,
-                }
-            };
+                            "decentralized_counters" => {
+                                match tuple.with_element(1, |field| field.as_atom()) {
+                                    Ok(Ok(Some(value)))
+                                        if matches!(value.as_str(), "true" | "false") =>
+                                    {
+                                        decentralized_counters_option =
+                                            Some(value.as_str() == "true");
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            }
+                            "write_concurrency" => tuple
+                                .with_element(
+                                    1,
+                                    |field| -> Result<Option<dreamvm_ets::WriteConcurrency>, ()> {
+                                        if let Some(value) = field.as_atom().map_err(|_| ())? {
+                                            return Ok(match value.as_str() {
+                                                "false" => {
+                                                    Some(dreamvm_ets::WriteConcurrency::Off)
+                                                }
+                                                "true" => {
+                                                    Some(dreamvm_ets::WriteConcurrency::On)
+                                                }
+                                                "auto" => {
+                                                    Some(dreamvm_ets::WriteConcurrency::Auto)
+                                                }
+                                                _ => None,
+                                            });
+                                        }
+                                        let nested = field
+                                            .with_tuple(|pair| {
+                                                if pair.arity() != 2 {
+                                                    return Ok(None);
+                                                }
+                                                let tag = pair
+                                                    .with_element(0, |part| part.as_atom())
+                                                    .map_err(|_| ())?
+                                                    .map_err(|_| ())?
+                                                    .ok_or(())?;
+                                                if tag.as_str()
+                                                    != "debug_hash_fixed_number_of_locks"
+                                                {
+                                                    return Ok(None);
+                                                }
+                                                let requested = pair
+                                                    .with_element(1, |part| part.as_small())
+                                                    .map_err(|_| ())?
+                                                    .map_err(|_| ())?
+                                                    .filter(|count| (1..=32_768).contains(count));
+                                                Ok(requested.map(|count| {
+                                                    let requested = count as u32;
+                                                    let reduced = 1u32
+                                                        << (u32::BITS
+                                                            - 1
+                                                            - requested.leading_zeros());
+                                                    dreamvm_ets::WriteConcurrency::ExplicitLocks(
+                                                        reduced.max(64),
+                                                    )
+                                                }))
+                                            })
+                                            .ok()
+                                            .flatten()
+                                            .and_then(Result::ok)
+                                            .flatten();
+                                        Ok(nested)
+                                    },
+                                )
+                                .ok()
+                                .flatten()
+                                .and_then(Result::ok)
+                                .flatten()
+                                .is_some_and(|value| {
+                                    match value {
+                                        dreamvm_ets::WriteConcurrency::Auto
+                                        | dreamvm_ets::WriteConcurrency::ExplicitLocks(_) => {
+                                            is_decentralized_counters = true;
+                                        }
+                                        dreamvm_ets::WriteConcurrency::On => {
+                                            if options.table_type
+                                                != dreamvm_ets::TableType::OrderedSet
+                                            {
+                                                is_decentralized_counters = false;
+                                            }
+                                        }
+                                        dreamvm_ets::WriteConcurrency::Off => {}
+                                    }
+                                    options.write_concurrency = value;
+                                    true
+                                }),
+                            "heir" => tuple
+                                .with_element(
+                                    1,
+                                    |field| -> Result<Option<Pid>, ()> {
+                                        if field
+                                            .as_atom()
+                                            .map_err(|_| ())?
+                                            .is_some_and(|atom| atom.as_str() == "none")
+                                        {
+                                            return Ok(None);
+                                        }
+                                        let pid = field.with_pid(Clone::clone).map_err(|_| ())?;
+                                        Ok(pid.filter(|pid| {
+                                            pid.local_parts(registry.identity_domain()).is_some()
+                                        }))
+                                    },
+                                )
+                                .ok()
+                                .flatten()
+                                .and_then(Result::ok)
+                                .is_some_and(|heir| {
+                                    options.heir = heir.map(|pid| (pid, None));
+                                    heir_data_option = None;
+                                    true
+                                }),
+                            _ => false,
+                        }
+                    };
+                    Ok(parsed)
+                })
+                .ok()
+                .flatten()
+                .and_then(Result::ok)
+                .unwrap_or(false);
             if !parsed {
                 rejected = true;
             }

@@ -332,18 +332,23 @@ fn send_target_summary(to: TermRef<'_>) -> std::borrow::Cow<'static, str> {
             |atom| Cow::Owned(format!("name:{atom}")),
         ),
         Ok(LexicalTermClass::Tuple { arity: 2 }) => {
-            let name = to
-                .with_tuple_element(0, |value| value.as_atom())
+            let (name, node) = to
+                .with_tuple(|tuple| {
+                    let name = tuple
+                        .with_element(0, |value| value.as_atom())
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten();
+                    let node = tuple
+                        .with_element(1, |value| value.as_atom())
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten();
+                    (name, node)
+                })
                 .ok()
                 .flatten()
-                .and_then(Result::ok)
-                .flatten();
-            let node = to
-                .with_tuple_element(1, |value| value.as_atom())
-                .ok()
-                .flatten()
-                .and_then(Result::ok)
-                .flatten();
+                .unwrap_or((None, None));
             match (name, node) {
                 (Some(name), Some(node)) => Cow::Owned(format!("name:{name}@{node}")),
                 _ => Cow::Borrowed("tuple/2"),

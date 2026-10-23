@@ -24,45 +24,51 @@ fn decode_part_ref(
     if let Some(module) = item.as_atom().map_err(|_| Failure::ForeignOperand)? {
         return Ok(Some(AtomicLoadPart::Module { module }));
     }
-    if item.tuple_arity().map_err(|_| Failure::ForeignOperand)? != Some(3) {
-        return Ok(None);
-    }
-    let module = item
-        .with_tuple_element(0, |module| module.as_atom())
-        .map_err(|_| Failure::ForeignOperand)?
-        .ok_or(Failure::ForeignOperand)?
-        .map_err(|_| Failure::ForeignOperand)?;
-    let Some(module) = module else {
-        return Ok(None);
-    };
-    // OTP partition_load checks is_list, not character contents or properness.
-    let filename_class = item
-        .with_tuple_element(1, |filename| filename.class())
-        .map_err(|_| Failure::ForeignOperand)?
-        .ok_or(Failure::ForeignOperand)?
-        .map_err(|_| Failure::ForeignOperand)?;
-    if !matches!(
-        filename_class,
-        LexicalTermClass::Nil | LexicalTermClass::ListCell
-    ) {
-        return Ok(None);
-    }
-    let binary_len = item
-        .with_tuple_element(2, |binary| {
-            let class = binary.class().map_err(|_| Failure::ForeignOperand)?;
-            let LexicalTermClass::Binary { bit_len } = class else {
-                return Ok(None);
-            };
-            if bit_len % 8 != 0 {
+    let decoded = item
+        .with_tuple(|tuple| {
+            if tuple.arity() != 3 {
                 return Ok(None);
             }
-            usize::try_from(bit_len / 8)
-                .map(Some)
-                .map_err(|_| Failure::HolderAllocation)
+            let module = tuple
+                .with_element(0, |module| module.as_atom())
+                .map_err(|_| Failure::ForeignOperand)?
+                .map_err(|_| Failure::ForeignOperand)?;
+            let Some(module) = module else {
+                return Ok(None);
+            };
+            // OTP partition_load checks is_list, not character contents or properness.
+            let filename_class = tuple
+                .with_element(1, |filename| filename.class())
+                .map_err(|_| Failure::ForeignOperand)?
+                .map_err(|_| Failure::ForeignOperand)?;
+            if !matches!(
+                filename_class,
+                LexicalTermClass::Nil | LexicalTermClass::ListCell
+            ) {
+                return Ok(None);
+            }
+            let binary_len = tuple
+                .with_element(2, |binary| {
+                    let class = binary.class().map_err(|_| Failure::ForeignOperand)?;
+                    let LexicalTermClass::Binary { bit_len } = class else {
+                        return Ok(None);
+                    };
+                    if bit_len % 8 != 0 {
+                        return Ok(None);
+                    }
+                    usize::try_from(bit_len / 8)
+                        .map(Some)
+                        .map_err(|_| Failure::HolderAllocation)
+                })
+                .map_err(|_| Failure::ForeignOperand)?
+                .map_err(|error| error)?;
+            Ok(binary_len.map(|binary_len| (module, binary_len)))
         })
-        .map_err(|_| Failure::ForeignOperand)?
-        .ok_or(Failure::ForeignOperand)??;
-    let Some(binary_len) = binary_len else {
+        .map_err(|_| Failure::ForeignOperand)?;
+    let Some(decoded) = decoded else {
+        return Ok(None);
+    };
+    let Some((module, binary_len)) = decoded.map_err(|error| error)? else {
         return Ok(None);
     };
     charge(binary_len.saturating_add(1));

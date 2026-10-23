@@ -103,7 +103,7 @@ for the run lease; the callbacks borrow those authorities directly.
 | `validate_domain_liveness` in immediate classification and `class()` (`semantic_source.rs:133-135`, `term_ref.rs:888`) | `Weak::upgrade` per class test | Deleted. The segment pins its owner domain once at first use (J3). |
 | `CanonicalSmall::new` and `atom_registry::resolve` in classification (`semantic_source.rs:138`, `:142`) | re-check of decoded immediates | `debug_assert!` (J4). |
 | Eager `current_vm_wire_identity` in `LiveRegionSemanticSource::new` and `from_open_source` (`semantic_source.rs:173`, `:191`) | upgrade plus `Atom` clone per semantic source | Lazy: fetched on first identity-bearing use within one operation, then reused for that operation only (J7). |
-| Repeated `direct_coordinate` across qualification and projection | repeated coordinate searches | Remaining work: reuse a validated coordinate within its live borrow. Current `RegionSetTermRef` does not retain one. |
+| Repeated `direct_coordinate` for one tuple root across related field projections | repeated coordinate searches | `with_tuple` qualifies the exact tuple once and reuses its checked coordinate for each requested field under the same immutable source. |
 | Payload `validate()` in `with_validated_external` (`storage.rs:8290-8340`) | per external read | `debug_assert!` (J5). Slot bounds, root offset, kind and record locator stay (3.2). |
 | Exact-start test for children (`direct_coordinate` start lookup on words read out of a qualified object) | per child | `debug_assert!`. Release keeps the range test, which is the memory-safety bound (J6). |
 | `with_owner_term_read_loan` lazy per-operation source (`term_ref.rs:146`, `:52-67`) | one opening per operation | The loan borrows the segment's source. The doc comment changes to "qualified when it enters the loan". |
@@ -197,11 +197,14 @@ boundary.
 
 ### 4.3 Views
 
-`RegionSetTermRef` currently carries its owner, an optional borrowed published
-source and an execution word. Scope-backed read loans supply shared source
-qualification; the public methods retain their higher-ranked borrowing
-contract. Reusing a validated coordinate across related projections remains
-work at the actual operand boundary, not a delivered non-optional view layout.
+`RegionSetTermRef` carries its owner, an optional borrowed published source
+and an execution word. `with_tuple` checks one exact direct tuple and lends a
+`RegionSetTupleRef` within the same higher-ranked callback. Its checked
+coordinate and arity serve each requested child through the immutable source;
+the child remains a lexical term view and cannot outlive that read. The
+single-element and arity methods delegate to this view. Selected process-info,
+ETS, interpreter decoding, tracing and resident transport paths use it when
+they read several fields of one tuple.
 
 `LiveRegionSemanticSource` already fills wire identity lazily per operation.
 Class and shape reads do not need it, while identity-bearing operations retain

@@ -182,7 +182,7 @@ pub use execution_word::{
     RegionSetResidentListCell, RegionSetRootAdmissionView, RegionSetScalarBinaryMatch,
     RegionSetSegment, RegionSetSegmentMut, RegionSetSegmentState, RegionSetSemanticPairLoan,
     RegionSetSemanticWorkspaceTransferRejection, RegionSetTermBuildRejection,
-    RegionSetTermProjectionRejection, RegionSetTermReadLoan, RegionSetTermRef,
+    RegionSetTermProjectionRejection, RegionSetTermReadLoan, RegionSetTermRef, RegionSetTupleRef,
     RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags,
     ResidentBinaryMatchSource, RetainedBinaryRange, RootGroup, RootId,

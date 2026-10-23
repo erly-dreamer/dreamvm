@@ -425,6 +425,14 @@ overlay. `BifEntryView` exposes the resolution provenance. `ProcessBifTable`
 uses the same overlay for both its process and environment poles and retains a
 parallel cold inspection view, leaving the hot slot as model plus body.
 
+The stateless table also derives compact immutable row facts once from each
+resolved registration. Call-entry ownership, saved-call dispatch, selected
+small-arithmetic providers and the canonical `erlang:++/2` forwarding callback
+are read by dense BIF index instead of reclassifying the registration on each
+call. The forwarding probe still inspects the current operands and evaluates
+the row's argument-dependent reduction callback; row facts do not replace
+dynamic cost or callback-panic handling.
+
 The ordinary stateless table contains only canonical
 `dreamvm-bif-traits::BifRegistration` rows. Both dispatch and dynamic cost
 evaluation borrow the same lexical `BifArgs` cohort, with no `[Term]` overload
@@ -1225,6 +1233,11 @@ list. Keys are validated before target lookup. A genuinely remote PID raises
 `badarg`; a stale PID from this VM's node and a dead local PID return
 `undefined`. The scalar locality query forwards to the sole resident identity
 helper, keeping node identity separate from current PID creation.
+
+Both `process_info` arities compare the borrowed target with the exact current
+PID before cloning. Self requests carry a `Current` marker to scheduler
+settlement, which selects the running snapshot directly; distinct targets keep
+their canonical PID and existing locality and stale-target rules.
 
 The canonical synchronous effect retains argument ordinals until caller
 settlement. Self-inspection builds its result from the shared snapshot and plan

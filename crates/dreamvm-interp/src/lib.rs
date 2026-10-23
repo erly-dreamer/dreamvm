@@ -11359,25 +11359,33 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         let terms = self.proc_ctx.as_deref()?.term_context?;
         let child = with_selected_resident_term(terms, self.process.x_regs[0], |name| {
-            if name.tuple_arity().map_err(|_| ())? != Some(2) {
-                return Ok(None);
-            }
-            let local = name
-                .with_tuple_element(0, |field| field.as_atom().map_err(|_| ()))
+            let Some(parsed) = name
+                .with_tuple(|tuple| {
+                    if tuple.arity() != 2 {
+                        return Ok(None);
+                    }
+                    let local = tuple
+                        .with_element(0, |field| field.as_atom().map_err(|_| ()))
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    if local.as_ref().map(Atom::as_str) != Some("local") {
+                        return Ok(None);
+                    }
+                    let child = tuple
+                        .with_element(1, |field| field.as_atom().map_err(|_| ()))
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    Ok(match child.as_ref().map(Atom::as_str) {
+                        Some("net_kernel") => Some(("net_kernel", "start_net_kernel")),
+                        Some("auth") => Some(("auth", "start_auth")),
+                        _ => None,
+                    })
+                })
                 .map_err(|_| ())?
-                .ok_or(())??;
-            if local.as_ref().map(Atom::as_str) != Some("local") {
+            else {
                 return Ok(None);
-            }
-            let child = name
-                .with_tuple_element(1, |field| field.as_atom().map_err(|_| ()))
-                .map_err(|_| ())?
-                .ok_or(())??;
-            Ok(match child.as_ref().map(Atom::as_str) {
-                Some("net_kernel") => Some(("net_kernel", "start_net_kernel")),
-                Some("auth") => Some(("auth", "start_auth")),
-                _ => None,
-            })
+            };
+            parsed
         })
         .ok()??;
         if !with_selected_resident_term(terms, self.process.x_regs[1], |module| {
@@ -20628,15 +20636,30 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let right = selected_operand_small(right, self.process, module, terms)?;
             if let (Some(left), Some(right)) = (left, right) {
                 let value = match operator {
-                    "+" => left.checked_add(right),
-                    "-" => left.checked_sub(right),
-                    "*" => left.checked_mul(right),
-                    "div" => left.checked_div(right),
-                    "rem" => left.checked_rem(right),
-                    "band" => Some(left & right),
-                    "bor" => Some(left | right),
-                    "bxor" => Some(left ^ right),
-                    _ => unreachable!("the exact canonical arithmetic callback qualified"),
+                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Add => {
+                            left.checked_add(right)
+                        }
+                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Subtract => {
+                            left.checked_sub(right)
+                        }
+                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Multiply => {
+                            left.checked_mul(right)
+                        }
+                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Divide => {
+                            left.checked_div(right)
+                        }
+                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Remainder => {
+                            left.checked_rem(right)
+                        }
+                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::BitAnd => {
+                            Some(left & right)
+                        }
+                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::BitOr => {
+                            Some(left | right)
+                        }
+                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::BitXor => {
+                            Some(left ^ right)
+                        }
                 };
                 if let Some(value) = value
                     && let Ok(word) = terms.small_word(value)

@@ -99,6 +99,11 @@ is refused rather than silently resolved as a different provider. Guard errors
 branch to the authored failure label; non-guard errors enter the resident
 exception transaction.
 
+Selected small arithmetic and argument-forwarding opcodes use immutable facts
+from their exact BIF row. `erlang:++/2` still checks the current operands and
+calls its dynamic reduction model. Multi-field tuple decoders borrow one
+scoped tuple view, keeping child reads under the same immutable term source.
+
 A call holder qualifies the original module, IP, target, argument extent,
 destination, failure label and tail mode. Arguments and pending results remain
 rooted across suspension. Dynamic apply captures the expanded callee arguments

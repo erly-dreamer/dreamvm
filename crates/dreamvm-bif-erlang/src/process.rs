@@ -2031,8 +2031,10 @@ fn bif_is_process_alive_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let target = match args.with_term_ref(0, |target| target.with_pid(Clone::clone)) {
-        Ok(Ok(Some(target))) => target,
+    let liveness = match args.with_term_ref(0, |target| {
+        target.with_pid(|target| process.process_liveness(target))
+    }) {
+        Ok(Ok(Some(liveness))) => liveness,
         Ok(Ok(None)) => {
             return call
                 .raise(ExceptionSpec::Badarg)
@@ -2045,7 +2047,7 @@ fn bif_is_process_alive_selected<'call>(
         }
     };
 
-    match process.process_liveness(&target) {
+    match liveness {
         ProcessBifLiveness::Alive => call.return_bool(args, true).unwrap_or_else(|_| {
             call.raise(ExceptionSpec::SystemLimit)
                 .expect("a rejected boolean build leaves the terminal available")
@@ -3271,16 +3273,22 @@ fn selected_process_info_key_is_valid(key: TermRef<'_>) -> Result<bool, ()> {
     if let Some(atom) = key.as_atom().map_err(|_| ())? {
         return Ok(selected_process_info_atom_request(&atom).is_some());
     }
-    if key.tuple_arity().map_err(|_| ())? != Some(2) {
+    let Some(valid) = key
+        .with_tuple(|tuple| {
+            if tuple.arity() != 2 {
+                return Ok(false);
+            }
+            let tag = tuple
+                .with_element(0, |tag| tag.as_atom())
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            Ok(tag.is_some_and(|tag| tag.as_str() == "dictionary"))
+        })
+        .map_err(|_| ())?
+    else {
         return Ok(false);
-    }
-    key.with_tuple_element(0, |tag| {
-        tag.as_atom()
-            .map(|tag| tag.is_some_and(|tag| tag.as_str() == "dictionary"))
-            .map_err(|_| ())
-    })
-    .map_err(|_| ())?
-    .ok_or(())?
+    };
+    valid
 }
 
 // OTP pi_args[] decides whether even a missing target enters send_signal.
@@ -3320,20 +3328,28 @@ fn selected_process_info_request(
                 })
                 .ok_or(());
         }
-        if key.tuple_arity().map_err(|_| ())? == Some(2) {
-            let dictionary = key
-                .with_tuple_element(0, |tag| tag.as_atom())
-                .map_err(|_| ())?
-                .ok_or(())?
-                .map_err(|_| ())?
-                .is_some_and(|tag| tag.as_str() == "dictionary");
-            return dictionary
-                .then_some(SelectedIntrospectRequest::DictionaryKey {
+        let dictionary = key
+            .with_tuple(|tuple| {
+                if tuple.arity() != 2 {
+                    return Ok(false);
+                }
+                let tag = tuple
+                    .with_element(0, |tag| tag.as_atom())
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                Ok(tag.is_some_and(|tag| tag.as_str() == "dictionary"))
+            })
+            .map_err(|_| ())?
+            .transpose()?;
+        if dictionary == Some(true) {
+            return Ok((
+                SelectedIntrospectRequest::DictionaryKey {
                     request_argument: 1,
                     tuple_element: 1,
-                })
-                .map(|request| (request, 1, true))
-                .ok_or(());
+                },
+                1,
+                true,
+            ));
         }
 
         let mut force_signal = false;
@@ -3406,6 +3422,25 @@ fn selected_process_info_request(
     .map_err(|_| ())?
 }
 
+fn selected_process_info_target(
+    args: BifArgs<'_>,
+    process: &ProcessBifContext<'_>,
+) -> Result<dreamvm_process::SelectedProcessInfoTarget, ExceptionSpec> {
+    match args.with_term_ref(0, |target| {
+        target.with_pid(|target| {
+            if process.current_pid() == Some(target) {
+                dreamvm_process::SelectedProcessInfoTarget::Current
+            } else {
+                dreamvm_process::SelectedProcessInfoTarget::Pid(target.clone())
+            }
+        })
+    }) {
+        Ok(Ok(Some(target))) => Ok(target),
+        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
 /// `erlang:process_info/2` reads one process-information item or an ordered list.
 ///
 /// A single key returns `{Key, Value}`, except an absent registered name returns
@@ -3431,17 +3466,12 @@ fn bif_process_info_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let target = match args.with_term_ref(0, |target| target.with_pid(Clone::clone)) {
-        Ok(Ok(Some(target))) => target,
-        Ok(Ok(None)) => {
+    let target = match selected_process_info_target(args, process) {
+        Ok(target) => target,
+        Err(error) => {
             return call
-                .raise(ExceptionSpec::Badarg)
-                .expect("a non-pid leaves the exception terminal available");
-        }
-        Ok(Err(_)) | Err(_) => {
-            return call
-                .raise(ExceptionSpec::RustPanic)
-                .expect("a rejected PID projection leaves the terminal available");
+                .raise(error)
+                .expect("a rejected process-info PID leaves the terminal available");
         }
     };
     let (request, items, force_signal) = match selected_process_info_request(args) {
@@ -3452,18 +3482,21 @@ fn bif_process_info_selected<'call>(
                 .expect("a rejected process-info key leaves the exception terminal available");
         }
     };
-    if !process.is_local_node(&target.node_atom()) && !process.is_local_pid(&target) {
-        return call
-            .raise(ExceptionSpec::Badarg)
-            .expect("a remote process-info target leaves the exception terminal available");
-    }
-    if !process.is_local_pid(&target) {
-        return call
-            .return_atom(args, Atom::known("undefined"))
-            .unwrap_or_else(|_| {
-                call.raise(ExceptionSpec::SystemLimit)
-                    .expect("a rejected undefined build leaves the exception terminal available")
-            });
+    if let Some(target_pid) = target.pid() {
+        if !process.is_local_node(&target_pid.node_atom()) && !process.is_local_pid(target_pid) {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a remote process-info target leaves the exception terminal available");
+        }
+        if !process.is_local_pid(target_pid) {
+            return call
+                .return_atom(args, Atom::known("undefined"))
+                .unwrap_or_else(|_| {
+                    call.raise(ExceptionSpec::SystemLimit).expect(
+                        "a rejected undefined build leaves the exception terminal available",
+                    )
+                });
+        }
     }
     let outcome = call
         .return_atom(args, Atom::known("ok"))
@@ -3514,31 +3547,29 @@ fn bif_process_info_1_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let target = match args.with_term_ref(0, |target| target.with_pid(Clone::clone)) {
-        Ok(Ok(Some(target))) => target,
-        Ok(Ok(None)) => {
+    let target = match selected_process_info_target(args, process) {
+        Ok(target) => target,
+        Err(error) => {
             return call
-                .raise(ExceptionSpec::Badarg)
-                .expect("a non-pid leaves the exception terminal available");
-        }
-        Ok(Err(_)) | Err(_) => {
-            return call
-                .raise(ExceptionSpec::RustPanic)
-                .expect("a rejected PID projection leaves the terminal available");
+                .raise(error)
+                .expect("a rejected process-info PID leaves the terminal available");
         }
     };
-    if !process.is_local_node(&target.node_atom()) && !process.is_local_pid(&target) {
-        return call
-            .raise(ExceptionSpec::Badarg)
-            .expect("a remote process-info target leaves the exception terminal available");
-    }
-    if !process.is_local_pid(&target) {
-        return call
-            .return_atom(args, Atom::known("undefined"))
-            .unwrap_or_else(|_| {
-                call.raise(ExceptionSpec::SystemLimit)
-                    .expect("a rejected undefined build leaves the exception terminal available")
-            });
+    if let Some(target_pid) = target.pid() {
+        if !process.is_local_node(&target_pid.node_atom()) && !process.is_local_pid(target_pid) {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a remote process-info target leaves the exception terminal available");
+        }
+        if !process.is_local_pid(target_pid) {
+            return call
+                .return_atom(args, Atom::known("undefined"))
+                .unwrap_or_else(|_| {
+                    call.raise(ExceptionSpec::SystemLimit).expect(
+                        "a rejected undefined build leaves the exception terminal available",
+                    )
+                });
+        }
     }
     let outcome = call
         .return_atom(args, Atom::known("ok"))
@@ -6538,9 +6569,8 @@ pub fn selected_process_bif_link_anchor() -> usize {
 struct ProcessBifSlot {
     rustler_call: Option<dreamvm_process::process_bif::SelectedRustlerCall>,
     cost_model: SelectedBifCostModel,
-    /// Whether the call instruction owns this row's fixed-one entry baseline,
-    /// decided once at registration (see `BifTable::external_call_body_cost`).
-    owns_call_entry: bool,
+    /// Immutable call classification derived from this resolved row.
+    call_facts: crate::dispatch::BifCallFacts,
     body: ProcessBifBody,
 }
 
@@ -6672,7 +6702,7 @@ impl ProcessBifTable {
             table.slots.push(ProcessBifSlot {
                 rustler_call: reg.rustler_call,
                 cost_model: resolved.model,
-                owns_call_entry: crate::dispatch::owns_call_entry_baseline_for(
+                call_facts: crate::dispatch::BifCallFacts::new(
                     reg.module,
                     reg.function,
                     reg.arity,
@@ -6696,13 +6726,7 @@ impl ProcessBifTable {
     #[doc(hidden)]
     #[must_use]
     pub fn saved_call_dispatch(&self, idx: ProcessBifIndex) -> Option<crate::SavedCallDispatch> {
-        let entry = self.entry_view(idx.slot())?;
-        Some(crate::dispatch::original_saved_call_dispatch(
-            entry.module,
-            entry.function,
-            entry.arity,
-            entry.native_impl,
-        ))
+        Some(self.slots.get(idx.slot())?.call_facts.saved_call_dispatch)
     }
 
     /// Borrow the source-free Rustler callback metadata for one canonical slot.
@@ -6766,7 +6790,7 @@ impl ProcessBifTable {
         if self
             .slots
             .get(idx.slot())
-            .is_some_and(|slot| slot.owns_call_entry)
+            .is_some_and(|slot| slot.call_facts.owns_call_entry)
         {
             declared.saturating_sub(1)
         } else {

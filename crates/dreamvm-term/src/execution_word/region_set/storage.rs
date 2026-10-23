@@ -5701,6 +5701,19 @@ pub struct RegionSetTermRef<'owner> {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+/// Borrowed projection of one exact tuple within a single term read.
+///
+/// The tuple's checked storage coordinate is retained only for this callback.
+/// Each child remains under the same immutable source and is lent through its
+/// own `RegionSetTermRef`.
+pub struct RegionSetTupleRef<'loan> {
+    owner: &'loan RegionSetOwner,
+    source: Option<&'loan LiveB5Source<'loan>>,
+    coordinate: Option<(DirectSpace, usize)>,
+    arity: usize,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
 /// Refusal of an exact lexical map-field lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegionSetMapLookupRejection {

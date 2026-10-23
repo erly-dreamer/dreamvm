@@ -394,7 +394,8 @@ access prepares `ok` and optional info output before wheel mutation/publication.
 Nonself `is_process_alive/1` uses a two-way ordered signal protocol. Only the
 caller-side reply fold resolves its trap. Target exit/fatal retirement supplies
 the preadmitted false reply; a direct table read cannot answer the barrier.
-Self liveness observes the actual current process.
+Self liveness observes the actual current process before creating the ordered
+effect, without copying the borrowed PID into a request that will not be sent.
 
 Introspection requests form exact arrival cutoffs. The target settles through
 the request and leaves its later suffix untouched until reply publication,
@@ -405,6 +406,10 @@ foreign queries use ordered `{Ref, Value}` replies. Exit supplies `undefined`
 (or false for old-code scans). Result refusal reuses the same source rather
 than reimporting or collecting. Suspended debugger refusal retires only its
 query, not suspension or target lifecycle.
+
+The selected process-info effect represents exact self-targeting with a
+`Current` marker. Settlement can choose the running snapshot without carrying
+or comparing a cloned PID; distinct targets retain their canonical identity.
 
 Remote save-calls requests retain original flag/value graphs through service
 or retirement independently of requester exit. Target death defaults to

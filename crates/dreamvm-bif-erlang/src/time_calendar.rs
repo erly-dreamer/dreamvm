@@ -645,25 +645,29 @@ type SelectedDateTimeFields = (i64, u32, u32, u32, u32, u32);
 pub(crate) fn selected_datetime_fields(
     datetime: TermRef<'_>,
 ) -> Result<Option<SelectedDateTimeFields>, RegionSetTermProjectionRejection> {
-    if datetime.tuple_arity()? != Some(2) {
-        return Ok(None);
-    }
-    let Some(date) = datetime.with_tuple_element(0, |date| {
-        selected_calendar_triplet(date, [i64::MIN, 1, 1], [i64::MAX, 12, 31])
-    })?
-    else {
+    let Some(fields) = datetime.with_tuple(|tuple| {
+        if tuple.arity() != 2 {
+            return Ok(None);
+        }
+        let Some((year, month, day)) = tuple
+            .with_element(0, |date| {
+                selected_calendar_triplet(date, [i64::MIN, 1, 1], [i64::MAX, 12, 31])
+            })??
+        else {
+            return Ok(None);
+        };
+        let Some((hour, minute, second)) = tuple
+            .with_element(1, |time| {
+                selected_calendar_triplet(time, [0, 0, 0], [23, 59, 59])
+            })??
+        else {
+            return Ok(None);
+        };
+        Ok(Some((year, month, day, hour, minute, second)))
+    })? else {
         return Ok(None);
     };
-    let Some((year, month, day)) = date? else {
-        return Ok(None);
-    };
-    let Some(time) = datetime.with_tuple_element(1, |time| {
-        selected_calendar_triplet(time, [0, 0, 0], [23, 59, 59])
-    })?
-    else {
-        return Ok(None);
-    };
-    let Some((hour, minute, second)) = time? else {
+    let Some((year, month, day, hour, minute, second)) = fields? else {
         return Ok(None);
     };
     if day < 1 || day > i64::from(last_day_of_month(year, month as u32)) {
@@ -684,20 +688,25 @@ fn selected_calendar_triplet(
     min: [i64; 3],
     max: [i64; 3],
 ) -> Result<Option<(i64, i64, i64)>, RegionSetTermProjectionRejection> {
-    if tuple.tuple_arity()? != Some(3) {
-        return Ok(None);
-    }
-    let mut fields = [0; 3];
-    for index in 0..3 {
-        let Some(Some(value)) = tuple.with_tuple_element(index, |field| field.as_small())? else {
-            return Ok(None);
-        };
-        if value < min[index] || value > max[index] {
+    let Some(fields) = tuple.with_tuple(|tuple| {
+        if tuple.arity() != 3 {
             return Ok(None);
         }
-        fields[index] = value;
-    }
-    Ok(Some((fields[0], fields[1], fields[2])))
+        let mut fields = [0; 3];
+        for index in 0..3 {
+            let Some(value) = tuple.with_element(index, |field| field.as_small())?? else {
+                return Ok(None);
+            };
+            if value < min[index] || value > max[index] {
+                return Ok(None);
+            }
+            fields[index] = value;
+        }
+        Ok(Some((fields[0], fields[1], fields[2])))
+    })? else {
+        return Ok(None);
+    };
+    fields
 }
 
 fn posix_to_utc_fields(secs: i64) -> [i64; 6] {
