@@ -4,6 +4,34 @@
 
 use super::*;
 
+/// Keep the complete physical direct extent available in OLD once that
+/// buffer has been allocated. Semantic heap charge excludes literal and
+/// Fragment words, so it cannot serve as this storage bound.
+pub(super) fn physical_old_capacity(
+    current: usize,
+    old_len: usize,
+    young_len: usize,
+) -> Result<usize, B5RelocationRejection> {
+    let required = old_len
+        .checked_add(young_len)
+        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+    if current != 0 && required <= current {
+        return Ok(current);
+    }
+    if current == 0 && required == 0 {
+        return Ok(0);
+    }
+    Ok(required.max(current.saturating_mul(2)))
+}
+
+pub(super) fn direct_tail_fits(descriptor: CanonicalDescriptor, young_end: usize) -> bool {
+    descriptor.old_capacity == 0
+        || descriptor
+            .old_len
+            .checked_add(young_end)
+            .is_some_and(|physical_len| physical_len <= descriptor.old_capacity)
+}
+
 impl RegionSetOwner {
     #[cfg(test)]
     pub(super) fn build(
@@ -414,13 +442,18 @@ impl RegionSetOwner {
             return Err(B5RelocationRejection::NoCapacityGrowth);
         }
 
+        let old_capacity = physical_old_capacity(
+            growth.old_capacity,
+            source.descriptor.old_len,
+            source.descriptor.young_len,
+        )?;
         let replacement_descriptor = CanonicalDescriptor {
             young_len: source.descriptor.young_len,
             young_fragment_words: source.descriptor.young_fragment_words,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity: growth.young_capacity,
             old_len: source.descriptor.old_len,
-            old_capacity: growth.old_capacity,
+            old_capacity,
             cold_len: source.descriptor.cold_len,
             cold_capacity: growth.cold_capacity,
         };
@@ -1592,7 +1625,7 @@ impl B5CollectionPlan {
             ),
             B5CollectionMode::Minor => (
                 source.descriptor.young_capacity.max(young_capacity_floor),
-                source.descriptor.old_capacity.max(old_len),
+                physical_old_capacity(source.descriptor.old_capacity, old_len, young_len)?,
             ),
             B5CollectionMode::Full => (
                 source

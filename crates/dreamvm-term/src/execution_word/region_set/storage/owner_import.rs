@@ -1321,6 +1321,7 @@ impl RegionSetOwner {
                 faults.check(OwnedTermImportBatchFaultPoint::AfterSourcePlan(index + 1))?;
             }
             if next_direct > source.descriptor.young_capacity
+                || !collection::direct_tail_fits(source.descriptor, next_direct)
                 || next_descriptor > source.descriptor.cold_capacity
             {
                 return Ok(None);
@@ -1796,6 +1797,7 @@ impl RegionSetOwner {
                 faults.check(OwnedTermImportBatchFaultPoint::AfterSourcePlan(index + 1))?;
             }
             if next_direct > source.descriptor.young_capacity
+                || !collection::direct_tail_fits(source.descriptor, next_direct)
                 || next_descriptor > source.descriptor.cold_capacity
             {
                 return Ok(None);
@@ -2854,7 +2856,10 @@ impl RegionSetOwner {
             let young_end = tuple_start
                 .checked_add(plan.direct_words)
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            if young_end > descriptor.young_capacity || next_descriptor > descriptor.cold_capacity {
+            if young_end > descriptor.young_capacity
+                || !collection::direct_tail_fits(descriptor, young_end)
+                || next_descriptor > descriptor.cold_capacity
+            {
                 return Ok(None);
             }
             let record_count = next_descriptor - descriptor.cold_len;
@@ -3344,7 +3349,9 @@ impl RegionSetOwner {
             .young_len
             .checked_add(plan.direct_words)
             .ok_or(FragmentHeapCopyRejection::Capacity)?;
-        if young_end > descriptor.young_capacity {
+        if young_end > descriptor.young_capacity
+            || !collection::direct_tail_fits(descriptor, young_end)
+        {
             return Ok(None);
         }
         if plan.cold_descriptors != 0

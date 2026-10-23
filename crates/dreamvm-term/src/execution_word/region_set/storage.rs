@@ -8745,6 +8745,14 @@ fn validate_canonical_descriptor(
     if descriptor.old_len > descriptor.old_capacity {
         return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
     }
+    if descriptor.old_capacity != 0
+        && descriptor
+            .old_len
+            .checked_add(descriptor.young_len)
+            .is_none_or(|physical_len| physical_len > descriptor.old_capacity)
+    {
+        return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
+    }
     if descriptor.cold_len > descriptor.cold_capacity
         || descriptor.cold_capacity > MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize
     {
@@ -11398,7 +11406,9 @@ impl RegionSetOwner {
         };
         let words = cons_offset + 2;
         let next_len = descriptor.young_len.checked_add(words)?;
-        if next_len > descriptor.young_capacity {
+        if next_len > descriptor.young_capacity
+            || !collection::direct_tail_fits(descriptor, next_len)
+        {
             return None;
         }
         for offset in 0..words {
@@ -11721,6 +11731,17 @@ impl RegionSetOwner {
                 && core.marker.epoch() == publication.epoch()
         );
         assert_eq!(core.descriptor, descriptor);
+        if !collection::direct_tail_fits(descriptor, young_end) {
+            return Err((
+                B5BuildRejection::DirectLengthExceedsCapacity {
+                    space: DirectSpace::Old,
+                    len: descriptor.old_len.saturating_add(young_end),
+                    capacity: descriptor.old_capacity,
+                }
+                .into(),
+                false,
+            ));
+        }
         core.validate_geometry()
             .expect("a prepared tail retains its admitted buffers");
         assert!(young_end <= descriptor.young_capacity && cold_end <= descriptor.cold_capacity);

@@ -11,6 +11,7 @@ use super::*;
 
 /// One published payload authority. Only measured outlier payloads use boxes.
 pub(super) enum ColdRecord {
+    Vacant,
     BigInt(ResidentBigIntDescriptor),
     Float(ResidentFloatDescriptor),
     Ref(ResidentRefDescriptor),
@@ -57,6 +58,7 @@ impl ColdRecord {
 
     pub(super) fn kind(&self) -> DescriptorRecordKind {
         match self {
+            Self::Vacant => DescriptorRecordKind::Vacant,
             Self::BigInt(_) => DescriptorRecordKind::ResidentBigInt,
             Self::Float(_) => DescriptorRecordKind::ResidentFloat,
             Self::Ref(_) => DescriptorRecordKind::ResidentRef,
@@ -80,6 +82,7 @@ impl ColdRecord {
 
     pub(super) fn boxed_requested_bytes(&self) -> usize {
         match self {
+            Self::Vacant => 0,
             Self::MagicRef(_) => size_of::<ContainedMagicRefDescriptor>(),
             Self::Fun(_) => size_of::<ResidentFunDescriptor>(),
             _ => 0,
@@ -88,6 +91,7 @@ impl ColdRecord {
 
     pub(super) fn ordinary_heap_words(&self) -> Result<usize, B5RelocationRejection> {
         Ok(match self {
+            Self::Vacant => 0,
             Self::BigInt(record) => normalized_bigint_heap_words(record.limbs.len())
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
             Self::Float(_) => FLOAT_HEAP_WORDS,
@@ -220,6 +224,17 @@ impl ColdRecord {
         }
     }
 
+    pub(super) fn hamt_mut(&mut self) -> &mut HamtDescriptor {
+        match self {
+            Self::Hamt(record) => record,
+            _ => panic!("a qualified record retains its HAMT kind"),
+        }
+    }
+
+    pub(super) const fn is_vacant(&self) -> bool {
+        matches!(self, Self::Vacant)
+    }
+
     pub(super) fn fun_mut(&mut self) -> &mut ResidentFunDescriptor {
         match self {
             Self::Fun(record) => record,
@@ -268,6 +283,17 @@ pub(super) struct ColdSlot {
     pub(super) age: HeapObjectAge,
     pub(super) placement: HeapObjectPlacement,
     pub(super) record: ColdRecord,
+}
+
+impl ColdSlot {
+    pub(super) const fn vacant(generation: DescriptorSlotGeneration) -> Self {
+        Self {
+            generation,
+            age: HeapObjectAge::Old,
+            placement: HeapObjectPlacement::Heap,
+            record: ColdRecord::Vacant,
+        }
+    }
 }
 
 /// All entries, including the vacant suffix, are initialized safe values.
@@ -352,6 +378,9 @@ pub(super) struct RegionSetCore {
     pub(super) young: DirectBuffer,
     pub(super) old: DirectBuffer,
     pub(super) cold: ControlVec<ColdSlot, OriginAllocator>,
+    pub(super) cold_occupied: usize,
+    pub(super) young_cold_slots: ControlVec<u32, OriginAllocator>,
+    pub(super) free_cold_slots: ControlVec<u32, OriginAllocator>,
     // Exact requested extents of payload boxes currently held by cold records.
     // Publication and withdrawal maintain this scalar for frequent observations.
     boxed_record_bytes: usize,
@@ -380,6 +409,14 @@ impl RegionSetCore {
         let mut cold = ControlVec::new_in(allocator.clone());
         cold.try_reserve_exact(descriptor.cold_capacity)
             .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        let mut young_cold_slots = ControlVec::new_in(allocator.clone());
+        young_cold_slots
+            .try_reserve_exact(descriptor.cold_capacity)
+            .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        let mut free_cold_slots = ControlVec::new_in(allocator.clone());
+        free_cold_slots
+            .try_reserve_exact(descriptor.cold_capacity)
+            .map_err(|_| B5BuildRejection::AllocationFailure)?;
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.allocations += 1);
         ControlBox::try_new_in(
@@ -389,6 +426,9 @@ impl RegionSetCore {
                 young,
                 old,
                 cold,
+                cold_occupied: 0,
+                young_cold_slots,
+                free_cold_slots,
                 boxed_record_bytes: 0,
                 heap_word_stock: RegionSetHeapWordObservation::default(),
                 literal_origins: Vec::new(),
@@ -412,6 +452,9 @@ impl RegionSetCore {
         }
         if self.cold.len() != self.descriptor.cold_len
             || self.cold.capacity() < self.descriptor.cold_capacity
+            || self.cold_occupied > self.cold.len()
+            || self.young_cold_slots.len() > self.cold_occupied
+            || self.free_cold_slots.len() > self.cold.len()
         {
             return Err(B5ProjectionRejection::AllocationExtentMismatch);
         }
@@ -445,20 +488,124 @@ impl RegionSetCore {
 
     pub(super) fn append_record(&mut self, slot: ColdSlot) {
         assert!(self.cold.len() < self.descriptor.cold_capacity);
+        assert!(!slot.record.is_vacant());
+        let index = self.cold.len();
         let boxed_record_bytes = self
             .boxed_record_bytes
             .checked_add(slot.record.boxed_requested_bytes())
             .expect("prepared cold capacity bounds every owned box extent");
         self.cold.push(slot);
+        self.cold_occupied += 1;
+        if self.cold[index].age != HeapObjectAge::Old {
+            self.young_cold_slots
+                .push(u32::try_from(index).expect("cold indices fit their wire slot"));
+        }
         self.boxed_record_bytes = boxed_record_bytes;
+    }
+
+    pub(super) fn append_vacant(&mut self, generation: DescriptorSlotGeneration) {
+        assert!(self.cold.len() < self.descriptor.cold_capacity);
+        let index = self.cold.len();
+        self.cold.push(ColdSlot::vacant(generation));
+        self.free_cold_slots
+            .push(u32::try_from(index).expect("cold indices fit their wire slot"));
+    }
+
+    pub(super) fn set_slot_metadata(
+        &mut self,
+        index: usize,
+        generation: DescriptorSlotGeneration,
+        age: HeapObjectAge,
+        placement: HeapObjectPlacement,
+    ) {
+        let was_young = {
+            let slot = self
+                .cold
+                .get(index)
+                .expect("prepared slot metadata retains its directory ordinal");
+            assert!(!slot.record.is_vacant());
+            slot.age != HeapObjectAge::Old
+        };
+        let is_young = age != HeapObjectAge::Old;
+        if was_young != is_young {
+            let index_u32 = u32::try_from(index).expect("cold indices fit their wire slot");
+            if is_young {
+                self.young_cold_slots.push(index_u32);
+            } else if let Some(position) = self
+                .young_cold_slots
+                .iter()
+                .position(|candidate| *candidate == index_u32)
+            {
+                self.young_cold_slots.swap_remove(position);
+            } else {
+                panic!("young cold slot is present in its index");
+            }
+        }
+        let slot = &mut self.cold[index];
+        slot.generation = generation;
+        slot.age = age;
+        slot.placement = placement;
+    }
+
+    pub(super) fn vacate_slot(
+        &mut self,
+        index: usize,
+        generation: DescriptorSlotGeneration,
+    ) -> ColdRecord {
+        let (was_young, boxed_record_bytes) = {
+            let slot = self
+                .cold
+                .get(index)
+                .expect("a prepared dead slot retains its directory ordinal");
+            assert!(!slot.record.is_vacant());
+            (slot.age != HeapObjectAge::Old, slot.record.boxed_requested_bytes())
+        };
+        let record = std::mem::replace(&mut self.cold[index].record, ColdRecord::Vacant);
+        if was_young {
+            let index_u32 = u32::try_from(index).expect("cold indices fit their wire slot");
+            let position = self
+                .young_cold_slots
+                .iter()
+                .position(|candidate| *candidate == index_u32)
+                .expect("young cold slot is present in its index");
+            self.young_cold_slots.swap_remove(position);
+        }
+        self.cold[index].generation = generation;
+        self.cold[index].age = HeapObjectAge::Old;
+        self.cold[index].placement = HeapObjectPlacement::Heap;
+        self.free_cold_slots
+            .push(u32::try_from(index).expect("cold indices fit their wire slot"));
+        self.cold_occupied = self
+            .cold_occupied
+            .checked_sub(1)
+            .expect("the withdrawn cold slot is occupied");
+        self.boxed_record_bytes = self
+            .boxed_record_bytes
+            .checked_sub(boxed_record_bytes)
+            .expect("the withdrawn descriptor contributes its exact box extent");
+        record
     }
 
     pub(super) fn pop_record(&mut self) -> Option<ColdRecord> {
         let slot = self.cold.pop()?;
+        assert!(!slot.record.is_vacant());
         self.boxed_record_bytes = self
             .boxed_record_bytes
             .checked_sub(slot.record.boxed_requested_bytes())
             .expect("the withdrawn descriptor contributes its exact box extent");
+        self.cold_occupied = self
+            .cold_occupied
+            .checked_sub(1)
+            .expect("the withdrawn cold slot is occupied");
+        if slot.age != HeapObjectAge::Old {
+            let index_u32 = u32::try_from(self.cold.len()).expect("cold indices fit their wire slot");
+            let position = self
+                .young_cold_slots
+                .iter()
+                .position(|candidate| *candidate == index_u32)
+                .expect("the appended cold slot is present in its young index");
+            self.young_cold_slots.swap_remove(position);
+        }
         Some(slot.record)
     }
 
@@ -469,6 +616,8 @@ impl RegionSetCore {
             + self.young.requested_bytes()
             + self.old.requested_bytes()
             + self.cold.capacity() * size_of::<ColdSlot>()
+            + self.young_cold_slots.capacity() * size_of::<u32>()
+            + self.free_cold_slots.capacity() * size_of::<u32>()
             + self.literal_origins.capacity() * size_of::<ResidentLiteralOrigin>()
             + self.boxed_record_bytes
     }
@@ -483,6 +632,9 @@ impl RegionSetCore {
         // Published resource drops report through this outer containment,
         // rather than the preparation-only resource wrapper.
         for (index, slot) in self.cold.drain(..).enumerate() {
+            if slot.record.is_vacant() {
+                continue;
+            }
             self.boxed_record_bytes = self
                 .boxed_record_bytes
                 .checked_sub(slot.record.boxed_requested_bytes())
@@ -496,6 +648,9 @@ impl RegionSetCore {
             }
         }
         debug_assert_eq!(self.boxed_record_bytes, 0);
+        self.cold_occupied = 0;
+        self.young_cold_slots.clear();
+        self.free_cold_slots.clear();
         first_incident
     }
 }

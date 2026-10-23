@@ -2702,7 +2702,9 @@ impl RegionSetOwner {
             .young_len
             .checked_add(words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if end > source.descriptor.young_capacity {
+        if end > source.descriptor.young_capacity
+            || !collection::direct_tail_fits(source.descriptor, end)
+        {
             return Ok(false);
         }
         for index in source.descriptor.young_len..end {

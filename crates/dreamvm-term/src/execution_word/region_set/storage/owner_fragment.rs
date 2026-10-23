@@ -1722,6 +1722,9 @@ impl RegionSetOwner {
         ),
         FragmentHeapCopyRejection,
     > {
+        if !collection::direct_tail_fits(source.descriptor, next_direct) {
+            return Err(FragmentHeapCopyRejection::Capacity);
+        }
         if !source
             .young_range_is_vacant(source.descriptor.young_len, next_direct)
             .map_err(map_fragment_relocation_rejection)?
@@ -2309,6 +2312,7 @@ impl RegionSetOwner {
         );
         let mut snapshot_build = if imported_append_allowed
             && next_direct <= source.descriptor.young_capacity
+            && collection::direct_tail_fits(source.descriptor, next_direct)
             && next_descriptor <= source.descriptor.cold_capacity
             && plans
                 .iter()
@@ -2345,6 +2349,7 @@ impl RegionSetOwner {
                 )
             })
             && next_direct <= source.descriptor.young_capacity
+            && collection::direct_tail_fits(source.descriptor, next_direct)
             && next_descriptor <= source.descriptor.cold_capacity
             && plans
                 .iter()
@@ -2484,6 +2489,7 @@ impl RegionSetOwner {
             output_plan,
             MultiFragmentOutputPlan::ExportSelectedRoots { .. }
         ) && next_direct <= source.descriptor.young_capacity
+            && collection::direct_tail_fits(source.descriptor, next_direct)
             && next_descriptor == source.descriptor.cold_len
             && plans.iter().all(Self::is_direct_fragment_graph)
         {
@@ -2519,6 +2525,7 @@ impl RegionSetOwner {
                 MultiFragmentOutputPlan::ExportSelectedRoots { .. }
             )
             && next_direct <= source.descriptor.young_capacity
+            && collection::direct_tail_fits(source.descriptor, next_direct)
             && next_descriptor <= source.descriptor.cold_capacity
             && plans.iter().all(Self::is_identity_fragment_graph)
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
@@ -2568,6 +2575,7 @@ impl RegionSetOwner {
         if imported_append_allowed
             && let MultiFragmentOutputPlan::GetMapElements(selected) = &*output_plan
             && next_direct <= source.descriptor.young_capacity
+            && collection::direct_tail_fits(source.descriptor, next_direct)
             && next_descriptor <= source.descriptor.cold_capacity
             && plans.iter().all(Self::is_identity_fragment_graph)
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
