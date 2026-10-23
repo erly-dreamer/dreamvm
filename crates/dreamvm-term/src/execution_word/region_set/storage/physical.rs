@@ -511,6 +511,12 @@ impl RegionSetCore {
             .push(u32::try_from(index).expect("cold indices fit their wire slot"));
     }
 
+    pub(super) fn cold_is_vacant(&self, index: usize) -> bool {
+        self.cold
+            .get(index)
+            .is_some_and(|slot| slot.record.is_vacant())
+    }
+
     pub(super) fn set_slot_metadata(
         &mut self,
         index: usize,

@@ -1801,6 +1801,7 @@ impl ResidentDescriptorInput {
     reason = "the resident prefix distinguishes process records from immutable owner descriptors"
 )]
 enum DescriptorRecordKind {
+    Vacant = 0x80,
     ResidentBigInt = 0x81,
     ResidentFloat = 0x82,
     ResidentRef = 0x83,
@@ -1818,7 +1819,8 @@ enum DescriptorRecordKind {
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
+        Self::Vacant,
         Self::ResidentBigInt,
         Self::ResidentFloat,
         Self::ResidentRef,
@@ -1837,6 +1839,7 @@ impl DescriptorRecordKind {
 
     const fn layout(self) -> Layout {
         match self {
+            Self::Vacant => Layout::new::<()>(),
             Self::ResidentBigInt => Layout::new::<ResidentBigIntDescriptor>(),
             Self::ResidentFloat => Layout::new::<ResidentFloatDescriptor>(),
             Self::ResidentRef => Layout::new::<ResidentRefDescriptor>(),
@@ -2133,6 +2136,7 @@ const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
     assert_send::<ColdDescriptorSlot>();
 
     match kind {
+        DescriptorRecordKind::Vacant => assert_send::<()>(),
         DescriptorRecordKind::ResidentBigInt => assert_send::<ResidentBigIntDescriptor>(),
         DescriptorRecordKind::ResidentFloat => assert_send::<ResidentFloatDescriptor>(),
         DescriptorRecordKind::ResidentRef => assert_send::<ResidentRefDescriptor>(),
@@ -6601,6 +6605,32 @@ struct PreparedB5Collection {
     roots: Box<[ExecutionWord]>,
     report: B5CollectionReport,
     retirement: B5RetirementPlan,
+    in_place_minor: Option<PreparedB5Minor>,
+}
+
+struct PreparedB5Minor {
+    descriptor: CanonicalDescriptor,
+    promoted_words: Vec<ObjectStorageWord>,
+    promoted_starts: Vec<DirectStartMetadata>,
+    old_start_updates: Vec<(usize, DirectStartMetadata)>,
+    old_word_patches: Vec<(usize, ObjectStorageWord)>,
+    cold_word_patches: Vec<PreparedB5MinorColdWordPatch>,
+    hamt_origin_patches: Vec<(usize, Arc<ResidentMapOriginOverlay>)>,
+    slot_updates: Vec<PreparedB5MinorSlotUpdate>,
+    dead_slots: Vec<(usize, DescriptorSlotGeneration)>,
+}
+
+struct PreparedB5MinorColdWordPatch {
+    slot: usize,
+    child: usize,
+    word: ExecutionWord,
+}
+
+struct PreparedB5MinorSlotUpdate {
+    slot: usize,
+    age: HeapObjectAge,
+    placement: HeapObjectPlacement,
+    binary_generation: Option<BinaryLeaseGeneration>,
 }
 
 struct PreparedFragmentHeapCopy {
@@ -6849,6 +6879,7 @@ struct B5CollectionPlan {
     cold: ColdCollectionPlan,
     mode: B5CollectionMode,
     literal_release: Option<LiteralReleaseSelection>,
+    preserve_old: bool,
 }
 
 struct LiteralReleaseSelection {
@@ -7831,10 +7862,11 @@ impl<'owner> LiveB5Source<'owner> {
         index: usize,
     ) -> Result<Option<ImplicitOldColdRoot>, B5RelocationRejection> {
         let (slot, plan, record) = self.record_pointer(index)?;
-        if slot.age != HeapObjectAge::Old {
+        if plan.kind == DescriptorRecordKind::Vacant || slot.age != HeapObjectAge::Old {
             return Ok(None);
         }
         let root = match plan.kind {
+            DescriptorRecordKind::Vacant => unreachable!("vacant slots are not roots"),
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the exact live slot and record kind select this
                 // initialized lease for the immutable source loan.
@@ -7941,6 +7973,10 @@ impl<'owner> LiveB5Source<'owner> {
             placement: record.placement,
         };
         Ok((slot, DescriptorRecordPlan { kind, index }, &record.record))
+    }
+
+    fn cold_is_vacant(&self, index: usize) -> bool {
+        self.core.cold_is_vacant(index)
     }
 
     fn young_range_is_vacant(
@@ -8071,6 +8107,9 @@ impl<'owner> LiveB5Source<'owner> {
         }
         let (slot, plan, record) = self.record_pointer(index)?;
         match plan.kind {
+            DescriptorRecordKind::Vacant => {
+                return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
+            }
             DescriptorRecordKind::ResidentBigInt => {
                 // SAFETY: the trusted slot kind and exact record plan select
                 // the concrete initialized payload.
@@ -8601,11 +8640,17 @@ impl<'owner> LiveB5Source<'owner> {
                             source_index,
                         },
                     )?;
-                let pointer = destination_direct_pointer(
-                    destination_base,
-                    direct.destination_space,
-                    destination_index,
-                )?;
+                let pointer = if collection.preserve_old
+                    && direct.destination_space == DirectSpace::Old
+                {
+                    destination_direct_pointer(self.core, DirectSpace::Old, destination_index)?
+                } else {
+                    destination_direct_pointer(
+                        destination_base,
+                        direct.destination_space,
+                        destination_index,
+                    )?
+                };
                 work.direct_references_rewritten = work
                     .direct_references_rewritten
                     .checked_add(1)
@@ -12332,7 +12377,15 @@ impl RegionSetOwner {
             write_resident_descriptor_record_at(draft.core_mut(), record_plan, record)?;
             #[cfg(test)]
             faults.check(BuildFaultPoint::AfterDescriptorRecord(index + 1))?;
-            draft.core_mut().cold[index].age = age;
+            let core = draft.core_mut();
+            let generation = core.cold[index].generation;
+            let placement = core.cold[index].placement;
+            core.set_slot_metadata(
+                index,
+                generation,
+                age,
+                placement,
+            );
             #[cfg(test)]
             faults.check(BuildFaultPoint::AfterDescriptorSlot(index + 1))?;
         }
@@ -13443,6 +13496,9 @@ impl RegionSetOwner {
             });
         }
         match observed_kind {
+            DescriptorRecordKind::Vacant => {
+                return Err(B5ProjectionRejection::SlotOutOfBounds);
+            }
             DescriptorRecordKind::ResidentBigInt => {
                 // SAFETY: the qualified slot kind, exact checked record start,
                 // alignment, and complete extent select this concrete type.
@@ -15262,6 +15318,28 @@ fn initialize_relocated_descriptors(
         let destination_generation = collection.map_or(source_slot.generation, |collection| {
             collection.cold.destination_generations[destination_index]
         });
+        if source_plan.kind == DescriptorRecordKind::Vacant {
+            if collection.is_some()
+                || draft
+                    .plan
+                    .records
+                    .get(destination_index)
+                    .is_none_or(|plan| {
+                        plan.kind != DescriptorRecordKind::Vacant
+                            || plan.index != destination_index
+                    })
+            {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            draft.core_mut().append_vacant(destination_generation);
+            faults.check(RelocationFaultPoint::AfterDescriptorRecord(
+                destination_index + 1,
+            ))?;
+            faults.check(RelocationFaultPoint::AfterDescriptorSlot(
+                destination_index + 1,
+            ))?;
+            continue;
+        }
         let destination_age = collection.map_or(source_slot.age, |collection| {
             collection.relocated_age(source_index, source_slot.age)
         });
@@ -15688,17 +15766,15 @@ fn initialize_relocated_descriptor_slot(
     destination_plan: DescriptorRecordPlan,
     faults: &RelocationFaultSelector,
 ) -> Result<(), B5RelocationRejection> {
-    let slot = draft
-        .core_mut()
+    let core = draft.core_mut();
+    let slot = core
         .cold
-        .get_mut(index)
+        .get(index)
         .ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
     if slot.record.kind() != destination_plan.kind || destination_plan.index != index {
         return Err(B5BuildRejection::MissingDescriptorInput.into());
     }
-    slot.generation = generation;
-    slot.age = age;
-    slot.placement = placement;
+    core.set_slot_metadata(index, generation, age, placement);
     faults.check(RelocationFaultPoint::AfterDescriptorSlot(index + 1))
 }
 
@@ -15708,13 +15784,12 @@ fn write_initialized_descriptor_slot_at(
     index: usize,
     metadata: ColdDescriptorSlot,
 ) {
-    let slot = core
-        .cold
-        .get_mut(index)
-        .expect("a prepared slot retains its installed typed payload");
-    slot.generation = metadata.generation;
-    slot.age = metadata.age;
-    slot.placement = metadata.placement;
+    core.set_slot_metadata(
+        index,
+        metadata.generation,
+        metadata.age,
+        metadata.placement,
+    );
 }
 
 fn initialize_fragment_descriptor(
@@ -18854,6 +18929,9 @@ fn detach_descriptor_plan(
         return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
     }
     match plan.kind {
+        DescriptorRecordKind::Vacant => {
+            Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
+        }
         DescriptorRecordKind::ResidentBigInt => {
             // SAFETY: the qualified slot and exact record kind select one
             // initialized BigInt descriptor for the lifetime of `source`.
@@ -21270,6 +21348,9 @@ fn extend_b5_reachability(
                 }
                 let (slot, plan, record) = source.record_pointer(index)?;
                 match plan.kind {
+                    DescriptorRecordKind::Vacant => {
+                        return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
+                    }
                     DescriptorRecordKind::ResidentBinaryLease => {
                         return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
                     }
@@ -21284,6 +21365,9 @@ fn extend_b5_reachability(
                 let one_based_slot = NonZeroU32::new(reference.owner_slot())
                     .expect("an external reference has a nonzero slot");
                 match plan.kind {
+                    DescriptorRecordKind::Vacant => {
+                        unreachable!("a vacant descriptor cannot be marked as a root")
+                    }
                     DescriptorRecordKind::ResidentBigInt => {
                         // SAFETY: checked record kind and extent select this
                         // complete initialized payload.
@@ -21660,6 +21744,7 @@ fn b5_trace_traversal_bound(
     for index in 0..source.descriptor.cold_len {
         let (_, plan, record) = source.record_pointer(index)?;
         let children = match plan.kind {
+            DescriptorRecordKind::Vacant => 0,
             DescriptorRecordKind::ResidentBigInt => {
                 // SAFETY: checked concrete-record premise.
                 record

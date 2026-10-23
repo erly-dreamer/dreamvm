@@ -1655,6 +1655,7 @@ fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
         roots,
         report,
         retirement,
+        in_place_minor: None,
     } = prepared;
     let retirement_incident = owner.commit_stopped_replacement(
         &mut candidate,
