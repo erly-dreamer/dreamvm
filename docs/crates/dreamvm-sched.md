@@ -185,6 +185,8 @@ receiver's direct copy: its canonical target maps reserve before copying, and
 its target half installs before the copied message publishes under that same
 stopped owner. A copy or admission miss retains the original monitor and
 message for their queued cohort; it cannot stage an unprefixed copied message.
+Aliases retain the queued cohort for a matching monitor at the shared alias
+copy boundary, including owning settlement after Dispatcher declines.
 An unrelated pending monitor does not disable copying to another target.
 Accepted publication is never replayed after peer restoration or sender
 settlement refuses.

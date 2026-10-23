@@ -455,9 +455,6 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
         return Outcome::Miss;
     };
-    if alias.is_some() && context.pending_local_monitor_for(target).is_some() {
-        return Outcome::Miss;
-    }
     let Some((target, action)) = route.prepare_owner_local_message_copy(context) else {
         return Outcome::Miss;
     };
@@ -891,6 +888,12 @@ pub(crate) fn commit_owner_local_alias_copy(
     target_pid: DreamPid,
     action: PreparedPendingResident,
 ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
+    if context.pending_local_monitor_for(&target_pid).is_some() {
+        // Both Dispatcher and owning settlement enter here. A copied AliasMsg
+        // cannot bypass its matching parked MONITOR; retain both original
+        // sources for the queued cohort rather than publishing it alone.
+        return Ok(route);
+    }
     let lease = context.state.term_domain_lease();
     let mut published = false;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

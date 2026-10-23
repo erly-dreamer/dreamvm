@@ -753,6 +753,8 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
         Unrelated,
         OlderArrival,
         CopyCapacity,
+        AliasMatching,
+        AliasUnrelated,
     }
     for case in [
         Case::Pid,
@@ -760,6 +762,8 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
         Case::Unrelated,
         Case::OlderArrival,
         Case::CopyCapacity,
+        Case::AliasMatching,
+        Case::AliasUnrelated,
     ] {
         let mut bifs = dreamvm_bif_erlang::BifTable::new();
         bifs.extend_process_bif_resolver();
@@ -796,10 +800,17 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                 OwnedTerm::portable_atom(erly_symbols::Atom::known("older_arrival"))
             ));
         }
+        let original_message = if matches!(case, Case::CopyCapacity) {
+            // Import the tuple through actual spawn admission. min_heap_size
+            // alone does not materialize vacant capacity for a later build.
+            erly_etf::Term::Tuple(vec![erly_etf::Term::Nil; 1024])
+        } else {
+            erly_etf::Term::Nil
+        };
         let entry = scheduler
             .prepare_selected_direct_entry(
                 scheduler.atom_table().intern("bang_wait").unwrap(),
-                &[erly_etf::Term::Pid(receiver.to_erly()), erly_etf::Term::Nil],
+                &[erly_etf::Term::Pid(receiver.to_erly()), original_message],
             )
             .unwrap();
         let sender = scheduler.spawn_activated_module(
@@ -809,6 +820,13 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                 min_heap_size: Some(4096),
                 ..SpawnOpts::default()
             },
+        );
+        let alias = scheduler.kernel.state.mint_ref();
+        assert!(
+            scheduler
+                .kernel
+                .state
+                .insert_alias(alias.clone(), receiver.clone())
         );
         let reference = scheduler.kernel.state.mint_ref();
         let name = scheduler
@@ -843,7 +861,7 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                 &limit,
                 None,
                 |scope| {
-                    let (_task, mut source, mut resident) = scope.into_parts();
+                    let (task, mut source, mut resident) = scope.into_parts();
                     let process = resident.process_mut();
                     process
                         .try_reserve_selected_process_monitor_origin()
@@ -858,7 +876,7 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                     } else {
                         process.commit_selected_process_monitor_origin(
                             reference.clone(),
-                            if matches!(case, Case::Unrelated) {
+                            if matches!(case, Case::Unrelated | Case::AliasUnrelated) {
                                 unrelated.clone()
                             } else {
                                 receiver.clone()
@@ -866,16 +884,12 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                         );
                     }
                     process.rare_mut().pending_local_monitor = Some(reference.clone());
-                    let message = if matches!(case, Case::CopyCapacity) {
-                        // The source fits its own vacant tail, while the receiver's
-                        // default incoming allowance cannot admit this tuple.
-                        source
-                            .try_put_tuple(&vec![source.nil(); 1024])
-                            .unwrap()
-                            .unwrap()
-                    } else {
-                        source.nil()
-                    };
+                    // This is the original fresh bang_wait entry's x[1],
+                    // admitted by spawn and still rooted by its interpreter.
+                    let message = task
+                        .interp
+                        .with_selected_spawn_argument_slots(2, |slots| slots[1])
+                        .unwrap();
                     let route = resident
                         .context
                         .state
@@ -885,16 +899,33 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                     let mut containment = resident
                         .prepare_running_process_bif_postpublication_containment()
                         .unwrap();
-                    let accepted = resident
-                        .try_running_same_owner_send_copy(
+                    let is_alias = matches!(case, Case::AliasMatching | Case::AliasUnrelated);
+                    let unrelated_monitor = matches!(case, Case::Unrelated | Case::AliasUnrelated);
+                    let accepted = if is_alias {
+                        // Exercise the owning LocalAlias fallback directly,
+                        // bypassing Dispatcher classification altogether.
+                        resident.try_running_same_owner_alias_copy(
+                            &mut containment,
+                            &mut source,
+                            route,
+                            &alias,
+                            false,
+                            message,
+                        )
+                    } else {
+                        resident.try_running_same_owner_send_copy(
                             &mut containment,
                             &mut source,
                             route,
                             false,
                             message,
                         )
-                        .is_err();
-                    let expected = !matches!(case, Case::OlderArrival | Case::CopyCapacity);
+                    }
+                    .is_err();
+                    let expected = !matches!(
+                        case,
+                        Case::OlderArrival | Case::CopyCapacity | Case::AliasMatching
+                    );
                     assert_eq!(accepted, expected, "{case:?}");
                     assert!(containment.terminal.holder_drop_panic.is_none());
                     source.with_term_ref(message, |_| ()).unwrap();
@@ -905,7 +936,7 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                             .unwrap()
                             .pending_local_monitor
                             .as_ref(),
-                        if expected && !matches!(case, Case::Unrelated) {
+                        if expected && !unrelated_monitor {
                             None
                         } else {
                             Some(&reference)
@@ -918,7 +949,7 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                         .with_stopped_peer_terms(&receiver, |process, _, _, _| {
                             assert_eq!(
                                 process.inbox.message_len(),
-                                usize::from(expected),
+                                usize::from(expected && !is_alias),
                                 "{case:?}"
                             );
                             let installed = process
@@ -926,13 +957,18 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                                 .and_then(|rare| rare.monitors_in.get(&reference));
                             assert_eq!(
                                 installed,
-                                (expected && !matches!(case, Case::Unrelated)).then_some(&sender),
+                                (expected && !unrelated_monitor).then_some(&sender),
                                 "a refused copy cannot publish its MONITOR: {case:?}"
                             );
                             let installed_name = process
                                 .rare_opt()
                                 .and_then(|rare| rare.name_monitors_in.get(&reference));
                             assert_eq!(installed_name, matches!(case, Case::Name).then_some(&name));
+                            assert_eq!(
+                                process.has_pending_signals(),
+                                matches!(case, Case::AliasUnrelated),
+                                "only an unrelated alias may publish its signal: {case:?}"
+                            );
                             assert_eq!(
                                 process.has_staged_arrival(),
                                 matches!(case, Case::OlderArrival),
