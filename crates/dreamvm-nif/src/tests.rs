@@ -453,6 +453,7 @@ fn selected_resource_codec_keeps_one_exact_allocation_and_typed_rejection() {
             }
         }
     };
+    drop(original);
     assert!(work > 0 && work <= 32);
     let (retry_source, retried) = drive::<Resource<Tracked>>(OwnedDecodeSession::new(rejected));
     assert!(retried.as_resource_ref().ptr_eq(&expected));
@@ -521,6 +522,62 @@ fn selected_resource_codec_keeps_one_exact_allocation_and_typed_rejection() {
     drop(owned);
     drop(fixture);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn nested_tuple_decode_charges_no_more_than_one_unit_per_slice() {
+    let (source, _fixture) = materialize_value(((1_i64, (2_i64, 3_i64)), 4_i64));
+    let mut session = OwnedDecodeSession::<((i64, (i64, i64)), i64)>::new(source);
+    let mut slices = 0;
+    let mut total_work = 0;
+    loop {
+        slices += 1;
+        assert!(slices <= 64, "nested tuple decode must stay bounded");
+        match session.resume(1) {
+            OwnedDecodeProgress::Pending {
+                session: next,
+                work_charged,
+            } => {
+                assert!(work_charged <= 1);
+                total_work += work_charged;
+                session = next;
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session: next,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                work_charged,
+            } => {
+                assert!(work_charged <= 1);
+                total_work += work_charged;
+                session = next
+                    .reserve_cursor_capacity(required)
+                    .unwrap_or_else(|failure| failure.session);
+            }
+            OwnedDecodeProgress::Ready {
+                value,
+                work_charged,
+                ..
+            } => {
+                assert!(work_charged <= 1);
+                total_work += work_charged;
+                assert_eq!(value, ((1, (2, 3)), 4));
+                break;
+            }
+            OwnedDecodeProgress::NeedCapacity { work_charged, .. } => {
+                assert!(work_charged <= 1);
+                panic!("nested tuple decoding needs no output storage")
+            }
+            OwnedDecodeProgress::Failed {
+                rejection,
+                work_charged,
+                ..
+            } => {
+                assert!(work_charged <= 1);
+                panic!("nested tuple decode failed: {rejection:?}")
+            }
+        }
+    }
+    assert!(total_work > 0 && total_work <= 64);
 }
 
 fn local_fun_callback_document(

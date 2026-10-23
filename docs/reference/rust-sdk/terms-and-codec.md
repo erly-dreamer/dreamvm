@@ -61,7 +61,8 @@ struct Point {
 This encodes as `{point, X, Y}`. `#[term(tuple)]` selects the same shape and
 uses the snake-case Rust type name as its tag. `tag = "..."` implies the tuple
 shape, so writing both attributes is optional. Tuple structs are tagged tuples
-by default. Tagged tuple decoding requires the exact tag and arity.
+by default. Tagged tuple decoding requires the exact tag and arity, which are
+checked before decoding the fields.
 
 Enums use familiar Erlang message shapes:
 

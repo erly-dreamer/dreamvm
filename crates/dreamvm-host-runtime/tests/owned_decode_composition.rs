@@ -51,6 +51,37 @@ impl Decode for OutputRefusal {
     }
 }
 
+struct RefusingTaggedField(i64);
+
+impl Encode for RefusingTaggedField {
+    fn encode<'build>(
+        &self,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.0.encode(context)
+    }
+}
+
+impl Decode for RefusingTaggedField {
+    type State = ();
+
+    fn begin_decode() -> Self::State {}
+
+    fn resume_decode(
+        _state: &mut Self::State,
+        _cursor: &mut DecodeCursor,
+        work_budget: usize,
+    ) -> DecodeProgress<Self> {
+        if work_budget == 0 {
+            return DecodeProgress::Pending { work_charged: 0 };
+        }
+        DecodeProgress::NeedCapacity {
+            work_charged: 1,
+            additional: 1,
+        }
+    }
+}
+
 struct RefusingCall(OwnedTerm);
 
 impl Encode for RefusingCall {
@@ -223,6 +254,44 @@ struct CompositionService {
     opaque: OwnedTerm,
     small_compound_sibling: OwnedTerm,
     large_sibling: OwnedTerm,
+}
+
+#[derive(Encode, Decode, Request)]
+#[term(tag = "refusing_tag")]
+#[reply(i64)]
+struct RefusingTaggedCall(RefusingTaggedField);
+
+#[derive(Encode, Decode, Request)]
+#[term(tag = "accepted_tag")]
+#[reply(i64)]
+struct AcceptedTaggedCall(i64);
+
+struct TaggedCallService;
+
+impl TypedGenServer for TaggedCallService {
+    type Calls = calls![RefusingTaggedCall, AcceptedTaggedCall];
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<RefusingTaggedCall> for TaggedCallService {
+    fn handle_call(
+        &mut self,
+        _request: RefusingTaggedCall,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<i64, Self> {
+        TypedCallReply::Reply(-1)
+    }
+}
+
+impl HandleCall<AcceptedTaggedCall> for TaggedCallService {
+    fn handle_call(
+        &mut self,
+        request: AcceptedTaggedCall,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<i64, Self> {
+        TypedCallReply::Reply(request.0)
+    }
 }
 
 impl TypedGenServer for CompositionService {
@@ -468,6 +537,21 @@ fn typed_service_distinguishes_decode_refusal_from_protocol_mismatch() {
         foreign.as_portable_atom().map(Atom::as_str),
         Some("typed_mismatch_foreign")
     );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn tuple_struct_call_alternatives_check_tag_before_refusing_fields() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("embedded BEAM runtime starts");
+    let node = vm.node().clone();
+    let service = node
+        .spawn_service_blocking(ServiceSpec::typed(|| TaggedCallService))
+        .expect("spawn tagged call-set service");
+
+    let reply = service
+        .call_blocking(AcceptedTaggedCall(57), TIMEOUT)
+        .expect("the matching tagged alternative handles the call");
+    assert_eq!(reply.as_portable_small(), Some(57));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 

@@ -1886,7 +1886,7 @@ macro_rules! impl_tuple_decode {
             fn resume_tuple_fields(state: &mut Self::State, cursor: &mut DecodeCursor, work_budget: usize) -> DecodeProgress<Self> {
                 let mut charged = 0;
                 while charged < work_budget {
-                    $(if state.phase == $index + 1 {
+                    $(if charged < work_budget && state.phase == $index + 1 {
                         if state.states.$index.is_none() { state.states.$index = Some($ty::begin_decode()); }
                         match $ty::resume_decode(
                             state.states.$index.as_mut().expect("tuple child state"),
@@ -1904,7 +1904,7 @@ macro_rules! impl_tuple_decode {
                             Err(progress) => return progress,
                         }
                     })+
-                    if state.phase == impl_tuple_decode!(@count $($ty),+) + 1 {
+                    if charged < work_budget && state.phase == impl_tuple_decode!(@count $($ty),+) + 1 {
                         let progress = cursor.next(false);
                         if let Err(progress) = cursor_wait(progress, charged) { return progress; }
                         if matches!(cursor.current().map(|value| value.event()), Some(DecodeEvent::End)) {

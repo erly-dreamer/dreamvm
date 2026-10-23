@@ -1034,6 +1034,7 @@ fn expand_decode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
             selected_decode_tuple_struct_impl(
                 &container,
                 ident,
+                &input.vis,
                 &data.fields,
                 quote!(#impl_generics),
                 quote!(#ty_generics),
@@ -1444,6 +1445,7 @@ fn selected_decode_enum_impl(
 fn selected_decode_tuple_struct_impl(
     container: &TermAttrs,
     ident: &Ident,
+    visibility: &Visibility,
     fields: &Fields,
     impl_generics: TokenStream2,
     ty_generics: TokenStream2,
@@ -1453,8 +1455,14 @@ fn selected_decode_tuple_struct_impl(
         Some(tag) => tag.clone(),
         None => checked_wire_name(ident)?,
     };
+    let state_ident = format_ident!(
+        "__DreamvmTupleStructDecodeStateFor{}",
+        ident.to_string().trim_start_matches('_'),
+    );
     let field_types = fields.iter().map(|field| &field.ty).collect::<Vec<_>>();
-    let tuple_type = quote!((dreamvm_nif::__private::Atom, #(#field_types,)*));
+    let tuple_type =
+        rebind_selected_payload_self(quote!((#(#field_types,)*)), &quote!(#ident #ty_generics));
+    let expected_arity = field_types.len() + 1;
     let value_bindings = (0..fields.len())
         .map(|index| format_ident!("__value_{index}"))
         .collect::<Vec<_>>();
@@ -1474,11 +1482,18 @@ fn selected_decode_tuple_struct_impl(
         Fields::Unit => quote!(Self),
     };
     Ok(quote! {
+        #[doc(hidden)]
+        #visibility enum #state_ident #impl_generics #where_clause {
+            Start,
+            TupleTag(usize),
+            Payload(<#tuple_type as dreamvm_nif::DecodeTupleFields>::State),
+        }
+
         impl #impl_generics dreamvm_nif::Decode for #ident #ty_generics #where_clause {
-            type State = <#tuple_type as dreamvm_nif::Decode>::State;
+            type State = #state_ident #ty_generics;
 
             fn begin_decode() -> Self::State {
-                <#tuple_type as dreamvm_nif::Decode>::begin_decode()
+                #state_ident::Start
             }
 
             fn resume_decode(
@@ -1486,25 +1501,165 @@ fn selected_decode_tuple_struct_impl(
                 __cursor: &mut dreamvm_nif::DecodeCursor,
                 __work_budget: usize,
             ) -> dreamvm_nif::DecodeProgress<Self> {
-                <#tuple_type as dreamvm_nif::Decode>::resume_decode(
-                    __state,
-                    __cursor,
-                    __work_budget,
-                ).and_then_ready(|(__tag, #(#value_bindings,)*), work_charged| {
-                    if __tag.as_str() != #tag {
-                        return dreamvm_nif::DecodeProgress::Failed {
-                            error: dreamvm_nif::ConvError::wrong_type(
-                                concat!("tuple tagged ", #tag),
-                                "different tuple tag",
-                            ),
-                            work_charged,
-                        };
+                let mut __work_charged = 0usize;
+                while __work_charged < __work_budget {
+                    match __state {
+                        #state_ident::Start => {
+                            match __cursor.next(false) {
+                                dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
+                                dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => {
+                                    return dreamvm_nif::DecodeProgress::Pending {
+                                        work_charged: __work_charged + work_charged,
+                                    };
+                                }
+                                dreamvm_nif::DecodeCursorProgress::NeedCapacity {
+                                    work_charged,
+                                    required,
+                                } => {
+                                    return dreamvm_nif::DecodeProgress::NeedCursorCapacity {
+                                        work_charged: __work_charged + work_charged,
+                                        required,
+                                    };
+                                }
+                                dreamvm_nif::DecodeCursorProgress::Failed {
+                                    rejection,
+                                    work_charged,
+                                } => {
+                                    return dreamvm_nif::DecodeProgress::Rejected {
+                                        rejection,
+                                        work_charged: __work_charged + work_charged,
+                                    };
+                                }
+                                dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => {
+                                    return dreamvm_nif::DecodeProgress::Rejected {
+                                        rejection: dreamvm_nif::OwnedDecodeRejection::Projection,
+                                        work_charged: __work_charged + work_charged,
+                                    };
+                                }
+                            }
+                            let __event = __cursor.current().expect("tuple struct root event").event();
+                            match __event {
+                                dreamvm_nif::DecodeEvent::BeginTuple { arity } => {
+                                    let __arity = *arity;
+                                    __cursor.consume();
+                                    *__state = #state_ident::TupleTag(__arity);
+                                    __work_charged += 1;
+                                }
+                                other => {
+                                    let __observed = match other {
+                                        dreamvm_nif::DecodeEvent::Resource => "resource",
+                                        dreamvm_nif::DecodeEvent::Small(_) => "integer",
+                                        dreamvm_nif::DecodeEvent::Nil => "nil",
+                                        dreamvm_nif::DecodeEvent::Float(_) => "float",
+                                        dreamvm_nif::DecodeEvent::BeginBinary { .. } => "binary",
+                                        dreamvm_nif::DecodeEvent::BeginCons => "list",
+                                        dreamvm_nif::DecodeEvent::BeginMap { .. } => "map",
+                                        dreamvm_nif::DecodeEvent::BeginFun(_) => "fun",
+                                        dreamvm_nif::DecodeEvent::Atom(_) => "atom",
+                                        dreamvm_nif::DecodeEvent::Pid(_) => "pid",
+                                        dreamvm_nif::DecodeEvent::Port(_) => "port",
+                                        dreamvm_nif::DecodeEvent::Reference(_) => "reference",
+                                        _ => "other term",
+                                    };
+                                    __cursor.consume();
+                                    return dreamvm_nif::DecodeProgress::Failed {
+                                        error: dreamvm_nif::ConvError::wrong_type(
+                                            concat!("tuple tagged ", #tag),
+                                            __observed,
+                                        ),
+                                        work_charged: __work_charged + 1,
+                                    };
+                                }
+                            }
+                        }
+                        #state_ident::TupleTag(__arity) => {
+                            if *__arity != #expected_arity {
+                                return dreamvm_nif::DecodeProgress::Failed {
+                                    error: dreamvm_nif::ConvError::wrong_type(
+                                        concat!("tuple tagged ", #tag),
+                                        "tuple with different arity",
+                                    ),
+                                    work_charged: __work_charged,
+                                };
+                            }
+                            match __cursor.next(false) {
+                                dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
+                                dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => {
+                                    return dreamvm_nif::DecodeProgress::Pending {
+                                        work_charged: __work_charged + work_charged,
+                                    };
+                                }
+                                dreamvm_nif::DecodeCursorProgress::NeedCapacity {
+                                    work_charged,
+                                    required,
+                                } => {
+                                    return dreamvm_nif::DecodeProgress::NeedCursorCapacity {
+                                        work_charged: __work_charged + work_charged,
+                                        required,
+                                    };
+                                }
+                                dreamvm_nif::DecodeCursorProgress::Failed {
+                                    rejection,
+                                    work_charged,
+                                } => {
+                                    return dreamvm_nif::DecodeProgress::Rejected {
+                                        rejection,
+                                        work_charged: __work_charged + work_charged,
+                                    };
+                                }
+                                dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => {
+                                    return dreamvm_nif::DecodeProgress::Rejected {
+                                        rejection: dreamvm_nif::OwnedDecodeRejection::Projection,
+                                        work_charged: __work_charged + work_charged,
+                                    };
+                                }
+                            }
+                            let __event = __cursor.current().expect("tuple struct tag event").event();
+                            let dreamvm_nif::DecodeEvent::Atom(__tag) = __event else {
+                                __cursor.consume();
+                                return dreamvm_nif::DecodeProgress::Failed {
+                                    error: dreamvm_nif::ConvError::wrong_type(
+                                        "tuple atom tag",
+                                        "non-atom tag",
+                                    ),
+                                    work_charged: __work_charged + 1,
+                                };
+                            };
+                            if __tag.as_str() != #tag {
+                                __cursor.consume();
+                                return dreamvm_nif::DecodeProgress::Failed {
+                                    error: dreamvm_nif::ConvError::wrong_type(
+                                        concat!("tuple tagged ", #tag),
+                                        "different tuple tag",
+                                    ),
+                                    work_charged: __work_charged + 1,
+                                };
+                            }
+                            __cursor.consume();
+                            *__state = #state_ident::Payload(
+                                <#tuple_type as dreamvm_nif::DecodeTupleFields>::begin_tuple_fields(),
+                            );
+                            __work_charged += 1;
+                        }
+                        #state_ident::Payload(__payload) => {
+                            return <#tuple_type as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
+                                __payload,
+                                __cursor,
+                                __work_budget - __work_charged,
+                            )
+                            .with_work_offset(__work_charged)
+                            .and_then_ready(|(#(#value_bindings,)*), work_charged| {
+                                dreamvm_nif::DecodeProgress::Ready {
+                                    value: #constructor,
+                                    work_charged,
+                                }
+                            });
+                        }
                     }
-                    dreamvm_nif::DecodeProgress::Ready {
-                        value: #constructor,
-                        work_charged,
-                    }
-                })
+                }
+                dreamvm_nif::DecodeProgress::Pending {
+                    work_charged: __work_charged,
+                }
             }
         }
     })

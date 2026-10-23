@@ -386,10 +386,10 @@ impl EnvelopeProbe {
         mut header: EnvelopeHeader,
         deferred_magic: Vec<dreamvm_term::DeferredMagicReferenceSave>,
         publish_reference: bool,
-    ) -> Result<(), ()> {
+    ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
         if publish_reference {
             for publication in deferred_magic {
-                publication.publish().map_err(|_| ())?;
+                publication.publish()?;
             }
             self.headers.retain(|(known, _)| *known != path);
         } else if !deferred_magic.is_empty()
@@ -647,8 +647,12 @@ impl OpenGenServerDeliverySession {
                         .record(path, header, deferred_magic, publish_reference)
                         .is_err()
                     {
-                        return OpenGenServerDeliveryProgress::Failed {
-                            source: self.source,
+                        return OpenGenServerDeliveryProgress::Ready {
+                            delivery: OpenGenServerDelivery::DecodeRejected {
+                                source: self.source,
+                                rejection: OwnedDecodeRejection::MagicReference,
+                            },
+                            retired_source: None,
                             work_charged: charged + 1,
                         };
                     }
@@ -1925,8 +1929,12 @@ impl<T: Decode> SelectedDeliverySession<T> {
                                 .record(path, header, deferred_magic, publish_reference)
                                 .is_err()
                             {
-                                return SelectedDeliveryProgress::Failed {
-                                    source,
+                                return SelectedDeliveryProgress::Ready {
+                                    delivery: Delivery::DecodeRejected {
+                                        source,
+                                        rejection: OwnedDecodeRejection::MagicReference,
+                                    },
+                                    retired_source: None,
                                     work_charged: charged + 1,
                                 };
                             }
@@ -2676,6 +2684,64 @@ mod tests {
             panic!("expected an open gen-call")
         };
         assert_eq!(SAVES.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn magic_reference_publication_refusal_preserves_open_and_selected_sources() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SAVES: AtomicUsize = AtomicUsize::new(0);
+        fn refuse_save(
+            _payload: &Arc<dyn std::any::Any + Send + Sync>,
+            _reference: &Ref,
+        ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+            SAVES.fetch_add(1, Ordering::SeqCst);
+            Err(dreamvm_term::MagicReferenceSaveError::IdentityCollision)
+        }
+
+        let domain = VmIdentityDomain::new();
+        let caller = domain.mint_pid(62, 0).unwrap();
+        let identity = domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(9_004))
+            .unwrap();
+        let payload = dreamvm_term::MagicPayload::with_save_hook(Arc::new(0_u8), refuse_save);
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let gen_call = builder.atom(Atom::known("$gen_call"))?;
+            let caller = builder.pid(caller.clone())?;
+            let magic = builder.magic_reference(identity.clone(), payload.clone())?;
+            let from = builder.tuple(&[caller, magic])?;
+            let request = builder.small(1)?;
+            let call = builder.tuple(&[gen_call, from, request])?;
+            builder.select_result(call)
+        })
+        .unwrap();
+        let (source, _fixture) = materialize(domain, plan);
+        assert_eq!(SAVES.load(Ordering::SeqCst), 0);
+        let original = source.clone();
+
+        let OpenGenServerDelivery::DecodeRejected {
+            source: rejected,
+            rejection: OwnedDecodeRejection::MagicReference,
+        } = drive_open(classify_open_gen_server(source.clone()))
+        else {
+            panic!("open envelope must preserve magic-reference refusal")
+        };
+        assert!(rejected.has_same_retained_root(&original));
+        drop(rejected);
+        assert_eq!(SAVES.load(Ordering::SeqCst), 1);
+
+        let Delivery::DecodeRejected {
+            source: rejected,
+            rejection: OwnedDecodeRejection::MagicReference,
+        } = drive::<i64>(classify(source, KernelMask::EMPTY))
+        else {
+            panic!("selected envelope must preserve magic-reference refusal")
+        };
+        assert!(rejected.has_same_retained_root(&original));
+        drop((rejected, original));
+        assert_eq!(SAVES.load(Ordering::SeqCst), 2);
     }
 
     #[test]
