@@ -2247,7 +2247,7 @@ fn b5_collection_walks_every_direct_and_rooted_descriptor_family() {
     let (owner, roots) = all_admitted_relocation_fixture(&domain);
     let source = LiveB5Source::open(&owner).unwrap();
     let expected_kinds = source.record_kinds().collect::<Vec<_>>();
-    assert_eq!(expected_kinds.as_slice(), DescriptorRecordKind::ALL[1..]);
+    assert_eq!(expected_kinds.as_slice(), &DescriptorRecordKind::ALL[1..]);
     let mut roots = roots.into_vec();
     roots.push(external_word(10));
 
