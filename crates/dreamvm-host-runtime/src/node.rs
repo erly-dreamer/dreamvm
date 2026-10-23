@@ -4908,15 +4908,14 @@ impl<T: Decode> Decode for SelectedCallReply<T> {
                     }
                 }
                 SelectedCallReplyDecodeState::Reply(reply) => {
-                    match T::resume_decode(reply, cursor, work_budget - charged) {
-                        DecodeProgress::Ready {
-                            value,
-                            work_charged,
-                        } => {
-                            charged += work_charged;
+                    match T::resume_decode(reply, cursor, work_budget - charged)
+                        .into_ready_or::<Self>(charged)
+                    {
+                        Ok((value, work_charged)) => {
+                            charged = work_charged;
                             *state = SelectedCallReplyDecodeState::End(Some(value));
                         }
-                        progress => return progress.with_work_offset(charged),
+                        Err(progress) => return progress,
                     }
                 }
                 SelectedCallReplyDecodeState::End(value) => {

@@ -1584,44 +1584,18 @@ fn selected_decode_map_struct_impl(
                     __state.states.#tuple_index.as_mut().expect("selected map field state"),
                     __cursor,
                     __remaining,
-                ) {
-                    dreamvm_nif::DecodeProgress::Ready { value, work_charged } => {
-                        __work_charged += work_charged;
+                )
+                .into_ready_or::<Self>(__work_charged)
+                {
+                    ::core::result::Result::Ok((value, work_charged)) => {
+                        __work_charged = work_charged;
                         __state.values.#tuple_index = ::core::option::Option::Some(value);
                         __state.states.#tuple_index = ::core::option::Option::None;
                         __state.active = ::core::option::Option::None;
                         __state.map.finish_value();
                         continue;
                     }
-                    dreamvm_nif::DecodeProgress::Pending { work_charged } => {
-                        return dreamvm_nif::DecodeProgress::Pending {
-                            work_charged: __work_charged + work_charged,
-                        };
-                    }
-                    dreamvm_nif::DecodeProgress::NeedCursorCapacity { work_charged, required } => {
-                        return dreamvm_nif::DecodeProgress::NeedCursorCapacity {
-                            work_charged: __work_charged + work_charged,
-                            required,
-                        };
-                    }
-                    dreamvm_nif::DecodeProgress::NeedCapacity { work_charged, additional } => {
-                        return dreamvm_nif::DecodeProgress::NeedCapacity {
-                            work_charged: __work_charged + work_charged,
-                            additional,
-                        };
-                    }
-                    dreamvm_nif::DecodeProgress::Failed { error, work_charged } => {
-                        return dreamvm_nif::DecodeProgress::Failed {
-                            error,
-                            work_charged: __work_charged + work_charged,
-                        };
-                    }
-                    dreamvm_nif::DecodeProgress::Rejected { rejection, work_charged } => {
-                        return dreamvm_nif::DecodeProgress::Rejected {
-                            rejection,
-                            work_charged: __work_charged + work_charged,
-                        };
-                    }
+                    ::core::result::Result::Err(progress) => return progress,
                 }
             }
         });

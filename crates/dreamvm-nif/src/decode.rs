@@ -591,6 +591,48 @@ impl<T> DecodeProgress<T> {
         }
     }
 
+    /// Extract a ready child value or forward its progress to a parent decoder.
+    #[doc(hidden)]
+    pub fn into_ready_or<U>(self, work_offset: usize) -> Result<(T, usize), DecodeProgress<U>> {
+        match self {
+            Self::Pending { work_charged } => Err(DecodeProgress::Pending {
+                work_charged: work_offset + work_charged,
+            }),
+            Self::NeedCursorCapacity {
+                work_charged,
+                required,
+            } => Err(DecodeProgress::NeedCursorCapacity {
+                work_charged: work_offset + work_charged,
+                required,
+            }),
+            Self::NeedCapacity {
+                work_charged,
+                additional,
+            } => Err(DecodeProgress::NeedCapacity {
+                work_charged: work_offset + work_charged,
+                additional,
+            }),
+            Self::Ready {
+                value,
+                work_charged,
+            } => Ok((value, work_offset + work_charged)),
+            Self::Failed {
+                error,
+                work_charged,
+            } => Err(DecodeProgress::Failed {
+                error,
+                work_charged: work_offset + work_charged,
+            }),
+            Self::Rejected {
+                rejection,
+                work_charged,
+            } => Err(DecodeProgress::Rejected {
+                rejection,
+                work_charged: work_offset + work_charged,
+            }),
+        }
+    }
+
     /// Forward every non-final outcome unchanged and settle a `Ready` value
     /// through `ready`, which also receives the work charged by this slice.
     pub fn and_then_ready<U>(
@@ -1861,42 +1903,16 @@ macro_rules! impl_tuple_decode {
                             state.states.$index.as_mut().expect("tuple child state"),
                             cursor,
                             work_budget - charged,
-                        ) {
-                            DecodeProgress::Ready { value, work_charged } => {
-                                charged += work_charged;
+                        )
+                        .into_ready_or::<Self>(charged)
+                        {
+                            Ok((value, work_charged)) => {
+                                charged = work_charged;
                                 state.values.$index = Some(value);
                                 state.states.$index = None;
                                 state.phase += 1;
                             }
-                            DecodeProgress::Pending { work_charged } => {
-                                return DecodeProgress::Pending {
-                                    work_charged: charged + work_charged,
-                                };
-                            }
-                            DecodeProgress::NeedCursorCapacity { work_charged, required } => {
-                                return DecodeProgress::NeedCursorCapacity {
-                                    work_charged: charged + work_charged,
-                                    required,
-                                };
-                            }
-                            DecodeProgress::NeedCapacity { work_charged, additional } => {
-                                return DecodeProgress::NeedCapacity {
-                                    work_charged: charged + work_charged,
-                                    additional,
-                                };
-                            }
-                            DecodeProgress::Failed { error, work_charged } => {
-                                return DecodeProgress::Failed {
-                                    error,
-                                    work_charged: charged + work_charged,
-                                };
-                            }
-                            DecodeProgress::Rejected { rejection, work_charged } => {
-                                return DecodeProgress::Rejected {
-                                    rejection,
-                                    work_charged: charged + work_charged,
-                                };
-                            }
+                            Err(progress) => return progress,
                         }
                     })+
                     if state.phase == impl_tuple_decode!(@count $($ty),+) + 1 {
