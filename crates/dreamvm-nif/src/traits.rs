@@ -1,11 +1,10 @@
 //! Public conversion traits for Rust values and BEAM terms.
 
 use dreamvm_resources::{Resource, ResourceState};
-use dreamvm_term::{BuiltTerm, OwnedTerm, RegionSetTermBuildRejection};
+use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 
 use crate::decode::*;
 use crate::encode::*;
-use crate::types::ConvError;
 
 /// Encode one Rust value into a destination-neutral selected build recipe.
 pub trait Encode {
@@ -46,8 +45,8 @@ pub trait Decode: Sized {
 
     /// Whether this decoder may retain the exact current source node.
     ///
-    /// Opaque leaves such as [`OwnedTerm`] and [`Resource`] request this before
-    /// the cursor visits children. Containers normally return `false` and
+    /// Opaque leaves such as [`dreamvm_term::OwnedTerm`] and [`Resource`]
+    /// request this before the cursor visits children. Containers normally return `false` and
     /// request retention only through their active child decoder.
     const RETAINS_CURRENT_NODE: bool = false;
 

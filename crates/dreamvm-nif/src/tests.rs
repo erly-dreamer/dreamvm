@@ -763,7 +763,7 @@ fn selected_hash_map_decode_preserves_children_under_small_work_slices() {
             } => {
                 assert!(work_charged <= 1);
                 assert_eq!(error, ConvError::wrong_type("u64", "cons"));
-                assert_eq!(source, original_source);
+                assert!(source.has_same_retained_root(&original_source));
                 break;
             }
             OwnedDecodeProgress::NeedCapacity { .. } => panic!("wrong map output capacity"),

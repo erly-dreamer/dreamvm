@@ -1164,7 +1164,7 @@ fn selected_decode_enum_impl(
                 });
                 resume_arms.push(quote! {
                     #state_ident::#variant_ident(__child) => {
-                        <#tuple_type as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
+                        return <#tuple_type as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
                             __child,
                             __cursor,
                             __work_budget - __work_charged,
@@ -1219,7 +1219,7 @@ fn selected_decode_enum_impl(
                 });
                 resume_arms.push(quote! {
                     #state_ident::#variant_ident(__child) => {
-                        <#tuple_type as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
+                        return <#tuple_type as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
                             __child,
                             __cursor,
                             __work_budget - __work_charged,
@@ -1302,7 +1302,7 @@ fn selected_decode_enum_impl(
                 });
                 resume_arms.push(quote! {
                     #state_ident::#variant_ident(__child) => {
-                        <#payload_tuple as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
+                        return <#payload_tuple as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
                             __child,
                             __cursor,
                             __work_budget - __work_charged,
@@ -1593,7 +1593,35 @@ fn selected_decode_map_struct_impl(
                         __state.map.finish_value();
                         continue;
                     }
-                    __progress => return __progress.with_work_offset(__work_charged),
+                    dreamvm_nif::DecodeProgress::Pending { work_charged } => {
+                        return dreamvm_nif::DecodeProgress::Pending {
+                            work_charged: __work_charged + work_charged,
+                        };
+                    }
+                    dreamvm_nif::DecodeProgress::NeedCursorCapacity { work_charged, required } => {
+                        return dreamvm_nif::DecodeProgress::NeedCursorCapacity {
+                            work_charged: __work_charged + work_charged,
+                            required,
+                        };
+                    }
+                    dreamvm_nif::DecodeProgress::NeedCapacity { work_charged, additional } => {
+                        return dreamvm_nif::DecodeProgress::NeedCapacity {
+                            work_charged: __work_charged + work_charged,
+                            additional,
+                        };
+                    }
+                    dreamvm_nif::DecodeProgress::Failed { error, work_charged } => {
+                        return dreamvm_nif::DecodeProgress::Failed {
+                            error,
+                            work_charged: __work_charged + work_charged,
+                        };
+                    }
+                    dreamvm_nif::DecodeProgress::Rejected { rejection, work_charged } => {
+                        return dreamvm_nif::DecodeProgress::Rejected {
+                            rejection,
+                            work_charged: __work_charged + work_charged,
+                        };
+                    }
                 }
             }
         });

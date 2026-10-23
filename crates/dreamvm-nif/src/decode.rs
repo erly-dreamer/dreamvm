@@ -326,7 +326,7 @@ impl DecodeMapFieldCursor {
             match self.phase {
                 0 => {
                     let progress = cursor.next(false);
-                    if let Err(progress) = cursor_wait(progress, charged) {
+                    if let Err(progress) = cursor_wait::<()>(progress, charged) {
                         return match progress {
                             DecodeProgress::Pending { work_charged } => {
                                 DecodeMapFieldProgress::Pending { work_charged }
@@ -364,7 +364,7 @@ impl DecodeMapFieldCursor {
                 }
                 1 => {
                     let progress = cursor.next(false);
-                    if let Err(progress) = cursor_wait(progress, charged) {
+                    if let Err(progress) = cursor_wait::<()>(progress, charged) {
                         return match progress {
                             DecodeProgress::Pending { work_charged } => {
                                 DecodeMapFieldProgress::Pending { work_charged }
@@ -410,7 +410,7 @@ impl DecodeMapFieldCursor {
                 }
                 3 => {
                     let progress = cursor.next(false);
-                    if let Err(progress) = cursor_wait(progress, charged) {
+                    if let Err(progress) = cursor_wait::<()>(progress, charged) {
                         return match progress {
                             DecodeProgress::Pending { work_charged } => {
                                 DecodeMapFieldProgress::Pending { work_charged }
@@ -1857,13 +1857,46 @@ macro_rules! impl_tuple_decode {
                 while charged < work_budget {
                     $(if state.phase == $index + 1 {
                         if state.states.$index.is_none() { state.states.$index = Some($ty::begin_decode()); }
-                        match $ty::resume_decode(state.states.$index.as_mut().expect("tuple child state"), cursor, work_budget - charged) {
-                            DecodeProgress::Ready { value, work_charged } => { charged += work_charged; state.values.$index = Some(value); state.states.$index = None; state.phase += 1; }
-                            progress @ DecodeProgress::Pending { .. } => return progress.with_work_offset(charged),
-                            progress @ DecodeProgress::NeedCursorCapacity { .. } => return progress.with_work_offset(charged),
-                            progress @ DecodeProgress::NeedCapacity { .. } => return progress.with_work_offset(charged),
-                            progress @ DecodeProgress::Failed { .. } => return progress.with_work_offset(charged),
-                            progress @ DecodeProgress::Rejected { .. } => return progress.with_work_offset(charged),
+                        match $ty::resume_decode(
+                            state.states.$index.as_mut().expect("tuple child state"),
+                            cursor,
+                            work_budget - charged,
+                        ) {
+                            DecodeProgress::Ready { value, work_charged } => {
+                                charged += work_charged;
+                                state.values.$index = Some(value);
+                                state.states.$index = None;
+                                state.phase += 1;
+                            }
+                            DecodeProgress::Pending { work_charged } => {
+                                return DecodeProgress::Pending {
+                                    work_charged: charged + work_charged,
+                                };
+                            }
+                            DecodeProgress::NeedCursorCapacity { work_charged, required } => {
+                                return DecodeProgress::NeedCursorCapacity {
+                                    work_charged: charged + work_charged,
+                                    required,
+                                };
+                            }
+                            DecodeProgress::NeedCapacity { work_charged, additional } => {
+                                return DecodeProgress::NeedCapacity {
+                                    work_charged: charged + work_charged,
+                                    additional,
+                                };
+                            }
+                            DecodeProgress::Failed { error, work_charged } => {
+                                return DecodeProgress::Failed {
+                                    error,
+                                    work_charged: charged + work_charged,
+                                };
+                            }
+                            DecodeProgress::Rejected { rejection, work_charged } => {
+                                return DecodeProgress::Rejected {
+                                    rejection,
+                                    work_charged: charged + work_charged,
+                                };
+                            }
                         }
                     })+
                     if state.phase == impl_tuple_decode!(@count $($ty),+) + 1 {
