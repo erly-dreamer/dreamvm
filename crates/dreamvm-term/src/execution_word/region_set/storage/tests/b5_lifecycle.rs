@@ -278,6 +278,65 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
 }
 
 #[test]
+fn b5_minor_preserves_old_store_with_populated_origin_overlay() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
+                ResidentMapOriginDescriptor::new([
+                    ExecutionWord::small(17).unwrap(),
+                    ExecutionWord::small(23).unwrap(),
+                ]),
+            ))]
+            .into_boxed_slice(),
+            hamt_descriptors: vec![hybrid_hamt_descriptor_for_origin(&domain, 0, 2)]
+                .into_boxed_slice(),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    let origins = Arc::clone(&source.core.cold[0].record.hamt().origins);
+    assert_eq!(origins.len(), 1);
+    drop(source);
+
+    let mut owner = owner;
+    let mut roots = Box::new([external_word(1)]);
+    for expected_age in [HeapObjectAge::Survivor, HeapObjectAge::Old] {
+        let collection = owner
+            .collect_stopped_for(&domain.lease, roots, B5CollectionMode::Minor, None)
+            .ok()
+            .expect("the populated Old map origin survives each Minor");
+        owner = collection.owner;
+        roots = collection.roots;
+        assert_eq!(roots.as_ref(), [external_word(1)]);
+
+        let source = LiveB5Source::open(&owner).unwrap();
+        assert_eq!(source.descriptor.cold_len, 2);
+        assert_eq!(source.core.cold_occupied, 2);
+        assert_eq!(source.core.cold[0].age, expected_age);
+        assert_eq!(source.core.cold[1].age, expected_age);
+        assert!(Arc::ptr_eq(
+            &source.core.cold[0].record.hamt().origins,
+            &origins
+        ));
+        assert_eq!(source.core.cold[0].record.hamt().origins.len(), 1);
+        assert_eq!(
+            source.core.young_cold_slots.as_slice(),
+            if expected_age == HeapObjectAge::Survivor {
+                &[0, 1]
+            } else {
+                &[]
+            }
+        );
+    }
+    owner.close();
+}
+
+#[test]
 fn b5_minor_keeps_an_existing_old_reservation_when_all_young_words_die() {
     let domain = Domain::new();
     let owner = RegionSetOwner::build(
