@@ -1,6 +1,6 @@
 # Performance recovery
 
-Status: paused. This plan tracks unfinished implementation and acceptance.
+Status: active. This plan tracks unfinished implementation and acceptance.
 The [runtime delivery plan](runtime-architecture-ceiling-removal.md) owns the
 shared Rust interop consumer; [performance status](../perf/status.md) owns
 qualified numerical claims and [dated runs](../perf/runs/) retain provenance.
@@ -29,6 +29,55 @@ recovery. Use current attribution on the retained workloads to choose the next
 boundary. Earlier instruction projections are design hypotheses, not current
 costs or completion estimates.
 
+## Implementation priorities
+
+Use current source and matched measurements to choose the highest-value
+remaining boundary. Large work is not a reason to substitute an easier task.
+
+1. Finish recurring slot/call overhead: S2's slot-request and typed term-lending
+   consumers, current-process identity reuse and immutable BIF/call-site facts.
+   Preserve dynamic costs, panic containment, reductions and trace boundaries.
+2. Replace ordinary heap censuses with committed occupancy, preserve physical
+   Old storage and complete young-data collection through its actual roots,
+   literal, binary and cold-owner consumers.
+3. Reduce inactive resident storage and large by-value transfers. Price active
+   allocation, cancellation and retained peak as well as idle type size.
+4. Finish local message and request transactions through existing S3 effects,
+   receiver alias folding, ordered publication and real native wake paths.
+5. Extend useful native coverage where profiles show host projection, including
+   binary matching and collecting helpers before general term-bearing calls.
+   Measure same-module lease traffic across schedulers.
+6. Remove attributed startup preparation and construction through current
+   loader and persistent-value owners.
+7. Select map/literal ownership on complete update, collection and transfer
+   consumers. Compare the map directions early alongside general collection
+   work, before adding representation-specific age/custody machinery.
+
+Correctness work begins at the affected boundaries: local MONITOR publication
+and logical schedule-out, compiler completion, Fiber self-call/late replies,
+and narrow trace/alias regressions. A fetch change cannot expose a MONITOR not
+yet published. Native monitor acknowledgement has its own contract. Preserve
+both rather than applying one timing rule to every home.
+
+The [interop plan](first-class-rust-beam-interop.md) owns retained-source typed
+decode and monitored native requests in parallel. SDK decoding does not own the
+ETF BIF benchmark. Preliminary profiles nominate work; they do not establish
+exact gains, release density or new numerical standing.
+
+## Resident footprint
+
+Move large infrequent detach/map/operation holders out of every idle process
+at existing fallible admissions. Retain exact roots, cleanup and source on
+refusal. Transfer and restoration keep preadmitted typed storage; boxes of
+different custody types are not interchangeable merely because sizes match.
+Do not collapse holders into one enum without establishing legal overlap.
+
+Use the existing same-child release density harness for idle, active and
+post-peak populations, alongside allocations and cycles per operation. Peak
+RSS of a short ring command is not parked-process PSS. Choose justified size
+bounds from the implemented composition rather than turning estimates into
+architecture laws. Reuse bounded scratch only where actual consumers benefit.
+
 ## Remaining effects and custody work
 
 The [S1 custody design](../design/s1-run-lease-custody-proof.md) and
@@ -37,7 +86,9 @@ claim cut. The ADR remains proposed; reconcile its full acceptance requirements
 with the existing lifecycle, movement and counter-law evidence before changing
 its status. [S2](../design/s2-slot-scoped-storage-access.md) is accepted under
 [ADR 0060](../decisions/0060-slot-scoped-storage-access.md), not a new
-implementation stage.
+implementation stage. Finish its deferred inline slot-request cell and
+typed lender through interpreter, native and fitting-effect consumers; delete
+the old callback/lender path with that complete boundary.
 
 Finish the remaining [S3 effect boundaries](../design/s3-effects-commit-in-place.md):
 
@@ -92,9 +143,14 @@ independent execution tier and oracle.
   words or cold children. The safe physical owner is integrated; its current
   replacement collector is not preserving Minor.
 
-The detailed S5 series requires the complete literal and semantic-stock cuts
-before preserving Minor. Reuse the current safe initialized buffers and typed
-cold records. Retired raw kernels and historical ADR exceptions grant no
+Ordinary occupancy and physical Old-buffer preservation can proceed before
+the complete map/literal redesign; retaining conservative Old traversal is an
+explicit intermediate boundary. Young-only Minor still needs complete strong
+Old retention, legal placement and mutation, literal release and binary-vheap
+escalation. Exclusive-unread accounting depends on shared-graph reachability
+and cannot be replaced by message receipts. Do not call a relocating literal
+exception preserving Minor. Reuse safe initialized buffers and typed cold
+records. Retired raw kernels and historical ADR exceptions grant no
 permission for new unsafe code.
 
 ## Startup and local costs

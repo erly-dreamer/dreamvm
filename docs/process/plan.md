@@ -15,14 +15,21 @@ specialized work; the [backlog](backlog.md) owns the wider queue.
 
 ## Performance continuation
 
-The performance arc is paused after integrating the iterator, receive-control
-and validation fixes and completing final validation in DREAM and erly. Do not
-open another structural slice as part of this closeout. The
-[performance plan](../plans/otp-performance-gap-closure.md) retains the
-remaining effects, native execution, data operations, boot, density and
-scaling work for a later session.
-Qualified local improvements and correctness checks do not establish
-original-basket recovery or release acceptance.
+Performance recovery is active alongside Rust/BEAM composition. The
+[performance plan](../plans/otp-performance-gap-closure.md) orders the work:
+recurring slot/call overhead, occupancy and young-data collection, resident
+footprint, local messaging, profile-directed native coverage, startup, and
+map/literal ownership. Investigate map representation early where it determines
+later bookkeeping; do not make that redesign a prerequisite for ordinary
+occupancy or physical Old preservation.
+
+Correctness investigations address their actual monitor-publication, compiler
+completion, Fiber request and trace boundaries in parallel. A reproduced
+failure blocks the affected candidate, not unrelated work. Typed retained-source
+decoding and cancellable requests have equal shipping priority through the
+[first-class interop design](../plans/first-class-rust-beam-interop.md).
+Qualified local improvements and correctness checks do not establish original
+benchmark recovery or release acceptance.
 
 ## Runtime delivery
 

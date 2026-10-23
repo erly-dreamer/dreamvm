@@ -4,8 +4,7 @@ Native Rust interop and performance are equal shipping requirements. The
 [runtime delivery plan](runtime-architecture-ceiling-removal.md) tracks broader
 native execution and integrated qualification. The
 [performance recovery plan](otp-performance-gap-closure.md) tracks remaining
-structural costs and original-workload recovery; that implementation arc is
-paused. [Performance status](../perf/status.md) owns numerical standing and
+structural costs and original-workload recovery; implementation is active. [Performance status](../perf/status.md) owns numerical standing and
 its evidence limits.
 
 ## Implementation and qualification plans
@@ -13,7 +12,7 @@ its evidence limits.
 | Plan | Current boundary and work left |
 | --- | --- |
 | [Runtime delivery](runtime-architecture-ceiling-removal.md) | Supported same-pid homes and callbacks are implemented; broader native execution, mixed-language costs, resource/scaling evidence and release acceptance remain |
-| [Performance recovery](otp-performance-gap-closure.md) | Paused; remaining effects, native calls/frames/helpers, data operations, literals, preserving Minor and startup costs need implementation and historical recovery evidence |
+| [Performance recovery](otp-performance-gap-closure.md) | Active; slot/call overhead, occupancy and collection, footprint, effects, native coverage, literals and startup need implementation and historical recovery evidence |
 | [Term preparation](term-preparation-and-ownership.md) | Leaf candidates for measured preparation, copying and scratch improvements; independent of further interop implementation |
 | [Conformance coverage](conformance-corpus-breadth.md) | Harness and recording mechanisms exist; refresh current-runtime evidence, resolve partial runs, review classifications and expand useful upstream coverage |
 
@@ -25,8 +24,8 @@ repaired. Passing an endpoint test does not close shared shipping evidence.
 
 ## Proposed and conditional work
 
-[First-class Rust/BEAM interop](first-class-rust-beam-interop.md) is a proposed
-design for typed value/call composition, serialized async service callbacks,
+[First-class Rust/BEAM interop](first-class-rust-beam-interop.md) guides active
+typed value/call composition alongside proposed serialized async service callbacks,
 native authoring and captured Rust funs. Its API sketches are not current SDK
 capabilities or an additional mandatory shipping sequence.
 

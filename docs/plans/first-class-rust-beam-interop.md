@@ -1,6 +1,7 @@
 # First-class Rust/BEAM interoperability
 
-Status: proposed design. This page describes future capability, not available
+Status: active design for typed value/call composition; other API sketches
+remain proposed. This page describes future capability, not available
 API. It informs the functionality side of
 [runtime delivery](runtime-architecture-ceiling-removal.md); it neither
 reorders OTP parity work nor adds a performance campaign. Documentation effect:

@@ -4,7 +4,7 @@ This plan tracks the remaining shared runtime delivery outcomes. Native Rust
 interop and performance have equal shipping priority under
 [ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md).
 The [performance plan](otp-performance-gap-closure.md) owns attributed costs
-and historical recovery; it is currently paused.
+and historical recovery; implementation is active.
 
 ## Current contract
 
@@ -31,6 +31,20 @@ scopes retain their documented cancellation and terminal contracts. Proposed
 API refinements and captured Rust funs belong to the
 [first-class interop design](first-class-rust-beam-interop.md), not to the
 available SDK surface.
+
+## Active shared work
+
+Remove recurring slot/call work, repeated ordinary heap censuses and inactive
+per-process storage through the existing execution and value owners. Complete
+the local request/reply transaction through its receiver fold and wake path.
+These costs affect same-pid Rust calls and native fallback as well as ordinary
+BEAM execution. The performance plan owns their priority and selection.
+
+Typed decoding retains nested native values and failed sources through the
+existing immutable owner. Native monitored requests share one mailbox and
+preserve cancellation without silently deleting queued replies. Adopt those
+contracts in the first-class interop design and public learning path as their
+real consumers land; they are not current capabilities merely because planned.
 
 ## Broader native execution
 
