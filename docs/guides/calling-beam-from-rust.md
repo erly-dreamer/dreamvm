@@ -193,6 +193,9 @@ exceptions return `FiberCallError::Resolve`. `Fiber::send` uses the same
 original-process resolver and accepts borrowed message inputs. It returns
 after message publication, without waiting for recipient processing.
 Resolver exceptions and absent targets return `UnroutableDestination`.
+That copyable send error summarizes other resolver failures; `Fiber::call` and
+`Fiber::multi_call` preserve their resolver error sources when those details
+matter.
 
 The [calling-beam example](../../examples/calling-beam/) includes the complete
 `GetCount` request and service.

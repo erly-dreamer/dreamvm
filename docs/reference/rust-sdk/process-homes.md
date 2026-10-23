@@ -157,7 +157,14 @@ Messages outside the declared protocol have safe channel-specific defaults:
 an unknown call stops with `{bad_call, Request}`, while unknown casts and info
 messages are dropped. Override `handle_foreign_call`,
 `handle_foreign_cast`, or `handle_foreign_info` only when an open protocol is
-part of the service contract.
+part of the service contract. A typed mismatch uses that foreign path. A
+projection, resource, or storage refusal reaches
+`handle_call_decode_rejected`, `handle_cast_decode_rejected`, or
+`handle_info_decode_rejected` instead. Each hook receives the exact source
+and `OwnedDecodeRejection`. Their default stops with `system_limit` for storage
+refusal and `badarg` for other codec refusals. A call hook returns the ordinary
+`TypedCallReply`, with its original reply capability preserved by the service
+driver.
 
 Use raw `GenServer` instead when callbacks need `EtfTerm` values, gen-call
 envelopes, or system messages. It starts through the same `Node` API.
@@ -327,7 +334,10 @@ original process before publishing its sealed message. Successful return
 acknowledges publication, not recipient processing. Resolver exceptions or
 non-pid results return `UnroutableDestination`; a closed process returns
 `ProcessGone`, and encoding or resource admission returns
-`EncodingUnavailable`. Direct sends also work in native-only VMs.
+`EncodingUnavailable`. `ProcessEffectError` is copyable and intentionally
+summarizes other resolver failures as `UnroutableDestination`; use `Fiber::call`
+or `Fiber::multi_call` when the resolver's exact exception source matters.
+Direct sends also work in native-only VMs.
 
 Use `fiber.apply(module, function, owned_arguments)` to enter an exported
 BEAM function under the fiber's pid, mailbox, dictionary and group leader.

@@ -58,8 +58,17 @@ or resident admission of the exact reason fails, DREAM instead attempts a
 `system_limit` process exit; `terminate` is not invoked with a substitute
 reason. Unknown casts and info messages are dropped by default. Override
 `handle_foreign_call`, `handle_foreign_cast`, or `handle_foreign_info` when an
-open protocol is intentional. See [Messaging](messaging.md) and [Terms and the
-Rust codec](terms-and-codec.md).
+open protocol is intentional.
+
+A typed mismatch is different from a codec refusal. Only `ConvError` falls
+through to another `calls![...]` alternative or a foreign callback. Projection,
+resource, and storage refusals reach the channel-specific
+`handle_call_decode_rejected`, `handle_cast_decode_rejected`, or
+`handle_info_decode_rejected` callback with the exact source and
+`OwnedDecodeRejection`. Their default stops the service with `system_limit`
+for storage refusal and `badarg` for other codec refusals. A call callback
+uses its ordinary reply action and can inspect or retain the rejected request.
+See [Messaging](messaging.md) and [Terms and the Rust codec](terms-and-codec.md).
 
 ## BEAM exceptions in Rust
 

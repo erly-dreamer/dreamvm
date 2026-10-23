@@ -797,8 +797,11 @@ impl<'y> Fiber<'y> {
     /// Returns `EncodingUnavailable` when message or name admission fails,
     /// `ProcessGone` when resolution loses the original process, or
     /// `UnroutableDestination` when resolution raises, returns no pid, or
-    /// is unavailable in a native-only VM. Other scheduler routing failures
-    /// retain their existing typed errors.
+    /// is unavailable in a native-only VM. This copyable effect result
+    /// summarizes other resolver failures as `UnroutableDestination`; unlike
+    /// [`Fiber::call`](Self::call), it does not retain resolver exception
+    /// sources. Other scheduler routing failures retain their existing typed
+    /// errors.
     pub fn send<T: Encode>(
         &mut self,
         dest: impl IntoDest,

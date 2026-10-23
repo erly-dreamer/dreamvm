@@ -14,8 +14,8 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{
-    Bytes, Decode, DecodeCursor, DecodeProgress, Encode, EncodeSource, OwnedDecodeRejection,
-    OwnedTerm, Resource,
+    Bytes, ConvError, Decode, DecodeCursor, DecodeEvent, DecodeProgress, Encode, EncodeSource,
+    OwnedDecodeRejection, OwnedDecodeSession, OwnedTerm, Resource,
 };
 use erly_symbols::Atom;
 
@@ -48,6 +48,116 @@ impl Decode for OutputRefusal {
             work_charged: 1,
             additional: 1,
         }
+    }
+}
+
+struct RefusingCall(OwnedTerm);
+
+impl Encode for RefusingCall {
+    fn owned_role_count(&self) -> usize {
+        self.0.owned_role_count()
+    }
+
+    fn encode<'build>(
+        &self,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.0.encode(context)
+    }
+}
+
+impl Request for RefusingCall {
+    type Reply = OwnedTerm;
+}
+
+impl Decode for RefusingCall {
+    type State = ();
+
+    fn begin_decode() -> Self::State {}
+
+    fn resume_decode(
+        _state: &mut Self::State,
+        cursor: &mut DecodeCursor,
+        work_budget: usize,
+    ) -> DecodeProgress<Self> {
+        if work_budget == 0 {
+            return DecodeProgress::Pending { work_charged: 0 };
+        }
+        match cursor.next(false) {
+            dreamvm_nif::DecodeCursorProgress::Value { work_charged } => {
+                let tuple = matches!(
+                    cursor.current().map(|value| value.event()),
+                    Some(DecodeEvent::BeginTuple { arity: 1 })
+                );
+                cursor.consume();
+                if tuple {
+                    DecodeProgress::NeedCapacity {
+                        work_charged,
+                        additional: 1,
+                    }
+                } else {
+                    DecodeProgress::Failed {
+                        error: ConvError::wrong_type("one-tuple request", "term"),
+                        work_charged,
+                    }
+                }
+            }
+            dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => {
+                DecodeProgress::Pending { work_charged }
+            }
+            dreamvm_nif::DecodeCursorProgress::NeedCapacity {
+                work_charged,
+                required,
+            } => DecodeProgress::NeedCursorCapacity {
+                work_charged,
+                required,
+            },
+            dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => DecodeProgress::Failed {
+                error: ConvError::wrong_type("one-tuple request", "empty source"),
+                work_charged,
+            },
+            dreamvm_nif::DecodeCursorProgress::Failed {
+                rejection,
+                work_charged,
+            } => DecodeProgress::Rejected {
+                rejection,
+                work_charged,
+            },
+        }
+    }
+}
+
+struct DecodeRejectionService;
+
+impl TypedGenServer for DecodeRejectionService {
+    type Calls = RefusingCall;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn handle_call_decode_rejected(
+        &mut self,
+        request: OwnedTerm,
+        rejection: OwnedDecodeRejection,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<OwnedTerm, Self> {
+        assert!(matches!(rejection, OwnedDecodeRejection::Storage));
+        let (source, (value,)) = OwnedDecodeSession::<(i64,)>::drive(request.clone(), 32)
+            .expect("the rejected request remains usable by another decoder");
+        drop(source);
+        assert_eq!(value, 91);
+        TypedCallReply::Reply(OwnedTerm::portable_atom(atom("storage_refusal_handled")))
+    }
+
+    fn handle_foreign_call(
+        &mut self,
+        request: OwnedTerm,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<OwnedTerm, Self> {
+        assert_eq!(
+            request.as_portable_atom().map(Atom::as_str),
+            Some("typed_mismatch")
+        );
+        TypedCallReply::Reply(OwnedTerm::portable_atom(atom("typed_mismatch_foreign")))
     }
 }
 
@@ -307,6 +417,46 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
     drop(small_compound_sibling);
     assert_eq!(reply_resource_drops.load(Ordering::SeqCst), 1);
     assert_eq!(nested_resource_drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn typed_service_distinguishes_decode_refusal_from_protocol_mismatch() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("embedded BEAM runtime starts");
+    let node = vm.node().clone();
+    let service = node
+        .spawn_service_blocking(ServiceSpec::typed(|| DecodeRejectionService))
+        .expect("spawn typed decoder-refusal service");
+    let tuple = node
+        .eval_selected_sources_blocking(
+            "erlang",
+            "make_tuple",
+            vec![
+                EncodeSource::from_owned(1_i64),
+                EncodeSource::from_owned(91_i64),
+            ],
+            TIMEOUT,
+        )
+        .expect("build a one-tuple request");
+
+    let rejected = service
+        .call_blocking(RefusingCall(tuple), TIMEOUT)
+        .expect("the rejection callback retains and replies through the call");
+    assert_eq!(
+        rejected.as_portable_atom().map(Atom::as_str),
+        Some("storage_refusal_handled")
+    );
+
+    let foreign = service
+        .call_blocking(
+            RefusingCall(OwnedTerm::portable_atom(atom("typed_mismatch"))),
+            TIMEOUT,
+        )
+        .expect("a typed mismatch still reaches the foreign-call handler");
+    assert_eq!(
+        foreign.as_portable_atom().map(Atom::as_str),
+        Some("typed_mismatch_foreign")
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]

@@ -13,10 +13,12 @@
 //! need direct ETF access implement [`GenServer`] and use
 //! [`ServiceSpec::gen_server`](crate::ServiceSpec::gen_server).
 //!
-//! Messages outside the declared protocol go to channel-specific foreign
-//! callbacks. The safe defaults stop on an unknown call with
-//! `{bad_call, Request}`, and drop unknown casts and info messages. Override a
-//! callback when an open protocol is intentional.
+//! Typed mismatches go to channel-specific foreign callbacks. Projection or
+//! storage refusals go to the channel-specific typed decode-rejection
+//! callbacks, whose default stops with `system_limit` or `badarg`. Unknown
+//! calls stop with `{bad_call, Request}`, and unknown casts and info messages
+//! are dropped. Override the relevant callback when an open protocol is
+//! intentional.
 
 use std::future::Future;
 use std::marker::PhantomData;
@@ -29,7 +31,7 @@ use dreamvm_atom_table::AtomTable;
 
 use dreamvm_messaging::Dest;
 use dreamvm_messaging::{IntoDest, ProcessEffectError, ProcessMonitor, ReplyTo, Request};
-use dreamvm_nif::{ConvError, Decode, Encode, OwnedTerm};
+use dreamvm_nif::{ConvError, Decode, Encode, OwnedDecodeRejection, OwnedTerm};
 
 use dreamvm_nif::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
 #[cfg(test)]
@@ -1018,6 +1020,15 @@ impl<S> TypedAction<S> {
     }
 }
 
+fn decode_rejection_exit_reason(rejection: &OwnedDecodeRejection) -> OwnedTerm {
+    let reason = if matches!(rejection, OwnedDecodeRejection::Storage) {
+        "system_limit"
+    } else {
+        "badarg"
+    };
+    OwnedTerm::portable_atom(Atom::known(reason))
+}
+
 /// Owned BEAM inputs and one-shot state continuation for a typed callback.
 ///
 /// Construct through [`TypedAction::apply`], [`TypedAction::apply_caught`],
@@ -1379,8 +1390,8 @@ impl TypedReplyContext {
 /// A protocol with no valid messages.
 ///
 /// Use this as [`TypedGenServer::Cast`] or [`TypedGenServer::Info`] when a
-/// service does not support that channel. Every term fails to decode and is
-/// passed to the matching channel-specific foreign callback.
+/// service does not support that channel. Every term is a typed mismatch and
+/// is passed to the matching channel-specific foreign callback.
 #[derive(Debug)]
 pub enum NoMessage {}
 
@@ -1454,6 +1465,13 @@ pub enum TypedCallDispatch<S> {
         request: OwnedTerm,
     },
 
+    DecodeRejected {
+        state: S,
+        reply: TypedReplyContext,
+        request: OwnedTerm,
+        rejection: OwnedDecodeRejection,
+    },
+
     DefaultBadCall {
         state: S,
         request: OwnedTerm,
@@ -1519,11 +1537,19 @@ where
     {
         let (source, request) = match decode_selected_owned::<R>(request) {
             Ok(decoded) => decoded,
-            Err(request) => {
+            Err((request, OwnedDecodeRejection::Typed(_))) => {
                 return TypedCallDispatch::Unmatched {
                     state,
                     reply: reply_context,
                     request,
+                };
+            }
+            Err((request, rejection)) => {
+                return TypedCallDispatch::DecodeRejected {
+                    state,
+                    reply: reply_context,
+                    request,
+                    rejection,
                 };
             }
         };
@@ -1553,8 +1579,16 @@ where
     {
         let (source, request) = match decode_selected_owned::<Head>(request) {
             Ok(decoded) => decoded,
-            Err(request) => {
+            Err((request, OwnedDecodeRejection::Typed(_))) => {
                 return Tail::dispatch_owned(state, request, reply_context);
+            }
+            Err((request, rejection)) => {
+                return TypedCallDispatch::DecodeRejected {
+                    state,
+                    reply: reply_context,
+                    request,
+                    rejection,
+                };
             }
         };
         let callback_reply = {
@@ -1692,6 +1726,59 @@ pub trait TypedGenServer: Send + Sized + 'static {
         _context: &mut ServiceContext<'_>,
     ) -> TypedAction<Self> {
         TypedAction::Continue
+    }
+
+    /// Handle a selected call whose typed decoder could not project the
+    /// request. A typed mismatch instead follows `handle_foreign_call` or
+    /// tries the next `calls![...]` alternative.
+    ///
+    /// The callback owns the exact request and codec cause. Its return value
+    /// uses the normal call reply capability, so it can reply, continue, or
+    /// stop. By default the service stops with `system_limit` for storage
+    /// refusal and `badarg` for other codec refusals.
+    fn handle_call_decode_rejected(
+        &mut self,
+        request: OwnedTerm,
+        rejection: OwnedDecodeRejection,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<OwnedTerm, Self> {
+        let reason = decode_rejection_exit_reason(&rejection);
+        drop(request);
+        TypedCallReply::StopNoReply { reason }
+    }
+
+    /// Handle a selected cast whose typed decoder could not project the
+    /// message. A typed mismatch instead follows `handle_foreign_cast`.
+    ///
+    /// The callback owns the exact message and codec cause. By default the
+    /// service stops with `system_limit` for storage refusal and `badarg` for
+    /// other codec refusals.
+    fn handle_cast_decode_rejected(
+        &mut self,
+        message: OwnedTerm,
+        rejection: OwnedDecodeRejection,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
+        let reason = decode_rejection_exit_reason(&rejection);
+        drop(message);
+        TypedAction::Stop { reason }
+    }
+
+    /// Handle a selected info message whose typed decoder could not project
+    /// it. A typed mismatch instead follows `handle_foreign_info`.
+    ///
+    /// The callback owns the exact message and codec cause. By default the
+    /// service stops with `system_limit` for storage refusal and `badarg` for
+    /// other codec refusals.
+    fn handle_info_decode_rejected(
+        &mut self,
+        message: OwnedTerm,
+        rejection: OwnedDecodeRejection,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
+        let reason = decode_rejection_exit_reason(&rejection);
+        drop(message);
+        TypedAction::Stop { reason }
     }
 
     /// Return an owned selected state value for `sys:get_state`.
@@ -2182,6 +2269,17 @@ fn retire_call_dispatch<S>(dispatch: TypedCallDispatch<S>) -> S {
             retire(request);
             state
         }
+        TypedCallDispatch::DecodeRejected {
+            state,
+            reply,
+            request,
+            rejection,
+        } => {
+            retire(reply);
+            retire(request);
+            drop(rejection);
+            state
+        }
         TypedCallDispatch::DefaultBadCall { state, request } => {
             retire(request);
             state
@@ -2296,7 +2394,7 @@ fn dispatch_call_reply<R: Encode + Send + 'static, S: Send + 'static>(
 
 pub(crate) fn decode_selected_owned<T: Decode>(
     source: OwnedTerm,
-) -> Result<(OwnedTerm, T), OwnedTerm> {
+) -> Result<(OwnedTerm, T), (OwnedTerm, OwnedDecodeRejection)> {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
         match session.resume(64) {
@@ -2312,18 +2410,45 @@ pub(crate) fn decode_selected_owned<T: Decode>(
             } => {
                 session = match pending.reserve_cursor_capacity(required) {
                     Ok(session) => session,
-                    Err(failure) => return Err(failure.session.into_source()),
+                    Err(failure) => {
+                        return Err((failure.session.into_source(), OwnedDecodeRejection::Storage));
+                    }
                 };
             }
             OwnedDecodeProgress::NeedCapacity {
                 session: pending, ..
             } => {
-                return Err(pending.into_source());
+                return Err((pending.into_source(), OwnedDecodeRejection::Storage));
             }
             OwnedDecodeProgress::Ready { source, value, .. } => return Ok((source, value)),
-            OwnedDecodeProgress::Failed { source, .. } => return Err(source),
+            OwnedDecodeProgress::Failed {
+                source, rejection, ..
+            } => return Err((source, rejection)),
         }
     }
+}
+
+fn decode_rejected_call<S: TypedGenServer>(
+    mut service: S,
+    request: OwnedTerm,
+    rejection: OwnedDecodeRejection,
+    reply: TypedReplyContext,
+) -> TypedCallDispatch<S> {
+    let fallback_reason = decode_rejection_exit_reason(&rejection);
+    let action = {
+        let mut context = ServiceContext::new(&reply.router);
+        service.handle_call_decode_rejected(request, rejection, &mut context)
+    };
+    let action = match action {
+        TypedCallReply::DefaultBadCall { request } => {
+            crate::process_tier::retire_native_home_value(request);
+            TypedCallReply::StopNoReply {
+                reason: fallback_reason,
+            }
+        }
+        action => action,
+    };
+    dispatch_call_reply(action, service, reply)
 }
 
 pub(crate) fn selected_tuple_field(
@@ -2380,6 +2505,12 @@ async fn serve_typed_owned<T: TypedGenServer>(
                     };
                     dispatch_call_reply(callback_reply, foreign, reply)
                 }
+                TypedCallDispatch::DecodeRejected {
+                    state: rejected,
+                    reply,
+                    request,
+                    rejection,
+                } => decode_rejected_call(rejected, request, rejection, reply),
                 dispatch => dispatch,
             };
             apply_call_dispatch(tx, timer, pid, reply_router, dispatch).await
@@ -2392,9 +2523,13 @@ async fn serve_typed_owned<T: TypedGenServer>(
                     drop(source);
                     action
                 }
-                Err(message) => {
+                Err((message, OwnedDecodeRejection::Typed(_))) => {
                     let mut context = ServiceContext::new(&reply_router);
                     service.handle_foreign_cast(message, &mut context)
+                }
+                Err((message, rejection)) => {
+                    let mut context = ServiceContext::new(&reply_router);
+                    service.handle_cast_decode_rejected(message, rejection, &mut context)
                 }
             };
             apply_action(tx, timer, pid, reply_router, service, action).await
@@ -2407,9 +2542,13 @@ async fn serve_typed_owned<T: TypedGenServer>(
                     drop(source);
                     action
                 }
-                Err(message) => {
+                Err((message, OwnedDecodeRejection::Typed(_))) => {
                     let mut context = ServiceContext::new(&reply_router);
                     service.handle_foreign_info(message, &mut context)
+                }
+                Err((message, rejection)) => {
+                    let mut context = ServiceContext::new(&reply_router);
+                    service.handle_info_decode_rejected(message, rejection, &mut context)
                 }
             };
             apply_action(tx, timer, pid, reply_router, service, action).await
@@ -2606,6 +2745,27 @@ async fn apply_call_dispatch<T: TypedGenServer>(
             }
             TypedCallDispatch::Unmatched { .. } => {
                 unreachable!("typed call fallback is resolved before applying its action")
+            }
+            TypedCallDispatch::DecodeRejected {
+                state,
+                reply,
+                request,
+                rejection,
+            } => {
+                crate::process_tier::retire_native_home_value(request);
+                crate::process_tier::retire_native_home_value(reply);
+                let reason = decode_rejection_exit_reason(&rejection);
+                let _ = tx
+                    .prepare_hosted_exit_owned(pid.to_erly(), reason.clone())
+                    .await;
+                let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut context = ServiceContext::terminal(&reply_router);
+                    state.terminate(reason, &mut context)
+                }));
+                if let Err(payload) = termination {
+                    std::panic::resume_unwind(payload);
+                }
+                Served::Stopped
             }
             TypedCallDispatch::DefaultBadCall { state, request } => {
                 let mut ready = match tx
@@ -2841,12 +3001,31 @@ mod selected_decode_tests {
         let source = OwnedTerm::portable_atom(Atom::known("foreign_message"));
         let source = match decode_selected_owned::<NoMessage>(source) {
             Ok((_source, value)) => match value {},
-            Err(source) => source,
+            Err((source, OwnedDecodeRejection::Typed(_))) => source,
+            Err((_source, rejection)) => {
+                panic!("NoMessage should fail as a typed mismatch: {rejection:?}")
+            }
         };
 
         assert_eq!(
             source.as_portable_atom().map(Atom::as_str),
             Some("foreign_message")
+        );
+    }
+
+    #[test]
+    fn decode_rejection_default_uses_bounded_process_reasons() {
+        assert_eq!(
+            decode_rejection_exit_reason(&OwnedDecodeRejection::Storage)
+                .as_portable_atom()
+                .map(Atom::as_str),
+            Some("system_limit")
+        );
+        assert_eq!(
+            decode_rejection_exit_reason(&OwnedDecodeRejection::Projection)
+                .as_portable_atom()
+                .map(Atom::as_str),
+            Some("badarg")
         );
     }
 }

@@ -235,11 +235,14 @@ on the coroutine until a pid result enters the existing committed send
 transaction. The resolver therefore observes the original pid, dictionary and
 unread mailbox while borrowed, non-Send message inputs remain valid across
 GC. Successful return acknowledges publication, not recipient processing.
-Resolver exceptions and non-pid results preserve `UnroutableDestination`;
+Resolver exceptions and non-pid results return `UnroutableDestination`;
 closed resolution returns `ProcessGone`, and resource or encoding admission
-returns `EncodingUnavailable`. Native-only registry resolution remains
-unroutable, while direct sends retain their existing route. The superseded
-resolver child, message payload and result-route authority are deleted.
+returns `EncodingUnavailable`. This copyable effect error intentionally
+summarizes other resolver failures instead of retaining exception sources.
+`Fiber::call` and `Fiber::multi_call` use their source-preserving result types
+for those failures. Native-only registry resolution remains unroutable, while
+direct sends retain their existing route. The superseded resolver child,
+message payload and result-route authority are deleted.
 
 `eval` runs the MFA in a transient BEAM process and parks the fiber until it
 returns, raises, or reaches its deadline. Raised exceptions retain their class,

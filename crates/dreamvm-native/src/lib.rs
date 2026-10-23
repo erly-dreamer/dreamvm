@@ -667,10 +667,14 @@ pub mod process {
     //! [`TypedCallReply`] type. `ProcessHandle::cast` and `Node::cast` deliver
     //! decoded values to `handle_cast`; a bare send goes to `handle_info`. The
     //! service owns its state, so callbacks update it through `&mut self` and
-    //! return only a [`TypedCallReply`] or [`TypedAction`]. Unknown
-    //! calls stop with `{bad_call, Request}` by default; unknown casts and info
-    //! messages are dropped. Override the matching channel-specific foreign
-    //! callback when the service intentionally accepts an open protocol.
+    //! return only a [`TypedCallReply`] or [`TypedAction`]. Typed mismatches
+    //! use the channel-specific foreign callback: unknown calls stop with
+    //! `{bad_call, Request}` by default, while unknown casts and info messages
+    //! are dropped. Projection or storage refusal uses the matching
+    //! `handle_{call,cast,info}_decode_rejected` callback, whose default stops
+    //! with `system_limit` for storage and `badarg` for other codec refusals.
+    //! Each callback receives the original parsed value and exact
+    //! `OwnedDecodeRejection`; calls retain the ordinary reply capability.
     //! The same request definitions serve Elixir callers, native `Node::call`,
     //! and the service itself.
     //!
@@ -910,7 +914,7 @@ pub mod introspection {
 /// Stability: each item keeps its home module's tier (`candidate` or
 /// `experimental`); both may change before 1.0.
 pub mod prelude {
-    pub use crate::codec::{Bytes, Decode, Encode, OwnedTerm};
+    pub use crate::codec::{Bytes, Decode, Encode, OwnedDecodeRejection, OwnedTerm};
     #[cfg(feature = "beam")]
     pub use crate::embed::DistributedSpawnCleanupLimit;
     // `VmConfigNodeExt` carries `named_node`, which the embedding docs tell

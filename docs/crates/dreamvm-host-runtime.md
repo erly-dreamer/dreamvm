@@ -283,6 +283,14 @@ leaves the context usable; it is not converted back into `Foreign` or retried
 in a host loop. This content boundary does not change which task or thread
 executes a native process body.
 
+Typed gen-server payload decoding keeps the same distinction after open
+envelope parsing. Only `OwnedDecodeRejection::Typed` tries another declared
+call or reaches a foreign callback. Other codec refusals reach
+the channel-specific typed decode-rejection callback with the exact input and
+cause. Its default terminal reason is `system_limit` for storage refusal and
+`badarg` for other codec refusals. A call keeps its original reply capability
+through the ordinary `TypedCallReply` action.
+
 `Node::send_owned` and `ProcessHandle::send_owned`, plus their blocking twins,
 consume an existing `OwnedTerm` directly into this ingress. Both paths resolve
 the same destinations and call the substrate's one iterative destination
