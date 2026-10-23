@@ -950,10 +950,19 @@ pub(crate) struct PendingSelectedSystemProfiles {
     vm: std::sync::Weak<dreamvm_bif_erlang::vm_registries::VmRegistries>,
 }
 
+/// Original execution disposition retained across system publication retry.
+/// A scheduler Service return does not end the logical BEAM turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BeamTurnCompletion {
+    Service,
+    ScheduleOut,
+}
+
 /// The existing completed slot and prepared close retained behind its out edge.
 /// Its outputs are immutable owned values; the original prepared close keeps
 /// its existing selected lifecycle authority until publication.
 pub(crate) struct PendingSelectedCompletedSlot {
+    pub(crate) turn_completion: BeamTurnCompletion,
     pub(crate) driven:
         crate::process_kernel::DrivenBeam<(RunResult, crate::run_loop::PostBeamSlotEffect)>,
     pub(crate) on_load_effect: Option<crate::task::OnLoadCoordinatorTerminalEffect>,

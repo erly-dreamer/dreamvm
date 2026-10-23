@@ -2538,14 +2538,14 @@ impl ResidentCallbackContext<'_, '_> {
         &self,
         delivery: &mut dreamvm_process::PreparedResidentSignalDelivery,
     ) -> Result<Option<DreamRef>, ()> {
-        if !self.monitor_target_is_live(delivery.destination_pid()) {
-            return Ok(None);
-        }
         let Some((reference, observer, name)) =
             self.pending_local_monitor_for(delivery.destination_pid())
         else {
             return Ok(None);
         };
+        if !self.monitor_target_is_live(delivery.destination_pid()) {
+            return Ok(None);
+        }
         delivery.prepend_process_monitor(reference.clone(), observer, name)?;
         Ok(Some(reference))
     }

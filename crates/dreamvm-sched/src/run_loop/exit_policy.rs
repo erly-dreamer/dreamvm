@@ -1111,6 +1111,7 @@ impl Scheduler {
         let pid = prepared.pid().clone();
         self.pending_profile_events
             .push_completed_slot(crate::PendingSelectedCompletedSlot {
+                turn_completion: crate::beam::BeamTurnCompletion::ScheduleOut,
                 driven: crate::process_kernel::DrivenBeam {
                     value: (RunResult::Waiting(pid), super::PostBeamSlotEffect::None),
                     prepared_terminal: Some(prepared),
@@ -1703,6 +1704,7 @@ mod selected_port_owner_close_retry_tests {
         scheduler
             .pending_profile_events
             .push_completed_slot(crate::PendingSelectedCompletedSlot {
+                turn_completion: crate::beam::BeamTurnCompletion::ScheduleOut,
                 driven: crate::process_kernel::DrivenBeam {
                     value: (
                         crate::RunResult::Waiting(owner.clone()),

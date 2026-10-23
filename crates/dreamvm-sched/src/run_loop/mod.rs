@@ -6390,6 +6390,8 @@ impl Scheduler {
             let on_load_terminal_effect = std::cell::RefCell::new(None);
             let selected_schedule_out_retained = std::cell::Cell::new(false);
             let selected_gc_start_trace = std::cell::Cell::new(false);
+            let selected_turn_completion =
+                std::cell::Cell::new(crate::beam::BeamTurnCompletion::Service);
             let query_environment = slot.env;
             let resuming_slot = same_slot.take();
             let mut native_settlement = same_slot_native_settlement.take();
@@ -6468,9 +6470,28 @@ impl Scheduler {
                         );
                     }};
                 }
+                macro_rules! finish_turn_classification {
+                    () => {{
+                        if (reduction_accounting.open && task.interp.fcalls <= 0)
+                            || active_kernel.process().pending_trap.is_some()
+                            || matches!(
+                                &post_effect,
+                                PostBeamSlotEffect::ApplyResult { .. }
+                                    | PostBeamSlotEffect::ApplyException { .. }
+                                    | PostBeamSlotEffect::Autoload { .. }
+                                    | PostBeamSlotEffect::FiberEvalStart { .. }
+                                    | PostBeamSlotEffect::FiberResolverStart { .. }
+                            )
+                        {
+                            selected_turn_completion
+                                .set(crate::beam::BeamTurnCompletion::ScheduleOut);
+                        }
+                    }};
+                }
                 macro_rules! finish_slot {
                     ($result:expr) => {{
                         let result = $result;
+                        finish_turn_classification!();
                         if matches!(
                             task.pending_resident_materialization.as_ref(),
                             Some(crate::task::PendingResidentMaterialization::Send(_))
@@ -8134,6 +8155,8 @@ impl Scheduler {
                             native_settlement,
                             Some(crate::process_kernel::NativeStepOutcome::Yield)
                         ) {
+                            selected_turn_completion
+                                .set(crate::beam::BeamTurnCompletion::ScheduleOut);
                             break (
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
@@ -8645,6 +8668,8 @@ impl Scheduler {
                                 native_settlement,
                                 Some(crate::process_kernel::NativeStepOutcome::Yield)
                             ) {
+                                selected_turn_completion
+                                    .set(crate::beam::BeamTurnCompletion::ScheduleOut);
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -10062,6 +10087,7 @@ impl Scheduler {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                                 resume_ip,
                             }) => {
+                                selected_turn_completion.set(crate::beam::BeamTurnCompletion::ScheduleOut);
                                 break (
                                     Err(InterpError::Yielded { resume_ip }),
                                     slot.take_default_message_wakes(),
@@ -10560,6 +10586,18 @@ impl Scheduler {
                     )
                 };
 
+                if matches!(
+                    &result,
+                    Err(InterpError::WaitingForMessage { .. }
+                        | InterpError::WaitingForTimeout { .. }
+                        | InterpError::Trapped { .. }
+                        | InterpError::Hibernate { .. }
+                        | InterpError::ModuleActivationPending { .. }
+                        | InterpError::CallablePurgePending { .. }
+                        | InterpError::ModuleNotLoaded { .. })
+                ) {
+                    selected_turn_completion.set(crate::beam::BeamTurnCompletion::ScheduleOut);
+                }
                 let result = match result {
                     Err(InterpError::SelectedSendOptionsPending { resume_ip }) => {
                         Err(InterpError::Yielded { resume_ip })
@@ -12329,6 +12367,7 @@ impl Scheduler {
                         .and_then(|seat| seat[0].as_ref())
                         .is_some_and(PendingGc::has_trace),
                 );
+                finish_turn_classification!();
                 (slot_result, post_effect)
             };
             let process_scope = process_accounting.enter();
@@ -12704,6 +12743,7 @@ impl Scheduler {
             }
 
             let completed = crate::PendingSelectedCompletedSlot {
+                turn_completion: selected_turn_completion.get(),
                 driven,
                 on_load_effect: on_load_terminal_effect.borrow_mut().take(),
                 gc_start_trace_pending: selected_gc_start_trace.get(),
@@ -12731,17 +12771,17 @@ impl Scheduler {
         &mut self,
         slot: crate::PendingSelectedCompletedSlot,
     ) -> RunResult {
-        // Every same-turn dispatcher, materialization and native return has
-        // already resumed above. This holder is the actual schedule-out edge:
-        // no other BEAM body may run until its parked MONITOR is published.
-        // Refusal retains the original result and close in the existing FIFO.
+        // Retain the original producer's turn completion across FIFO refusal.
+        // Positive-budget Service, materialization and same-pid callback entry
+        // keep the pending MONITOR through their implementation-only return.
         let observer = match &slot.driven.value.0 {
             RunResult::Yielded(pid)
             | RunResult::Waiting(pid)
             | RunResult::ResidentActionWait(pid) => Some(pid.clone()),
             _ => None,
         };
-        if slot.driven.prepared_terminal.is_none()
+        if slot.turn_completion == crate::beam::BeamTurnCompletion::ScheduleOut
+            && slot.driven.prepared_terminal.is_none()
             && observer.as_ref().is_some_and(|observer| {
                 self.kernel
                     .with_resident_owner(|owner| {
@@ -12754,6 +12794,7 @@ impl Scheduler {
             return RunResult::ProfileDeliveryWait;
         }
         let crate::PendingSelectedCompletedSlot {
+            turn_completion: _,
             driven,
             on_load_effect,
             gc_start_trace_pending,

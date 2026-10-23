@@ -151,10 +151,13 @@ origin metadata before looking up the target. This applies to live and dead
 pids and resolved local names. Another resolved local process monitor, a same-target
 non-message signal, a message to that live target, or actual schedule-out
 publishes it. Self-sends and messages to an already dead target do not.
-Dispatcher reentry and same-turn native restoration retain the pending request;
-quiet native budget refill declines it. The completed-slot FIFO retains the
-original result and close across publication refusal before another BEAM body
-runs. Demonitor cancels an unpublished request without a target withdrawal.
+Dispatcher reentry, retained signal/materialization Service and same-turn native
+restoration retain the pending request; quiet native budget refill declines it.
+The completed-slot holder carries its original Service or schedule-out purpose,
+so a positive-budget implementation return cannot publish a later monitor.
+Actual receive/trap waits, explicit yields and reduction exhaustion publish
+through that holder. Its existing FIFO retains the original result and close
+across publication refusal. Demonitor cancels an unpublished request without a target withdrawal.
 
 Unresolved local names publish their noproc DOWN immediately without arming a
 caller self-fetch. Receive can fetch it; self introspection alone need not.
