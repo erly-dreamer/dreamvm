@@ -7786,6 +7786,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             .as_ref()
             .map_or(value, |roots| roots[0]);
         let mut message = built.exported_root;
+        let mut literal_map_origin = None;
         if kind == 1 {
             // Build the actual incoming HAMT with independent immediate Store
             // inputs. Then author one value token in the SAME stopped B5 for
@@ -7875,12 +7876,36 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                     value_record = Some(selected.source_index);
                 }
             }
+            literal_map_origin = value_record;
             owner.graft_unread_descriptor_field(
                 value_record.expect("the original key token remains present"),
                 1,
                 value,
             );
         }
+        let old_map_origin = if kind == 1 {
+            let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+            let DecodedExecutionWord::External(reference) = message.decode().unwrap() else {
+                panic!()
+            };
+            let map_index = (reference.owner_slot() - 1) as usize;
+            let origin_index = literal_map_origin.expect("the incoming HAMT retains an origin");
+            assert_eq!(
+                source.slot(map_index).unwrap().placement,
+                HeapObjectPlacement::Fragment,
+                "the young message HAMT remains fragment placed"
+            );
+            drop(source);
+            let core = owner.core.as_mut().unwrap();
+            // Model a surviving old origin shared by this newly fragment-
+            // placed HAMT. Minor currently traces it implicitly, so the
+            // later literal graft may update its child while that trace stays.
+            core.cold[origin_index].age = HeapObjectAge::Old;
+            core.cold[origin_index].placement = HeapObjectPlacement::Heap;
+            Some(origin_index)
+        } else {
+            None
+        };
         let mut roots = [message, value, message];
         let (_, release) = version
             .erase(OwnedTerm::portable_small(1).unwrap())
@@ -7898,6 +7923,36 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 &release,
             )
             .unwrap();
+        if let Some(origin_index) = old_map_origin {
+            let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+            let copied = source
+                .record_pointer(origin_index)
+                .unwrap()
+                .2
+                .map_origin()
+                .children[1];
+            let DecodedExecutionWord::Direct(reference) = copied.decode().unwrap() else {
+                panic!("the unread Message copy is a direct tuple")
+            };
+            let (space, index, _) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .unwrap();
+            assert_eq!(space, DirectSpace::Young);
+            assert_eq!(
+                source.start_metadata(space, index).unwrap().placement,
+                HeapObjectPlacement::Fragment,
+                "zero-free Message admission keeps the literal copy in Fragment"
+            );
+            assert_eq!(
+                source.slot(origin_index).unwrap().age,
+                HeapObjectAge::Old,
+                "the graft mutates the still-old MapOrigin"
+            );
+            assert_eq!(
+                source.slot(origin_index).unwrap().placement,
+                HeapObjectPlacement::Heap
+            );
+        }
         if kind == 4 {
             assert_eq!(owner.young_word_len(), before);
             assert!(

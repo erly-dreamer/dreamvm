@@ -298,6 +298,15 @@ safe rewritten prefix publishes complete roots before another fallible edge;
 a later refusal retains that prefix and its import accounting. Residual checks
 inspect actual roots and allocated fields, including garbage, while skipping
 immutable-origin bodies. Origin metadata alone cannot establish completion.
+An unread Fragment Hamt can retain a token to an older resident MapOrigin.
+The literal-copy walk follows that token without filtering by age, then may
+rewrite the old origin's child to the new Fragment copy. Minor currently keeps
+and traces old MapOrigin records implicitly; this edge means physical Old
+preservation can retain that conservative trace, while a young-only Minor
+needs a producer-specific placement or rewrite rule at this graft boundary.
+The ordinary retired-literal path keeps its Major-then-Old relocation purpose;
+this unread Message graft has its separate Fragment placement and must not be
+folded into a generic Young import.
 Resource and MagicRef original-area census counts each shell once, independent
 of payload identity and retained bytes; this leaf admission does not complete
 the persistent literal-area carrier/release cut. Fun literal-area admission and

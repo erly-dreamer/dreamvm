@@ -938,6 +938,21 @@ heap accounting. The preserved census is its test and replacement-publication
 oracle. These stocks do not remove conservative Old tracing or make the
 replacement Minor collector young-only.
 
+The unread literal producer also exposes a concrete old-to-young edge: a
+Fragment Hamt can qualify an older resident MapOrigin and graft its retired
+literal child to a zero-free Message copy that remains Fragment. A focused
+regression records this reachable Old MapOrigin case. Physical Old-buffer
+preservation may retain the current conservative Old trace; the committed
+occupancy stock does not imply that this trace or the full replacement Minor
+has been removed.
+
+The current Inbox range remains exact for ordinary-versus-exclusive
+reachability and admission, but it is not passed into the collection plan as
+an unread placement partition. Minor advances every retained cold slot from
+its source age and changes Fragment placement to Heap for direct and cold
+survivors. The S5 unread-suffix rule is therefore still a collection target,
+not a property delivered by the O(1) stock or the current root-range query.
+
 The retired coallocation made young growth change Old's physical offset.
 Independent buffers remove that constraint, but current replacement collection
 still copies Old and enumerates its occupied objects. The remaining cut is
@@ -1193,12 +1208,17 @@ Every place DREAM could write a reference into an existing object:
 | Destructive tuple update the compiler emits on fresh tuples | Not emitted by DREAM's lowering; OTP's JIT restricts its in-place form to tuples above the high-water mark | `erl_gc.c:578-582` |
 | Flat-map merge reuses map2 and adopts map1's literal keys tuple | No young keys edge is allowed: admit and age the complete literal source cohort with the existing target before changing its keys word, preserving map2's identity | OTP 29.0.5 `erl_map.c::flatmap_merge` mutates `mp2->keys` when map1 has literal keys and map2 wins; abandoned process keys remain occupied until their next collecting generation |
 | HAMT point update | Must not: a new map version shares original off-path nodes and owns the changed path | The current Store/overlay union still needs the complete logical-root cut of 3.4.6; property 8.4 must exercise the replacement |
+| Unread retired-literal graft through a Fragment Hamt into a resident MapOrigin | Yes: the Hamt token can name an Old MapOrigin; the walk follows it without an age check and writes the zero-free Message copy into its child | `storage.rs::visit_unread_descriptor_fields`, `storage.rs::graft_unread_descriptor_field`, `storage/unread_literals.rs`; a focused regression retains the Old MapOrigin while the new child stays Fragment |
 | Process dictionary, mailbox, exception, apply, trace, yielding slab, deferred builders, native frame records | Roots, not heap objects | G4 |
 | Literal areas | Immutable (L1) | |
 
 Any later mutation point must either keep its target young or be listed here
 with a remembered-set entry in the same change; property 8.4 runs every
 mutation-point operation followed by a forced minor and a fresh-copy check.
+The unread graft is the current exception to a no-old-to-young rule. Physical
+Old preservation can retain the existing conservative Old trace, but a
+young-only Minor requires a narrow placement/rewrite rule or a pre-mutation
+barrier for this actual writer.
 
 #### 3.4.6 The OTP geometry model
 
@@ -2342,11 +2362,15 @@ Major followed by replacement relocation. Neither requires preserving Minor.
 **S5d: preserving minor collection** (after S4 commit 4 and complete S5c)
 
 16. **perf(runtime)!: preserve old storage through every admitted Minor.**
-    Young cold-slot index, vacancy and generation reuse, young-only
-    preparation and commit, exact physical-old bound, unread suffix and actual
-    queue-mode conversion; 3.4.7 deletions; property 8.4 and Miri
-    8.6. Laws: zero old object-word and cold-child visits, bounded shallow
-    coordinate checks, stable old storage through independent young growth.
+    Young cold-slot index, vacancy and generation reuse, physical Old
+    preservation with the current conservative Old trace as an explicit
+    intermediate boundary, young-only preparation and commit after closing
+    every Old-to-young writer, exact physical-old bound, unread suffix and
+    actual queue-mode conversion; 3.4.7 deletions; property 8.4 and Miri
+    8.6. Final laws: zero old object-word and cold-child visits, bounded
+    shallow coordinate checks, stable old storage through independent young
+    growth. The Old MapOrigin unread-graft regression must retain the Old
+    origin and Fragment child until its writer is corrected or barriered.
     Files: term collector; gc
     `heap/collection.rs`; scheduler queue-mode conversion and root-range
     consumers, including native homes; slot traversal scratch. Qualify this

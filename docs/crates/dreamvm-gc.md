@@ -625,6 +625,22 @@ OTP heap accounting. Root-range observations still trace ordinary and combined
 reachability and subtract their exact difference; unread mailbox receipts
 cannot replace that query.
 
+Unread retired-literal copies retain Message placement and use a zero-free
+admission, so the copy can remain Fragment. A young Fragment Hamt may follow
+an origin token into an Old MapOrigin and the term graft can replace that old
+child with the Fragment copy. The current Minor collector retains and traces
+Old cold records implicitly. This is a known Old-to-young edge at the unread
+literal producer; the ordinary occupancy stock does not remove that traversal
+or establish young-only collection.
+
+The Inbox root range still supplies exact combined-minus-ordinary reporting,
+but collection prepares from the complete union marks. The current collection
+plan does not use the range to preserve exclusive unread placement: retained
+cold slots age from their own source age, and Fragment placement becomes Heap
+at collection; direct Fragment survivors follow the same placement conversion.
+Keeping exclusive unread cold survivors out of promotion and the mature prefix
+remains an unfinished collection boundary.
+
 The observation's young survivor length comes from the committed stock,
 including the original direct mature prefix and selected cold survivor slots.
 Growth preserves their original ages, fresh appends leave the mature prefix
