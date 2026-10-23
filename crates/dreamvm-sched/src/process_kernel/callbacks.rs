@@ -2534,6 +2534,13 @@ impl ResidentCallbackContext<'_, '_> {
         Some((reference.clone(), process.pid.clone(), name))
     }
 
+    /// Retire the original parked marker after its complete publication wins.
+    pub(crate) fn commit_pending_local_monitor_publication(&mut self, reference: &DreamRef) {
+        let rare = self.selected_relationship_process_mut().rare_mut();
+        assert_eq!(rare.pending_local_monitor.as_ref(), Some(reference));
+        rare.pending_local_monitor = None;
+    }
+
     pub(crate) fn prepare_message_pending_monitor(
         &self,
         delivery: &mut dreamvm_process::PreparedResidentSignalDelivery,

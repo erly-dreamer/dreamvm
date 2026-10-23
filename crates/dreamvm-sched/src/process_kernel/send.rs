@@ -455,7 +455,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
         return Outcome::Miss;
     };
-    if context.pending_local_monitor_for(target).is_some() {
+    if alias.is_some() && context.pending_local_monitor_for(target).is_some() {
         return Outcome::Miss;
     }
     let Some((target, action)) = route.prepare_owner_local_message_copy(context) else {
@@ -1071,6 +1071,7 @@ pub(crate) fn commit_owner_local_send_copy(
     let atoms = context.state.atom_table();
     let receive_vm = vm_registries;
     let lease = context.state.term_domain_lease();
+    let pending_monitor = context.pending_local_monitor_for(&target_pid);
     let mut published = false;
     let mut storage: Option<dreamvm_process::PreparedOwnerLocalArrivalStorage> = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1105,6 +1106,7 @@ pub(crate) fn commit_owner_local_send_copy(
                         front_publication_ready,
                         sender,
                         receive_vm,
+                        pending_monitor.as_ref(),
                         &mut published,
                     ) {
                         OwnerLocalDirectMessageAttempt::Ineligible => None,
@@ -1114,6 +1116,12 @@ pub(crate) fn commit_owner_local_send_copy(
                 });
                 if let Some(completed) = direct {
                     return (true, completed);
+                }
+                if pending_monitor.is_some() {
+                    // A miss retains both original sources. Only the owning
+                    // queued cohort may stage this message with its MONITOR;
+                    // an unprefixed copied arrival would reverse their order.
+                    return (false, false);
                 }
                 if storage.is_none() {
                     storage = dreamvm_process::PreparedOwnerLocalArrivalStorage::try_new().ok();
@@ -1193,6 +1201,13 @@ pub(crate) fn commit_owner_local_send_copy(
         }
         published
     }));
+    if published && let Some((reference, _, _)) = &pending_monitor {
+        // Acceptance survives a peer-restoration incident. The same sender
+        // must never replay either the installed monitor or copied message.
+        context.commit_pending_local_monitor_publication(reference);
+        #[cfg(feature = "test-observability")]
+        crate::effect_counters::record_direct_monitor_send_publication();
+    }
     match outcome {
         Ok(true) => Err(()),
         Ok(false) => Ok(route),
@@ -1237,6 +1252,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
     front_publication_ready: bool,
     sender: &DreamPid,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    pending_monitor: Option<&(DreamRef, DreamPid, Option<AtomIndex>)>,
     published: &mut bool,
 ) -> OwnerLocalDirectMessageAttempt {
     if target.is_encode_fenced()
@@ -1259,6 +1275,13 @@ pub(crate) fn try_commit_owner_local_direct_message(
         Ok(prepared) => prepared,
         Err(_) => return OwnerLocalDirectMessageAttempt::Ineligible,
     };
+    if pending_monitor.is_some_and(|(_, _, name)| {
+        process
+            .try_reserve_selected_process_monitor_target(name.is_some())
+            .is_err()
+    }) {
+        return OwnerLocalDirectMessageAttempt::Ineligible;
+    }
     let bookmark = prepared.selected_message_bookmark();
     let routes = match prepare_selected_receive_trace_routes(vm, process) {
         Ok(routes) => routes,
@@ -1289,6 +1312,12 @@ pub(crate) fn try_commit_owner_local_direct_message(
             unreachable!("one prequalified graph copy fills its direct Inbox root");
         }
         // All fallible reservation, trace, and copy work has completed.
+        // Consume the original MONITOR before its message under the same
+        // quiet receiver owner. This is the canonical target fold, using its
+        // preadmitted maps; no later arrival or receiver opcode can interleave.
+        if let Some((reference, observer, name)) = pending_monitor {
+            process.record_incoming_monitor(reference.clone(), observer.clone(), name.clone());
+        }
         // The following publication tail allocates no new storage.
         process.inbox.publish_owner_local_direct_message(prepared);
         if let Some(receive_trace) = receive_trace {

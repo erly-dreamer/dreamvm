@@ -820,13 +820,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         priority: bool,
         message: dreamvm_term::ExecutionWord,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
-        if self
-            .process()
-            .rare_opt()
-            .is_some_and(|rare| rare.pending_local_monitor.is_some())
-        {
-            return Ok(route);
-        }
         if let Some((target_pid, action)) =
             route.prepare_owner_local_message_copy(&mut self.context)
         {
@@ -844,7 +837,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 action,
             );
         }
-        if route.same_owner_arrival_pid().is_none() {
+        if route
+            .same_owner_arrival_pid()
+            .is_none_or(|target| self.context.pending_local_monitor_for(target).is_some())
+        {
             return Ok(route);
         }
         let from = dreamvm_resources::SelectedMessageFrom::Process(self.process().pid.clone());
@@ -959,8 +955,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         else {
             unreachable!("the selected send dispatcher preserves its exact phase");
         };
-        let destination = if self.process().rare_opt().is_none_or(|rare| rare.pending_local_monitor.is_none())
-            && routes.is_empty()
+        let destination = if routes.is_empty()
             // A trace destination exists even for an ordinary tokenless send.
             // Current tokens still require canonical propagation and events.
             && !(seq_trace_receiver.is_some() && self.process().has_selected_seq_trace_token())

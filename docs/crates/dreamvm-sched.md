@@ -180,8 +180,14 @@ Single-scheduler delivery uses exact local resident admission without creating
 a shared route or notice. Eligible same-owner copies may build directly into
 the stopped receiver's inbox after reserving all roots, lane and trace work.
 An older arrival, unsupported graph, trace/token requirement or capacity miss
-keeps the staged path. Accepted publication is never replayed after peer
-restoration or sender settlement refuses.
+keeps the staged path. A matching pending local MONITOR can join a quiet
+receiver's direct copy: its canonical target maps reserve before copying, and
+its target half installs before the copied message publishes under that same
+stopped owner. A copy or admission miss retains the original monitor and
+message for their queued cohort; it cannot stage an unprefixed copied message.
+An unrelated pending monitor does not disable copying to another target.
+Accepted publication is never replayed after peer restoration or sender
+settlement refuses.
 
 An Action or wake is a prompt to service the exact resident, not permission to
 run bytecode. General Service owns ordered signal folding and retained trace,

@@ -731,6 +731,225 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
     }
 }
 
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+#[test]
+fn quiet_monitor_message_copy_is_atomic_and_preserves_misses() {
+    let outcome = std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack)
+        .unwrap()
+        .join();
+    if let Err(incident) = outcome {
+        std::panic::resume_unwind(incident);
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Pid,
+        Name,
+        Unrelated,
+        OlderArrival,
+        CopyCapacity,
+    }
+    for case in [
+        Case::Pid,
+        Case::Name,
+        Case::Unrelated,
+        Case::OlderArrival,
+        Case::CopyCapacity,
+    ] {
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "selected_send_destinations",
+        ))
+        .unwrap();
+        let module =
+            dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .unwrap();
+        let receiver = scheduler.spawn_activated_module(
+            Arc::clone(&module),
+            crate::EntryPoint {
+                function: scheduler.atom_table().intern("receive_two").unwrap(),
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        let mut waiting = false;
+        for _ in 0..32 {
+            if matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &receiver)
+            {
+                waiting = true;
+                break;
+            }
+        }
+        assert!(waiting);
+        if matches!(case, Case::OlderArrival) {
+            assert!(scheduler.kernel.test_deliver_owned_message(
+                &receiver,
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("older_arrival"))
+            ));
+        }
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler.atom_table().intern("bang_wait").unwrap(),
+                &[erly_etf::Term::Pid(receiver.to_erly()), erly_etf::Term::Nil],
+            )
+            .unwrap();
+        let sender = scheduler.spawn_activated_module(
+            module,
+            entry,
+            SpawnOpts {
+                min_heap_size: Some(4096),
+                ..SpawnOpts::default()
+            },
+        );
+        let reference = scheduler.kernel.state.mint_ref();
+        let name = scheduler
+            .atom_table()
+            .intern("quiet_copy_monitor_name")
+            .unwrap();
+        let node = scheduler
+            .atom_table()
+            .intern(receiver.node_atom().as_str())
+            .unwrap();
+        let unrelated = scheduler
+            .kernel
+            .state
+            .identity_domain()
+            .mint_pid(99999, 0)
+            .unwrap();
+        let address = scheduler
+            .kernel
+            .residents
+            .observe(&sender)
+            .unwrap()
+            .unwrap();
+        let limit = std::sync::atomic::AtomicU64::new(0);
+        let driven = scheduler
+            .kernel
+            .drive_selected_beam(
+                None,
+                usize::MAX,
+                Some((&sender, address)),
+                false,
+                &Cell::new(true),
+                &limit,
+                None,
+                |scope| {
+                    let (_task, mut source, mut resident) = scope.into_parts();
+                    let process = resident.process_mut();
+                    process
+                        .try_reserve_selected_process_monitor_origin()
+                        .unwrap();
+                    if matches!(case, Case::Name) {
+                        process.commit_selected_local_name_monitor_origin(
+                            reference.clone(),
+                            name.clone(),
+                            node.clone(),
+                            receiver.clone(),
+                        );
+                    } else {
+                        process.commit_selected_process_monitor_origin(
+                            reference.clone(),
+                            if matches!(case, Case::Unrelated) {
+                                unrelated.clone()
+                            } else {
+                                receiver.clone()
+                            },
+                        );
+                    }
+                    process.rare_mut().pending_local_monitor = Some(reference.clone());
+                    let message = if matches!(case, Case::CopyCapacity) {
+                        // The source fits its own vacant tail, while the receiver's
+                        // default incoming allowance cannot admit this tuple.
+                        source
+                            .try_put_tuple(&vec![source.nil(); 1024])
+                            .unwrap()
+                            .unwrap()
+                    } else {
+                        source.nil()
+                    };
+                    let route = resident
+                        .context
+                        .state
+                        .prepare_resident_delivery_route(&receiver)
+                        .unwrap()
+                        .unwrap();
+                    let mut containment = resident
+                        .prepare_running_process_bif_postpublication_containment()
+                        .unwrap();
+                    let accepted = resident
+                        .try_running_same_owner_send_copy(
+                            &mut containment,
+                            &mut source,
+                            route,
+                            false,
+                            message,
+                        )
+                        .is_err();
+                    let expected = !matches!(case, Case::OlderArrival | Case::CopyCapacity);
+                    assert_eq!(accepted, expected, "{case:?}");
+                    assert!(containment.terminal.holder_drop_panic.is_none());
+                    source.with_term_ref(message, |_| ()).unwrap();
+                    assert_eq!(
+                        resident
+                            .process()
+                            .rare_opt()
+                            .unwrap()
+                            .pending_local_monitor
+                            .as_ref(),
+                        if expected && !matches!(case, Case::Unrelated) {
+                            None
+                        } else {
+                            Some(&reference)
+                        },
+                        "the original marker follows complete acceptance: {case:?}"
+                    );
+                    resident
+                        .context
+                        .residents
+                        .with_stopped_peer_terms(&receiver, |process, _, _, _| {
+                            assert_eq!(
+                                process.inbox.message_len(),
+                                usize::from(expected),
+                                "{case:?}"
+                            );
+                            let installed = process
+                                .rare_opt()
+                                .and_then(|rare| rare.monitors_in.get(&reference));
+                            assert_eq!(
+                                installed,
+                                (expected && !matches!(case, Case::Unrelated)).then_some(&sender),
+                                "a refused copy cannot publish its MONITOR: {case:?}"
+                            );
+                            let installed_name = process
+                                .rare_opt()
+                                .and_then(|rare| rare.name_monitors_in.get(&reference));
+                            assert_eq!(installed_name, matches!(case, Case::Name).then_some(&name));
+                            assert_eq!(
+                                process.has_staged_arrival(),
+                                matches!(case, Case::OlderArrival),
+                                "a matching miss cannot stage an unprefixed message: {case:?}"
+                            );
+                        })
+                        .unwrap()
+                        .unwrap();
+                },
+                |_, _, _| {},
+            )
+            .unwrap()
+            .unwrap();
+        assert!(driven.prepared_terminal.is_none());
+    }
+}
+
 #[cfg(feature = "beam")]
 #[test]
 fn decided_spawn_quota_refusal_survives_storage_retry_and_quota_release() {

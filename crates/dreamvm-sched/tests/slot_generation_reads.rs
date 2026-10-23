@@ -13,7 +13,7 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
 use erly_etf::Term;
 
-fn custody_counts(module_name: &str, rounds: i32) -> (u64, u64) {
+fn custody_counts(module_name: &str, rounds: i32) -> (u64, u64, u64) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -71,6 +71,7 @@ fn custody_counts(module_name: &str, rounds: i32) -> (u64, u64) {
     let before = scheduler.test_generation_reads();
     let local_parts_before =
         dreamvm_term::storage_access_observation::snapshot().pid_local_parts_calls;
+    drop(dreamvm_sched::effect_counters::take());
     let pid = scheduler.spawn_activated_module(entry_module.unwrap(), entry, SpawnOpts::default());
     for _ in 0..500_000 {
         match scheduler.run_one() {
@@ -89,6 +90,7 @@ fn custody_counts(module_name: &str, rounds: i32) -> (u64, u64) {
                     scheduler.test_generation_reads() - before,
                     dreamvm_term::storage_access_observation::snapshot().pid_local_parts_calls
                         - local_parts_before,
+                    dreamvm_sched::effect_counters::take().direct_monitor_sends_published,
                 );
             }
             RunResult::Exception(
@@ -115,8 +117,15 @@ fn assert_zero_per_operation(module: &'static str) {
     std::thread::Builder::new()
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
-            let (short, short_local_parts) = custody_counts(module, 80);
-            let (long, long_local_parts) = custody_counts(module, 240);
+            let (short, short_local_parts, short_monitor_copies) = custody_counts(module, 80);
+            let (long, long_local_parts, long_monitor_copies) = custody_counts(module, 240);
+            if module == "ping_pong_bench" {
+                assert!(short_monitor_copies > 0,
+                    "real gen_server requests exercise the MONITOR/message copy transaction");
+                assert!(long_monitor_copies > short_monitor_copies,
+                    "additional gen_server calls must keep using the direct cohort consumer: \
+                     short {short_monitor_copies}, long {long_monitor_copies}");
+            }
             // Each run starts the same number of residents and performs the
             // same final read/stop protocol. Only loop operations increase.
             assert_eq!(long, short,
@@ -146,5 +155,29 @@ fn ring_hops_do_not_read_directory_generations() {
 
 #[test]
 fn gen_server_calls_do_not_read_directory_generations() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let fixture = dreamvm_test_fixtures::fixture_path("ping_pong_bench");
+    let directory = fixture.parent().unwrap();
+    let eval = format!(
+        r#"{{module,g1_counter}} = code:load_abs("{}/g1_counter"), {{module,ping_pong_bench}} = code:load_abs("{}/ping_pong_bench"), 80 = ping_pong_bench:run(80), 240 = ping_pong_bench:run(240), io:format("GEN_SERVER_MONITOR_COPY_PASS~n"), halt()."#,
+        directory.display(),
+        directory.display(),
+    );
+    let output = std::process::Command::new("timeout")
+        .args(["--kill-after=5s", "30s"])
+        .arg(otp.executable("erl").unwrap())
+        .args(["-noshell", "+S", "1:1", "-eval", &eval])
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_FLAGS")
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "OTP gen_server failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"GEN_SERVER_MONITOR_COPY_PASS\n");
     assert_zero_per_operation("ping_pong_bench");
 }

@@ -263,6 +263,8 @@ pub mod effect_counters {
         pub fitting_effect_containment_preparations: u64,
         /// Fitting Dispatcher sends that publish without a caught incident.
         pub fitting_sends_published: u64,
+        /// Quiet receiver copies that publish their original pending MONITOR.
+        pub direct_monitor_sends_published: u64,
         /// Alias publications through the fitting Dispatcher consumer.
         pub fitting_alias_sends_published: u64,
         /// Original synchronous relationship results installed in dispatch.
@@ -346,6 +348,10 @@ pub mod effect_counters {
 
     pub(crate) fn record_fitting_send_publication() {
         COUNTS.with(|counts| counts.borrow_mut().fitting_sends_published += 1);
+    }
+
+    pub(crate) fn record_direct_monitor_send_publication() {
+        COUNTS.with(|counts| counts.borrow_mut().direct_monitor_sends_published += 1);
     }
 
     pub(crate) fn record_dispatcher_run() {
