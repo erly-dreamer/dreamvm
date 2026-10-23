@@ -353,30 +353,13 @@ fn child(source: &OwnedTerm, index: usize) -> Result<OwnedTerm, OwnedDecodeRejec
 }
 
 fn assert_tuple(source: &OwnedTerm, arity: usize) -> Result<(), OwnedDecodeRejection> {
-    struct Shape(usize);
-    impl OwnedTermBoundedVisitor for Shape {
-        type Error = bool;
-        fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), bool> {
-            Err(
-                matches!(event, OwnedTermBoundedVisitEvent::BeginTuple { arity } if arity == self.0),
-            )
-        }
-    }
-    let mut cursor = OwnedTermVisitCursor::new(source.clone());
-    loop {
-        match cursor.resume(&mut Shape(arity), 1) {
-            Ok(OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => cursor
-                .reserve_work_capacity(required)
-                .map_err(|_| OwnedDecodeRejection::Storage)?,
-            Ok(OwnedTermVisitCursorProgress::Pending { .. }) => {}
-            Err(failure) => {
-                return match failure.rejection {
-                    OwnedTermVisitCursorRejection::Visitor(true) => Ok(()),
-                    _ => Err(shape_error()),
-                };
-            }
-            _ => return Err(shape_error()),
-        }
+    match arity {
+        2 => try_decode_owned::<(OwnedTerm, OwnedTerm)>(source.clone()).map(|_| ()),
+        5 => try_decode_owned::<(OwnedTerm, OwnedTerm, OwnedTerm, OwnedTerm, OwnedTerm)>(
+            source.clone(),
+        )
+        .map(|_| ()),
+        _ => Err(shape_error()),
     }
 }
 

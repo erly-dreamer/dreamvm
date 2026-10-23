@@ -243,11 +243,18 @@ pub enum EvalError {
     Raised(BeamException),
     /// The reply arrived but did not decode into the requested Rust type. The
     /// exact owned source is retained for inspection or retry.
-    Decode { source: OwnedTerm, error: ConvError },
+    Decode {
+        /// Exact owned reply, available for inspection or retry.
+        source: OwnedTerm,
+        /// Typed shape or value-conversion error.
+        error: ConvError,
+    },
     /// Source projection or bounded storage refused the reply. The exact
     /// owned source remains available to the caller.
     DecodeRejected {
+        /// Exact owned reply, retained after cursor refusal.
         source: OwnedTerm,
+        /// Projection or storage refusal from the checked source cursor.
         rejection: OwnedDecodeRejection,
     },
     /// The VM reply did not have the protocol shape required by the operation.
@@ -4485,11 +4492,18 @@ pub enum CallError {
     ServerDown(OwnedTerm),
     /// The reply did not decode into the requested reply type. The exact
     /// owned source remains available for inspection or retry.
-    Decode { source: OwnedTerm, error: ConvError },
+    Decode {
+        /// Exact owned reply, available for inspection or retry.
+        source: OwnedTerm,
+        /// Typed shape or value-conversion error.
+        error: ConvError,
+    },
     /// Source projection or bounded storage refused the reply. The exact
     /// owned source remains available to the caller.
     DecodeRejected {
+        /// Exact owned reply, retained after cursor refusal.
         source: OwnedTerm,
+        /// Projection or storage refusal from the checked source cursor.
         rejection: OwnedDecodeRejection,
     },
     /// The reply did not have the `{Tag, Reply}` gen-call shape. The complete
