@@ -1573,9 +1573,11 @@ impl Scheduler {
                 // system tasks. This path never dispatches the saved BEAM
                 // task or scans ordinary mailbox messages.
 
-                if !self
-                    .service_suspended_process_signals_with_service(pid, may_service_selected_tasks, service_progress)
-                {
+                if !self.service_suspended_process_signals_with_service(
+                    pid,
+                    may_service_selected_tasks,
+                    service_progress,
+                ) {
                     return false;
                 }
 
@@ -2504,7 +2506,11 @@ impl Scheduler {
         let may_service = !self.kernel.resident_has_pending_service(pid);
 
         let mut service_progress = false;
-        if !self.service_suspended_process_signals_with_service(pid, may_service, &mut service_progress) {
+        if !self.service_suspended_process_signals_with_service(
+            pid,
+            may_service,
+            &mut service_progress,
+        ) {
             self.nominate_selected_resident_service(pid, 0);
         }
     }
@@ -2557,7 +2563,9 @@ impl Scheduler {
             return true;
         }
 
-        if may_service_selected_tasks && !self.service_selected_parked_system_tasks(pid, service_progress) {
+        if may_service_selected_tasks
+            && !self.service_selected_parked_system_tasks(pid, service_progress)
+        {
             return false;
         }
         true
@@ -2573,11 +2581,7 @@ impl Scheduler {
     /// own wake, retaining the barrier for the next owner-service turn.
     // An ordinary purge may first need to fold a nonfatal prefix so its
     // following reply can enter from the original retained arrival suffix.
-    fn service_parked_process_liveness(
-        &mut self,
-        pid: &DreamPid,
-        service_progress: &mut bool,
-    ) {
+    fn service_parked_process_liveness(&mut self, pid: &DreamPid, service_progress: &mut bool) {
         let should_serve = self
             .kernel
             .with_resident(pid, |process| {
@@ -21355,13 +21359,14 @@ mod monitor_unlink_order_tests {
                 let mut drain =
                     dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
                 let mut signals = Vec::new();
-                while let Some(front) = drain.claim_front() {
-                    for entry in front.seal_admission_and_retire() {
-                        let StagedEntry::Signal(signal) = entry else {
-                            panic!("the fixture sends only relationship signals");
-                        };
-                        signals.push(signal.into_resident_signal());
-                    }
+                let front = drain
+                    .claim_front()
+                    .expect("the relationship prefix is queued");
+                for entry in front.seal_admission_and_retire() {
+                    let StagedEntry::Signal(signal) = entry else {
+                        panic!("the fixture sends only relationship signals");
+                    };
+                    signals.push(signal.into_resident_signal());
                 }
                 let mut signals = signals.into_iter();
                 assert!(
