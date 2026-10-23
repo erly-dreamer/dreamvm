@@ -8015,10 +8015,6 @@ impl<'owner> LiveB5Source<'owner> {
         Ok((slot, DescriptorRecordPlan { kind, index }, &record.record))
     }
 
-    fn cold_is_vacant(&self, index: usize) -> bool {
-        self.core.cold_is_vacant(index)
-    }
-
     fn young_range_is_vacant(
         &self,
         start: usize,
@@ -9685,7 +9681,7 @@ fn remap_prepared_term_build_tail_slots(
     )],
     exported_root: &mut ExecutionWord,
 ) -> Result<(), RegionSetTermBuildRejection> {
-    let mut remap_value = |value: usize, word: &mut ExecutionWord| {
+    let remap_value = |value: usize, word: &mut ExecutionWord| {
         let Some(PreparedTermBuildValue::Node(node_index)) = plan.values.get(value) else {
             return Ok(());
         };
@@ -9772,7 +9768,7 @@ fn remap_prepared_term_build_tail_slots(
         let Some(record) = record.as_mut() else {
             continue;
         };
-        let mut rewrite_child = |word: &mut ExecutionWord| {
+        let rewrite_child = |word: &mut ExecutionWord| {
             *word = remap_cold_append_word(source, first_logical_slot, slots, *word)
                 .map_err(map_term_build_relocation_rejection)?
                 .0;

@@ -213,9 +213,10 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         .descriptor_reference(NonZeroU32::new(1).unwrap())
         .unwrap();
     assert_eq!(current_map.generation, old_map.generation);
-    let current_store = owner.project_hamt_descriptor(current_map).unwrap();
-    assert!(Arc::ptr_eq(&current_store.store, &store));
-    drop(current_store);
+    {
+        let current_store = owner.project_hamt_descriptor(current_map).unwrap();
+        assert!(Arc::ptr_eq(&current_store.store, &store));
+    }
     assert!(matches!(
         owner.project_descriptor(stale_young),
         Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
