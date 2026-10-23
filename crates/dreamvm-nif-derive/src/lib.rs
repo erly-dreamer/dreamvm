@@ -1548,10 +1548,22 @@ fn selected_decode_map_struct_impl(
         field_types.push(field_ty.clone());
         field_idents.push(field_ident.clone());
 
-        let missing_value = if optional {
-            quote!(::core::option::Option::None)
+        if optional {
+            missing_steps.push(quote! {
+                if __state.values.#tuple_index.is_none() {
+                    __state.values.#tuple_index = ::core::option::Option::Some(
+                        ::core::option::Option::None,
+                    );
+                }
+            });
         } else if attrs.default {
-            quote!(::core::default::Default::default())
+            missing_steps.push(quote! {
+                if __state.values.#tuple_index.is_none() {
+                    __state.values.#tuple_index = ::core::option::Option::Some(
+                        ::core::default::Default::default(),
+                    );
+                }
+            });
         } else {
             missing_steps.push(quote! {
                 if __state.values.#tuple_index.is_none() {
@@ -1564,13 +1576,7 @@ fn selected_decode_map_struct_impl(
                     };
                 }
             });
-            continue;
-        };
-        missing_steps.push(quote! {
-            if __state.values.#tuple_index.is_none() {
-                __state.values.#tuple_index = ::core::option::Option::Some(#missing_value);
-            }
-        });
+        }
 
         field_steps.push(quote! {
             if __state.active == ::core::option::Option::Some(#index) {

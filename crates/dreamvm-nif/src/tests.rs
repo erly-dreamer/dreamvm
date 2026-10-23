@@ -401,14 +401,62 @@ fn selected_resource_codec_keeps_one_exact_allocation_and_typed_rejection() {
             .unwrap()
     );
 
-    match OwnedDecodeSession::<Resource<u64>>::new(owned.clone()).resume(1) {
-        OwnedDecodeProgress::Failed {
-            source: rejected,
-            rejection: OwnedDecodeRejection::Typed(_),
-            work_charged: 1,
-        } => drop(rejected),
-        _ => panic!("a different resource type must reject and return its owner"),
-    }
+    let original = owned.clone();
+    let mut mismatch = OwnedDecodeSession::<Resource<u64>>::new(owned.clone());
+    let mut work = 0;
+    let mut slices = 0;
+    let rejected = loop {
+        slices += 1;
+        assert!(slices <= 32, "resource mismatch must stay bounded");
+        match mismatch.resume(1) {
+            OwnedDecodeProgress::Pending {
+                session,
+                work_charged,
+            } => {
+                assert!(work_charged <= 1);
+                work += work_charged;
+                mismatch = session;
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                work_charged,
+            } => {
+                assert!(work_charged <= 1);
+                work += work_charged;
+                mismatch = session
+                    .reserve_cursor_capacity(required)
+                    .unwrap_or_else(|failure| failure.session);
+            }
+            OwnedDecodeProgress::Failed {
+                source,
+                rejection: OwnedDecodeRejection::Typed(error),
+                work_charged,
+            } => {
+                assert!(work_charged <= 1);
+                work += work_charged;
+                assert_eq!(
+                    error,
+                    ConvError::wrong_type(std::any::type_name::<u64>(), "resource")
+                );
+                assert!(source.has_same_retained_root(&original));
+                break source;
+            }
+            OwnedDecodeProgress::NeedCapacity { .. } => {
+                panic!("resource mismatch does not allocate decoder output")
+            }
+            OwnedDecodeProgress::Ready { .. } => {
+                panic!("a different resource type must reject")
+            }
+            OwnedDecodeProgress::Failed { rejection, .. } => {
+                panic!("resource mismatch must be typed, got {rejection:?}")
+            }
+        }
+    };
+    assert!(work > 0 && work <= 32);
+    let (retry_source, retried) = drive::<Resource<Tracked>>(OwnedDecodeSession::new(rejected));
+    assert!(retried.as_resource_ref().ptr_eq(&expected));
+    drop((retry_source, retried));
     match OwnedDecodeSession::<Resource<Tracked>>::new(OwnedTerm::portable_small(7).unwrap())
         .resume(1)
     {

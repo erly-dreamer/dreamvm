@@ -127,7 +127,8 @@ Use `f64` when that is not acceptable.
 A bare `Option<T>` uses the `nil` atom. An optional field in a derived map is
 different: `None` means that the key is absent. `Some(atom("nil"))` and
 `None` have the same bare wire shape, so avoid that combination when the
-difference matters.
+difference matters. The empty list is distinct from the atom: for example,
+`Some(Vec::<u64>::new())` decodes from and encodes to `[]`.
 
 Rust's unit value `()` uses the empty tuple `{}`, matching Rustler. It is not
 the atom `nil` and does not stand for an application-level `:ok`; use a fixed

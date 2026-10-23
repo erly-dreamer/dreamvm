@@ -4,6 +4,17 @@
 
 use super::*;
 
+fn map_store_materialization_rejection(
+    rejection: crate::OwnedTermImportBatchPreparationRejection<core::convert::Infallible>,
+) -> FragmentHeapCopyRejection {
+    match rejection {
+        crate::OwnedTermImportBatchPreparationRejection::Storage => {
+            FragmentHeapCopyRejection::Allocation
+        }
+        _ => FragmentHeapCopyRejection::InvalidRoot,
+    }
+}
+
 impl RegionSetOwner {
     /// Consume an entirely resident selection without moving its owner.
     /// Mixed selections retain their original batch for the moving installer.
@@ -1669,6 +1680,32 @@ impl RegionSetOwner {
         faults: OwnedTermImportBatchFaultSelector,
     ) -> Result<Option<RegionSetOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>
     {
+        fn reject_pretransit_sources(
+            shared: Box<[PreparedSharedOwnedTermImport]>,
+            rejection: FragmentHeapCopyRejection,
+        ) -> RegionSetFragmentInstallFailure {
+            let retirement_incident = shared
+                .into_vec()
+                .into_iter()
+                .fold(false, |incident, source| {
+                    source.retire_contained() || incident
+                });
+            RegionSetFragmentInstallFailure {
+                rejection: map_fragment_install_rejection(rejection),
+                retirement_incident,
+            }
+        }
+
+        let prepared = match prepared.materialize_store_sources(lease) {
+            Ok(prepared) => prepared,
+            Err((prepared, rejection)) => {
+                let (_, shared) = prepared.into_import_parts();
+                return Err(reject_pretransit_sources(
+                    shared,
+                    map_store_materialization_rejection(rejection),
+                ));
+            }
+        };
         let incoming_message_copy = prepared.incoming_message_copy;
         let (roles, shared) = prepared.into_import_parts();
         let mut sources = Vec::new();
@@ -2405,9 +2442,21 @@ impl RegionSetOwner {
 
         let PreparedImportedTermBuild {
             roles,
-            shared,
+            mut shared,
             plan,
         } = prepared;
+        let materialization = shared.iter_mut().try_for_each(|source| match source {
+            PreparedImportedTermBuildSource::ModuleLiteral(_) => Ok(()),
+            PreparedImportedTermBuildSource::OwnedTerm(source) => {
+                source.materialize_persistent_map(lease)
+            }
+        });
+        if let Err(rejection) = materialization {
+            return Err(reject_sources(
+                shared,
+                map_store_materialization_rejection(rejection),
+            ));
+        }
         let constructed_objects = plan
             .node_placements
             .iter()
@@ -3720,13 +3769,10 @@ impl RegionSetOwner {
             Ok(prepared) => prepared,
             Err((prepared, rejection)) => {
                 let (_, shared) = prepared.into_import_parts();
-                let rejection = match rejection {
-                    crate::OwnedTermImportBatchPreparationRejection::Storage => {
-                        FragmentHeapCopyRejection::Allocation
-                    }
-                    _ => FragmentHeapCopyRejection::InvalidRoot,
-                };
-                return Err(reject_pretransit_sources(shared, rejection));
+                return Err(reject_pretransit_sources(
+                    shared,
+                    map_store_materialization_rejection(rejection),
+                ));
             }
         };
         let incoming_message_copy = prepared.incoming_message_copy;

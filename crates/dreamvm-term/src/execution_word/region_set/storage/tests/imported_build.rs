@@ -5919,6 +5919,77 @@ fn production_same_vm_owned_binary_cohort_retires_source_and_output_fault_rolls_
 }
 
 #[test]
+fn persistent_store_sources_reject_before_nonmoving_or_fused_copy_planning() {
+    use core::convert::Infallible;
+
+    let source_domain = Domain::new();
+    let destination_domain = Domain::new();
+    let _fragments = HamtFragmentDomain::new(&source_domain.vm);
+    let pairs = (0..40)
+        .map(|value| (persistent_small(value), persistent_small(value)))
+        .collect();
+    let store = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(source_domain.vm.clone(), pairs).unwrap(),
+    );
+    let edge = PersistentNestedStoreEdge::from_shared(store);
+    let (fragment, _) = seal_nested_store_owned_fragment(&source_domain.lease, &edge).unwrap();
+    let shared = fragment.into_shared().unwrap();
+    let source = PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), 0)
+        .unwrap()
+        .into_persistent_term_owned()
+        .unwrap();
+    let source_survivor = source.clone();
+
+    let mut owned = Some(vec![source.clone()]);
+    let original_batch = owned.as_ref().unwrap().as_ptr();
+    let mut destination = RegionSetOwner::build_empty(&destination_domain.lease).unwrap();
+    let before = owner_projection_state(&destination);
+    let nonmoving = destination
+        .try_install_same_vm_owned_term_import_batch(
+            &destination_domain.lease,
+            &mut owned,
+            |_| -> Result<AtomIndex, Infallible> { unreachable!("map keys are immediate") },
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        nonmoving.rejection,
+        RegionSetFragmentInstallRejection::InvalidSource
+    );
+    assert!(!nonmoving.retirement_incident);
+    assert_eq!(owned.as_ref().unwrap().as_ptr(), original_batch);
+    assert!(owned.as_ref().unwrap()[0].has_same_retained_root(&source_survivor));
+    assert_eq!(owner_projection_state(&destination), before);
+
+    let prepared = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let value = builder.existing(roots.get(0).unwrap())?;
+        builder.select_result(value)
+    })
+    .unwrap()
+    .prepare_same_vm_owned_term_term_build(vec![source.clone()], |atom| {
+        Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+    })
+    .unwrap();
+    let fused = destination
+        .install_prepared_same_vm_owned_term_term_build(
+            &destination_domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        fused.rejection,
+        RegionSetFragmentInstallRejection::InvalidSource
+    );
+    assert!(!fused.retirement_incident);
+    assert_eq!(owner_projection_state(&destination), before);
+    assert!(source.has_same_retained_root(&source_survivor));
+    destination.close();
+}
+
+#[test]
 fn ordinary_owned_inbox_fit_preserves_roots_aliases_and_refused_source() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);

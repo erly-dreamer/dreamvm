@@ -76,6 +76,8 @@ A derived field can mark an intentional byte list with `#[term(byte_list)]`.
 
 `Option<T>` is asymmetric inside a derived map: `None` omits the key entirely
 rather than writing `nil`. Decoding accepts both.
+For a bare `Option<T>`, only the atom `nil` means `None`; an empty list is
+still a value, so `Some(Vec::new())` round-trips as `[]`.
 
 ## Atoms
 

@@ -699,7 +699,7 @@ fn event_name(event: &DecodeEvent) -> &'static str {
         | DecodeEvent::BinaryChunk { .. }
         | DecodeEvent::EndBinary => "binary",
         DecodeEvent::BeginTuple { .. } => "tuple",
-        DecodeEvent::BeginCons => "list",
+        DecodeEvent::BeginCons => "cons",
         DecodeEvent::BeginMap { .. } => "map",
         DecodeEvent::BeginFun(_) => "fun",
         DecodeEvent::BeginNativeRecord { .. }
@@ -1348,17 +1348,6 @@ impl<T: Decode> Decode for Option<T> {
                 Ok(()) => cursor.current().map_or(0, |_| 1),
                 Err(progress) => return progress,
             };
-            if matches!(
-                cursor.current().map(|value| value.event()),
-                Some(DecodeEvent::Nil)
-            ) {
-                cursor.consume();
-                *state = OptionDecodeState::Terminal;
-                return DecodeProgress::Ready {
-                    value: None,
-                    work_charged: charged,
-                };
-            }
             if matches!(
                 cursor.current().map(|value| value.event()),
                 Some(DecodeEvent::Atom(atom)) if atom.as_str() == "nil"

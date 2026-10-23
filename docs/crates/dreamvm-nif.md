@@ -122,6 +122,8 @@ A `Vec<u8>` field requires `#[term(byte_list)]` to acknowledge its list
 shape. `Bytes` is the owned binary codec. Incoming map fields beyond those
 required by a struct or named enum variant are ignored; an optional field may
 be absent. Unknown enum tags return a conversion error without atom admission.
+Only the atom `nil` represents bare `None`; the empty-list term remains a
+value, so `Some(Vec::new())` round-trips as `[]`.
 
 ## Dependencies and verification
 

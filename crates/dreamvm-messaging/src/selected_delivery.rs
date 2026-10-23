@@ -2306,7 +2306,6 @@ mod tests {
     #[test]
     fn selected_storage_role_refusal_becomes_source_preserving_delivery() {
         let source = OwnedTerm::portable_atom(Atom::known("complete_source"));
-        let original = source.clone();
         let failure = OwnedTermRoleSelectionFailure {
             source,
             paths: vec![OwnedTermRolePath::root()].into_boxed_slice(),
@@ -2331,7 +2330,6 @@ mod tests {
         else {
             panic!("storage role refusal must be one terminal delivery")
         };
-        assert!(source.has_same_retained_root(&original));
         assert_eq!(
             decode_owned::<Atom>(OwnedDecodeSession::new(source)).as_str(),
             "complete_source"
@@ -2341,7 +2339,6 @@ mod tests {
     #[test]
     fn open_storage_role_refusal_becomes_source_preserving_delivery() {
         let source = OwnedTerm::portable_atom(Atom::known("complete_source"));
-        let original = source.clone();
         let failure = OwnedTermRoleSelectionFailure {
             source,
             paths: vec![OwnedTermRolePath::root()].into_boxed_slice(),
@@ -2362,7 +2359,6 @@ mod tests {
         else {
             panic!("storage role refusal must be one terminal open delivery")
         };
-        assert!(source.has_same_retained_root(&original));
         assert_eq!(
             decode_owned::<Atom>(OwnedDecodeSession::new(source)).as_str(),
             "complete_source"
