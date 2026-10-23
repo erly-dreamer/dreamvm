@@ -174,10 +174,10 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
     });
     let process = node
         .spawn_service_blocking(ServiceSpec::typed(move || CompositionService {
-            resource,
-            opaque,
-            small_compound_sibling,
-            large_sibling,
+            resource: resource.clone(),
+            opaque: opaque.clone(),
+            small_compound_sibling: small_compound_sibling.clone(),
+            large_sibling: large_sibling.clone(),
         }))
         .expect("typed service starts");
 
