@@ -12,8 +12,7 @@ CPU rows. **This record does it for the subsystem rows, the daemon rows and the
 application compiler rows.**
 
 Everything here is a release build on the shipped **arena** collector arm
-(`unsafe-arena`), embedded OTP profile, jemalloc, AMD Ryzen AI MAX+ 395, 32
-logical CPUs, `perf stat -e instructions:u,cycles:u,task-clock:u`. Row
+(`unsafe-arena`), embedded OTP profile, jemalloc, x86-64 system, `perf stat -e instructions:u,cycles:u,task-clock:u`. Row
 expressions, sizes, fixtures, staged ebin and boot subtraction are
 `scripts/perf-subsystems.sh`'s, `scripts/perf-daemon.sh`'s and
 `scripts/perf-macro.sh`'s maintained definitions verbatim, so every row is
@@ -433,20 +432,13 @@ v0.8.
   `pingpong` than 29.0.1. The stale hardcode is a provenance defect, not a
   numbers defect, and it is carried into the backlog.
 
-## Reproducing
+## Historical setup
 
-Two release binaries, built from the same tree:
-
-```sh
-# the jit and deny arms
-cargo build --release -p dreamvm-cli --bin dreamvm
-# the nojit arm
-cargo build --release -p dreamvm-cli --bin dreamvm --no-default-features \
-  --features unsafe-arena,embedded-otp,embedded-elixir,embedded-source,alloc-jemalloc
-```
-
-The quiet-host sweep uses two rounds and compares the JIT and no-JIT arms.
-
-**No instrumentation was added to the tree.** `DREAM_JIT_HOTNESS` and
-`DREAM_JIT_DUMP_DIR` are the existing perf-lab controls, and the harnesses only
-invoke the two binaries and the pinned OTP and Elixir.
+The comparison built JIT-enabled and interpreter-only release products from
+one historical source tree. Its `unsafe-arena` feature and
+`DREAM_JIT_HOTNESS` control are retired; those build recipes are not supported
+current replay commands. Disposable session harnesses are removed. A new
+historical comparison must reconstruct the source/build composition recorded
+in the [pre-C1/C3 reference](pre-c1-c3-baseline-summary.md) and use matched
+current measurement methods. `DREAM_JIT_DUMP_DIR` remains a diagnostic control,
+not an equivalence or performance claim.

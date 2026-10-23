@@ -621,7 +621,7 @@ effect-capable `CallExt` and for exceptions or exit, behind the default-off
 measurement: the `perf-subsystems.sh` `counters_add` row (four workers,
 3,000,000 additions each), three interleaved pairs against the default
 release, cut median whole-command CPU from 17,494 ms to 14,898 ms (-14.84%)
-at one scheduler on CPU 2 and by 23.28% at four schedulers on CPUs 0-3. The
+at one scheduler on the selected CPU and by 23.28% at four schedulers on the selected core set. The
 append and regression-control rows were not run. It was rejected for missing
 20% at one scheduler, and its source was deleted.
 
@@ -632,7 +632,7 @@ trace straight into the canonical destination tail writer, removing the
 intermediate `PreparedTermBuild` node, value, and placement plan for tuple,
 cons, pid, and reference graphs (`dreamvm-term`
 `region_set/storage/direct_copy.rs`). Unverified 2026-10-11 measurement: three
-interleaved release pairs on CPU 2: `ring:run(1000, 750000)` total CPU -2.69%,
+interleaved release pairs on the selected CPU: `ring:run(1000, 750000)` total CPU -2.69%,
 instructions -2.06%, cycles -2.78%; `ping_pong_bench:run(300000)` total CPU
 +0.22%, instructions +0.49%, cycles +0.51%. It was rejected for missing a 5%
 ring improvement, and its source was deleted.

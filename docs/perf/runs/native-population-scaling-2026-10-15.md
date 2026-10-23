@@ -14,7 +14,7 @@ no BEAM code in Rust-only mode, and installs no CLI allocation provider. Public 
 ## Attempt and observations
 
 All active workers acknowledge a CPU pause; the integrator checks that no
-Cargo, rustc or nextest process remains. The child runs on CPU 2 with the
+Cargo, rustc or nextest process remains. The child runs on the selected CPU with the
 powersave governor. The existing Linux density observer samples the actual
 child before releasing each flushed phase marker through stdin.
 

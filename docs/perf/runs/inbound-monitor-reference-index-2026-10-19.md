@@ -63,7 +63,8 @@ same pair. `N` is the number of measured A/A or A/B pairs for each phase; the
 singleton name and steady 64 × 64 rows each received one additional seven-pair
 follow-up, for N=14. Other rows have N=7.
 
-The supervisor pinned the workload to CPU 2 and used CPU 6 for host monitoring. Each block had two warm records and seven paired repetitions per phase; the
+The supervisor pinned the workload to a selected CPU and used a separate
+CPU for host monitoring. Each block had two warm records and seven paired repetitions per phase; the
 host quiet gate and 250 ms monitor sampling passed. No records were excluded. A/A runs the baseline executable on both
 legs and measures order/host variation; A/B compares the baseline with the
 indexed executable. Within each pair the leg order alternated. For each metric,

@@ -35,8 +35,8 @@ removed. OTP retained the maintainer environment and ran with
 
 Later source changes are not relabeled as part of this campaign.
 
-The host was Linux 7.1.3 on an AMD Ryzen AI MAX+ 395 with 32 logical CPUs. The
-process could use CPUs 0-31 and every reported governor was `powersave`. One-minute load average rose from 8.01 before the campaign to 14.98 afterward. The host was loaded, so all wall-time and RSS rows are diagnostic smoke rather
+The host was Linux on x86-64 with multiple logical CPUs. The
+process could use the selected core set and every reported governor was `powersave`. One-minute load average rose from 8.01 before the campaign to 14.98 afterward. The host was loaded, so all wall-time and RSS rows are diagnostic smoke rather
 than comparative performance claims.
 
 The toolchain was rustc and Cargo 1.94.0, perf 7.1.1-1, and Erlang/OTP 29.

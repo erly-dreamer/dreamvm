@@ -13,7 +13,7 @@ default. That earlier single-round screen lacks A/A noise qualification.
 ## Quiet diagnostic capture
 
 All workers acknowledge a CPU pause; the integrator confirms no Cargo, rustc
-or nextest processes remain and pins the original command to CPU 2. The
+or nextest processes remain and pins the original command to the selected CPU. The
 governor reads powersave before and after. Sample user-mode cycles at 199 Hz
 with a 16 KiB DWARF call graph. The command exits successfully with exactly
 `300000`, retaining the complete input and result. Perf records 4,313 samples

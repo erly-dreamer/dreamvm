@@ -20,7 +20,7 @@ iterations, then exercises `binary:matches/2` and `binary:split/3`. DREAM and
 pinned OTP 29.0.1 returned
 `{1048576,33816576,4096,4097,1044480}`.
 
-The host was Linux 7.1.3 on an AMD Ryzen AI MAX+ 395 with 32 logical CPUs. All
+The host was Linux on x86-64 with multiple logical CPUs. All
 CPUs reported the `powersave` governor. The release build completed before the
 quiet measurement window. No other build, test, or benchmark ran during the
 focused, subsystem, profile, Criterion, or repeated generated-AOT campaigns. Tool versions were:

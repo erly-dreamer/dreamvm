@@ -159,7 +159,7 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         // Layer 7: boot/config/logging atop the runtime + process/scheduler tier.
         // config + env BIFs and the logging backend all depend downward on
         // layer-6/7 crates and are consumed by the CLI (9). ADR 0012:
-        // dreamvm-application removed from main (preserved on rust-ac branch).
+        // dreamvm-application is retired by ADR 0012.
         ("dreamvm-config", 7),
         ("dreamvm-logging", 7),
         // Layer 8: pg host adapter. Depends downward on dreamvm-rust-process /

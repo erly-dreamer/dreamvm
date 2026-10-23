@@ -79,12 +79,10 @@ behavior. Instruction counts, cycles, CPU time, and allocation counts explain
 physical work; they do not define BEAM reductions or an automatic replacement
 cost. A faster implementation may retain the same semantic charge.
 
-The [native-cost runbook](../../perf/native-cost-calibration.md) preserves
-advisory measurement and historical results. Declaration census inspection
-remains available. The current runtime refuses its old standalone measurement
-subject because lexical callbacks need a real process call context; the raw
-callback engine was deleted. Restoring measurement requires a small real
-process consumer, not a fabricated callback environment.
+Any new callback-cost measurement must execute through the real process-aware
+call boundary. Keep the source-declared scheduling and reduction policy
+authoritative; hardware observations do not generate that policy. Follow the
+[performance discipline](../../stewardship/performance.md).
 
 A useful advisory observation binds exact executable/inventory identity,
 canonical ETF arguments, reviewed repeatable side effects, and a declared input

@@ -1,5 +1,17 @@
 # dreamvm-bif-erlang
 
+`dreamvm-bif-erlang` implements BEAM built-in functions for `erlang` and the
+closely related runtime modules that share its term, process, and resource
+machinery. The surface includes arithmetic, comparisons, type tests, process
+operations, tracing, code loading, binary and Unicode helpers, regular
+expressions, terminal support, counters, checksums, and zlib streams.
+
+The crate owns BIF behavior and registration. It does not own bytecode
+dispatch, process scheduling, distribution driving, or the higher-level OTP
+services that call these BIFs.
+
+## Consumer contracts
+
 Clock tuple construction, including `os:timestamp/0`, and the timer arm/access
 providers declare no fixed
 body debit, matching their pinned OTP bodies. Timer option parsing retains
@@ -189,18 +201,6 @@ distinct from final closure; the original child retains its driver and retries
 without publishing an effect until the same queue admits it or final teardown
 closes it. Ordinary supervisor stop leaves it open for the next distribution
 incarnation.
-
-## Purpose
-
-`dreamvm-bif-erlang` implements BEAM built-in functions for `erlang` and the
-closely related runtime modules that share its term, process, and resource
-machinery. The surface includes arithmetic, comparisons, type tests, process
-operations, tracing, code loading, binary and Unicode helpers, regular
-expressions, terminal support, counters, checksums, and zlib streams.
-
-The crate owns BIF behavior and registration. It does not own bytecode
-dispatch, process scheduling, distribution driving, or the higher-level OTP
-services that call these BIFs.
 
 Canonical lexical providers and destination-owned native results are the
 ordinary runtime authority. The inverse owning-term providers and their
@@ -1826,11 +1826,8 @@ OTP's file layout exactly:
   a rejected batch allocates no directory storage. Pinned `erlang.beam` owns
   the public preparation and decompression wrapper.
 
-The inverse-only Rust facade in `dreamvm-native` re-exports owning-term
-services such as `phash2` and external-term encoding. Selected portable hash
-BIFs use bounded lexical continuations; they do not expose an owning-Term
-hash service. Most exports from this crate are scheduler integration seams,
-not an application SDK.
+Most exports from this crate are scheduler integration seams rather than an
+application SDK. Portable hash BIFs use bounded lexical continuations.
 Portable hashing accepts ordinary BEAM terms, including Rustler resources
 represented by magic references. DREAM's legacy pointer-identity
 `ResourceRef` extension is deliberately rejected with `badarg`; it has no
@@ -3180,12 +3177,6 @@ Separate term-level MatchContext laws cover typed projection and cursor
 contracts; they do not prove that BIF/MatchContext composition. The ordinary
 OTP differential covers reachable Erlang values.
 
-Selected `erts_internal:term_type/1` classifies the caller's lexical term
-without copying its graph. It returns the pinned OTP type atoms for scalar,
-list, tuple, function, and flat versus large map inputs. The current selected
-binary representation reports `sub_binary` for every binary view; OTP also
-exposes storage-specific binary type atoms, so that distinction remains a
-compatibility gap for callers that inspect internal storage shape.
 Selected `erts_internal:map_to_tuple_keys/1` snapshots the keys of a flat
 map into one bounded resident list, then builds their ordered tuple in the
 caller destination. Following `erl_map.c::map_to_tuple_keys_1`, larger maps
@@ -3287,8 +3278,8 @@ The most useful focused suites are:
   differential suites for scheduler-observable behavior;
 - `prim_tty_nif_shapes` and PTY-backed CLI tests for terminal contracts.
 
-Finish cross-crate changes with `just gate`. Use `just preflight` at integration
-checkpoints.
+Follow the [working loop](../process/loop.md) for integrated validation and
+final acceptance.
 
 The selected `erts_internal:scheduler_wall_time/1` producer uses the same
 exact-VM system flag effect as `erlang:system_flag/2`. It returns the previous

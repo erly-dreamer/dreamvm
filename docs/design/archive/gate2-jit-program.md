@@ -171,7 +171,7 @@ Do not treat type facts as queued Gate-2 work. Reopen a consumer only when a
 guard-dense workload shows the guard in facts-off CLIF, its removal in
 facts-on CLIF, and an instruction improvement outside noise. The current
 contract and measurements are in
-[Compiler type facts in DREAM's JIT](../../perf/ideal/type-chunk-plumbing.md).
+[measured type-fact rejection](../../perf/rejected/dreamvm-jit-cranelift.md#broader-compiler-type-fact-guard-elision).
 
 Cheap arithmetic-lowering changes such as using Cranelift overflow intrinsics
 still need a focused before-and-after counter result. Their small size does

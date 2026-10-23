@@ -76,7 +76,7 @@ nicking::panic_handler::{closure#0}, !>
   16: <unknown>
   17: <unknown>
 
-dreamvm daemon: PANIC at /home/dhedlund/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.52.3/src/runtime/time/entry.rs:602:9: Rust panic: A Tokio 1.x context was found, but it is being shutdown.
+dreamvm daemon: PANIC at /example/home/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.52.3/src/runtime/time/entry.rs:602:9: Rust panic: A Tokio 1.x context was found, but it is being shutdown.
    0: dreamvm_logging::native_panic::capture_crash_backtrace
    1: dreamvm_cli::daemon_cmd::run_inner::{{closure}}
    2: std::panicking::panic_with_hook

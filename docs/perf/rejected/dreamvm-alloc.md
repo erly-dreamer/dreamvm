@@ -13,8 +13,7 @@ allocation --no-run` and run as `perf stat -e instructions:u,cycles:u,task-clock
 - `threads`: eight threads splitting `tracked` in one category.
 
 Runs were interleaved baseline/candidate, single-thread workloads pinned to
-one performance core and `threads` to eight, on a hybrid Intel host (8
-performance threads) that was also running other builds. Values are medians.
+one performance core and `threads` to eight, on a hybrid x86-64 host that was also running other builds. Values are medians.
 An A/A run of the baseline showed instructions repeat exactly, single-thread
 cycles within 0.1%, and `threads` cycles within about 9%.
 

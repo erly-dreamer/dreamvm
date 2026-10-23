@@ -447,23 +447,10 @@ admitted slots and publishes collection statistics. The retired Cheney arena
 collector, its thread-local guard, diagnostics, benchmark, and feature are
 deleted. Git retains their historical evidence.
 
-### Historical migration collector evidence
-
-The retired
-[collector and public-root tournament](../perf/experiments/term-collector-root-tournament.md)
-compared moving and nonmoving collection, mutable and frozen root authority,
-remembered-edge density, page-hole reuse, and Fragment lifecycle. The retired
-[major collection and density envelope](../perf/experiments/term-major-density-envelope.md)
-then recorded repeated safe major collections, exact work, block and side-table
-capacity, simultaneous protocol phases, post-shrink storage, and checked 10K
-and 100K envelopes over identical demand.
-
-Those reports remain historical inputs to the selected
-[term and heap migration contract](../design/term/term-heap-kernel-migration.md).
-Their default-off features, shadow modules, example programs, and focused tests
-are deleted now that B5 is selected and consumed by `ProcessHeap`. Git history
-retains the exact packet source. Current verification uses the selected heap,
-root, collection, and integration tests rather than a parallel shadow model.
+Current verification exercises the selected heap, root transaction, collection,
+and integration tests directly. Retired shadow collector and density trials
+are source history, not a second runtime authority or current measurement.
+The [Term scope](dreamvm-term.md) owns the selected safe physical storage.
 
 ## Collection and sizing
 

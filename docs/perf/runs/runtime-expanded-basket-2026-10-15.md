@@ -9,7 +9,7 @@ known unfinished work; it does not establish recovery or small timing gains.
 ## Method and comparators
 
 The integrator obtains CPU-hold acknowledgements from every worker, verifies
-no compiler or test workload remains, and pins commands to CPU 2. Product order
+no compiler or test workload remains, and pins commands to the selected CPU. Product order
 rotates between rows. Every command succeeds, stdout agrees across products,
 and all requested counters are fully scheduled. The governor remains
 `powersave`. Workers resume after the screen and separate profiles finish.
@@ -69,8 +69,7 @@ dispatch instruction (5.23 percent), run slot (3.83) and generation key (3.52).
 
 Inlining, shared helper symbols and unresolved addresses limit attribution. Read-loan self share does not isolate loan acquisition, and a flat symbol list
 does not prove which caller incurs a cost. Inspect the complete binary scanner
-producer and consumer before changing source lending or adding state. Raw
-captures, commands, stdout, reports and hashes remain available.
+producer and consumer before changing source lending or adding state.
 
 Subsystem socket/TLS, codec/timer, application/compiler, startup, distribution,
 memory and scaling obligations still need their own retained inputs and

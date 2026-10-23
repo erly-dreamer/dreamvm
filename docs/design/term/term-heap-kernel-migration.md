@@ -14,8 +14,9 @@ views or explicit owned boundary values.
 The old owning Term, generic OffHeapTerm, arena collector, and representation
 selector are removed. The current mailbox is heap-only and Fragment ingress
 copies into it. Optional immutable backing or attachment is not an available
-public feature. Bounded native execution does not close arbitrary generated
-term roots or same-pid Rust apply.
+public feature. Same-pid interpreted Rust apply uses the existing process owner and complete
+roots. Bounded native execution does not qualify arbitrary generated-term
+frames or all future mixed-language native consumers.
 
 C1 establishes ownership and deletion, not performance recovery. The
 [C1/C3 lessons](../../perf/c1-c3-recovery-lessons.md) explain why current consumers
@@ -60,12 +61,12 @@ fails without wrap. Weak literal-origin metadata preserves required physical
 aliasing, contributes no root or backing pin, and is rewritten or removed by
 collection.
 
-Current B5 coallocates owner/header, direct spaces, exact-start metadata, cold
-slots, and typed records. Its audited foundation is selected by
-[ADR 0049](../../decisions/0049-coallocate-the-production-region-set.md).
-[ADR 0058](../../decisions/0058-deliver-interop-and-performance-together.md)
-reopens the physical constraint when a complete consumer justifies it, without
-granting another unsafe exception or selecting a replacement.
+Current RegionSet storage uses safe initialized Young and Old word/start
+buffers and typed cold records. The raw coallocated kernel selected by
+[ADR 0049](../../decisions/0049-coallocate-the-production-region-set.md) is
+retired. Its historical exception is not current implementation or reusable
+unsafe permission. Physical changes follow the runtime delivery plan and
+current consumer measurements.
 
 Direct capacity, cold slots, record bytes, and shape support are distinct
 construction resources. Measure the exhausted resource before choosing growth.
@@ -80,7 +81,7 @@ old owner, enumerates complete roots, initializes and validates a candidate,
 rewrites roots and interiors, publishes once, and retires the old allocation.
 Refusal preserves source roots, aliases, counters, and ownership.
 
-Current collection is a safe algorithm over the audited B5 storage. Minor
+Current collection uses the safe RegionSet storage core. Minor
 collection retains old objects and promotes only prior young survivors. The
 direct survivor-prefix ordinal and separate cold allocation age survive
 stopped growth; fresh imports and construction remain young. Full collection
@@ -165,11 +166,10 @@ is not permission to execute arbitrary BEAM under a live Rust borrow.
 
 ## Safety and qualification
 
-Safe Rust is the default. Current raw projection, initialization, provenance,
-and deallocation remain confined to the accepted audited foundation. Swappable
-unsafe algorithms and a changed raw representation need their own qualifying
-decision, matched evidence, and required Miri/property/fault validation. This
-plan amendment provides no reusable raw-kernel permission.
+Term and RegionSet storage use safe Rust and forbid unsafe code in their
+current implementation. A new raw representation or swappable unsafe
+algorithm needs its own applicable decision, feature boundary and required
+measurement/safety validation. Retired kernels supply no reusable permission.
 
 Use focused real-fixture and ownership controls for prototypes. A retained
 physical change closes exact roots, source-preserving failure, aliases,

@@ -70,8 +70,8 @@ and go and records forty-one cases.
 What precedes it in the same output is the suite's `-master` children failing
 to attach:
 
-    error: cannot connect -master child illegal_nodenames@cidergum to
-    corpus_..._dream@cidergum: connection closed during handshake
+    error: cannot connect -master child illegal_nodenames@example-host to
+    corpus_..._dream@example-host: connection closed during handshake
     warning: inbound handshake failed: authentication failed at
     challenge_reply stage (bad cookie)
 
@@ -94,13 +94,13 @@ reason = "out-of-memory"
 recovered_cases = 30
 detail = """
 on transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
-error: cannot connect -master child dist_setuptime_test@mizu to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
+error: cannot connect -master child dist_setuptime_test@example-host to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@example-host: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@example-host' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
 warning: inbound handshake failed: distribution transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
-error: cannot connect -master child inet_dist_options_1@mizu to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
+error: cannot connect -master child inet_dist_options_1@example-host to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@example-host: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@example-host' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
 warning: inbound handshake failed: distribution transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
 warning: inbound handshake failed: distribution transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
-error: cannot connect -master child net_ticker_spawn_options_1@mizu to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
-error: cannot connect -master child node1-erl_distribution_SUITE-63@mizu to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@mizu' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
+error: cannot connect -master child net_ticker_spawn_options_1@example-host to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@example-host: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@example-host' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
+error: cannot connect -master child node1-erl_distribution_SUITE-63@example-host to corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@example-host: connect to 'corpus_otp_lib_kernel_test_erl_distribution_SUITE_erl_dream@example-host' failed: distribution connection error: connection closed during handshake: peer closed connection (EOF)
 warning: inbound handshake failed: distribution transport error: distribution connection error: authentication failed at challenge_reply stage (bad cookie)
 """
 

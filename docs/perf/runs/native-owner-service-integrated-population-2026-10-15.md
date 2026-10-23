@@ -7,7 +7,7 @@ returns to one process inside the same live VM, and shuts down as `drained`. Log
 ## Method and completion
 
 All workers acknowledge CPU holds; the integrator verifies no compiler or test
-workload remains. The unchanged observer pins each child to CPU 2 and samples
+workload remains. The unchanged observer pins each child to the selected CPU and samples
 each gated memory phase three times. The governor is `powersave` before and
 after. Workers resume after all children finish. Binary, runner, observer,
 toolchain, source, inputs and raw-file hashes accompany the phase records.

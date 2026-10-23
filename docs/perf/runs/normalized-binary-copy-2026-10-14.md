@@ -15,9 +15,9 @@ features, except the candidate enables the direct term-crate experiment
 reads aligned full-width Fragment chunks directly, and copies an activated
 append prefix through the existing reserved writer.
 
-The host is an AMD Ryzen AI Max+ 395 with the powersave governor. Every agent
+The host is an x86-64 system with the powersave governor. Every agent
 pauses builds and tests during each comparison. The existing fixed-work runner
-pins CPU 2, warms both executables, and records seven interleaved pairs for
+pins the selected CPU, warms both executables, and records seven interleaved pairs for
 both A/A and A/B, including instructions:u, cycles:u, task-clock:u and wait4
 peak RSS. Counters include VM boot and the RSS observer process; peak RSS
 itself is the CLI child wait4 ru_maxrss. Independent wait4 child

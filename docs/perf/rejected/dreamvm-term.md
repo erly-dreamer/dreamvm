@@ -95,9 +95,9 @@ including the integrated module-literal heap changes. These are optimized
 products use Rust 1.95.0 and identical default crate features; only the private
 candidate test configuration differs.
 
-The host is an AMD RYZEN AI MAX+ 395, pinned to CPU 8 with sibling 24 and the
+The host is an x86-64 system, pinned to the selected CPU with sibling and the
 powersave governor. Active workers pause builds, tests and formatting. The
-final precheck observes 1.05% host activity, 0.75% on CPU 8 and none on its
+final precheck observes 1.05% host activity, 0.75% on the selected CPU and none on its
 sibling; no Cargo, rustc or nextest process remains. The runner records CPU
 snapshots around every sample rather than inferring quietness from load
 averages.
@@ -165,7 +165,7 @@ RUSTFLAGS='--cfg dreamvm_active_writable_append_scratch_candidate' \
 
 The exact ignored test is
 `execution_word::region_set::storage::tests::binary::measure_active_writable_append_scratch_baseline_or_candidate`.
-The runner is `scripts/perf-fixed-compare.py --cpu 8 --reps 21 --peak-rss
+The runner is `scripts/perf-fixed-compare.py --cpu <work-cpus> --reps 21 --peak-rss
 --task-cpu wait4-total`; environment selects the workload, source byte size and
 repetitions.
 
@@ -192,12 +192,11 @@ writer view and scheduler-local copy scratch. Both use erly
 candidate stays outside production. Tag
 `perf-rejected/dreamvm-term/message-copy-field-views` retains its source.
 
-The host is an AMD RYZEN AI MAX+ 395, CPU 8 with SMT sibling 24, powersave
+The host is an x86-64 system, the selected CPU with the SMT sibling monitored and powersave
 governor. Workers stop builds, tests, formatting and fixture compilation for
-timing. The precheck observes 1.2% whole-host activity and idle CPU 8 and 24,
+timing. The precheck observes 1.2% whole-host activity and idle selected CPUs,
 with no Cargo, rustc, nextest or OTP process. During the extended campaign,
-whole-host activity averages 4.013%, including the measured workload; sibling
-24 averages 0.084%. Source-only work continues.
+whole-host activity averages 4.013%, including the measured workload; sibling averages 0.084%. Source-only work continues.
 
 The first component comparison uses seven A/A pairs and seven interleaved A/B
 pairs per row, 65,536 operations each. Both optimized TERM test products use
@@ -289,11 +288,11 @@ frozen CLI products execute the same `ping_pong_bench:run/1` input at 30,000
 rounds and check exact stdout `30000` followed by a newline. All work
 digests agree.
 
-The AMD RYZEN AI MAX+ 395 is pinned to CPU 8, with SMT sibling 24 and the
+The x86-64 system is pinned to the selected CPU, with the SMT sibling monitored and the
 powersave governor. Workers stop builds, tests, formatting and fixture
 compilation during timing. The precheck observes 0.938% whole-host activity
-and idle CPU 8 and 24. During the extended campaign, whole-host
-activity averages 3.844% including the workload; sibling 24 averages 0.067%.
+and idle selected CPUs. During the extended campaign, whole-host
+activity averages 3.844% including the workload; sibling averages 0.067%.
 
 `scripts/perf-fixed-compare.py` first runs seven A/A and seven interleaved
 A/B pairs, then twenty-one further pairs of each phase under the load
@@ -334,8 +333,7 @@ without test-observability. Only the candidate uses the private
 full TERM correctness run before measurement. These are component timings,
 not ordinary CLI or historical recovery results.
 
-The 2026-10-20 campaign pins CPU 8 on the AMD RYZEN AI MAX+ 395, with sibling
-24 idle at the precheck and the powersave governor. Builds, tests and fixture
+The 2026-10-20 campaign pins the selected CPU on the x86-64 system, with sibling idle at the precheck and the powersave governor. Builds, tests and fixture
 compilation stop during timing. The runner records user-mode instructions
 and cycles, wait4 child user plus system CPU, peak RSS and correctness
 digests. Child CPU includes test-process setup and teardown; hardware counts
@@ -362,7 +360,7 @@ Aligned A/B CPU ranges are disjoint, 266.581-267.306 ms versus
 438.934-440.230 ms. Wide-80 ranges overlap, but paired CPU changes remain
 positive in a bootstrap interval: median +1.853%, 95% interval
 +1.275% to +2.662% (5,000 resamples, seed 20261020). Whole-host activity
-averages 4.049% including the workload, and sibling 24 averages 0.177%
+averages 4.049% including the workload, and sibling averages 0.177%
 during the extended campaign. The additional samples support rejection
 without treating an instruction decrease as a CPU win. RSS ranges overlap;
 no allocation-count, VM-owned-byte or whole-runtime saving is established.

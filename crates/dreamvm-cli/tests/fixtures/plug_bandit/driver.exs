@@ -191,7 +191,7 @@ probe = fn req -> HTTP.parse_full(HTTP.roundtrip(p, req)) end
 
 Driver.emit("root", probe.(Driver.get_req("/")))
 Driver.emit_json("json", probe.(Driver.get_req("/json")))
-Driver.emit("query", probe.(Driver.get_req("/query?name=mizu")))
+Driver.emit("query", probe.(Driver.get_req("/query?name=example")))
 Driver.emit("teapot", probe.(Driver.get_req("/teapot")))
 Driver.emit("missing", probe.(Driver.get_req("/nope")))
 Driver.emit("chunked", probe.(Driver.get_req("/chunked")))

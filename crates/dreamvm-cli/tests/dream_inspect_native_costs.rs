@@ -21,10 +21,6 @@ fn census() -> serde_json::Value {
     serde_json::from_slice(&output.stdout).expect("canonical JSON")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 #[test]
 fn plain_cli_emits_the_versioned_live_inventory() {
     let mut report = census();
@@ -74,34 +70,4 @@ fn plain_cli_emits_the_versioned_live_inventory() {
         expected_inventory,
         "the report alone must contain enough canonical data to recompute its semantic hash"
     );
-}
-
-#[test]
-fn hidden_subject_refuses_standalone_measurement() {
-    let args = erly_etf::Term::List {
-        elements: vec![erly_etf::Term::Binary(vec![0xab, 0xcd])],
-        tail: Box::new(erly_etf::Term::Nil),
-    };
-    let args_hex = hex(&erly_etf::encode_with_prefix(&args));
-    let rejected = Command::cargo_bin("dreamvm")
-        .expect("dreamvm binary builds")
-        .args([
-            "__native-cost-subject",
-            "--identity",
-            "binary:encode_hex/1",
-            "--fingerprint",
-            "retired-standalone-subject",
-            "--args-etf-hex",
-            &args_hex,
-            "--iterations",
-            "2",
-            "--mode",
-            "target",
-        ])
-        .output()
-        .expect("standalone measurement refusal runs");
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains(
-        "native-cost measurement subjects are unavailable in the selected lexical term composition"
-    ));
 }

@@ -1,5 +1,9 @@
 # Gate-2 A0 checkpoint, versioned dispatch slots: measurement + corpus verdict
 
+For affinity examples, set and export `WORK_CPU` to one allowed logical CPU
+and `WORK_CPUS` to the required set of distinct cores, chosen from verified
+local CPU topology. Keep work and orchestration cores separate.
+
 2026-07-17, agent lane (pool slot 4). The A0 increment of
 `docs/design/archive/gate2-jit-program.md`: one versioned per-MFA dispatch slot, one
 interpreter trampoline, one hot compiled caller over a real non-inlinable
@@ -62,7 +66,7 @@ across all three measured configs). The driver loop stays interpreted in
 every leg by design, so the deltas below UNDERSTATE the per-boundary effect.
 
 Host: LOADED (parallel agent lanes), hybrid P/E cores. Discipline per
-`docs/perf/quiet-host-measurement.md`: `taskset -c 0-7` (P-cores), perf-stat
+`docs/perf/quiet-host-measurement.md`: `taskset -c "$WORK_CPUS"` (P-cores), perf-stat
 CSV with hybrid PMU rows summed, per-binary boot-run subtracted, 7 reps
 interleaved slot/baked/interp. `instructions:u` is the verdict signal
 (measured spread 0.00-0.11% across reps); cycles and task-clock are COLOR

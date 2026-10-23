@@ -15,8 +15,8 @@ this does not reject a different implementation sharing the existing branch.
 No fixed minimum gain or cold-path exclusion is involved.
 
 **Evidence:** Measured on 2026-10-15 against the current scheduler after the
-empty-autoload and rooted-service/PID cleanup. Intel Core Ultra 9 285HX/Linux,
-pinned CPU2 or physical CPUs2–5, ordinary default-release System-allocator
+empty-autoload and rooted-service/PID cleanup. x86-64 system/Linux,
+pinned to the selected CPU or physical the selected core set, ordinary default-release System-allocator
 libtest builds. Seven alternating A/A pairs precede seven alternating A/B
 pairs. CPU is wait4 child user+system time; instructions/cycles are userspace
 counters including the common launcher. Host/background snapshots and ranges
@@ -103,7 +103,7 @@ to remove the underlying genuinely unused observation.
 **Evidence:** Measured 2026-10-15 against the same original scheduler as the
 separate guard: unconditional monitor capture after heap enforcement and before
 self-GC completion, following the empty-autoload and rooted-service/PID fixes.
-Intel Core Ultra9 285HX/Linux, pinned CPU2 or CPUs2–5, matching ordinary
+x86-64 system/Linux, pinned to the selected CPU or the selected core set, matching ordinary
 default-release libtest builds and System allocator. Each row has seven
 alternating A/A pairs followed by seven alternating A/B pairs; CPU is wait4
 child user+system time and hardware events are userspace instructions/cycles.
@@ -191,8 +191,7 @@ also regress beyond their A/A controls. This rejects this implementation,
 not every possible deque or FIFO design. The finding remains under evaluation.
 
 **Evidence:** Fifty matched rows measured on 2026-10-15 against the current
-Vec scheduler after result-writer borrowing and run-lane head reuse. Intel
-Core Ultra 9 285HX/Linux, pinned CPU2 or CPUs2–5; independent final-thread
+Vec scheduler after result-writer borrowing and run-lane head reuse. x86-64 system/Linux, pinned to the selected CPU or the selected core set; independent final-thread
 kernel owners, default BEAM features plus the same private benchmark entry.
 Both sides use the normal opt-level-3 library, with cfg(test) false, System
 allocation and no test-observability feature. The candidate alone enables the
@@ -329,7 +328,7 @@ The following AB deltas are one/four owners respectively, CPU then cycles:
 | Deferred Service | 10000 | -81.830 / -81.243 | -80.415 / -82.700 |
 | Due Service | 10000 | -72.487 / -72.256 | -71.252 / -73.729 |
 
-The [thirty-row report](../runs/sched-pending-fifo-identity-guard-2026-10-15.md) summarizes the measured comparison. Across all
+Across all
 rows the largest absolute AA CPU delta is 1.485%; do not extrapolate that
 into a universal confidence bound. The header still costs eight extra bytes
 per index (48 across six); capacities are requested extents, not RSS.
@@ -402,7 +401,7 @@ Selected A/B changes, one/four owners respectively:
 | deferred | 10000 | -82.825 / -84.933 | -80.665 / -83.079 | -81.923 / -81.562 |
 | due | 10000 | -82.485 / -83.897 | -71.760 / -73.926 | -73.050 / -72.556 |
 
-The [thirty-row report](../runs/sched-pending-fifo-indexed-discovery-2026-10-15.md) summarizes the measured comparison. Requested capacities remain
+Requested capacities remain
 stable; the index header is 80 versus 72 bytes, adding 48 across six indices.
 This does not establish allocator usable-byte or RSS savings.
 
@@ -410,7 +409,7 @@ Disassembly confirms both deque iterator helper calls disappear from
 rotation; its function grows to 1938 bytes versus Vec's 1385. Service-due's
 outer function remains 335 bytes. Helper elimination alone does not qualify
 the remaining operations. Host prechecks retain intermittent activity,
-including a 9.037%-busy five-second CPU4 interval. No build process was
+including a 9.037%-busy five-second the selected CPU interval. No build process was
 present and the reviewer was idle. The largest absolute AA CPU delta was
 2.082% (empty due/four owners); sub-percent changes are uncertain and no
 perfect-idleness claim is made. Substantial remaining regressions also
@@ -448,7 +447,7 @@ F0189 remains open: the measured first-entry penalty supplies a concrete lead
 for preserving a first-entry check before keyed fallback. This does not reject
 all keyed variants or use a fixed minimum-gain requirement.
 
-**Evidence:** Measured 2026-10-15 on Intel Core Ultra 9 285HX/Linux against the
+**Evidence:** Measured 2026-10-15 on x86-64 system/Linux against the
 current scheduler after the integration rebase and borrowed-identity work.
 Both peers build the same committed source with `cargo bench -p dreamvm-sched
 --bench alias_reply_lookup --features alias-lookup-bench --no-run
@@ -457,8 +456,8 @@ The normal optimized library has no test configuration or optional observers.
 Direct default-off features are private to the owning crates, with no facade
 forwarding. Seven pinned interleaved A/A pairs precede seven A/B pairs per row;
 CPU is child user+system time and userspace PMUs include the common launcher.
-Each worker constructs, claims and destroys an independent kernel on CPU2 or
-CPUs2–5. This measures actual preparation against constructed uniform local
+Each worker constructs, claims and destroys an independent kernel on the selected CPU or
+the selected core set. This measures actual preparation against constructed uniform local
 reference registries, not whole alias delivery, lifecycle or application
 throughput. First/middle/last denote actual iterator rank with randomized IDs
 recorded. Prefill4096/live64 is backing history, not measured capacity.
@@ -472,7 +471,7 @@ live64 rows, and 50,000 for remaining live1024 rows. All 36 smoke digests agree;
 522 selected scheduler semantic tests and the process entry/domain guard pass.
 Fresh-eyes source/input review found no ownership or semantic blocker.
 
-Host prechecks captured intermittent activity, including 18% on CPU5; timing
+Host prechecks captured intermittent activity, including 18% on the selected CPU; timing
 began after all selected cores were below 5% over five seconds, without builds
 or active child-agent work. A/A controls and observed load qualify uncertainty;
 no sub-percent claim is made. Positive numbers mean more work/time.
@@ -553,9 +552,8 @@ The owning multi-slice/FIFO/retry-notification law remains after cleanup.
 Ordinary release libraries used opt3/debug0, assertions and overflow checks off,
 `profile.test=false`; the harness-false bench driver truthfully had
 `profile.test=true`. The seven owning normal libraries and full artifact graph
-had no observer/fault features; only the direct decision flag differed. Intel
-Core Ultra 9 285HX/Linux, home threads pinned to CPU 2 or CPUs2–5 with 16 MiB
-stacks. One entered multithread Tokio driver inherited CPUs 2–5. All sixteen full
+had no observer/fault features; only the direct decision flag differed. x86-64 system/Linux, home threads pinned to the selected CPU or the selected core set with 16 MiB
+stacks. One entered multithread Tokio driver inherited the selected core set. All sixteen full
 semantic smokes and 576 timed records passed. The first six rows used 21 A/A and 21
 alternating A/B pairs plus two warm records; the final two finite-large controls
 used seven A/A and seven A/B pairs plus two warms. Source, input and ELF guards
@@ -605,7 +603,7 @@ the reply-latency cost or establish a runtime-layout benefit.
 
 The original 5% CPU quiet gate refused before ANY sample. The user explicitly
 authorized a noisy-host campaign with no busy-sample exclusions. Reserved
-CPUs 2-5 background estimates subtract actual child CPU from
+the selected core set background estimates subtract actual child CPU from
 busy ticks; they include wrapper/perf work and tick quantization, so tiny
 negative estimates are not physical idle percentages. Large-idle residual-busy
 median baseline→candidate was 2.914%→3.506% for one home and 1.640%→1.659% for four;
@@ -697,9 +695,9 @@ subtracted** from A/B results. Positive paired deltas mean more work for ON.
 
 | Workload | Fixed work and schedulers | A/B pairs | Wait4 CPU median A → B (ms); paired delta (range) | Instructions median A → B; paired delta (range) | Cycles median A → B; paired delta (range) |
 | --- | --- | ---: | --- | --- | --- |
-| `pingpong.escript 20000` | 20,000 exchanges; `+S 1`, pinned CPU 2 | 7 | 1665.042 → 1657.095; **−0.365%** (−0.800 to +0.324; ON lower 5/7) | 19,983,299,752 → 19,984,001,931; **+0.011%** (−0.022 to +0.042; ON lower 3/7) | 8,645,501,202 → 8,622,502,915; **−0.272%** (−0.804 to +0.184; ON lower 6/7) |
-| `spawn_stress.escript` | 160,000 children, sum 800,000; `+S 4`, pinned CPUs 2–5 | 7 | 60,188.031 → 60,111.472; **−0.284%** (−2.271 to +0.393; ON lower 5/7) | 262,130,809,123 → 261,931,509,986; **−0.123%** (−0.257 to +0.079; ON lower 5/7) | 294,829,127,576 → 294,238,032,481; **−0.273%** (−2.186 to +0.405; ON lower 5/7) |
-| `mscheduler_stress.escript` | 64 workers, 1,278,144 messages retained before drain, result sum 56,238,336; `+S 4`, pinned CPUs 2–5 | 14 | 76,621.868 → 76,428.279; **+0.339%** (−2.222 to +1.997; ON lower 6/14) | 578,632,037,050 → 578,286,635,114; **−0.020%** (−0.264 to +0.209; ON lower 9/14) | 390,451,566,352 → 389,179,044,429; **+0.156%** (−2.161 to +1.987; ON lower 7/14) |
+| `pingpong.escript 20000` | 20,000 exchanges; `+S 1`, pinned to the selected CPU | 7 | 1665.042 → 1657.095; **−0.365%** (−0.800 to +0.324; ON lower 5/7) | 19,983,299,752 → 19,984,001,931; **+0.011%** (−0.022 to +0.042; ON lower 3/7) | 8,645,501,202 → 8,622,502,915; **−0.272%** (−0.804 to +0.184; ON lower 6/7) |
+| `spawn_stress.escript` | 160,000 children, sum 800,000; `+S 4`, pinned the selected core set | 7 | 60,188.031 → 60,111.472; **−0.284%** (−2.271 to +0.393; ON lower 5/7) | 262,130,809,123 → 261,931,509,986; **−0.123%** (−0.257 to +0.079; ON lower 5/7) | 294,829,127,576 → 294,238,032,481; **−0.273%** (−2.186 to +0.405; ON lower 5/7) |
+| `mscheduler_stress.escript` | 64 workers, 1,278,144 messages retained before drain, result sum 56,238,336; `+S 4`, pinned the selected core set | 14 | 76,621.868 → 76,428.279; **+0.339%** (−2.222 to +1.997; ON lower 6/14) | 578,632,037,050 → 578,286,635,114; **−0.020%** (−0.264 to +0.209; ON lower 9/14) | 390,451,566,352 → 389,179,044,429; **+0.156%** (−2.161 to +1.987; ON lower 7/14) |
 
 The paired percentages above are medians of within-pair B-over-A deltas; the
 absolute medians are shown to make the scale visible. A/A paired medians
@@ -712,7 +710,7 @@ The candidate's paired wall-time deltas were −0.228%, −0.397%, and +0.416%
 for the three workloads, respectively; the decision metric is wait4 child CPU,
 not wall time. Peak-RSS ranges overlap and do not establish a memory change.
 
-The host was an Intel Core Ultra 9 285HX Linux system; CPU 2 and CPUs 2–5 were
+The host was an Linux x86-64 system; the selected CPU and the selected core set were
 the pinned physical-core sets for the one- and four-scheduler rows. Host work
 was recorded throughout. The populated campaign proceeded under documented
 light background load after three prechecks exceeded the worker's 5% heuristic
@@ -763,7 +761,7 @@ noise. Keep the concrete-class factory and unconditional RECEIVE lookup. This
 rejects the measured optional-class implementation; it does not close the
 underlying F-0298 opportunity.
 
-**Evidence:** Measured on 2026-10-18 on an Intel Core Ultra 9 285HX Arch Linux
+**Evidence:** Measured on 2026-10-18 on an x86-64 system Arch Linux
 host with `perf` 7.2.2-1. Both peers built the same owning `dreamvm-sched` release bench,
 `host_op_capture`, with default features plus `host-op-capture-bench`; the
 candidate added only the direct-crate
@@ -780,13 +778,13 @@ no-session row used `DREAM_HOST_CAPTURE_PORT_TRACE=none`; the SEND row used
 `DREAM_HOST_CAPTURE_TOTAL=1024`, `DREAM_HOST_CAPTURE_PEER_TOTAL=1`,
 `DREAM_HOST_CAPTURE_CPUS=2`, and `LC_ALL=C`. Each measured phase had two warm
 runs, seven A/A pairs, then seven A/B pairs. The measured invocations were
-pinned to CPU2 with `taskset`. The no-session row has seven A/B
+pinned to the selected CPU with `taskset`. The no-session row has seven A/B
 pairs; SEND combines two phases for fourteen A/B pairs. The 90 run records
 across those three phases comprise 84 measured invocations and six warmups;
 all were retained, with no timing exclusions. The host
 observer collected 312 one-second samples during the extra SEND phase only.
 At recorded host checks, no Cargo or nextest process was present. Recorded
-PSI avg10 and CPU2 steal were zero; CPU2 was in powersave mode. Counters came
+PSI avg10 and the selected CPU steal were zero; the selected CPU was in powersave mode. Counters came
 directly from `perf` (`instructions`, `cycles`, and `task-clock`), without an
 RSS wrapper. These observations do not attribute the measured deltas to any
 host condition.
@@ -852,7 +850,7 @@ header-state initializer, and conditional route plumbing without a clear
 enough result to justify that complexity. Keep the current implementation;
 this result does not close the broader Port-read opportunity.
 
-**Evidence:** Measured on 2026-10-18 on an Intel Core Ultra 9 285HX running
+**Evidence:** Measured on 2026-10-18 on an x86-64 system running
 Arch Linux, with `perf` 7.2.2-1. Baseline and candidate were ordinary release
 `dreamvm-sched` `host_op_capture` bench executables with the same complete
 artifact graph and profile; only the direct-crate candidate feature differed.
@@ -862,7 +860,7 @@ one Scheduler and sent 1,024 four-byte big-endian commands to a real `/bin/cat`
 Port, checking every full echoed payload. The two supported rows were
 `DREAM_HOST_CAPTURE_PORT_TRACE=none` and `send`; both used
 `DREAM_HOST_CAPTURE_TOTAL=1024`, `DREAM_HOST_CAPTURE_PEER_TOTAL=1`,
-`DREAM_HOST_CAPTURE_CPUS=2`, and `LC_ALL=C`. Invocations were pinned to CPU 2.
+`DREAM_HOST_CAPTURE_CPUS=2`, and `LC_ALL=C`. Invocations were pinned to the selected CPU.
 All six functional legs passed.
 
 Each row used an initial block and an extra-seven block. Each block had two

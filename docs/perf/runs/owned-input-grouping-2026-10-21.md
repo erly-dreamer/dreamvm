@@ -46,7 +46,7 @@ Term all-targets Clippy and diagnostic compilation pass at the final source. Thi
 
 ## Final measured cost
 
-Timing pins CPU 8 on the AMD RYZEN AI MAX+ 395, with sibling 24 monitored and
+Timing pins the selected CPU on the x86-64 system, with sibling monitored and
 the powersave governor. Builds, tests and fixture compilation stop during the
 quiet windows. The comparison records user-mode instructions and cycles,
 wait4 child user plus system CPU, peak RSS and completed-work digests. Child CPU

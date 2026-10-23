@@ -1061,8 +1061,8 @@ acceptance, source and destination close, stale grant notification, and
 terminal generation exhaustion. The model's record-location mutex serializes
 entry into and drain from the channel-owned grant; production remains
 local-only until a concrete run-lease or transfer-lease mapping can adopt the
-protocol. The exact proof boundary is in the
-[owner-granted balancing tournament](../perf/experiments/owner-granted-balancing-tournament.md).
+protocol. The named Loom model is the bounded proof; it does not establish production
+movement or measured performance.
 
 `loom_demand_cell` model-checks the shared, packed 64-bit `DemandCell` proof
 surface for the next owner-grant integration slice. It imports the real
@@ -1087,8 +1087,8 @@ reuse wait for lookup pins and admitted arrivals, stale routes cannot reserve
 after migration, an admitted arrival stays reserved during movement, a move
 racing close cannot resurrect active authority, and directory, route, and PID
 serial generations refuse to wrap. It does not claim that production storage
-or PID generation has changed. The exact proof and adoption boundary is in the
-[PID-directory and resident-layout tournament](../perf/experiments/pid-directory-resident-layout-tournament.md).
+or PID generation has changed. The model is lifetime evidence for those transitions, not a physical-layout
+benchmark or a production movement claim.
 
 `loom_run_transfer_lease` closes the bounded ownership gap left between the
 selected owner grant and boxed resident. It keeps grant phase, resident state,
@@ -1100,9 +1100,8 @@ install failure, process close, VM teardown, stamped capability rejection, and
 terminal generation behavior. Scheduler endpoint close never disposes an open
 process; only process or VM lifecycle authority drops the box. The recovery
 queue is bounded shadow proof machinery, not a production promise that `Drop`
-may allocate or perform an arbitrary fallible send. The exact matrix and
-production deletion boundary are in the
-[owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
+may allocate or perform an arbitrary fallible send. The named model exercises that bounded protocol. Production remains pinned
+to admission homes as specified by the [scheduler scope](dreamvm-sched.md).
 
 `b6_resource_contention` is a diagnostic Criterion benchmark for live-count,
 downcast, and owner-registry contention. Use measurements to justify structural

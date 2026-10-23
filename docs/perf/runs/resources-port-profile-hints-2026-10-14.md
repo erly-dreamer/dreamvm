@@ -27,7 +27,7 @@ additional pinned producer per table, with the owner draining concurrently and
 retrying capacity refusal without changing ownership. These rows check exact
 sequence, port identity, active/inactive alternation and complete credit
 retirement. They isolate owning operations, not scheduler or application
-throughput. One/four drains use cores 2 or 2..5; one worker pair uses 2/3 and four
+throughput. One/four drains use one or four distinct work cores; one worker pair uses two distinct work cores and four
 worker pairs use 0..7, all in the same cpu_core PMU. An initial hybrid-PMU worker
 attempt was rejected by the runner before qualification; no partial counter
 sample is used.

@@ -33,8 +33,7 @@ counter row.
 The real wrapper qualifies cold generated entry, canonical frames, exact
 results and budget retirement. The combined feature nevertheless regresses
 whole-command counter CPU. Its implementation is deleted; the rejected
-ADR and [performance record](../../perf/runs/c1-c3-broader-runtime-2026-10-11.md#mixed-counter-loop-first-cpu-screen-2026-10-12)
-retain the contract, evidence and attribution limits.
+ADR retains the contract, measured rejection, and attribution limits.
 
 The separately qualified immutable argument-reader loan remains in canonical
 BIF execution. It spans the original cost and body callbacks, ends before
@@ -47,8 +46,7 @@ The complete-loop candidate was evaluated separately under
 direct default-off `borrowed-loop-jit` feature. It did not activate this ABI
 3.0 experiment. It cut whole-command CPU by 14.84% at +S1 and 23.28% at +S4 but was
 rejected under a since-removed 20 percent rule. Its source and feature have been
-deleted; the [screen record](../../perf/runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12)
-preserves the result. This does not qualify the ABI 3.0 experiment for
+deleted; ADR 0056 preserves the result and comparison limits. This does not qualify the ABI 3.0 experiment for
 promotion.
 
 ## BIF prepared-effect loop evaluation

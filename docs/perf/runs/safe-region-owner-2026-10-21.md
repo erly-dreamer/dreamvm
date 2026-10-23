@@ -21,7 +21,7 @@ disabled, and erly
 `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e`. CLI features are
 `alloc-jemalloc, default, embedded-elixir, embedded-otp, embedded-source`;
 Term has no features and the allocator has `default, jemalloc`. Neither product
-enables observers or experiments. Runs use CPU 8, SMT sibling 24, powersave,
+enables observers or experiments. Runs use the selected CPU, SMT sibling, powersave,
 and identical committed BEAM fixtures under pinned OTP 29.0.5.
 
 ## Fixed-work CPU

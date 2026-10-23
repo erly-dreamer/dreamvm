@@ -10,7 +10,7 @@ most28 characters: optional mantissa sign1, mantissa22, exponent marker1,
 exponent sign1 and at most3 exponent digits. The existing31-character field
 cannot reject a finite value. Ordinary float formatting remains unchanged.
 
-Default-feature release executables, CPU2, one million scalar operations per
+Default-feature release executables, the selected CPU, one million scalar operations per
 leg, seven alternating A/A pairs followed by seven alternating A/B pairs. The same private workload validates independent generic ETF bytes and widths
 before timing, and black-boxes full results. `scripts/perf-fixed-compare.py`
 checks equal digests, counter units and >=99.5% scheduling and records host

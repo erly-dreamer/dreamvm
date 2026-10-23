@@ -58,16 +58,16 @@ reviews are clean after process-name truncation and timeout-group fixes; no
 timing precedes those fixes. Each initial row runs one warm leg per product,
 then seven A/A and seven A/B pairs. Separate confirmations of the two controls
 use eleven pairs of each kind on unchanged operands. Phases remain separate;
-A/A is not subtracted. All 182 records, including warm legs, remain available. ELF-child wait4 user plus system CPU excludes Python. Perf user instructions,
+A/A is not subtracted. The campaign included 182 observations, including warm legs. ELF-child wait4 user plus system CPU excludes Python. Perf user instructions,
 cycles and separately retained perf task-clock inherit the wrapper and child.
 
-The AMD RYZEN AI MAX+ 395 host uses Linux 7.1.6-arch1-1 and perf 7.1.1-1. Work is pinned to CPU 8, sibling 24, with powersave governor; orchestration uses
-CPU 0. The quiet-window record explicitly says the root gate is interrupted
+The measurement host uses Linux and perf 7.1.1-1. Work is pinned to one physical core with its SMT sibling monitored and the
+powersave governor held constant; orchestration uses a separate CPU. The quiet-window record explicitly says the root gate is interrupted
 and its process group terminated, with all worker commands complete. It does
 not claim a green gate. Process guards report no compiler/test/OTP workers. Raw UTC timestamps place initial sampling at 2026-10-21 23:55 and confirmation
 at 23:56; this report is dated the following day.
 
-Initial endpoint whole-host/CPU8/CPU24 busy fractions are
+Initial endpoint whole-host/work CPU/SMT sibling busy fractions are
 3.398%/76.260%/0.000%; confirmation is 3.375%/76.787%/0.136%. These include
 workload occupancy. Initial 1/5/15-minute loads change from 1.16/2.82/4.04 to
 1.19/2.69/3.96; confirmation changes from 1.79/2.47/3.77 to 1.48/2.36/3.71. Sampling cannot exclude every short unrelated task.
@@ -104,8 +104,8 @@ The author reports generated runtime proofs with native compilation and
 registry=3, epoch=1 and cold-scalar=1 observations, actual BigInt/Float/Atom entry returning
 status 3 at the original child guard (Label 2, offset 4), matching native and
 interpreter results/traces/reductions, and active-breakpoint refusal before
-entry. The final raw proof transcript is not available in these artifacts. Earlier raw runtime logs are included with explicitly unpinned provenance;
-they do not substitute for that final receipt. Independent source-proof
+entry. These observations lack a retained final transcript; earlier logs
+also had unpinned provenance. They do not establish final qualification. Independent source-proof
 reviews are reported clean. Broader runtime, low-budget and full-release
 qualification remain pending. No source-only S4 completion, historical
 recovery or current-tip acceptance is claimed.

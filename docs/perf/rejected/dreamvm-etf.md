@@ -13,7 +13,7 @@ and evidence remain in Git history.
 - **Evidence:** 2026-10-14, default-feature release private real-owner driver
   `conv::perf::owned_conversion`, baseline is current generic conversion with
   the separately measured direct bignum helper. Source construction and exact
-  ETF assertions precede the fixed loop. CPU 2 on the development hybrid x86
+  ETF assertions precede the fixed loop. the selected CPU on the development hybrid x86
   host; seven alternating A/A pairs then seven alternating A/B pairs per row.
   `perf stat` instructions:u, cycles:u and task-clock:u, >=99.5% counter running,
   equal digest. Parallel workflow/Rust/Java jobs were active, so these are
@@ -40,9 +40,6 @@ and evidence remain in Git history.
   and code size along with quiet-host timing. This rejects these specific
   candidates rather than treating the finding as resolved.
 
-Method, iteration counts, A/A ranges, and conclusions:
-[cons comparison](../runs/etf-owned-cons-audit-2026-10-14.md).
-
 ## Preserve default ETF segments through version framing
 
 - **Idea:** Skip the lower ordinary nonlocal/uncompressed flatten in
@@ -54,7 +51,7 @@ Method, iteration counts, A/A ranges, and conclusions:
   earlier candidate’s rejection; its changed yields/reductions did.
 - **Evidence:** 2026-10-14, current lower default framing with buffered binary
   payloads versus preserved segments. Default-feature release test executables,
-  CPU 2, seven interleaved A/A pairs then seven A/B pairs, `instructions:u`,
+  the selected CPU, seven interleaved A/A pairs then seven A/B pairs, `instructions:u`,
   `cycles:u`, task CPU medians. Workflow tests were active; timings are
   loaded-host comparisons rather than an application claim. The owning private
   `terminal_sink` driver executes real semantic streams plus bounded consumer
@@ -100,7 +97,7 @@ whose comparison ran without concurrent Rust compilation.
   binary buffering and contiguous terminal. Private `conv::perf::owned_conversion`
   builds actual immutable source owners through the canonical process heap,
   checks complete values against independent expected ETF trees before loops,
-  and black-boxes complete conversion results. CPU 2, seven alternating A/A
+  and black-boxes complete conversion results. the selected CPU, seven alternating A/A
   pairs followed by seven alternating A/B pairs; `instructions:u`, `cycles:u`
   and task CPU time with >=99.5% scheduling and equal digests. Compilation
   finished before measurement; mostly idle host with background VM/services.
@@ -169,7 +166,8 @@ inline-seat kernels remain absent from production.
   32 KiB and nested-container commands cost +0.436% and +1.579% child CPU;
   paired bootstrap intervals remain above zero. Whole-command RSS ranges
   overlap, and no real-runtime staging-hit fraction is measured.
-- **Evidence:** [Dated report](../runs/retained-etf-decode-input-2026-10-21.md).
+- **Evidence:** Ordinary default-feature release CLI products, Rust 1.95.0,
+  seven A/A and seven interleaved A/B pairs with extended adverse controls.
   Actual baseline and candidate sources predate the later upstream integration
   and independent encoder completion fix. No broader decode finding is closed.
 - **Disposition:** Delete the temporary feature and implementation, retain

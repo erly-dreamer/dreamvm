@@ -30,7 +30,7 @@ interleaving. Separate semantic tests cover noncontiguous selection, exact
 payload/order, sender, token and priority metadata, and a predicate panic
 before mutation followed by recovery of the complete poisoned queue.
 
-Independent one/four-owner rows pin cores 2 or 2..5, each with its own inbox. Shared rows use four drains on one nonmatching inbox, without concurrent
+Independent one/four-owner rows pin one or four distinct work cores, each with its own inbox. Shared rows use four drains on one nonmatching inbox, without concurrent
 producers. They measure real mutex contention but do not simulate a complete
 multi-scheduler application. This work neither introduces nor repairs the
 existing post-unlock producer depth-store race; do not attribute its gauge

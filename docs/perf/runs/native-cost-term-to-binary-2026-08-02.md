@@ -11,7 +11,7 @@ recommend, or rewrite its explicit authoritative reduction policy.
 keeps proper-list cells as the single work axis. Pinned OTP 29.0.1 supplied the
 exact result and outcome hashes for every case.
 
-The accepted run pins the release executable and collector to CPU 0, uses
+The accepted run pins the release executable and collector to the selected CPU, uses
 10,000 base iterations with 2x and 4x levels, interleaves five rounds, and
 requires at most 2% instruction spread. Every hardware event ran at least 99%
 of the time. The executable SHA-256 is

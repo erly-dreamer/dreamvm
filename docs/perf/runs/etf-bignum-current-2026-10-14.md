@@ -20,7 +20,7 @@ and negative widths plus populated list/tuple/deep controls are included. Source
 whole-process counters; these results describe this conversion boundary,
 not application throughput. No shared state is changed.
 
-Default-feature release owning-ETF test executables, CPU 2, seven alternating
+Default-feature release owning-ETF test executables, the selected CPU, seven alternating
 A/A pairs followed by seven alternating A/B pairs. Compilation finished before
 measurement; the host was mostly idle apart from background VM/services and
 brief podman starts. Counters run >=99.5% of their interval, digests agree,
@@ -60,7 +60,7 @@ warnings denied and formatter checks pass. Fresh-eyes review found no blocking
 kernel, ownership/refusal or workload concerns.
 
  Reproduce with
-`scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu 2
+`scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu <work-cpus>
 --output <packet> --env DREAM_ETF_CONV_CASE=<case> --env DREAM_ETF_PERF_ITERS=<n>
 -- conv::perf::owned_conversion --exact --ignored --nocapture`.
 

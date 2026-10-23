@@ -1,11 +1,10 @@
 # Lessons from C1/C3 performance recovery
 
-This page keeps the design implications of the recovery work. Dated
-[spike measurements](runs/c1-c3-recovery-spike-2026-10-14.md), the
-[current-runtime campaign](runs/c1-c3-current-runtime-2026-10-09.md), and the
-[broader campaign](runs/c1-c3-broader-runtime-2026-10-11.md) own numerical
-evidence and its limits. The [performance status](status.md) distinguishes
-qualified campaigns from unqualified prototypes.
+This page keeps design implications that still inform current and future work.
+The [historical benchmark reference](runs/pre-c1-c3-baseline-summary.md) owns
+recovery targets; [performance status](status.md) owns qualified numerical
+standing and its limits. The lessons below do not turn old profiles into
+current cost estimates.
 
 ## Ownership closure does not establish operation cost
 
@@ -21,8 +20,9 @@ graphs. A small stored value can still require a large temporary protocol.
 
 ## Component tournaments did not prove the promised product speed
 
-The B5 studies establish density, placement, allocation count, lookup depth,
-and foundation correctness within selected constraints. The C3 directory
+The historical B5 studies measured density, placement, allocation count and
+lookup depth within their selected constraints. Their raw/coallocated storage
+is retired; those results do not qualify the current safe physical owner. The C3 directory
 tournament measures declared operations and layout bytes, explicitly excluding
 wall time and hardware CPU measurement. Neither establishes whole-runtime
 speed. Every allocation-count or lookup claim needs a complete consumer before
@@ -56,25 +56,35 @@ A generated loop which returns to Rust, snapshots banks, constructs or checks
 entry state, and reenters for each useful operation may remain expensive.
 Admission or native entry counts alone do not establish useful direct work.
 
-## Coallocation couples otherwise independent growth and collection
+Separate useful worker-body time from whole-command CPU and latency. A prior
+four-worker numeric body improved while total latency regressed. Startup,
+coordination and teardown remain part of the product; body-only scaling cannot
+substitute for the complete operation.
 
-Current B5 minor collection replaces the owner and recopies old storage which
-the old collector retained in place. Both collectors promote all young
-survivors. Construction can also replace the owner for cold-slot or typed
-record capacity, even while direct-word capacity remains available.
+## Growth and collection can couple otherwise independent storage
 
-First attribute the actual miss and investigate preserving storage under the
-existing owner. It is not yet proved that B5 cannot support an inexpensive
-preserving path. If it cannot, compare a small alternative organization under
-the same logical owner. Independent blocks may restore useful old-system
-properties, but extra indirection, metadata, peak memory, and fragmentation
-must be measured. One logical owner does not inherently require one physical
-allocation, nor does a split layout inherently make a better collector.
+The current safe RegionSet core has separate Young and Old buffers, but its
+growth and replacement collector still rebuild storage that a preserving
+collector could retain. Minor retains old objects and promotes prior young
+survivors; it does not yet stop at the Old boundary without copying that
+population. Cold-slot capacity can trigger replacement while direct-word
+capacity remains available.
 
-Changing collection cadence can expose a layout-policy mismatch. It is not
-baseline recovery when it changes GC observations, retention, reductions, or
-fairness. Collector work also cannot explain a workload whose measured GC
-share is small.
+Attribute the actual miss and investigate retaining Old under the existing
+owner before adding another storage authority. A split layout alone does not
+establish inexpensive collection: indirection, metadata growth, peak memory
+and reclamation need complete consumer measurements.
+
+Semantic occupancy can cross an OTP heap-size class even when two programs
+collect equally often. Investigate the actual live objects and accounting;
+do not tune collection cadence to hide a representation difference. Baseline
+recovery must preserve GC observations, retention, reductions and fairness.
+Collector work also cannot explain a workload whose measured GC share is small.
+
+A historical compiler diagnostic found fitting-float replacements dominant in
+rebuild, while no-op showed different direct/cold-capacity misses. Those were
+old physical consumers, not current attribution. Measure the actual miss
+families in both operations; fixing rebuild does not establish no-op recovery.
 
 ## Shared ownership can dominate with nearly unchanged instructions
 

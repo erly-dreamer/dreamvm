@@ -13,8 +13,8 @@ Clarifies: ADR 0060 (the original B5 module hosts the storage segment and
 its append writer; the current implementation uses safe storage).
 
 Relates to: ADR 0008 (differential testing), ADR 0028 (allocator posture), ADR
-0048 (direct runtime authority cutovers), and the
-[term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md).
+0048 (direct runtime authority cutovers). The original layout trials remain
+in source history; they do not describe the current safe storage.
 
 Current physical amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
 reopens the original single-allocation requirement. The current implementation

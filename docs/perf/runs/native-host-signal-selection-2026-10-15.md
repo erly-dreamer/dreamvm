@@ -20,7 +20,7 @@ optimized bench profile. Resolved scheduler features are `beam`, `default`
 and `native-processes`; interpreter and process crates have no extra features. This is the SDK benchmark composition, not the CLI allocation-provider product.
 
 All workers acknowledge a CPU pause and no Cargo, rustc or nextest process
-remains. Both products run on physical cores 2 through 5 with powersave held
+remains. Both products run on four distinct physical cores with powersave held
 constant. Seven A/A pairs and seven order-alternating A/B pairs follow one
 warm command per product. Every command completes all eight protocol rows. Each row uses ten Criterion samples, 0.2 seconds warmup and one second target
 measurement time.
@@ -46,7 +46,7 @@ saturation, tails, historical recovery, or an equivalent C BEAM service.
 
 ## Population progress and footprint
 
-The original SDK example runs on CPU 2, admits no BEAM code in Rust-only mode
+The original SDK example runs on the selected CPU, admits no BEAM code in Rust-only mode
 and installs no CLI allocation provider. The public memory counters exclude
 Rust allocation and allocator metadata. Zero occupied BEAM heap words do not
 prove that no physical heap backing exists.

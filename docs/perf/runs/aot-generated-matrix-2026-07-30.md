@@ -71,7 +71,7 @@ seconds, but it is not a product build-time row.
 | Minor-fault median | 7,079 | 7,217 |
 | Major-fault median | 0 | 0 |
 
-The host had 32 available logical CPUs with `powersave` governors. Concurrent
+The host had multiple logical CPUs with `powersave` governors. Concurrent
 gates materially changed load during the campaign, and the readiness samples
 remain noisy. No AOT build-time, startup, fault, or RSS advantage is claimed. A quiet-host rerun remains required before those rows can close the broader A4
 measurement gate.

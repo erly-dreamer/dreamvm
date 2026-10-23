@@ -41,9 +41,8 @@ vary independently. Setup, validation and teardown remain inside the process
 counters.
 
 The integrator pauses worker CPU activity and checks for remaining builds and
-tests. Rust 1.95.0 runs on an AMD RYZEN AI MAX+ 395, pinned to CPU 8 with the
-`powersave` governor. The precheck records 0.92% host activity, 0% on CPU 8
-and 0.33% on its SMT sibling 24. Raw host and per-sample CPU snapshots are
+tests. Rust 1.95.0 runs on an x86-64 system, pinned to the selected CPU with the
+`powersave` governor. The precheck records 0.92% host activity, 0% on selected CPU and 0.33% on its SMT sibling. Raw host and per-sample CPU snapshots are
 retained.
 
 `scripts/perf-fixed-compare.py` performs symmetric warmups, A/A pairs and

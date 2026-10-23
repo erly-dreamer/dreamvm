@@ -12,7 +12,7 @@ scheduler `alias-lookup-bench` feature. Baseline's process helper feature was
 deleted by promotion; the accessor is ordinary in the candidate. Exact source,
 feature/build and binary identities are retained, rather than claiming binary
 identity with the experimental candidate. The maintained harness is unchanged. Normal libraries have no test configuration or optional observers. Seven pinned
-A/A pairs precede seven interleaved A/B pairs per row, plus two warm samples. CPU is child user+system time; userspace counters include the common launcher. Workers own independent kernels on CPU2 or CPUs2–5. Setup, assertions and
+A/A pairs precede seven interleaved A/B pairs per row, plus two warm samples. CPU is child user+system time; userspace counters include the common launcher. Workers own independent kernels on the selected CPU or the selected core set. Setup, assertions and
 teardown are included; constructed local registries exercise real preparation,
 not full alias publication, lifecycle, shared-VM throughput or application speed. The broader [36-row revision](sched-alias-reply-first-entry-2026-10-15.md)
 qualifies dense/sparse non-reply and middle-hit controls separately.

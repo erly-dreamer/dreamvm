@@ -46,7 +46,7 @@ Original
 and revised allocation observations remain separate from ordinary timings.
 
 `scripts/perf-fixed-compare.py` runs equal-work A/A and interleaved A/B phases
-pinned to CPU 8 on AMD RYZEN AI MAX+ 395. Child CPU is wait4 user plus system
+pinned to the selected CPU on x86-64 system. Child CPU is wait4 user plus system
 time over the complete command, including fixture construction, installation,
 checks and retirement. User-mode instructions and cycles include the wrapper. Peak RSS is whole-command child peak, not VM-owned bytes. Exact input and
 completed-work digest checks qualify each run; these checks do not establish
@@ -55,7 +55,7 @@ shared tuple edges remain aliases, with none/early/late/duplicate and copy
 controls. No samples or negative cells are excluded.
 
 The revised 63-pair host series contains 199 samples, load 0.93 to 2.41 and
-CPU 8 frequency 1.846 to 4.989 GHz under powersave. Source-only agent work
+the selected CPU frequency with variable frequency under powersave. Source-only agent work
 continues during timing, with no builds or tests. These observations qualify
 the timing window without claiming an idle host. All 63 large-none and
 large-late pairs improve both CPU and instructions. No post-rebase timing is

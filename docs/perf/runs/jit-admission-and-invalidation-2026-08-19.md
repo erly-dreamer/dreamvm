@@ -10,7 +10,7 @@ each and the amortisation window is truncated to a median of 18 native entries.
 
 Every number below is a release build on the shipped **arena** collector arm
 (`unsafe-arena`), embedded OTP profile, jemalloc, `perf stat -r 5 -e
-instructions:u,task-clock:u`, AMD Ryzen AI MAX+ 395, 32 logical CPUs. The host
+instructions:u,task-clock:u`, x86-64 system. The host
 carried other agent lanes and a workspace build sweep throughout, so
 instructions carry the verdict and task-clock is colour only. Every
 configuration in the main table was measured in **one** interleaved session,

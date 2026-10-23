@@ -381,7 +381,8 @@ questions to remeasure, not current-tip shares or fixed gain thresholds.
   gates.
 - Reopen type-chunk consumers only with fresh evidence. Existing guard-elision
   work produced identical CLIF because erlc and the lattice already supplied
-  the facts. See [`type-chunk-plumbing.md`](../perf/ideal/type-chunk-plumbing.md).
+  the facts. See the [guard-elision result](../perf/rejected/dreamvm-jit-cranelift.md#broader-compiler-type-fact-guard-elision)
+  and the [IR contract](../crates/dreamvm-ir.md).
 - Move performance attribution sampling into the live node and add an
   acceptance-tier N>1 WebSocket test that asserts zero errors at `+S32`. See
   [`meter-fix.md`](../perf/experiments/meter-fix.md).
@@ -645,7 +646,7 @@ must identify the actual build profile and workload.
   `dream_gen_sctp_diff::dream_gen_sctp_matches_otp`,
   `dream_socket_modern_ops_diff::dream_socket_modern_sctp_multihoming_matches_otp`
   and `dream_socket_modern_ops_diff::dream_socket_modern_sctp_options_match_otp`.
-  The modern oracle cannot produce their required rows on this host.
+  The tested modern-oracle configuration cannot produce their required rows.
   Supported hosts retain the complete behavior assertions.
 
   `dream_socket_modern_ops_diff::dream_socket_modern_sctp_helpers_on_tcp_match_otp`
@@ -822,7 +823,8 @@ trigger.
   callback engine. Bind observations to exact executable/inventory identity,
   checked samples, and an input axis; never infer reductions from instructions.
   The [BIF authoring design](../design/native/bif-authoring-ergonomics.md)
-  and [measurement runbook](../perf/native-cost-calibration.md) own the boundary.
+  owns that authoring boundary; a future measurement consumer uses the current
+  [performance discipline](../stewardship/performance.md).
 - **Reviewed cost artifacts, paused.** Reopen for one concrete BIF family with
   source-backed scheduler semantics and an artifact/review owner. Review the
   CRC32 descriptor baseline separately from continuation byte-work, then audit
@@ -895,7 +897,7 @@ trigger.
 - **Mnesia loopback heal.** Investigate EPMD-pinned rejoin timing or tighten the
   self-skip if the ignored
   `two_node_mnesia_add_table_copy_set_master_partition_matching_otp` test must
-  run on this host. The non-heal two-node and fragmented-table path
+  run with an equivalent oracle. The non-heal two-node and fragmented-table path
   `two_node_mnesia_frag_distributes_matching_otp` are covered; see
   [`mnesia.md`](../design/otp-surface/mnesia.md).
 - **Common Test distributed/event breadth.** Core and deep/discovery suites,

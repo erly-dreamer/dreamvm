@@ -1,5 +1,9 @@
 # gravy-jit branch evaluation: one salvage, four discards
 
+For affinity examples, set and export `WORK_CPU` to one allowed logical CPU
+and `WORK_CPUS` to the required set of distinct cores, chosen from verified
+local CPU topology. Keep work and orchestration cores separate.
+
 The off-host `gravy-jit` branch carried a set of JIT changes reported with large
 speedups. Two problems made those numbers untrustworthy: they rode on top of the
 JIT-bench **epoch-recompile artifact** (each `b.iter` recompiled via Cranelift, so
@@ -31,7 +35,7 @@ green under `unsafe-jit`; bit-math verified against the tag encoding: `TAG_ATOM 
 0b011`, `TAG_CONS = 0b001`, `NIL_WORD` is `TAG_SPECIAL` so `IsAtom` correctly
 excludes nil; all atoms are immediates post-#40 so the tag test is complete).
 
-`instructions:u`, `taskset -c 0-7`, boot-floor-subtracted, 5 reps (per-rep spread
+`instructions:u`, `taskset -c "$WORK_CPUS"`, boot-floor-subtracted, 5 reps (per-rep spread
 ~0.002%), workload `sieve:run/1 16000` (list-guard-heavy):
 
 | binary | sieve `instructions:u` (median) |

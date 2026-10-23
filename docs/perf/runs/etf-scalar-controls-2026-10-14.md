@@ -3,7 +3,7 @@
 Status: Verification evidence; integrated acceptance remains open
 
 The frozen atom and legacy-float candidates were compared again with the same
-release/default-feature private scalar driver, CPU 2, one million operations,
+release/default-feature private scalar driver, the selected CPU, one million operations,
 seven alternating A/A pairs then seven alternating A/B pairs. Exact generic ETF
 bytes and external widths are checked before timing. Signed zeros, subnormals,
 maximal finite and rejected nonfinite values remain covered by normal tests. These reuse the source tags and executables from the earlier scalar audit;

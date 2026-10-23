@@ -12,7 +12,7 @@ and evidence remain in Git history.
 - **Verdict:** slower.
 - **Evidence:** 2026-10-14, current all-registry reservation versus the counted
   test-configured candidate, matched default-feature release owning driver.
-  Seven alternating A/A then seven alternating A/B pairs on CPU 2, or CPUs 2/3
+  Seven alternating A/A then seven alternating A/B pairs on the selected CPU, or the selected core set
   with two fixed RwLock readers; hardware user instructions/cycles and task CPU.
   Real registry memberships and complete output retirement; route order and
   contents checked before loops. S=K=1 instructions/cycles/CPU
@@ -37,8 +37,7 @@ and evidence remain in Git history.
   production while reducing sparse/empty retained capacity. Preserve reservation
   before destination retention and qualify refusal and exact program ownership.
 
-[Dated comparison](../runs/trace-message-counted-2026-10-14.md) summarizes the
-measurements and allocation diagnostics. Trace F6 is still genuine and open; this rejected
+Trace F6 is still genuine and open; this rejected
 implementation does not defer or dismiss it.
 
 
@@ -52,7 +51,7 @@ implementation does not defer or dismiss it.
 - **Evidence:** 2026-10-14, current all-registry reservation compared with this
   private cfg(test) candidate, same default-feature release owning harness.
   Thirty rows each have seven alternating A/A followed by seven alternating
-  A/B pairs on CPU 2 or fixed reader CPUs 2/3; matched digests and fully retired
+  A/B pairs on the selected CPU or fixed reader the selected core set; matched digests and fully retired
   outputs. Full S=K=8 instructions/cycles/CPU +13.831%/+28.152%/+24.000%;
   full64 +10.180%/+23.499%/+20.741%; full256 +7.314%/+22.731%/+21.983%.
   Their A/A CPU drift is +0.581%/-0.744%/+0.564%. Two-reader full64
@@ -79,8 +78,7 @@ implementation does not defer or dismiss it.
   before all fallible capacity admission. Qualify exact program identity,
   refusal, Port destinations and the complete sparse/partial/dense/readers grid.
 
-[Dated comparison](../runs/trace-message-borrowed-2026-10-14.md) summarizes the
-measurements and allocation diagnostics. Trace F6 remains genuine and open; rejecting this
+Trace F6 remains genuine and open; rejecting this
 kernel does not defer or dismiss the finding.
 
 
@@ -93,8 +91,8 @@ kernel does not defer or dismiss the finding.
 - **Verdict:** slower.
 - **Evidence:** 2026-10-14, current all-registry reservation versus private
   inline cache, same default-feature release owning driver. Thirty-four rows
-  each have seven alternating A/A then seven A/B pairs on CPU 2 or fixed
-  RwLock reader CPUs 2/3. Full S=K=8 instructions/cycles/CPU
+  each have seven alternating A/A then seven A/B pairs on the selected CPU or fixed
+  RwLock reader the selected core set. Full S=K=8 instructions/cycles/CPU
   +8.509%/+26.988%/+23.563%; full64 +7.441%/+22.274%/+19.951%; full256
   +6.799%/+23.147%/+22.963%, with A/A CPU -1.700%/-1.474%/+0.280%.
   Full threaded64 +6.006%/+9.983%/+8.301%; full256
@@ -121,8 +119,7 @@ kernel does not defer or dismiss the finding.
   before destination retention. Requalify refusal, exact program and Port
   ownership as well as the complete sparse/partial/dense/shared-reader grid.
 
-[Dated comparison](../runs/trace-message-inline-2026-10-14.md) summarizes the
-measurements and allocation diagnostics. This rejects the specific inline implementation.
+This rejects the specific inline implementation.
 
 
 ## Current message reservation decision

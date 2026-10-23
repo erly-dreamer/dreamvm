@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-23T02:28:42Z"
-git_commit       = "8f09e9f37905010454aa885d13a90bdbbe7b308d"
+generated_at     = "2026-10-23T15:45:02Z"
+git_commit       = "42c9c446d3f9157d4428ac6b00f1bc273a381b11"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -461,11 +461,11 @@ statem_hibernate_slots = "a02f4e5fd4b8fda1ced588b601a86d793558f4e52a4b7f627aa175
 statem_state_timeout_postpone = "ff75f85b18489bc8df2dd03dc55600864a2a7eab59b01676db3f9fe5860a0312"
 statistics_profile_probe = "dd912f1f44b93a7b55a27deaadc8655f72df52182890e280b142d49a8c647dd0"
 string_differential = "67f3e65ac86b494b0ba725c0ee612171a76df0ecb9d21436c183c34cc63d3bc1"
-subsys_binparse = "16ea442354e145df6db33a3d1b047d6a7951ac472b77cab57fbac5dc455a2ee9"
+subsys_binparse = "9700819d0bf84727ee5c9511bb1947aad8955532288516e31dcf01a098c10359"
 subsys_counters = "5eb283dfeedb766725dac5e19ff0ebc34551315a615a89d089112ede8847566c"
 subsys_etf = "0748a94e76dd2a1d13e6ce3f9e7f900c24ef1afecc0199782650b9432a4395b0"
 subsys_socket = "d2bd8b6f44271e80ba09202a14eca1aa060304e2e26ad16724c9f401a41d0234"
-subsys_timers = "30df41dabff485192f5b69f2b64d05e51abfcd23722015ec5449df8a739f0f9d"
+subsys_timers = "6648077111a2935f0bdb4a00496e03d6abe64e32dae889c552e6ea9b0e0fa5dd"
 subsys_tls = "5124eb19ac3f95ebc17829f3af83e7a36b31f1bde7b7921cfdecd39bfc883b7f"
 subsys_zlib = "3a130bf9c8411830b26c26ab09320ca79ef431b1be012b0b091c87a84bf8f302"
 sup_infinity_accept_child = "223a659dca84c591f59ff34571683d0c91112eea44d0173193299bc2212fed19"

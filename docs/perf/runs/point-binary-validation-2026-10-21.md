@@ -36,14 +36,13 @@ leg pass. Both products preserve key hashing and routing; the candidate skips
 only the discarded value digest after budgeted source preparation and typed
 immutable Binary/window qualification. Other families retain exact hashing. The new budget and custody tests become ordinary tests in the selected source.
 
-Root runs `scripts/perf-fixed-compare.py` on CPU 8, SMT sibling 24, AMD RYZEN
-AI MAX+ 395, powersave governor. Each initial case has seven A/A and seven
+Root runs `scripts/perf-fixed-compare.py` on the selected CPU, SMT sibling, x86-64 system, powersave governor. Each initial case has seven A/A and seven
 interleaved A/B pairs. Six small controls receive a separate 21-pair A/A and
 A/B confirmation. All original samples remain. Two compilation groups are
 held before timing; no active test clock is suspended. The native compilation
 group disappears while held and is restarted afterward from warm artifacts;
 its partial logs remain. Workspace compilation resumes after the final sample. The 25-observation binary confirmation series shows 3.979% whole-host activity,
-98.534% on CPU 8 and 0.067% on sibling 24, including the workload.
+98.534% on selected CPU and 0.067% on sibling, including the workload.
 
 CPU is wait4 user plus system time for the wrapper and test command. Instructions and cycles are user-mode perf counters. RSS is whole-process
 high-water; it neither isolates scratch nor establishes allocator-byte savings. The current resource implementation adds no cache or retained owner.

@@ -22,10 +22,10 @@ release benchmark; the candidate added only the direct
 graphs contained 156 baseline and 158 candidate library/proc-macro records;
 all DREAM libraries were opt-level 3, with debug info, assertions, overflow
 checks, test-observability, fault-injection and diagnostic features off.
-The benchmark was pinned to CPU 2 on an Intel Core Ultra 9 285HX running
-x86-64 Linux 7.2.2 with glibc 2.44; `perf` was version 7.2.2-1. Counters were
+The benchmark was pinned to the selected CPU on an x86-64 system running
+x86-64 Linux with glibc 2.44; `perf` was version 7.2.2-1. Counters were
 userspace instructions, cycles, and `perf-task-clock` for the benchmark
-process, with a separate CPU 3 host observer.
+process, with a separate the selected CPU host observer.
 
 The `dreamvm-distribution` `local_monitor_table` harness-free release bench
 accepts a fixed population and optional mode, for example `1024 middle-churn`.
@@ -39,7 +39,7 @@ while larger populations exercise interior shifts. The peers were built with
 local_monitor_table --message-format=json`; the candidate added
 `--features keyed-local-monitors`. Measurements used the frozen
 `perf-fixed-compare.py` protocol with
-`--baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 -- <population> <mode>`.
+`--baseline <A ELF> --candidate <B ELF> --cpu <work-cpus> --reps 7 -- <population> <mode>`.
 Each row had two warm runs and seven A/A and seven interleaved A/B pairs per
 block. Setup, seeding, operations, oracle updates and assertions, complete
 drain/snapshot validation, and formatting are inside each measured invocation.
@@ -141,9 +141,9 @@ runtime libraries were opt-level 3 and test-observability, fault-injection,
 and diagnostic features were absent. The only graph delta was the candidate
 feature and its `indexmap`/`equivalent` closure.
 
-The benchmark ran on an Intel Core Ultra 9 285HX, x86-64, Linux 7.2.2 with
+The benchmark ran on Linux x86-64 with
 glibc 2.44; `perf` was version 7.2.2-1. It pinned the measured process to
-CPU 2 and kept the host observer on CPU 3. Counters were userspace
+a work core and kept the host observer on a separate core. Counters were userspace
 instructions, cycles, and `perf-task-clock`; `TMPDIR` was the slot's on-disk
 scratch directory. The shared fixed comparator used two warm runs followed
 by A/A and interleaved A/B pairs, seven pairs per block. The initial block
@@ -166,11 +166,11 @@ cargo build --release --locked -p dreamvm-distribution --bench local_monitor_tab
 ```
 
 The frozen comparison protocol ran the baseline and candidate executables
-with the same row arguments, pinned to CPU 2, using seven repetitions per
+with the same row arguments, pinned to the selected CPU, using seven repetitions per
 phase. The invocation shape was:
 
 ```text
-python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <outside-repo-work/result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <mode>
+python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu <work-cpus> --reps 7 --output <outside-repo-work/result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <mode>
 ```
 
 The population/mode rows were 0, 1, 7, 8, 9, 64, and 1024 for `tail`;
@@ -301,9 +301,9 @@ CARGO_BUILD_JOBS=2 cargo build --release --locked -p dreamvm-distribution --benc
 ```
 
 The maintained `harness = false` `dist_link_table` consumer ran on an
-Intel Core Ultra 9 285HX, x86-64 Linux 7.2.2-arch1-1 with glibc 2.44;
-`perf` was 7.2.2-1. The command was pinned to CPU 2 and a separate host observer
-used CPU 3. Each of the 20 rows combines a population of 0, 1, 8, 64, or
+x86-64 Linux with glibc 2.44;
+`perf` was 7.2.2-1. The command was pinned to the selected CPU and a separate host observer
+used a separate observer CPU. Each of the 20 rows combines a population of 0, 1, 8, 64, or
 1024 with `lookup`, `stable-middle`, `swap-exit`, or `cohort-drain`.
 Lookup, stable-middle, and swap-exit run 4096 rounds; cohort-drain
 walks the seeded local-owner cohorts once. Setup, seeding, complete
@@ -331,12 +331,12 @@ userspace counters; task-clock is whole-command milliseconds. Each row
 used the fixed comparison command:
 
 ```text
-python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <outside-repo-work/result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <workload>
+python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu <work-cpus> --reps 7 --output <outside-repo-work/result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <workload>
 ```
 
-The host observer recorded 69 samples. CPU 2 steal deltas were zero;
+The host observer recorded 69 samples. the selected CPU steal deltas were zero;
 CPU PSI `some avg10` stayed at 0.00, one-minute load ranged from 0.08
-to 0.39, and observed CPU 2 frequency ranged from 800,000 to
+to 0.39, and observed the selected CPU frequency ranged from 800,000 to
 5,369,279 kHz. Sampling was every 250 ms, and short phases usually had
 only two samples, so this cannot exclude unobserved activity or attribute
 differences causally to host load.
@@ -480,7 +480,7 @@ full artifact graphs matched after erasing only the owning candidate feature.
 Production DREAM libraries used the ordinary opt-level 3, tests-off profile,
 with observer, fault, diagnostic, and acceptance features absent. Across 135
 monitor samples, one-minute load ranged from 0.12 to 0.51, no builder processes
-were observed, and CPU 2 steal deltas were zero. The observer sampled every
+were observed, and the selected CPU steal deltas were zero. The observer sampled every
 250 ms and captured only two samples in most short phases, so it cannot rule
 out activity between samples.
 
@@ -522,15 +522,15 @@ from A/B. A/B paired values are medians of each pair's `100 * (B/A - 1)`;
 absolute arm medians are also shown. CPU intervals are paired 95% percentile
 bootstrap intervals from 20,000 resamples with seed 20261018. Instructions
 and cycles are userspace counters; task-clock is whole-command milliseconds.
-The command was pinned to CPU 2 on an Intel Core Ultra 9 285HX running
-x86-64 Linux 7.2.2-arch1-1 with glibc 2.44; `perf` was version 7.2.2-1, and
-a separate host observer used CPU 3. These measurements do not establish a
+The command was pinned to the selected CPU on an x86-64 system running
+x86-64 Linux with glibc 2.44; `perf` was version 7.2.2-1, and
+a separate host observer used a separate CPU. These measurements do not establish a
 causal host-load explanation.
 
 Each row used the fixed comparator in this form:
 
 ```text
-python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <outside-repo-work/result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <workload>
+python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu <work-cpus> --reps 7 --output <outside-repo-work/result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <workload>
 ```
 
 The tables report absolute arm medians as `instructions / cycles /

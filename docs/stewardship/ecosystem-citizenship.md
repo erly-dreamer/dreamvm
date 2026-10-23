@@ -7,7 +7,7 @@ back upstream.
 ## Use OTP as the authority
 
 When DREAM behavior depends on what OTP does, verify it in
-`~/github/erlang/otp/` or the published OTP documentation. Cite the source
+the pinned OTP source tree or the published OTP documentation. Cite the source
 module or function in the change. A small pinned-OTP probe is appropriate when
 the behavior is observable but not documented clearly.
 

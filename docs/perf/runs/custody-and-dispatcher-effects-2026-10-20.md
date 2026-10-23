@@ -52,9 +52,8 @@ kernel I/O bootstrap, code-path autoloading and default native configuration. It
 
 ## Method and results
 
-The integrator pauses worker builds, tests, formatters and fixture compilers. A precheck finds no remaining build or BEAM process. On the AMD RYZEN AI MAX+
-395, all measured processes run on CPU 8 with the `powersave` governor; its
-SMT sibling is CPU 24. The precheck records 1.12% host activity and 0.33% on
+The integrator pauses worker builds, tests, formatters and fixture compilers. A precheck finds no remaining build or BEAM process. On the x86-64 system, all measured processes run on the selected CPU with the `powersave` governor; its
+SMT sibling is monitored separately. The precheck records 1.12% host activity and 0.33% on
 each selected logical CPU. A later in-campaign check records 100% on the
 benchmark CPU and 0% on its sibling.
 

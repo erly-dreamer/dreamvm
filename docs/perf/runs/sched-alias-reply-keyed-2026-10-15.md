@@ -10,7 +10,7 @@ optimized library has neither test configuration nor optional observers. Each
 row has seven pinned interleaved A/A pairs followed by seven A/B pairs, plus two
 warm observations. CPU is child user+system time; userspace counters include
 the common Python launcher. Each worker owns an independent kernel, pinned to
-CPU2 or CPUs2–5. Setup, assertions and teardown are included. Constructed local
+the selected CPU or the selected core set. Setup, assertions and teardown are included. Constructed local
 reference registries exercise actual reply-demonitor preparation, not alias
 message publication, full monitor lifecycle, shared-VM throughput or application
 speed. Map iteration ranks are fixed but randomized query IDs are recorded.
@@ -22,7 +22,7 @@ found no ownership or semantic blocker. No storage layout changes; local key
 construction uses bounded stack fields and borrowed lookup. Reference/PID
 retirement is unchanged. Peak RSS samples do not establish memory savings.
 
-Host prechecks recorded intermittent background work, including 18% on CPU5. Timing began after all four selected cores were below 5% over five seconds;
+Host prechecks recorded intermittent background work, including 18% on the selected CPU. Timing began after all four selected cores were below 5% over five seconds;
 there were no Cargo/rustc/nextest processes or active child-agent work. Raw
 host observations and A/A ranges show noise; no perfectly idle
 host or sub-percent gain is claimed.

@@ -59,7 +59,7 @@ of the measured generated inputs and executables.
 
 ## Quiet-host boundaries
 
-Before the harness started, the 32-logical-CPU host had a one-minute load of
+Before the harness started, the multicore host had a one-minute load of
 0.92 and no Cargo, Rust, BEAM, Mix, or rebar process. The harness was the only
 build and VM workload during the campaign. The governor remained `powersave`.
 

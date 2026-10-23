@@ -1,8 +1,8 @@
 %% subsys_binparse: binary parse pipeline for the perf subsystem rig.
 %%
 %% Builds a deterministic `Bytes`-long binary once, then makes `Iters` passes
-%% over it, each pass exercising the two parse shapes section A of the zeek
-%% distillation flags: a 32-bit-field walk via bit-syntax (the match-context
+%% over it, each pass exercising two parse shapes:
+%% a 32-bit-field walk via bit-syntax (the match-context
 %% commit path) and binary:matches/split over a recurring separator byte.
 %%
 %% The source binary is a repeated 0..255 seed, so binary:matches(<<0>>) finds

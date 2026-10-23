@@ -10,6 +10,15 @@ the [S2](s2-slot-scoped-storage-access.md) storage contract
 [S4](s4-native-frames-and-links.md) native stack segment and helper table
 ([ADR 0062](../decisions/0062-native-stack-links-and-helpers.md)).
 
+The draft's starting point is historical. Synchronous relations, fenced ETF
+encoding, safe independent RegionSet buffers and selected iterator improvements
+are integrated; they are not new implementation stages. Literal areas,
+semantic-stock accuracy and preserving Minor remain unfinished. The raw
+coallocated kernel is retired. Read the current [Term scope](../crates/dreamvm-term.md)
+and [recovery plan](../plans/otp-performance-gap-closure.md) before using dated
+profiles or physical sketches below. Proposed formats still need reconciliation
+with current consumers; this document does not select a new representation.
+
 ## Outcome
 
 Relations, codecs, short scans, collection and literals cost what OTP's do,
@@ -903,26 +912,23 @@ land.
 
 #### 3.4.1 Physical layout
 
-The physical owner conversion replaces B5's coallocation with independently
-owned storage under the same `RegionSetOwner`, retaining the current
-replacement collector. It may precede Part E. Current B5 remains production
-until this complete owner and its consumers are qualified. ADR 0058 reopens the
-physical choice; it grants no new unsafe permission.
+The physical-owner conversion is integrated: independent safe storage under
+one `RegionSetOwner` replaces the former coallocation. The replacement
+collector remains selected, so this does not establish preserving Minor or
+complete literal areas. ADR 0058 grants no new unsafe permission.
 
-The current layout cannot preserve old addresses across every admitted
-Minor. `DirectLayout::reconstruct` places old words after the young words and
-their start bytes. Increasing young capacity changes that offset even if an
-allocator keeps the base address. Moving the base also invalidates old-to-old
-direct words. Cold record locators are offsets in the same allocation, so
-preserving only the old word section does not preserve old cold storage.
-Reordering sections or reserving finite young headroom cannot close this.
+The retired coallocation made young growth change Old's physical offset.
+Independent buffers remove that constraint, but current replacement collection
+still copies Old and enumerates its occupied objects. The remaining cut is
+correct young-only collection, complete accounting and stable metadata growth,
+not another raw-owner replacement.
 
 OTP 29.0.5 `erl_gc.c:1430-1464` creates an old block when needed, then admits
 Minor from its free space and old binary-vheap limit. It independently sizes
 the new young block from `stack_size + max(size_before, need)`. Young growth
 is not a reason to move the existing old block or select Full.
 
-The physical conversion selects:
+The selected current core has:
 
 - one stable boxed core containing the existing publication marker and
   storage geometry;
@@ -1514,39 +1520,32 @@ publication swaps in `storage/collection.rs`, draft publication and terminal
 retirement. Existing refusal/root/resource lifecycle coverage plus an unwind
 case must prove owner restoration or terminal state and contained single
 retirement. This is the current ownership boundary, not a precursor Box for
-the later physical layout. The safe physical-owner cut moves its complete boxed core through this same
-API. The sole node-retention chain belongs to the later preserving-Minor
+the later physical layout. Any remaining transaction refactor consumes the current safe boxed core
+through this same boundary. The sole node-retention chain belongs to the later preserving-Minor
 consumer, after its complete semantic and mixed-map ownership prerequisites.
 
-The direct cutover covers every constructor, append/build/import writer,
-lexical reader, segment, stopped relocation, root holder, collector, transfer,
-observation and retirement path using `RegionSetOwner`. It replaces the
-coallocated header/offset/typed-record authority, rather than retaining B5 as
-a selector or fallback. Major and literal-release replacement keep their
-semantic transaction and rollback law while consuming the new owned buffers
-and typed records. Tagged execution words and canonical Fragment ownership
-remain unchanged; ADR 0049's one-allocation physical selection is amended.
+The integrated physical cut covered constructors, append/build/import writers,
+lexical readers, segments, stopped relocation, root holders, collectors,
+transfer, observations and retirement under `RegionSetOwner`. It replaced the
+coallocated header/offset/record kernel. Major and literal-release replacement
+retain their semantic transaction and rollback law on the safe buffers and
+records. The remaining transaction/collector proposal must consume that
+current owner rather than restore a retired physical peer.
 
-The physical conversion deletes coallocation-derived projection, raw record
-casts, initialization ledgers and pointer retirement after every actual
-consumer moves. It reports the new allocations truthfully, including the
-stable core, independent word/start buffers, typed cold-vector capacity and
-original-origin boxes for measured Fun, NativeRecord and MagicRef payload
-outliers. Their input variants remain unchanged. Fitting publication receives
-prepared boxes and performs no allocation. This bounded compact candidate
-retains one typed record authority and no family index or layout selector.
-Typed-vector density is an unresolved measurement gate, not an assumed win.
+The earlier physical conversion has removed coallocation-derived projection
+and raw record machinery. Those are completed changes, not prerequisites to
+implement again. Current safe storage and the remaining collector boundary
+are described in the [Term scope](../crates/dreamvm-term.md).
 
 Preserving Minor subsequently deletes Minor-mode old-root enumeration (`collection.rs:452-466`), the minor
 branch of `extend_implicit_old_cold_reachability` (`:865-925`), the `Minor` arms of
 `B5CollectionPlan::prepare` and `replacement_descriptor`
 (`:1135-1149`, `:1300-1316`), `size_limits_after_minor`
 (`sizing.rs:478-494`), the parallel `max_heap_limits` and `MaxHeapSizeLimits`
-sizing, and `old_full`. Remove coallocation-derived projection and
-deallocation machinery after the last consumer moves. No inactive physical
-peer or new unsafe writer remains. The selected tagged-word foundation still
-requires its existing provenance and Miri proof; the safe owner needs property,
-fault, allocator, density and pinned-OTP evidence for its actual whole cut.
+sizing, and `old_full`. The coallocation-derived projection/deallocation kernel is already retired.
+No inactive physical peer or unsafe writer is selected. Validate the collector
+cut with property, fault, allocator, density and pinned-OTP checks against the
+actual safe owner; retired tagged-word provenance proof is not current authority.
 
 ### 3.5 Part E: literal areas
 
@@ -1988,19 +1987,19 @@ section S5:
   "Suspension and completion ownership" sentence that a continuation retains
   only scalar state and `YieldingRootId`s is narrowed to unfenced
   continuations.
-- **ADR 0049, amended.** Part D may replace coallocation with one safe owner of independent
-  storage while retaining replacement collection and weak literal origins.
+- **ADR 0049, amended.** The safe independent-buffer owner is integrated;
+  Part D no longer needs to replace the retired raw coallocation. Replacement
+  collection and weak literal origins remain.
   Part E deletes those origins before preserving Minor. Complete
   constructor, reader, writer, collector and retirement cutover replaces the
-  raw physical authority without a selector or new unsafe grant. Full and
+  selected physical authority without a selector or new unsafe grant. Full and
   Hibernate retain their complete-root replacement and rollback contract.
   Literal areas remain a narrowed immutable attachment; slice 5c stays closed
   for general mailbox attachment and public values. Fresh density and
   lifecycle proof qualify the actual replacement.
-- **ADR 0058, clarified.** Inspection proves current coallocation cannot
-  preserve old addresses for every OTP-admitted Minor with young growth.
-  Independent buffers answer that correctness requirement; existing unsafe
-  permission is not extended.
+- **ADR 0058, clarified.** Independent buffers remove the former coallocation
+  constraint. Preserving Minor still requires its complete young-only traversal,
+  accounting, capacity and retirement cut. No unsafe permission is extended.
 - **ADR 0060, related.** The kernel is a segment client and adds no segment
   API beyond the collector's existing accessors.
 - **ADR 0061, amended.** A fenced receiver uses detached arrival ownership
@@ -2261,23 +2260,10 @@ commit 6)
 
 **S5b: safe physical owner and OTP heap geometry** (after S2 commit 2)
 
-First assign the allocation-free whole-owner transaction cut of 3.4.7 to its
-complete current file fence. It removes existing handle-only duplication
-without landing unused metadata. Next, the complete safe physical-owner
-conversion may retain replacement collection before the literal and semantic
-geometry cuts. It does not establish preserving Minor or a performance win.
+The safe independent-buffer owner is integrated. It retains replacement
+collection and weak literal origins; remaining work completes the literal,
+semantic geometry and preserving-Minor consumers below.
 
-10. **refactor(dreamvm-term)!: own young, old and cold storage independently.**
-    Replace the coallocated physical authority in all constructors, readers,
-    builders, imports, segments, observations, transfers and retirement paths.
-    Retain one owner, the current Minor/Full/Hibernate replacement collector,
-    active `literal_origins`, generation, age, placement and logical receipts.
-    Add no young cold index, promotion custody or other future metadata.
-    Files: term `region_set/storage.rs` and its owning child modules; gc
-    backing observation only where its existing scalar contract requires it.
-    Fresh property, fault, allocator, Miri and density evidence qualify this
-    complete physical cut independently of preserving Minor. No new unsafe
-    primitive, runtime peer or performance claim is introduced.
 11. **refactor(dreamvm-gc)!: one OTP heap geometry model.** `OtpHeapGeometry`,
     every transition of 3.4.6, `gc_cost` with `adjust_size`, `process_info` and
     trace readers; 3.4.7 sizing deletions. Production cutover requires the

@@ -61,7 +61,7 @@ that is 120 raw records, eight warm invocations, 112 measured invocations,
 28 A/A pairs, and 28 A/B pairs, with no exclusions. A/A controls are shown
 separately and are not subtracted from A/B results.
 
-The measured executable was pinned to CPU 2. A CPU 6 observer on a different
+The measured executable was pinned to the selected CPU. An observer on a different
 physical core sampled host state every 250 ms; the phase required a two-second
 quiet gate at no more than 10% CPU busy fraction. Quiet-gate busy fractions
 were 1.48% (`single`), 1.97% (`batch64`), 3.45% (`batch1024`), and 0.99%

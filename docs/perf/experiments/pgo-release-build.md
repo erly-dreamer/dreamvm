@@ -12,7 +12,7 @@
 Three attribution rounds on the `unsafe-jit` default-on question ended at
 "uniform binary-carrying cost, no attributable symbol" (`jit-net-win.md`):
 the JIT build's residual ~2-3% on pure message-passing was code layout /
-icache, exactly the class PGO exists for. Zeek's
+icache, exactly the class PGO exists for. The historical
 `offline-specialization-and-build-profiles` doc named the PGO/LTO build
 profile as its one v0.7-actionable sub-item; the triage agreed.
 

@@ -166,7 +166,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -201,7 +201,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -236,7 +236,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -271,7 +271,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -306,7 +306,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -341,7 +341,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -480,7 +480,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -512,7 +512,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -547,7 +547,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -579,7 +579,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -614,7 +614,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a

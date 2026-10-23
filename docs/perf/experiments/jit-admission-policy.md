@@ -120,7 +120,7 @@ DREAM-vs-C-BEAM result diff matched on every workload (no divergence).
 
 ## Part B: inline-vs-native policy fast-follow (SEPARATE, not yet done)
 
-The `branches.md` debt marker: the shipped `>=2x -> native-call` callee rule
+The historical admission debt: the shipped `>=2x -> native-call` callee rule
 (`plan_native_targets`, `count < 2 -> skip`) is runtime-suboptimal: the JIT
 agent's region A/B measured inline beating native-call ~10% at every realistic
 size. Corrected policy: inline-when-it-fits + native-call ONLY as the

@@ -16,15 +16,6 @@ logger-local cache, full lock-free / epoch-based reclamation) are NOT
 landed; they are open follow-ups for a future lever if the sharded lock
 itself becomes the bottleneck.
 
-## Triage note (2026-07-02 pull)
-
-Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, strong-MAYBE
-promoted; full record: `docs/perf/runs/zeek-triage-2026-07-02.md`). The hook:
-`is_process_alive/1` reads a node-global `RwLock<HashSet<ErlPid>>`, and
-`logger_h_common:log/2` hits it PER LOG EVENT: a concrete named hot user on
-any logging workload. The fix shape reuses the SHIPPED local-pid keying
-pattern (packed `(id,serial)` u64 identity keys). Attribute first with a
-log-heavy rig; cheap to verify now that perf works in-sandbox.
 
 ## Status
 

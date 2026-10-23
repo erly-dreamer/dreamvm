@@ -27,8 +27,7 @@ for a single commit to own, and was not chased.
 ## How this was measured
 
 Every number is a release build on the shipped **arena** collector arm
-(`unsafe-arena`), embedded OTP profile, jemalloc, AMD Ryzen AI MAX+ 395, 32
-logical CPUs, `perf stat -e instructions:u`. The workload is
+(`unsafe-arena`), embedded OTP profile, jemalloc, x86-64 system, `perf stat -e instructions:u`. The workload is
 `scripts/perf-subsystems.sh`'s `binary_parse` row expression verbatim,
 `subsys_binparse:run(1048576, 200)` behind `dreamvm erl +S 1 -noshell`, and
 every run's answer is checked against

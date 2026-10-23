@@ -25,7 +25,7 @@ silently taking a fallback.
 Regression on every mutation and on iteration; a win only on point lookup in
 maps small enough to stay shallow.
 
-Host: AMD Ryzen AI MAX+ 395, 32 CPUs. Release build. Integer keys and values.
+Host: x86-64 system. Release build. Integer keys and values.
 `perf stat -e instructions:u` per process, one process per cell, with an
 empty-workload process (299,766 instructions) subtracted as the harness
 baseline. Cells are `(size, rounds)`: `(100, 20000)`, `(10000, 200)`,

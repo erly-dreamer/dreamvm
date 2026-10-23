@@ -33,8 +33,8 @@ explicit descriptor close substitutes for owner-exit cleanup.
 Real initial-park, accept-readiness and result waits call the scheduler's public
 I/O park helper on `Drained`, capped by its actual nearest timer and a ten-ms
 fallback. Fixed target polls remain unparked. The sixty-second phase bounds are
-unchanged. The primary CPU is 2, or the four homes use CPUs 2/3/4/5. The one
-Tokio driver inherits CPU2 and shares it with the primary. FD soft limit is
+unchanged. The primary CPU is 2, or the four homes use the selected core set. The one
+Tokio driver inherits the selected CPU and shares it with the primary. FD soft limit is
 8192 with the same retained hard limit in both peers. Sixteen sockets is a
 fixed bounded control, not a count chosen by timing calibration. The old
 4096-socket failure is separate from the successful comparison

@@ -16,7 +16,7 @@ shared-VM application or bytecode-throughput measurement.
 CPU is wait4 child user+system time; userspace instruction/cycle counts include
 the common launcher. Each row has seven alternating A/A and seven interleaved
 A/B pairs after symmetric warmups. No builds or reviewer CPU work ran during
-timing; CPUs2-5 were approximately 1% busy in the pre-run sample. Governors,
+timing; the selected core set were approximately 1% busy in the pre-run sample. Governors,
 background host processes and per-sample CPU statistics are recorded, rather
 than inferred constant frequency or perfect quiet. PMU scheduling is validated
 by the runner. Whole-command setup, assertions and destruction are included.

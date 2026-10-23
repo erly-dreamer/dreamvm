@@ -79,7 +79,7 @@ mispredict-prone indirect branch per instruction.
 **OTP's interpreter dispatches by computed-goto threaded code.** Built
 with `-DUSE_THREADED_INTERPRETER`, each loaded instruction word carries
 the *address* of its handler label (`&&lb_##OpCode`), and the dispatch
-primitive is (`~/github/erlang/otp/erts/emulator/beam/emu/beam_emu.c:70`):
+primitive is (`OTP/erts/emulator/beam/emu/beam_emu.c:70`):
 
 ```c
 #  define Goto(Rel)   goto *((void *)BeamCodeAddr(Rel))
@@ -379,7 +379,9 @@ discipline applied to perf: the opposite of a silent scope cut.
 - `crates/dreamvm-interp/src/lib.rs` (`dispatch_loop`, `dispatch_instr`):
   the switch-over-enum dispatch this ADR identifies as the un-pulled
   threaded-dispatch lever.
-- `~/github/erlang/otp/erts/emulator/beam/emu/beam_emu.c:64-70`: the
+- `OTP/erts/emulator/beam/emu/beam_emu.c:64-70`: the
   computed-goto `Goto(Rel)` threaded-code dispatch the OTP *interpreter*
   baseline uses (the decisive research fact: the layer BeamAsm amplifies
   is already threaded).
+
+Source paths beginning with `OTP/` are relative to the upstream OTP tree.

@@ -63,10 +63,11 @@ and work count. It is not pooled with the initial phase. ELF-child wait4 user
 plus system CPU excludes the Python wrapper. Perf user instructions, cycles
 and separately retained perf task-clock inherit the wrapper and child.
 
-The AMD RYZEN AI MAX+ 395 host runs Linux 7.1.6-arch1-1 and perf 7.1.1-1. The workload is pinned to CPU 8, sibling 24; orchestration uses CPU 0, with
-builds and tests held. Initial whole-host/CPU8/CPU24 busy fractions are
-4.014%/98.066%/0.0555%; confirmation is 3.926%/96.064%/0.0333%. These include workload occupancy. Raw host, process and per-sample snapshots
-are retained; sampling cannot exclude every brief unrelated task.
+The measurement uses Linux and perf 7.1.1-1. Work is pinned to a selected
+CPU with its SMT sibling monitored; orchestration uses a separate CPU, with
+builds and tests held. Initial whole-host/work CPU/SMT sibling busy fractions are
+4.014%/98.066%/0.0555%; confirmation is 3.926%/96.064%/0.0333%. These include workload occupancy. Sampling cannot exclude every brief
+unrelated task.
 
 ## Results and limits
 

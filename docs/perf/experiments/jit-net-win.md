@@ -400,7 +400,7 @@ Profiled `dreamvm-fp-interp` vs `dreamvm-fp-jit` (both rebuilt with
 Also visible in both profiles (feeding existing queue items, not this lever):
 the `try_fold`/`from_iter` pair ~9% each (residual per-slot drains), vdso
 `clock_gettime` ~3.2-3.6% + `get_system_monitor_snapshot` ~0.9% (the per-slot
-timestamp/observability reads the zeek `observability-active-hooks` doc
+timestamp/observability reads the historical `observability-active-hooks` note
 flagged), and `ProcessTable::get`/`get_mut` ~8% combined (the RunningSlot
 slot-join lever).
 

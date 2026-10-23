@@ -3,9 +3,11 @@
 Status: Selected by the
 [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
 
-ADR 0049 amends this inventory's physical and mailbox dispositions. B5 is the
-sole production RegionSet; the rejected B4 and tournament scaffolding are
-deleted. Slice 5b uses only `Heap(ExecutionWord)` and no dormant attachment arm;
+The logical ownership cut is implemented. Current RegionSet storage uses safe
+initialized buffers and typed cold records; ADR 0049's raw coallocated kernel
+is retired. Its physical choices and unsafe exception are not current authority.
+The current [Term scope](../../crates/dreamvm-term.md) owns storage contracts.
+Slice 5b uses only `Heap(ExecutionWord)` and no dormant attachment arm;
 5c may later select and atomically introduce a heap-or-attached schema. A
 valid BEAM graph cannot be rejected at a migrated or durable boundary. Slice
 5b converts this inventory's entire reachable cut, including spawn,
@@ -445,9 +447,8 @@ spills, and side exits can carry any family.
    exclusive owner-bound `ExecutionWord` adapter. Slice 5b performs the atomic
    complete-holder and B5 heap replacement and installs only
    `Heap(ExecutionWord)` in the resident mailbox. It carries no dormant
-   attached arm. The historical
-   [layout evidence](../../perf/experiments/term-resident-mailbox-layout.md)
-   supplies a 5c candidate measurement only; it selects no schema. ADR 0049
+   attached arm. Historical mailbox layout trials select no current attachment
+   schema. ADR 0049
    adjudicates the historical storage comparison and selects B5 as the sole
    production representation. Its rejected implementation and tournament
    scaffolding are deleted; repository history retains the comparison. Slice

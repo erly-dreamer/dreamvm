@@ -12,7 +12,7 @@ trimming and positive one-digit zero match the existing arithmetic reference.
 Real immutable source values are built through the canonical process heap before
 the fixed-work loop. Each run checks the converted value against an independent
 reference, then consumes 10,000 cloned owners through `owned_to_etf`. Both sides
-use default-feature release unit-test executables with the same private workload. CPU 2 pinning, seven interleaved A/A and seven interleaved A/B pairs, unit checks
+use default-feature release unit-test executables with the same private workload. the selected CPU pinning, seven interleaved A/A and seven interleaved A/B pairs, unit checks
 and counter scheduling checks use `scripts/perf-fixed-compare.py`.
 
 Parallel Rust and Java workloads were active. CPU drift and short-control noise

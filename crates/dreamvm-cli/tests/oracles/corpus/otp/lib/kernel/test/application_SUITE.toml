@@ -299,7 +299,7 @@ The path in that list is ABSOLUTE. DREAM resolves it as though it were
 relative, and reports
 
     error: configuration from file descriptor 3: resolver failed for include
-    path "../../home/dhedlund/.../application_SUITE_data/testconfigfd1.config":
+    path "../../example/root/application_SUITE_data/testconfigfd1.config":
     No such file or directory (os error 2)
 
 The leading separator is gone and two parent components have been prepended, so

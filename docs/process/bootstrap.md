@@ -105,17 +105,20 @@ current implementation, and open physical alternatives.
 ## Environment
 
 Use mise.toml-pinned Erlang, Elixir, Gleam, and nextest. Keep the erly checkout
-at ../erly available. OTP, Elixir, and Gleam source checkouts under ~/github
-provide behavior research; do not invent source precedent.
+at ../erly available. Local OTP, Elixir, and Gleam source checkouts provide
+behavior research;
+use their actual locations rather than assuming a home-directory layout.
+Do not invent source precedent.
 
-Build and test caches belong on disk, not RAM-backed /tmp. Linked worktrees use
+Build and test caches belong on disk. Check whether /tmp is RAM-backed
+before choosing scratch space. Linked worktrees use
 the guard/init scripts described in AGENTS.md. In the main checkout, check for
 concurrent cargo, rustc, or nextest use before selecting the warm cache:
 
 ```bash
 pgrep -ax 'cargo|rustc|cargo-nextest|nextest'
-export CARGO_TARGET_DIR=/home/devuser/dream-main-disk
-export TMPDIR=/home/devuser/dream-main-disk/tmp
+export CARGO_TARGET_DIR="$HOME/dream-main-disk"
+export TMPDIR="$CARGO_TARGET_DIR/tmp"
 ```
 
 Do not share that cache with a concurrent build. Source history provides

@@ -64,11 +64,11 @@ detail = """
 killed after its resident set reached 16388 MiB (ceiling 16384 MiB): a run that grows without bound is a defect in what is being run, not a slow run
 stdout:
 
-Common Test starting (cwd is /home/dhedlund/projects/dreamvm/target/corpus-run/otp-erts-emulator-test-beam-SUITE-erl-dream)
+Common Test starting (cwd is /example/home/projects/dreamvm/target/corpus-run/otp-erts-emulator-test-beam-SUITE-erl-dream)
 
 
 
-CWD set to: "/home/dhedlund/projects/dreamvm/target/corpus-run/otp-erts-emulator-test-beam-SUITE-erl-dream/logs/ct_run.nonode@nohost.2026-08-11_01.43.41"
+CWD set to: "/example/home/projects/dreamvm/target/corpus-run/otp-erts-emulator-test-beam-SUITE-erl-dream/logs/ct_run.nonode@nohost.2026-08-11_01.43.41"
 
 TEST INFO: 1 test(s), 12 case(s) in 1 suite(s)
 

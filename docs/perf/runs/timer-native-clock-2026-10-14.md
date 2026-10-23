@@ -13,8 +13,7 @@ under the maintainer's instruction; these Unix measurements do not qualify it.
 ## Workload and decision
 
 Default-feature release executables exercise the owning VmClock directly. Each row has seven alternating A/A pairs followed by seven alternating A/B
-pairs. One reader is pinned to CPU2; four sibling readers use distinct CPUs
-2/3/4/5. Writer stress adds CPU3 or CPU6. The hardware counters are
+pairs. One reader is pinned to the selected CPU; four sibling readers use a set of distinct selected cores. Writer stress adds selected CPUs. The hardware counters are
 instructions:u and cycles:u. CPU is the actual child's wait4 user-plus-system
 CPU; scheduled perf task-clock was also recorded. Hardware counters include
 the common Python wait4 wrapper and initialization. No Rust compilation runs

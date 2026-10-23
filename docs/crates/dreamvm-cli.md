@@ -58,13 +58,11 @@ The command parser in `src/lib.rs` is authoritative. Keep the user-facing
 [command-line guide](../reference/dreamvm-cli.md) in step when commands or exit
 behavior change.
 
-The parser retains the hidden `__native-cost-subject` maintainer seam, but
-it refuses standalone measurement because lexical BIF callbacks require the
-caller's real process context. `inspect native-costs` reports declarations
-from the canonical stateless and process inventories without executing their
-bodies. The old raw callback measurement engine and its owning-value inputs
-are absent. Historical measurement evidence remains in the
-[native-cost measurement runbook](../perf/native-cost-calibration.md).
+`inspect native-costs` reports declarations from the canonical stateless and
+process inventories without executing their bodies. It is declaration
+inspection, not automatic calibration or permission to derive BEAM reductions
+from hardware counters. Native callback measurement must use a real process
+context and the same semantic call boundary as its application consumer.
 
 The `erl` compatibility path preserves the group-leader device's formatter
 failure boundary. Unicode `~tc` accepts raw integer chardata inside `io_lib`,

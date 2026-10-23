@@ -28,8 +28,8 @@ embedded OTP, embedded Elixir, embedded source, jemalloc, and
   `0bfa8b112623c595572e7a07811b3c837b0edeff23a6eeb4626438f0210ad333`
 - Interpreter binary SHA-256:
   `206ed3f29ad03a507894f3c2cdd9d004a6aa562d9cd0f4cd308ecbf1fe6be038`
-- Host: `zeek`, Linux 7.1.6-arch1-1, x86-64 AMD Ryzen AI MAX+ 395,
-  32 logical CPUs, and the `powersave` governor.
+- Host: Linux, x86-64 system,
+  multiple logical CPUs, and the `powersave` governor.
 - Tools: rustc 1.95.0, perf 7.1.1-1, OTP 29.0.5, and Elixir
   1.20.3-otp-29.
 - Scheduler boundary: `+S 1:1`; the process was not CPU-pinned.

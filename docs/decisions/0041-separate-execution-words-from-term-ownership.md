@@ -17,7 +17,6 @@ Design homes:
 
 - [term and heap kernel migration](../design/term/term-heap-kernel-migration.md)
 - [execution-word holder and detachment inventory](../design/term/execution-word-holder-inventory.md)
-- [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md)
 - [runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md)
 
 Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)

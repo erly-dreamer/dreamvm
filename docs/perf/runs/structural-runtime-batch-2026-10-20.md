@@ -31,11 +31,10 @@ wrapper sources are byte-identical. Both execute `ping_pong_bench:run/1` at
 30,000 rounds, check exact stdout `30000` followed by a newline, and emit
 `work_digest=gen-server:30000`. Every sample agrees.
 
-The host is an AMD RYZEN AI MAX+ 395, CPU 8 with SMT sibling 24 and the
+The host is an x86-64 system, the selected CPU with the SMT sibling monitored and the
 powersave governor. Builds, tests, formatting and fixture compilation stop
 for timing; source work continues. A continuous one-second series observes
-3.966% whole-host activity including the workload, 98.096% on CPU 8 and
-0.064% on sibling 24.
+3.966% whole-host activity including the workload, 98.096% on selected CPU and 0.064% on sibling.
 
 `scripts/perf-fixed-compare.py` runs seven A/A pairs and seven interleaved
 A/B pairs, preceded by warmups. It records user-mode instructions and cycles,

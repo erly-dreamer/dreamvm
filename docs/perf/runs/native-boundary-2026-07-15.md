@@ -13,7 +13,7 @@ The comparison used the maintained benchmark in its optimized bench profile:
 cargo bench -p dreamvm-native --bench native_boundary -- --discard-baseline --noplot
 ```
 
-The host was an AMD Ryzen AI Max+ 395 with 16 cores and 32 hardware threads,
+The host was an x86-64 system with multiple physical cores with SMT,
 running rustc 1.94.0. Other agent work was active. Each service had a fresh
 single-scheduler VM. Eight Tokio caller tasks each kept one call in flight
 against one resident service. Boot, spawn, smoke calls, and shutdown were

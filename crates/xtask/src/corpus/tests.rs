@@ -544,9 +544,9 @@ fn a_case_that_runs_in_two_groups_keeps_both_verdicts() {
 /// unrelated reasons: the reference could not reach its peer node, and
 /// DREAM matched a bare `error`.
 ///
-/// Real text, from the two `suite.log` files one `corpus regen` of that
-/// suite produced. Note that the reference's reason WRAPS where DREAM's
-/// does not -- Common Test breaks the term at whatever column it has left,
+/// Sanitized text from the two `suite.log` files one `corpus regen` of that
+/// suite produced, with an example host label. The reference's reason WRAPS
+/// where DREAM's does not. Common Test breaks the term at the available column,
 /// so the layout is a property of the reason's length. That is the
 /// difference the comparison must ignore; `{badrpc,nodedown}` against
 /// `error` is the one it must see.
@@ -555,7 +555,7 @@ const OTP_LOGGER_FILTERS: &str = "\
 =result        failed: {{badmatch,
                         {ok,{badrpc,nodedown},
                             <0.232.0>,
-                            'logger_test_lib-undefined-1539-92006@mizu'}},
+                            'logger_test_lib-undefined-1539-92006@test-host'}},
                     [{logger_env_var_SUITE,logger_filters,1,
                          [{file,\"logger_env_var_SUITE.erl\"},{line,343}]},
                      {test_server,ts_tc,3,
@@ -601,7 +601,7 @@ fn a_reason_printed_across_lines_is_read_whole() {
     // The identities are per-run and the harness gives the two engines
     // different ones on purpose, so they are recorded as their class.
     assert!(!reason.contains("0.232.0"), "{reason}");
-    assert!(!reason.contains("@mizu"), "{reason}");
+    assert!(!reason.contains("@test-host"), "{reason}");
     // And the failing frame, which is what says WHERE, survives intact.
     assert!(reason.contains("{line,343}"), "{reason}");
 }

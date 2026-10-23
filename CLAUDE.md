@@ -30,8 +30,7 @@ Then `docs/process/loop.md` for the working loop and
 
 The architecture map lives in `docs/design/architecture.md`. Each crate has
 a scope document under `docs/crates/`; read the relevant one before changing
-that crate. `dreamvm-application` was retired by ADR 0012, and its old shape is
-preserved on the `rust-ac` branch.
+that crate. `dreamvm-application` was retired by ADR 0012.
 
 ## Execution and alignment
 
@@ -55,8 +54,15 @@ the repository. Do not commit session captures in any format, including raw or
 compressed JSON/JSONL measurement dumps, logs, profiles, host inventories, or
 environment captures. Commit concise, sanitized
 Markdown findings, replay commands, relevant settings, and small useful tables.
-Review summaries for host paths, identifiers, and incidental environment details
-before committing; measurements do not require permanent raw receipts.
+Keep hostnames, personal paths, machine inventories and local provisioning
+notes out of repository docs. Describe portable requirements and measurement
+controls; keep machine-specific details in external session scratch space.
+Measurements do not require permanent raw receipts.
+
+Preserve the coherent pre-C1/C3 benchmark reference in
+`docs/perf/runs/pre-c1-c3-baseline-summary.md`. Judge recovery on its original
+workloads and metrics; improvements over an intermediate regressed product do
+not establish recovery. The current pinned OTP remains the semantic oracle.
 
 Reread this file at the start of a new session, after context compaction, and
 before selecting the next major batch during a long session. Do this before
@@ -213,7 +219,7 @@ relevant guide, example, reference, or rustdoc is current. See
 
 File OTP issues upstream when differential testing surfaces
 ambiguities or doc gaps. Cite OTP source as authority
-(`~/github/erlang/otp/` and published OTP docs); no fabrication from
+(the pinned OTP source tree and published OTP docs); no fabrication from
 memory or training data. Stay compatible with what BEAM tools expect.
 Track reportable findings in `docs/process/upstream-issues.md` and surprising
 ecosystem behavior in `docs/process/upstream-footguns.md`.
@@ -266,8 +272,7 @@ No silent OTP-version drift: the supported OTP is named in
   pg query), return `BifReturn::Trap(future)`. See
   `docs/stewardship/resilience.md` + ADR 0011's amendment in 0012.
 - "Add the Rust-AC back to main" -> decline; superseded by ADR 0012.
-  The Rust-AC shape is preserved on the `rust-ac` branch; a revival
-  needs a fresh ADR with a real trigger.
+  A revival needs a fresh ADR with a concrete consumer.
 - "Keep the old runtime authority as a selector or shadow during structural
   convergence" -> decline under ADR 0048. Use inactive precursors and source
   history and cut each complete authority over directly. A temporary adapter
@@ -324,7 +329,7 @@ of creating another progress ledger.
   live in `erly-symbols`. DREAM's `dreamvm-term::AtomIndex` *wraps*
   the canonical `erly_symbols::Atom` with in-VM packing; it does
   not redefine identity (ADR 0004).
-- **Treating the design braindumps (`~/projects/dreamvm-docs/`) as
+- **Treating external design braindumps as
   authoritative for current implementation state.** The workspace
   (`docs/crates/`, ADRs, stewardship docs, plan/backlog) is the only
   authoritative source. Braindumps may exist on disk but are
@@ -516,8 +521,8 @@ to fetch the pinned versions; `mise current` verifies what is active.
 Each agent worktree gets an isolated Cargo `target/` directory so that
 parallel agents never share build artifacts or clobber each other's
 incremental cache. Build and test scratch space lives under that target too;
-the development host's `/tmp` is RAM-backed and must not hold assembled
-runtimes or copied test binaries.
+use an on-disk filesystem for assembled runtimes and copied test binaries,
+and check whether `/tmp` is RAM-backed before using it.
 
 These automatic rules apply to linked worktrees. The main checkout is an
 intentional exception: its `.git` is a directory, so both
@@ -530,8 +535,8 @@ cache, then set its target and scratch paths for the session:
 
 ```bash
 pgrep -ax 'cargo|rustc|cargo-nextest|nextest'
-export CARGO_TARGET_DIR=/home/devuser/dream-main-disk
-export TMPDIR=/home/devuser/dream-main-disk/tmp
+export CARGO_TARGET_DIR="$HOME/dream-main-disk"
+export TMPDIR="$CARGO_TARGET_DIR/tmp"
 ```
 
 If the process check finds another user of that cache, coordinate or wait
@@ -540,10 +545,10 @@ instead of sharing it concurrently.
 **Mechanism:** `scripts/init-worktree-cargo.sh` overwrites
 `.cargo/config.toml` in the worktree with `[build] target-dir =
 "$HOME/dream-<worktree-name>-disk"` and `[env] TMPDIR =
-"$HOME/dream-<worktree-name>-disk/tmp"`. Both directories live on the on-disk
-home filesystem, NOT `/tmp`: `/tmp` is a RAM-backed tmpfs
-and a full workspace target is ~40-60G, so building there eats
-active memory and parallel agents can exhaust it. This runs
+"$HOME/dream-<worktree-name>-disk/tmp"`. Both directories must live on an
+on-disk filesystem. A workspace target can
+occupy tens of gigabytes; placing it on a RAM-backed `/tmp` consumes active
+memory and can exhaust it during parallel builds. This runs
 automatically via the `SessionStart` hook in
 `.claude/settings.json`. The resulting
 `.cargo/config.toml` is marked `--assume-unchanged` in git so it
@@ -582,7 +587,7 @@ bash scripts/init-worktree-cargo.sh
 ```bash
 cargo metadata --no-deps --format-version 1 | python3 -c \
   "import json,sys; print(json.load(sys.stdin)['target_directory'])"
-# should print: /home/<user>/dream-<worktree-name>-disk
+# should identify the isolated on-disk target selected for this worktree
 ```
 
 ## Genuine ambiguity

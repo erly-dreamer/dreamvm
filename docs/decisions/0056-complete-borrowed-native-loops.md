@@ -13,9 +13,25 @@ longer applies (`docs/stewardship/performance.md`): a gain of this size is
 judged against the cost of the code that produces it, so the rejection is open
 for re-evaluation. The run stopped before the
 append and regression-control rows; it does not qualify promotion. The
-source and direct feature have been deleted. The [performance record](../perf/runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12)
-preserves the paired metrics, OTP answers and one bounded profile, whose
-unresolved callers do not attribute the remaining cost to a specific path.
+source and direct feature have been deleted.
+
+The historical screen used Rust 1.95.0, OTP 29.0.5, ordinary default-feature
+release executables, and the candidate's direct `borrowed-loop-jit` feature.
+The saved baseline's erly source was not captured, so the comparison does not
+isolate the implementation change. Three paired runs of
+`subsys_counters:run(4, 3000000)` returned the exact OTP answer
+`{4,3000000,12000000}` at each scheduler count. Whole-command task-clock
+includes startup; no boot subtraction applies to this table.
+
+| Schedulers | Baseline median ms | Candidate median ms | Paired change | Paired range |
+| --- | ---: | ---: | ---: | --- |
+| 1 | 17493.86 | 14898.46 | -14.84% | -16.04% to -14.58% |
+| 4 | 21566.78 | 16577.53 | -23.28% | -23.37% to -21.91% |
+
+One bounded profile had unresolved callers and did not attribute remaining
+cost to a specific path. No append or regression-control rows were run. These
+limits require a fresh complete-consumer comparison before re-evaluation;
+the intermediate gain establishes no pre-C1/C3 recovery.
 
 ## Context
 

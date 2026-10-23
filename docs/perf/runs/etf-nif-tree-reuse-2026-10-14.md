@@ -14,7 +14,7 @@ exact-cap binary peak RSS by 31.085% (105556 to 138368 KiB) and slowed 1 MiB bin
 by 12.287%. The final root exception eliminates that discarded admission plan
 and its copies. No second format grammar or admission authority was added.
 
-Default-feature release owning-BIF test executables, CPU 2, seven alternating
+Default-feature release owning-BIF test executables, the selected CPU, seven alternating
 A/A pairs then seven alternating A/B pairs per row. The private driver calls
 `decode_nif_external_term_selected`, including format parsing, admission and
 complete document construction/retirement. Input construction and independent
@@ -59,7 +59,7 @@ exception, ownership/refusal behavior or workload guards. Document construction
 retains its fallible reservation paths and retires the tree on refusal.
 
  Reproduce using
-`scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu 2
+`scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu <work-cpus>
 --output <packet> --env DREAM_NIF_ETF_CASE=<case> --env DREAM_ETF_PERF_ITERS=<n>
 -- term_to_binary::nif_decode_perf::selected_nif_decode --exact --ignored
 --nocapture`; RSS rows add `--peak-rss`.

@@ -25,7 +25,7 @@ short allocation8/four row has two jobs per owner; it is not long steady state. 
 Commands include construction, loading, spawning, result checks and teardown. They do not measure an isolated header lookup, mutex, wake latency or application
 throughput. CPU is wait4 child user+system time. Userspace instructions/cycles
 include the common launcher. All rows use seven alternating A/A pairs before
-seven alternating A/B pairs, CPU2 or CPUs2–5, default release and System
+seven alternating A/B pairs, the selected CPU or the selected core set, default release and System
 allocation. No builds or other timing campaigns run concurrently. Pinned OTP
 independently confirms compute results, yield=true, live-list length20000 and
 minor self-GC=true. Erly and lock/toolchain identities are recorded.

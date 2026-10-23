@@ -71,7 +71,7 @@ BEAM process / scheduler loop is a tokio task); (c) a hybrid.
   `Dispatcher::run()` executes up to `LatencyPolicy::SLOT_BUDGET = 4000`
   reductions (`crates/dreamvm-interp/src/lib.rs:587`) per slot with no
   internal `.await`. C BEAM's `CONTEXT_REDS` is also `4000`
-  (`~/github/erlang/otp/erts/emulator/beam/erl_vm.h:53`). Running a
+  (`OTP/erts/emulator/beam/erl_vm.h:53`). Running a
   4000-reduction synchronous burst as a tokio task is the "blocking the
   executor" anti-pattern; it would need `block_in_place`/`spawn_blocking`
   per slot, effectively option (a) with extra indirection.
@@ -312,7 +312,7 @@ maintained fairness workload demonstrates a gap. See
 - `docs/design/scheduler/multi-scheduler-runtime.md`: the full architecture +
   roadmap (this ADR is the core commitment), including the `Arc<Environment>`
   ownership split and synchronization choices.
-- OTP source: `~/github/erlang/otp/erts/emulator/beam/erl_process.{c,h}`
+- OTP source: `OTP/erts/emulator/beam/erl_process.{c,h}`
   (`ErtsSchedulerData` per-scheduler state `erl_process.h:687`;
   `try_steal_task` `erl_process.c:4640`; `check_balance`
   `erl_process.c:4894`; `erts_migration_paths` `erl_process.c:4785`;
@@ -325,3 +325,5 @@ maintained fairness workload demonstrates a gap. See
   loop (slot execution and trap resume), and
   `dreamvm-resources::async_bif` (scheduler-local current-process attribution).
 - ADR 0008 (differential testing), ADR 0009 (feature-gated `unsafe`).
+
+Source paths beginning with `OTP/` are relative to the upstream OTP tree.

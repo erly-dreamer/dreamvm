@@ -31,11 +31,11 @@ counter scheduling is 100%. Whole-command setup, assertions, cleanup and
 scheduler destruction are included. All three builds pass all 24 small smoke
 shapes with matching occurrence/recipient digests.
 
-Workers operate actual SchedulerSet siblings on CPU 2 or CPUs 2–5, sharing one
+Workers operate actual SchedulerSet siblings on the selected CPU or the selected core set, sharing one
 VM queue/registry. Native/server recipients are taskless constructed residents. Queued cases push real occurrences before running. Claimed cases retain a real
 peer claim until the fixed-count main polling finishes, then release/deliver it
 in included cleanup. Stream cases push through the actual watcher publication
-boundary on CPU 6 without notification. Main-phase poll/slot counts remain in
+boundary on a separate producer core without notification. Main-phase poll/slot counts remain in
 every stdout; queued/stream work has fixed deliveries but variable polling and
 ingress cleanup. Those rows are busy-poll stress controls, not equal-poll timing,
 parked-owner latency, OS signal syscall cost or application throughput. Finish

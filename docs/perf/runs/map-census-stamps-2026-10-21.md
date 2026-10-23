@@ -51,8 +51,7 @@ applicable aliases. Decoded work digests must also match the original complete
 logical receipt. Transfer uses 32 deep-key maps with one-unit slices and moves
 the actual partial owner between advances.
 
-The host is an AMD RYZEN AI MAX+ 395, powersave governor, CPU 0 with SMT sibling
-16. Builds, tests and formatters are held during measurement. The existing
+The host is an x86-64 system, powersave governor, the selected CPU with SMT sibling. Builds, tests and formatters are held during measurement. The existing
 `scripts/perf-fixed-compare.py` warms both frozen products, records A/A, then
 alternates A/B order. User instructions and cycles accompany scheduled
 `perf task-clock:u` for the complete command, including startup and teardown. No wait4 observation wrapper runs in these timing campaigns.

@@ -22,7 +22,7 @@ fanout boundary, not application exit throughput or scheduler publication.
 
 Both peers use default-feature release builds. Each workload performs 20,000
 operations, with seven alternating A/A pairs followed by seven alternating A/B
-pairs on CPU 2. Counter units, >=99.5% scheduling and equal work digests are
+pairs on the selected CPU. Counter units, >=99.5% scheduling and equal work digests are
 checked by the frozen `perf-fixed-compare.py` runner. No Rust compilation ran
 during measurement; host observations and per-leg CPU counters showed the mostly
 idle background services and actual sample variation.
@@ -47,7 +47,7 @@ and 0.045% in the one-role, one-destination cases, while their CPU improves
 ## Reference-count work
 
 Separate seven-pair A/A and A/B runs count `mem_inst_retired.lock_loads:u` on
-CPU 2. Their A/A medians are identical. With 10,000 loop operations and one
+the selected CPU. Their A/A medians are identical. With 10,000 loop operations and one
 pre-loop correctness fanout, the candidate saves exactly 40,004 locked
 instructions for a one-role final prefix and 60,006 for a two-role prefix,
 for both one and sixteen destinations.
@@ -69,7 +69,7 @@ domain; it does not create contention on one shared Fragment backing. The first
 10,000-operation CPU-set-only experiment allowed worker migration and produced
 wide timing ranges, including a +11.987% median in one row. That comparison remains inconclusive and does not support acceptance.
 
-The refined peers pin each worker separately to CPUs 2 and 3 before fixture
+The refined peers pin each worker separately to a matched core set before fixture
 setup, synchronize their loops, and perform 100,000 operations per worker. They again run seven A/A and seven A/B pairs:
 
 | Workload | A/A CPU % | A/B instructions % | A/B cycles % | A/B CPU % |
@@ -100,12 +100,17 @@ and locked-instruction peers. `threaded-baseline`/`threaded-candidate` and
 freeze the two concurrent experiments.
 
 Replay the owning comparison with `scripts/perf-fixed-compare.py --baseline
-<baseline> --candidate <candidate> --cpu 2 --output <packet>` and environment
+<baseline> --candidate <candidate> --cpu <work-cpus> --output <packet>` and environment
 `DREAM_GC_FANOUT_WIDTH`, `DREAM_GC_FANOUT_DESTINATIONS`,
 `DREAM_GC_FANOUT_FINAL_ARITY`, `DREAM_GC_FANOUT_ITERS`, followed by
 `-- --ignored --exact fanout_fixed_work --nocapture`. Concurrent replay uses
-`--cpu 2,3` and `fanout_threaded_fixed_work`; the fixed worker affinities are
+`--cpu <work-cpus>` and `fanout_threaded_fixed_work`; the fixed worker affinities are
 Linux-only.
 
 Documentation effect: public Rust method documentation now describes consuming
 final-role custody; BEAM behavior and destination contracts are unchanged. GC F4 is resolved.
+
+Historical threaded harnesses may pin worker threads internally. Before replay
+on a different machine, adapt those harness affinities to the selected distinct
+physical cores; comparator process affinity does not remap worker self-pinning.
+Keep both measured peers identical apart from the candidate change.

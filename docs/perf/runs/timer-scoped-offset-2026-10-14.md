@@ -11,7 +11,7 @@ shadow state and unpublished/canceled proposals remain invisible. Pinned OTP's
 
 Both default-feature release peers are rebuilt against the fetched
 `integration/rust-beam-runtime` base. Each row runs seven alternating A/A pairs
-then seven alternating A/B pairs on CPU2 or fixed sibling CPUs2/3/4/5. The
+then seven alternating A/B pairs on the selected CPU or fixed sibling the selected core set. The
 actual owning TLS and VmClock entry points perform offset-only, frozen-pair and
 ordinary real-pair work for no-warp, preliminary single, finalized single and
 multi policies. Single readers perform1000000 iterations, four readers200000

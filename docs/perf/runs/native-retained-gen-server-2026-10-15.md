@@ -31,7 +31,7 @@ dreamvm run crates/dreamvm-test-fixtures/fixtures/ping_pong_bench.beam \
 ```
 
 All workers acknowledge CPU holds. The integrator verifies no remaining
-build/test workload, pins commands to CPU 2, and observes powersave before and
+build/test workload, pins commands to the selected CPU, and observes powersave before and
 after. Two warmups, seven A/A pairs and seven alternating A/B pairs finish
 inside the external bound. All thirty stdout checks pass. Workers resume
 after the separate diagnostic captures finish and their processes are reaped.

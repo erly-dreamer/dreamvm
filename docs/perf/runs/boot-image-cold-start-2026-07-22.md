@@ -1,5 +1,9 @@
 # OTP boot archive and BootImage closeout: 2026-07-22
 
+For affinity examples, set and export `WORK_CPU` to one allowed logical CPU
+and `WORK_CPUS` to the required set of distinct cores, chosen from verified
+local CPU topology. Keep work and orchestration cores separate.
+
 The bounded hybrid archive is a real startup improvement. Storing the 202 BEAM
 entries selected by OTP's own no-dot boot script reduced the primary embedded
 CLI median by 3.25% and the integrated boot-to-ready estimate by 8.00%, while
@@ -26,15 +30,15 @@ boundary.
 
 Both campaigns used commit `785fc7bd9ac4deb7bcb8990fcde2afb8c2acfa6e`,
 the pinned OTP 29.0.1 and Gleam 1.15.0, rustc 1.94.0, and the slot-4 disk-backed
-Cargo target. The host was Linux 7.1.3 on an Intel Core Ultra 9 285HX. Runs were
-pinned to the homogeneous performance-core set 0-7; all eight reported the
+Cargo target. The host was Linux on x86-64. Runs were
+pinned to the homogeneous set of eight distinct performance cores; all eight reported the
 `powersave` governor. No governor or cache state was changed.
 
 Each exact policy subject and benchmark was prebuilt, followed by a 45-second
 settle and two process/load snapshots. The canonical invocation was:
 
 ```console
-taskset -c 0-7 env OTP_ZIP_POLICY=<policy> \
+taskset -c "$WORK_CPUS" env OTP_ZIP_POLICY=<policy> \
   REPS=10 FULL_EVIDENCE=1 REQUIRE_CLEAN=1 \
   REPORT_OUT=<report> scripts/perf-cold-start.sh
 ```

@@ -21,7 +21,7 @@ and nine real interpreter/OTP controls pass, including charged yielding,
 Hybrid collection, selective-mail interleave, and forced major GC. Fresh
 source review and feature-on strict owning-crate lint pass.
 
-All agents acknowledge the quiet window. Runs are serialized on CPU 2 with
+All agents acknowledge the quiet window. Runs are serialized on the selected CPU with
 the powersave governor unchanged. The existing fixed-work runner executes
 symmetric warmups, seven interleaved A/A pairs, then seven A/B pairs. Its
 only result-protocol adaptation hashes complete stdout rather than requiring

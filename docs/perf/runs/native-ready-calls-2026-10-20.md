@@ -35,11 +35,10 @@ modules. This workload is a focused consumer, not a historical recovery row.
 
 All sample outputs agree.
 
-The host is an AMD RYZEN AI MAX+ 395, CPU 8 with SMT sibling 24 and the
+The host is an x86-64 system, the selected CPU with the SMT sibling monitored and the
 powersave governor. No builds, tests, formatting or fixture compilation run
 during timing; agents continue source work. A continuous one-second series
-observes 3.757% whole-host activity including the workload, 88.827% on CPU 8
-and 0.000% on sibling 24.
+observes 3.757% whole-host activity including the workload, 88.827% on selected CPU and 0.000% on sibling.
 
 `scripts/perf-fixed-compare.py` runs warmups, seven A/A pairs and seven
 interleaved A/B pairs. Hardware counters include the observation wrapper;

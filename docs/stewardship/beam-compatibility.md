@@ -30,7 +30,7 @@ not justify a compatibility regression.
 
 ## Verify behavior against OTP
 
-OTP source in `~/github/erlang/otp/` and the published OTP documentation are
+The pinned OTP source tree and the published OTP documentation are
 the authorities. When a design or fix depends on OTP behavior, cite the module
 or source function that establishes it. A precise source reference in the
 commit message lets a future maintainer repeat the investigation.

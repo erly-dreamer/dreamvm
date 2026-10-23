@@ -416,8 +416,8 @@ fn args_file_preserves_name_and_sname_values_matching_otp() {
 ///
 /// DREAM qualified a bare long name from `/proc/sys/kernel/hostname` alone, so
 /// on a host whose `resolv.conf` carries `search` but no `domain` it booted
-/// `n@mizu` where OTP exits 1 -- and `mizu` is not even a qualified name, so it
-/// was a SHORT host part under the long domain. Both halves are asserted here.
+/// a short host part such as `n@test-host` where OTP exits 1. The host part
+/// was not qualified under the long domain. Both halves are asserted here.
 ///
 /// `ERL_INET_ETC_DIR` is the hook `inet_config` itself reads ("The Etc variable
 /// enables us to run tests with other configuration files than the normal

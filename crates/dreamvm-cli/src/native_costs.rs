@@ -177,9 +177,6 @@ pub(crate) fn write_report(json: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) const SUBJECT_REFUSAL: &str =
-    "native-cost measurement subjects are unavailable in the selected lexical term composition";
-
 fn collect_report() -> Result<Report, String> {
     let executable = executable_subject()?;
 

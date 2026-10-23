@@ -31,9 +31,9 @@ RUSTFLAGS='--cfg dreamvm_copy_bits_candidate' \
   binary_storage::tests::measure_copy_bits_baseline_or_candidate --nocapture
 ```
 
-Rust is 1.95.0, on an AMD RYZEN AI MAX+ 395. Both products run on CPU 8 with
+Rust is 1.95.0, on an x86-64 system. Both products run on the selected CPU with
 the `powersave` governor. Workers acknowledge the CPU pause, and the integrator
-checks that no build or test remains. CPU 8 and its SMT sibling 24 are idle in
+checks that no build or test remains. the selected CPU and its SMT sibling are idle in
 the precheck. The runner records host and per-sample CPU snapshots.
 
 `scripts/perf-fixed-compare.py` runs symmetric warmups, seven A/A pairs and

@@ -49,7 +49,7 @@ CARGO_BUILD_JOBS=6 mise exec -- cargo test -p dreamvm-term --release --lib --no-
 ```
 
 The existing `scripts/perf-fixed-compare.py` runner executes frozen libtests
-with `--cpu 8 --peak-rss --task-cpu wait4-total --reps 7`, environment
+with `--cpu <work-cpus> --peak-rss --task-cpu wait4-total --reps 7`, environment
 `DREAMVM_LITERAL_IMPORT_CASE`, `DREAMVM_LITERAL_IMPORT_OWNERS`,
 `DREAMVM_LITERAL_IMPORT_REPS`, and optional `DREAMVM_LITERAL_IMPORT_WIDTH`. The libtest arguments are:
 
@@ -61,7 +61,7 @@ execution_word::region_set::storage::tests::imported_build::measure_literal_orig
 Each cell has its own A/A control and interleaved A/B series. Exact commands,
 environments, stdout, stderr, digests and individual counter records remain
 separate per campaign. Every recorded execution must exit successfully. The
-host is AMD RYZEN AI MAX+ 395, pinned to CPU 8. Host snapshots, topology and monitor samples qualify the timing window;
+host is x86-64 system, pinned to the selected CPU. Host snapshots, topology and monitor samples qualify the timing window;
 affinity alone is not an idle-host claim. Literal-consumer CPU is wait4 user
 plus system time for the libtest child,
 including its setup, checks and retirement. It excludes the outer Python

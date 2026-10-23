@@ -11,7 +11,7 @@
 # counters; instructions are more stable under incidental host load, while a
 # larger cycle gap can point to allocation or cache stalls.
 #
-# CROSS-VM COMPARABILITY RULES (docs/perf/ideal/README.md)
+# CROSS-VM COMPARABILITY RULES (docs/perf/quiet-host-measurement.md)
 #   - OTP runs `+S N +sbwt none` (busy-wait off; unpinned busy-wait inflates
 #     OTP cycles). DREAM runs its default config (idle workers park).
 #   - Boot subtraction per (VM, +S level); counters subtract linearly.

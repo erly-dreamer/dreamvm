@@ -370,7 +370,7 @@ its own validated chunk, not bundled with an unrelated change.
   zstd `compress`/`decompress` are the first live dirty_cpu consumers.
 - **NIF-5 (M per surface)** first consumers, resequenced: **zstd FIRST**
   (pure compute + binaries + exercises the dirty_cpu cancel token; crate
-  intel: crate `zstd` = C-libzstd bindings, `ruzstd` = pure-Rust
+  dependency findings: crate `zstd` = C-libzstd bindings, `ruzstd` = pure-Rust
   (decompression complete, compression slower); posture: pure-Rust default,
   C-backed escape hatch under ADR 0021 if the bench demands), then a **crypto
   streaming surface** (exercises `Resource<T>` + typed downcast +

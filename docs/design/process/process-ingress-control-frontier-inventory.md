@@ -398,10 +398,8 @@ per-PID authority; the non-PID owner remains separate.
   exact delivery-wake stage, repost, route-classification, and action
   conservation counters;
   `crates/dreamvm-process/tests/loom_current_routing_wake.rs`;
-  `loom_pid_directory_reclamation.rs`; the selected layout packet in
-  [PID-directory and resident-layout tournament](../../perf/experiments/pid-directory-resident-layout-tournament.md);
-  the selected safe physical packet in
-  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
+  `loom_pid_directory_reclamation.rs`. These are bounded lifetime and
+  delivery checks, not current physical-layout measurements.
 
 ## Message, signal, and cross-scheduler ingress
 
@@ -477,10 +475,9 @@ per-PID authority; the non-PID owner remains separate.
 - **Evidence:** `inbox.rs` and `inbox/`, `process.rs`, and `signals.rs`;
   `crates/dreamvm-process` inbox and signal unit tests, including producer
   close, NIF reservation, priority, FIFO, and selective-receive tests;
-  `crates/dreamvm-sched/tests/signal_message_arrival_order.rs`;
-  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md),
-  whose representative queue mechanics do not prove real fold or OTP signal
-  effects.
+  `crates/dreamvm-sched/tests/signal_message_arrival_order.rs`.
+  Those real scheduler tests establish fold and signal behavior separately
+  from the historical representative queue trials.
 
 ### P05. Process-table delivery, signal folding, and staged wakes (`MAPPED`)
 
@@ -553,8 +550,7 @@ per-PID authority; the non-PID owner remains separate.
   multi-scheduler ingress allocation, not every N=1 process row.
 - **Evidence:** the named methods; `crates/dreamvm-process/tests/loom_current_routing_wake.rs`;
   `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs`;
-  `crates/dreamvm-sched/tests/pinned_residency_delivery.rs`;
-  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
+  `crates/dreamvm-sched/tests/pinned_residency_delivery.rs`.
 
 ### P06. Cross-scheduler records and reply cells (`MAPPED`)
 
@@ -1172,8 +1168,7 @@ per-PID authority; the non-PID owner remains separate.
   regressions; scheduler authority conservation counters; scheduler
   bare-receive wake tests; the process-priority
   scheduling tests in `beam.rs` and
-  `crates/dreamvm-sched/tests/fairness_oracle.rs`;
-  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
+  `crates/dreamvm-sched/tests/fairness_oracle.rs`.
 
 ### P14. Demand and owner-granted transfer (`CONTRACT-CLOSED`)
 
@@ -1227,9 +1222,8 @@ per-PID authority; the non-PID owner remains separate.
   must be charged. No grant, demand, or recovery word enters every resident.
 - **Evidence:** the named sources;
   `crates/dreamvm-resources/tests/loom_demand_cell.rs`,
-  `loom_owner_grant_runtime.rs`, and `loom_run_transfer_lease.rs`;
-  [owner-granted balancing tournament](../../perf/experiments/owner-granted-balancing-tournament.md)
-  and [owner/run-transfer lease tournament](../../perf/experiments/run-transfer-lease-tournament.md).
+  `loom_owner_grant_runtime.rs`, and `loom_run_transfer_lease.rs`. Their
+  bounded protocol coverage does not qualify production movement or timing.
 
 ### P15. Task, resident, queue, and execution ownership (`CUTOVER-COMPLETE`)
 
@@ -1581,8 +1575,7 @@ per-PID authority; the non-PID owner remains separate.
   per-subsystem owner records merely to simplify close.
 - **Evidence:** the named sources;
   `crates/dreamvm-sched/tests/kill_trap_parked_no_continuation.rs`,
-  `monitor_link_signal_battery.rs`, and `shutdown_drain.rs`;
-  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
+  `monitor_link_signal_battery.rs`, and `shutdown_drain.rs`.
 
 ### P20. Applied quiescence, scheduler shutdown, and VM teardown (`CONTRACT-CLOSED`)
 
@@ -1674,8 +1667,7 @@ per-PID authority; the non-PID owner remains separate.
   `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` selected
   close-and-shutdown arrival retirement;
   `crates/dreamvm-host-runtime/src/scheduler_runtime/shutdown_order_tests.rs`;
-  host-runtime lifecycle tests and scheduler-set ownership documentation;
-  [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).
+  host-runtime lifecycle tests and scheduler-set ownership documentation.
 
 ## Unsafe and feature-gate ledger
 
@@ -1691,8 +1683,8 @@ The legacy arena construction and result-installation row was retired with
 C1. `dreamvm-process/unsafe-arena`, `dreamvm-sched/unsafe-arena`, and the
 `term-heap-kernel-migration` selector no longer exist. Production uses B5
 `ProcessHeap` and exact `RunLease` roots. The completed PID-layout and
-run-transfer tournament kernels are also deleted; their reports remain as
-historical evidence. The remaining `unsafe-jit` option does not restore raw
+run-transfer tournament kernels are also deleted; their source remains in
+Git history. The remaining `unsafe-jit` option does not restore raw
 fast-resume or quiet-state probes. `fault-inject` and `test-observability`
 compile race hooks and counters out of ordinary production builds.
 

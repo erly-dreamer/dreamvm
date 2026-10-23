@@ -100,7 +100,7 @@ Testing corpus-run.otp-lib-kernel-test-gen-tcp-misc-SUITE-erl-cbeam.gen_tcp_misc
 
 ****** KERNEL TEST GLOBAL SYSTEM MONITOR ******
 
-System Monitor stopping on node corpus_otp_lib_kernel_test_gen_tcp_misc_SUITE_erl_cbeam@cidergum at 2026-08-11 01:32:10.323
+System Monitor stopping on node corpus_otp_lib_kernel_test_gen_tcp_misc_SUITE_erl_cbeam@example-host at 2026-08-11 01:32:10.323
 
 
 =WARNING REPORT==== 11-Aug-2026::01:32:10.324033 ===
@@ -112,8 +112,8 @@ Stopping with 4 events counted
 
 Testing corpus-run.otp-lib-kernel-test-gen-tcp-misc-SUITE-erl-cbeam.gen_tcp_misc_SUITE: TEST COMPLETE, 85 ok, 0 failed, 4 skipped of 89 test cases
 
-Updating /home/dhedlund/projects/dreamvm/target/corpus-run/otp-lib-kernel-test-gen-tcp-misc-SUITE-erl-cbeam/logs/index.html ... done
-Updating /home/dhedlund/projects/dreamvm/target/corpus-run/otp-lib-kernel-test-gen-tcp-misc-SUITE-erl-cbeam/logs/all_runs.html ... done
+Updating /example/home/projects/dreamvm/target/corpus-run/otp-lib-kernel-test-gen-tcp-misc-SUITE-erl-cbeam/logs/index.html ... done
+Updating /example/home/projects/dreamvm/target/corpus-run/otp-lib-kernel-test-gen-tcp-misc-SUITE-erl-cbeam/logs/all_runs.html ... done
 ct_result|{85,0,{4,0}}
 
 stderr:

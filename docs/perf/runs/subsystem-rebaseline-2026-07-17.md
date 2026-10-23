@@ -1,8 +1,8 @@
 # Subsystem rebaseline and two v0.8 regressions: 2026-07-17
 
-Host: AMD Ryzen AI MAX+ 395 (Zen5, 16c/32t, SMT on, `powersave` governor,
+Host: x86-64 system (multiple cores with SMT, SMT on, `powersave` governor,
 `perf_event_paranoid=2`). This is a different machine than the v0.7 cut
-(measured on the prior Intel host), so **absolute** counters do not compare;
+(measured on the prior x86-64 host), so **absolute** counters do not compare;
 DREAM/OTP **ratios**, measured on this same host, do. Instruction counts are
 deterministic under load (~0.02%); this session ran with lane builds loading
 the box, so the **instruction** ratios below are trustworthy and the **cycle**

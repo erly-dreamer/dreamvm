@@ -9,8 +9,7 @@ interval costs. This run makes it a number.
 including the collector arm.
 
 Every number below is a release build on the shipped **arena** collector arm
-(`unsafe-arena`), embedded OTP profile, jemalloc, AMD Ryzen AI MAX+ 395, 32
-logical CPUs, `perf stat -e instructions:u,cycles:u,task-clock:u`. The workloads,
+(`unsafe-arena`), embedded OTP profile, jemalloc, x86-64 system, `perf stat -e instructions:u,cycles:u,task-clock:u`. The workloads,
 their sizes, their fixtures and the boot subtraction are `scripts/perf-counters.sh`'s
 maintained rows verbatim, so every row here is comparable to a row on the
 performance status page rather than to a new probe invented for this question.
@@ -282,21 +281,16 @@ default-on "only through an explicit later decision". So the interval ends at a
 second evidence gate and a second default flip, not at a merge. Sizing it as
 "until C5" understates it.
 
-## Reproducing
+## Historical setup
 
-Two release binaries, built from the same tree:
-
-```sh
-# the jit and deny arms
-cargo build --release -p dreamvm-cli --bin dreamvm
-# the nojit arm
-cargo build --release -p dreamvm-cli --bin dreamvm --no-default-features \
-  --features unsafe-arena,embedded-otp,embedded-elixir,embedded-source,alloc-jemalloc
-```
-
-**No instrumentation was added to the tree**: `DREAM_JIT_HOTNESS` and
-`DREAM_JIT_DUMP_DIR` are the existing perf-lab controls, and the harness only
-invokes the two binaries.
+The comparison built JIT-enabled and interpreter-only release products from
+one historical source tree. Its `unsafe-arena` feature and
+`DREAM_JIT_HOTNESS` control are retired; those build recipes are not supported
+current replay commands. Disposable session harnesses are removed. A new
+historical comparison must reconstruct the source/build composition recorded
+in the [pre-C1/C3 reference](pre-c1-c3-baseline-summary.md) and use matched
+current measurement methods. `DREAM_JIT_DUMP_DIR` remains a diagnostic control,
+not an equivalence or performance claim.
 
 The OTP side reproduces the status page's maintained OTP column to within 1.42%
 and mostly within 0.1% (fib 2.839 B against 2.841 B, call_ext 6.522 B against

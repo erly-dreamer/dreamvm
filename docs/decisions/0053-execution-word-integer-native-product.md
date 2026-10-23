@@ -303,8 +303,8 @@ process; the comparison must show a gain that pays for the native product. Histo
 interpreter timings and integrated speedups alone do not qualify the paired
 comparison. The qualified comparison records 0.245 seconds selected versus 15.059
 seconds for the same-source interpreter, a 98.37 percent reduction with exact
-Fibonacci results. The full samples and executable identities are in the
-[current runtime evidence](../perf/runs/c1-c3-current-runtime-2026-10-09.md).
+Fibonacci results. These are the historical bounded-product measurements,
+not current-tip or complete-basket standing.
 This closes only the bounded algorithm measurement requirement; integrated
 acceptance and overall recovery remain pending.
 

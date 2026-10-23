@@ -28,7 +28,7 @@ expiry, so their counters do not isolate the individual rebuild.
 
 Both peers are default-feature release test binaries. Source and harness are
 committed before measurement. Every row has seven alternating A/A then seven
-alternating A/B pairs on CPU2. The frozen runner validates counter units,
+alternating A/B pairs on the selected CPU. The frozen runner validates counter units,
 >=99.5% scheduling and work-count digests and records all samples, hashes,
 commands and per-leg process/CPU snapshots. Compilation and runtime tests run
 outside measurement windows. Counter metrics are user instructions/cycles and

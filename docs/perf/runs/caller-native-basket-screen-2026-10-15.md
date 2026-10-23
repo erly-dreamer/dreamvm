@@ -14,7 +14,7 @@ not measured here.
 ## Comparison scope
 
 The integrator pauses all agents' CPU work, verifies no remaining build or
-workload processes, and runs the retained basket on CPU 2. The governor is
+workload processes, and runs the retained basket on the selected CPU. The governor is
 observed as powersave after the run; no governor change is requested. Product order rotates between rows. Agents resume after the screen
 and a separate ETF profile finish. There is one round, with no A/A noise
 control or repeated interleaved campaign.

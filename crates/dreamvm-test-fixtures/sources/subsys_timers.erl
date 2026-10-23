@@ -1,8 +1,8 @@
 %% subsys_timers: high-cardinality timer churn for the perf subsystem rig.
 %%
 %% Starts `N` timers, cancels the first half, and drains the second half as
-%% they fire. section A of the zeek distillation flags the timer service as a
-%% HashMap + BinaryHeap where cancellation leaves heap tombstones; this drives
+%% they fire. Cancellation can leave heap tombstones in timer storage;
+%% this workload drives
 %% N insertions + N div 2 cancellations + N div 2 firings through it.
 %%
 %% The firing delay is chosen large relative to how long cancelling N div 2

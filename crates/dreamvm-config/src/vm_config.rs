@@ -3380,35 +3380,35 @@ mod tests {
     /// but no `domain`.
     ///
     /// Verified against the pinned OTP (29.0.5) with `ERL_INET_ETC_DIR` pointed
-    /// at each shape: with `domain lincracy.internal`, `erl -name n` boots
-    /// `n@mizu.lincracy.internal`; with `search lincracy.internal` alone it
+    /// at each shape: with `domain example.test`, `erl -name n` boots
+    /// `n@test-host.example.test`; with `search example.test` alone it
     /// exits 1 with `{'EXIT', nodistribution}` having run no user code.
     #[test]
     fn a_bare_long_name_needs_a_resolver_domain_and_a_short_one_does_not() {
         assert_eq!(
-            bare_name_host_part("mizu", "lincracy.internal", NodeNameMode::Long).unwrap(),
-            "mizu.lincracy.internal"
+            bare_name_host_part("test-host", "example.test", NodeNameMode::Long).unwrap(),
+            "test-host.example.test"
         );
         assert_eq!(
-            bare_name_host_part("mizu", "lincracy.internal", NodeNameMode::Short).unwrap(),
-            "mizu",
+            bare_name_host_part("test-host", "example.test", NodeNameMode::Short).unwrap(),
+            "test-host",
             "the short arm reads gethostname() alone and never appends the domain"
         );
 
         // No domain: the long arm refuses, the short arm does not care.
         assert_eq!(
-            bare_name_host_part("mizu", "", NodeNameMode::Long),
+            bare_name_host_part("test-host", "", NodeNameMode::Long),
             Err(BareNameHostError::Long)
         );
         assert_eq!(
-            bare_name_host_part("mizu", "", NodeNameMode::Short).unwrap(),
-            "mizu"
+            bare_name_host_part("test-host", "", NodeNameMode::Short).unwrap(),
+            "test-host"
         );
 
         // No hostname: both arms refuse, each with its own word, because
         // `create_name/3` splices the error type into the logged message.
         assert_eq!(
-            bare_name_host_part("", "lincracy.internal", NodeNameMode::Long),
+            bare_name_host_part("", "example.test", NodeNameMode::Long),
             Err(BareNameHostError::Long)
         );
         assert_eq!(

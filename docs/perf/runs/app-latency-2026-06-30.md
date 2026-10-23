@@ -10,7 +10,7 @@ provenance file at a time, per the consolidation discipline).
 
 ## Host + authorization
 
-Run on the shared dev box (Linux x86_64, 32 CPUs, mise OTP 29.0.1, release
+Run on the shared dev box (Linux x86_64, mise OTP 29.0.1, release
 `dreamvm-cli` flip-ON, the committed `dream_acceptance` Phoenix app). The box was
 otherwise idle for the duration (the acceptance suite had finished). The backlog
 flagged the dev box as "shared/noisy" and deferred this run to a dedicated host;
@@ -89,7 +89,7 @@ v0.7, but its bearing on the drop-in story is a stewardship question (see
  application-latency AGGREGATE application perf gate -- DREAM vs C BEAM
   app     : dream_acceptance (real TLS WS + HTTP /api/work; mixed basket)
   DREAM   : release dreamvm flip-ON ; C BEAM : mise OTP 29.0.1
-  host    : Linux x86_64, 32 CPUs
+  host    : Linux x86_64
   basket  : weights=40,15,15,10,20 seed=1 (pingpong/saturation/fanout/presence/http)
   load    : 48 clients, 8000ms/leg/pass ; +S passes 1 4 32 (+S1 GATES)
 

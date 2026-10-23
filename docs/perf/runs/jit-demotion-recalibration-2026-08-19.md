@@ -21,8 +21,7 @@ subsystem rows and VM boot pay between 0.3% and 3.5%.
 ## How this was measured
 
 Every number is a release build on the shipped **arena** collector arm
-(`unsafe-arena`), embedded OTP profile, jemalloc, `unsafe-jit` default-on, AMD
-Ryzen AI MAX+ 395, 32 logical CPUs, `perf stat -e instructions:u`. Wall and
+(`unsafe-arena`), embedded OTP profile, jemalloc, `unsafe-jit` default-on, x86-64 system, `perf stat -e instructions:u`. Wall and
 task-clock appear once, marked, and carry no verdict.
 
 Sweeping two constants over seventeen rows needs one binary, not fifty. The

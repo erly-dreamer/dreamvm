@@ -12,7 +12,7 @@ row and deterministic binary inputs of 0, 64, 1,024, and 16,384 bytes. Every
 case uses the `repeatable-side-effect-free` execution contract and the input
 byte count as its physical-work axis.
 
-The accepted run pins the release executable and collector to CPU 0, uses
+The accepted run pins the release executable and collector to the selected CPU, uses
 10,000 base iterations with 2x and 4x levels, interleaves five rounds, and
 requires at most 2% instruction spread. Every perf event ran at least 99% of
 the time. The executable SHA-256 is
@@ -21,7 +21,7 @@ and was verified before and after measurement.
 
 Two preliminary 1,000-base-iteration attempts were rejected before producing
 evidence. Their terminal diagnostics reported across-round slope spreads of
-2.26% with affinity across CPUs 0 through 7 and 3.49% on CPU 0, both above the
+2.26% with affinity across a matched core set and 3.49% on the selected CPU, both above the
 2% gate. Those diagnostics were not retained, so they are quality-control
 history rather than part of the accepted packet. The 10,000-base run increases
 the signal relative to fixed process and control work without weakening the

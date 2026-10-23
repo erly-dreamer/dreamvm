@@ -14,7 +14,7 @@ delta. Generated exit metadata supplies paid native debit; the separate
 existing scalar-projection path supplies projected debit. The remainder is
 work outside those observed paths, not a count of interpreted instructions.
 
-The integrator runs the release library-test executable on CPU 2 after all
+The integrator runs the release library-test executable on the selected CPU after all
 agents acknowledge a CPU pause and the host process check finds no remaining
 build or workload processes. Agents resume immediately afterward. This is one
 diagnostic run, with no A/A or A/B timing claim.
@@ -43,7 +43,7 @@ or qualify broader native value and lifetime boundaries.
 ## Ordinary CLI follow-up
 
 A separate frozen ordinary release CLI from the integrated source also
-returns 24,157,817 on the retained input. One quiet-host, CPU-2 screen records
+returns 24,157,817 on the retained input. One quiet-host, the selected CPU screen records
 414.95 ms of scheduled task-clock, 6,157,509,604 user-mode instructions, and
 1,571,296,573 user-mode cycles. Task-clock is not user-only CPU time. The
 complete command includes startup, loading, native preparation, execution,

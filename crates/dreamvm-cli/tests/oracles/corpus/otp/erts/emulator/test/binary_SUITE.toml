@@ -63,13 +63,13 @@ recovered_cases = 33
 detail = """
 timed out after 2700s:
 stdout:
-corpus_node|corpus_otp_erts_emulator_test_binary_SUITE_erl_dream@mizu
+corpus_node|corpus_otp_erts_emulator_test_binary_SUITE_erl_dream@example-host
 
-Common Test starting (cwd is /home/devuser/dream-slot-1-disk/corpus-run/otp-erts-emulator-test-binary-SUITE-erl-dream)
+Common Test starting (cwd is /example/home/dream-slot-1-disk/corpus-run/otp-erts-emulator-test-binary-SUITE-erl-dream)
 
 
 
-CWD set to: "/home/devuser/dream-slot-1-disk/corpus-run/otp-erts-emulator-test-binary-SUITE-erl-dream/logs/ct_run.corpus_otp_erts_emulator_test_binary_SUITE_erl_dream@mizu.2026-08-20_01.52.54"
+CWD set to: "/example/home/dream-slot-1-disk/corpus-run/otp-erts-emulator-test-binary-SUITE-erl-dream/logs/ct_run.corpus_otp_erts_emulator_test_binary_SUITE_erl_dream@example-host.2026-08-20_01.52.54"
 
 TEST INFO: 1 test(s), 54 case(s) in 1 suite(s)
 

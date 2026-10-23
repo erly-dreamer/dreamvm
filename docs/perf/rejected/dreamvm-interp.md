@@ -61,8 +61,8 @@
   initial and extension rows also match in inputs and environment; the pooled
   14-pair result below is reported alongside, not instead of, the two rows.
 
-  The host was Linux 7.2.2 x86_64 on an Intel Core Ultra 9 285HX, with Rust
-  1.95.0 and pinned OTP 29.0.5. The runner used `perf stat` 7.2.2 with CPU 2
+  The host was Linux x86_64 on an x86-64 system, with Rust
+  1.95.0 and pinned OTP 29.0.5. The runner used `perf stat` 7.2.2 with the selected CPU
   pinned, the `powersave` governor, `--task-cpu wait4-total`, and seven
   repetitions. It collected `instructions:u` and `cycles:u`; the runner's
   wait4 child CPU metric is reported separately. All timed children received
@@ -72,8 +72,8 @@
   Soft/hard `nofile` limits were 8192/524288, and instructions and cycles were
   reported at 100% coverage. Other host work remained active: `opencode` used
   roughly 45% CPU, Android QEMU roughly 6.8%, and an image-processing job
-  appeared during the initial positive campaign. CPU 2 was in `powersave`; its
-  observed frequency changed between roughly 0.8 and 5.1 GHz across these rows,
+  appeared during the initial positive campaign. the selected CPU was in `powersave`; its
+  observed frequency changed between roughly 0.8 and variable frequency across these rows,
   and load averages changed during runs. No samples were excluded. Treat the
   small deltas as mixed host-loaded comparisons, not precise estimates of
   application impact.
@@ -180,7 +180,7 @@
   python3 scripts/perf-fixed-compare.py \
     --baseline <baseline-ELF> \
     --candidate <candidate-ELF> \
-    --cpu 1 --output <outside-repo-work/row.json> --reps 7 --peak-rss \
+    --cpu <work-cpus> --output <outside-repo-work/row.json> --reps 7 --peak-rss \
     --task-cpu wait4-total --env RUST_LOG=warn \
     --env TMPDIR=<outside-repo-scratch> -- <mode>
   ```
@@ -227,10 +227,8 @@
   `381bd1b1834f7b3c76b2a4c6df8fc46d29d0e7a5eaa4c56b051c4a9924aef1a5`.
   The source snapshot and binaries were frozen at campaign start and kept
   unchanged through the extension block. The current repository tip is not the
-  measured source. Measurements ran on Linux 7.2.2 x86_64 with an Intel Core
-  Ultra 9 285HX, `perf` 7.2.2-1, CPU 1 pinned,
-  and the `powersave` governor. CPU 1 frequency varied from about 0.8 to
-  5.4 GHz. The host was not idle during the initial block; extension snapshots
+  measured source. Measurements ran on Linux x86_64 with an x86-64 system, `perf` 7.2.2-1, the selected CPU pinned,
+  and the `powersave` governor. the selected CPU frequency varied from about with variable frequency. The host was not idle during the initial block; extension snapshots
   showed light overall load with brief activity. No samples were excluded.
   Instructions and cycles include the `perf-fixed-compare.py` wrapper
   process. Wait4 child CPU combines user and system CPU, and peak RSS is for
@@ -286,7 +284,7 @@
     --no-run --message-format=json-render-diagnostics -j 2
   python3 scripts/perf-fixed-compare.py \
     --baseline <frozen-feature-off-ELF> --candidate <frozen-feature-on-ELF> \
-    --cpu 1 --output <outside-repo-work/row.json> --reps 7 --peak-rss \
+    --cpu <work-cpus> --output <outside-repo-work/row.json> --reps 7 --peak-rss \
     --task-cpu wait4-total --env RUST_LOG=warn \
     --env TMPDIR=<outside-repo-scratch> -- <row>
   ```
@@ -337,10 +335,10 @@
   summaries point in opposite directions and reinforce the inconclusive
   result.
 
-  The host was Linux 7.2.2 x86_64 with glibc 2.44 and an Intel Core Ultra 9
-  285HX. Runs were pinned to CPU 1, whose only sibling was CPU 1, under the
+  The host ran Linux x86-64 with glibc 2.44. Runs were pinned to a core
+  without an additional SMT sibling, under the
   `powersave` governor. The initial two-second CPU sample showed 2.45% busy;
-  the later block had a one-second host monitor on CPU 0. Frequency and load
+  the later block had a one-second host monitor on a separate CPU. Frequency and load
   varied, and one-second samples cannot rule out brief per-run contention.
   All children used `RUST_LOG=warn` and the same on-disk `TMPDIR`. No
   user/system split or wall-time result was collected.
@@ -410,11 +408,10 @@
   pair) plus 20 warmups, with no exclusions. A/A is
   reported separately and was not subtracted from A/B. Pair confidence
   intervals use 10,000 paired-percentile bootstrap resamples (seed 20261018).
-  The runner pinned the measured child to CPU 2 and the monitor to CPU 3, used
-  a two-second quiet gate (at most 10% CPU-2 busy), sampled host state every
-  250 ms, and bounded each row phase at 120 seconds. The machine was Linux
-  7.2.2 Arch x86_64 with glibc 2.44 and an Intel Core Ultra 9 285HX; perf was
-  7.2.2-1 and CPU 2 used the powersave governor.
+  The runner pinned the measured child to the selected CPU and the monitor to a separate observer CPU, used
+  a two-second quiet gate (at most 10% the selected CPU busy), sampled host state every
+  250 ms, and bounded each row phase at 120 seconds. The machine was Linux Arch x86_64 with glibc 2.44 and an x86-64 system; perf was
+  7.2.2-1 and the selected CPU used the powersave governor.
 
   Baseline and candidate were built with the ordinary release profile using
   these feature sets:
@@ -437,7 +434,7 @@
   seven A/A pairs and seven interleaved A/B pairs, pooled to N=14 per row.
   The bench ran with no positional arguments, `DREAM_F44_ROW=ROW`, and
   a scratch directory outside the repository, using `instructions:u`,
-  `cycles:u`, and `task-clock:u` on CPU 2. Each child used
+  `cycles:u`, and `task-clock:u` on the selected CPU. Each child used
   `PATH=/usr/bin:/bin`, `LANG=C`, and `LC_ALL=C`; the controller used a
   scrubbed environment and recorded the row-specific environment. The runner
   validated full stdout,
@@ -557,12 +554,11 @@
   pooled to N=14 for each comparison phase. The five rows collected 300 observations: 280 measured invocations and 20 warmups, with no exclusions. A/A
   is reported separately and was not subtracted from A/B. The runner checked
   full output, status, counter coverage, and source/build bindings. It pinned
-  the measured command to CPU 2 and the monitor to CPU 3 on an Intel Core Ultra
-  9 285HX; counters were `instructions:u`, `cycles:u`, and `task-clock:u`. Each
+  the measured command to the selected CPU and the monitor to a separate observer CPU on an x86-64 system; counters were `instructions:u`, `cycles:u`, and `task-clock:u`. Each
   child used `PATH=/usr/bin:/bin`, `LANG=C`, `LC_ALL=C`, a scratch directory
   outside the repository, and
-  `DREAM_F44_ROW=ROW`. A two-second quiet gate required at most 10% CPU-2 busy;
-  the CPU-3 monitor sampled every 250 ms, and each row had a 120-second
+  `DREAM_F44_ROW=ROW`. A two-second quiet gate required at most 10% the selected CPU busy;
+  monitor on a separate CPU sampled every 250 ms, and each row had a 120-second
   process-group deadline. Paired deltas are the median of individual B/A percentages;
   the 95% intervals use 10,000 paired-percentile bootstrap resamples (seed
   20261018).
@@ -629,7 +625,7 @@
 
   The frozen benchmark executables were A (fa97deb375e528ce3bba6f8459e73a55a6ea528a8ee17120cd28b469119a85a2, 77,596,408 bytes) and B (50d7bea2351f9599f5432016385ffafc00579016c13e995309bf5b02c023e8c8, 77,585,360 bytes). All 12 functional legs (six rows on each peer) exited successfully with empty stderr and exact expected two-line output.
 
-  Timed invocations used comparator flags --cpu 2 --reps 7 --peak-rss --task-cpu wait4-total, with a separate CPU 6 observer, a two-second quiet gate, and 250 ms host sampling. Each block had two warm invocations and seven repetitions per phase. For each row the controller ran seven same-peer A/A pairs and seven baseline/candidate A/B pairs. The two 4,096-update rows were repeated for a second seven-pair block, giving 240 raw records, 16 warm records, 224 measured records, and 56 pairs in each phase.
+  Timed invocations used comparator flags --cpu <work-cpus> --reps 7 --peak-rss --task-cpu wait4-total, with a separate the selected CPU observer, a two-second quiet gate, and 250 ms host sampling. Each block had two warm invocations and seven repetitions per phase. For each row the controller ran seven same-peer A/A pairs and seven baseline/candidate A/B pairs. The two 4,096-update rows were repeated for a second seven-pair block, giving 240 raw records, 16 warm records, 224 measured records, and 56 pairs in each phase.
 
   The register-steady and literal-steady rows also used a confirm-7 run. Every invocation was checked against the complete row output. Host monitoring collected 813 samples with a maximum 257 ms gap, load average 0.09–1.14 and PSI some avg10 0.00–0.63. No builders or workload CPU-steal ticks were observed. Quiet-gate busy fractions were at most 1.96%; this is a quiet-gate measurement, not workload busy time.
 
@@ -673,9 +669,8 @@
 - **Evidence:** Measured 2026-10-19 against the current Interp baseline with
   ordinary optimized release builds and the maintained
   `native_record_admission` benchmark. Each row used seven interleaved A/B
-  pairs on CPU 2, with child CPU measured by `wait4` and cycles and instructions
-  collected by `perf`. The host was Linux x86_64 on an Intel Core Ultra 9
-  285HX. Values below are A→B medians; percentages are the median paired
+  pairs on the selected CPU, with child CPU measured by `wait4` and cycles and instructions
+  collected by `perf`. The host was Linux x86_64 on an x86-64 system. Values below are A→B medians; percentages are the median paired
   change.
 
   | Row | Child CPU (ms) | Cycles | Instructions |

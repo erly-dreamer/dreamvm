@@ -34,7 +34,7 @@ a fresh VM and runs `mix compile --verbose`, including startup, dependency
 checking and compiler loading. It is not an isolated application-compiler
 measurement.
 
-All three workers acknowledge the quiet interval. Both products run on CPU 2
+All three workers acknowledge the quiet interval. Both products run on the selected CPU
 with the powersave governor. Symmetric warmups precede seven interleaved A/A
 and seven A/B pairs. Every sample compiles the expected application sources,
 produces the pinned-reference artifact names, and agrees on the exact hashes

@@ -321,8 +321,7 @@ correctness-reviewed design.
 | Executed-path instruction counts, cycles, branch misses, and wall time | No | Yes |
 | AOT execution correctness or performance | No | A linked AOT run, not merely JIT |
 
-Offline disassembly can support a static path budget, as in the existing
-[ideal-code study](../ideal/README.md). It cannot establish branch frequency,
+Offline disassembly can support a static path budget. It cannot establish branch frequency,
 cache behavior, scheduler effects, or a speedup by itself.
 
 ## Minimal staged tooling ladder

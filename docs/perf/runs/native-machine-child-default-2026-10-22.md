@@ -94,9 +94,9 @@ capability. Nested confirmation is a CPU loss, superseding the predecessor's
 inconclusive CPU observation for that different frozen product. Instruction
 increases persist on both final controls.
 
-The AMD RYZEN AI MAX+ 395 host pins workload execution to CPU 8, sibling 24,
-with orchestration on CPU 0. All timing commands are reaped and no contending builds
-are reported. Initial endpoint whole-host/CPU8/CPU24 busy fractions are
+Workload execution is pinned to a selected CPU with its SMT sibling monitored,
+with orchestration on a separate CPU. All timing commands are reaped and no contending builds
+are reported. Initial endpoint whole-host/work CPU/SMT sibling busy fractions are
 3.508%/76.417%/0.043%; confirmation is 3.374%/76.400%/0.025%, including
 workload occupancy. Initial loads change from 1.49/2.77/2.22 to
 1.19/2.60/2.17; confirmation from 1.51/2.52/2.16 to 1.54/2.40/2.14. Sampling cannot exclude every brief unrelated task.

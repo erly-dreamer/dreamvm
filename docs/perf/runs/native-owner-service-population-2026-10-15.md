@@ -9,7 +9,7 @@ useful scheduler scaling.
 ## Complete 10,000-process observation
 
 All workers acknowledge CPU holds; the integrator verifies no compiler or test
-workload remains. The unchanged observer pins the example to CPU 2, retains its
+workload remains. The unchanged observer pins the example to the selected CPU, retains its
 300-second bound and samples each gated phase three times. Powersave is
 observed before the run. These phase timestamps are an observation, not a
 statistically qualified speed comparison.

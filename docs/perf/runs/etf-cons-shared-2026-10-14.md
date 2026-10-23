@@ -16,7 +16,7 @@ and identical expanded private workloads. The earlier counted-slot and
 Option-seat candidates remain rejected; their source/evidence is retained in
 the [owning ledger](../rejected/dreamvm-etf.md).
 
-Default-feature release owning-ETF test executables, CPU 2, seven alternating
+Default-feature release owning-ETF test executables, the selected CPU, seven alternating
 A/A pairs followed by seven alternating A/B pairs. The private workload builds
 real immutable owners through the canonical process heap, checks complete
 converted values against independent expected ETF trees before fixed loops,
@@ -76,7 +76,7 @@ source and workload reviews found no blocking correctness, refusal, ownership
 or readability concerns.
 
  Reproduce with
-`scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu 2
+`scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu <work-cpus>
 --output <packet> --env DREAM_ETF_CONV_CASE=<case> --env DREAM_ETF_PERF_ITERS=<n>
 -- conv::perf::owned_conversion --exact --ignored --nocapture`; RSS adds
 `--peak-rss`.

@@ -7,13 +7,13 @@ this sheds spare Vec capacity before another input is collected. Refused result
 admission keeps the same chunks, frozen backings and original partial-commit law. The full-cohort deferral variant was rejected separately in the
 [resource rejection ledger](../rejected/dreamvm-resources.md).
 
-The 2026-10-15 Linux x86-64 comparison used an Intel Core Ultra 9 285HX, ordinary
+The 2026-10-15 Linux x86-64 comparison used an x86-64 system, ordinary
 release BIF/resources/scheduler libraries, opt3/debug0/test=false, System
 allocation and no observers. Both peers used the same real registered write
 provider, committed `fun_call_test:apply_sequence/3`, exact same-VM owned inputs,
 root lifetimes and byte/result/generation checks. Each of eighteen fixed-work
 rows ran one warm pair, seven A/A pairs and seven pinned interleaved A/B pairs
-on CPU 2 or CPUs 2–5, after a serialized quiet-host gate. All 540 records and 1620
+on the selected CPU or the selected core set, after a serialized quiet-host gate. All 540 records and 1620
 active PMU observations validated at 100% scheduling; 1080 inactive hybrid rows
 were excluded. Instructions/cycles include the wait4 Python wrapper plus child
 and workers; CPU is actual child user+system time. RSS is child peak.

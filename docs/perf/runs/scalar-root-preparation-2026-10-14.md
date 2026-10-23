@@ -32,7 +32,7 @@ returns `{1048576,33816576,4096,4097,1044480}`. The original historical 200-pass
 input remains a separate obligation.
 
 All agents pause builds and tests for each comparison. The existing fixed-work
-runner pins CPU 2 on the AMD Ryzen AI Max+ 395, using the powersave governor,
+runner pins the selected CPU on the x86-64 system, using the powersave governor,
 symmetric warmups and seven interleaved pairs for both A/A and A/B. Perf
 task-clock:u and user-event instructions:u/cycles:u include VM startup and
 the Python RSS observer. Peak RSS is the workload child wait4 ru_maxrss. Independent wait4 child user-plus-system CPU was not collected.

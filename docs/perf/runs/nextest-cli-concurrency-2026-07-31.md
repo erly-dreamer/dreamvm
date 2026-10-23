@@ -2,7 +2,7 @@
 
 This run checks whether the `dreamvm-cli` package-wide nextest group still
 needs its eight-binary cap. The comparison used the same compiled artifacts,
-default nextest profile, and otherwise idle 32-logical-CPU host. Generated
+default nextest profile, and otherwise idle multicore host. Generated
 Cargo probes and trybuild suites retained their narrower serialized groups in
 both runs because they share output directories.
 

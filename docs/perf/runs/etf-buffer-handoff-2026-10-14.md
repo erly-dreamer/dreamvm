@@ -19,7 +19,7 @@ broad tuples. This handoff keeps contiguous output and preserves those phases.
 Both source sets use default-feature release ETF test executables and the same
 private `selected_encode::perf::terminal_sink` workload. The baseline keeps the
 old copy with the common consuming terminal API; only the candidate emits the
-buffer. CPU 2, seven alternating A/A pairs followed by seven alternating A/B
+buffer. the selected CPU, seven alternating A/A pairs followed by seven alternating A/B
 pairs per workload, instructions:u/cycles:u/task-clock:u, matching work digests,
 counter units and >=99.5% scheduling are controlled by the frozen runner. Source and generic-codec verification happen before loops, and full output is
 black-boxed and retired. The owning driver isolates real lower encoding plus
@@ -72,7 +72,7 @@ both builds, and `perf/fixed-compare/wait4-rss` freezes the runner. The baseline
 unselected ownership proof intentionally expects the candidate; the measured
 driver checks correct output on both sides. Replay the frozen executables with
 `scripts/perf-fixed-compare.py --baseline <baseline> --candidate <candidate>
---cpu 2 --output <packet> --env DREAM_ETF_SINK_CASE=<case>
+--cpu <work-cpus> --output <packet> --env DREAM_ETF_SINK_CASE=<case>
 --env DREAM_ETF_PERF_ITERS=<iterations> -- --ignored --exact
 selected_encode::perf::terminal_sink --nocapture`; RSS adds `--peak-rss`.
 

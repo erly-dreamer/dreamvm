@@ -28,7 +28,7 @@ or a second heap owner.
 ## Complete matched consumer
 
 All active workers acknowledge a CPU pause, and the integrator checks that no
-build or workload process remains. Commands run on CPU 2, with powersave
+build or workload process remains. Commands run on the selected CPU, with powersave
 observed before and after. Both warmups, seven A/A pairs and seven interleaved
 A/B pairs produce exactly `{85316,2588744882,true}`.
 

@@ -23,8 +23,8 @@ the ordinary CLI scheduled entry. Both return `1562`. No oracle, deadline,
 workload or runtime authority changes. Raw counter output and binaries stay
 outside Git.
 
-The AMD Ryzen AI MAX+ 395 host is idle during measurement, with no concurrent
-builds. Both executables use CPU 2, one DREAM scheduler, on-disk scratch and
+The measurement host is idle during measurement, with no concurrent
+builds. Both executables use the selected CPU, one DREAM scheduler, on-disk scratch and
 warm page cache. Interleaved baseline/candidate runs follow an initial smoke
 pair. An initial frequency ramp affects the first baseline CPU sample; all
 paired CPU ratios still exceed the gate. The table reports medians.

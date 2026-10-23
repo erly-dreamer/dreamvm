@@ -25,14 +25,13 @@ no Store descriptors and one real direct root. Wrappers require a passing test,
 exact settings and digest `descriptors * repetitions`; all samples agree. This digest checks workload completion, not semantic equivalence to OTP.
 
 `scripts/perf-fixed-compare.py` runs seven A/A and seven interleaved A/B
-pairs per initial case. The AMD RYZEN AI MAX+ 395 host uses CPU 8, SMT sibling
-24 and the powersave governor. Host observations monitor both CPUs. The
+pairs per initial case. The measurement host uses the selected CPU, SMT sibling and the powersave governor. Host observations monitor both CPUs. The
 root-owned build process group 3315227 is stopped at a compiler-only boundary
 throughout timing. Cargo and rustc PIDs remain present in T state; no build,
 test, formatter or OTP compilation executes concurrently. The group resumes
 after measurement. Agent source work continues. Endpoint deltas across the
 225-observation initial host series show 4.047% whole-host activity, 99.097%
-on CPU 8 and 0.080% on sibling 24, including the workload. The separate
+on selected CPU and 0.080% on sibling, including the workload. The separate
 confirmation series shows 3.870%, 94.000% and 0.748%, respectively.
 
 Counters include the wrapper. Child CPU uses wait4 total user plus system time,

@@ -80,7 +80,7 @@ but the post-correctness workload still retires 287.154 billion instructions.
 The bounded EEx-200 probe retires 81.174 billion. A quiet-host wall-time
 baseline has not yet been repeated after real system-task execution and
 physical-word arena accounting landed. See
-[the maintained performance status](../perf/status.md#application-compiler-workload)
+[the maintained performance status](../perf/status.md#remaining-coverage)
 for current numbers rather than treating older timing snapshots as release
 claims.
 

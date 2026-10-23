@@ -14,7 +14,7 @@ single-tree decoding. The same private drivers and real owner builders are
 compiled into both sides. No comparison relies on the earlier loaded-host
 CPU timings in the [initial audit](etf-binary-buffer-audit-2026-10-14.md).
 
-Default-feature release owning-ETF test executables, CPU 2, seven alternating
+Default-feature release owning-ETF test executables, the selected CPU, seven alternating
 A/A pairs before seven alternating A/B pairs per row. Independent full-wire
 assertions precede fixed loops, and complete outputs are black-boxed and
 retired. Whole-process counters include equal setup and validation. No Rust
@@ -68,7 +68,7 @@ buffering kernel. Fresh-eyes review found no blocking concerns; it prompted the
 additional backing-pointer and exact-work checks in the real-owner driver.
 
  Reproduce with
-`scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu 2
+`scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu <work-cpus>
 --output <packet> --env DREAM_ETF_BINARY_CASE=<case> --env DREAM_ETF_PERF_ITERS=<n>
 -- selected_encode::perf::<driver> --exact --ignored --nocapture`; drivers are
 `binary_encoding`, `binary_modes` and `owned_binary_encoding`. RSS adds

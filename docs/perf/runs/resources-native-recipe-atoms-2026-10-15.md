@@ -5,7 +5,7 @@ protocol names in `OwnedMessageBuildRecipe`. This removes two allocations per
 preparation after initialization. Shared global owners were slower with four
 preparing threads and were rejected. No application throughput was measured.
 
-Every row runs an A/A comparison followed by seven alternating pinned A/B pairs. One owner uses CPU 2; four independent owners use CPUs 2–5 on the same core PMU. Counters are userspace instructions and cycles; CPU is wait4 user plus system
+Every row runs an A/A comparison followed by seven alternating pinned A/B pairs. One owner uses the selected CPU; four independent owners use the selected core set on the same core PMU. Counters are userspace instructions and cycles; CPU is wait4 user plus system
 CPU for the actual child. Ordinary rows perform 250,000 total operations; longer
 repeat rows perform 1,000,000. Builds and timing were serialized.
 

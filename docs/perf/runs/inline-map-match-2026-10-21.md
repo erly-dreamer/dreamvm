@@ -28,13 +28,13 @@ consumer startup and teardown.
 
 Build with `cargo build --release -p dreamvm-sched --bench
 get_map_elements_wide_consumer --features get-map-elements-wide-consumer`. Only the experiment candidate additionally enables
-`dreamvm-term/single-map-match`. Observability features are disabled. `scripts/perf-fixed-compare.py` pins each frozen command to CPU 0, warms both
+`dreamvm-term/single-map-match`. Observability features are disabled. `scripts/perf-fixed-compare.py` pins each frozen command to the selected CPU, warms both
 products, records A/A, then alternates A/B order. The workload environment is
 `DREAM_GET_MAP_ELEMENTS_WIDE_CASE={wide64,single1}` and
 `DREAM_GET_MAP_ELEMENTS_WIDE_ROUNDS=4096`. Task CPU uses `perf task-clock:u` for the full consumer command, including
 startup and teardown.
 
-Host: AMD RYZEN AI MAX+ 395, powersave governor, CPU 0 with SMT sibling 16. All agent builds, tests and formatters are held during measurement. Raw
+Host: x86-64 system, powersave governor, the selected CPU with SMT sibling. All agent builds, tests and formatters are held during measurement. Raw
 per-command CPU snapshots and host process observations accompany the results.
 
 | Product | Executable SHA256 |

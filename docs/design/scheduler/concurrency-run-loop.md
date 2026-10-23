@@ -1,7 +1,6 @@
 # Concurrency: scheduler run loops and trap-and-resume
 
-Status: Current. Selected extensions follow the
-[runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
+Status: Current.
 
 DREAM runs BEAM work on dedicated scheduler threads. Each scheduler's
 `ProcessKernel` owns one `ProcessState` and one `ResidentStore`, while every
@@ -60,10 +59,10 @@ message remains available for the process after the trap completes. Mailbox-
 aware native operations use an explicit await state rather than relying on an
 ordinary trap wake.
 
-Trap futures stay with their process and remain on their admission owner while
-active.
-Fibers use the same pending-future storage but are also pinned to the scheduler
-thread that first polls their stack.
+Retained traps stay with the original process and its complete operation
+holder. Supported owner transfer qualifies that whole state before another
+home can resume it. Fibers remain pinned to the scheduler thread that first
+polls their stack; a PID or wake alone cannot authorize their movement.
 
 This is DREAM's analogue of OTP's BIF trap convention: a BIF that cannot finish
 inside one scheduler slice preserves a continuation and yields until its
@@ -87,35 +86,46 @@ The command-line runtime builds a `SchedulerSet` from `+S N:M`. It starts one
 dedicated OS thread for each scheduler, with `N` total workers and `M` initially
 online. The primary scheduler coordinates boot, shutdown, and the command-line
 distribution service. Siblings run the same slot state machine and receive
-cross-scheduler wakes through their inboxes.
+exact generation-bound arrival notices and scheduler controls through their
+inboxes.
 
 Every physical worker repeatedly:
 
 - applies pending cross-scheduler, host, socket, port, timer, and async
   completions;
-- dequeues one exact `RunLease` and dispatches one bounded process slice;
+- selects an eligible resident and mints its exact `RunLease` for one bounded
+  process slice;
 - accounts for the reductions and state transitions from that slice; and
 - looks for local work before parking on its notification sources and nearest
   deadline.
 
-Every lease owns one withdrawn resident body for the slice and is consumed into
-one close, park, or queue disposition. Production does not use the deleted raw
-`ProcessTable`, task-pool, or priority-queue authorities. Inline same-process
-continuation is conservatively disabled until the Store can select that exact
-expected resident without recreating a second runnable-work authority.
+Every lease owns one withdrawn resident body and is consumed into one close,
+park or queue disposition. Armed drop restores RecoveryPending without making
+the resident runnable; the owner resolves it before acquiring another lease.
+The Store is the sole run-lane authority. Retained service or transfer work
+reports its actual wait outcome rather than false quiescence.
 
-`schedulers_online` remains observable configuration state under the pinned
-fallback. A worker above that count still runs its complete local event loop;
-suppressing it would strand resident timers and external ingress. Full online
-enforcement requires owner-granted transfer of complete residents and their
-scheduler-local sources.
+`schedulers_online` gates ordinary BEAM dispatch and birth placement. Offline
+workers continue timers, ingress, finalizers and control work. Online reduction
+evacuates eligible unbound BEAM residents and pending spawn intents; explicitly
+bound residents stay parked at their selected home. Request activation updates
+the visible count, while the caller result waits for each physical home to
+finish its open slot and acknowledge its actual transition. Explicit rebinding
+uses the same complete-body transfer path. The
+[owner-transfer design](scheduler-migration.md) describes its fence, rollback,
+startup and eligibility boundaries.
+
+Ordinary births rotate across online homes. Explicit `{scheduler, N}` options
+and process binding validate against the configured total; a positive offline
+home is valid but cannot run bytecode until online. Idle workers do not steal
+another home's token or automatically rebalance by queue depth.
 
 The embedded BEAM runtime uses the same `SchedulerSet` ownership through
 `VmConfig::scheduler_topology`. It joins every worker on startup rollback,
 graceful shutdown, and `Drop`, whether DREAM owns the Tokio runtime or borrows a
 host handle. Named embedded distribution uses the same topology: its primary
 worker owns the peer pool while sibling runtime services publish
-outbound work and receive fixed-owner completions. Node lifecycle events
+outbound work and receive exact owner-routed completions. Node lifecycle events
 fan out to scheduler-local observers, and the distribution foundation service
 outlives application services during shutdown.
 
@@ -127,8 +137,9 @@ Its process homes have their own execution contracts, and the native
 
 Reduction-counted preemption is independent of scheduler count:
 
-- Each interpreted instruction charges its cost to the current slot budget.
-  When the budget is exhausted, the interpreter yields and the scheduler puts
+- Calls and returns charge the instruction baseline; moves, guards and
+  construction do not pay merely for executing. At budget exhaustion the
+  interpreter yields at its required safe point and the scheduler puts
   the resident back on the appropriate Store lane through its lease
   disposition.
 - A BIF charges its declared cost before its result is handled, so successful,
@@ -138,10 +149,11 @@ Reduction-counted preemption is independent of scheduler count:
 - Waiting for an asynchronous dependency does not consume reductions. Only the
   trap setup and the work performed when the continuation runs are charged.
 
-The JIT participates in the same budget and returns its remaining count to the
-scheduler on completion or yield. The exact interpreter and JIT contracts live
-in [Reduction cost model](reduction-cost-model.md) and the
-[`dreamvm-jit-cranelift` scope](../../crates/dreamvm-jit-cranelift.md).
+Admitted native execution participates in the same budget and signal safe-point
+contract. Unsupported regions retain bytecode execution; object inspection alone
+does not grant entry. Exact charging lives in the
+[reduction model](reduction-cost-model.md), with native admission in the
+[native execution contract](../native/native-execution-contract.md).
 
 ## Verification
 
@@ -152,11 +164,12 @@ main coverage includes:
   I/O callers without scheduler starvation;
 - `dreamvm-sched/tests/pending_trap_resume.rs` and
   `kill_trap_parked_no_continuation.rs` for completion and exit behavior;
-- `dreamvm-sched/tests/schedulers_online_park.rs` for reporting-only online
-  topology and complete fixed-owner progress;
+- `dreamvm-sched/tests/schedulers_online_park.rs` for physical online
+  gating, evacuation, binding, offline service and original-continuation
+  preservation;
 - the pinned-residency, cross-scheduler host-operation, and multi-scheduler
   stress tests for ownership and wake routing; and
-- `dreamvm-host-runtime/tests/embed_gateway.rs` for embedded topology, reported
+- `dreamvm-host-runtime/tests/embed_gateway.rs` for embedded topology,
   online counts, owned and borrowed Tokio runtimes, rollback, shutdown, and
   `Drop`.
 

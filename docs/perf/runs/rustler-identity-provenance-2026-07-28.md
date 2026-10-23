@@ -19,15 +19,15 @@ a delta to one commit.
 
 ## Environment and method
 
-- Linux 7.1.3, x86-64
-- Intel Core Ultra 9 285HX, 24 cores, one hardware thread per core
+- Linux, x86-64
+- Matched physical cores without SMT contention
 - Rust 1.94.0, LLVM 21.1.8
 - `powersave` governor with `balance_performance` energy preference
 - separate on-disk Cargo targets for the before and after worktrees
 - release-profile Criterion runs, sequential by subject
 - 1 second warm-up, 2 second measurement, 30 samples, plots disabled
 
-The host was busy: load average was 23.85 on 24 cores after the runs, with a
+The host was busy: load average was 23.85 after the runs, with a
 workspace test and a ported-NIF build active concurrently. Frequency scaling,
 run order, and that unrelated work make these numbers directional observations
 rather than a performance gate.

@@ -1,5 +1,60 @@
 # `dreamvm-bif-inet`
 
+## Responsibilities
+
+- Create, bind, connect, listen, accept, read, write, configure, and close TCP
+  and UDP sockets.
+- Implement classic active and passive socket modes, packet framing, ownership
+  transfer, and owner-exit cleanup.
+- Implement the supported `prim_socket` reference-handle and select-message
+  protocol used by `socket.erl`.
+- Resolve host and service names, parse and format IP addresses, and enumerate
+  host interfaces for `inet` and `net`.
+- Keep wait-bearing work off scheduler threads by trapping the caller or using
+  the `prim_socket` select protocol.
+- Isolate the small POSIX FFI surface used for raw socket options, interface
+  enumeration, and the `prim_net` host.
+
+TLS runs as OTP's `ssl` bytecode over this crate's sockets and the crypto provider. Erlang distribution belongs to the
+distribution crates. This crate does not implement the C NIF ABI. The selected
+runtime also owns a typed descriptor for OTP's linked `tcp_inet` and `udp_inet`
+drivers: pure BEAM `prim_inet` calls `open_port({spawn_driver, Drv}, [binary])`
+before sending its byte control protocol. The descriptor starts without a host
+socket, following pinned `inet_drv.c::tcp_inet_start` and `udp_inet_start`;
+`INET_REQ_OPEN` opens the socket later. `dreamvm-port` retains it under the
+BEAM Port identity. The selected open control prepares a socket without
+publishing it, so a refused caller result drops only the candidate socket.
+Linked TCP CONNECT and LISTEN, UDP BIND and CONNECT, and passive receive
+use that same descriptor and Port. Successful setup promotes only its backing
+into the existing canonical socket owner. Host success remains behind the
+original Home reply barrier until backing admission succeeds; destination
+refusal never repeats the syscall. TCP CONNECT preserves its opened socket on
+host error and closes it on timeout. Accepted receives retain the original
+passive slot through caller death, discarding only the dead caller's reply.
+Listener accepts retain their distinct multiaccept queue.
+
+Raw SETOPTS applies the admitted prefix in its original order. Kernel options
+before OPEN are accepted but ignored, as in the OTP driver; after OPEN they
+operate on the same socket. A later malformed or rejected option preserves
+earlier effects. GETOPTS reads the original local fields and actual kernel
+options. NAME, PEER, GETFD, GETTYPE, GETSTATUS, GETSTAT and output subscriptions use
+the original descriptor or promoted backing. TCP and UDP commands reuse the
+existing framing and datagram delivery owners.
+
+Original activity admission precedes host effects. Observer activation runs
+outside the table loan, then the consumed callback requalifies its exact Port,
+descriptor generation and state. SETOPTS reads current local fields and binds
+passive notices to the current same-Port owner under the original VM notice
+credit. Captured-caller async replies keep their original recipient. Independent
+sources retire outside loans even after callback or destructor panic.
+
+The direct protocol remains partial. FD adoption and readiness withdrawal,
+TCP UNRECV, fake address aliases, legacy interface and service queries,
+UDP disconnect, and remaining variable option records still need their original
+protocol consumers. These are not completed by canonical high-level birth.
+
+## Descriptor consumer contracts
+
 The canonical classic ACCEPT request retains the same SocketState Resource,
 TCP route and original caller/VM context until the Port bank selects its
 current-role input. It contains no independent accept future or timer.
@@ -255,59 +310,6 @@ queues, control metadata, and delivery receipts remain System work. Rearming
 the same socket reuses its captured account, including when a later call runs
 under another ambient VM. This attribution does not certify complete memory
 coverage or change datagram custody and credit order.
-
-## Responsibilities
-
-- Create, bind, connect, listen, accept, read, write, configure, and close TCP
-  and UDP sockets.
-- Implement classic active and passive socket modes, packet framing, ownership
-  transfer, and owner-exit cleanup.
-- Implement the supported `prim_socket` reference-handle and select-message
-  protocol used by `socket.erl`.
-- Resolve host and service names, parse and format IP addresses, and enumerate
-  host interfaces for `inet` and `net`.
-- Keep wait-bearing work off scheduler threads by trapping the caller or using
-  the `prim_socket` select protocol.
-- Isolate the small POSIX FFI surface used for raw socket options, interface
-  enumeration, and the `prim_net` host.
-
-TLS runs as OTP's `ssl` bytecode over this crate's sockets and the crypto provider. Erlang distribution belongs to the
-distribution crates. This crate does not implement the C NIF ABI. The selected
-runtime also owns a typed descriptor for OTP's linked `tcp_inet` and `udp_inet`
-drivers: pure BEAM `prim_inet` calls `open_port({spawn_driver, Drv}, [binary])`
-before sending its byte control protocol. The descriptor starts without a host
-socket, following pinned `inet_drv.c::tcp_inet_start` and `udp_inet_start`;
-`INET_REQ_OPEN` opens the socket later. `dreamvm-port` retains it under the
-BEAM Port identity. The selected open control prepares a socket without
-publishing it, so a refused caller result drops only the candidate socket.
-Linked TCP CONNECT and LISTEN, UDP BIND and CONNECT, and passive receive
-use that same descriptor and Port. Successful setup promotes only its backing
-into the existing canonical socket owner. Host success remains behind the
-original Home reply barrier until backing admission succeeds; destination
-refusal never repeats the syscall. TCP CONNECT preserves its opened socket on
-host error and closes it on timeout. Accepted receives retain the original
-passive slot through caller death, discarding only the dead caller's reply.
-Listener accepts retain their distinct multiaccept queue.
-
-Raw SETOPTS applies the admitted prefix in its original order. Kernel options
-before OPEN are accepted but ignored, as in the OTP driver; after OPEN they
-operate on the same socket. A later malformed or rejected option preserves
-earlier effects. GETOPTS reads the original local fields and actual kernel
-options. NAME, PEER, GETFD, GETTYPE, GETSTATUS, GETSTAT and output subscriptions use
-the original descriptor or promoted backing. TCP and UDP commands reuse the
-existing framing and datagram delivery owners.
-
-Original activity admission precedes host effects. Observer activation runs
-outside the table loan, then the consumed callback requalifies its exact Port,
-descriptor generation and state. SETOPTS reads current local fields and binds
-passive notices to the current same-Port owner under the original VM notice
-credit. Captured-caller async replies keep their original recipient. Independent
-sources retire outside loans even after callback or destructor panic.
-
-The direct protocol remains partial. FD adoption and readiness withdrawal,
-TCP UNRECV, fake address aliases, legacy interface and service queries,
-UDP disconnect, and remaining variable option records still need their original
-protocol consumers. These are not completed by canonical high-level birth.
 
 ## Runtime model
 
@@ -1927,22 +1929,17 @@ claims that the behavior is permanently out of scope.
 
 ## Default-off candidates
 
-Two private features carry unresolved ADR 0051 candidates, neither forwarded
-through the facade:
+Private features, neither forwarded through the facade, retain unresolved
+measurement work:
 
-- `getopts-requested-kernel` (requested-kernel option snapshots for
-  `inet:getopts`). Its source landed as the checkpoint commit "checkpoint
-  inactive requested kernel option snapshots"; the commit records semantic
-  tests and raw/all-field controls as the next qualification step.
-- `socket-exit-bench` (the `socket_exit` bench and `socket_exit_perf`). Its
-  source landed as "checkpoint owning socket exit component workload"; the
-  related lookup candidate is described in
-  `docs/perf/experiments/inet-socket-exit-associations-2026-10-15.md`.
+- `getopts-requested-kernel` limits `inet:getopts` kernel snapshots to requested
+  options. Semantic tests and raw/all-field controls remain required.
+- `socket-exit-bench` enables the owning socket-exit component workload.
+  The [lookup experiment](../perf/experiments/inet-socket-exit-associations-2026-10-15.md)
+  owns the related candidate.
 
-The repository holds no named experiment branch for either feature: only the
-checkpoint commits above, which sit on the integration history. Neither
-records a stop condition. Settle each by measurement and then keep or delete
-the feature, or file the branch and stop condition here.
+Neither candidate has an accepted stop condition. Qualification must settle
+that decision before selecting a production policy.
 
 ## Unsafe code
 
@@ -1994,7 +1991,8 @@ consume its registries, delivery predicates, and trap helpers at higher layers.
 
 ## Verification
 
-Run the crate tests and repository gate for every change:
+Use affected crate tests for socket behavior and the repository gate for an
+integrated candidate:
 
 ```bash
 cargo test -p dreamvm-bif-inet

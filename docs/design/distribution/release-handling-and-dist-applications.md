@@ -23,7 +23,7 @@ Related documents:
   remaining live-cluster scenarios.
 
 OTP behavior cited here is checked against the version pinned in `mise.toml`.
-The local OTP source of record is `~/github/erlang/otp/`, especially
+Relevant paths within that OTP source tree include
 `lib/sasl/src/release_handler*.erl`, `lib/sasl/src/systools*.erl`, and
 `lib/kernel/src/dist_ac.erl`.
 

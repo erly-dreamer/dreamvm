@@ -50,11 +50,11 @@ For each ordinary row the initial block used seven AA and seven AB pairs. Each
 threaded row also used a follow-up block of seven AA and seven AB pairs, pooled
 after its initial block. In total the campaign collected 360 observations: 24
 warm and 336 measured invocations, with 84 AA and 84 AB pairs and no
-exclusions. The workload ran on CPU 2 for serial rows and CPUs 2 and 3 for
-threaded rows; the CPU 6 observer sampled every 250 ms. Across the campaign it
+exclusions. The workload ran on the selected CPU for serial rows and a matched core set for
+threaded rows; observer on a separate CPU sampled every 250 ms. Across the campaign it
 recorded 586 host samples, a maximum sample gap of 0.259 s, maximum per-workcore
 quiet-gate busy fraction of 2.93%, zero observed builders, and zero workload CPU-steal
-ticks. The host was an Intel Core Ultra 9 285HX; Cargo/rustc were 1.95.0 and
+ticks. The host was an x86-64 system; Cargo/rustc were 1.95.0 and
 perf was 7.2.2.
 
 Each phase uses two warm invocations followed by seven interleaved AA and

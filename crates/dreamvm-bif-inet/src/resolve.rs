@@ -1081,11 +1081,11 @@ mod tests {
         let write = |body: &str| std::fs::write(dir.join("resolv.conf"), body).unwrap();
         let read = || resolv_conf_domain(&dir.join("resolv.conf"));
 
-        write("search lincracy.internal\nnameserver 10.74.0.1\n");
+        write("search example.test\nnameserver 192.0.2.1\n");
         assert_eq!(read(), None, "a search list is not a domain");
 
-        write("domain lincracy.internal\nnameserver 10.74.0.1\n");
-        assert_eq!(read(), Some("lincracy.internal".to_owned()));
+        write("domain example.test\nnameserver 192.0.2.1\n");
+        assert_eq!(read(), Some("example.test".to_owned()));
 
         // `inet_parse:resolv/2`'s clause is `["domain", Domain]` -- exactly two
         // tokens. Anything else falls to the `_ -> skip` catch-all.
@@ -1134,8 +1134,8 @@ mod tests {
         // A search-only file leaves the short hostname with no domain: the
         // state OTP refuses a long node name in.
         std::fs::write(dir.join("resolv.conf"), "search resolv.example\n").unwrap();
-        let id = resolver_identity_from(&dir, || Some("mizu".to_owned()), no_canonical);
-        assert_eq!(id.hostname, "mizu");
+        let id = resolver_identity_from(&dir, || Some("test-host".to_owned()), no_canonical);
+        assert_eq!(id.hostname, "test-host");
         assert_eq!(id.domain, "", "search does not qualify a long node name");
 
         // 3. The canonical-name recovery fires only with the domain still
@@ -1144,20 +1144,20 @@ mod tests {
         // short and the FQDN lives only in the hosts file.
         let id = resolver_identity_from(
             &dir,
-            || Some("mizu".to_owned()),
+            || Some("test-host".to_owned()),
             |host| {
-                assert_eq!(host, "mizu", "the recovery resolves gethostname()");
-                Some("mizu.canonical.test".to_owned())
+                assert_eq!(host, "test-host", "the recovery resolves gethostname()");
+                Some("test-host.canonical.test".to_owned())
             },
         );
-        assert_eq!(id.hostname, "mizu");
+        assert_eq!(id.hostname, "test-host");
         assert_eq!(id.domain, "canonical.test");
 
         // ... and not once `resolv.conf` has answered.
         std::fs::write(dir.join("resolv.conf"), "domain resolv.example\n").unwrap();
         let id = resolver_identity_from(
             &dir,
-            || Some("mizu".to_owned()),
+            || Some("test-host".to_owned()),
             |_| panic!("the recovery must not run with a domain already set"),
         );
         assert_eq!(id.domain, "resolv.example");
@@ -1167,10 +1167,10 @@ mod tests {
         std::fs::remove_file(dir.join("resolv.conf")).unwrap();
         let id = resolver_identity_from(
             &dir,
-            || Some("mizu".to_owned()),
-            |_| Some("Mizu".to_owned()),
+            || Some("test-host".to_owned()),
+            |_| Some("Test-host".to_owned()),
         );
-        assert_eq!(id.hostname, "Mizu");
+        assert_eq!(id.hostname, "Test-host");
         assert_eq!(id.domain, "");
 
         // An unreadable kernel hostname takes `set_hostname({ok,[]})`'s

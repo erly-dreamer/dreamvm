@@ -16,7 +16,7 @@
   deferral, not the genuine redundant-freeze finding or every narrower
   ownership design. The candidate remains unselected; its complete source is
   described in experiment history.
-- **Evidence:** 2026-10-15, Linux x86-64, Intel Core Ultra 9 285HX, System
+- **Evidence:** 2026-10-15, Linux x86-64, x86-64 system, System
   allocator. Matched ordinary release BIF, resource and scheduler libraries
   used opt3/debug0/test=false without observers. The sole candidate feature
   difference was direct `prim-buffer-owned-chunks` on BIF and resources; the
@@ -28,7 +28,7 @@
   one-VM/four-home shared-buffer controls must not be conflated.
 
 Sixteen fixed-work rows each ran a warm pair, seven A/A pairs and seven
-interleaved A/B pairs, pinned to CPU2 or CPUs2/3/4/5 after a serialized quiet
+interleaved A/B pairs, pinned to the selected CPU or the selected core set after a serialized quiet
 host gate. All480 records validated; all1440 active instructions/cycles/task-
 clock PMU observations ran100%, excluding960 inactive hybrid rows. Instructions
 and cycles include the Python wait4 wrapper plus child and workers; CPU is the
@@ -137,8 +137,8 @@ original sixteen numerical rows retain their original source scope.
   the selected implementation retains original cleanup through sixteen tokens.
   This does not reject cohort filtering for larger inputs or establish a
   universal crossover at sixteen.
-- **Evidence:** 2026-10-15, Intel Core Ultra 9 285HX/Linux, default-feature
-  owning-crate release executables, System allocator, CPU 2 or CPUs 2–5.
+- **Evidence:** 2026-10-15, x86-64 system/Linux, default-feature
+  owning-crate release executables, System allocator, the selected CPU or the selected core set.
   Every one of 38 rows has seven alternating pinned A/A pairs followed by
   seven alternating A/B pairs against the original per-token cleanup, with
   builds and timing serialized. The maintained actual NativeResourceArc
@@ -189,7 +189,7 @@ original sixteen numerical rows retain their original source scope.
   The earlier provisional rejection of both hints relied on busy polling;
   that control changes retry frequency with a faster empty probe and cannot
   isolate producer publication cost. It did not establish scheduler regression.
-- **Evidence:** Default-feature release, Intel hybrid Linux, 2026-10-15,
+- **Evidence:** Default-feature release, hybrid x86-64 Linux, 2026-10-15,
   seven pinned interleaved A/A then seven A/B pairs, no concurrent Rust builds.
   Actual reserve_reader capacity waits and enabled Notify owners perform
   one million total capture/drain operations on one/four independent journals.
@@ -229,11 +229,11 @@ original sixteen numerical rows retain their original source scope.
   the original queue/drain API. Retain the independently reproduced count-race
   fix. The quadratic source finding is genuine; this is a measured candidate
   rejection, not a false-positive claim or backlog deferral.
-- **Evidence:** 2026-10-15, Intel Core Ultra 9 285HX/Linux. Default-feature owning
+- **Evidence:** 2026-10-15, x86-64 system/Linux. Default-feature owning
   crate release peers compare against the original queue with its pending-count
   race corrected. All 166 rows have seven pinned alternating A/A pairs, then
   seven pinned alternating A/B pairs, no concurrent Rust compilation. One/four
-  independent owners use CPU 2 or 2..5; producer/consumer controls use 2/3 or0..7
+  independent owners use one or four distinct work cores; producer/consumer controls use two or eight distinct work cores
   on one cpu_core PMU. Instructions/cycles are user counters; child CPU is
   wait4 user+system, excluding the common Python wrapper which is included in
   hardware/raw perf counters. Ordinary/prepared/refusal/full-drain controls
@@ -301,7 +301,7 @@ original sixteen numerical rows retain their original source scope.
   This is a partial fix plus measured rejection, not a false-positive claim or
   backlog entry. No selector, representation variant or extra mutable field
   survives.
-- **Evidence:** 2026-10-15, Intel hybrid Linux, default-feature owning-crate
+- **Evidence:** 2026-10-15, hybrid x86-64 Linux, default-feature owning-crate
   release peers against the current original partition. Each of 166 rows has
   seven pinned alternating A/A then seven A/B pairs, no concurrent Rust builds.
   Real 184-byte PID and 176-byte registered carriers use public drains/refill;
@@ -377,8 +377,7 @@ original sixteen numerical rows retain their original source scope.
   with the System allocator prepared actual populated socket-select and classic
   accept recipes, retained their source resources, and dropped the real plans.
   Against the current allocating implementation, every row used A/A then seven
-  alternating A/B pairs, 250,000 total operations, CPU 2 for one owner or CPUs
-  2–5 for four independent owners on the same x86-64 core PMU. The medians below
+  alternating A/B pairs, 250,000 total operations, the selected CPU for one owner or the selected core set for four independent owners on the same x86-64 core PMU. The medians below
   are percentage deltas; CPU is actual wait4 user plus system time. No builds
   overlapped timing. Shared Arc clone/drop traffic plausibly explains the
   threaded cost; no coherence counter was isolated.
@@ -415,9 +414,9 @@ original sixteen numerical rows retain their original source scope.
   and generic iterator helper. Selected code instead uses standard SmallVec
   for binary only, retaining original charlist vectors. The allocation finding
   is genuine; this is a measured candidate rejection without backlog deferral.
-- **Evidence:** 2026-10-15, Intel Core Ultra 9 285HX/Linux. Ordinary
+- **Evidence:** 2026-10-15, x86-64 system/Linux. Ordinary
   default-release owning-crate test binaries, System allocator. Every row
-  has seven alternating pinned A/A then seven A/B pairs, CPU 2 or 2–5 on one
+  has seven alternating pinned A/A then seven A/B pairs, one or four distinct work cores on one
   core PMU, no concurrent Rust builds. Each combined candidate has twenty rows:
   binary/charlist, zero/one/two/three short fields or a three fields with a 1,300-byte
   value, one/four independent owners. Each row performs 500,000 preparations.
@@ -471,11 +470,11 @@ original sixteen numerical rows retain their original source scope.
   field-storage decision; stop after its independent binary cut is qualified.
 - **Verdict:** slower on charlist controls. Retain the original charlist Vec;
   the independent binary-only SmallVec is selected after separate qualification.
-- **Evidence:** 2026-10-15, Intel Core Ultra 9 285HX/Linux, ordinary
+- **Evidence:** 2026-10-15, x86-64 system/Linux, ordinary
   default-release owning tests with the System allocator. Eight rows cover
   normal GET and known-header inputs in binary/charlist modes, one/four
   independent owners. Every row has seven pinned alternating A/A then seven
-  A/B pairs, 500,000 total operations, CPUs 2 or 2–5 on one core PMU; no Rust
+  A/B pairs, 500,000 total operations, one or four distinct work cores on one core PMU; no Rust
   builds overlap timing. Real partial roots, exact source bytes and final
   resource custody are checked. The vector baseline includes expanded ordinary
   request fixtures and the same already-locked SmallVec feature graph.

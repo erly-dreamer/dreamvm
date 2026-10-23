@@ -13,7 +13,7 @@ builds only the remaining prefix, preserving exact source bytes across slices.
 Every row uses ordinary default-release owning-crate test executables with the
 System allocator, not the CLI allocation provider. Each runs seven alternating
 pinned A/A pairs followed by seven alternating pinned A/B pairs. One owner uses
-CPU 2; four independent owners use CPUs 2–5 on the same cpu_core PMU. No Rust
+the selected CPU; four independent owners use the selected core set on the same cpu_core PMU. No Rust
 build overlaps decision-bearing timing. CPU is wait4 child user plus system
 time; instructions/cycles exclude kernel work and include the common launcher. Perf task-clock was also recorded. The campaign covers 98 rows and 80 separate
 interpreted heaptrack traces.

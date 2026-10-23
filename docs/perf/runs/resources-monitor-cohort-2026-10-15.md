@@ -47,7 +47,7 @@ scheduler control creates eighteen actual monitors, demonitors one, terminates
 the genuine sibling resident and drains seventeen callbacks on the primary. It exercises the selected batch branch through the runtime live-set producer.
 
 Every row has seven pinned alternating A/A pairs followed by seven alternating
-A/B pairs on CPU 2 or CPUs 2–5 of the same cpu_core PMU. Peers use ordinary
+A/B pairs on the selected CPU or the selected core set of the same cpu_core PMU. Peers use ordinary
 owning-crate default-release builds, matching dependencies, System allocation
 and the same toolchain. No builds or other timing campaigns run concurrently. CPU is wait4 child user+system time; instructions/cycles are userspace counters
 including the common launcher. Erly state and Cargo.lock agree before

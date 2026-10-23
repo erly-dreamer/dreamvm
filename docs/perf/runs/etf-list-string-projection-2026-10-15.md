@@ -26,7 +26,7 @@ controls. Strict owning lint and fresh source review pass.
 ## Matched complete consumer
 
 The integrator pauses all agents' CPU work, verifies no remaining build or
-workload processes, and pins commands to CPU 2. The governor reads powersave
+workload processes, and pins commands to the selected CPU. The governor reads powersave
 before and after the comparison. Warm both products, run seven A/A pairs,
 then seven interleaved A/B pairs. All commands return the original complete
 result `{85316,2588744882,true}`.

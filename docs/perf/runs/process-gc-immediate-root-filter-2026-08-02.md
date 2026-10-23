@@ -59,7 +59,7 @@ accounting retains its prior conservative contract.
 ## Feature-off instruction method
 
 The pre-change and candidate commits were built as separate ordinary release
-executables without `test-observability`. Each process was pinned to CPU 0 and
+executables without `test-observability`. Each process was pinned to the selected CPU and
 ran under `perf stat -e instructions:u`. Four interleaved AB/BA rounds ran both
 `N = 0` and `N = 100000`; each scaled count subtracts the same executable and
 round's zero-work count. Every perf record reported 100% running time.

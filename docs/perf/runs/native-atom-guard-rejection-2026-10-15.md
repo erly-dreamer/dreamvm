@@ -10,7 +10,7 @@ performance reason to keep it, and scoped default activation remains rejected.
 Every product runs the unchanged `ping_pong_bench:run(300000)` CLI command and
 returns `300000`. All requested counters are fully scheduled. Workers
 acknowledge CPU holds, the integrator verifies no compiler or test workload
-remains, and commands run serially on CPU 2. The governor remains `powersave`. Workers resume after the screen.
+remains, and commands run serially on the selected CPU. The governor remains `powersave`. Workers resume after the screen.
 
 | Product | perf task-clock:u, seconds | User instructions, billions | User cycles, billions |
 | --- | ---: | ---: | ---: |

@@ -14,7 +14,7 @@ physical wire count, bounded work charges and deferred MagicRef effects retain
 their existing contracts. Shared retained binary backing follows its existing path.
 
 Both source sets use default-feature release ETF test executables, the same private
-fixed-work drivers and CPU 2. Seven alternating A/A pairs precede seven alternating
+fixed-work drivers and the selected CPU. Seven alternating A/A pairs precede seven alternating
 A/B pairs per row; all hardware counters must run >=99.5% of their interval. `instructions:u`, `cycles:u`, and `task-clock:u` medians follow. Setup and independent
 generic-codec assertions precede each loop; complete results are black-boxed and
 retired. Resident workloads feed real bounded semantic events into

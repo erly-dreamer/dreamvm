@@ -1,18 +1,16 @@
 # Runtime replacement unsafe boundary inventory
 
-Status: Current audit index for the
-[runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md),
-with the C0 inventory closed. Its retired term and arena records describe the
-pre-cut boundary; the audited B5 `RegionSetOwner` is the production foundation,
-and C3 uses the production `RunLease`. Native product and static catalog rows
-remain separate replacement boundaries.
+Status: Audit index for the
+[runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md).
+Historical term and arena rows record retired boundaries; the selected
+`RegionSetOwner` now uses safe initialized storage. C3 uses the production
+`RunLease`. Native product and static catalog rows remain separate boundaries.
 
-ADR 0049 supersedes this inventory's RegionSet tournament disposition.
-Coallocated B5 is the sole selected 64-bit foundation representation in
-`execution_word/region_set/storage.rs`; there is no production feature, safe
-physical peer, selector, or shadow owner. The rejected source, feature, and
-tournament scaffolding are deleted. Ordinary algorithmic unsafe work remains
-fully governed by ADR 0009.
+The original coallocated B5 unsafe kernel and representation selectors are
+deleted. Current storage forbids unsafe code in
+`execution_word/region_set/storage.rs`. The [Term scope](../crates/dreamvm-term.md)
+owns its live representation contract. Retired layout evidence grants no
+permission for new unsafe code; swappable algorithms require ADR 0009 evidence.
 
 ADR 0050 fixes the native rows below. The code server owns generation
 lifecycle and each exact module/literal owner. One VM-local
@@ -222,7 +220,7 @@ Flags: `GATED`.
   term crate's direct default and mutually exclusive with
   `term-heap-kernel-migration`. Higher-level shipped feature sets then enabled
   the legacy arena. Both selectors and that arena are deleted; ordinary
-  production uses the sole coallocated B5 RegionSet.
+  production uses the safe initialized RegionSet core and typed cold records.
 - Owner and evidence at C0 audit: `dreamvm-term` owns the kernel under ADRs 0009
   and 0013. Existing tests and arena evidence apply to this bit-48-era region
   and TLS protocol only.
@@ -265,89 +263,26 @@ storage authority.
 
 ### Retired U05A: shadow tagged-pointer address resolver
 
-The default-off address tournament, its raw tagged-pointer resolver, relative
-and hybrid controls, feature, examples, benchmark, and focused tests are
-deleted. Coallocated B5 is the sole selected RegionSet representation, and its
-owner-scoped projection kernel is recorded by U05B. The
-[historical tournament report](../perf/experiments/term-address-tournament.md)
-and Git history retain the comparison and exact source. They grant no reusable
-unsafe exception. Any later swappable projection optimization requires fresh
-ADR 0009 evidence rather than reviving this shadow resolver.
+The default-off address tournament, raw tagged-pointer resolver, relative and
+hybrid controls, feature, examples, benchmark, and focused tests are deleted.
+Git history retains the tried designs. They grant no reusable unsafe exception.
+A later swappable projection optimization requires fresh ADR 0009 evidence.
 
-### U05B: selected RegionSet storage kernel
+### U05B: safe RegionSet storage
 
-Status: selected audited production foundation.
+Status: the original unsafe kernel is retired.
 
-- Current operation and invariant: the B5 kernel performs checked
-  coallocated layout, partial initialization, projection from allocation
-  provenance, stopped relocation, root and interior rewriting, rollback, and
-  exact retirement inside one private module. Its safe nonrecursive Fragment
-  planner and private transaction copy the closed immediate, tuple, cons,
-  float, bignum, VM-local Ref/Port/Pid, self-describing NativeRecord, and
-  validated Binary/BitBinary, Resource, and MagicRef cohort into a complete
-  replacement allocation.
-  Binary placement stays safe: inline values use direct words, while each
-  joined leased locus adds one direct window and one fresh cold support slot.
-  Each joined Resource locus adds only one fresh cold `0x87` descriptor and
-  qualified `INITIAL` slot, preserving the exact Arc and open or closed state
-  without invoking explicit close.
-  Each joined MagicRef locus adds only one fresh cold `0x84` descriptor and
-  qualified `INITIAL` slot, preserving the exact Ref and payload shell without
-  invoking save or recovery.
-  The private cold `0x84` MagicRef record safely owns one exact `Ref` and
-  complete `MagicPayload`. Internal references must match the B5 VM, while
-  External references preserve their retained incarnation provenance. Its
-  relocation and retirement paths never invoke the optional save or recovery
-  hooks.
-  NativeRecord
-  metadata and value planning remains safe and adds no raw authority.
-  The existing audited retirement boundary now uses an allocation-free plan to
-  contain each descriptor and header destructor and complete deallocation after
-  a panic. This does not expand the audited module or its authority, and the
-  central repair reduces its net unsafe-site inventory. Qualified descriptor
-  slots own typed family and immutable binary-owner leases under three
-  nonwrapping clocks. The private `0x87` resource record holds one exact
-  `ResourceRef` Arc identity. Contained prepublication and terminal guards
-  prevent a hostile final Drop from skipping typed rollback or deallocation,
-  and relocation never invokes explicit close. MagicRef relies on the safe
-  central `MagicPayload` firewall for a hostile final opaque-program
-  destructor. Its move-only input and terminal plan add no second
-  Magic-specific unwind or incident channel. The safe private owner covers
-  Ordinary, NativeResource,
-  frozen Writable, and Repacked storage without adding raw authority. No
-  raw pointer, address integer, layout handle, draft, projection, or access
-  authority escapes the module. The doc-hidden owner alone may move by value.
-- Production gate and default: B5 is the direct `dreamvm-term` authority and
-  ordinary runtime default. The migration and legacy arena selectors are
-  deleted; there is no representation selector or shadow physical owner.
-- Present owner and evidence: `dreamvm-term` owns the B5 module. Its sole
-  canonical-foundation `unsafe impl Send` certifies only `RegionSetOwner`.
-  Exhaustive compiler assertions close every admitted in-allocation record and
-  direct storage word under `Send`; raw handles, drafts, projections, and access
-  scopes remain thread-bound. Focused debug and release properties, fault
-  matrices, exact layout checks, strict-provenance Miri, cross-thread move,
-  relocation, collection, close, unwind, final term-domain lease ordering,
-  canonical Fragment sharing, and persistent-root cohort tests exercise the
-  selected representation directly.
-- Selected owner or capability: ADR 0049 makes this B5 organization the sole
-  64-bit production `RegionSetOwner`. The move-only owner is `Send + !Sync`;
-  moving it preserves the allocation address and transfers its sole retirement
-  authority. It admits no representation feature, selector, safe physical peer,
-  shadow owner, or independently movable raw handle.
-- Fresh evidence required: a new swappable unsafe algorithm needs its own
-  ADR 0009 proof. Future movement or attachment work must preserve exact roots,
-  owner qualification, external leases, density, and pinned-OTP behavior; it
-  cannot revive the deleted representation selector.
-- Deletion or recertification condition: the owning-term and migration-only
-  paths are deleted. Recertify a changed audited projection only against its
-  actual B5 owner and complete collector boundary.
-- Trust, multi-VM, and density risk: a structurally valid address is not live
-  provenance. Partial initialization, stale owner, scope, or slot clocks,
-  foreign domains, stopped relocation, allocation rounding, and simultaneous
-  old and candidate allocations remain first-class evidence rows.
-- Exact source evidence: ADR 0049,
-  `crates/dreamvm-term/src/execution_word/region_set/storage.rs`, and the B5,
-  Fragment, and PersistentRoot jobs in `.github/workflows/ci.yml`.
+The selected `RegionSetOwner` owns one stable allocator-aware boxed core,
+initialized young and old word/start buffers, and safe typed cold records.
+The storage module explicitly forbids unsafe code. Projection, collection,
+rollback, retirement, Fragment sharing and persistent roots are exercised
+through this selected authority, not a parallel raw implementation.
+
+[ADR 0049](../decisions/0049-coallocate-the-production-region-set.md) records the
+historical physical selection and its retirement. The
+[Term scope](../crates/dreamvm-term.md) owns current storage and consumer
+contracts. Neither the original canonical-foundation exception nor historical
+Miri/layout trials authorize reintroducing the deleted kernel.
 
 ## Collection, process residency, and execution handoff
 

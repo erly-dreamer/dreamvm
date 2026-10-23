@@ -141,9 +141,8 @@ It does not expose, retain, or reconstruct mutable resident state. A route,
 scheduler index, cached local key, producer handle, wake token, or liveness
 snapshot cannot substitute for arrival admission or resident authority.
 
-The safe physical encoding is candidate A from the
-[ArrivalIngress physical choice](../perf/runs/arrival-ingress-choice-2026-08-11.md).
-The route mutex gates lifecycle and lazy ingress installation. The lazy
+The selected safe physical encoding uses a route mutex that gates lifecycle
+and lazy ingress installation. The lazy
 ingress's one state mutex owns admission, the staged queue, accepted and
 observed frontiers, wake state, admitted NIF reservations, and begun owner
 batches. Its queued-count atomic is an optimistic hint only. A move-only
@@ -679,7 +678,3 @@ quiescence proof, global ordering tax, or thief-selected movement does.
 - [Runtime architecture ceiling removal](../plans/runtime-architecture-ceiling-removal.md)
 - [Process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md)
 - [Scheduler migration](../design/scheduler/scheduler-migration.md)
-- [PID-directory and resident-layout tournament](../perf/experiments/pid-directory-resident-layout-tournament.md)
-- [Owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md)
-- [Safe resident-store and run-lease physical choice](../perf/runs/resident-store-run-lease-choice-2026-08-11.md)
-- [ArrivalIngress physical choice](../perf/runs/arrival-ingress-choice-2026-08-11.md)

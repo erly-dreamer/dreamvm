@@ -10,7 +10,7 @@ flush before parking.
 ## Fixed work
 
 Default-feature release peers exercise the actual TraceLifecycleControl on
-CPU2 or fixed sibling CPUs2/3/4/5. Each row has seven alternating A/A then seven
+the selected CPU or fixed sibling the selected core set. Each row has seven alternating A/A then seven
 alternating A/B pairs. Counters are user instructions/cycles; CPU is actual
 child wait4 user+system, with scheduled perf task-clock also retained. No Rust
 compilation runs during timing. Initialization and complete retirement and the

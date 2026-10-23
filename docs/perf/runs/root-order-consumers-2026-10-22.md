@@ -103,8 +103,8 @@ CPU gain or loss is established. Nested instruction and CPU reductions support
 these simpler complete consumer cuts. RSS ranges overlap; only RSS is observed,
 with no allocation-count, allocator-byte or memory-saving claim.
 
-The AMD RYZEN AI MAX+ 395 host pins work to CPU 8, sibling 24, with a constant
-powersave governor, orchestration on CPU 0 and other workers held. Initial whole-host/CPU8/CPU24 busy fractions
+Work is pinned to a selected CPU with its SMT sibling monitored and a constant
+powersave governor, orchestration on a separate CPU and other workers held. Initial whole-host/work CPU/SMT sibling busy fractions
 are 3.931%/98.467%/0.115%; confirmation is 3.143%/67.992%/0.104%, including
 workload occupancy. Sampling cannot exclude
 every brief unrelated task.

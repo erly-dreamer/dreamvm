@@ -1,5 +1,9 @@
 # Production-default cold-start spot: 2026-07-22
 
+For affinity examples, set and export `WORK_CPU` to one allowed logical CPU
+and `WORK_CPUS` to the required set of distinct cores, chosen from verified
+local CPU topology. Keep work and orchestration cores separate.
+
 The ordinary selector-free production build uses the measured 202-entry
 Stored archive policy and leaves the BootImage detached. On this quiet-host
 spot, integrated embedded OTP boot-to-ready measured 113.49 ms and a fresh
@@ -15,8 +19,7 @@ all-Deflated subject, or measure the historical synthetic
 
 The subject was a clean ordinary release build at
 `aa887cdc445b16f66c8328dc438d6ad66637f2b1`, using the pinned OTP 29.0.1,
-rustc 1.94.0, and Cargo 1.94.0. The host was Linux 7.1.3 on an Intel Core Ultra
-9 285HX. The run was pinned to CPUs 0-7; all eight reported the `powersave`
+rustc 1.94.0, and Cargo 1.94.0. The host was Linux on x86-64. The run was pinned to the selected core set; all eight reported the `powersave`
 governor. No governor or cache state was changed.
 
 After building and checking a detached-image diagnostic, the campaign settled
@@ -26,7 +29,7 @@ wait. A watcher repeated that process scan every 250 ms during measurement: all
 134 scans were clear. The canonical invocation was:
 
 ```console
-taskset -c 0-7 env \
+taskset -c "$WORK_CPUS" env \
   -u DREAM_EMBED_OTP_ROOT \
   -u DREAM_EMBED_OTP_ARCHIVE \
   -u DREAM_EMBED_OTP_BOOT_IMAGE \

@@ -61,7 +61,7 @@ All commands include construction, descriptor birth, host I/O, barriers,
 validation and teardown. No result is an isolated scan/kernel cost, loaded OTP
 wrapper result, application throughput, scheduler scaling ratio or memory gain.
 The one background Tokio worker is created after primary pinning and inherits
-CPU2, sharing that CPU with the primary home and startup work; it is not a
+the selected CPU, sharing that CPU with the primary home and startup work; it is not a
 fifth isolated CPU. Each scheduler worker uses the standard 16 MiB BEAM
 interpreter stack and final-thread destruction is included. Controllers finish through the real `stop` receive and normal exit;
 the original Port observer, link cleanup and physical retirement must leave no
@@ -69,7 +69,7 @@ live descriptor or resident. `port_table_bytes` reports actual type size, not
 allocated socket memory. Record RSS and actual ELF sizes separately.
 
 Bounds are fixed before measurement: 4096 descriptors globally, 65536 work
-units, at most 256 positive accept iterations, distinct pinned CPUs 2 or 2–5,
+units, at most 256 positive accept iterations, distinct pinned one or four distinct work cores,
 60-second readiness/command/completion waits and positive-work deadlines.
 `RLIMIT_NOFILE` must have soft limit 8192, with the same retained hard limit for
 both peers. There is no 65536-descriptor claim. The digest is completed fixed

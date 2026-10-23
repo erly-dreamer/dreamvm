@@ -13,7 +13,7 @@ and exact-budget Pending transitions. Local/compressed paths remain unchanged.
 The private `selected_encode::perf::terminal_sink` driver feeds the real lower
 stream and then the consumer's bounded queue-copy algorithm (4096 bytes/32 chunks
 per slice), checking generic ETF output outside timing. This isolates the owning
-format/consumer copy boundary; it is not a scheduler/application benchmark. Both source sets use default-feature release unit-test executables. CPU 2,
+format/consumer copy boundary; it is not a scheduler/application benchmark. Both source sets use default-feature release unit-test executables. the selected CPU,
 seven alternating A/A pairs followed by seven alternating A/B pairs, hardware
 counter units and >=99.5% scheduling, host snapshots around every leg, and
 matching work digests are controlled by `scripts/perf-fixed-compare.py`. Concurrent workflow tests were active, so timing remains loaded-host evidence.

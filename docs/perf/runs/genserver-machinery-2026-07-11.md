@@ -10,7 +10,7 @@ Binary: `cargo build --release -p dreamvm-cli` (`unsafe-jit` + `unsafe-arena`
 defaults, `RUSTUP_TOOLCHAIN=1.94.0`). Profiles `perf record -F 3999 -e cycles:u`
 (`--call-graph fp`, N=900000, 27,858 samples). Counters `perf stat -e
 instructions:u`, interleaved base/candidate, min of 7 (instructions) / 9
-(cycles). Box load ~4-5 on 32 cores.
+(cycles). Box load ~4-5 on a multicore host.
 
 ## Result: HONEST NEGATIVE
 

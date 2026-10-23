@@ -42,8 +42,8 @@ Every reduced semantic smoke uses four aggregate queries, retaining the full
 original population. Four homes do 1024 full queries each against four targets
 in the **same VM**, with 4096 peers per target (16384 peers in aggregate).
 Caller home h queries target home (h+1) modulo four. Every final worker uses the
-production 16MiB interpreter stack and one explicitly pinned CPU from CPU2–5;
-one-home rows use CPU2. All siblings come from actual `SchedulerSet::build`,
+production 16MiB interpreter stack and one explicitly pinned CPU from the selected core set;
+one-home rows use the selected CPU. All siblings come from actual `SchedulerSet::build`,
 retain their original home, and keep running ordinary service after local
 completion until global release. No independent VM, observer-only constructor,
 replica ProcessTable, fabricated Task, forced rare state or forced status is

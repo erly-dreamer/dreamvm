@@ -44,11 +44,10 @@ work is absent. Documentation effect: maintainer measurement only.
 
 ## Method and confidence
 
-The host is an AMD Ryzen AI Max+ 395. Timed processes use CPU 8, with sibling
-24 verified and the powersave governor unchanged before and after the run. Orchestration uses CPU 0. Agents hold builds, tests and other CPU work during
+The host is an x86-64 system. Timed processes use the selected CPU, with the SMT sibling verified idle and the powersave governor unchanged before and after the run. Orchestration uses a separate CPU. Agents hold builds, tests and other CPU work during
 timing. Before each case, the driver rejects concurrent Cargo, compiler,
 nextest, DREAM and OTP workload processes. The primary run observes 694 one-second host samples: one-minute load spans 1.21 to 2.57 on the
-32-logical-CPU host, and sibling 24 uses about 0.07% CPU over the campaign.
+multicore host, and sibling uses about 0.07% CPU over the campaign.
 
 Each command has symmetric warmups, seven A/A pairs and seven alternating
 interleaved A/B pairs. Every sample must produce the complete expected stdout. Fresh stock OTP 29.0.5 checks produce that same stdout for every input. Each
@@ -101,7 +100,7 @@ The independent mutual-recursion confirmation uses 21 A/A and 21 A/B pairs. Hist
 (+7.37%), with A/A median difference
 +0.04%. Historical CPU ranges from 0.59271 to 0.61760 seconds and current
 from 0.63954 to 0.68739 seconds, with no overlap. Its 59 host samples record
-one-minute load from 0.59 to 1.02 and about 0.09% CPU on sibling 24. These
+one-minute load from 0.59 to 1.02 and about 0.09% CPU on sibling. These
 samples remain separate from the primary table; neither campaign is replaced
 or pooled.
 

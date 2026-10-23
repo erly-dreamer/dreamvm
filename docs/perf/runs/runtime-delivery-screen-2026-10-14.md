@@ -5,7 +5,7 @@ operation costs and recovery prioritization, not release acceptance.
 
 ## Measurement boundary
 
-All agents acknowledged a pause, and no compiler or test workload remained. Every command was serialized on physical CPU 2 of the Ryzen AI MAX+ 395 host,
+All agents acknowledged a pause, and no compiler or test workload remained. Every command was serialized on one selected physical core of the measurement host,
 with the powersave governor unchanged. The actual compiler is Rust 1.95.0.
 
 The recovered historical default and interpreter executables each contain a

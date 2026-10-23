@@ -64,6 +64,9 @@ schemas, and test fixtures remain appropriate when they serve the code.
 Keep concise, sanitized Markdown findings, replay commands, relevant settings,
 and small tables that explain the result and its limits. Review summaries for
 host paths, identifiers, and incidental environment details before committing.
+Describe portable requirements and measurement controls without naming machines
+or retaining personal paths, hardware inventories or local provisioning notes.
+Keep those details in external session scratch space while useful.
 Evidence supports a decision; it does not require permanent raw receipts or a
 transcript of each attempt. Remove obsolete notes and duplicated detail when
 they no longer explain a maintained claim. Git history retains prior prose.

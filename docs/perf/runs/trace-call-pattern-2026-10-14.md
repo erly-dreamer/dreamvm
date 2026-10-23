@@ -27,8 +27,8 @@ stay inside BEAM’s atom-width limit. Populated maps cover exact, every wildcar
 miss, tombstones, two surfaces and 1/8/64/256 sessions.
 
 Every comparison runs seven alternating A/A pairs then seven alternating A/B
-pairs, pinned to CPU 2. The shared-reader driver instead pins two workers to
-CPUs 2 and 3 under one registry RwLock, retaining and retiring routes after its
+pairs, pinned to the selected CPU. The shared-reader driver instead pins two workers to
+a matched core set under one registry RwLock, retaining and retiring routes after its
 read loan. It also checks module-tracer destinations with a retained portable
 atom state. Counter units, >=99.5% scheduling, matching digests, exact iterations,
 executable hashes and host evidence are retained by `perf-fixed-compare.py`. No Rust compilation ran during measurement; mostly idle background services
@@ -130,12 +130,17 @@ matrix and allocation peers; `control-baseline` and `control-candidate` freeze
 identical expanded controls on both kernels.
 
 Replay with `scripts/perf-fixed-compare.py --baseline <baseline> --candidate
-<candidate> --cpu 2 --output <packet>` and environment variables
+<candidate> --cpu <work-cpus> --output <packet>` and environment variables
 `DREAM_TRACE_CASE`, `DREAM_TRACE_SESSIONS`, `DREAM_TRACE_NAME_WIDTH` and
 `DREAM_TRACE_ITERS`, followed by `-- --ignored --exact
 registry::perf::call_routes_fixed_work --nocapture`. Shared-reader replay uses
-`--cpu 2,3` and `registry::perf::call_routes_threaded_fixed_work`; worker affinity
+`--cpu <work-cpus>` and `registry::perf::call_routes_threaded_fixed_work`; worker affinity
 setup is Linux-only.
 
 Documentation effect: internal lookup and maintainer performance contract. Public BEAM/Rust behavior and the learning path remain unchanged. Trace F1 is
 resolved.
+
+Historical threaded harnesses may pin worker threads internally. Before replay
+on a different machine, adapt those harness affinities to the selected distinct
+physical cores; comparator process affinity does not remap worker self-pinning.
+Keep both measured peers identical apart from the candidate change.

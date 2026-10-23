@@ -123,10 +123,7 @@ entry + the native cycle (the bulk).
 
 ## Perf discipline note
 
-The initial structural tail-cycle landing was followed by the focused
-tailchain passes in `docs/perf/runs/jit-tailcycle-lattice-cache-2026-07-07.md`,
-`docs/perf/runs/jit-tailcycle-fused-loop-2026-07-07.md`, and
-`docs/perf/runs/jit-tailcycle-cold-rebox-2026-07-08.md`. The burst sweep kept
+The historical tailchain follow-up kept the default burst size. The burst sweep kept
 the default `DREAM_JIT_RECURSION_BURST=4096`, and the latest fused two-member
 path keeps raw `(N, Acc)` on the hot member edge while reboxing only in the
 cold budget-spent block. That focused A/B moved

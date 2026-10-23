@@ -23,7 +23,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
 
 1. **The oracle is JIT-compiled, and this was never confirmed when the
    1.5x-per-workload bar was written.** OTP 29's default build on
-   amd64-Linux ships BeamAsm: `~/github/erlang/otp/erts/configure.ac`
+   amd64-Linux ships BeamAsm: `OTP/erts/configure.ac`
    sets `enable_jit=auto` and the arch switch resolves amd64-Linux (C++17
    present) to `enable_jit=yes` with no opt-in step. The pinned `mise`
    `erl` (OTP 29.0.1) confirms it at runtime: `emu_flavor=jit`,
@@ -133,6 +133,8 @@ re-evaluation); `docs/design/jit/threaded-dispatch-feasibility.md`;
 `docs/perf/status.md`;
 `docs/stewardship/performance.md`;
 `docs/crates/dreamvm-interp.md` "Gate-2 dispatch performance";
-`~/github/erlang/otp/erts/emulator/beam/beam_emu.c`;
-`~/github/erlang/otp/erts/emulator/internal_doc/BeamAsm.md`;
-`~/github/erlang/otp/erts/configure.ac`; live oracle `emu_flavor=jit`.
+`OTP/erts/emulator/beam/beam_emu.c`;
+`OTP/erts/emulator/internal_doc/BeamAsm.md`;
+`OTP/erts/configure.ac`; live oracle `emu_flavor=jit`.
+
+Source paths beginning with `OTP/` are relative to the upstream OTP tree.

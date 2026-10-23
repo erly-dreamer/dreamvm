@@ -13,7 +13,7 @@ TLS qualification and service callback imports are absent from these images.
 ## Method and source limits
 
 The integrator receives CPU-hold acknowledgements from every worker, checks for
-remaining compiler, test and VM processes, and pins each command to CPU 2. Governors remain `powersave` before and after the campaign. Workers resume after
+remaining compiler, test and VM processes, and pins each command to the selected CPU. Governors remain `powersave` before and after the campaign. Workers resume after
 the separate diagnostic capture; every measurement child has exited.
 
 Each original workload runs an A/A pair followed by A/B, B/A and A/B pairs. All eight legs per row return the exact answer previously confirmed against
@@ -72,7 +72,7 @@ write (4.66), rooted live-object lookup (4.35) and semantic-source value access
 (3.01). These are shared and inlined helper names. The fixture contains no maps,
 so map-update vocabulary in their names does not establish map work. Inspect
 the complete comparison and codec callers before attributing isolated costs or
-changing ownership. The full report and raw capture remain available.
+changing ownership.
 
 Original subsystem, application, compiler, startup, distribution, scaling and
 resource obligations remain open. No current row is declared historically

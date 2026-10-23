@@ -1,5 +1,9 @@
 # ETS ordered next/prev detach-hoist: measured null
 
+For affinity examples, set and export `WORK_CPU` to one allowed logical CPU
+and `WORK_CPUS` to the required set of distinct cores, chosen from verified
+local CPU topology. Keep work and orchestration cores separate.
+
 An audit proposed hoisting `OrderedKey::detach(key)` out of the per-shard
 `filter_map` closure in `dreamvm-ets`'s `next`/`prev` (the `ordered_set` arm of
 `crates/dreamvm-ets/src/table.rs`), claiming "up to 16x". Re-implemented and
@@ -20,7 +24,7 @@ measured in isolation; it is a null.
 
 ## Measurement
 
-`perf stat -e instructions:u`, `taskset -c 0-7`, quiet box, boot-floor
+`perf stat -e instructions:u`, `taskset -c "$WORK_CPUS"`, quiet box, boot-floor
 subtracted, 5 reps, median. Workload: `read_concurrency` ordered_set,
 4000 rows over 16 shards, repeated first-to-last `next()` walks via the real
 `EtsRegistry` (no mock).

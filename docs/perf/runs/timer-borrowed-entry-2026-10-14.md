@@ -31,7 +31,7 @@ lookup latency.
 
 The standard-map baseline, hashbrown map-only peer and borrowed-entry candidate
 are independently frozen before matched default-feature release builds. All
-comparisons use CPU 2, seven alternating A/A followed by seven alternating A/B
+comparisons use the selected CPU, seven alternating A/A followed by seven alternating A/B
 pairs, user instructions/cycles and task CPU. The frozen runner validates units,
 >=99.5% counter scheduling and work-count digests. Compilers, profilers and
 runtime tests ran outside these CPU measurement windows. No new unsafe, identity

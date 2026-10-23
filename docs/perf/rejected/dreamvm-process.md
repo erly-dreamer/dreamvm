@@ -21,8 +21,8 @@ live/expired-alias workload at signal-message prefixes 0, 1 and 1024. Across
 two blocks, each workload had 14 A/A pairs and 14 interleaved A/B pairs; each
 block contained seven pairs of each type, and the second block reversed row
 order. A is the ordinary full-scan implementation; B enables only the direct
-`dreamvm-process/signal-fold-floor` feature. The runs were pinned to CPU 2 on
-an Intel Core Ultra 9 285HX. CPU is wait4 CPU time for the benchmark child;
+`dreamvm-process/signal-fold-floor` feature. The runs were pinned to the selected CPU on
+an x86-64 system. CPU is wait4 CPU time for the benchmark child;
 userspace instruction and cycle counters include the wrapper and child, and
 RSS is peak resident memory recorded by the runner.
 
@@ -71,7 +71,7 @@ Their historical build commands were
 `cargo bench -p dreamvm-sched --bench signal_fold_terminals --features signal-fold-terminal-bench --no-run`
 and the same command with `,dreamvm-process/signal-fold-floor` added. The six
 fixed workloads ran through
-`scripts/perf-fixed-compare.py --cpu 2 --reps 7 --task-cpu wait4-total --peak-rss`.
+`scripts/perf-fixed-compare.py --cpu <work-cpus> --reps 7 --task-cpu wait4-total --peak-rss`.
 Each of two blocks collected seven A/A pairs and seven interleaved A/B pairs;
 the second block reversed row order. The dedicated benchmark and selector
 have since been removed, so these historical commands are not runnable from

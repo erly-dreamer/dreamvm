@@ -103,18 +103,6 @@ change already removes the dominant per-element allocation, so the
 fast-path specialisation would be attacking the comparison cost itself,
 which is a different attribution target.
 
-## Triage note (2026-07-02 pull)
-
-Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier; full
-record: `docs/perf/runs/zeek-triage-2026-07-02.md`). Anchor: `lists:member/2`
-is already a NAMED share of the qlc parse-transform profile
-(`docs/crates/dreamvm-interp.md`), and keyfind/keysearch/keymember materialize
-the whole list via `term_to_vec` before an early-exit scan. Sharpening:
-(1) recalibrate the `member/2` reduction-cost model (~len/16) against the
-post-fix cost so long-scan preemption stays fair; (2) keep equality fast paths
-conservative: only immediates provably identical to the general `Term` eq;
-(3) pin improper-list error TIMING with differential tests; (4) acceptance
-signal is the qlc microbench re-run, not just an isolated member bench.
 
 ## Original research state (historical)
 

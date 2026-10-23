@@ -98,7 +98,7 @@ _block_size,20276820},
 
 ****** KERNEL TEST GLOBAL SYSTEM MONITOR ******
 
-Large Heap (2273) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@mizu (<0.92.0>) at 2026-08-19 10:10:33.206:
+Large Heap (2273) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@example-host (<0.92.0>) at 2026-08-19 10:10:33.206:
    [{old_heap_block_size,20276820},
     {heap_block_size,0},
     {mbuf_size,0},
@@ -111,7 +111,7 @@ Large Heap (2273) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@mizu (<
 
 ****** KERNEL TEST GLOBAL SYSTEM MONITOR ******
 
-Large Heap (2274) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@mizu (<0.92.0>) at 2026-08-19 10:10:33.458:
+Large Heap (2274) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@example-host (<0.92.0>) at 2026-08-19 10:10:33.458:
    [{old_heap_block_size,20276820},
     {heap_block_size,0},
     {mbuf_size,0},
@@ -124,7 +124,7 @@ Large Heap (2274) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@mizu (<
 
 ****** KERNEL TEST GLOBAL SYSTEM MONITOR ******
 
-Large Heap (2275) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@mizu (<0.92.0>) at 2026-08-19 10:10:33.692:
+Large Heap (2275) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@example-host (<0.92.0>) at 2026-08-19 10:10:33.692:
    [{old_heap_block_size,20276820},
     {heap_block_size,0},
     {mbuf_size,0},
@@ -137,7 +137,7 @@ Large Heap (2275) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@mizu (<
 
 ****** KERNEL TEST GLOBAL SYSTEM MONITOR ******
 
-Large Heap (2276) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@mizu (<0.92.0>) at 2026-08-19 10:10:33.996:
+Large Heap (2276) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@example-host (<0.92.0>) at 2026-08-19 10:10:33.996:
    [{old_heap_block_size,20276820},
     {heap_block_size,0},
     {mbuf_size,0},
@@ -150,7 +150,7 @@ Large Heap (2276) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@mizu (<
 
 ****** KERNEL TEST GLOBAL SYSTEM MONITOR ******
 
-Large Heap (2277) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@mizu (<0.92.0>) at 2026-08-19 10:10:34.419:
+Large Heap (2277) from corpus_otp_lib_kernel_test_socket_SUITE_erl_dream@example-host (<0.92.0>) at 2026-08-19 10:10:34.419:
    [{old_heap_block_size,20276820},
     {heap_block_size,0},
     {mbuf_size,0},

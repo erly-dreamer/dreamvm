@@ -21,8 +21,8 @@ no partial samples are used, and its replacement has all seven pairs per phase.
 Scalar rows use actual `Channel<u64>`; real-carrier rows use the actual 184-byte
 `CrossSchedSignal::Unlink` with canonical PIDs and exact IDs. They measure owned
 transport operations, not unlink execution, scheduler dispatch or application
-throughput. One/four independent owners use CPU 2 or 2..5. Concurrent controls add
-one producer per owner, pinned2/3 or0..7 within one cpu_core PMU. Ordinary,
+throughput. One/four independent owners use one or four distinct work cores. Concurrent controls add
+one producer per owner, pinned to two or eight distinct work cores within one cpu_core PMU. Ordinary,
 single-entry prepared commits, refusal/restoration and complete drains retain
 identical publication counts and exact FIFO digests.
 

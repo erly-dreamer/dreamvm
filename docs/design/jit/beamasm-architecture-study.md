@@ -10,7 +10,7 @@ time of writing, not as a statement that the work has landed.
 
 Design study, 2026-07-10 (lane GD, task #71). Foundation for
 `gate2-capability-map.md` and `gate2-jit-program.md`. Every "BeamAsm does X"
-claim below is cited to `~/github/erlang/otp/` at `file:line`; the load-bearing
+claim below is cited relative to the OTP source tree at `file:line`; the load-bearing
 GC claim (section 2) was independently re-verified against the source. No
 fabrication from memory (stewardship rule).
 
@@ -104,7 +104,8 @@ values are held in the shared frame's slab; hot loop-carried values are pulled
 into **raw untagged SSA values** (Cranelift virtual registers) and re-boxed only
 at region exit; DREAM is *more* aggressive here than BeamAsm, which keeps
 values tagged and pays `test sil,1` tag-fiddling in every `i_minus`/`i_plus`
-(this is why DREAM's fib IPC is 4.2 vs OTP's 3.4, `recursion-rows.md`). Y
+in the historical generated shape. That observation alone establishes no
+current CPU or latency advantage. Y
 registers are top-relative frame slots (a callee's `Allocate`/`Deallocate` nest
 above the caller's in an inlined region).
 
@@ -243,18 +244,19 @@ context switch (`:3203-3211`); the suspend saves the continuation into `c_p->i`,
 HTOP/E, and `jmp c_p->i` (`x86/process_main.cpp:140-251,274-313`). The charge is
 coarse (~1 reduction per call-ish unit, yield at 4000), and OTP explicitly
 does NOT correct weights for the emulator-vs-asm flavor asymmetry
-(`reduction-model.md` S2).
+in the cited historical implementation.
 
-**DREAM's equivalent is MORE precise, not less.** DREAM charges reductions
-**per basic block on the taken path** (`charge_reductions`, #207), so JIT
-reductions == interpreter reductions exactly for every acyclic region, and a
-branchy body bills only its executed arm (`dreamvm-jit-cranelift.md`, "JIT
-reduction accounting", marked EXACT). The check itself is 2 instructions and predicts
-perfectly (`dec+jle`); the cost is entirely in what happens when it FIRES.
+**DREAM's reduction contract.** Current execution must match pinned OTP's
+observable reductions and fairness. Matching DREAM's own interpreter alone
+cannot establish that contract. Generated checks and cold-yield handling must
+preserve the same required count; exact behavior takes precedence over a
+historical instruction-budget model. The
+[JIT scope](../../crates/dreamvm-jit-cranelift.md) owns the current execution
+boundary and its differential coverage.
 
 **Where DREAM pays and BeamAsm does not.** BeamAsm's yield is O(1): the Erlang
 stack persists in process memory, so the context switch saves `c_p->i`, copies
-live x-regs out, done (`reduction-model.md`). DREAM's yield historically saved a
+live x-regs out. DREAM's yield historically saved a
 `NativeRecursionYieldState` that heap-cloned the live continuation-stack Vec and
 round-tripped the scheduler (HashMap task lookup, teardown/setup) at
 ~2500 cycles/yield. The fair native-resume seam
@@ -548,17 +550,18 @@ NOT find an unpulled cheap STRUCTURAL BeamAsm trick; the structural wins
 DENSITY levers, and both are already identified rather than newly discovered:
 1. **`sadd_overflow`/`ssub_overflow` Cranelift intrinsics** to replace DREAM's
    manual ~4-op xor-sign overflow check per lattice-active Add/Sub
-   (`recursion-rows.md` item 7). Cranelift 0.131 has x64 lowering for these;
+   (a historical code-generation proposal). Cranelift 0.131 has x64 lowering for these;
    hardware flags do it in ~1 extra op. Hits fib's cont-2 add, tailchain's
    per-iteration `Acc+1`, mutual's adds. Days-scale, self-contained, measured on
    the recursion counters. This is NOT how BeamAsm does it (BeamAsm SKIPS the
    check via the type chunk); it is the safe-Rust way to cheapen the check DREAM
    cannot always skip.
-2. **Type-chunk guard/overflow elision (#55, IN FLIGHT)** IS BeamAsm's actual
-   cheap trick, "skipped overflow test because the result is always small",
-   "simplified test for small operands" (`type-chunk-plumbing.md`). It is already
-   the in-progress lane; flag it here only to confirm DREAM is pulling the right
-   BeamAsm lever, not a new one.
+2. **Type-chunk guard/overflow elision** is a BeamAsm technique, but DREAM's
+   broader July experiment measured inside noise because erlc and the existing
+   lattice already removed the hot guards. The
+   [negative lesson](../../perf/rejected/dreamvm-jit-cranelift.md#broader-compiler-type-fact-guard-elision)
+   is not an active implementation program. A new consumer needs a current
+   guard-dense workload and complete measurement.
 
 Everything else BeamAsm does that DREAM lacks (universal coverage, cross-module
 dispatch, native funs/exceptions) is structural and owned by

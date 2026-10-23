@@ -21,7 +21,7 @@ recipe. Its workload walks a 1 MiB binary as 32-bit big-endian fields for 200
 iterations and also runs the fixture's `binary:matches/2` and
 `binary:split/3` checks.
 
-The host was Linux 7.1.3 on an AMD Ryzen AI MAX+ 395 with 32 logical CPUs. All
+The host was Linux on x86-64 with multiple logical CPUs. All
 CPUs reported the `powersave` governor. No other build, test, agent, or
 benchmark ran during the profiles and alternating measurements. The one-minute
 load average after the campaign was 1.68; the generated release build had

@@ -518,8 +518,8 @@ and go and records forty-one cases.
 What precedes it in the same output is the suite's `-master` children failing
 to attach:
 
-    error: cannot connect -master child illegal_nodenames@cidergum to
-    corpus_..._dream@cidergum: connection closed during handshake
+    error: cannot connect -master child illegal_nodenames@example-host to
+    corpus_..._dream@example-host: connection closed during handshake
     warning: inbound handshake failed: authentication failed at
     challenge_reply stage (bad cookie)
 
@@ -6436,7 +6436,7 @@ The path in that list is ABSOLUTE. DREAM resolves it as though it were
 relative, and reports
 
     error: configuration from file descriptor 3: resolver failed for include
-    path "../../home/dhedlund/.../application_SUITE_data/testconfigfd1.config":
+    path "../../example/root/application_SUITE_data/testconfigfd1.config":
     No such file or directory (os error 2)
 
 The leading separator is gone and two parent components have been prepended, so
@@ -9567,7 +9567,7 @@ ADDRESS.
 
 - **`start_distribution_false`** — ADDRESS. `-kernel start_distribution false` does not keep the node non-distributed. The
 case starts a node with that setting and requires `node()` to be `nonode@nohost`;
-DREAM answers `"no_distribution@cidergum\n"` (`kernel_config_SUITE.erl:122`),
+DREAM answers `"no_distribution@example-host\n"` (`kernel_config_SUITE.erl:122`),
 which is the `-sname` it was given, so distribution started anyway.
 
 ADDRESS. Not cosmetic: the setting exists so an embedded or single-node
@@ -9778,7 +9778,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -9799,7 +9799,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -9820,7 +9820,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -9841,7 +9841,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -9862,7 +9862,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -9883,7 +9883,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -9952,7 +9952,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -9973,7 +9973,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -9994,7 +9994,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -10015,7 +10015,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
@@ -10036,7 +10036,7 @@ group hooks never run at all (`init_per_group` / `end_per_group` are absent
 for that reason, not as a second finding).
 
 The `net` functions themselves work. Measured on this build:
-`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`net:gethostname()` -> `{ok,"example-host"}`, `net:getservbyname("ssh", tcp)` ->
 `{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
 `net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
 `net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a

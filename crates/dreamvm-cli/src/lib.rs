@@ -1358,13 +1358,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Internal native-cost measurement subject; standalone measurement is
-    /// refused, so any former options are accepted and ignored.
-    #[command(name = "__native-cost-subject", hide = true)]
-    NativeCostSubject {
-        #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
-        _ignored: Vec<String>,
-    },
     /// Load a .beam file (or resolve a module on the code path) and call an
     /// exported function.
     Run {
@@ -1941,10 +1934,6 @@ fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
 
     let cli = Cli::parse();
     match cli.command {
-        Command::NativeCostSubject { .. } => {
-            eprintln!("error: {}", native_costs::SUBJECT_REFUSAL);
-            ExitCode::from(EXIT_INTERNAL)
-        }
         Command::Run {
             beam_file,
             mfa,

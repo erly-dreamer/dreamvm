@@ -1,5 +1,9 @@
 # Cold-start: kernel boot-to-ready latency
 
+For affinity examples, set and export `WORK_CPU` to one allowed logical CPU
+and `WORK_CPUS` to the required set of distinct cores, chosen from verified
+local CPU topology. Keep work and orchestration cores separate.
+
 - **Lever**: reduce `kernel_boot_to_ready` (daemon, no app), currently straddling
   the <100ms bar.
 - **Branch**: `perf/cold-start`
@@ -95,7 +99,7 @@ starts plus counters, faults, RSS, archive/executable hashes, and admission
 provenance:
 
 ```console
-taskset -c 0-7 env \
+taskset -c "$WORK_CPUS" env \
   -u DREAM_EMBED_OTP_ROOT \
   -u DREAM_EMBED_OTP_ARCHIVE \
   -u DREAM_EMBED_OTP_BOOT_IMAGE \
@@ -333,9 +337,8 @@ changing OTP's load order.
 Do not run the A/B while the host is concurrently compiling or benchmarking.
 After following `../quiet-host-measurement.md`, use these exact commands from
 the workspace root, keeping reports in a working directory outside the
-repository. CPUs 0-7 are the homogeneous performance-core set on the current
-measurement host; verify the topology with `lscpu -e` and substitute one
-homogeneous set on a different host. Affinity does not make a busy host quiet.
+repository. Choose a homogeneous work-core set after inspecting local topology
+with `lscpu -e`. Affinity does not make a busy host quiet.
 These rows use a warm host page cache and do not claim first-access latency:
 
 ```console
@@ -353,7 +356,7 @@ run_cold_start_policy() {
     echo "cannot remove prior evidence for $policy" >&2
     return 1
   fi
-  taskset -c 0-7 env OTP_ZIP_POLICY="$policy" \
+  taskset -c "$WORK_CPUS" env OTP_ZIP_POLICY="$policy" \
     REPS=10 \
     FULL_EVIDENCE=1 \
     REQUIRE_CLEAN=1 \

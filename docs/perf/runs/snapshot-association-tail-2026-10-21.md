@@ -51,7 +51,7 @@ not measure allocation calls, allocated bytes or peak memory. All thirty-two
 smoke commands pass with identical stdout.
 
 The final campaign runs thirty-two fixed cases, each with seven A/A and seven
-interleaved A/B pairs, pinned to CPU 8 on the AMD RYZEN AI MAX+ 395. Sibling 24
+interleaved A/B pairs, pinned to the selected CPU on the x86-64 system. sibling
 and the host remain monitored, with the powersave governor. It reuses the
 initial campaign's frozen round counts without new calibration, and each final
 command records that operand origin explicitly. The initial baseline-only

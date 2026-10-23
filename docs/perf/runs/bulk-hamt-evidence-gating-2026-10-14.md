@@ -10,9 +10,9 @@ comparisons, fallible reservations, or checked topology bounds.
 The candidate adds sealed Fragment span traversal and bulk HAMT evidence
 gating. Span traversal currently has fixture-only callers.
 
-Both executables use ordinary release CLI defaults, built with Rust 1.95.0. The host is an AMD Ryzen AI Max+ 395 with the powersave governor. All workers
+Both executables use ordinary release CLI defaults, built with Rust 1.95.0. The host is an x86-64 system with the powersave governor. All workers
 pause builds and tests during measurement. The existing fixed-work comparison
-runner pins CPU 2 and runs interleaved A/A and A/B comparisons with warmups and
+runner pins the selected CPU and runs interleaved A/A and A/B comparisons with warmups and
 seven repetitions per phase.
 
 ```console

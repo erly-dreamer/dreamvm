@@ -24,7 +24,7 @@ and warm-call boundaries. Every event ran at 100%. Instruction relative
 standard deviation is at most 0.11% in the focused in-process rows. The N=20
 OTP cycle relative standard deviations are at most 0.47%.
 
-The host was Linux 7.1.3 on x86-64 with Rust and Cargo 1.94.0. The source tree
+The host was Linux on x86-64 with Rust and Cargo 1.94.0. The source tree
 was clean, and the generated subjects were built before retained measurement. The AOT executable is 92,777,264 bytes and the fallback executable is
 92,750,408 bytes, a 26,856-byte AOT increase. The hard loader-population gate
 matched every in-process scenario group.

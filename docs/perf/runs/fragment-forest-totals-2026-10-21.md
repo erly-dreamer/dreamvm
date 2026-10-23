@@ -48,11 +48,11 @@ produces the reported medians. Environment variables `DREAM_FOREST_ROLES`, `DREA
 15607463150113129652 (1,000), 9299781078226956658 (100) and
 2036096077224191357 (10), shared by both products and backing modes.
 
-The AMD RYZEN AI MAX+ 395 host pins measured work to CPU 8, with sibling 24. Root serializes measurement against builds and other timing; source work may
+The measurement host pins measured work to the selected CPU, with the SMT sibling monitored. Root serializes measurement against builds and other timing; source work may
 continue. Extended host observations retain powersave governors throughout. Observed load averages range from 0.46
-to 1.14. CPU 8 reported frequencies range from 1,985,172 to 4,992,182 kHz; sibling 24
+to 1.14. the selected CPU reported frequencies range from 1,985,172 to 4,992,182 kHz; sibling
 reports 2,000,000 kHz. Endpoint activity over that observation series is 4.027%
-whole host, 87.381% CPU 8 (including measured work), and 0% sibling 24. Frequency is observed, not locked. Per-command process/load snapshots remain
+whole host, 87.381% the selected CPU (including measured work), and 0% sibling. Frequency is observed, not locked. Per-command process/load snapshots remain
 in both campaigns; the extended observer is sampled, not continuous proof of
 host inactivity.
 

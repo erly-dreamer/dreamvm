@@ -20,7 +20,7 @@ normal release executable passed all twelve full-work order replays and matched
 all 379 normalized artifacts from the measured candidate. That executable is
 70,139,496 bytes; the feature-peer sizes above describe the measured builds. These later replays add semantic qualification, with no new comparative timing.
 
-Twelve fixed inputs ran on CPU 2 with one symmetric warm pair, seven A/A pairs
+Twelve fixed inputs ran on the selected CPU with one symmetric warm pair, seven A/A pairs
 and seven interleaved A/B pairs each: 360 successful records. CPU is wait4 child
 user plus system time, in milliseconds. User instructions and cycles include
 both the wait4 Python wrapper and workload; all 720 usable I/C counters and

@@ -13,7 +13,7 @@
   positive I/O regresses, including I/O by the socket's own controller. The
   avoidable complete exit scans remain genuine work; rejecting this candidate
   does not dismiss that finding or defer it to a backlog.
-- **Evidence:** Measured 2026-10-15 on Linux x86-64, Intel Core Ultra 9 285HX.
+- **Evidence:** Measured 2026-10-15 on Linux x86-64, x86-64 system.
   Two normal release peers used identical toolchain, source, erly dependency,
   fixture assets, build/config/environment and profiles within each campaign.
   The sole decision difference was the direct default-off owning inet feature
@@ -28,8 +28,8 @@
   timed in that second campaign. The original twelve numerical results retain
   their original source scope; they were not replayed at the later source.
 
-Every command was pinned to CPUs 2–5; one-owner work runs on CPU 2 and four-owner
-work runs on CPUs 2/3/4/5. Root admitted timing only after all workers stopped
+Every command was pinned to the selected core set; one-owner work runs on the selected CPU and four-owner
+work runs on the selected core set. Root admitted timing only after all workers stopped
 builds/tests/OTP/workloads and the host precheck passed. Every command inherited
 FD soft/hard limits 8192/524288. Instructions and cycles are user PMU totals for
 the Python wait4 wrapper plus workload and its worker threads; CPU milliseconds

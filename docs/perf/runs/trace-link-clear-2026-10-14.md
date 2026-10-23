@@ -36,8 +36,8 @@ loops. These qualify the owning metadata and lock boundary, not application
 throughput or link signal dispatch.
 
 Both peers use default-feature release builds and the same driver. Every case
-runs seven alternating A/A pairs then seven alternating A/B pairs on CPU 2,
-or CPUs 2 and 3 for the two-worker comparison. The frozen runner checks counter
+runs seven alternating A/A pairs then seven alternating A/B pairs on the selected CPU,
+or a matched core set for the two-worker comparison. The frozen runner checks counter
 units, >=99.5% scheduling and equal work digests. Exact iterations, hashes,
 source tags, environments and CPU snapshots bracket all samples. No Rust
 compilation ran during measurement; ordinary background services remain visible.
@@ -113,13 +113,18 @@ the owning measurement and refusal contracts.
 `perf/trace-link-clear/baseline` and `final-candidate` freeze both sources.
 
 Replay using `scripts/perf-fixed-compare.py --baseline <baseline> --candidate
-<candidate> --cpu 2 --output <packet>` and environment `DREAM_TRACE_CASE`
+<candidate> --cpu <work-cpus> --output <packet>` and environment `DREAM_TRACE_CASE`
 (`oneshot`, `persistent`, `sparse`), `DREAM_TRACE_SESSIONS` and `DREAM_TRACE_ITERS`,
 followed by `-- --ignored --exact registry::perf::link_source_fixed_work
---nocapture`. Contended replay uses `--cpu 2,3` and
+--nocapture`. Contended replay uses `--cpu <work-cpus>` and
 `registry::perf::link_source_threaded_fixed_work`; worker affinity is Linux-only.
 
 Documentation effect: the selected preparation API returns unit, and its
 rustdoc and both owning scopes explain using commit’s actual flags. Public
 BEAM tracing behavior and the learning path remain unchanged. Trace F3 is
 resolved.
+
+Historical threaded harnesses may pin worker threads internally. Before replay
+on a different machine, adapt those harness affinities to the selected distinct
+physical cores; comparator process affinity does not remap worker self-pinning.
+Keep both measured peers identical apart from the candidate change.

@@ -1341,9 +1341,8 @@ async fn run_node(
         // non-empty and never falls back to the bare hostname, so a box whose
         // `/etc/resolv.conf` carries `search` but no `domain` gets no long node
         // name at all: `erl -name n` exits 1 having run no user code. DREAM
-        // qualified from the kernel hostname alone and booted `n@mizu`, which
-        // is not even a qualified name -- a short host part under the long
-        // domain.
+        // qualified from the kernel hostname alone, allowing a short host part
+        // such as `n@test-host` under the long domain.
         let host = match host_part_for_bare_name(config.node_name_mode) {
             Ok(host) => host,
             Err(refusal) => {

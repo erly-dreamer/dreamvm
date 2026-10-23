@@ -16,7 +16,7 @@ wake per operation. Introspection constructs a populated trace-info snapshot
 with flags, a canonical session atom and a Vec entry, validating every field. That common payload setup dilutes the ownership cost. These are complete cell
 lifecycles, not isolated atomic-operation timings or whole BIF queries.
 
-Local controls use one/four independent owners pinned to CPU 2 or CPUs 2–5. Paired controls use one/four persistent caller/worker pairs on CPUs 2–3 or 0–7:
+Local controls use one/four independent owners pinned to the selected CPU or the selected core set. Paired controls use one/four persistent caller/worker pairs on the selected core set or 0–7:
 a bounded channel sends each ACK to its worker, which converts, selects and
 settles it. A registered waker unparks the caller; bounded parks await its result. Workers are joined before verifying wake totals, covering ready-before-wake
 races. These are cross-thread custody/wakeup stress controls, not ProcessTable

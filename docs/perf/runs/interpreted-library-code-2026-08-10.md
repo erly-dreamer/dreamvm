@@ -1,5 +1,9 @@
 # Interpreted library code against pinned OTP 29.0.5
 
+For affinity examples, set and export `WORK_CPU` to one allowed logical CPU
+and `WORK_CPUS` to the required set of distinct cores, chosen from verified
+local CPU topology. Keep work and orchestration cores separate.
+
 ## Outcome
 
 Library-code interpretation, not external-call dispatch, is what separates DREAM
@@ -98,7 +102,7 @@ The rows are a hand-built fixture rather than a committed one: a module whose
 exported entry runs a fixed-size loop of one library operation and reports
 `ns_per_op` and reductions per op from inside the VM. Each row is run at two
 sizes on each VM under
-`perf stat -r 3 -e instructions:u`, pinned with `taskset -c 0-7`, and the
+`perf stat -r 3 -e instructions:u`, pinned with `taskset -c "$WORK_CPUS"`, and the
 per-operation cost is the slope between the two sizes. The OTP side runs
 `+S 1:1 +sbwt none`; invoke `erl` by its absolute path, because running it under
 `mise exec` loses most of the workload's counters.

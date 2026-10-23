@@ -11,7 +11,7 @@ and evidence remain in Git history.
 - **Verdict:** slower on smaller historical cohorts.
 - **Evidence:** 2026-10-14, current map enumeration versus private cfg(test)
   size-selected heap scan. Same default-feature release owning TimerWheel
-  driver, CPU2, seven alternating A/A then seven A/B pairs per row. Fixed
+  driver, the selected CPU, seven alternating A/A then seven A/B pairs per row. Fixed
   canceled-cohort replay plus compaction, complete final survivor checks;
   counters include construction/initial expiry and do not establish application
   throughput or full arm/cancel cost. Peak64 live1 instructions/cycles/CPU
@@ -36,10 +36,6 @@ and evidence remain in Git history.
   is a distinct untested candidate; qualify original-ref/FIFO semantics,
   optional map/heap reserve refusal and real churn plus dense controls.
 
-[Dated comparison](../runs/timer-compaction-scan-2026-10-14.md) summarizes the
-matched rows. Timer F3 remains genuine and open, not backlogged or dismissed.
-
-
 ## Sparse-map rebuild through an unguarded cancellation helper
 
 - **Idea:** Admit and move historically sparse timer maps into fresh storage
@@ -48,7 +44,7 @@ matched rows. Timer F3 remains genuine and open, not backlogged or dismissed.
   itself is accepted. Do not reintroduce the unconditional helper call.
 - **Evidence:** 2026-10-14, current map enumeration versus the private safe
   default-feature release candidate. Twenty-one rows each have seven
-  alternating A/A then seven A/B pairs on CPU2, complete actual arm/read/cancel
+  alternating A/A then seven A/B pairs on the selected CPU, complete actual arm/read/cancel
   churn with setup/expiry included. Dense64/4096/65536 CPU
   +1.222%/+2.035%/+2.614%, cycles +0.107%/+0.259%/+1.838%, instructions
   +0.296%/+0.037%/+0.026%. A/A CPU -0.215%/+1.749%/+0.038%, with overlapping
@@ -82,7 +78,7 @@ the independently frozen comparisons and allocation diagnostics.
 - **Evidence:** 2026-10-14, default-feature release owning VmClock driver,
   fixed one/four sibling readers, seven alternating A/A then seven A/B pairs.
   The extended four-reader wait4 comparison uses1000000 iterations per worker,
-  pinned independently to CPUs2/3/4/5. Multi-mode deadline CPU +23.922%
+  pinned independently to the selected core set. Multi-mode deadline CPU +23.922%
   (A/A +0.380%); single-mode observation CPU +19.846% (A/A +0.212%).
   Other shared rows disagree between repetitions/providers; no universal
   slowdown is inferred. User-cycle profiles attribute69.45% of baseline and

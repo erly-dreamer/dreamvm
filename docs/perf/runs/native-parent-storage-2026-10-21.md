@@ -31,12 +31,10 @@ depth 16, exact output `80000`. Wrappers verify every output and digest. Each ca
 pairs through `scripts/perf-fixed-compare.py`. Hardware counters include the
 observation wrapper; wait4 child CPU and peak RSS include setup and teardown.
 
-Timing is serialized on CPU 8 of an AMD RYZEN AI MAX+ 395, with SMT sibling
-24 and the powersave governor. Root-owned SDK compilation is suspended at a
+Timing is serialized on the selected CPU of an x86-64 system, with the SMT sibling monitored and the powersave governor. Root-owned SDK compilation is suspended at a
 compiler-only boundary throughout measurement; its processes remain stopped,
 not running. No tests, builds, formatters or fixture compilation run during
-timing. Agents continue source work, and compilation resumes afterward. One-second host observations show 3.720% aggregate activity, 86.130% on CPU 8
-and 0.000% on sibling 24 during the target campaign.
+timing. Agents continue source work, and compilation resumes afterward. One-second host observations show 3.720% aggregate activity, 86.130% on selected CPU and 0.000% on sibling during the target campaign.
 
 ## Results
 

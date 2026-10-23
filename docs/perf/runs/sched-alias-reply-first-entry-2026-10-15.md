@@ -9,7 +9,7 @@ Both normal release peers use the same revised committed source and 36 workload
 shapes. Seven pinned A/A pairs precede seven interleaved A/B pairs per row,
 with two warm observations. CPU is wait4 child user+system time; userspace
 counters include the common launcher. Each worker constructs, claims and
-destroys an independent kernel on CPU2 or CPUs2–5. Whole-command setup,
+destroys an independent kernel on the selected CPU or the selected core set. Whole-command setup,
 assertions and teardown are included. Constructed local registries exercise
 the actual preparation consumer, not full alias publication, monitor lifecycle,
 shared-VM throughput or application speed. All smoke digests agree; 522 selected

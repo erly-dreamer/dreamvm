@@ -38,8 +38,8 @@ one round and increase short controls geometrically until both products use
 at least 150 ms child CPU. The resulting per-case rounds are frozen before
 timing. Every timed process checks its complete output and digest.
 
-The workload is pinned to CPU 8, with controller CPU 0 and sibling CPU 24
-monitored. Both siblings keep the powersave governor. Builds, other tests and
+The workload is pinned to a selected CPU, with its SMT sibling monitored
+and the controller on a separate CPU. Both siblings keep the powersave governor. Builds, other tests and
 agent CPU work are stopped. Initial
 campaigns use seven A/A and seven interleaved A/B repetitions. All four controls
 then receive independent 21-repetition A/A and A/B confirmations on the same

@@ -21,7 +21,7 @@ moves to the hint.
 Default-feature release owning-crate peers run seven pinned alternating A/A
 pairs followed by seven alternating A/B pairs per row. One/four independent
 journals each have one drain; threaded traffic adds one real producer per
-journal. Single-owner cores are 2 or 2..5; producer/owner pairs use 2/3 or 0..7
+journal. Single-owner use one or four matched work cores; producer/owner pairs use two or eight distinct cores
 on the same cpu_core PMU. No Rust builds overlap timing. Instructions and cycles
 are user hardware counters, while CPU is actual child wait4 user+system time. Raw perf task-clock and hardware counts include the common wrapper; child CPU
 excludes wrapper CPU. These are journal costs,

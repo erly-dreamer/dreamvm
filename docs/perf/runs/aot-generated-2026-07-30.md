@@ -33,8 +33,8 @@ readiness, and counter process had OTP root, archive, BootImage, and ZIP-policy
 overrides removed. OTP retained the maintainer environment and ran with
 `+S 1:1 +sbwt none`.
 
-The host was Linux 7.1.3 on an AMD Ryzen AI MAX+ 395 with 32 logical CPUs. The
-process could use CPUs 0-31 and every reported governor was `powersave`. One-minute load average rose from 2.13 before the campaign to 14.76 afterward. The host was therefore not quiet. Wall-time rows below are contended-host
+The host was Linux on x86-64 with multiple logical CPUs. The
+process could use the selected core set and every reported governor was `powersave`. One-minute load average rose from 2.13 before the campaign to 14.76 afterward. The host was therefore not quiet. Wall-time rows below are contended-host
 smoke that proves the boundary runs; they are not latency or throughput
 measurements.
 

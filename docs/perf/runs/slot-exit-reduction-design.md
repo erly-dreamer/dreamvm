@@ -723,23 +723,11 @@ in different functions, so land A first. The process_kernel split lane owns
 `process_kernel/`. A and D1 touch two of its new files; sequence them after
 that lane's last move commit.
 
-## Collisions with parked branches
+## Reuse constraints
 
-- `origin/wip/atomic-trap-holder-root-cutover`: its tip (`docs(perf):
-  prioritize complete runtime operation costs`) is an ancestor of this branch. No unmerged commits are visible on that ref. The selected-arm work described
-  in the C1 queue lives on `mizu/02-atomic-cutover`.
-- `origin/mizu/02-atomic-cutover`: 68 commits on a base from 2026-08-23, which
-  is 9,418 commits behind this branch. It touches every file group above:
-  `run_loop/mod.rs`, `process_kernel.rs`, `resident_store.rs`,
-  `dreamvm-process` `live_set.rs`, `pid_directory.rs` and `resident_ops.rs`,
-  `dreamvm-interp` `lib.rs` and `dispatch/data.rs`, `dreamvm-term`
-  `storage.rs`, and `dreamvm-bif-maps` (`construction.rs`, `iteration.rs`). Reviving it is a re-port regardless of these fixes. Two of its recorded
-  defects bear directly on this record. Its arm decodes a module literal on
-  every evaluation where the default arm memoizes, which is fix C's path. Its
-  arm also deep-copies every compound BIF argument on every call, which would
-  make finding (a) real for BIF arguments. A revival must carry fix C's
-  inline reuse and the literal-argument and compound-argument rows from fix C
-  test 1 as gates.
+Any replacement argument path must retain module-literal memoization and avoid
+copying compound BIF arguments on each call. Validate both literal-argument and
+compound-argument consumers before accepting a replacement.
 
 ## Compatibility flags
 

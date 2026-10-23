@@ -224,8 +224,7 @@ The optional `dreamvm` dependency has implicit defaults disabled. The ordinary
 host-runtime build fixes the canonical term authority in every direct dependency, including the embedded `dreamvm`
 facade, so one host runtime cannot link a different provider dispatch beside
 selected provider bodies.
-See the
-[term-heap kernel build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
+The [Term scope](dreamvm-term.md) owns the selected representation contract.
 
 ## Runtime model
 

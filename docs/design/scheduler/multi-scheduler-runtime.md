@@ -1,8 +1,6 @@
 # Multi-scheduler runtime
 
-Status: Current. Production has
-adopted ADR 0043's scheduler-local resident, lease, ingress, wake, and close
-authority. Live resident transfer remains future work.
+Status: Current.
 
 DREAM runs BEAM work on dedicated scheduler threads. Each scheduler owns one
 resident store and its run lanes; all schedulers in one VM share the VM
@@ -48,8 +46,9 @@ static placement directory are VM-wide.
 
 The scheduler count comes from `+S`; without an explicit value, release builds
 use the host's available parallelism. `+S N:M` creates and drives `N` physical
-schedulers and reports `M` online. Under pinned residency that online count is
-configuration state, not an execution or placement gate. Unconfigured debug
+schedulers with `M` initially eligible for ordinary bytecode execution. Offline
+workers continue system service; online changes evacuate eligible unbound BEAM
+residents and retain explicitly bound residents parked at their selected home. Unconfigured debug
 test binaries use a smaller default so a workspace test run does not multiply
 its thread count by the host CPU count. `erlang:system_info(schedulers)` and
 `schedulers_online` read these per-VM values.
@@ -88,8 +87,8 @@ ResidentBody                    one process and one execution association
 and one `ResidentStore`. The Store owns each boxed process body, its optional
 BEAM `Task`, and its sole lane membership. Receiving channel halves, the port
 table, and slot caches remain scheduler-local. Static non-base placement is
-VM-shared coordination state, while each resident remains owned by one fixed
-scheduler. Code outside the owner thread communicates through typed inboxes
+VM-shared coordination state. Each seated resident has one current scheduler
+owner; explicit binding and online-set changes can transfer that complete owner. Code outside the owner thread communicates through typed inboxes
 rather than borrowing resident storage.
 
 ### Where code lives
@@ -104,7 +103,7 @@ rather than borrowing resident storage.
 | Resident and runnable work | `resident_store.rs`, `task.rs` | Stable resident slots, intrusive priority lanes, exact leases, and interpreter task state. |
 | Scheduler-local I/O | `io.rs` | Port ownership and the receiving sides of distribution and runtime channels. |
 | OTP services | `controllers/` | Boot executor, application controller, and embedded runtime fixtures. |
-| Sibling coordination | `scheduler_set.rs`, `routing.rs`, `affinity.rs` | Scheduler construction, fixed-residency routing, static placement, and affinity policy. |
+| Sibling coordination | `scheduler_set.rs`, `routing.rs`, `affinity.rs` | Scheduler construction, exact routing, placement, and affinity policy. |
 | Diagnostics | `break_info.rs`, `drive_ledger.rs` | Break-menu snapshots and scheduler-drive diagnostics. |
 
 The files are intentionally not one type per file. A helper stays near the
@@ -113,8 +112,9 @@ only when it has a distinct owner or contract.
 
 ## Ownership
 
-A live process has one boxed `ResidentBody` in exactly one scheduler's
-`ResidentStore`. The body owns its `Process`, execution association, detached
+A live process has one boxed `ResidentBody` under exactly one owner. It is
+seated in that owner's `ResidentStore` or retained by a move-only transfer flight
+with its original source placeholder. The body owns its `Process`, execution association, detached
 resident roots, startup state, and resident-local monitor tags. A BEAM body
 also owns its `Task`; taskless, Rust-host, and fiber bodies are exhaustive
 execution variants rather than parallel process records. The Store separately
@@ -130,8 +130,9 @@ tables synchronize internally, but per-scheduler and per-process execution
 state stays single-owner.
 
 Minting `RunLease` consumes or withdraws the resident's one membership token;
-a same-owner effect cannot mutate an already runnable resident while it remains
-queued. Host child construction uses a typed one-child admission transaction.
+a same-owner mutable peer visit preserves the exact queue seat and restores
+membership from the status it leaves behind. Shared peer reads do not withdraw
+a body or disturb its lane. Host child construction uses a typed one-child admission transaction.
 Substrate effects, lifecycle and service reads, exact resident inspection, and
 node-wide fanout use narrow generation-bound operations rather than raw
 resident storage or numeric-home authority.
@@ -146,7 +147,7 @@ The main ownership boundaries are:
 | Run lanes | Intrusive owner-only FIFO lanes inside the Store; siblings cannot remove entries. |
 | Process mailbox and signal state | Owned with `Process`; remote producers stage through the process inbox. |
 | Scheduler inboxes | Multi-producer transport, single-consumer drain by the owning scheduler. |
-| `PortTable` | Owned by one scheduler; port-owning processes remain pinned. |
+| `PortTable` | Owned by one scheduler; connected-process identity and Port home remain distinct. |
 | Async BIF and VM context | Installed for one scheduler slot and cleared before the next slot. |
 
 ## Shared environment and synchronization
@@ -283,32 +284,49 @@ The Store has separate max, high, and combined normal/low lanes. Each lane is
 owner-only and preserves FIFO behavior. Priority selection and normal/low
 rotation remain DREAM policy in the Store.
 
-A child starts on the spawning scheduler and remains there. When that physical
-owner differs from the PID's base home, the scheduler publishes one static
-placement override before making the resident active. Exit removes that
-override. Idle schedulers park only after checking their own runnable work and
-ordinary event sources; they neither steal nor push resident work.
+Ordinary BEAM births rotate across currently online homes using the spawning
+scheduler's persistent cursor. An explicit scheduler option fixes the selected
+home and binding against the configured total, including offline targets.
+The original spawn completion retains its choice through retries. The target
+seats the child before acknowledging admission; the startup gate prevents
+execution and pre-entry terminal fanout before parent effects and reply settle.
 
-Thread-bound continuations, fibers, ports, sockets, timers, and other resident
-state therefore remain with the same owner for their lifetime. Cross-scheduler
-producers route messages and controls to that fixed owner rather than changing
-residency.
+Ordinary execution retains its current home. Idle schedulers do not steal
+sibling tokens or automatically push residents based on lane depth. Explicit
+binding and online reduction use the owner-granted complete-body path below.
+Native attachments retain their actual thread and execution contracts.
 
 Rust-host and fiber residents stay parked when their external attachment is
 driven. Owner-local drive takes an exact lease, validates the attachment, and
 restores the resident without placing native execution in a BEAM lane.
 
-## Fixed residency and future transfer
+## Scheduler binding and online changes
 
-Current production does not move live residents between schedulers. The per-VM
-placement directory records only a non-base admission home and removes it on
-exit. Reducing `schedulers_online` does not evacuate or suspend a physical
-owner: every worker continues its complete event loop, admits local
-descendants, and participates in shutdown.
+The online count gates ordinary bytecode execution, not the existence of the
+physical worker. An offline worker keeps servicing ingress, timers, finalizers,
+queries, transfers and shutdown. Unbound ordinary BEAM residents and pending
+spawn intents move to an online owner. Explicitly bound residents retain their
+seats without bytecode dispatch until their home returns online. A running
+slot finishes its original budget before that home acknowledges the change.
 
-The selected future owner-granted transfer protocol is described in
-[Scheduler migration](scheduler-migration.md). That design is not current
-runtime authority.
+The VM serializes online-set requests. Activation publishes the new count;
+completion waits for physical-home acknowledgements after evacuation and
+suspension. Explicit process binding similarly nominates the original resident
+for transfer to its selected home. Zero clears binding; positive values are
+validated against total schedulers, not online schedulers. A valid offline
+binding can suspend the caller before its call returns.
+
+Movement conserves the complete Process, Task, heap, startup and terminal
+state under one owner-granted transaction. Its source retains a nonrunnable
+placeholder and preadmitted rollback while the destination validates, seats,
+restamps arrival ownership and publishes the new route. Only acknowledgement
+releases the source placeholder. No live RunLease crosses threads. Parked
+process-apply ancestry and unsupported native attachments constrain eligibility.
+
+[Owner transfer](scheduler-migration.md) describes the current implementation;
+[runtime ownership](../runtime-authority-protocols.md#movement-and-supported-scheduler-changes)
+states its cross-subsystem contract. General work stealing and optional load
+balancing are separate choices.
 
 ## Message and signal delivery
 
@@ -325,8 +343,8 @@ Ordering preserves each sender-target pair and causally prior signals, not a
 global wall-clock ordering between unrelated senders. Receive and exact
 inspection reconcile their required accepted prefix before answering.
 
-Current residency is fixed. A later consuming transfer must quiesce and
-restamp this same ingress before destination execution. A direct kill follows
+Ordinary residency is fixed between supported transfers. Transfer quiesces and
+restamps this same ingress before destination execution. A direct kill follows
 its qualified high-priority signal law while earlier effects settle; ordinary
 signals do not acquire that priority automatically.
 
@@ -338,7 +356,7 @@ Distribution uses a separate event inbox. The primary scheduler owns the peer
 pool and inbound coordinator; each sibling has a lightweight runtime service
 that publishes ordered sends, relationship operations, distributed-spawn work,
 and auto-connect requests to it between scheduler slots. Pid-targeted
-completions use exact generation-bound ingress and re-check the fixed owner.
+completions use exact generation-bound ingress and re-check the current exact owner.
 Registered-name work resolves through the VM-wide registry before taking that
 same route.
 
@@ -347,8 +365,8 @@ state, while `net_kernel` and off-VM completion remain primary-owned and run
 once. Distribution is a foundation service: it starts before application
 services and shuts down after them, so worker operations queued during a
 graceful stop can still drain before peers, the listener, and EPMD are released.
-Real two-worker named-node tests cover connection, relationship, fixed-owner
-routing, lifecycle, and shutdown behavior.
+Real two-worker named-node tests cover connection, relationship, owner-routed
+delivery, lifecycle, and shutdown behavior.
 
 An unnamed CLI VM uses the same ownership rule for on-demand distribution.
 Assembly gives each sibling a dormant command endpoint but creates no
@@ -418,8 +436,9 @@ second queue or quiet-state authority.
 
 I/O futures and other genuine async operations run on Tokio, not inside a
 scheduler slot. The calling process parks with its continuation, and its owning
-scheduler resumes it when the completion becomes ready. Trap-waiting processes
-remain pinned so a future is polled by one scheduler for its lifetime.
+scheduler resumes it when the completion becomes ready. A supported transfer
+qualifies the complete retained operation; thread-bound continuations remain
+on their legal owner rather than moving by PID alone.
 
 Blocking module preparation likewise runs away from scheduler threads. Its
 typed completion returns through a scheduler-owned inbox and wakes the owner;
@@ -459,18 +478,19 @@ where a small model can express the invariant.
 
 ## Correctness invariants
 
-- A process lives in exactly one scheduler Store for its lifetime.
+- A process has one seated or in-flight owner, never independently owned
+  Process and Task records.
 - Only the owning scheduler mutates a resident or its BEAM task, and it does so
   under an exact lease or consuming terminal authority.
 - Atom, code, ETS, persistent-term, and identity state is shared consistently
   across the VM.
-- One sender's signals to one target reach its fixed owner in BEAM order;
+- One sender's signals to one target reach its current exact owner in BEAM order;
   unrelated senders have no global wall-clock order.
 - A membership token is consumed exactly once. Lease minting withdraws that
   token before resident mutation and republishes at most one afterward.
 - Reduction-counted preemption and per-process accounting do not depend on the
   process's current scheduler.
-- Trap futures and fiber stacks never move after acquiring thread-bound state;
+- Thread-bound continuations and fiber stacks retain their legal owner;
   their final thread terminalizes and destroys them before it exits.
 - Exit, halt, and owner shutdown use one composite close path. It retires
   attachment state and external owners, marks the process exited before body
@@ -494,7 +514,8 @@ The concurrency coverage includes:
 
 - loom models for scheduler inbox delivery and stable process inboxes;
 - concurrent producer/drain tests for loss, duplication, and per-sender order;
-- real-thread fixed-owner publication, reported-online, and serving tests;
+- real-thread owner publication, online evacuation, binding and offline
+  system-service tests;
 - process-placement and wakeup regression tests under shared Tokio runtimes;
 - node-wide introspection tests across sibling resident stores;
 - full application and distribution acceptance coverage at supported scheduler
@@ -512,10 +533,11 @@ suite deliberately uses a small scheduler default.
   stop/reset, peer node-down, dormancy, same-name restart, and
   publication-order coverage. Other embedded compositions must install and
   drive an equivalent owner explicitly.
-- Every process remains pinned until owner-granted transfer is implemented.
-  This is a performance limitation, not a message-correctness gap.
-- Fibers and active trap continuations require a thread-affine transfer or
-  terminalization law even after general transfer exists.
+- Ordinary residents are not automatically balanced by load. Wider native
+  attachment mobility and NUMA policy remain separate work.
+- Fibers and other thread-bound continuations require an explicit transfer or
+  final-thread terminalization law; current ordinary BEAM transfer does not
+  grant that capability.
 - Same-process schedulers share allocator, native code, Tokio, CPU, OOM, and
   abort domains. Scheduler ownership is not a security or hostile-tenant
   boundary.
@@ -538,5 +560,6 @@ Dedicated threads preserve the useful properties of the BEAM model:
 - slot-scoped VM context stays on one OS thread;
 - async I/O remains independently scalable on Tokio.
 
-A separate dirty-work pool can be added for measured blocking native work
-without changing the normal scheduler model.
+Blocking native work uses the existing off-thread callback backend. Logical
+dirty execution seats gate admission independently of the dedicated normal
+scheduler threads; they do not imply a separate physical worker pool.

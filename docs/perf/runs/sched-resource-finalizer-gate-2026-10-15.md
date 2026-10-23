@@ -11,7 +11,7 @@ optional observers) from the same committed source, with only the private
 candidate gate feature differing. The bench executable's Cargo artifact is
 marked test=true; the called library is not test-configured. System allocator,
 whole-command setup/assertions/destruction included. Workers claim and destroy
-their actual SchedulerSet siblings on CPU2 or CPUs2–5, sharing one real VM
+their actual SchedulerSet siblings on the selected CPU or the selected core set, sharing one real VM
 resource domain. Real allocation admission and final release enqueue every
 populated job. Production callbacks must finish before retained-resource
 cleanup. Compute executes committed jit_tailchain.beam and checks the exact

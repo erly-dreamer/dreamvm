@@ -23305,10 +23305,6 @@ pub fn run(
 }
 
 // ---------------------------------------------------------------------------
-// call_function -- convenience entry point
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // drain_signals -- shared signal-queue drain (A.15)
 // ---------------------------------------------------------------------------
 
@@ -23363,16 +23359,10 @@ fn fetch_inbox_for_vm_operation(ctx: &mut ProcessBifCtx<'_>) -> Result<(), Inter
 /// external call falls back to the module table stashed on the process, and
 /// raises `error:undef` when that cannot serve it either.
 ///
-/// Preemption: the top-level invocation (the one the scheduler
-/// drives per slot) honours the reduction boundary; it yields and handles
-/// signals when the budget is exhausted. Nested invocations (the recursive
-/// call from [`ProcessImpl::apply_fun`] driving a higher-order BIF's fun
-/// argument) pass `preemptible = false`: a BIF is not preempted mid-execution
-/// in OTP either (the yield happens at the next bytecode boundary, after the
-/// BIF returns), and `apply_fun` cannot resume a parked/yielded closure body --
-/// it would surface a `Yielded`/`WaitingForMessage` as an interpreter fault.
-/// So a long HO-BIF callback runs to completion within the slot, which is the
-/// BEAM behaviour (a BIF may overrun the reduction boundary).
+/// The standalone [`run`] entry disables reduction-boundary preemption.
+/// Scheduler execution drives [`Dispatcher::run`] directly with its normal
+/// preemption policy. Blocking and service-boundary outcomes still return to
+/// the caller; disabling preemption does not provide a scheduler.
 // Keep the canonical move-only interpreter handoff inline on the Err path.
 #[allow(clippy::result_large_err)]
 fn dispatch_loop(

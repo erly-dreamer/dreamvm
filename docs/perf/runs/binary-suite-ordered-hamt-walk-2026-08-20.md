@@ -27,7 +27,7 @@ The corpus harness never builds, so the release binary was built immediately
 before the run and the rebuilt tip binary came out byte-identical to the
 control binary the ladder below was measured on.
 
-AMD Ryzen AI MAX+ 395, 32 logical CPUs, 124 GB RAM, pinned OTP 29.0.5, corpus
+x86-64 system, pinned OTP 29.0.5, corpus
 at `OTP-29.0.5` / `5cf5f9725452f4e1b6a4890e8ff0305d76924b98`.
 
 **Load.** Three other lanes were building throughout. `loadavg1` ranged from

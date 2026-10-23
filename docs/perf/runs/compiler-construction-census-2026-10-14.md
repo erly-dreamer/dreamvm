@@ -15,7 +15,7 @@ ordinary release timing requires separate, matched binaries.
 The consumer is the committed Plug/Bandit compiler fixture, copied into
 isolated on-disk scratch with offline dependencies. Pinned OTP 29.0.5 and
 Elixir 1.20.3 supply the reference build. DREAM runs with one scheduler,
-pinned to CPU 2. The rebuild removes only the application's build directory;
+pinned to the selected CPU. The rebuild removes only the application's build directory;
 the following no-op uses the resulting artifacts.
 
 Both DREAM commands succeed. The rebuilt artifact names match the reference

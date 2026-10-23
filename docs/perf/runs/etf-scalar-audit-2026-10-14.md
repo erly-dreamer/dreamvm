@@ -14,7 +14,7 @@ finite validation. Its wire-emitting formatter is unchanged.
 Both sides use default-feature release unit-test executables built with
 `cargo test --release -p dreamvm-etf --lib --no-run`. The private workload uses
 one million scalar encodes per process, checks bytes and sizes against erly ETF,
-and checks finite boundaries and nonfinite refusals. Measurements pin CPU 2,
+and checks finite boundaries and nonfinite refusals. Measurements pin the selected CPU,
 use seven alternating A/A pairs followed by seven alternating A/B pairs, and
 retain instructions, cycles and task-clock medians. No counter row scheduled
 below 99.5 percent is accepted. Counters include test startup and boundary checks.

@@ -14,7 +14,7 @@ The maintained owning `native_resource::drop_perf::fixed_work` driver uses real
 `NativeResourceArc` allocations and type leases, canonical distinct references,
 actual monitor admission/cancellation, and actual finalizer queue publication
 and draining. It covers plain u64, Rust Drop-only, custom destructor without
-DOWN, DOWN-enabled without a monitor, and DOWN-enabled with a live monitor. One/four owners share the same VM resource domain, pinned to CPU 2 or CPUs 2–5
+DOWN, DOWN-enabled without a monitor, and DOWN-enabled with a live monitor. One/four owners share the same VM resource domain, pinned to the selected CPU or the selected core set
 on the cpu_core PMU. Populated cases retain 64 unrelated live allocation monitors
 throughout churn. Per-owner counters verify every Rust Drop/custom destructor
 exactly once and no retained counter owners after draining.

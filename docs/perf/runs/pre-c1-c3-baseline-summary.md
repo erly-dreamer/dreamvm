@@ -4,6 +4,45 @@ This is the preserved historical benchmark summary formerly carried in
 performance status. Its measurements describe their recorded products and
 toolchains, including later pre-cut followups, not the current C1/C3 runtime. Use dated source records to select the exact recovery comparator.
 
+## Recovery reference
+
+The recovery target is the coherent August 2 default with its retained native
+counter lowering, not a collection of the lowest rows from different builds.
+The [full original basket](v0.8-full-baseline-2026-08-02.md) and tables below
+remain durable targets while performance recovery is unfinished. The
+[counter follow-up](counters-native-boundary-2026-08-02.md) qualifies that
+specific later lowering without replacing unrelated baseline rows.
+
+The [October 22 paired comparison](runtime-basket-refresh-2026-10-22.md)
+reconstructed this historical product:
+
+| Input | Historical reference |
+| --- | --- |
+| DREAM source | `1461a5bf5709fbff8ef985ed188cf004e5c6d568` |
+| erly source | `9fdd1a60d8cc555a267cdb044780d63b4ceef442` |
+| Rust | 1.94.0 |
+| Embedded OTP | 29.0.1 |
+| CLI features | default, unsafe-arena, unsafe-jit, embedded-otp, embedded-elixir, embedded-source, alloc-jemalloc |
+
+These retired feature names describe the historical control only. They are
+not current production options or permission to restore retired kernels.
+The original August executable was unavailable, and the reconstructed binary
+did not reproduce its hash. Preserve that distinction: historical-source
+comparisons and original measurements have different provenance.
+
+For another paired comparison, reconstruct sibling DREAM and erly checkouts
+from those revisions outside the active checkout, using their original locks
+and toolchain pins and separate on-disk build targets. Obtain the original
+workloads, fixture definitions, arguments and scheduler settings from that
+source and the linked baseline records. Run both products on identical inputs
+on the same host. Use the current pinned OTP for behavioral agreement;
+historical reduction inaccuracies do not become correctness authority.
+
+Keep startup-subtracted instructions/cycles, whole-child CPU, wall latency,
+throughput, density and scaling as separate metrics. The October 22 CPU screen
+covers only part of the basket. Improvements over a recent regressed product,
+or local kernel gains, do not establish recovery against these targets.
+
 ## Historical baseline
 
 The following complete baseline compares the release defaults at capture with

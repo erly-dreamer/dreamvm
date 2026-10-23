@@ -19,8 +19,8 @@ outside Git.
 
 ## Environment and replay
 
-The host is an AMD Ryzen AI Max+ 395 with CPUs 0 through 31 available,
-Linux 7.1.6-arch1-1, Rust 1.95.0, and pinned OTP 29.0.5. Cargo uses
+The host is an x86-64 system with a matched core set available,
+Linux, Rust 1.95.0, and pinned OTP 29.0.5. Cargo uses
 `<working-directory>`; scratch uses its `tmp` child. Build with
 `cargo build --release -p dreamvm-cli --bin dreamvm`, without additional
 features or Rust flags. Run each extracted original escript with

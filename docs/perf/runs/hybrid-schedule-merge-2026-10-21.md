@@ -68,12 +68,13 @@ control applies per selected case, or every case if selection is unset. Timing
 always selects one case; untimed smoke selects the whole matrix with one
 repetition. This is a deliberate benchmark work control, not a production bound.
 
-The AMD RYZEN AI MAX+ 395 host uses Linux 7.1.6-arch1-1 and perf 7.1.1-1. The saved pre-campaign topology identifies CPU 8, sibling 24 and powersave;
-orchestration is pinned to CPU 0. Agents hold builds, tests and formatting;
+The measurement uses Linux and perf 7.1.1-1. Work runs on a selected CPU
+with its SMT sibling monitored and the powersave governor held constant;
+orchestration is pinned to a separate CPU. Agents hold builds, tests and formatting;
 per-row process guards reject Cargo, Rust compiler, Clippy, nextest, linker
 and OTP/compiler processes. Initial one-second monitoring includes
 calibration and timing: endpoint busy fractions are 3.988% whole-host,
-98.442% CPU 8 and 0.115% CPU 24. Confirmation is 3.938%, 99.298% and 0.054%. Initial 1/5/15-minute load ranges are 0.52-2.46, 1.23-1.60 and 2.13-2.32;
+98.442% on the work CPU and 0.115% on its SMT sibling. Confirmation is 3.938%, 99.298% and 0.054%. Initial 1/5/15-minute load ranges are 0.52-2.46, 1.23-1.60 and 2.13-2.32;
 confirmation ranges are 1.05-1.47, 1.40-1.47 and 2.02-2.07. These include
 workload occupancy.
 

@@ -64,7 +64,7 @@ hit its perf, DREAM likely does too for parity. The OTP source answers
 it directly, and the answer points the other way.
 
 **BeamAsm is a load-time template / copy-patch JIT, not an optimizing
-compiler.** From `~/github/erlang/otp/erts/emulator/internal_doc/
+compiler.** From `OTP/erts/emulator/internal_doc/
 BeamAsm.md:33-35`:
 
 > "BeamAsm does hardly any cross instruction optimizations and the `x`
@@ -342,6 +342,8 @@ any in-scope lever, which the current evidence does not show.
   (`JitFrame::fcalls`, Y->X pre-materialisation). The historical lattice
   scope is `docs/crates/dreamvm-types.md` on `tier2-prep`.
 - `docs/perf/status.md`: the measured gap.
-- `~/github/erlang/otp/erts/emulator/internal_doc/BeamAsm.md`: the
+- `OTP/erts/emulator/internal_doc/BeamAsm.md`: the
   primary evidence that BeamAsm is a ~2x template JIT, not an optimizing
   compiler.
+
+Source paths beginning with `OTP/` are relative to the upstream OTP tree.

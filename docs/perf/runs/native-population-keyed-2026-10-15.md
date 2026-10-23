@@ -8,7 +8,7 @@ identity, partial result and profile
 identify the measured ordinary release executable.
 
 All workers acknowledge a CPU pause, no Cargo, rustc or nextest process
-remains, and CPU 2 retains its powersave governor. The original SDK example,
+remains, and the selected CPU retains its powersave governor. The original SDK example,
 Linux observer and population inputs remain unchanged. Baseline has one
 process, zero occupied BEAM heap words, empty queues and no capture drops. Public memory statistics do not cover Rust allocation or allocator metadata.
 

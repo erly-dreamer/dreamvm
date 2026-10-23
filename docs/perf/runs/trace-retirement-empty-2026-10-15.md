@@ -26,7 +26,7 @@ review pass. Semantic validity alone does not establish a performance benefit.
 ## Complete matched comparison
 
 All active workers acknowledge a CPU pause; the integrator checks that no
-build or test process remains. Commands run on CPU 2, with powersave observed
+build or test process remains. Commands run on the selected CPU, with powersave observed
 before and after. Both warmups, seven A/A pairs and seven interleaved A/B pairs
 return exactly `300000` on the unchanged `ping_pong_bench:run(300000)` input. Workers resume immediately after the comparison finishes.
 

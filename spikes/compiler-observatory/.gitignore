@@ -1,4 +1,0 @@
-# Scratch output; out/harvest.json and out/generated/ are committed for
-# reference by docs/design/jit/compiler-observatory.md.
-out.host/
-out/render_expanded.txt

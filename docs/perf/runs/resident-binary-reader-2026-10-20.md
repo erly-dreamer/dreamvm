@@ -26,12 +26,12 @@ candidate is
 The [rejection ledger](../rejected/dreamvm-term.md#initial-resident-binary-reader)
 preserves the earlier losing experiment separately.
 
-The host is an AMD RYZEN AI MAX+ 395, pinned to CPU 8 with SMT sibling 24 and
+The host is an x86-64 system, pinned to the selected CPU with the SMT sibling monitored and
 the powersave governor. The precheck finds no Cargo, rustc, nextest or OTP
-process, 0.75% whole-host activity, and idle CPU 8 and 24. Workers continue
+process, 0.75% whole-host activity, and idle selected CPUs. Workers continue
 source work but stop builds, tests, formatting and fixture compilation. One-second CPU snapshots cover the full campaign, in addition to snapshots
 around every sample. Whole-host activity averages 4.070% including the
-workload; sibling 24 averages 0.064%. During extended controls these are
+workload; sibling averages 0.064%. During extended controls these are
 4.080% and 0.109% respectively.
 
 `scripts/perf-fixed-compare.py` runs seven A/A pairs followed by seven

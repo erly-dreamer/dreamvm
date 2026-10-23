@@ -18,7 +18,7 @@ private Port gate feature differs. Owning libraries are normal release
 (test=false, opt3, debug0, assertions/overflow checks off), without observers. The harness-free bench artifact truthfully has Cargo profile test=true.
 
 Fourteen fixed rows use seven AA pairs and seven alternating AB/BA pairs after
-a warm pair, pinned to CPUs2–5 on a quiet host. All 420 records validate exact
+a warm pair, pinned to the selected core set on a quiet host. All 420 records validate exact
 work and lifecycle receipts: 840 active instructions/cycles counters and 420
 perf task-clock counters are 100% scheduled; 840 inactive hybrid counters are
 excluded. The 28 reduced smokes observe 58 original normal exits; full records
@@ -70,7 +70,7 @@ median changes range from −556 to +660 KiB, supporting no memory saving claim.
 The consumer constructs real canonical descriptors, runs production scheduler
 drains, and retains populated Pending, Ready, canceled, refused and compute
 controls. Shared-VM homes validate original Port ownership/home and normal
-owner-exit cleanup. One Tokio worker shares CPU2 with the primary home. Commands
+owner-exit cleanup. One Tokio worker shares the selected CPU with the primary home. Commands
 include construction, I/O readiness, barriers, full validation and teardown;
 these results do not isolate scan cost or establish application throughput,
 scheduler scaling or whole-command wall speedup. New file-tracer pending/close

@@ -23,8 +23,8 @@ frame operations and the tail edge, in addition to CallExt, while callback
 projection repeats qualification of initialized compound registers. A fresh
 proposal must address the complete operation boundary before another coverage
 extension. Neither the passing law nor deletion establishes performance
-recovery. The [failed screen](../perf/runs/c1-c3-broader-runtime-2026-10-11.md#mixed-counter-loop-first-cpu-screen-2026-10-12)
-retains the comparison and attribution limits.
+recovery. This historical screen qualifies that rejection, not current-tip
+performance or every future complete-loop design.
 
 ## Context
 

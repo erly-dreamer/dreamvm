@@ -55,7 +55,7 @@ All products retain erly `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e`. Ordinary ha
 | All-Map | `40066ca5d070543bffe73581e2ef040cf7a55c4c94ddb644d40ff9dce55b594f` | `b01da001413db0cc436ca60a3fc59661d436af32bc1fd553179ba37393261c47` |
 | Bounded | `a70ebb8ca2131af863bd746d48d35088148d27a553264838fa5313dccb8b4a54` | `1c80f9bddb7085dccfb8c9410d0c8ec5d3a1920ab5207174fcea6b589f70047c` |
 
-The AMD RYZEN AI MAX+ 395 host uses CPU 8, SMT sibling 24 and powersave. The bounded window starts at 2026-10-21 02:41 UTC with compiler process group
+The measurement host uses the selected CPU, SMT sibling and powersave. The bounded window starts at 2026-10-21 02:41 UTC with compiler process group
 4154444 stopped at a compiler-only boundary; its Cargo, nextest and rustc
 processes are present in stopped state. Agent source work continues. The
 host series observed the window throughout; it is not evidence that

@@ -33,7 +33,7 @@ wake Arc drops, and real pending-intent progress after its last flight is
 removed. A helper-only early return must never become an outer-drain return. Parent/worker commands have 10-second phase deadlines and disconnect on panic.
 
 Each row has seven pinned alternating A/A pairs followed by seven alternating
-A/B pairs, on CPU 2 or CPUs 2–5. Both peers use the ordinary default release
+A/B pairs, on the selected CPU or the selected core set. Both peers use the ordinary default release
 profile and System allocator; test-observability is used for owning integration
 checks only. CPU means wait4 child user+system time. No builds or other measurement campaigns run during timing. The input plan
 was committed before timing. The selected production body is replayed after

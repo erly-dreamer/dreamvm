@@ -13,7 +13,7 @@
 #   (the real scheduler worker set users run), and OTP's `erl`
 #   is its obvious mirror. Same eval string both sides.
 #
-# MEASUREMENT RULES (docs/perf/ideal/README.md)
+# MEASUREMENT RULES (docs/perf/quiet-host-measurement.md)
 #   - Boot baselines are per (VM, +S level): boot cost scales with N, so
 #     each row subtracts the baseline for ITS scheduler count.
 #   - OTP runs `+sbwt none` (busy-wait off) at every N -- unpinned
