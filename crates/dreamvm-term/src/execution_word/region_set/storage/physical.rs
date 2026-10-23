@@ -550,73 +550,39 @@ impl RegionSetCore {
             .is_some_and(|slot| slot.record.is_vacant())
     }
 
-    pub(super) fn set_slot_metadata(
+    /// Update a prepared Minor slot without reindexing each record separately.
+    pub(super) fn set_slot_metadata_for_minor_batch(
         &mut self,
         index: usize,
         generation: DescriptorSlotGeneration,
         age: HeapObjectAge,
         placement: HeapObjectPlacement,
     ) {
-        let was_young = {
-            let slot = self
-                .cold
-                .get(index)
-                .expect("prepared slot metadata retains its directory ordinal");
-            assert!(!slot.record.is_vacant());
-            slot.age != HeapObjectAge::Old
-        };
-        let is_young = age != HeapObjectAge::Old;
-        if was_young != is_young {
-            let index_u32 = u32::try_from(index).expect("cold indices fit their wire slot");
-            if is_young {
-                self.young_cold_slots.push(index_u32);
-            } else if let Some(position) = self
-                .young_cold_slots
-                .iter()
-                .position(|candidate| *candidate == index_u32)
-            {
-                self.young_cold_slots.swap_remove(position);
-            } else {
-                panic!("young cold slot is present in its index");
-            }
-        }
         let slot = &mut self.cold[index];
+        assert!(!slot.record.is_vacant());
         slot.generation = generation;
         slot.age = age;
         slot.placement = placement;
     }
 
-    pub(super) fn vacate_slot(
+    /// Withdraw one dead Minor record; the caller rebuilds its indices once.
+    pub(super) fn vacate_slot_for_minor_batch(
         &mut self,
         index: usize,
         generation: DescriptorSlotGeneration,
     ) -> ColdRecord {
-        let (was_young, boxed_record_bytes) = {
+        let boxed_record_bytes = {
             let slot = self
                 .cold
                 .get(index)
                 .expect("a prepared dead slot retains its directory ordinal");
             assert!(!slot.record.is_vacant());
-            (
-                slot.age != HeapObjectAge::Old,
-                slot.record.boxed_requested_bytes(),
-            )
+            slot.record.boxed_requested_bytes()
         };
         let record = std::mem::replace(&mut self.cold[index].record, ColdRecord::Vacant);
-        if was_young {
-            let index_u32 = u32::try_from(index).expect("cold indices fit their wire slot");
-            let position = self
-                .young_cold_slots
-                .iter()
-                .position(|candidate| *candidate == index_u32)
-                .expect("young cold slot is present in its index");
-            self.young_cold_slots.swap_remove(position);
-        }
         self.cold[index].generation = generation;
         self.cold[index].age = HeapObjectAge::Old;
         self.cold[index].placement = HeapObjectPlacement::Heap;
-        self.free_cold_slots
-            .push(u32::try_from(index).expect("cold indices fit their wire slot"));
         self.cold_occupied = self
             .cold_occupied
             .checked_sub(1)
@@ -626,6 +592,20 @@ impl RegionSetCore {
             .checked_sub(boxed_record_bytes)
             .expect("the withdrawn descriptor contributes its exact box extent");
         record
+    }
+
+    pub(super) fn rebuild_young_cold_slots(&mut self) {
+        let mut write = 0;
+        for read in 0..self.young_cold_slots.len() {
+            let index = self.young_cold_slots[read] as usize;
+            let slot = &self.cold[index];
+            if !slot.record.is_vacant() && slot.age != HeapObjectAge::Old {
+                self.young_cold_slots[write] =
+                    u32::try_from(index).expect("cold indices fit their wire slot");
+                write += 1;
+            }
+        }
+        self.young_cold_slots.truncate(write);
     }
 
     pub(super) fn pop_record(&mut self) -> Option<ColdRecord> {

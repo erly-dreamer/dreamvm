@@ -318,7 +318,7 @@ impl RegionSetOwner {
         #[cfg(feature = "test-observability")]
         let candidate_bytes = candidate
             .requested_bytes()
-            .expect("a prepared in-place Minor retains its Young backing");
+            .expect("a prepared in-place Minor retains its staged backing");
         let source = self
             .core
             .as_deref_mut()
@@ -333,12 +333,18 @@ impl RegionSetOwner {
                 && source.marker.epoch() == retirement.publication.epoch(),
             "the prepared Minor names the unchanged publication"
         );
+        if source.descriptor.old_capacity != minor.descriptor.old_capacity {
+            assert_eq!(source.descriptor.old_capacity, 0);
+            assert_eq!(source.descriptor.old_len, 0);
+            assert_eq!(replacement.descriptor.old_capacity, minor.descriptor.old_capacity);
+            core::mem::swap(&mut source.old, &mut replacement.old);
+        }
         let old_end = source
             .descriptor
             .old_len
             .checked_add(minor.promoted_words.len())
             .expect("prepared promotion extent fits the Old reservation");
-        assert!(old_end <= source.descriptor.old_capacity);
+        assert!(old_end <= minor.descriptor.old_capacity);
         assert_eq!(minor.promoted_starts.len(), minor.promoted_words.len());
         source.old.words[source.descriptor.old_len..old_end]
             .copy_from_slice(&minor.promoted_words);
@@ -383,7 +389,12 @@ impl RegionSetOwner {
         }
         for update in minor.slot_updates {
             let generation = source.cold[update.slot].generation;
-            source.set_slot_metadata(update.slot, generation, update.age, update.placement);
+            source.set_slot_metadata_for_minor_batch(
+                update.slot,
+                generation,
+                update.age,
+                update.placement,
+            );
             if let Some(generation) = update.binary_generation {
                 match &mut source.cold[update.slot].record {
                     ColdRecord::BinaryLease(record) => record.generation = generation,
@@ -393,8 +404,8 @@ impl RegionSetOwner {
             }
         }
         let mut incident = None;
-        for (index, generation) in minor.dead_slots {
-            let record = source.vacate_slot(index, generation);
+        for &(index, generation) in &minor.dead_slots {
+            let record = source.vacate_slot_for_minor_batch(index, generation);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop_cold_record(record);
             }));
@@ -402,6 +413,22 @@ impl RegionSetOwner {
                 incident.get_or_insert(B5RetirementIncident::Descriptor(index));
                 core::mem::forget(payload);
             }
+        }
+        // Slot metadata and vacancies are now final. Compact the young index
+        // once, then append dead ordinals to the existing LIFO free stack.
+        source.rebuild_young_cold_slots();
+        assert!(
+            source
+                .free_cold_slots
+                .len()
+                .checked_add(minor.dead_slots.len())
+                .is_some_and(|needed| needed <= source.free_cold_slots.capacity()),
+            "the prepared dead-slot set fits the existing free index"
+        );
+        for &(index, _) in &minor.dead_slots {
+            source
+                .free_cold_slots
+                .push(u32::try_from(index).expect("cold indices fit their wire slot"));
         }
         source.descriptor = minor.descriptor;
         source.heap_word_stock = replacement.heap_word_stock;
@@ -917,10 +944,7 @@ impl RegionSetOwner {
 
         let replacement_descriptor =
             collection.replacement_descriptor(&source, young_capacity_floor)?;
-        if collection.preserve_old
-            && mode == B5CollectionMode::Minor
-            && replacement_descriptor.old_capacity == source.descriptor.old_capacity
-        {
+        if collection.preserve_old && mode == B5CollectionMode::Minor {
             return prepare_in_place_minor_collection(
                 lease,
                 &source,
@@ -1080,16 +1104,24 @@ fn prepare_in_place_minor_collection(
     debug_assert!(collection.preserve_old);
     debug_assert_eq!(collection.mode, B5CollectionMode::Minor);
     debug_assert_eq!(replacement.cold_len, source.descriptor.cold_len);
-    debug_assert_eq!(replacement.old_capacity, source.descriptor.old_capacity);
+    debug_assert!(
+        replacement.old_capacity == source.descriptor.old_capacity
+            || source.descriptor.old_capacity == 0
+    );
 
     let young_len = collection.destination_live_words(DirectSpace::Young)?;
     let promoted_words_len = collection.young_survivors.live_words;
+    let candidate_old_capacity = if replacement.old_capacity == source.descriptor.old_capacity {
+        0
+    } else {
+        replacement.old_capacity
+    };
     let candidate_descriptor = CanonicalDescriptor {
         young_len,
         young_fragment_words: collection.young_allocations.fragment_words,
         young_survivor_words: young_len,
         young_capacity: replacement.young_capacity,
-        old_capacity: 0,
+        old_capacity: candidate_old_capacity,
         old_len: 0,
         cold_len: 0,
         cold_capacity: 0,
@@ -1185,6 +1217,15 @@ fn prepare_in_place_minor_collection(
 
     let (cold_word_patches, hamt_origin_patches, slot_updates, dead_slots) =
         prepare_in_place_minor_cold_patches(source, draft.core(), collection, faults, &mut work)?;
+    let free_slots_needed = source
+        .core
+        .free_cold_slots
+        .len()
+        .checked_add(dead_slots.len())
+        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+    if free_slots_needed > source.core.free_cold_slots.capacity() {
+        return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
+    }
     let rewritten_roots = rewrite_roots(
         roots,
         source,
@@ -2205,12 +2246,12 @@ impl B5CollectionPlan {
 
         let preserve_old = mode == B5CollectionMode::Minor
             && release.is_none()
-            && source.descriptor.old_capacity != 0
-            && source
-                .descriptor
-                .old_len
-                .checked_add(source.descriptor.young_len)
-                .is_some_and(|required| required <= source.descriptor.old_capacity);
+            && (source.descriptor.old_capacity == 0
+                || source
+                    .descriptor
+                    .old_len
+                    .checked_add(source.descriptor.young_len)
+                    .is_some_and(|required| required <= source.descriptor.old_capacity));
         let mut destination_by_source_slot = Vec::new();
         destination_by_source_slot
             .try_reserve_exact(source.descriptor.cold_len)

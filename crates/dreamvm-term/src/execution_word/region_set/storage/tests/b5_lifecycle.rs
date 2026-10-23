@@ -112,13 +112,13 @@ fn b5_minor_promotes_only_the_previous_young_survivors_after_growth() {
 }
 
 #[test]
-fn b5_minor_keeps_old_store_and_reuses_a_dead_young_cold_slot_by_generation() {
+fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
     let domain = Domain::new();
     let store = persistent_store(&domain);
     let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
-            young: FreshDirectInput::empty(),
+            young: direct_input(2, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(big_int(ResidentBigIntSign::Negative, &[7, 1]))]
                 .into_boxed_slice(),
@@ -132,18 +132,9 @@ fn b5_minor_keeps_old_store_and_reuses_a_dead_young_cold_slot_by_generation() {
         },
     )
     .unwrap();
-    let grown = owner
-        .grow_stopped(
-            Box::new([]),
-            B5Growth {
-                young_capacity: 0,
-                old_capacity: 8,
-                cold_capacity: 4,
-            },
-        )
-        .ok()
-        .expect("the old owner is admitted before preserving Minor");
-    owner = grown.owner;
+    let young_root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+        .unwrap();
     let old_map = owner
         .descriptor_reference(NonZeroU32::new(1).unwrap())
         .unwrap();
@@ -152,21 +143,59 @@ fn b5_minor_keeps_old_store_and_reuses_a_dead_young_cold_slot_by_generation() {
         .unwrap();
     let before = LiveB5Source::open(&owner).unwrap();
     let cold_backing = before.core.cold.as_ptr().addr();
-    let old_backing = before.core.old.words.as_ptr().addr();
     let store_pointer = Arc::as_ptr(&before.core.cold[0].record.hamt().store);
     let store_count = Arc::strong_count(&before.core.cold[0].record.hamt().store);
+    assert_eq!(before.descriptor.old_capacity, 0);
     assert_eq!(before.descriptor.cold_len, 2);
     drop(before);
 
-    let minor = owner
-        .collect_stopped_for(&domain.lease, Box::new([]), B5CollectionMode::Minor, None)
+    let first_minor = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([young_root]),
+            B5CollectionMode::Minor,
+            None,
+        )
         .ok()
-        .expect("Old HAMT storage survives while an unrooted Young record dies");
-    owner = minor.owner;
+        .expect("Old HAMT storage survives while a dead Young record is vacated");
+    let first_root = first_minor.roots[0];
+    owner = first_minor.owner;
+    let after_first_minor = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(after_first_minor.core.cold.as_ptr().addr(), cold_backing);
+    assert_eq!(after_first_minor.descriptor.old_len, 0);
+    assert_eq!(after_first_minor.descriptor.old_capacity, 2);
+    assert_eq!(after_first_minor.descriptor.young_len, 2);
+    assert_eq!(after_first_minor.core.old.words.len(), 2);
+    let old_backing = after_first_minor.core.old.words.as_ptr().addr();
+    assert_eq!(after_first_minor.descriptor.cold_len, 2);
+    assert_eq!(after_first_minor.core.cold_occupied, 1);
+    assert_eq!(after_first_minor.core.young_cold_slots.as_slice(), []);
+    assert_eq!(after_first_minor.core.free_cold_slots.as_slice(), [1]);
+    assert!(after_first_minor.core.cold[1].record.is_vacant());
+    assert_eq!(
+        after_first_minor.core.cold[1].generation,
+        stale_young.generation.successor().unwrap()
+    );
+    let retained_store = &after_first_minor.core.cold[0].record.hamt().store;
+    assert_eq!(Arc::as_ptr(retained_store), store_pointer);
+    assert_eq!(Arc::strong_count(retained_store), store_count);
+    drop(after_first_minor);
+
+    let second_minor = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([first_root]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("the first Minor reserve receives its direct promotion");
+    owner = second_minor.owner;
     let after_minor = LiveB5Source::open(&owner).unwrap();
     assert_eq!(after_minor.core.cold.as_ptr().addr(), cold_backing);
     assert_eq!(after_minor.core.old.words.as_ptr().addr(), old_backing);
-    assert_eq!(after_minor.descriptor.old_capacity, 8);
+    assert_eq!(after_minor.descriptor.old_len, 2);
+    assert_eq!(after_minor.descriptor.old_capacity, 2);
     assert_eq!(after_minor.descriptor.cold_len, 2);
     assert_eq!(after_minor.core.cold_occupied, 1);
     assert_eq!(after_minor.core.young_cold_slots.as_slice(), []);

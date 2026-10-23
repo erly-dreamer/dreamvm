@@ -8680,16 +8680,18 @@ impl<'owner> LiveB5Source<'owner> {
                             source_index,
                         },
                     )?;
-                let pointer =
-                    if collection.preserve_old && direct.destination_space == DirectSpace::Old {
-                        destination_direct_pointer(self.core, DirectSpace::Old, destination_index)?
-                    } else {
-                        destination_direct_pointer(
-                            destination_base,
-                            direct.destination_space,
-                            destination_index,
-                        )?
-                    };
+                let pointer = if collection.preserve_old
+                    && self.descriptor.old_capacity != 0
+                    && direct.destination_space == DirectSpace::Old
+                {
+                    destination_direct_pointer(self.core, DirectSpace::Old, destination_index)?
+                } else {
+                    destination_direct_pointer(
+                        destination_base,
+                        direct.destination_space,
+                        destination_index,
+                    )?
+                };
                 work.direct_references_rewritten = work
                     .direct_references_rewritten
                     .checked_add(1)
