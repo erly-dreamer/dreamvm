@@ -1509,7 +1509,9 @@ impl RegionSetOwner {
             .check(RelocationFaultPoint::BeforeCandidateValidation)
             .map_err(map_map_update_point_relocation_rejection)?;
         let retirement = source.retirement_plan();
-        let candidate = draft.publish();
+        let candidate = draft
+            .publish()
+            .map_err(map_map_update_point_relocation_rejection)?;
         let binary_vheap = candidate
             .scan_binary_vheap(&rewritten_roots)
             .map_err(map_map_update_point_relocation_rejection)?;
@@ -1917,7 +1919,9 @@ impl RegionSetOwner {
             .check(RelocationFaultPoint::BeforeCandidateValidation)
             .map_err(map_map_update_point_relocation_rejection)?;
         let retirement = source.retirement_plan();
-        let candidate = draft.publish();
+        let candidate = draft
+            .publish()
+            .map_err(map_map_update_point_relocation_rejection)?;
         // Every source direct space and descriptor survives this replacement;
         // the sole new record is Flat metadata referencing existing roots.
         // OTP retains off-heap overhead until the GC sweep (erl_gc.c), even
@@ -2470,7 +2474,9 @@ impl RegionSetOwner {
             .check(RelocationFaultPoint::BeforeCandidateValidation)
             .map_err(map_map_update_point_relocation_rejection)?;
         let retirement = source.retirement_plan();
-        let candidate = draft.publish();
+        let candidate = draft
+            .publish()
+            .map_err(map_map_update_point_relocation_rejection)?;
         let binary_vheap = candidate
             .scan_binary_vheap(&rewritten_roots)
             .map_err(map_map_update_point_relocation_rejection)?;

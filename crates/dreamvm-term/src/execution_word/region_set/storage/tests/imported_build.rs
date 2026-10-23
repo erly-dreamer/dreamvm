@@ -4997,7 +4997,7 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
                     |_| panic!("refused literal collection does not select geometry"),
                 )
                 .expect("original refusal precedes literal geometry and planner allocation");
-            let PreparedB5CollectionAttempt::Deferred(trace) = attempt else {
+            let PreparedB5CollectionAttempt::Deferred(mut trace) = attempt else {
                 panic!("the original collection must remain deferred");
             };
             assert!(admitted);
@@ -5008,7 +5008,7 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
             // Once allowed, the same marks prove that literal direct words
             // contribute to the physical floor but not semantic occupancy.
             let facts = owner
-                .marked_collection_facts(&LiveB5Source::open(&owner).unwrap(), &trace)
+                .marked_collection_facts(&LiveB5Source::open(&owner).unwrap(), &mut trace)
                 .unwrap();
             assert_eq!(facts.destination_young_words, physical_young);
             assert!(facts.heap_words_after.young_words < physical_young);

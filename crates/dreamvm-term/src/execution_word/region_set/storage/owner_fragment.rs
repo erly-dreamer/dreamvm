@@ -3193,7 +3193,7 @@ impl RegionSetOwner {
         draft
             .validate_before_publication(Some(descriptor))
             .map_err(|_| FragmentHeapCopyRejection::Destination)?;
-        let candidate = draft.publish();
+        let candidate = draft.publish().map_err(map_fragment_relocation_rejection)?;
         let candidate_source =
             LiveB5Source::open(&candidate).map_err(map_fragment_relocation_rejection)?;
         candidate

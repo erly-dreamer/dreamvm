@@ -4012,7 +4012,7 @@ fn b5_binary_scanners_reject_stale_windows_and_invalid_cursors() {
             &mut young,
             leased_binary_words(ObjectKind::Binary, bit_start, bit_len, 1, generation),
         );
-        let owner = RegionSetOwner::build(
+        let owner = RegionSetOwner::build_without_occupancy_for_test(
             &domain.lease,
             FreshB5Input {
                 young,
@@ -4303,7 +4303,7 @@ fn b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct() {
             DescriptorSlotGeneration::INITIAL,
         ),
     );
-    let owner = RegionSetOwner::build(
+    let owner = RegionSetOwner::build_without_occupancy_for_test(
         &domain.lease,
         FreshB5Input {
             young,
@@ -4348,7 +4348,7 @@ fn b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct() {
                 DescriptorSlotGeneration::INITIAL,
             ),
         );
-        let owner = RegionSetOwner::build(
+        let owner = RegionSetOwner::build_without_occupancy_for_test(
             &domain.lease,
             FreshB5Input {
                 young,

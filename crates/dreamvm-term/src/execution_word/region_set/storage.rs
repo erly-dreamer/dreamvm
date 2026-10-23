@@ -9556,19 +9556,17 @@ impl B5Draft {
         Ok(())
     }
 
-    fn publish(mut self) -> RegionSetOwner {
+    fn publish(mut self) -> Result<RegionSetOwner, B5RelocationRejection> {
         let mut owner = RegionSetOwner {
             core: self.core.take(),
         };
-        let stock = collection::semantic_heap_observation(&owner, None, None, None)
-            .expect("a validated candidate retains qualified semantic extents")
-            .0;
+        let stock = collection::semantic_heap_observation(&owner, None, None, None)?.0;
         owner
             .core
             .as_deref_mut()
             .expect("a private draft retains its core")
             .heap_word_stock = stock;
-        owner
+        Ok(owner)
     }
 
     fn publish_with_heap_word_stock(
@@ -12222,6 +12220,7 @@ impl RegionSetOwner {
         mut input: FreshB5Input,
         plan: B5LayoutPlan,
         faults: FaultSelector,
+        observe_heap_stock: bool,
     ) -> Result<Self, B5BuildRejection> {
         let expected_descriptor = plan.descriptor;
         let marker = lease
@@ -12305,7 +12304,14 @@ impl RegionSetOwner {
             }
         }
         draft.validate_before_publication(expected_descriptor)?;
-        Ok(draft.publish())
+        if observe_heap_stock {
+            draft.publish().map_err(map_draft_publish_build_rejection)
+        } else {
+            // Deliberately malformed scanner fixtures need to reach their
+            // rejecting consumer without asking construction-time occupancy
+            // observation to validate them first.
+            Ok(draft.publish_with_heap_word_stock(RegionSetHeapWordObservation::default()))
+        }
     }
 
     fn prepare_term_build_candidate(
@@ -13209,7 +13215,9 @@ impl RegionSetOwner {
         draft
             .validate_before_publication(Some(descriptor))
             .map_err(map_term_build_build_rejection)?;
-        let candidate = draft.publish();
+        let candidate = draft
+            .publish()
+            .map_err(map_term_build_relocation_rejection)?;
         let candidate_source =
             LiveB5Source::open(&candidate).map_err(map_term_build_relocation_rejection)?;
         let output_roots = plan
@@ -13883,6 +13891,18 @@ fn map_empty_build_rejection(rejection: B5BuildRejection) -> RegionSetOwnerBuild
         }
         #[cfg(test)]
         B5BuildRejection::Injected(_) => RegionSetOwnerBuildRejection::EmptyLayoutInvariant,
+    }
+}
+
+fn map_draft_publish_build_rejection(rejection: B5RelocationRejection) -> B5BuildRejection {
+    match rejection {
+        B5RelocationRejection::Build(rejection) => rejection,
+        B5RelocationRejection::TraversalAllocationFailure
+        | B5RelocationRejection::RootAllocationFailure
+        | B5RelocationRejection::DescriptorAllocationFailure { .. } => {
+            B5BuildRejection::AllocationFailure
+        }
+        _ => B5BuildRejection::InvalidAllocationLayout,
     }
 }
 
@@ -21617,8 +21637,17 @@ fn b5_trace_traversal_bound(
                 descriptor
                     .validate_vm(source.marker())
                     .map_err(DescriptorPayloadRejection::HamtMap)?;
-                // Store payload adds no B5 worklist entries. The reachable
-                // trace validates its census and folds the binary charge.
+                // Each visible overlay pair can enqueue its key and value
+                // token before descriptor marks deduplicate origin children.
+                let edges = descriptor
+                    .origins
+                    .map
+                    .len()
+                    .checked_mul(2)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                bound = bound
+                    .checked_add(edges)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
                 0
             }
             DescriptorRecordKind::ResidentMapOrigin => {

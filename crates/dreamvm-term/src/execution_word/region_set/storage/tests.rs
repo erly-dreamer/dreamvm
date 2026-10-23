@@ -7854,6 +7854,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
                 .unwrap();
             let map = owner.project_hamt_descriptor(qualified).unwrap();
+            assert_eq!(map.origins.map.len(), 33);
             let mut value_record = None;
             for entry in map.origins.entries() {
                 let key = source

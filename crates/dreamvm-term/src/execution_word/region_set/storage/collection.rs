@@ -10,7 +10,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         input: FreshB5Input,
     ) -> Result<Self, B5BuildRejection> {
-        Self::build_inner(lease, input, FaultSelector::default())
+        Self::build_inner(lease, input, FaultSelector::default(), true)
     }
 
     #[cfg(test)]
@@ -19,7 +19,15 @@ impl RegionSetOwner {
         input: FreshB5Input,
         fault: BuildFaultPoint,
     ) -> Result<Self, B5BuildRejection> {
-        Self::build_inner(lease, input, FaultSelector::selected(fault))
+        Self::build_inner(lease, input, FaultSelector::selected(fault), true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_without_occupancy_for_test(
+        lease: &SchedulerTermLease,
+        input: FreshB5Input,
+    ) -> Result<Self, B5BuildRejection> {
+        Self::build_inner(lease, input, FaultSelector::default(), false)
     }
 
     #[cfg(test)]
@@ -27,10 +35,11 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         input: FreshB5Input,
         faults: FaultSelector,
+        observe_heap_stock: bool,
     ) -> Result<Self, B5BuildRejection> {
         input.validate_external_domains(lease)?;
         let plan = B5LayoutPlan::prepare(&input)?;
-        Self::build_fresh_with_plan(lease, input, plan, faults)
+        Self::build_fresh_with_plan(lease, input, plan, faults, observe_heap_stock)
     }
 
     #[cfg(test)]
@@ -306,7 +315,16 @@ impl RegionSetOwner {
             }
         };
 
-        let mut candidate = prepared.draft.publish();
+        let mut candidate = match prepared.draft.publish() {
+            Ok(candidate) => candidate,
+            Err(rejection) => {
+                return Err(B5RelocationFailure {
+                    owner: self,
+                    roots,
+                    rejection,
+                });
+            }
+        };
         let retirement_incident = self.commit_stopped_replacement(
             &mut candidate,
             prepared.retirement,
@@ -674,7 +692,7 @@ impl RegionSetOwner {
     pub(super) fn marked_collection_facts(
         &self,
         source: &LiveB5Source<'_>,
-        trace: &PreparedB5CollectionTrace,
+        trace: &mut PreparedB5CollectionTrace,
     ) -> Result<RegionSetCollectionMarkedFacts, B5RelocationRejection> {
         let (heap_words, destination_young_words) = match trace.marked_geometry {
             Some(geometry) => geometry,
@@ -686,7 +704,9 @@ impl RegionSetOwner {
                     literals.as_ref(),
                     trace.mode,
                 )?;
-                (totals.heap_words, totals.destination_young_words)
+                let geometry = (totals.heap_words, totals.destination_young_words);
+                trace.marked_geometry = Some(geometry);
+                geometry
             }
         };
         Ok(RegionSetCollectionMarkedFacts {
@@ -797,7 +817,7 @@ impl RegionSetOwner {
         });
         let candidate = match candidate_stock {
             Some(stock) => draft.publish_with_heap_word_stock(stock),
-            None => draft.publish(),
+            None => draft.publish()?,
         };
         let candidate_source = LiveB5Source::open(&candidate)?;
         let candidate_reachability = trace_b5_collection_reachability(
