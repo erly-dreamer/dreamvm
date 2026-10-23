@@ -13208,53 +13208,6 @@ pub struct ProcessTable {
     /// and parked introspection requests.
     pending_work: PendingWorkIndex,
 
-    /// Custom monitor DOWN tags (OTP 24+ `monitor/3` `{tag, T}` option):
-    /// One-shot signal that the currently-running process called an explicit
-    /// self-GC BIF (`erlang:garbage_collect/0` or
-    /// `erts_internal:garbage_collect/1`) during this slot.
-    ///
-    /// The BIF also arms the target's per-process GC request (which
-    /// the slot-boundary GC trigger consumes). This scalar exists so the
-    /// interpreter's dispatch loop can detect the request *cheaply* (a single
-    /// bool read, no per-pid `HashMap` lookup) immediately after the BIF
-    /// returns and yield the slot RIGHT THEN -- before the following
-    /// `deallocate` / `return` opcodes drop the caller's Y-stack frame.
-    ///
-    /// Yielding here makes the slot-boundary GC run with the caller's live
-    /// X-registers and Y-stack intact as roots, so frame-rooted heap data is
-    /// retained, matching OTP's `erts_garbage_collect(BIF_P, 0, NULL, 0)`,
-    /// which collects SYNCHRONOUSLY in the BIF body with the caller's current
-    /// stack/registers as the root set (`erts_internal_garbage_collect_1`).
-    ///
-    /// Drained by `dreamvm-interp` via [`ProcessTable::take_pending_self_gc`]
-    /// after each instruction; the interp then returns `InterpError::Yielded`.
-    /// Only self-GC sets this. A remote `erlang:garbage_collect/1` runs OTP's
-    /// Erlang wrapper, which queues a system task and waits for the target-owned
-    /// collection result.
-    pub pending_self_gc: bool,
-
-    /// One-shot yield requested by a system-task signal drained inside the
-    /// running slot. The target must reach its scheduler-owned serve boundary
-    /// before executing further BEAM code.
-    pub pending_self_system_task: bool,
-
-    /// One-shot: the running process just queued a self-targeted exit signal
-    /// (`exit(self(), Reason)`) and must drain its own signal queue before the
-    /// next instruction.
-    ///
-    /// OTP applies a self-targeted exit signal SYNCHRONOUSLY inside the
-    /// `exit/2` BIF (`erl_proc_sig_send_exit` for an `op == EXIT` signal to
-    /// self forces the process exiting; the `exit2_suicide` path). DREAM
-    /// otherwise drains signals only at receive / yield / termination
-    /// boundaries, so straight-line code after `exit(self(), normal)` would
-    /// keep running until the next boundary -- observably diverging from OTP,
-    /// where the process dies at the call. `do_exit_2` arms this flag for the
-    /// self case; `dreamvm-interp` drains self-signals immediately after the
-    /// instruction (mirroring [`ProcessTable::pending_self_gc`]), so the
-    /// suicide takes effect before any following opcode runs.
-    ///
-    /// Drained via [`ProcessTable::take_pending_self_signal_drain`].
-    pub pending_self_signal_drain: bool,
     state: ProcessState,
 }
 
@@ -15002,9 +14955,6 @@ impl ProcessTable {
 
             pending_fiber_apply_cancels: OwnedBatchQueue::new(),
             pending_work: PendingWorkIndex::default(),
-            pending_self_gc: false,
-            pending_self_system_task: false,
-            pending_self_signal_drain: false,
             state,
         }
     }
@@ -15037,9 +14987,6 @@ impl ProcessTable {
             table_seat_authority: Arc::new(ProcessTableSeatAuthority),
             pending_fiber_apply_cancels: OwnedBatchQueue::new(),
             pending_work: PendingWorkIndex::default(),
-            pending_self_gc: false,
-            pending_self_system_task: false,
-            pending_self_signal_drain: false,
             state,
         }
     }
@@ -15077,35 +15024,6 @@ impl ProcessTable {
         self.pending_fiber_apply_cancels.drain().collect()
     }
 
-    /// Consume the one-shot self-GC request flag set by an explicit
-    /// `erlang:garbage_collect/0` or `erts_internal:garbage_collect/1` BIF
-    /// during this slot.
-    ///
-    /// Returns `true` exactly once per request and clears the flag. The
-    /// interpreter calls this after each instruction; on `true` it yields the
-    /// slot immediately so the slot-boundary GC collects with the caller's
-    /// live frame intact (see [`ProcessTable::pending_self_gc`]).
-    pub fn take_pending_self_gc(&mut self) -> bool {
-        std::mem::replace(&mut self.pending_self_gc, false)
-    }
-
-    /// Consume the system-task immediate-yield request.
-    pub fn take_pending_self_system_task(&mut self) -> bool {
-        std::mem::replace(&mut self.pending_self_system_task, false)
-    }
-
-    /// Consume the one-shot "drain my own signal queue now" request armed by
-    /// `do_exit_2` for a self-targeted `exit(self(), Reason)`.
-    ///
-    /// Returns `true` exactly once per request and clears the flag. The
-    /// interpreter calls this after each instruction; on `true` it drains the
-    /// running process's signals immediately so a self-exit takes effect
-    /// before the following opcode runs (see
-    /// [`ProcessTable::pending_self_signal_drain`]).
-    pub fn take_pending_self_signal_drain(&mut self) -> bool {
-        std::mem::replace(&mut self.pending_self_signal_drain, false)
-    }
-
     /// Compose this table's zero-root proof with its state authorities.
     ///
     /// The table destructure intentionally stops at the nested state field.
@@ -15120,9 +15038,6 @@ impl ProcessTable {
 
             pending_fiber_apply_cancels,
             pending_work,
-            pending_self_gc,
-            pending_self_system_task,
-            pending_self_signal_drain,
             state,
         } = self;
         let _: &LocalPidMap = processes;
@@ -15131,9 +15046,6 @@ impl ProcessTable {
 
         let _: &OwnedBatchQueue<Pid> = pending_fiber_apply_cancels;
         let _: &PendingWorkIndex = pending_work;
-        let _: &bool = pending_self_gc;
-        let _: &bool = pending_self_system_task;
-        let _: &bool = pending_self_signal_drain;
         let _: &ProcessState = state;
 
         let _: fn(&LocalPidMap) = LocalPidMap::assert_gc_field_contract;

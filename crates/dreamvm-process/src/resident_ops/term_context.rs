@@ -3,28 +3,39 @@
 use super::*;
 
 impl<'scope> ProcessTermContext<'scope> {
+    fn borrow(&self) -> ProcessTermScopeBorrow<'_, 'scope> {
+        let scope = self
+            .heap
+            .take()
+            .expect("process term scope is not already borrowed");
+        ProcessTermScopeBorrow {
+            context: self,
+            scope: Some(scope),
+        }
+    }
+
+    fn borrow_mut(&self) -> ProcessTermScopeBorrow<'_, 'scope> {
+        self.borrow()
+    }
+
     /// Observe the actual current heap's encode read claim before a producer
     /// withdraws any original construction owner.
     #[doc(hidden)]
     pub fn is_encode_fenced(&self) -> bool {
-        self.heap.borrow().is_encode_fenced()
+        self.borrow().is_encode_fenced()
     }
 
     /// Lend the one current heap scope to a synchronous native operation.
     ///
-    /// The dynamic borrow closes before the operation can return a term view
+    /// The checked scope loan closes before the operation can return a term view
     /// or let its owner perform slot accounting, collection, or settlement.
     #[doc(hidden)]
     pub fn with_current_scope<R>(
         &self,
-        run: impl for<'loan> FnOnce(&'loan mut dreamvm_gc::ProcessTermScope<'_>) -> R,
+        run: impl for<'short> FnOnce(&'short mut dreamvm_gc::ProcessTermScope<'scope>) -> R,
     ) -> R {
-        let mut run = Some(run);
-        let mut result = None;
-        self.heap.borrow_mut().with_current_scope(&mut |scope| {
-            result = Some(run.take().expect("one current heap loan")(scope));
-        });
-        result.expect("one current heap loan invokes its callback")
+        let mut scope = self.borrow_mut();
+        run(&mut scope)
     }
 
     /// Attempt the original binary-match transaction inside this heap loan.
@@ -52,23 +63,8 @@ impl<'scope> ProcessTermContext<'scope> {
         Result<Option<dreamvm_gc::ProcessRegionTermTailBuildAttempt>, E>,
         dreamvm_term::RegionSetTermBuildRejection,
     > {
-        let mut prepare = Some(prepare);
-        let mut failure = None;
-        let result = self.heap.borrow_mut().try_binary_match_source_tail_build(
-            lease,
-            word,
-            &mut |source| match prepare.take().expect("one original match preparation")(source) {
-                Ok(plan) => Ok(plan),
-                Err(error) => {
-                    failure = Some(error);
-                    Err(())
-                }
-            },
-        )?;
-        Ok(match result {
-            Ok(built) => Ok(built),
-            Err(()) => Err(failure.expect("original match preparation refusal")),
-        })
+        self.borrow_mut()
+            .try_binary_match_source_tail_build(lease, word, prepare)
     }
 
     /// Append one cons through this exact current heap lender, if it fits.
@@ -82,7 +78,7 @@ impl<'scope> ProcessTermContext<'scope> {
         head: ExecutionWord,
         tail: ExecutionWord,
     ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.heap.borrow_mut().try_put_list(head, tail)
+        self.borrow_mut().try_put_list(head, tail)
     }
 
     /// Append one tuple through this exact current heap lender, if it fits.
@@ -94,7 +90,7 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         fields: &[ExecutionWord],
     ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.heap.borrow_mut().try_put_tuple(fields)
+        self.borrow_mut().try_put_tuple(fields)
     }
 
     /// Attempt the canonical nonmoving stateless result transaction through this
@@ -117,9 +113,10 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_gc::ProcessRegionTermTailBuildAttempt,
         dreamvm_gc::ProcessRegionTermTailBuildFailure<dreamvm_atom_table::AtomTableError>,
     > {
-        self.heap
-            .borrow_mut()
-            .try_stateless_term_tail_build(lease, plan, pins, atoms)
+        self.borrow_mut()
+            .try_term_tail_build(lease, plan, pins, |atom: erly_symbols::Atom| {
+                atoms.intern(atom.as_str())
+            })
     }
 
     /// Resolve one original resident map selection without moving its source.
@@ -147,8 +144,7 @@ impl<'scope> ProcessTermContext<'scope> {
             dreamvm_term::RegionSetPersistentMapPairFailure<core::convert::Infallible>,
         ),
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .try_install_resident_get_map_elements_selection(lease, selection, capability)
     }
 
@@ -176,31 +172,29 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_gc::ProcessRegionMapUpdatePointAttempt,
         dreamvm_gc::ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
     > {
-        self.heap
-            .borrow_mut()
-            .try_install_nonmoving_map_update_point(
-                lease,
-                update_generation,
-                current_map,
-                key,
-                value,
-                hash,
-                route,
-                promotion,
-            )
+        self.borrow_mut().try_install_nonmoving_map_update_point(
+            lease,
+            update_generation,
+            current_map,
+            key,
+            value,
+            hash,
+            route,
+            promotion,
+        )
     }
 
     /// Bind one exact process term scope for this run slice.
     #[must_use]
     pub fn new(scope: &'scope mut dreamvm_gc::ProcessTermScope<'_>) -> Self {
         Self {
-            heap: RefCell::new(scope),
+            heap: Cell::new(Some(scope.reborrow())),
             _thread_bound: PhantomData,
         }
     }
 
     pub(super) fn nil(&self) -> ExecutionWord {
-        self.heap.borrow().nil()
+        self.borrow().nil()
     }
 
     /// The copy an earlier move of this activated literal left in this
@@ -215,7 +209,7 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         selection: &dreamvm_term::ActivatedModuleLiteralSelection<'_>,
     ) -> Option<ExecutionWord> {
-        self.heap.borrow().reused_module_literal_word(selection)
+        self.borrow().reused_module_literal_word(selection)
     }
 
     /// Construct one small integer under this exact process scope.
@@ -228,7 +222,7 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         value: i64,
     ) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError> {
-        self.heap.borrow().small_word(value)
+        self.borrow().small(value)
     }
 
     /// Construct one canonical atom under this exact process scope.
@@ -241,7 +235,7 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         atom: &AtomIndex,
     ) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError> {
-        self.heap.borrow().atom_word(atom)
+        self.borrow().atom(atom)
     }
 
     /// Project one resident cons into caller-owned unpublished slots.
@@ -258,8 +252,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::RegionSetResidentListCell,
         dreamvm_term::RegionSetTermProjectionRejection,
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .project_list_cell_into(source_slot, head_slot)
     }
 
@@ -354,8 +347,7 @@ impl<'scope> ProcessTermContext<'scope> {
         index: usize,
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .project_tuple_element_into(tuple, index, output_slot)
     }
 
@@ -370,8 +362,7 @@ impl<'scope> ProcessTermContext<'scope> {
         fun: ExecutionWord,
         output_slots: &mut [ExecutionWord],
     ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .project_fun_environment_into(fun, output_slots)
     }
 
@@ -393,8 +384,7 @@ impl<'scope> ProcessTermContext<'scope> {
         index: usize,
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, dreamvm_term::RegionSetFunEnvironmentProjectionRejection> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .project_fun_environment_element_into(fun, index, output_slot)
     }
 
@@ -410,8 +400,7 @@ impl<'scope> ProcessTermContext<'scope> {
         fields: &[AtomIndex],
         output_slots: &mut [ExecutionWord],
     ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .project_native_record_fields_into(record, fields, output_slots)
     }
 
@@ -430,37 +419,37 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::RegionSetNativeRecordFieldProjection,
         dreamvm_term::RegionSetTermProjectionRejection,
     > {
-        self.heap.borrow_mut().project_native_record_field_into(
-            record,
-            identity,
-            field,
-            output_slot,
-        )
+        self.borrow_mut()
+            .project_native_record_field_into(record, identity, field, output_slot)
     }
 
     /// Read cumulative semantic construction from this exact process heap.
     #[doc(hidden)]
     #[must_use]
     pub fn committed_allocation_words(&self) -> u64 {
-        self.heap.borrow().committed_allocation_words()
+        self.borrow().committed_allocation_words()
     }
 
     #[doc(hidden)]
     #[must_use]
     pub fn observation(&self) -> ProcessHeapObservation {
-        self.heap.borrow().observation()
+        ProcessHeapObservation::from_gc(self.borrow().observation())
     }
 
     pub(super) fn set_max_minor_gcs(&self, value: u16) {
-        self.heap.borrow_mut().set_max_minor_gcs(value);
+        self.borrow_mut().set_max_minor_gcs(value);
     }
 
     pub(super) fn set_min_bin_vheap_size(&self, value: usize) -> usize {
-        self.heap.borrow_mut().set_min_bin_vheap_size(value)
+        self.borrow_mut().set_min_bin_vheap_size(value)
     }
 
     pub(super) fn with_atom_word(&self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord)) {
-        self.heap.borrow_mut().with_atom_word(atom, install);
+        let word = self
+            .borrow()
+            .atom(atom)
+            .expect("an AtomIndex always fits the execution-word atom payload");
+        install(word);
     }
 
     /// Lend one execution word through a non-escaping resident term view.
@@ -473,7 +462,7 @@ impl<'scope> ProcessTermContext<'scope> {
         word: ExecutionWord,
         read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>),
     ) -> Result<(), RegionSetTermRefRejection> {
-        self.heap.borrow_mut().with_term_ref(word, read)
+        self.borrow_mut().with_term_ref(word, read)
     }
 
     /// Project the existing scalar lexical class decision without exposing a
@@ -499,7 +488,7 @@ impl<'scope> ProcessTermContext<'scope> {
             }
             _ => {}
         }
-        self.heap.borrow_mut().owner_lexical_class(word)
+        self.borrow_mut().owner_lexical_class(word)
     }
 
     /// Project the existing Small ordering guard result for one resident word.
@@ -519,7 +508,7 @@ impl<'scope> ProcessTermContext<'scope> {
             }
             _ => {}
         }
-        self.heap.borrow_mut().owner_lexical_small(word)
+        self.borrow_mut().owner_lexical_small(word)
     }
 
     /// Project the 3-word identity of an internal ordinary reference for this resident word,
@@ -565,7 +554,7 @@ impl<'scope> ProcessTermContext<'scope> {
         if let Some(immediate) = immediate {
             return Ok(Ok(dreamvm_term::RegionSetExactProbe::Immediate(immediate)));
         }
-        self.heap.borrow_mut().owner_lexical_exact_probe(word)
+        self.borrow_mut().owner_lexical_exact_probe(word)
     }
 
     /// Return the watched-ref ordinal and fixed OTP reply or DOWN
@@ -632,7 +621,7 @@ impl<'scope> ProcessTermContext<'scope> {
         right: ExecutionWord,
         read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>, RegionSetTermRef<'term>),
     ) -> Result<(), RegionSetTermRefRejection> {
-        self.heap.borrow_mut().with_term_ref_pair(left, right, read)
+        self.borrow_mut().with_term_ref_pair(left, right, read)
     }
 
     /// Run one bounded operand-local semantic read against this exact heap.
@@ -649,16 +638,14 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
         dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
     > {
-        self.heap
-            .borrow_mut()
-            .start_or_resume_lexical_semantic_pair(
-                workspace,
-                capability,
-                purpose,
-                left,
-                right,
-                work_budget,
-            )
+        self.borrow_mut().start_or_resume_lexical_semantic_pair(
+            workspace,
+            capability,
+            purpose,
+            left,
+            right,
+            work_budget,
+        )
     }
 
     /// Run one bounded exact hash against this exact heap.
@@ -673,9 +660,12 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
         dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
     > {
-        self.heap
-            .borrow_mut()
-            .start_or_resume_lexical_semantic_hash(workspace, capability, operand, work_budget)
+        self.borrow_mut().start_or_resume_lexical_semantic_hash(
+            workspace,
+            capability,
+            operand,
+            work_budget,
+        )
     }
 
     /// Retain the selected source map's payload-owner-free semantic plan.
@@ -690,9 +680,12 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     > {
-        self.heap
-            .borrow_mut()
-            .prepare_map_update_semantic_plan_receipt(lease, source, update_generation, source_role)
+        self.borrow_mut().prepare_map_update_semantic_plan_receipt(
+            lease,
+            source,
+            update_generation,
+            source_role,
+        )
     }
 
     /// Classify one current resident map source.
@@ -705,7 +698,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateSourceKind,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     > {
-        self.heap.borrow_mut().map_update_source_kind(lease, source)
+        self.borrow_mut().map_update_source_kind(lease, source)
     }
 
     /// Return one current resident Flat map's exact pair count.
@@ -715,9 +708,7 @@ impl<'scope> ProcessTermContext<'scope> {
         lease: &SchedulerTermLease,
         source: ExecutionWord,
     ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
-        self.heap
-            .borrow_mut()
-            .map_update_flat_pair_count(lease, source)
+        self.borrow_mut().map_update_flat_pair_count(lease, source)
     }
 
     /// Prepare one Flat point-order candidate root.
@@ -734,16 +725,14 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     > {
-        self.heap
-            .borrow_mut()
-            .prepare_map_update_flat_key_root_need(
-                lease,
-                update_generation,
-                source_role,
-                source,
-                pair,
-                workspace,
-            )
+        self.borrow_mut().prepare_map_update_flat_key_root_need(
+            lease,
+            update_generation,
+            source_role,
+            source,
+            pair,
+            workspace,
+        )
     }
 
     /// Compare a Flat insertion candidate or request its ordinary key root.
@@ -767,7 +756,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap.borrow_mut().prepare_map_update_flat_key_order(
+        self.borrow_mut().prepare_map_update_flat_key_order(
             lease,
             update_generation,
             source_role,
@@ -791,7 +780,7 @@ impl<'scope> ProcessTermContext<'scope> {
         source_role: usize,
         hash: u64,
     ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
-        self.heap.borrow_mut().map_update_candidate_count(
+        self.borrow_mut().map_update_candidate_count(
             lease,
             receipt,
             source,
@@ -815,7 +804,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateCandidateRouteReport,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     > {
-        self.heap.borrow_mut().map_update_candidate_route_report(
+        self.borrow_mut().map_update_candidate_route_report(
             lease,
             receipt,
             source,
@@ -841,8 +830,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .prepare_map_update_resident_semantic_root_need(
                 lease,
                 receipt,
@@ -878,8 +866,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .start_or_resume_map_update_candidate_equality(
                 lease,
                 receipt,
@@ -918,17 +905,15 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .borrow_mut()
-            .start_or_resume_map_update_rooted_hash(
-                lease,
-                update_generation,
-                root_role,
-                roots,
-                workspace,
-                capability,
-                work_budget,
-            )
+        self.borrow_mut().start_or_resume_map_update_rooted_hash(
+            lease,
+            update_generation,
+            root_role,
+            roots,
+            workspace,
+            capability,
+            work_budget,
+        )
     }
 
     /// Start one source-preserving resident portable-hash cursor.
@@ -942,8 +927,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::RegionSetPortableHashSession,
         dreamvm_term::RegionSetPortableHashRejection,
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .start_portable_hash_session(lease, source, algorithm)
     }
 
@@ -954,8 +938,7 @@ impl<'scope> ProcessTermContext<'scope> {
         lease: &SchedulerTermLease,
         session: &mut dreamvm_term::RegionSetPortableHashSession,
     ) -> Result<usize, dreamvm_term::RegionSetPortableHashRejection> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .refresh_portable_hash_session_after_collection(lease, session)
     }
 
@@ -970,8 +953,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::RegionSetPortableHashProgress,
         dreamvm_term::RegionSetPortableHashRejection,
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .advance_portable_hash_session(lease, session, work_budget)
     }
 
@@ -997,23 +979,21 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .borrow_mut()
-            .start_or_resume_map_update_semantic_pair(
-                lease,
-                update_generation,
-                workspace,
-                roots,
-                capability,
-                purpose,
-                left,
-                left_resident_role,
-                left_activated_ordinal,
-                right,
-                right_resident_role,
-                right_activated_ordinal,
-                work_budget,
-            )
+        self.borrow_mut().start_or_resume_map_update_semantic_pair(
+            lease,
+            update_generation,
+            workspace,
+            roots,
+            capability,
+            purpose,
+            left,
+            left_resident_role,
+            left_activated_ordinal,
+            right,
+            right_resident_role,
+            right_activated_ordinal,
+            work_budget,
+        )
     }
 
     /// Resume one yielding pair through the original process heap owner.
@@ -1038,8 +1018,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .start_or_resume_yielding_map_update_semantic_pair(
                 lease,
                 update_generation,
@@ -1077,21 +1056,19 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedResidentMapSnapshotProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .borrow_mut()
-            .start_or_resume_resident_map_snapshot(
-                lease,
-                snapshot_generation,
-                workspace,
-                roots,
-                capability,
-                source_role,
-                position,
-                direction,
-                role,
-                order,
-                work_budget,
-            )
+        self.borrow_mut().start_or_resume_resident_map_snapshot(
+            lease,
+            snapshot_generation,
+            workspace,
+            roots,
+            capability,
+            source_role,
+            position,
+            direction,
+            role,
+            order,
+            work_budget,
+        )
     }
 
     /// Reproject one completed rooted GetMapElements selection.
@@ -1111,8 +1088,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedGetMapElementsSelectionBatch,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .finish_map_update_get_map_elements_selection(
                 lease,
                 update_generation,
@@ -1144,17 +1120,15 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .borrow_mut()
-            .start_or_resume_map_update_activated_hash(
-                lease,
-                update_generation,
-                activated_ordinal,
-                workspace,
-                capability,
-                operand,
-                work_budget,
-            )
+        self.borrow_mut().start_or_resume_map_update_activated_hash(
+            lease,
+            update_generation,
+            activated_ordinal,
+            workspace,
+            capability,
+            operand,
+            work_budget,
+        )
     }
 
     /// Complete one GetMapElements selection in the final lexical read before
@@ -1169,8 +1143,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_term::PreparedGetMapElementsSelectionBatch,
         dreamvm_term::PreparedLexicalSemanticWorkspaceRejection,
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .finish_get_map_elements_selection(workspace, capability, map)
     }
 
@@ -1187,13 +1160,17 @@ impl<'scope> ProcessTermContext<'scope> {
         tail: &mut Option<OwnedBitstringBytes>,
         mode: RegionSetWritableAppendMode,
     ) -> Result<dreamvm_gc::ProcessRegionWritableAppendCommit, ResidentWritableAppendFailure> {
-        self.heap.borrow_mut().install_active_writable_append(
-            lease,
-            roots,
-            source_root_ordinal,
-            tail,
-            mode,
-        )
+        self.borrow_mut()
+            .prepare_active_writable_append_from_roots(
+                lease,
+                source_root_ordinal,
+                tail,
+                mode,
+                roots,
+            )
+            .map_err(ResidentWritableAppendFailure::Preparation)?
+            .install()
+            .map_err(ResidentWritableAppendFailure::Install)
     }
 
     /// Fill one committed unpublished writer suffix allocation-free.
@@ -1204,8 +1181,7 @@ impl<'scope> ProcessTermContext<'scope> {
         tail_start: u64,
         tail: &OwnedBitstringBytes,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .finish_active_writable_tail(writer, tail_start, tail)
     }
 
@@ -1215,9 +1191,7 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         writer: ExecutionWord,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
-        self.heap
-            .borrow_mut()
-            .finalize_fresh_writable_binary(writer)
+        self.borrow_mut().finalize_fresh_writable_binary(writer)
     }
 
     /// Start one bounded immutable detach for a selected Rustler load-info root.
@@ -1318,9 +1292,7 @@ impl<'scope> ProcessTermContext<'scope> {
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
     ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.heap
-            .borrow_mut()
-            .detach_owned_term_cohort(lease, roots)
+        self.borrow_mut().detach_owned_term_cohort(lease, roots)
     }
 
     pub(super) fn start_owned_term_cohort_detach(
@@ -1331,8 +1303,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_gc::ProcessOwnedTermCohortDetachSession,
         dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .start_owned_term_cohort_detach(lease, roots)
     }
 
@@ -1344,8 +1315,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
         dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
     > {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .advance_owned_term_cohort_detach(lease, session)
     }
 
@@ -1354,8 +1324,7 @@ impl<'scope> ProcessTermContext<'scope> {
         session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
         need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
     ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .reserve_owned_term_cohort_detach_capacity(session, need)
     }
 
@@ -1364,8 +1333,7 @@ impl<'scope> ProcessTermContext<'scope> {
         session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
         need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
     ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .prepare_owned_term_cohort_detach_semantic_root(session, need)
     }
 
@@ -1375,8 +1343,7 @@ impl<'scope> ProcessTermContext<'scope> {
         session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
         need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
     ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .fulfill_owned_term_cohort_detach_semantic_root(lease, session, need)
     }
 
@@ -1385,8 +1352,7 @@ impl<'scope> ProcessTermContext<'scope> {
         lease: &SchedulerTermLease,
         session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .refresh_owned_term_cohort_detach_after_collection(lease, session)
     }
 
@@ -1395,8 +1361,7 @@ impl<'scope> ProcessTermContext<'scope> {
         lease: &SchedulerTermLease,
         session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.heap
-            .borrow_mut()
+        self.borrow_mut()
             .finish_owned_term_cohort_detach(lease, session)
     }
 }

@@ -30,6 +30,15 @@ The dispatcher returns control for:
 - code loading and callable-generation admission retries;
 - hibernation, debugging, introspection and scheduler-owned materialization.
 
+After each completed instruction, `ResidentOps` checks the resident's inline
+slot request cell. GC and system-task requests retain their original yield
+priority, while required inbox-prefix service remains set until its owner
+acknowledges it. The check stays at the same instruction, IP,
+reduction and signal-fetch boundary without a per-instruction backend action
+callback. Direct lowered call sites continue to use their immutable BIF and
+process-BIF indices; dynamic `apply` targets and argument-dependent reduction
+costs remain runtime-classified.
+
 No opcode or synchronous BIF body may block the scheduler while waiting for
 I/O, another process, or module loading. Filesystem preparation and genuine
 async operations cross the owning service or trap boundary. A retained

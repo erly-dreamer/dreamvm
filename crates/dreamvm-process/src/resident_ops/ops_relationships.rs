@@ -468,7 +468,7 @@ impl<'a> ResidentOps<'a> {
             true
         });
         if normal_kills && delivered {
-            self.backend.arm_pending_self_signal_drain();
+            self.request_pending_self_signal_drain();
         }
         delivered
     }
@@ -515,7 +515,7 @@ impl<'a> ResidentOps<'a> {
             true
         });
         if delivered && target == sender {
-            self.backend.arm_pending_self_signal_drain();
+            self.request_pending_self_signal_drain();
         }
         delivered
     }

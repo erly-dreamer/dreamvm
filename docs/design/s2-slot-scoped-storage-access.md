@@ -24,7 +24,8 @@ Three things change, and nothing else:
 2. **Construction** of direct cons and tuple cells writes under the segment,
    with no root admission and no stateless-BIF request object.
 3. **Dispatch obligations** fold into one word, and the three-layer
-   `take_instruction_action` hook becomes a `Cell` load.
+   `take_instruction_action` callback becomes a direct read of resident slot
+   request state at the same postlude boundary.
 
 Measured targets, 2026-10-18 attribution, instructions:u per op, tip:
 
@@ -36,17 +37,17 @@ Measured targets, 2026-10-18 attribution, instructions:u per op, tip:
 | read-loan layer (M2), gen_server call | 1.5k | 107.3k | under 22k |
 | `is_tagged_tuple` per skipped message (sel) | 0 | 1,629 | under 100 |
 | `put_list` rooted build, per cons | ~130 | ~1,505 | under 200 |
-| dispatch prologue and postlude, per instruction | baseline prologue | ~400-630 | baseline prologue + one word test |
+| dispatch prologue and postlude, per instruction | baseline prologue | ~400-630 | baseline prologue + one obligations word and one slot-action check |
 
-## 1. What the per-word proof is today
+## 1. Original per-word proof path
 
-Every operand read takes this path (ring, gen_server, selective receive and
-the native host loop all reach it):
+Before slot-scoped qualification, each operand read took this path (ring,
+gen_server, selective receive and the native host loop all reached it):
 
 ```text
 interp with_lexical_operand / selected_operand_class   (interp resident/lexical.rs:2461, lib.rs:9291)
  -> ProcessTermContext::with_term_ref / owner_lexical_class
-      RefCell<&mut dyn CurrentProcessHeapBackend>     (process resident_ops.rs:888, term_context.rs:495, :507)
+      RefCell<&mut dyn CurrentProcessHeapBackend>     (historical process resident_ops.rs and term_context.rs)
  -> ProcessTermScope::with_term_ref / owner_lexical_class   (gc heap/scope_read.rs:273, :284)
  -> RegionSetOwner::with_owner_term_ref / owner_lexical_class  (term storage/owner_read.rs:138, :157)
       LiveB5Source::open_region_set_detach              (storage.rs:7371)
@@ -62,7 +63,7 @@ interp with_lexical_operand / selected_operand_class   (interp resident/lexical.
         (semantic_source.rs:165-198)
 ```
 
-`RegionSetOwner::with_owner_term_read_loan` (`term_ref.rs:146`) is the
+`RegionSetOwner::with_owner_term_read_loan` (`term_ref.rs:146`) was the
 multi-read form, and its own doc comment states the cost model: "Each word is
 decoded and qualified at its own read". The source it shares is opened lazily
 per loan (`term_ref.rs:52-67`), and a loan lives for one operation.
@@ -85,20 +86,19 @@ names the one sentence of ADR 0041 it does amend.
 | # | Invariant | Evidence | Holds? | Needs S1? |
 | --- | --- | --- | --- | --- |
 | J1 | B5 storage moves only through `&mut RegionSetOwner`. | `RegionSetOwner` is one `handle: Option<B5Handle>` (`storage.rs:1944`). Growth, collection and moving installs take the handle out (`owner_term_build.rs:706-711` is one example) under `&mut self`. A scan of `storage.rs` for raw writes inside `&self` methods finds one hit, `prepare_term_build_candidate` (`:12108`), and it writes a fresh draft, not the live allocation. Every other storage submodule is `#![forbid(unsafe_code)]` except `direct_copy.rs`, `flat_copy_size.rs`, `fragment_copy.rs`, and `binary_match_range_evidence.rs`, none of which writes the live owner. The only `&self` interior mutation is a match-context cursor (`bit_position: Cell<u64>`, `storage.rs:836`), which does not change geometry. | Yes | No |
-| J2 | One `ProcessTermScope` holds the heap exclusively for a whole dispatcher run. | `ProcessTermScope { heap: &'scope mut ProcessHeap }` (gc `heap.rs:292`), minted by `with_term_scope` (`heap.rs:870`) inside the lease projection (`resident_store.rs:9717`). The slot builds one `ProcessTermContext::new(&mut heap_scope)` per run and hands it to the dispatcher, the native entry and the fitting-send callback (`run_loop/mod.rs:7505-7516`). `CurrentProcessHeapBackend` has exactly one implementor, `ProcessTermScope` (`heap_backend.rs:5`). The native host loop and interpreter loans all route through `ProcessTermScope::with_term_read_loan` (`scope_read.rs:197`; callers `interp lib.rs:18563`, `selected_native_entry.rs:2820`). | Yes | No: the lease already confers `&mut`. S1 removes re-proof cost; it does not create the exclusivity. |
+| J2 | One `ProcessTermScope` holds the heap exclusively for a whole dispatcher run. | `ProcessTermScope { heap: &'scope mut ProcessHeap }` (gc `heap.rs:292`), minted by `with_term_scope` (`heap.rs:870`) inside the lease projection (`resident_store.rs:9717`). The slot builds one `ProcessTermContext::new(&mut heap_scope)` per run and hands it to the dispatcher, native entry and fitting-send callback. `ProcessTermContext` holds a typed `ProcessTermScope::reborrow()` in `Cell<Option<ProcessTermScope>>`; the nested scope shares the parent's segment and policy, and a checked guard restores it on normal return and unwind. Higher-ranked read callbacks and purpose-specific result types prevent heap views from escaping. The native host loop and interpreter loans use the same context (`interp lib.rs:18563`, `selected_native_entry.rs:2820`). | Yes | No: the lease already confers `&mut`; the context preserves that typed authority. |
 | J3 | The owner's term domain cannot terminalize while its scheduler runs. | Each scheduler `ProcessState` owns one `SchedulerTermLease` (`process table.rs:9703`), which holds a strong `Arc<TermDomainState>` (`term_domain.rs:604-607`). The marker holds a `Weak` to the same state (`term_domain.rs:1244-1249`), and `validate_domain_liveness` is only that `Weak::upgrade` (`:1328`). With a strong count held, it cannot fail. Equality of the two pointers is one compare, already used by `advance_scope_epoch` (`:1550`). | Yes, given one compare at segment open | No |
 | J4 | Immediate words are canonical by decode. | `decode_execution_word` rejects out-of-range smalls and atom indexes (`execution_word.rs:876-907`). Atom words are minted only from registry indexes. Reachability already skips registry membership on the same ground (`execution_word.rs:631-632`). | Yes | No |
 | J5 | Cold descriptor payloads are qualified at installation. | ADR 0041: "complete qualified descriptor payload installation before a reference can name that slot". Installation and reuse need exclusive owner authority (J1). Per-read `validate()` of BigInt, Float, MagicRef and Fun payloads (`storage.rs:8290-8340`) re-checks immutable bytes. | Yes | No |
 | J6 | Heap interiors are valid words of this owner. | Construction admits every stored word (data.md S8), and relocation "rewrites and validates every root and interior" before the swap (ADR 0049). Holder words outside the heap are the only class a missing-root bug can make stale. | Yes | No |
 | J7 | VM wire identity is a dynamic observation. | `runtime-operation-costs.md`: "A physical heap loan also does not freeze mutable VM wire identity." Only identity-bearing operations (pid, port and ref compare, hash, format, ETF) consult it. Class tests, tuple tests, element reads and immediate compares do not. | Yes | No |
-| J8 | Per-instruction gate state is process-local and owner-thread-only. | Every field the loop tests (`lib.rs:9836-10069`) lives in the interpreter `ProcessImpl` (`lib.rs:4431`) inside the leased task, or in the slot's `ProcessBifCtx`. Cross-thread events arrive as signals, epochs or staged arrivals and are polled at receive, call and yield points, not per instruction. | Yes | Exclusivity: no. The three sched-side request flags live in S1-fenced files, so moving them waits for S1 commit 7. |
-| J9 | The sched-side self-request flags are slot-scoped one-shots. | They are three `bool`s in the resident body (`resident_store.rs:1122-1124`), lent to the scope as `&mut bool` (`:11201-11203`), cleared at slot entry (`clear_slot_entry_one_shots`, process `backend.rs:1033-1037`, called from `run_slot`), and armed only from the owner thread through `ResidentOps`. | Yes | Ordering only |
+| J8 | Per-instruction gate state is process-local and owner-thread-only. | Every field the loop tests lives in the interpreter `ProcessImpl` inside the leased task, or in the slot's `ProcessBifCtx`. Cross-thread events arrive as signals, epochs or staged arrivals and are polled at receive, call and yield points, not per instruction. | Yes | No |
+| J9 | Slot yield requests are owner-thread one-shots, while required inbox-prefix service is a retained level. | `ResidentBodyContents` owns `ResidentSlotRequests`: GC and system-task bits clear at slot entry or when selected, while the separate prefix-service `Cell<bool>` is refreshed from `RequiredInboxPrefix::needs_service` and remains set until that owner acknowledges completion. `ResidentOps` reads the cell directly after each completed instruction; no callback-table action dispatch occurs. | Yes | No |
 
-S2 needs none of S1's custody changes for correctness. The deep-dive's
-statement that slot-scoped storage "needs exclusive owner access for the
-segment, which is M1" is true of the access but not of the work: the access
-exists today (J2). S1 and S2 are independent in soundness and additive in
-gain. S2 commits 6 and 8 wait for S1 only because they edit S1's files.
+The storage qualification law needs no additional S1 custody change: the
+exclusive scope already exists (J2). The resident request cell and typed term
+lender in section 5.2 do depend on the exact body and scope remaining together
+for the run lease; the callbacks borrow those authorities directly.
 
 ## 3. Proof sites
 
@@ -118,7 +118,7 @@ gain. S2 commits 6 and 8 wait for S1 only because they edit S1's files.
 | `try_rooted_cons_build` root admission (`owner_term_build.rs:790-804`) and its source openings (`:805-810`, `storage.rs:11365`) | `root_scan_identity` plus two `admit` calls and up to three openings per cons | Deleted for register and immediate operands (J6). Writes go through the segment append (section 4.4). |
 | `ResidentPutListRequest` on the fitting path (`interp dispatch/data.rs:417-467`, `resident/stateless_prepare.rs:525-565`) | request object, generation check, instruction re-read from the module, operand compare | Deleted for the fitting case. The request path stays for a capacity miss and for compound literal operands. |
 | Per-instruction gates (`interp lib.rs:9836`, `:9842`, `:9862`, `:9897`, `:9906`, `:9924`, `:9931`, `:9934`, `:9936`, `:9953`, `:10043`, `:10056`, `:10060`, `:10024`, `:10069`) | about 15 tests and 2 stores per instruction | Behind one obligations word (section 5). |
-| `finish_successful_instruction_postlude` -> `ResidentOps::take_instruction_action` (`lib.rs:10451-10458`, process `ops_signals.rs:313`, callback table `backend.rs:168`, sched `callbacks.rs:1889`, lease `resident_store.rs:11795-11813`) | three crate layers to read three `bool`s | One `Cell<u8>` load folded into the obligations test. |
+| `finish_successful_instruction_postlude` -> `ResidentOps::take_instruction_action` | three crate layers and a callback-table lookup after each instruction | Direct read of the resident one-shot cell and separate signal-service level; action boundary unchanged. |
 | `msacc::transition_home_phase` (`bif-erlang msacc.rs:296-317`) | VM-global `Mutex` plus SipHash entry per phase change, even with msacc off | Per-home atomic phase; the lock only while enabled or gathering (section 7). |
 
 ### 3.2 Kept
@@ -217,10 +217,13 @@ publication (`ProcessTable::with_initial_term_scope`, `table.rs:13715`, and
 `self.region.owner_mut()` (exclusive). The compiler finds every one. There is
 no convention to forget.
 
-`ProcessTermContext` (dreamvm-process) is unchanged in commits 2 to 5. Its
-`RefCell<&mut dyn CurrentProcessHeapBackend>` costs a flag set, a vtable call
-and a flag reset per read, roughly 15 instructions. Commit 8 removes it after
-S1 finishes with `resident_ops.rs`.
+`ProcessTermContext` now stores a typed reborrow of the exact `ProcessTermScope`
+in `Cell<Option<ProcessTermScope>>`. The reborrow shares the parent's segment
+and policy and cannot outlive its mutable borrow. A private guard takes the
+scope for one operation and restores it in `Drop`, including during unwinding.
+This removes the single-implementor `CurrentProcessHeapBackend` trait and its
+vtable without erasing the scope lifetime or weakening the higher-ranked view
+boundary.
 
 ### 4.3 Views
 
@@ -310,25 +313,32 @@ implies all fields `None` at the top of every iteration in debug builds.
 
 ```text
 loop:
-    if (gates.bits | slot_requests.get()) != 0 { slow_prologue(); }   // today's checks
+    if gates.bits != 0 { slow_prologue(); }   // today's checks
     module switch; fetch; cost = static; fcalls -= cost; steps += 1
     yield test (unchanged); external-call admission (only for call opcodes)
     dispatch_instr
+    successful postlude: slot_requests.take_instruction_action(preemptible)
 ```
 
 ### 5.2 Scheduler request flags
 
-The body's three `bool`s (`resident_store.rs:1122-1124`) become one
-`ResidentSlotRequests(Cell<u8>)` in dreamvm-process. The body owns it.
-`ActiveBeamResidentScope` borrows `&'scope ResidentSlotRequests` instead of
-three `&mut bool`. `ResidentOps` binding receives the same shared reference,
-and the dispatcher reads it inline. `arm_pending_self_*` becomes a bit set
-through the reference. `take_instruction_action`, its callback-table entry,
-the sched callback, and the lease's `take_self_*` methods are deleted.
-`clear_slot_entry_one_shots` stores zero. The yield and drain actions move
-from the postlude of instruction N to the prologue of instruction N+1. No
-work runs between the two, so the yield IP, reductions and drain point are
-unchanged.
+`ResidentBodyContents` owns one `ResidentSlotRequests`. Its `Cell<u8>` holds
+the GC and system-task one-shots; a separate `Cell<bool>` holds whether the
+retained `RequiredInboxPrefix` still needs service.
+`ActiveBeamResidentScope` and the fitting-send binding borrow the same cell.
+`ResidentOps` reads and updates it directly, so the completed-instruction
+action check no longer crosses the mutable callback table, scheduler callback
+and lease accessor.
+Production `take_self_*` lease accessors and callback entries are removed;
+test-only lease helpers remain for ownership tests.
+
+Slot entry clears only the GC/system one-shots, then refreshes the separate
+prefix-service level from the resident owner. Exact fetch and Service
+acknowledgment paths update that level. Required prefix work remains pending
+across dispatcher reentry, and one-shot cleanup cannot clear it. GC still
+precedes system-task yield, which precedes signal drain, at the
+same successful-instruction postlude as before. The original IP, reduction
+debit, and signal-fetch boundary do not move.
 
 ## 6. ADR effect
 
@@ -505,14 +515,10 @@ series ends with one `just preflight`.
    interp files that assign the moved fields. It does not touch S1's six call
    sites (`lib.rs:17779`, `:20228`, `:20269`, `:20302`, `:20424`, `:22085`).
    Parallel with S1, with a rebase if line drift collides.
-6. **perf(runtime): read the slot's self-requests inline.** Section 5.2. Files:
-   process `resident_ops.rs`, `resident_ops/ops_signals.rs`,
-   `resident_ops/backend.rs`; sched `process_kernel/callbacks.rs`,
-   `resident_store.rs` (body fields and `ActiveBeamResidentScope`); interp
-   postlude; the native-host drive's `ResidentOps` binding
-   (`process_kernel/kernel/rust_host.rs:2849`), which also clears the cell per
-   drive as the dispatcher run does. All are S1-fenced, so this lands **after
-   S1 commit 7**.
+6. **perf(runtime): read the slot's self-requests inline.** Delivered as
+   described in section 5.2. The cell follows the resident body and is shared
+   by interpreter, native entry and fitting-send consumers. The postlude keeps
+   the same instruction boundary.
 7. **perf(dreamvm-bif-erlang, dreamvm-sched): keep phase accounting
    scheduler-local.** Section 7. Files: bif-erlang `msacc.rs`,
    `vm_registries.rs` (msacc fields); sched `run_loop/mod.rs` (slot prologue
@@ -521,12 +527,10 @@ series ends with one `just preflight`.
    call-site cache bit. Parallel with S1. It needs S4's agreement if S4 is
    editing `native_code_service.rs`.
 8. **perf(dreamvm-process): lend scope terms without a dynamic backend.**
-   `ProcessTermContext` holds `&ProcessTermScope` with a `Cell` borrow flag,
-   and the single-implementor trait is deleted. Files: process
-   `resident_ops.rs` (`CurrentProcessHeapBackend`, `ProcessTermContext`),
-   `resident_ops/heap_backend.rs`, `resident_ops/term_context.rs`. After S1
-   commit 7. Kept only if counters show the RefCell and vtable at 5% or more
-   of the residual read layer, which is ADR 0051's readability bar.
+   Delivered with a typed, panic-safe `Cell<Option<ProcessTermScope>>` holding
+   a same-segment reborrow and HRTB consumer boundaries. The
+   single-implementor trait and its backend module are deleted. No additional
+   performance claim is made here.
 9. **docs: accept ADR 0060.** ADR status, ADR 0041 and 0049 status lines, the
    decisions README, `docs/crates/dreamvm-term.md`, `dreamvm-gc.md` and
    `dreamvm-interp.md` (segment, mint law, construction, obligations), the

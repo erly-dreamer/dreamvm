@@ -153,7 +153,7 @@ impl<'a> ResidentOps<'a> {
         });
         match committed {
             Some(true) => {
-                self.backend.arm_pending_self_system_task();
+                self.slot_requests.requests().request_self_system_task();
                 Admission::Accepted
             }
             Some(false) => Admission::Retry,
@@ -270,7 +270,7 @@ impl<'a> ResidentOps<'a> {
                 process.request_gc(request);
             }
         });
-        self.backend.arm_pending_self_gc();
+        self.slot_requests.requests().request_self_gc();
     }
 
     /// Subscribe a resident to one native kernel signal source.
@@ -307,17 +307,27 @@ impl<'a> ResidentOps<'a> {
     /// self-signal work remains pending until its original Service completes.
     #[doc(hidden)]
     pub fn take_instruction_action(&mut self, preemptible: bool) -> ResidentInstructionAction {
-        self.backend.take_instruction_action(preemptible)
+        self.slot_requests
+            .requests()
+            .take_instruction_action(preemptible, self.slot_requests.prefix_service_is_retained())
     }
 
     /// Clear slot-local one-shot yield obligations before a resident runs.
     pub fn clear_slot_entry_one_shots(&mut self) {
-        self.backend.clear_slot_entry_one_shots();
+        let prefix_needs_service = self.backend.slot_entry_prefix_needs_service();
+        let requests = self.slot_requests.requests();
+        requests.reset_one_shots_at_slot_entry();
+        requests.set_required_prefix_service_pending(prefix_needs_service);
     }
 
     /// Arm the immediate system-task yield obligation.
     pub fn arm_pending_self_system_task(&mut self) {
-        self.backend.arm_pending_self_system_task();
+        self.slot_requests.requests().request_self_system_task();
+    }
+
+    pub(super) fn request_pending_self_signal_drain(&mut self) {
+        self.backend.arm_pending_self_signal_drain();
+        self.slot_requests.requests().request_self_signal_drain();
     }
 
     /// Whether a resident traps exit signals.
@@ -377,7 +387,7 @@ impl<'a> ResidentOps<'a> {
             self.current_pid().is_some(),
             "a selected port self-drain requires one exact current resident"
         );
-        self.backend.arm_pending_self_signal_drain();
+        self.request_pending_self_signal_drain();
     }
 
     /// Accept one resident-rooted scheduler system task.
@@ -414,7 +424,7 @@ impl<'a> ResidentOps<'a> {
             true
         });
         if accepted {
-            self.backend.arm_pending_self_system_task();
+            self.slot_requests.requests().request_self_system_task();
         }
     }
 

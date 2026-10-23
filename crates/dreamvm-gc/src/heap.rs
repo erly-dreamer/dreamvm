@@ -357,11 +357,13 @@ impl ProcessTermScope<'_> {
         run(&mut parts)
     }
 
-    /// A scope over the same heap for one nested transaction.
+    /// Borrow this exact qualified scope for a nested transaction or typed
+    /// lender.
     ///
-    /// The nested scope ends before this one is used again and shares this
-    /// scope's storage qualification.
-    pub(super) fn reborrow(&mut self) -> ProcessTermScope<'_> {
+    /// The returned scope shares the same segment and heap policy and cannot
+    /// outlive this mutable borrow. It does not open or qualify another owner.
+    #[doc(hidden)]
+    pub fn reborrow(&mut self) -> ProcessTermScope<'_> {
         ProcessTermScope {
             region: self.region.reborrow(),
             policy: &mut *self.policy,

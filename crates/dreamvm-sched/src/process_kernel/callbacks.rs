@@ -310,34 +310,6 @@ impl ResidentAccess<'_> {
         panic!("{operation} is nonresident boundary work and cannot run under a leased resident")
     }
 
-    fn request_self_gc(&mut self) {
-        match self {
-            Self::Current(lease) => lease.request_self_gc(),
-            Self::Unleased(_) => Self::no_leased_owner("a self garbage-collection request"),
-        }
-    }
-
-    fn take_self_gc(&mut self) -> bool {
-        match self {
-            Self::Current(lease) => lease.take_self_gc(),
-            Self::Unleased(_) => Self::no_leased_owner("a self garbage-collection request"),
-        }
-    }
-
-    fn request_self_system_task(&mut self) {
-        match self {
-            Self::Current(lease) => lease.request_self_system_task(),
-            Self::Unleased(_) => Self::no_leased_owner("a self system-task yield"),
-        }
-    }
-
-    fn take_self_system_task(&mut self) -> bool {
-        match self {
-            Self::Current(lease) => lease.take_self_system_task(),
-            Self::Unleased(_) => Self::no_leased_owner("a self system-task yield"),
-        }
-    }
-
     pub(crate) fn request_self_signal_drain(&mut self) {
         match self {
             Self::Current(lease) => lease.request_self_signal_drain(),
@@ -623,6 +595,7 @@ impl ResidentCallbackContext<'_, '_> {
                 has_pending_trap_candidates: Self::has_pending_trap_candidates,
 
                 has_pending_resident_actions: Self::has_pending_resident_actions,
+                slot_entry_prefix_needs_service: Self::slot_entry_prefix_needs_service,
 
                 register_name: Self::register_name,
                 set_process_fullsweep_after: Self::set_process_fullsweep_after,
@@ -663,11 +636,7 @@ impl ResidentCallbackContext<'_, '_> {
                 access_native_timer: Self::access_native_timer,
 
                 cancel_receive_timer_ref: Self::cancel_receive_timer_ref,
-                take_instruction_action: Self::take_instruction_action,
 
-                clear_slot_entry_one_shots: Self::clear_slot_entry_one_shots,
-                arm_pending_self_gc: Self::arm_pending_self_gc,
-                arm_pending_self_system_task: Self::arm_pending_self_system_task,
                 arm_pending_self_signal_drain: Self::arm_pending_self_signal_drain,
                 begin_current_private_signal_drain: Self::begin_current_private_signal_drain,
                 begin_current_inbox_fetch: Self::begin_current_inbox_fetch,
@@ -699,7 +668,7 @@ impl ResidentCallbackContext<'_, '_> {
     fn take_native_mailbox_message(
         context: &mut Self,
         pid: &DreamPid,
-        heap: dreamvm_process::ResidentNativeMailboxTermScope<'_>,
+        heap: dreamvm_process::ResidentNativeMailboxTermScope<'_, '_>,
     ) -> Result<
         Option<(
             dreamvm_term::OwnedTerm,
@@ -1364,12 +1333,6 @@ impl ResidentCallbackContext<'_, '_> {
             }
         }
         Ok(retirement_incident)
-    }
-
-    fn clear_slot_entry_one_shots(&mut self) {
-        let lease = &mut self.residents;
-        let _ = lease.take_self_gc();
-        let _ = lease.take_self_system_task();
     }
 
     fn record_dist_spawn_cleanup(
@@ -2055,27 +2018,8 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
-    fn take_instruction_action(
-        &mut self,
-        preemptible: bool,
-    ) -> dreamvm_process::ResidentInstructionAction {
-        use dreamvm_process::ResidentInstructionAction;
-        if preemptible && (self.residents.take_self_gc() || self.residents.take_self_system_task())
-        {
-            ResidentInstructionAction::Yield
-        } else if self.residents.required_inbox_prefix_needs_service() {
-            ResidentInstructionAction::DrainSignals
-        } else {
-            ResidentInstructionAction::Continue
-        }
-    }
-
-    fn arm_pending_self_gc(&mut self) {
-        self.residents.request_self_gc();
-    }
-
-    fn arm_pending_self_system_task(&mut self) {
-        self.residents.request_self_system_task();
+    fn slot_entry_prefix_needs_service(&self) -> bool {
+        self.residents.required_inbox_prefix_needs_service()
     }
 
     fn arm_pending_self_signal_drain(&mut self) {

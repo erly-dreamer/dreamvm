@@ -1159,8 +1159,7 @@ pub(crate) struct ResidentBodyContents {
     execution: ResidentExecution,
     /// Exact startup terminal after PendingSpawn activation and before ready.
     pub(crate) startup_cleanup: Option<ExactChildCleanup>,
-    pending_self_gc: bool,
-    pending_self_system_task: bool,
+    slot_requests: dreamvm_process::ResidentSlotRequests,
     required_inbox_prefix: RequiredInboxPrefix,
     /// Move-only scheduler attachment half of one selected owner-exit retry.
     pub(crate) pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
@@ -1382,8 +1381,7 @@ impl ResidentBody {
             drop_probe,
             execution,
             startup_cleanup,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
 
             pending_owner_exit,
@@ -1403,8 +1401,7 @@ impl ResidentBody {
         let _: &Option<ResidentDropProbe> = drop_probe;
         let _: &ResidentExecution = execution;
         let _: &Option<ExactChildCleanup> = startup_cleanup;
-        let _: &bool = pending_self_gc;
-        let _: &bool = pending_self_system_task;
+        let _: &dreamvm_process::ResidentSlotRequests = slot_requests;
         let _: &RequiredInboxPrefix = required_inbox_prefix;
 
         let _: &Option<crate::process_kernel::PendingSelectedResidentTerminal> = pending_owner_exit;
@@ -1481,8 +1478,7 @@ impl ResidentBody {
                     drop_probe: None,
                     execution,
                     startup_cleanup,
-                    pending_self_gc: false,
-                    pending_self_system_task: false,
+                    slot_requests: dreamvm_process::ResidentSlotRequests::new(),
                     required_inbox_prefix: RequiredInboxPrefix::Idle,
 
                     pending_owner_exit: None,
@@ -1692,8 +1688,7 @@ pub(crate) struct ResidentBodyOwnerOriginalMetadata {
     #[cfg(test)]
     drop_probe: Option<ResidentDropProbe>,
     startup_cleanup: Option<ExactChildCleanup>,
-    pending_self_gc: bool,
-    pending_self_system_task: bool,
+    slot_requests: dreamvm_process::ResidentSlotRequests,
     required_inbox_prefix: RequiredInboxPrefix,
     pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
     pending_service: Option<PendingResidentServiceRetry>,
@@ -1709,8 +1704,7 @@ pub(crate) struct ResidentBodyOwnerMetadata {
     #[cfg(test)]
     drop_probe: Option<ResidentDropProbe>,
     startup_cleanup: Option<ExactChildCleanup>,
-    pending_self_gc: bool,
-    pending_self_system_task: bool,
+    slot_requests: dreamvm_process::ResidentSlotRequests,
     required_inbox_prefix: RequiredInboxPrefix,
     pending_service: Option<PendingResidentServiceRetry>,
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
@@ -1731,8 +1725,7 @@ impl ResidentBodyOwnerOriginalMetadata {
             #[cfg(test)]
             drop_probe,
             startup_cleanup,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
@@ -1747,8 +1740,7 @@ impl ResidentBodyOwnerOriginalMetadata {
             drop_probe,
             execution,
             startup_cleanup,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
@@ -1777,8 +1769,7 @@ impl ResidentBodyOwnerOriginalMetadata {
             #[cfg(test)]
             drop_probe,
             startup_cleanup,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
@@ -1799,8 +1790,7 @@ impl ResidentBodyOwnerOriginalMetadata {
                 #[cfg(test)]
                 drop_probe,
                 startup_cleanup,
-                pending_self_gc,
-                pending_self_system_task,
+                slot_requests,
                 required_inbox_prefix,
                 pending_service,
                 pending_relationship_trace,
@@ -1825,8 +1815,7 @@ impl ResidentBodyOwnerMetadata {
             #[cfg(test)]
             drop_probe,
             startup_cleanup,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
             pending_service,
             pending_relationship_trace,
@@ -1842,8 +1831,7 @@ impl ResidentBodyOwnerMetadata {
             #[cfg(test)]
             drop_probe,
             startup_cleanup,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
@@ -2551,8 +2539,7 @@ impl ResidentStore {
             drop_probe,
             execution,
             startup_cleanup,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
@@ -2568,8 +2555,7 @@ impl ResidentStore {
             #[cfg(test)]
             drop_probe,
             startup_cleanup,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
@@ -9629,8 +9615,7 @@ impl<'store> RunLease<'store> {
             drop_probe,
             execution: _,
             startup_cleanup,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
 
             pending_owner_exit: _,
@@ -9649,8 +9634,7 @@ impl<'store> RunLease<'store> {
         #[cfg(test)]
         let _: &Option<ResidentDropProbe> = drop_probe;
         let _: &Option<ExactChildCleanup> = startup_cleanup;
-        let _: &bool = pending_self_gc;
-        let _: &bool = pending_self_system_task;
+        let _: &dreamvm_process::ResidentSlotRequests = slot_requests;
         let _: &RequiredInboxPrefix = required_inbox_prefix;
 
         let _: &Option<PendingResidentServiceRetry> = pending_service;
@@ -9726,8 +9710,7 @@ impl<'store> RunLease<'store> {
                 drop_probe: _,
             execution,
             startup_cleanup,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
 
             pending_owner_exit: _,
@@ -9764,8 +9747,7 @@ impl<'store> RunLease<'store> {
                     startup_child_kind,
                     terminal_attachment: ResidentTerminalAttachment::None,
                     startup_cleanup,
-                    pending_self_gc,
-                    pending_self_system_task,
+                    slot_requests,
                     required_inbox_prefix,
                     pending_service,
                     process,
@@ -10265,8 +10247,7 @@ impl<'store> RunLease<'store> {
             startup_cleanup,
             #[cfg(not(feature = "beam"))]
                 startup_cleanup: _,
-            pending_self_gc,
-            pending_self_system_task,
+            slot_requests,
             required_inbox_prefix,
             pending_owner_exit: _,
             pending_service,
@@ -10293,8 +10274,7 @@ impl<'store> RunLease<'store> {
                     terminal_attachment,
                     #[cfg(feature = "beam")]
                     startup_cleanup,
-                    pending_self_gc,
-                    pending_self_system_task,
+                    slot_requests,
                     required_inbox_prefix,
                     pending_service,
                     process,
@@ -10880,22 +10860,22 @@ impl<'store> RunLease<'store> {
 
     #[cfg(test)]
     pub(crate) fn request_self_gc(&mut self) {
-        self.body_mut().pending_self_gc = true;
+        self.body_mut().slot_requests.request_self_gc();
     }
 
     #[cfg(test)]
     pub(crate) fn take_self_gc(&mut self) -> bool {
-        std::mem::take(&mut self.body_mut().pending_self_gc)
+        self.body_mut().slot_requests.take_self_gc()
     }
 
     #[cfg(test)]
     pub(crate) fn request_self_system_task(&mut self) {
-        self.body_mut().pending_self_system_task = true;
+        self.body_mut().slot_requests.request_self_system_task();
     }
 
     #[cfg(test)]
     pub(crate) fn take_self_system_task(&mut self) -> bool {
-        std::mem::take(&mut self.body_mut().pending_self_system_task)
+        self.body_mut().slot_requests.take_self_system_task()
     }
 
     #[cfg(test)]
@@ -11355,8 +11335,7 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     terminal_attachment: ResidentTerminalAttachment,
     #[cfg(feature = "beam")]
     startup_cleanup: &'scope mut Option<ExactChildCleanup>,
-    pending_self_gc: &'scope mut bool,
-    pending_self_system_task: &'scope mut bool,
+    slot_requests: &'scope dreamvm_process::ResidentSlotRequests,
     required_inbox_prefix: &'scope mut RequiredInboxPrefix,
 
     pending_service: &'scope mut Option<PendingResidentServiceRetry>,
@@ -11370,7 +11349,7 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     _thread_bound: PhantomData<Rc<()>>,
 }
 
-impl ActiveBeamResidentScope<'_> {
+impl<'scope> ActiveBeamResidentScope<'scope> {
     /// Observe the live generation's ingress before its notice is folded.
     #[cfg(feature = "beam")]
     pub(crate) fn generation_has_staged_arrival(&self) -> bool {
@@ -11581,8 +11560,7 @@ impl ActiveBeamResidentScope<'_> {
     pub(crate) fn native_quiet_ready(&self, key: &dreamvm_process::LocalPidKey) -> bool {
         if ResidentKey::from_local_key(&self.store.identity_domain, key) != Some(self.address.key)
             || self.store.queued_count() != 0
-            || *self.pending_self_gc
-            || *self.pending_self_system_task
+            || self.slot_requests.has_pending_yield_requests()
             || self.required_inbox_prefix.is_pending()
             || self.pending_service.is_some()
             || self.has_current_pending_action()
@@ -11897,24 +11875,13 @@ impl ActiveBeamResidentScope<'_> {
         self.store.commit_prepared_fiber_apply_cancels(runners);
     }
 
-    pub(crate) fn request_self_gc(&mut self) {
-        *self.pending_self_gc = true;
-    }
-
-    pub(crate) fn take_self_gc(&mut self) -> bool {
-        std::mem::take(self.pending_self_gc)
-    }
-
-    pub(crate) fn request_self_system_task(&mut self) {
-        *self.pending_self_system_task = true;
-    }
-
-    pub(crate) fn take_self_system_task(&mut self) -> bool {
-        std::mem::take(self.pending_self_system_task)
-    }
-
     pub(crate) fn request_self_signal_drain(&mut self) {
         self.required_inbox_prefix.request(self.process);
+        self.slot_requests.request_self_signal_drain();
+    }
+
+    pub(crate) fn slot_requests(&self) -> &'scope dreamvm_process::ResidentSlotRequests {
+        self.slot_requests
     }
 
     pub(crate) fn has_required_inbox_prefix(&self) -> bool {
@@ -13415,8 +13382,7 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
         drop_probe,
         execution,
         startup_cleanup,
-        pending_self_gc: _,
-        pending_self_system_task: _,
+        slot_requests: _,
         required_inbox_prefix: _,
 
         pending_owner_exit,

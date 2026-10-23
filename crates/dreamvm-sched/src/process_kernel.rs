@@ -1642,6 +1642,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
 
     query_wake: &'scope Arc<tokio::sync::Notify>,
     context: ResidentCallbackContext<'scope, 'scope>,
+    slot_requests: &'scope dreamvm_process::ResidentSlotRequests,
     store_roots: BeamResidentStoreRootAuthority<'scope>,
     services: &'scope ProcessServices,
     hosts: &'scope mut HostAttachmentStore,

@@ -50,6 +50,13 @@ home, slot number or directory observation cannot grant mutable access.
 Directory, route, resident, slot, attachment and lease generations have distinct
 roles.
 
+The resident body also owns its inline slot requests. GC and system-task yield
+obligations are one-shots cleared at slot entry; required inbox-prefix service
+is a separate level refreshed from the retained prefix and cleared only by
+its owner acknowledgment. Active BEAM scopes lend this cell to `ResidentOps`,
+so the interpreter checks an action without a scheduler callback per
+instruction.
+
 Execution is exhaustively classified as pending spawn, taskless, BEAM,
 RustHost or Fiber. Generated continuations remain in the real BEAM task.
 Host and fiber attachments retain their exact activation and cleanup gates

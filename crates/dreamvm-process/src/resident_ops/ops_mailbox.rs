@@ -13,13 +13,26 @@ impl<'a> ResidentOps<'a> {
         let current = self
             .current
             .expect("an inbox fetch requires the exact current resident");
-        self.backend.begin_current_inbox_fetch(current.key, kind)
+        let step = self.backend.begin_current_inbox_fetch(current.key, kind);
+        self.slot_requests
+            .requests()
+            .set_required_prefix_service_pending(matches!(
+                step,
+                ResidentInboxFetchStep::Service { .. }
+            ));
+        step
     }
 
     /// Consume only the completed fetch retained for this original opcode.
     #[doc(hidden)]
     pub fn acknowledge_exact_current_inbox_fetch(&mut self, kind: ResidentInboxFetchKind) -> bool {
-        self.backend.acknowledge_current_inbox_fetch(kind)
+        let acknowledged = self.backend.acknowledge_current_inbox_fetch(kind);
+        if acknowledged {
+            self.slot_requests
+                .requests()
+                .set_required_prefix_service_pending(false);
+        }
+        acknowledged
     }
 
     /// Inspect the existing BEAM cursor inside its owner-fetched prefix.
@@ -43,8 +56,13 @@ impl<'a> ResidentOps<'a> {
         let current = self
             .current
             .expect("private receive service requires the exact resident");
-        self.backend
-            .begin_current_private_signal_drain(current.key, pending)
+        let pending = self
+            .backend
+            .begin_current_private_signal_drain(current.key, pending);
+        self.slot_requests
+            .requests()
+            .set_required_prefix_service_pending(pending);
+        pending
     }
 
     /// Try the original slot's non-suspending same-owner send consumer.
@@ -62,9 +80,8 @@ impl<'a> ResidentOps<'a> {
         let Some(source) = self.current_heap else {
             return FittingOwnerLocalEffectResult::Miss;
         };
-        let mut result = FittingOwnerLocalEffectResult::Miss;
-        source.with_current_scope(&mut |scope| {
-            result = self.backend.try_fitting_owner_local_effect(
+        source.with_current_scope(|scope| {
+            self.backend.try_fitting_owner_local_effect(
                 scope,
                 current.pid,
                 FittingOwnerLocalEffect::Send {
@@ -72,9 +89,8 @@ impl<'a> ResidentOps<'a> {
                     message,
                     priority,
                 },
-            );
-        });
-        result
+            )
+        })
     }
 
     /// Lend a selected relationship and its original synchronous result installer.
@@ -88,18 +104,16 @@ impl<'a> ResidentOps<'a> {
         let (Some(current), Some(source)) = (self.current, self.current_heap) else {
             return FittingOwnerLocalEffectResult::Miss;
         };
-        let mut result = FittingOwnerLocalEffectResult::Miss;
-        source.with_current_scope(&mut |scope| {
-            result = self.backend.try_fitting_owner_local_effect(
+        source.with_current_scope(|scope| {
+            self.backend.try_fitting_owner_local_effect(
                 scope,
                 current.pid,
                 FittingOwnerLocalEffect::Relationship {
                     effect,
                     install: &mut *install,
                 },
-            );
-        });
-        result
+            )
+        })
     }
 
     /// Retire canceled native receive preparation while leaving its source unread.
@@ -536,11 +550,11 @@ impl<'a> ResidentOps<'a> {
         Ok(metadata)
     }
 
-    fn take_native_mailbox_message_with_selection(
-        &mut self,
+    fn take_native_mailbox_message_with_selection<'call>(
+        &'call mut self,
         pid: &Pid,
         purpose: NativeMailboxTakeMode<'static>,
-        output: NativeMailboxOutput<'_>,
+        output: NativeMailboxOutput<'call>,
     ) -> Result<
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,

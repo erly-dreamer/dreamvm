@@ -395,6 +395,7 @@ impl ProcessKernel {
         let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             lease.with_active_beam_owner(runtime_owner, |scope| {
                 let (task, heap_scope, store_roots, resident) = scope.into_parts();
+                let slot_requests = resident.slot_requests();
 
                 let context = ResidentCallbackContext {
                     state,
@@ -437,6 +438,7 @@ impl ProcessKernel {
 
                         query_wake: external_ingress_notify,
                         context,
+                        slot_requests,
                         store_roots,
                         services,
                         hosts: host_attachments,

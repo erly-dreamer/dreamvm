@@ -40,8 +40,14 @@ semantic facade used by runtime consumers; it exposes neither `&mut Process`
 nor a mutable scheduler table. Exact-current operations bind the actual
 VM-qualified current resident before running, while peer operations retain
 lookup qualification. `ProcessTermContext` lends the same exclusive heap
-through higher-ranked callbacks; no reader or construction capability can
-survive mutation, collection or handoff.
+through an unwind-safe `Cell` holding a typed reborrow of the exact
+`ProcessTermScope`; its guard restores the scope during unwinding. The nested
+scope shares the parent's segment and qualification state. Higher-ranked
+readers prevent term views from escaping, so no read or construction
+capability survives mutation, collection or handoff. The executing resident's
+`ResidentSlotRequests` keeps preemptible GC/system one-shots separate from
+required inbox-prefix service.
+`ResidentOps` reads that state without a per-instruction backend callback.
 
 Common exit/halt walks return a move-only `ResidentRetirement`, joining PID and
 exact directory close claim. The physical owner consumes it through the real
@@ -351,7 +357,9 @@ appropriate messages and signals without ordinary runnable publication.
 Arrival Actions fold their accepted prefix under the real resident lease.
 Successful instruction completion consumes pending self-GC before system-task
 yield; nonpreemptible execution retains both. Later arrivals cannot enlarge a
-captured required prefix retroactively.
+captured required prefix retroactively. The prefix-service level remains tied
+to that prefix until the resident owner acknowledges it, independently of
+slot-entry one-shot cleanup.
 
 The first explicit suspension of a waiting/runnable/running process installs
 Suspended; nested holds remain counted by caller and target. Messages retain

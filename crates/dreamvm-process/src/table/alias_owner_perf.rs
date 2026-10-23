@@ -129,9 +129,6 @@ fn sibling_table(
         table_seat_authority: Arc::new(super::ProcessTableSeatAuthority),
         pending_fiber_apply_cancels: super::OwnedBatchQueue::new(),
         pending_work: super::PendingWorkIndex::default(),
-        pending_self_gc: false,
-        pending_self_system_task: false,
-        pending_self_signal_drain: false,
         state,
     }
 }

@@ -1262,6 +1262,7 @@ impl ProcessKernel {
         let mut terminal = None;
         let driven = lease.with_active_beam(|scope| {
             let (task, mut heap_scope, store_roots, resident) = scope.into_parts();
+            let slot_requests = resident.slot_requests();
             let context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
@@ -1287,6 +1288,7 @@ impl ProcessKernel {
                 query_sender,
                 query_wake,
                 context,
+                slot_requests,
                 store_roots,
                 services,
                 hosts,

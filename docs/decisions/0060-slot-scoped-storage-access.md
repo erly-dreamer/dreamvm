@@ -22,7 +22,8 @@ operation or atomic operation. The selected operation-cost boundary says to
 "open needed storage once" and reuse qualification while the scope that
 establishes it remains valid.
 
-The implementation does neither. Every operand read reopens the B5 source:
+At the accepted-decision baseline, the implementation did neither. Every
+operand read reopened the B5 source:
 header decode, descriptor read and validation, and layout reconstruction.
 Classification upgrades the owner's term-domain `Weak` and re-resolves atoms.
 Semantic projection reads the VM wire identity eagerly. External reads
@@ -32,9 +33,9 @@ word as a root and reopens the source up to three times per cons. On the
 of the ring and gen_server instruction gap, 22 percent of the parser's, and
 38 percent of the per-message cost of selective receive.
 
-The interpreter also tests about fifteen process fields per instruction and
-reads three scheduler flags through a three-layer callback after each one.
-That is 19 percent of the ring and gen_server gaps.
+The accepted-decision baseline also tested about fifteen process fields per
+instruction and read three scheduler flags through a three-layer callback
+after each one. That was 19 percent of the ring and gen_server gaps.
 
 The scheduler slot already holds the process heap exclusively for a whole
 dispatcher run, through one `ProcessTermScope`, and the scheduler's term lease
@@ -179,7 +180,22 @@ did not hold.
   instruction that a clear word means no condition holds.
   `force_all_slow` (or `DREAM_FORCE_ALL_SLOW_DISPATCH`) sends every
   instruction down the full path in test-observability builds. The
-  self-request cell and the callback deletion wait for S1's lease work.
+  resident body now owns an inline `ResidentSlotRequests` cell. The
+  per-instruction callback path is removed while the action check remains at
+  the original completed-instruction boundary. GC/system one-shots and the
+  retained inbox-prefix service level have separate cells; slot entry clears
+  only the one-shots and refreshes the level from `RequiredInboxPrefix`.
+- **Typed process term lender.** `ProcessTermContext` stores a typed reborrow of
+  the exact `ProcessTermScope` in `Cell<Option<ProcessTermScope>>`. The reborrow
+  shares the parent's segment and policy. A private guard restores it on return
+  or unwind. Higher-ranked readers still prevent
+  views from escaping, and the single-implementor
+  `CurrentProcessHeapBackend` trait is deleted.
+- **Call classification.** Direct lowered external calls already carry
+  immutable BIF and process-BIF indices, and activated modules classify plain
+  user sites. Dynamic `apply` targets remain runtime values, so this cut adds
+  no call-site table. Argument-dependent BIF reduction costs continue through
+  the dynamic-cost callback and its typed panic-fault boundary.
 - **Accounting.** The microstate phase fast path is inline, a move to the
   phase already held publishes nothing, and a home scope holds one `Arc`
   where it held two. A scheduler pass reads the clock for resident services
@@ -212,7 +228,9 @@ instruction.
   rather than a rejection in release builds. It cannot cause an
   out-of-bounds read.
 - `ProcessHeap` regroups its policy fields without changing its size.
-- The `take_instruction_action` callback, its table entry and the lease's
-  self-request accessors are deleted when the slot-request cell lands with
-  the lease work.
+- The `take_instruction_action` callback and table entry are deleted. The
+  interpreter reads the body-owned request cell through `ResidentOps` without
+  changing the original instruction, reduction or signal-fetch boundary.
+- `CurrentProcessHeapBackend` and its backend module are deleted; native,
+  interpreter and fitting-send consumers use the same typed term scope loan.
 - No new unsafe, crate, layer edge or BEAM-visible behavior change.

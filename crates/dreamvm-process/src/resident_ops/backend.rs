@@ -90,6 +90,7 @@ declare_resident_semantic_callbacks! {
         fn has_pending_trap_candidates() -> bool;
 
         fn has_pending_resident_actions() -> bool;
+        fn slot_entry_prefix_needs_service() -> bool;
 
     }
     mutable {
@@ -165,11 +166,6 @@ declare_resident_semantic_callbacks! {
         fn access_native_timer(timer_ref: &DreamRef, cancel: bool) -> Option<u64>;
 
         fn cancel_receive_timer_ref(timer_ref: &DreamRef) -> ();
-        fn take_instruction_action(preemptible: bool) -> ResidentInstructionAction;
-
-        fn clear_slot_entry_one_shots() -> ();
-        fn arm_pending_self_gc() -> ();
-        fn arm_pending_self_system_task() -> ();
         fn arm_pending_self_signal_drain() -> ();
         fn begin_current_private_signal_drain(key: &LocalPidKey, pending: bool) -> bool;
         fn begin_current_inbox_fetch(key: &LocalPidKey, kind: ResidentInboxFetchKind) -> ResidentInboxFetchStep;
@@ -493,7 +489,7 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
     fn take_native_mailbox_message_owned(
         &mut self,
         pid: &Pid,
-        heap: ResidentNativeMailboxTermScope<'_>,
+        heap: ResidentNativeMailboxTermScope<'_, '_>,
     ) -> Result<
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
@@ -1040,43 +1036,17 @@ impl ResidentSemanticBackend for ProcessTable {
         false
     }
 
-    fn take_instruction_action(&mut self, preemptible: bool) -> ResidentInstructionAction {
-        if preemptible
-            && (ProcessTable::take_pending_self_gc(self)
-                || ProcessTable::take_pending_self_system_task(self))
-        {
-            ResidentInstructionAction::Yield
-        } else if ProcessTable::take_pending_self_signal_drain(self) {
-            ResidentInstructionAction::DrainSignals
-        } else {
-            ResidentInstructionAction::Continue
-        }
+    fn slot_entry_prefix_needs_service(&self) -> bool {
+        false
     }
 
-    fn clear_slot_entry_one_shots(&mut self) {
-        self.pending_self_gc = false;
-        self.pending_self_system_task = false;
-        self.pending_self_signal_drain = false;
-    }
-
-    fn arm_pending_self_gc(&mut self) {
-        self.pending_self_gc = true;
-    }
-
-    fn arm_pending_self_system_task(&mut self) {
-        self.pending_self_system_task = true;
-    }
-
-    fn arm_pending_self_signal_drain(&mut self) {
-        self.pending_self_signal_drain = true;
-    }
+    fn arm_pending_self_signal_drain(&mut self) {}
 
     fn begin_current_private_signal_drain(&mut self, key: &LocalPidKey, pending: bool) -> bool {
         assert!(
             self.get_by_local_key(key).is_some(),
             "private signal service names the exact resident"
         );
-        self.pending_self_signal_drain |= pending;
         pending
     }
 

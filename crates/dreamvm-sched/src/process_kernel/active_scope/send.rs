@@ -41,6 +41,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut NativeFiberRegistry,
         Option<&dreamvm_bif_erlang::VmRegistries>,
         Option<NativeSelectedPendingWork<'_>>,
+        &'scope dreamvm_process::ResidentSlotRequests,
     ) {
         let pending = self.native_quiet_pending.map(|mut pending| {
             pending.relationship = self.port_birth_trace_head.as_deref();
@@ -54,6 +55,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             self.fibers,
             self.vm_registries,
             pending,
+            self.slot_requests,
         )
     }
 

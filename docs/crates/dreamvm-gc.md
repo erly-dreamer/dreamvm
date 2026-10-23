@@ -439,6 +439,12 @@ returns `None` for the caller's existing build path. Scope methods for the send,
 ingress and install paths still call term functions that qualify the owner
 themselves.
 
+`ProcessTermScope::reborrow` creates a nested scope over the same owner,
+qualification state and policy. The nested value cannot outlive its mutable
+borrow of the parent scope. `dreamvm-process` uses this hidden boundary to
+hold the reborrow in its unwind-safe typed lender; it does not open a second
+owner or reset qualification.
+
 ## Collector configurations
 
 The sole collector uses the process's B5 RegionSet. Its root transaction

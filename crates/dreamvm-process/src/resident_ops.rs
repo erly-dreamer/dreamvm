@@ -14,16 +14,15 @@
 //! returns a resident, table, collection, queue, route, or home handle, and no
 //! borrowed resident state may escape a call. Those constraints let the
 //! scheduler change the physical owner to an executing resident lease without
-//! changing process-aware BIF signatures. Dispatch crosses three borrowed
-//! private vtables with no selector, allocation, or retained backend state:
-//! the resident backend, and two single-implementor traits that erase the
-//! lifetime of the heap scope so the `for<'scope>` facade stays sound.
+//! changing process-aware BIF signatures. Dispatch crosses the borrowed
+//! resident backend once, while the exact heap scope stays statically typed
+//! behind a checked, panic-safe reborrow.
 //!
 //! Mailbox and signal publication joins the exact process term scope and
 //! complete root inventory around each purpose-specific prepare, install,
 //! and publish sequence.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -60,7 +59,6 @@ use crate::{
 };
 
 use crate::{FreshPidReservation, LocalPidKey, ProcessTable};
-mod heap_backend;
 mod mailbox;
 mod ops_mailbox;
 mod term_context;
@@ -133,10 +131,10 @@ pub type ExportLookupCallback<C> =
 pub type TraceCodeBarrierCallback<C> = fn(&C) -> Option<TraceCodeBarrier>;
 #[doc(hidden)]
 #[doc(hidden)]
-pub type TakeNativeMailboxMessageOwned<C> = for<'heap> fn(
+pub type TakeNativeMailboxMessageOwned<C> = for<'output, 'scope> fn(
     &mut C,
     &Pid,
-    ResidentNativeMailboxTermScope<'heap>,
+    ResidentNativeMailboxTermScope<'output, 'scope>,
 ) -> Result<
     Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
     ResidentNativeMailboxTakeFailure,
@@ -176,6 +174,120 @@ pub enum ResidentInstructionAction {
     Yield,
     /// Drain the original self-directed signal request before another opcode.
     DrainSignals,
+}
+
+/// Inline one-shot requests attached to the resident's executing slot.
+///
+/// GC and system-task requests are preemptible one-shots. Required inbox-prefix
+/// service is a separate level that remains set until its owner acknowledges
+/// the work, so clearing one-shots cannot lose selected service.
+#[doc(hidden)]
+pub struct ResidentSlotRequests {
+    one_shots: Cell<u8>,
+    required_prefix_service_pending: Cell<bool>,
+}
+
+impl ResidentSlotRequests {
+    const SELF_GC: u8 = 1 << 0;
+    const SELF_SYSTEM_TASK: u8 = 1 << 1;
+
+    /// Construct an empty request cell for one resident body.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            one_shots: Cell::new(0),
+            required_prefix_service_pending: Cell::new(false),
+        }
+    }
+
+    /// Arm the current resident's next preemptible GC yield.
+    #[doc(hidden)]
+    pub fn request_self_gc(&self) {
+        self.one_shots.set(self.one_shots.get() | Self::SELF_GC);
+    }
+
+    /// Arm the current resident's next preemptible system-task yield.
+    #[doc(hidden)]
+    pub fn request_self_system_task(&self) {
+        self.one_shots
+            .set(self.one_shots.get() | Self::SELF_SYSTEM_TASK);
+    }
+
+    /// Record selected self-signal work until its Service completes.
+    #[doc(hidden)]
+    pub fn request_self_signal_drain(&self) {
+        self.set_required_prefix_service_pending(true);
+    }
+
+    #[doc(hidden)]
+    pub fn set_required_prefix_service_pending(&self, pending: bool) {
+        self.required_prefix_service_pending.set(pending);
+    }
+
+    /// Consume a pending self-GC request.
+    #[doc(hidden)]
+    pub fn take_self_gc(&self) -> bool {
+        self.take_bit(Self::SELF_GC)
+    }
+
+    /// Consume a pending self system-task request.
+    #[doc(hidden)]
+    pub fn take_self_system_task(&self) -> bool {
+        self.take_bit(Self::SELF_SYSTEM_TASK)
+    }
+
+    fn take_bit(&self, bit: u8) -> bool {
+        let bits = self.one_shots.get();
+        if bits & bit == 0 {
+            false
+        } else {
+            self.one_shots.set(bits & !bit);
+            true
+        }
+    }
+
+    /// Clear the preemptible one-shot yield requests when a slot starts.
+    #[doc(hidden)]
+    pub fn reset_one_shots_at_slot_entry(&self) {
+        self.one_shots.set(0);
+    }
+
+    /// Select and consume the next instruction action from inline request state.
+    #[doc(hidden)]
+    pub fn take_instruction_action(
+        &self,
+        preemptible: bool,
+        prefix_service_is_retained: bool,
+    ) -> ResidentInstructionAction {
+        let bits = self.one_shots.get();
+        if preemptible && bits & Self::SELF_GC != 0 {
+            self.one_shots.set(bits & !Self::SELF_GC);
+            ResidentInstructionAction::Yield
+        } else if preemptible && bits & Self::SELF_SYSTEM_TASK != 0 {
+            self.one_shots.set(bits & !Self::SELF_SYSTEM_TASK);
+            ResidentInstructionAction::Yield
+        } else if self.required_prefix_service_pending.get() {
+            if !prefix_service_is_retained {
+                self.required_prefix_service_pending.set(false);
+            }
+            ResidentInstructionAction::DrainSignals
+        } else {
+            ResidentInstructionAction::Continue
+        }
+    }
+
+    /// Whether a preemptible one-shot yield request remains pending.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_pending_yield_requests(&self) -> bool {
+        self.one_shots.get() != 0
+    }
+}
+
+impl Default for ResidentSlotRequests {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The existing resident prefix owner serves either a receive fetch or a
@@ -266,7 +378,7 @@ trait ResidentBackend: ResidentSemanticBackend {
     fn take_native_mailbox_message_owned(
         &mut self,
         _pid: &Pid,
-        _heap: ResidentNativeMailboxTermScope<'_>,
+        _heap: ResidentNativeMailboxTermScope<'_, '_>,
     ) -> Result<
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
@@ -372,533 +484,52 @@ impl<'a> CurrentResident<'a> {
     }
 }
 
-trait CurrentProcessHeapBackend {
-    fn is_encode_fenced(&self) -> bool;
-    #[allow(clippy::type_complexity)]
-    fn try_binary_match_source_tail_build(
-        &mut self,
-        lease: &SchedulerTermLease,
-        word: ExecutionWord,
-        prepare: &mut dyn for<'source> FnMut(
-            Result<
-                Option<dreamvm_term::ResidentBinaryMatchSource<'source>>,
-                dreamvm_term::RegionSetTermBuildRejection,
-            >,
-        ) -> Result<
-            dreamvm_term::PreparedResidentBinaryMatchCompletion,
-            (),
-        >,
-    ) -> Result<
-        Result<Option<dreamvm_gc::ProcessRegionTermTailBuildAttempt>, ()>,
-        dreamvm_term::RegionSetTermBuildRejection,
-    >;
-
-    fn with_current_scope(&mut self, visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>));
-
-    fn try_put_list(
-        &mut self,
-        head: ExecutionWord,
-        tail: ExecutionWord,
-    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection>;
-
-    fn try_put_tuple(
-        &mut self,
-        fields: &[ExecutionWord],
-    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection>;
-
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal retains the original canonical plan or prepared receipt"
-    )]
-    fn try_stateless_term_tail_build(
-        &mut self,
-        lease: &SchedulerTermLease,
-        plan: dreamvm_term::PreparedTermBuildPlan,
-        pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
-        atoms: &dreamvm_atom_table::AtomTable,
-    ) -> Result<
-        dreamvm_gc::ProcessRegionTermTailBuildAttempt,
-        dreamvm_gc::ProcessRegionTermTailBuildFailure<dreamvm_atom_table::AtomTableError>,
-    >;
-
-    #[allow(
-        clippy::type_complexity,
-        clippy::result_large_err,
-        reason = "the original selection remains owned on miss and refusal"
-    )]
-    fn try_install_resident_get_map_elements_selection(
-        &mut self,
-        lease: &SchedulerTermLease,
-        selection: dreamvm_term::PreparedGetMapElementsSelectionBatch,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-    ) -> Result<
-        Result<
-            dreamvm_gc::ProcessBuiltTermCohort,
-            dreamvm_term::PreparedGetMapElementsSelectionBatch,
-        >,
-        (
-            dreamvm_term::PreparedGetMapElementsSelectionBatch,
-            dreamvm_term::RegionSetPersistentMapPairFailure<core::convert::Infallible>,
-        ),
-    >;
-
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::result_large_err,
-        reason = "the original point and promotion remain owned on refusal"
-    )]
-    fn try_install_nonmoving_map_update_point(
-        &mut self,
-        lease: &SchedulerTermLease,
-        update_generation: u64,
-        current_map: &mut ExecutionWord,
-        key: ExecutionWord,
-        value: ExecutionWord,
-        hash: u64,
-        route: dreamvm_term::PreparedMapUpdatePointRoute,
-        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
-    ) -> Result<
-        dreamvm_gc::ProcessRegionMapUpdatePointAttempt,
-        dreamvm_gc::ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
-    >;
-
-    fn nil(&self) -> ExecutionWord;
-    fn reused_module_literal_word(
-        &self,
-        selection: &dreamvm_term::ActivatedModuleLiteralSelection<'_>,
-    ) -> Option<ExecutionWord>;
-    fn small_word(&self, value: i64) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError>;
-    fn atom_word(
-        &self,
-        atom: &AtomIndex,
-    ) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError>;
-    fn project_list_cell_into(
-        &mut self,
-        source_slot: &mut ExecutionWord,
-        head_slot: &mut ExecutionWord,
-    ) -> Result<
-        dreamvm_term::RegionSetResidentListCell,
-        dreamvm_term::RegionSetTermProjectionRejection,
-    >;
-    fn project_tuple_element_into(
-        &mut self,
-        tuple: ExecutionWord,
-        index: usize,
-        output_slot: &mut ExecutionWord,
-    ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection>;
-    fn project_fun_environment_into(
-        &mut self,
-        fun: ExecutionWord,
-        output_slots: &mut [ExecutionWord],
-    ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection>;
-    fn project_fun_environment_element_into(
-        &mut self,
-        fun: ExecutionWord,
-        index: usize,
-        output_slot: &mut ExecutionWord,
-    ) -> Result<bool, dreamvm_term::RegionSetFunEnvironmentProjectionRejection>;
-    fn project_native_record_fields_into(
-        &mut self,
-        record: ExecutionWord,
-        fields: &[AtomIndex],
-        output_slots: &mut [ExecutionWord],
-    ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection>;
-    fn project_native_record_field_into(
-        &mut self,
-        record: ExecutionWord,
-        identity: &dreamvm_term::RegionSetNativeRecordFieldIdentity,
-        field: &AtomIndex,
-        output_slot: &mut ExecutionWord,
-    ) -> Result<
-        dreamvm_term::RegionSetNativeRecordFieldProjection,
-        dreamvm_term::RegionSetTermProjectionRejection,
-    >;
-    fn observation(&self) -> ProcessHeapObservation;
-    fn committed_allocation_words(&self) -> u64;
-    fn set_max_minor_gcs(&mut self, value: u16);
-    fn set_min_bin_vheap_size(&mut self, value: usize) -> usize;
-    fn with_atom_word(&mut self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord));
-    fn with_term_ref(
-        &mut self,
-        word: ExecutionWord,
-        read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>),
-    ) -> Result<(), RegionSetTermRefRejection>;
-    fn owner_lexical_class(
-        &mut self,
-        word: ExecutionWord,
-    ) -> Result<
-        Result<dreamvm_term::LexicalTermClass, dreamvm_term::RegionSetTermProjectionRejection>,
-        RegionSetTermRefRejection,
-    >;
-    fn owner_lexical_small(
-        &mut self,
-        word: ExecutionWord,
-    ) -> Result<Option<i64>, RegionSetTermRefRejection>;
-    fn owner_lexical_exact_probe(
-        &mut self,
-        word: ExecutionWord,
-    ) -> Result<
-        Result<dreamvm_term::RegionSetExactProbe, dreamvm_term::RegionSetTermProjectionRejection>,
-        RegionSetTermRefRejection,
-    >;
-    fn with_term_ref_pair(
-        &mut self,
-        left: ExecutionWord,
-        right: ExecutionWord,
-        read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>, RegionSetTermRef<'term>),
-    ) -> Result<(), RegionSetTermRefRejection>;
-    fn start_or_resume_lexical_semantic_pair(
-        &mut self,
-        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        purpose: dreamvm_term::PreparedLexicalSemanticPurpose,
-        left: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
-        right: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
-        work_budget: usize,
-    ) -> Result<
-        dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
-        dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
-    >;
-    fn start_or_resume_lexical_semantic_hash(
-        &mut self,
-        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        operand: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
-        work_budget: usize,
-    ) -> Result<
-        dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
-        dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
-    >;
-    fn prepare_map_update_semantic_plan_receipt(
-        &mut self,
-        lease: &SchedulerTermLease,
-        source: ExecutionWord,
-        update_generation: u64,
-        source_role: usize,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
-        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
-    >;
-    fn map_update_source_kind(
-        &mut self,
-        lease: &SchedulerTermLease,
-        source: ExecutionWord,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateSourceKind,
-        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
-    >;
-    fn map_update_flat_pair_count(
-        &mut self,
-        lease: &SchedulerTermLease,
-        source: ExecutionWord,
-    ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection>;
-    fn prepare_map_update_flat_key_root_need(
-        &mut self,
-        lease: &SchedulerTermLease,
-        update_generation: u64,
-        source_role: usize,
-        source: ExecutionWord,
-        pair: usize,
-        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
-    >;
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_map_update_flat_key_order(
-        &mut self,
-        lease: &SchedulerTermLease,
-        update_generation: u64,
-        source_role: usize,
-        pair: usize,
-        incoming_role: usize,
-        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
-        work_budget: usize,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
-        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
-    >;
-    fn map_update_candidate_count(
-        &mut self,
-        lease: &SchedulerTermLease,
-        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
-        source: ExecutionWord,
-        update_generation: u64,
-        source_role: usize,
-        hash: u64,
-    ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection>;
-    fn map_update_candidate_route_report(
-        &mut self,
-        lease: &SchedulerTermLease,
-        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
-        source: ExecutionWord,
-        update_generation: u64,
-        source_role: usize,
-        hash: u64,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateCandidateRouteReport,
-        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
-    >;
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_map_update_resident_semantic_root_need(
-        &mut self,
-        lease: &SchedulerTermLease,
-        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
-        source: ExecutionWord,
-        update_generation: u64,
-        source_role: usize,
-        hash: u64,
-        candidate: usize,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
-    >;
-    #[allow(clippy::too_many_arguments)]
-    fn start_or_resume_map_update_candidate_equality(
-        &mut self,
-        lease: &SchedulerTermLease,
-        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
-        source: ExecutionWord,
-        update_generation: u64,
-        source_role: usize,
-        hash: u64,
-        candidate: usize,
-        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
-        resident_roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        incoming: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
-        incoming_role: Option<usize>,
-        resident_candidate: Option<ExecutionWord>,
-        resident_candidate_role: Option<usize>,
-        work_budget: usize,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
-        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
-    >;
-    // Keep the exact semantic coordinates and rooted roles in one admission call.
-    #[allow(clippy::too_many_arguments)]
-    fn start_or_resume_map_update_rooted_hash(
-        &mut self,
-        lease: &SchedulerTermLease,
-        update_generation: u64,
-        root_role: usize,
-        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
-        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        work_budget: usize,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
-        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
-    >;
-    fn start_portable_hash_session(
-        &mut self,
-        lease: &SchedulerTermLease,
-        source: ExecutionWord,
-        algorithm: dreamvm_term::RegionSetPortableHashAlgorithm,
-    ) -> Result<
-        dreamvm_term::RegionSetPortableHashSession,
-        dreamvm_term::RegionSetPortableHashRejection,
-    >;
-    fn refresh_portable_hash_session_after_collection(
-        &mut self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_term::RegionSetPortableHashSession,
-    ) -> Result<usize, dreamvm_term::RegionSetPortableHashRejection>;
-    fn advance_portable_hash_session(
-        &mut self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_term::RegionSetPortableHashSession,
-        work_budget: usize,
-    ) -> Result<
-        dreamvm_term::RegionSetPortableHashProgress,
-        dreamvm_term::RegionSetPortableHashRejection,
-    >;
-    #[allow(clippy::too_many_arguments)]
-    fn start_or_resume_map_update_semantic_pair(
-        &mut self,
-        lease: &SchedulerTermLease,
-        update_generation: u64,
-        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
-        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        purpose: dreamvm_term::PreparedLexicalSemanticPurpose,
-        left: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
-        left_resident_role: Option<usize>,
-        left_activated_ordinal: Option<usize>,
-        right: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
-        right_resident_role: Option<usize>,
-        right_activated_ordinal: Option<usize>,
-        work_budget: usize,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
-        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
-    >;
-    #[allow(clippy::too_many_arguments)]
-    fn start_or_resume_yielding_map_update_semantic_pair(
-        &mut self,
-        lease: &SchedulerTermLease,
-        update_generation: u64,
-        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
-        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        purpose: dreamvm_term::PreparedLexicalSemanticPurpose,
-        left: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
-        left_resident_role: Option<usize>,
-        left_activated_ordinal: Option<usize>,
-        right: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
-        right_resident_role: Option<usize>,
-        right_activated_ordinal: Option<usize>,
-        work_budget: usize,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
-        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
-    >;
-    fn with_yielding_semantic_pair_loan(
-        &mut self,
-        visit: &mut dyn for<'loan> FnMut(&mut dreamvm_term::RegionSetSemanticPairLoan<'loan>),
-    );
-    fn with_term_read_loan(
-        &mut self,
-        visit: &mut dyn for<'loan> FnMut(&dreamvm_term::RegionSetTermReadLoan<'loan>),
-    );
-    #[allow(clippy::too_many_arguments)]
-    fn start_or_resume_resident_map_snapshot(
-        &mut self,
-        lease: &SchedulerTermLease,
-        snapshot_generation: u64,
-        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
-        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        source_role: usize,
-        position: usize,
-        direction: dreamvm_term::RegionSetPersistentMapSnapshotDirection,
-        role: dreamvm_term::RegionSetPersistentMapSnapshotRole,
-        order: dreamvm_term::PreparedResidentMapSnapshotOrder,
-        work_budget: usize,
-    ) -> Result<
-        dreamvm_term::PreparedResidentMapSnapshotProgress,
-        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
-    >;
-    #[allow(clippy::too_many_arguments)]
-    fn finish_map_update_get_map_elements_selection(
-        &mut self,
-        lease: &SchedulerTermLease,
-        update_generation: u64,
-        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
-        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        map: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
-        map_resident_role: Option<usize>,
-        map_activated_ordinal: Option<usize>,
-    ) -> Result<
-        dreamvm_term::PreparedGetMapElementsSelectionBatch,
-        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
-    >;
-    // Keep the exact semantic coordinates and rooted roles in one admission call.
-    #[allow(clippy::too_many_arguments)]
-    fn start_or_resume_map_update_activated_hash(
-        &mut self,
-        lease: &SchedulerTermLease,
-        update_generation: u64,
-        activated_ordinal: usize,
-        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        operand: &dreamvm_term::ActivatedModuleLiteralTermRef<'_>,
-        work_budget: usize,
-    ) -> Result<
-        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
-        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
-    >;
-    fn finish_get_map_elements_selection(
-        &mut self,
-        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
-        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-        map: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
-    ) -> Result<
-        dreamvm_term::PreparedGetMapElementsSelectionBatch,
-        dreamvm_term::PreparedLexicalSemanticWorkspaceRejection,
-    >;
-    fn install_active_writable_append<'roots>(
-        &mut self,
-        lease: &SchedulerTermLease,
-        roots: dreamvm_gc::Rootset<'roots>,
-        source_root_ordinal: usize,
-        tail: &mut Option<OwnedBitstringBytes>,
-        mode: RegionSetWritableAppendMode,
-    ) -> Result<dreamvm_gc::ProcessRegionWritableAppendCommit, ResidentWritableAppendFailure>;
-    fn finish_active_writable_tail(
-        &mut self,
-        writer: ExecutionWord,
-        tail_start: u64,
-        tail: &OwnedBitstringBytes,
-    ) -> Result<(), RegionSetWritableTailFinishRejection>;
-    fn finalize_fresh_writable_binary(
-        &mut self,
-        writer: ExecutionWord,
-    ) -> Result<(), RegionSetWritableTailFinishRejection>;
-    fn detach_owned_term_cohort(
-        &mut self,
-        lease: &SchedulerTermLease,
-        roots: &[ExecutionWord],
-    ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn start_owned_term_cohort_detach(
-        &mut self,
-        lease: &SchedulerTermLease,
-        roots: &[ExecutionWord],
-    ) -> Result<
-        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
-    >;
-    fn advance_owned_term_cohort_detach(
-        &mut self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<
-        dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
-        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
-    >;
-    fn reserve_owned_term_cohort_detach_capacity(
-        &mut self,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn prepare_owned_term_cohort_detach_semantic_root(
-        &mut self,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn fulfill_owned_term_cohort_detach_semantic_root(
-        &mut self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn refresh_owned_term_cohort_detach_after_collection(
-        &mut self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn finish_owned_term_cohort_detach(
-        &mut self,
-        lease: &SchedulerTermLease,
-        session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-}
-
-/// One lexical lender for the running process's exact term scope.
+/// One typed lender for the running process's exact term scope.
 ///
-/// The scheduler creates this beside one withdrawn run lease. Semantic
-/// [`ResidentOps`] and selected lexical [`dreamvm_bif_traits::BifArgs`]
-/// backends may share the lender, but every operation acquires its sole
-/// dynamic mutable borrow. Higher-ranked callbacks prevent a term view from
-/// escaping that borrow, so argument reads and semantic heap mutation cannot
-/// overlap even though neither consumer owns the scope.
+/// The scheduler creates this beside one withdrawn run lease. It owns a typed
+/// reborrow of that lease's scope, so synchronous semantic operations and
+/// lexical BIF reads share its segment. Higher-ranked callbacks prevent term
+/// views from escaping, and the guard restores the scope during unwinding.
 #[doc(hidden)]
 pub struct ProcessTermContext<'scope> {
-    heap: RefCell<&'scope mut dyn CurrentProcessHeapBackend>,
+    heap: Cell<Option<dreamvm_gc::ProcessTermScope<'scope>>>,
     _thread_bound: PhantomData<Rc<()>>,
+}
+
+struct ProcessTermScopeBorrow<'context, 'scope> {
+    context: &'context ProcessTermContext<'scope>,
+    scope: Option<dreamvm_gc::ProcessTermScope<'scope>>,
+}
+
+impl<'context, 'scope> std::ops::Deref for ProcessTermScopeBorrow<'context, 'scope> {
+    type Target = dreamvm_gc::ProcessTermScope<'scope>;
+
+    fn deref(&self) -> &Self::Target {
+        self.scope
+            .as_ref()
+            .expect("a live term-scope borrow retains its scope")
+    }
+}
+
+impl std::ops::DerefMut for ProcessTermScopeBorrow<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.scope
+            .as_mut()
+            .expect("a live term-scope borrow retains its scope")
+    }
+}
+
+impl Drop for ProcessTermScopeBorrow<'_, '_> {
+    fn drop(&mut self) {
+        let scope = self
+            .scope
+            .take()
+            .expect("a term-scope borrow restores its scope exactly once");
+        assert!(
+            self.context.heap.replace(Some(scope)).is_none(),
+            "a term-scope borrow restores into its empty lender"
+        );
+    }
 }
 
 /// Purpose-bound writable append failure through the resident term lender.
@@ -966,78 +597,34 @@ fn resident_hibernate3_list_arity(
     }
 }
 
-trait ProcessTermLender {
-    fn with_current_scope(&self, visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>));
-
-    fn nil(&self) -> ExecutionWord;
-    fn observation(&self) -> ProcessHeapObservation;
-    fn set_max_minor_gcs(&self, value: u16);
-    fn set_min_bin_vheap_size(&self, value: usize) -> usize;
-    fn with_atom_word(&self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord));
-    fn with_term_ref(
-        &self,
-        word: ExecutionWord,
-        read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>),
-    ) -> Result<(), RegionSetTermRefRejection>;
-    fn with_term_ref_pair(
-        &self,
-        left: ExecutionWord,
-        right: ExecutionWord,
-        read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>, RegionSetTermRef<'term>),
-    ) -> Result<(), RegionSetTermRefRejection>;
-    fn start_owned_term_cohort_detach(
-        &self,
-        lease: &SchedulerTermLease,
-        roots: &[ExecutionWord],
-    ) -> Result<
-        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
-    >;
-    fn advance_owned_term_cohort_detach(
-        &self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<
-        dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
-        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
-    >;
-    fn reserve_owned_term_cohort_detach_capacity(
-        &self,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn prepare_owned_term_cohort_detach_semantic_root(
-        &self,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn fulfill_owned_term_cohort_detach_semantic_root(
-        &self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn refresh_owned_term_cohort_detach_after_collection(
-        &self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-    fn finish_owned_term_cohort_detach(
-        &self,
-        lease: &SchedulerTermLease,
-        session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
-}
-
 /// Semantic process effects available for one executing resident call.
 ///
 /// The private operation backend is intentionally not exposed through
 /// `Deref`, conversion, or an accessor.
+enum SlotRequestBinding<'a> {
+    Borrowed(&'a ResidentSlotRequests),
+    Owned(ResidentSlotRequests),
+}
+
+impl SlotRequestBinding<'_> {
+    fn requests(&self) -> &ResidentSlotRequests {
+        match self {
+            Self::Borrowed(requests) => requests,
+            Self::Owned(requests) => requests,
+        }
+    }
+
+    fn prefix_service_is_retained(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+}
+
 pub struct ResidentOps<'a> {
     backend: &'a mut dyn ResidentBackend,
     current: Option<CurrentResident<'a>>,
 
-    current_heap: Option<&'a dyn ProcessTermLender>,
+    current_heap: Option<&'a ProcessTermContext<'a>>,
+    slot_requests: SlotRequestBinding<'a>,
     // A process operation context belongs to one scheduler call. Keep that
     // property structural even if every field happens to become Send + Sync.
     _thread_bound: PhantomData<Rc<()>>,
@@ -1053,10 +640,10 @@ const _: () = {
 /// The wrapper exposes no lexical reads, raw words, heap mutation, or storage
 /// owner. Its higher-ranked callback lifetime prevents retention.
 #[doc(hidden)]
-pub struct ResidentNativeMailboxTermScope<'scope> {
-    heap: &'scope dyn ProcessTermLender,
+pub struct ResidentNativeMailboxTermScope<'output, 'scope> {
+    heap: &'output ProcessTermContext<'scope>,
     purpose: NativeMailboxTakeMode<'static>,
-    output: NativeMailboxOutput<'scope>,
+    output: NativeMailboxOutput<'output>,
 }
 
 enum NativeMailboxOutput<'scope> {
@@ -1108,15 +695,16 @@ impl<'a> ResidentOps<'a> {
             current,
 
             current_heap: None,
+            slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
             _thread_bound: PhantomData,
         };
         run(&mut residents)
     }
 
-    fn with_backend_and_current_heap<R>(
-        backend: &mut dyn ResidentBackend,
-        current: CurrentResident<'_>,
-        current_heap: &ProcessTermContext<'_>,
+    fn with_backend_and_current_heap<'scope, R>(
+        backend: &'scope mut dyn ResidentBackend,
+        current: CurrentResident<'scope>,
+        current_heap: &'scope ProcessTermContext<'scope>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
     ) -> R {
         Self::validate_current(backend, Some(current));
@@ -1124,6 +712,7 @@ impl<'a> ResidentOps<'a> {
             backend,
             current: Some(current),
             current_heap: Some(current_heap),
+            slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
             _thread_bound: PhantomData,
         };
         run(&mut residents)
@@ -1236,11 +825,11 @@ impl<'a> ResidentOps<'a> {
     /// [`Self::bind_callbacks_with_current_heap`] for off-slot services. The
     /// callback cannot retain either resident or heap authority.
     #[doc(hidden)]
-    pub fn with_callbacks_with_current_heap<C, R>(
-        context: &mut C,
-        callbacks: &ResidentCallbacks<C>,
-        current: CurrentResident<'_>,
-        current_heap: &ProcessTermContext<'_>,
+    pub fn with_callbacks_with_current_heap<'scope, C, R>(
+        context: &'scope mut C,
+        callbacks: &'scope ResidentCallbacks<C>,
+        current: CurrentResident<'scope>,
+        current_heap: &'scope ProcessTermContext<'scope>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
     ) -> R {
         let mut backend = CallbackBackend {
@@ -1274,6 +863,7 @@ impl<'a> ResidentOps<'a> {
             current,
 
             current_heap: None,
+            slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
             _thread_bound: PhantomData,
         }
     }
@@ -1289,6 +879,7 @@ impl<'a> ResidentOps<'a> {
         backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
         current: CurrentResident<'a>,
         current_heap: &'a ProcessTermContext<'a>,
+        slot_requests: &'a ResidentSlotRequests,
     ) -> Self
     where
         'context: 'a,
@@ -1300,6 +891,7 @@ impl<'a> ResidentOps<'a> {
             backend: &mut backend.inner,
             current: Some(current),
             current_heap: Some(current_heap),
+            slot_requests: SlotRequestBinding::Borrowed(slot_requests),
             _thread_bound: PhantomData,
         }
     }
@@ -1317,6 +909,7 @@ impl<'a> ResidentOps<'a> {
             current,
 
             current_heap: None,
+            slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
             _thread_bound: PhantomData,
         }
     }

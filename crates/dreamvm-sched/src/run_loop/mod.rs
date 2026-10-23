@@ -8215,7 +8215,7 @@ impl Scheduler {
                                         // capabilities, so constructing it outside this
                                         // callback would let the lexical workspace borrow
                                         // escape its one scheduler slot.
-                                        let (resident_context, hosts, fibers, send_vm, pending) =
+                                        let (resident_context, hosts, fibers, send_vm, pending, slot_requests) =
                                             active_kernel.fitting_send_callback_parts();
                                         let mut fitting_effect = crate::process_kernel::SelectedFittingEffects::new(
                                             hosts, fibers, send_vm, &mut fitting_send_containment, pending,
@@ -8231,6 +8231,7 @@ impl Scheduler {
                                                 &mut resident_backend,
                                                 CurrentResident::new(&erl_pid, &current_pid_key),
                                                 &term_context,
+                                                slot_requests,
                                             );
                                         let (port_table, pending_halt, quiet_io) =
                                             slot.io.split_native_quiet();

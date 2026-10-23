@@ -1243,15 +1243,7 @@ impl ProcessTermContext<'_> {
         &self,
         visit: impl for<'loan> FnOnce(&dreamvm_term::RegionSetTermReadLoan<'loan>) -> R,
     ) -> R {
-        let mut visit = Some(visit);
-        let mut result = None;
-        self.heap.borrow_mut().with_term_read_loan(&mut |loan| {
-            let visit = visit
-                .take()
-                .expect("the process heap lends one term read loan");
-            result = Some(visit(loan));
-        });
-        result.expect("the process heap invokes its term read loan callback")
+        self.with_current_scope(|scope| scope.with_term_read_loan(visit))
     }
 
     /// Keep one process heap backend borrow across a bounded semantic pair
@@ -1265,17 +1257,7 @@ impl ProcessTermContext<'_> {
         &self,
         visit: impl for<'loan> FnOnce(&mut dreamvm_term::RegionSetSemanticPairLoan<'loan>) -> R,
     ) -> R {
-        let mut visit = Some(visit);
-        let mut result = None;
-        self.heap
-            .borrow_mut()
-            .with_yielding_semantic_pair_loan(&mut |loan| {
-                let visit = visit
-                    .take()
-                    .expect("the process heap lends one semantic pair loan");
-                result = Some(visit(loan));
-            });
-        result.expect("the process heap invokes its semantic pair loan callback")
+        self.with_current_scope(|scope| scope.with_yielding_semantic_pair_loan(visit))
     }
 
     /// Inspect and prepare one selected classic-inet mailbox transfer step.
@@ -2367,7 +2349,7 @@ impl ProcessTermContext<'_> {
     }
 }
 
-impl ResidentNativeMailboxTermScope<'_> {
+impl ResidentNativeMailboxTermScope<'_, '_> {
     /// Detach the current message and optional live label as one exact cohort.
     #[doc(hidden)]
     pub fn take(
@@ -2421,7 +2403,7 @@ pub(super) enum NativeMailboxTakeMode<'refs> {
 )]
 pub(super) fn take_native_mailbox_message_owned_from(
     process: &mut Process,
-    heap: &dyn ProcessTermLender,
+    heap: &ProcessTermContext<'_>,
     lease: &SchedulerTermLease,
     mode: NativeMailboxTakeMode<'_>,
 ) -> Result<Option<NativeMailboxTaken>, ResidentNativeMailboxTakeFailure> {
