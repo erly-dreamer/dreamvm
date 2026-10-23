@@ -750,8 +750,8 @@ wait_unauthored(Pid, Deadline) ->
     end.
 
 unauthored_start() ->
-    ?MODULE ! {unauthored_ready, self(), erlang:system_info(scheduler_id)},
-    unauthored_spin(lists:reverse("gnalre"), -7, 0).
+    Name = lists:reverse("gnalre"), ?MODULE ! {unauthored_ready, self(), erlang:system_info(scheduler_id)},
+    true = erlang:yield(), unauthored_spin(Name, -7, 0).
 
 unauthored_spin(Name, Marker, Count) ->
     erlang = erlang:list_to_existing_atom(Name),
@@ -786,6 +786,7 @@ print_unauthored(shape, {current_function, Current}, Count, Again, Registers, Fr
     io:format("unauthored=~p~n", [State]).
 
 
+%% Startup yields after building the name to make conversion a natural stop.
 %% The loop entry has a supported context. Resume only that exact snapshot
 %% until the original conversion frame is suspended under the same deadline.
 select_unauthored_stop(Pid, Deadline) ->
