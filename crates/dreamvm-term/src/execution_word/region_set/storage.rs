@@ -2679,7 +2679,7 @@ pub struct RegionSetOwnedTermCohortInstallCommit {
     /// A contained owner panicked while retiring after publication.
     pub retirement_incident: bool,
     /// Pre-admitted census storage for one immediately following unread graft.
-    pub(super) heap_observation_workspace: Option<collection::B5HeapObservationWorkspace>,
+    heap_observation_workspace: Option<collection::B5HeapObservationWorkspace>,
 }
 
 /// Irreversible installation of one opaque mailbox payload and optional
@@ -11723,7 +11723,7 @@ impl RegionSetOwner {
                 .core
                 .as_deref_mut()
                 .expect("a prepared tail retains its original core");
-            for (ordinal, (plan, record, mut slot)) in records.iter_mut().enumerate() {
+            for (ordinal, (plan, record, slot)) in records.iter_mut().enumerate() {
                 assert_eq!(slot.age, HeapObjectAge::Fresh);
                 slot.placement = placement;
                 let record = match record

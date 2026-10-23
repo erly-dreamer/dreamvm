@@ -1893,6 +1893,7 @@ impl RegionSetOwner {
                     starts: PreparedTermTailStarts::Borrowed(&starts),
                     ..tail
                 };
+                let placement = tail.placement;
                 let heap_observation_workspace = if incoming_message_copy
                     .is_some_and(|message| message.observe_heap_after_commit)
                 {
@@ -1941,7 +1942,7 @@ impl RegionSetOwner {
                         replacement_old_binary_words: binary_base.old_binary_words,
                         imported_young_binary_words: 0,
                         imported_young_binary_leases: 0,
-                        placed_in_fragment: matches!(tail.placement, HeapObjectPlacement::Fragment)
+                        placed_in_fragment: matches!(placement, HeapObjectPlacement::Fragment)
                             && imported_allocation_words > 0,
                     },
                     retirement_incident,
