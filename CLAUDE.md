@@ -33,6 +33,52 @@ a scope document under `docs/crates/`; read the relevant one before changing
 that crate. `dreamvm-application` was retired by ADR 0012, and its old shape is
 preserved on the `rust-ac` branch.
 
+## Execution and alignment
+
+Work in the task's stated priority order. Take the highest-priority unresolved
+outcome even when it requires a large or difficult change. Size, uncertainty,
+or an approaching context limit is not a reason to substitute easier work.
+Research the design and take substantial, coherent implementation batches
+through complete producer/consumer boundaries. Save checkpoints within a large
+effort rather than turning it into separately validated microtasks. If it is
+blocked, identify and address the blocker. Independent work may proceed
+alongside that remediation; do not silently defer the priority or leave its
+blocker unowned.
+
+Readability, simplicity, maintainability and efficiency guide every change.
+Code, documentation, abstractions and process steps need a current purpose.
+Use the existing runtime authorities and finish real consumer boundaries.
+Remove what a cut replaces. Keep useful observability and compact measurements;
+avoid speculative machinery, repeated activity ledgers and giant generated
+proof artifacts.
+
+Reread this file at the start of a new session, after context compaction, and
+before selecting the next major batch during a long session. Do this before
+editing or dispatching more work, even if a summary seems complete. Reconcile
+the current task, plan and repository state as described under Re-grounding.
+Give subagents these priorities and the constraints relevant to their work.
+
+One integrator owns the combined candidate and coordinates builds, tests and
+benchmarks. Use isolated on-disk pool caches, serialize comparative timing,
+and verify that other CPU work has stopped before measuring. Check disk space
+periodically and reclaim inactive artifacts before storage pressure disrupts
+work. Validate coherent batches together. Use focused checks during
+implementation when they answer a concrete question, not to validate every
+small edit or checkpoint independently. Workers run affected formatting, lint
+and tests for their completed batch; broader validation belongs at integration
+milestones. Investigate failures without weakening assertions, and use
+fresh-eyes review for substantive changes.
+
+Integrate ready work promptly into one integration branch. Fetch both DREAM
+and erly upstreams after integrations and incorporate new work before the next
+batch grows. When publication is authorized, push reviewed, appropriately
+checked batches normally to origin/main while context is fresh; never force
+push main. Coordinate compatible cross-repository changes. Remove integrated
+or rejected task branches and worktrees, preserving another author's work.
+Retain unfinished branches only for concrete work to resume soon; reusable
+build caches do not require backup or evidence branches. Integration and
+measurement queues take precedence over opening more implementation work.
+
 ## Stewardship
 
 Direction, trust model, goals, and explicit non-goals live in
@@ -129,6 +175,10 @@ fixtures do not exercise. Differential oracle (ADR 0008) for any crate
 whose behaviour must match C BEAM. Tests as documentation; slow tests
 = slow code; failing test before fix. See
 `docs/stewardship/test-discipline.md`.
+
+For mailbox object-identity tests, inspect the original value inside the
+receiver. `process_info(Pid, messages)` copies returned messages and cannot
+establish the original mailbox value's identity.
 
 ### Simplicity
 
@@ -248,11 +298,19 @@ For deeper orientation:
 
 ## Re-grounding
 
-Context fades during long sessions or after compaction. When you catch
-yourself unsure about a type signature, a convention, or why a
-decision was made, re-read the relevant scope doc, ADR, or design
-doc rather than guessing. A few seconds of re-reading prevents
-expensive mistakes.
+After rereading this file, revisit the current task constraints,
+`docs/process/bootstrap.md`, `docs/process/plan.md`, and the active design and
+crate scopes. Inspect worktrees, diffs, recent commits and upstream state in
+both repositories when erly is involved. Check active agents and running
+builds or measurements before starting competing work. Establish the highest
+unfinished priority, its blocker if any, and the next useful step from that
+actual state. A compaction summary points to the work; it does not replace
+reading its current authorities.
+
+Also reread the relevant scope, ADR or design whenever a signature, invariant
+or prior decision becomes uncertain. Search for moved code before declaring
+an old finding resolved. Correct stale plans in their existing owner instead
+of creating another progress ledger.
 
 ## Common pitfalls
 
@@ -320,8 +378,9 @@ commit message. No exact command transcript or complete diagnosis is required
 before saving the checkpoint. Use the existing Conventional Commit types, with
 `chore(<scope>): checkpoint ...` available when no more specific type fits.
 Checkpoint commits do not need to be squashed or rewritten before integration.
-Run the narrow checks affected by the current edit while iterating. Do not use
-routine stashes as the progress record; commits provide the recoverable
+Use focused checks to resolve concrete implementation questions, then validate
+the coherent batch together. Checkpoints do not each require validation. Do
+not use routine stashes as the progress record; commits provide the recoverable
 history.
 
 Three steps stay abort-first, and only three. `_guard-cargo-target`: a wrong

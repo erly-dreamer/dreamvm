@@ -19,6 +19,10 @@ and recorded OTP version do not describe the current product.
    `scripts/perf-fixed-compare.py` records an A/A noise control and interleaved
    A/B samples, task CPU, hardware counters, and optional peak RSS. Retain raw
    samples and report uncertainty rather than selecting a favorable run.
+   If contention or variance obscures the decision, inspect host load and take
+   more paired samples under comparable conditions. Stop when the evidence
+   supports a win, loss or practical tie; do not keep sampling for a preferred
+   verdict. More samples cannot repair systematically unmatched conditions.
 5. Distinguish whole-command startup and CPU from in-VM work, throughput, tails,
    and footprint. Instructions help explain executed work; they do not measure
    bytes copied or shared-ownership contention. Choose additional observations

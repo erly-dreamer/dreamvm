@@ -21,12 +21,22 @@ worktree-only restore uses git restore with its source and worktree options;
 checking out a historical path can stage it as well. Neither operation is a
 routine substitute for recoverable checkpoint commits.
 
-## Dispatch a bounded task
+## Dispatch a coherent outcome
 
 A short brief names the outcome, editable boundary or read-only scope, relevant
 contract, and the evidence needed. Give the worker room to derive the local
 implementation. Add constraints for a concrete risk, not every conceivable
-failure. The integrator resolves conflicting architecture judgments.
+failure. Include the first-read alignment rules from
+[AGENTS.md](../../AGENTS.md), including rereading after compaction. The
+integrator resolves conflicting architecture judgments.
+
+Assign substantial, coherent parts of the highest-priority work, including
+design or blocker removal when that is what progress needs. Let workers carry
+their batch through its real consumers and validate it together; do not create
+a separate review and validation cycle for every small patch. Keep agents
+occupied with useful independent work, not easier findings chosen to avoid a
+large effort. Do not open more implementation while ready work is accumulating
+in an integration or measurement queue.
 
 Do not split one changing ownership interface between independent writers.
 A read-only review can run beside implementation. A coding task can proceed
@@ -35,8 +45,10 @@ independently when its files and dependency contracts are stable.
 Shared-checkout builds require stable tested source, including affected
 dependencies. Coordinate a short source hold and one cache operator when
 necessary; release unrelated writers as soon as the build ends. Isolated
-worktrees can build independently. Comparative timing is serialized on a quiet
-host. Documentation checks may use a suitable existing xtask executable without
+worktrees can build independently under the integrator's resource coordination.
+Comparative timing is serialized on a quiet host; the integrator obtains pause
+acknowledgements and checks actual processes before measuring. Documentation
+checks may use a suitable existing xtask executable without
 rebuilding changing runtime dependencies.
 
 ## Review the changed boundary
@@ -76,8 +88,19 @@ every intermediate patch; the [working loop](loop.md) owns that distinction.
 
 A production authority cut replaces one complete producer/consumer boundary and
 removes the superseded authority. Do not keep a shadow runtime for rollback.
-Use source history for rejected prototypes. Remove branches or worktrees only
-when their work is preserved and they have no uncommitted changes.
+Keep task branches and worktrees only for concrete unfinished work to resume
+soon. Before removing their only copy, preserve useful unpublished work or
+replay material still needed for a maintained claim. Deliberately rejected work
+may be discarded. Remove completed task branches and worktrees after inspecting
+uncommitted changes and preserving another author's work. Do not retain backup
+or evidence branches for published or rejected work. Reuse pool caches
+independently of task branch lifetime.
+
+Fetch DREAM and erly upstreams after integrations and rebase promptly when
+either has changed. When the session authorizes publication, push coherent,
+reviewed batches after appropriate integrated checks; do not wait for a line
+count or a large backlog. Never force push main. Retire completed task branches
+and worktrees as part of integration.
 
 ## Cross-repository work
 
@@ -86,3 +109,7 @@ instructions. Coordinate dependency changes with active DREAM builds, then
 rebuild consumers against the selected revision. The
 [erly boundary](../stewardship/erly-boundary.md) keeps general BEAM primitives in
 erly and DREAM-specific VM policy here.
+
+Publish coupled changes close together in a compatible order, and verify both
+repositories at final acceptance. Independent changes can publish separately
+when their compatibility is established.

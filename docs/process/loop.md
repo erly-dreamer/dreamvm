@@ -3,13 +3,18 @@
 Use this loop for implementation, documentation, and maintenance work. It is a
 guard against lost findings, not a reporting ritual.
 
-## Work a coherent slice
+## Work a coherent batch
 
 - Inspect the worktree and recent commits before editing.
 - Read [plan.md](plan.md), the relevant [focused maintainer plan](../plans/),
   crate scope document, and any ADR that owns the boundary being changed.
-- Choose the smallest slice that produces useful, recoverable progress. Make
-  reasonable reversible decisions without waiting for routine confirmation.
+- Work in the stated priority order, including large or difficult efforts.
+  Take substantial, coherent batches through complete consumer boundaries.
+  Size and uncertainty call for research and sustained implementation, not
+  substitution with easier work or a queue of independently validated
+  microtasks. Address a blocker when one prevents progress; independent work
+  can proceed alongside that remediation. Make reasonable reversible decisions
+  without waiting for routine confirmation.
 - For a correctness bug, prefer a focused failing regression or external
   compile proof. For a performance hypothesis, start with a small real workload,
   output agreement, and a baseline/candidate measurement. Add the missing
@@ -30,10 +35,12 @@ guard against lost findings, not a reporting ritual.
   [documentation standard](../stewardship/documentation.md), and include the
   relevant guide, example, reference, or rustdoc when users will observe the
   change.
-- Run targeted checks for the affected code while iterating. Commit branch
-  checkpoints promptly when they preserve useful progress, even when the work
-  is incomplete or a known red remains. A checkpoint is recovery and
-  collaboration history, not an integration claim; it does not require
+- Use focused checks during implementation to answer concrete questions.
+  Validate the affected code as a coherent batch, not each small edit or
+  checkpoint independently. Commit branch checkpoints promptly when they
+  preserve useful progress, even when the work is incomplete or a known red
+  remains. A checkpoint is recovery and collaboration history, not an
+  integration claim; it does not require
   `just gate`, workspace nextest, or preflight capability. Ordinary checkpoints
   need no status ledger or command transcript; only a known red needs a brief
   failure and next-step note.
@@ -52,9 +59,9 @@ guard against lost findings, not a reporting ritual.
   independently mergeable.
 
 Parallel work follows [orchestration.md](orchestration.md). Give subagents
-bounded independent tasks, avoid overlapping edits, and keep design decisions
-with the integrating maintainer. Every subagent brief names the documentation
-classification and the public or maintainer surfaces it owns.
+coherent independent outcomes, avoid overlapping edits, and keep design
+decisions with the integrating maintainer. Every subagent brief names the
+documentation classification and the public or maintainer surfaces it owns.
 
 ## Test build class
 
@@ -112,9 +119,11 @@ audit any oracle update before accepting the integrated candidate. For
 non-trivial concurrency, unsafe code, public API, or multi-file design changes,
 use a fresh-eyes review before considering the integrated result complete.
 
-## Re-ground when needed
+## Re-ground during the work
 
-Stop and re-read when a signature, invariant, ownership boundary, or prior
-decision becomes uncertain. If the plan is stale, correct its high-level
-direction once; do not rebuild a detailed activity ledger. A few minutes of
-rediscovery is cheaper than maintaining duplicate status systems.
+Reread [AGENTS.md](../../AGENTS.md) after compaction, at a new session, and
+before choosing the next major batch during a long session. Follow its
+re-grounding instructions before editing or dispatching work. Also stop and
+reread when a signature, invariant, ownership boundary or prior decision
+becomes uncertain. Correct stale direction in the existing plan; do not
+rebuild a detailed activity ledger.

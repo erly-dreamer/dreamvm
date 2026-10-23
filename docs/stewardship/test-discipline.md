@@ -60,6 +60,10 @@ the same mistaken model as the implementation, so pair behavioural properties
 with real fixtures or differential cases at the affected compatibility
 boundary.
 
+Inspect mailbox object identity inside the receiver. The result of
+`process_info(Pid, messages)` contains copies, so inspecting those messages
+does not establish the identity of the original mailbox values.
+
 ## Native-facing BIFs
 
 A BIF that replaces an OTP NIF has two observable contracts: the argument shape

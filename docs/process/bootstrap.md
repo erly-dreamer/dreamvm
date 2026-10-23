@@ -90,10 +90,12 @@ the current tip.
 2. Read [plan.md](plan.md), the relevant focused plan, and [loop.md](loop.md).
 3. Read the scope for the crate whose contract changes. Current private types,
    source, and scoped safety evidence matter more than an old packet checklist.
-4. Choose one consumer boundary or attributed cost. Reuse existing fixtures and
-   tools, and resolve reversible implementation choices with evidence.
-5. Use focused checks for checkpoints and full required validation at integrated
-   cutover or release. Do not use broad sweeps as a spike iteration loop.
+4. Take a substantial, coherent batch of the highest-priority work through its
+   real consumers. Address blockers rather than substituting easier work.
+   Reuse existing fixtures and tools to resolve implementation questions.
+5. Use focused checks when they answer concrete questions and validate completed
+   batches together. Checkpoints do not each require validation. Run full
+   required checks at integrated cutover or release.
 
 Layered dependencies, canonical erly identities, real BEAM fixtures, pinned-OTP
 behavior, safe Rust by default, and accurate resource ownership remain project

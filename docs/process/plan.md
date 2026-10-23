@@ -131,10 +131,11 @@ independent engine identity, upstream coverage, and useful test tiers. Expand
 coverage for actual missing behavior; do not make full-suite iteration the
 mechanism for a reversible performance spike.
 
-Use focused affected checks at checkpoints and integrated validation at
-complete cutovers. Final release acceptance requires the supported interop
-homes, original benchmark recovery, fairness/scaling, resource and density
-bounds, current public documentation, and the required full release checks.
+Use focused checks to resolve implementation questions and validate coherent
+batches at complete cutovers. Final release acceptance requires the supported
+interop homes, original benchmark recovery, fairness/scaling, resource and
+density bounds, current public documentation, and the required full release
+checks.
 
 Conditional deployment, checkpoint/restore, restricted realms, host-wide text,
 and new physical engines enter only with a concrete consumer or measured cost.
