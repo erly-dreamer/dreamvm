@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> ResidentOps<'a> {
+impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Install an ordinary process alias.
     pub fn insert_alias(&mut self, alias: DreamRef, owner: Pid) -> bool {
         self.backend.insert_alias(alias, owner)

@@ -345,7 +345,7 @@ impl SelectedTraceChangeContinuation {
     /// polls and cannot repeat the accepted effect.
     pub fn step(
         &mut self,
-        residents: &mut crate::ResidentOps<'_>,
+        residents: &mut crate::ResidentOps<'_, '_>,
     ) -> std::thread::Result<Option<SelectedTraceChangeOutcome>> {
         if let Some(outcome) = self.refused {
             return Ok(Some(outcome));

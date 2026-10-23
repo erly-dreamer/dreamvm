@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> ResidentOps<'a> {
+impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Read static classification only from the currently borrowed resident.
     #[doc(hidden)]
     #[must_use]

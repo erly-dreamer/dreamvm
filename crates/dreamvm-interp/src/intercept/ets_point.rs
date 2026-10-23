@@ -3,7 +3,7 @@
 use crate::*;
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Drive the selected ordinary ETS point seam up to its stopped action.
     pub(crate) fn try_intercept_selected_ets_point(
         &mut self,

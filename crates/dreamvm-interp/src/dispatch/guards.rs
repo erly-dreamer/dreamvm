@@ -3,7 +3,7 @@
 use crate::*;
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     #[inline(always)]
     fn branch_guard_local(
         &mut self,

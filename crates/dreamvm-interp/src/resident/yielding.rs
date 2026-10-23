@@ -1989,7 +1989,7 @@ impl ProcessImpl {
     #[doc(hidden)]
     pub fn step_resident_yielding_trace_change(
         &mut self,
-        residents: &mut dreamvm_process::ResidentOps<'_>,
+        residents: &mut dreamvm_process::ResidentOps<'_, '_>,
     ) -> std::thread::Result<Option<dreamvm_error::SelectedTraceChangeOutcome>> {
         match &mut self
             .yielding_bif

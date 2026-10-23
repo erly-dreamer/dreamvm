@@ -1385,7 +1385,7 @@ impl dreamvm_rust_process::DriveRustProcess for TraceBlockedSelectedHost {
 
     fn drive(
         &mut self,
-        _residents: &mut dreamvm_process::ResidentOps<'_>,
+        _residents: &mut dreamvm_process::ResidentOps<'_, '_>,
     ) -> dreamvm_rust_process::DriveOutcome {
         self.callbacks.fetch_add(1, Ordering::SeqCst);
         let message = self
@@ -3980,7 +3980,10 @@ impl dreamvm_rust_process::DriveRustProcess for CompositeTerminalHost {
         "CompositeTerminalHost"
     }
 
-    fn drive(&mut self, _residents: &mut ResidentOps<'_>) -> dreamvm_rust_process::DriveOutcome {
+    fn drive(
+        &mut self,
+        _residents: &mut ResidentOps<'_, '_>,
+    ) -> dreamvm_rust_process::DriveOutcome {
         unreachable!("a terminal fixture never drives its host")
     }
 

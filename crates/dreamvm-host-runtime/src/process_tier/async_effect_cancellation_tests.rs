@@ -97,7 +97,7 @@ fn resident_service_polls_initial_and_arrival_work_but_not_idle_hosts() {
     impl RustProcess for Host {
         fn take_message_owned(
             &mut self,
-            residents: &mut dreamvm_process::ResidentOps<'_>,
+            residents: &mut dreamvm_process::ResidentOps<'_, '_>,
             pid: &DreamPid,
         ) -> Result<
             Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,

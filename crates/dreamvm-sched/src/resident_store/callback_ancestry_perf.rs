@@ -22,7 +22,7 @@ impl DriveRustProcess for UnenteredHost {
     fn type_name(&self) -> &'static str {
         "ancestry-ownership-control"
     }
-    fn drive(&mut self, _: &mut dreamvm_process::ResidentOps<'_>) -> DriveOutcome {
+    fn drive(&mut self, _: &mut dreamvm_process::ResidentOps<'_, '_>) -> DriveOutcome {
         panic!("classification never executes a host")
     }
     fn has_pending_selected_message(&self) -> bool {

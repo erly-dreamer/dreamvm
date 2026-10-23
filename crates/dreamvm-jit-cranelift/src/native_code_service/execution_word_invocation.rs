@@ -403,7 +403,7 @@ impl SelectedNativeExecutor for Executor {
 
     fn enter_in_scope(
         &self,
-        mut scope: SelectedNativeRunScope<'_, '_, '_>,
+        mut scope: SelectedNativeRunScope<'_, '_, '_, '_>,
         request: NativeLocalCallEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
         if request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::Direct {
@@ -513,7 +513,7 @@ struct PreparedMachineChild {
 }
 impl PreparedMachineChild {
     fn prepare(
-        scope: &mut SelectedNativeRunScope<'_, '_, '_>,
+        scope: &mut SelectedNativeRunScope<'_, '_, '_, '_>,
         service: &Weak<NativeCodeService>,
         caller: &NativeLocalCallEntryRequest,
         caller_binding: &CodeBindingLease,
@@ -793,7 +793,7 @@ fn scalar_leaf(
     Some((op, a, b, cost.try_into().ok()?))
 }
 fn prepare_scalar_calls_in_scope(
-    scope: &mut SelectedNativeRunScope<'_, '_, '_>,
+    scope: &mut SelectedNativeRunScope<'_, '_, '_, '_>,
     binding: &CodeBindingLease,
 ) -> Option<ScalarCalls> {
     let epoch = scope.observed_code_epoch();
@@ -1026,7 +1026,7 @@ impl SelectedNativeContinuation for Continuation {
     }
     fn resume_in_scope(
         mut self: Box<Self>,
-        mut scope: SelectedNativeRunScope<'_, '_, '_>,
+        mut scope: SelectedNativeRunScope<'_, '_, '_, '_>,
     ) -> SelectedNativeScopedRunResult {
         // Only an actual committed transfer continues this loop. Returns and
         // every candidate refusal end the scope with at most its one retired
@@ -2120,7 +2120,7 @@ impl SelectedNativeContinuation for TermContinuation {
     }
     fn resume_in_scope(
         self: Box<Self>,
-        mut scope: SelectedNativeRunScope<'_, '_, '_>,
+        mut scope: SelectedNativeRunScope<'_, '_, '_, '_>,
     ) -> SelectedNativeScopedRunResult {
         let result = {
             let Some(artifact) = self.binding.binding.artifact.as_ref() else {

@@ -6966,7 +6966,7 @@ fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now: u64) {
 /// use this to make a cheap flag check before constructing event terms.
 #[inline]
 pub fn process_trace_pair(
-    table: &dreamvm_process::ResidentOps<'_>,
+    table: &dreamvm_process::ResidentOps<'_, '_>,
     pid: &DreamPid,
 ) -> (u32, Option<DreamPid>) {
     // `effective_trace_flags` honors the `sensitive` process flag: a sensitive

@@ -3,7 +3,7 @@
 use crate::*;
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Orchestrate a `soft_purge/1` / `purge/1` over a per-process live-frame
     /// scan. This avoids using `spawn_intent` as a proxy for old-code frames.
     ///

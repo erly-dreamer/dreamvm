@@ -1117,7 +1117,7 @@ fn wrong_selected<'call>(
 }
 
 #[bif(module = "pg", name = "legacy_missing", arity = 1, wants_process = true)]
-fn legacy_missing(_caller: &Pid, _arg: Term, _residents: &mut ResidentOps<'_>) -> NativeOutcome {
+fn legacy_missing(_caller: &Pid, _arg: Term, _residents: &mut ResidentOps<'_, '_>) -> NativeOutcome {
     unreachable!()
 }
 "#;

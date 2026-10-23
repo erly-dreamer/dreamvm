@@ -243,7 +243,7 @@ impl InitArgs {
 
 pub(crate) fn resolve_hibernate3(
     x_regs: &[ProcessWord],
-    proc_ctx: &Option<&mut ProcessBifCtx<'_>>,
+    proc_ctx: &Option<&mut ProcessBifCtx<'_, '_>>,
 ) -> HibernateSetup {
     let [module_word, function_word, arguments_word, ..] = x_regs else {
         return HibernateSetup::Badarg;
@@ -1216,7 +1216,7 @@ pub(crate) fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arit
 }
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Project canonical launch arguments in the original boot init relay, or
     /// directly for a host without that owner. Public queries otherwise use
     /// the loaded OTP wrapper and its original request/reply mailbox protocol.

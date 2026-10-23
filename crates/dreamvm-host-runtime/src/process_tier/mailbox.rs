@@ -556,7 +556,7 @@ impl TaskBridge {
 impl RustProcess for TaskBridge {
     fn take_message_owned(
         &mut self,
-        residents: &mut dreamvm_process::ResidentOps<'_>,
+        residents: &mut dreamvm_process::ResidentOps<'_, '_>,
         pid: &DreamPid,
     ) -> Result<
         Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,

@@ -1007,16 +1007,16 @@ pub trait NativeEntryLookup: Send + Sync {
 /// services. Passed into `dispatch_loop` as `Option<&mut ProcessBifCtx>` so
 /// callers that do not need process BIFs (for example unit tests and
 /// `call_function`) can pass `None` and pay no overhead.
-pub struct ProcessBifCtx<'a> {
+pub struct ProcessBifCtx<'a, 'heap> {
     /// Call-scoped semantic resident effects for this scheduler slot.
-    pub resident_ops: ResidentOps<'a>,
+    pub resident_ops: ResidentOps<'a, 'heap>,
     /// Sole call-scoped lender for selected process-BIF argument reads.
     ///
     /// This is the same current-process scope bound into `resident_ops`, not a
     /// second heap or compatibility authority. Its dynamic borrow excludes a
     /// lexical argument view from overlapping semantic heap mutation.
     #[doc(hidden)]
-    pub term_context: Option<&'a dreamvm_process::ProcessTermContext<'a>>,
+    pub term_context: Option<&'a dreamvm_process::ProcessTermContext<'heap>>,
     /// Task-cold semantic workspace joined to this exact scheduler lease.
     ///
     /// The Task-owned workspace and the RunLease-local one-read flag stay
@@ -8661,7 +8661,7 @@ fn resolve_direct_mfa_target(
 /// OR code-server current) AND-ed with the registry's flag-only
 /// [`CodeServer::is_flagged_sticky`], so `code:is_sticky/1` and the sticky
 /// load-path guards agree with OTP for those modules too.
-fn module_is_sticky(ctx: &ProcessBifCtx<'_>, m: &erly_symbols::Atom) -> bool {
+fn module_is_sticky(ctx: &ProcessBifCtx<'_, '_>, m: &erly_symbols::Atom) -> bool {
     let flagged = ctx
         .code_server
         .as_deref()
@@ -8954,7 +8954,7 @@ fn exact_loaded_resource_call_route(
     process_bif_table: &ProcessBifTable,
     idx: usize,
     target: &ActivatedExecutionModule,
-    ctx: &ProcessBifCtx<'_>,
+    ctx: &ProcessBifCtx<'_, '_>,
 ) -> Option<LoadedResourceCallRoute> {
     let interception = linked_resource_call_owner(
         process_bif_table,
@@ -8985,7 +8985,7 @@ fn current_loaded_resource_call_route(
     process_bif_table: &ProcessBifTable,
     idx: usize,
     module: &str,
-    ctx: &ProcessBifCtx<'_>,
+    ctx: &ProcessBifCtx<'_, '_>,
 ) -> Option<LoadedResourceCallRoute> {
     let interception = linked_resource_call_owner(process_bif_table, idx, module)?;
     let module_atom = ctx.atom_table.by_name(interception.module)?;
@@ -9209,11 +9209,11 @@ impl UndefinedFunctionEntryMode {
 /// (when on-slot) the `ProcessBifCtx`, and drives the opcode trampoline. MFA
 /// resolution for every external-call / apply / call_fun site funnels through
 /// the shared `dispatch_resolved_mfa` choke-point.
-pub struct Dispatcher<'a, 'ctx> {
+pub struct Dispatcher<'a, 'ctx, 'term_scope> {
     process: &'a mut ProcessImpl,
     cur_module: ActiveExecutionModule,
     bif_table: &'a dreamvm_bif_erlang::BifTable,
-    proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
+    proc_ctx: Option<&'a mut ProcessBifCtx<'ctx, 'term_scope>>,
     preemptible: bool,
     /// Source instructions already dispatched in this retained scheduler slot.
     /// Updated only at a selected native-entry handoff or callback.
@@ -9418,7 +9418,7 @@ impl ProcessImpl {
 }
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Create a new dispatcher for one scheduler slot.
     ///
     /// Performs the dispatch_loop prologue: restores `cur_module` from
@@ -9434,7 +9434,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         process: &'a mut ProcessImpl,
         _module: &ActivatedExecutionModule,
         bif_table: &'a dreamvm_bif_erlang::BifTable,
-        proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
+        proc_ctx: Option<&'a mut ProcessBifCtx<'ctx, 'term_scope>>,
     ) -> Self {
         let cur_module = ActiveExecutionModule::new(
             process
@@ -23296,7 +23296,7 @@ pub fn run(
     process: &mut Process,
     module: &ActivatedExecutionModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
-    proc_ctx: Option<&mut ProcessBifCtx<'_>>,
+    proc_ctx: Option<&mut ProcessBifCtx<'_, '_>>,
 ) -> Result<ProcessWord, InterpError> {
     // `preemptible = false`: the free `run` surface runs to completion with no
     // scheduler to yield into (v0.1 single-call semantics). The scheduler path
@@ -23310,7 +23310,7 @@ pub fn run(
 
 // Keep the canonical move-only interpreter handoff inline on the Err path.
 #[allow(clippy::result_large_err)]
-fn drain_signals(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
+fn drain_signals(ctx: &mut ProcessBifCtx<'_, '_>) -> Result<(), InterpError> {
     if ctx.resident_ops.exact_current_has_pending_signal() {
         Err(InterpError::ResidentSignalServiceBoundary)
     } else {
@@ -23322,7 +23322,7 @@ fn drain_signals(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
 // Retain the original opcode and selected message while Service installs only
 // the captured prefix; completion acknowledges the same resident receipt.
 #[allow(clippy::result_large_err)]
-fn fetch_inbox_for_vm_operation(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
+fn fetch_inbox_for_vm_operation(ctx: &mut ProcessBifCtx<'_, '_>) -> Result<(), InterpError> {
     use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
     if ctx
         .resident_ops
@@ -23369,7 +23369,7 @@ fn dispatch_loop(
     process: &mut ProcessImpl,
     module: &ActivatedExecutionModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
-    proc_ctx: Option<&mut ProcessBifCtx<'_>>,
+    proc_ctx: Option<&mut ProcessBifCtx<'_, '_>>,
     preemptible: bool,
 ) -> Result<ProcessWord, InterpError> {
     Dispatcher::new(process, module, bif_table, proc_ctx)

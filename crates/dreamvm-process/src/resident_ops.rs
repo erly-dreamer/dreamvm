@@ -619,11 +619,15 @@ impl SlotRequestBinding<'_> {
     }
 }
 
-pub struct ResidentOps<'a> {
+/// Call-scoped resident operations bound to one optional process heap lender.
+///
+/// The facade borrow and term-context lifetime are independent so a callback
+/// can borrow operations briefly while reusing the scheduler's current slot.
+pub struct ResidentOps<'a, 'heap> {
     backend: &'a mut dyn ResidentBackend,
     current: Option<CurrentResident<'a>>,
 
-    current_heap: Option<&'a ProcessTermContext<'a>>,
+    current_heap: Option<&'a ProcessTermContext<'heap>>,
     slot_requests: SlotRequestBinding<'a>,
     // A process operation context belongs to one scheduler call. Keep that
     // property structural even if every field happens to become Send + Sync.
@@ -651,7 +655,7 @@ enum NativeMailboxOutput<'scope> {
     Metadata(&'scope mut Option<ResidentNativeSysMetadata>),
 }
 
-impl<'a> ResidentOps<'a> {
+impl<'a, 'heap> ResidentOps<'a, 'heap> {
     fn validate_current(backend: &dyn ResidentBackend, current: Option<CurrentResident<'_>>) {
         let Some(current) = current else {
             return;
@@ -687,7 +691,7 @@ impl<'a> ResidentOps<'a> {
     fn with_backend<R>(
         backend: &mut dyn ResidentBackend,
         current: Option<CurrentResident<'_>>,
-        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'scope>) -> R,
     ) -> R {
         Self::validate_current(backend, current);
         let mut residents = ResidentOps {
@@ -701,11 +705,11 @@ impl<'a> ResidentOps<'a> {
         run(&mut residents)
     }
 
-    fn with_backend_and_current_heap<'scope, R>(
-        backend: &'scope mut dyn ResidentBackend,
-        current: CurrentResident<'scope>,
-        current_heap: &'scope ProcessTermContext<'scope>,
-        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
+    fn with_backend_and_current_heap<'ops, R>(
+        backend: &'ops mut dyn ResidentBackend,
+        current: CurrentResident<'ops>,
+        current_heap: &'ops ProcessTermContext<'heap>,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
         Self::validate_current(backend, Some(current));
         let mut residents = ResidentOps {
@@ -809,7 +813,7 @@ impl<'a> ResidentOps<'a> {
         context: &mut C,
         callbacks: &ResidentCallbacks<C>,
         current: Option<CurrentResident<'_>>,
-        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'scope>) -> R,
     ) -> R {
         let mut backend = CallbackBackend {
             context,
@@ -825,12 +829,12 @@ impl<'a> ResidentOps<'a> {
     /// [`Self::bind_callbacks_with_current_heap`] for off-slot services. The
     /// callback cannot retain either resident or heap authority.
     #[doc(hidden)]
-    pub fn with_callbacks_with_current_heap<'scope, C, R>(
-        context: &'scope mut C,
-        callbacks: &'scope ResidentCallbacks<C>,
-        current: CurrentResident<'scope>,
-        current_heap: &'scope ProcessTermContext<'scope>,
-        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
+    pub fn with_callbacks_with_current_heap<C, R>(
+        context: &mut C,
+        callbacks: &ResidentCallbacks<C>,
+        current: CurrentResident<'_>,
+        current_heap: &ProcessTermContext<'heap>,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
         let mut backend = CallbackBackend {
             context,
@@ -878,7 +882,7 @@ impl<'a> ResidentOps<'a> {
     pub fn bind_callbacks_with_current_heap<'context, 'callbacks, C>(
         backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
         current: CurrentResident<'a>,
-        current_heap: &'a ProcessTermContext<'a>,
+        current_heap: &'a ProcessTermContext<'heap>,
         slot_requests: &'a ResidentSlotRequests,
     ) -> Self
     where

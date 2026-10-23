@@ -262,7 +262,7 @@ impl SlotReductionAccounting {
     fn quiet_refill(
         &mut self,
         process: &mut ProcessImpl,
-        resident_ops: &mut ResidentOps<'_>,
+        resident_ops: &mut ResidentOps<'_, '_>,
         metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
         logical_slot_clock: &mut u64,
         remaining: i32,
@@ -1484,7 +1484,7 @@ enum DispatcherSlotOutcome {
     reason = "the existing slot driver lends its dispatcher, executor, original entry and independent quiet-budget owners without replacement parameter custody"
 )]
 fn run_dispatcher_with_native_term_entry(
-    dispatcher: &mut Dispatcher<'_, '_>,
+    dispatcher: &mut Dispatcher<'_, '_, '_>,
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     mut initial_request: Option<dreamvm_interp::NativeLocalCallEntryRequest>,
     parked_native_callers: &mut Vec<crate::NativeExternalCallerControl>,
@@ -1549,7 +1549,7 @@ fn run_dispatcher_with_native_term_entry(
     reason = "the dispatcher, slot workspace, lexical flags and VM owner keep independent lifetimes"
 )]
 fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
-    dispatcher: &mut Dispatcher<'_, 'ctx>,
+    dispatcher: &mut Dispatcher<'_, 'ctx, '_>,
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     initial_request: Option<dreamvm_interp::NativeLocalCallEntryRequest>,
     parked_native_callers: &mut Vec<crate::NativeExternalCallerControl>,
@@ -4532,7 +4532,7 @@ impl Scheduler {
         let atom_table = &self.env.atom_table;
         let system_flags = &self.env.vm_registries.system_flags;
         self.kernel.with_resident_ops(|residents| {
-            let registered_logger = |residents: &ResidentOps<'_>| -> Option<DreamPid> {
+            let registered_logger = |residents: &ResidentOps<'_, '_>| -> Option<DreamPid> {
                 let logger = atom_table.intern("logger").ok()?;
                 match residents.whereis_name(&logger)? {
                     dreamvm_process::RegName::Pid(pid) => Some(pid),
@@ -8317,7 +8317,7 @@ impl Scheduler {
                                             }),
                                         };
                                         let mut quiet_refill = |process: &mut ProcessImpl,
-                                                                context: &mut ProcessBifCtx<'_>,
+                                                                context: &mut ProcessBifCtx<'_, '_>,
                                                                 heap: dreamvm_gc::ProcessHeapObservation,
                                                                 stack_words: usize,
                                                                 remaining: i32| {
@@ -14144,19 +14144,18 @@ mod suspended_signal_service_tests {
         let mut sched = Scheduler::new(AtomTable::default(), bifs).unwrap();
         // suspend_process/1 is the real OTP wrapper around the canonical
         // erts_internal:suspend_process/2 provider, even in this bare runtime.
-        let [_, receiver, controller_module] =
-            ["otp/erlang", "selected_send_destinations", "fenced_etf_encode"].map(|name| {
-                let beam = dreamvm_loader::parse_beam(
-                    dreamvm_test_fixtures::fixture_bytes(name),
-                )
+        let [_, receiver, controller_module] = [
+            "otp/erlang",
+            "selected_send_destinations",
+            "fenced_etf_encode",
+        ]
+        .map(|name| {
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
                 .expect("parse committed suspension consumer");
-                let module = dreamvm_ir::lower(
-                    &beam,
-                    sched.arc_environment().bifs.bif_table.as_ref(),
-                )
+            let module = dreamvm_ir::lower(&beam, sched.arc_environment().bifs.bif_table.as_ref())
                 .expect("lower committed suspension consumer");
-                sched.activate_portable_module(Arc::new(module)).unwrap()
-            });
+            sched.activate_portable_module(Arc::new(module)).unwrap()
+        });
         let target = sched.spawn_activated_module(
             receiver,
             EntryPoint {
@@ -14204,20 +14203,29 @@ mod suspended_signal_service_tests {
                 _ => {}
             }
         }
-        assert!(suspension_staged,
+        assert!(
+            suspension_staged,
             "real suspension request reaches its original Arrival before intake: target={:?}, controller={:?}, staged={}, action_front={:?}, service={}, prefix={:?}",
             sched.test_with_resident(&target, |process| (
-                process.status.clone(), process.synchronous_port_call,
-                process.pending_trap.is_some(), process.pending_signal_len(),
+                process.status.clone(),
+                process.synchronous_port_call,
+                process.pending_trap.is_some(),
+                process.pending_signal_len(),
             )),
             sched.test_with_resident(&controller, |process| (
-                process.status.clone(), process.synchronous_port_call,
-                process.pending_trap.is_some(), process.pending_signal_len(),
+                process.status.clone(),
+                process.synchronous_port_call,
+                process.pending_trap.is_some(),
+                process.pending_signal_len(),
             )),
             sched.kernel.resident_has_staged_ingress(&target),
             sched.kernel.pending_resident_action_front(),
             sched.kernel.resident_has_pending_service(&target),
-            sched.kernel.residents.resident_required_inbox_prefix(&target));
+            sched
+                .kernel
+                .residents
+                .resident_required_inbox_prefix(&target)
+        );
 
         assert_eq!(
             sched.kernel.pending_resident_action_front(),
@@ -14269,7 +14277,10 @@ mod suspended_signal_service_tests {
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Runnable));
         assert!(matches!(sched.run_one(), RunResult::Waiting(ref pid) if pid == &target));
         assert!(matches!(
-            sched.kernel.residents.resident_required_inbox_prefix(&target),
+            sched
+                .kernel
+                .residents
+                .resident_required_inbox_prefix(&target),
             Ok(Some(crate::resident_store::RequiredInboxPrefix::Draining {
                 reason: crate::resident_store::RequiredInboxPrefixReason::PrivateSignals,
                 staged_left: 0,
@@ -14309,11 +14320,22 @@ mod suspended_signal_service_tests {
                 false,
                 dreamvm_resources::SelectedMessageFrom::Process(controller.clone()),
             );
-            let delivery = sched.kernel.state().prepare_resident_delivery_route(destination)
-                .unwrap().unwrap().prepare_user_message(message).unwrap();
-            assert!(sched.kernel.with_resident_owner(|owner| {
-                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-            }).unwrap());
+            let delivery = sched
+                .kernel
+                .state()
+                .prepare_resident_delivery_route(destination)
+                .unwrap()
+                .unwrap()
+                .prepare_user_message(message)
+                .unwrap();
+            assert!(
+                sched
+                    .kernel
+                    .with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                    })
+                    .unwrap()
+            );
         };
         publish(&mut sched, &target, Atom::known("held_first"));
         publish(&mut sched, &target, Atom::known("held_second"));
@@ -14350,12 +14372,19 @@ mod suspended_signal_service_tests {
                 clock.advance(delay);
             }
         }
-        assert_eq!(controller_result, Some(Term::Atom(Atom::known("resumed"))),
-            "the same real controller must complete its accepted Resume");
-        assert_eq!(target_result, Some(Term::Tuple(vec![
-            Term::Atom(Atom::known("held_first")),
-            Term::Atom(Atom::known("held_second")),
-        ])), "the original receives return held payloads in order only after Resume");
+        assert_eq!(
+            controller_result,
+            Some(Term::Atom(Atom::known("resumed"))),
+            "the same real controller must complete its accepted Resume"
+        );
+        assert_eq!(
+            target_result,
+            Some(Term::Tuple(vec![
+                Term::Atom(Atom::known("held_first")),
+                Term::Atom(Atom::known("held_second")),
+            ])),
+            "the original receives return held payloads in order only after Resume"
+        );
         assert!(!sched.test_contains_resident(&target));
         assert!(!sched.test_contains_resident(&controller));
     }

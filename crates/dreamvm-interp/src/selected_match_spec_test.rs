@@ -1625,7 +1625,7 @@ impl ProcessImpl {
     }
 }
 
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     // Semantic service carries the exact move-only scheduler handoff inline.
     #[allow(clippy::result_large_err)]
     fn advance_selected_match_spec_semantic(&mut self) -> Result<(), InterpError> {

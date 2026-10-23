@@ -559,7 +559,7 @@ impl ProcessKernel {
     /// instead; that path stays with the run loop, which owns the lease.
     pub(crate) fn with_resident_ops<R>(
         &mut self,
-        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'scope>) -> R,
     ) -> R {
         let mut context = ResidentCallbackContext {
             state: &mut self.state,

@@ -530,7 +530,7 @@ impl ResidentBinaryMatchAnswer {
 }
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Start or resume a binary match for `bs_start_match3` and
     /// `bs_start_match4`.
     /// Opcode helper for [`Instruction::BsStartMatch3`].

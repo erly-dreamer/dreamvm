@@ -8,7 +8,7 @@ use dreamvm_term::{
 };
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// `true` when a CallExt targets `maps:iterator/2` with a *fun* `Order`
     /// argument -- the higher-order form that must run on the maps HO table.
     ///

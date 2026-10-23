@@ -1128,7 +1128,7 @@ fn run(
     process: &mut Process,
     module: &Arc<ActivatedExecutionModule>,
     bif_table: &BifTable,
-    proc_ctx: Option<&mut ProcessBifCtx<'_>>,
+    proc_ctx: Option<&mut ProcessBifCtx<'_, '_>>,
 ) -> Result<ProcessWord, InterpError> {
     if process.dispatch_module.is_none() {
         process.seed_activated_dispatch_module(module);
@@ -1136,12 +1136,12 @@ fn run(
     super::run(process, module.as_ref(), bif_table, proc_ctx)
 }
 
-fn test_dispatcher<'a, 'ctx>(
+fn test_dispatcher<'a, 'ctx, 'term_scope>(
     process: &'a mut ProcessImpl,
     module: &Arc<ActivatedExecutionModule>,
     bif_table: &'a BifTable,
-    proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
-) -> super::Dispatcher<'a, 'ctx> {
+    proc_ctx: Option<&'a mut ProcessBifCtx<'ctx, 'term_scope>>,
+) -> super::Dispatcher<'a, 'ctx, 'term_scope> {
     if process.dispatch_module.is_none() {
         process.seed_activated_dispatch_module(module);
     }
@@ -1154,7 +1154,7 @@ fn dispatch_loop(
     process: &mut ProcessImpl,
     module: &Arc<ActivatedExecutionModule>,
     bif_table: &BifTable,
-    proc_ctx: Option<&mut ProcessBifCtx<'_>>,
+    proc_ctx: Option<&mut ProcessBifCtx<'_, '_>>,
     preemptible: bool,
 ) -> Result<ProcessWord, InterpError> {
     if process.dispatch_module.is_none() {

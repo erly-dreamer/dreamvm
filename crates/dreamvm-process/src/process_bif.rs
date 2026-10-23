@@ -1466,7 +1466,7 @@ trait SelectedProcessBifResidents {
     ) -> bool;
 }
 
-impl SelectedProcessBifResidents for ResidentOps<'_> {
+impl SelectedProcessBifResidents for ResidentOps<'_, '_> {
     fn local_node(&self) -> erly_symbols::Atom {
         ResidentOps::local_node(self)
     }
@@ -1905,7 +1905,7 @@ impl<'resident> ProcessBifContext<'resident> {
     /// Join one heapless resident-operation facade to a lexical native call.
     #[doc(hidden)]
     #[must_use]
-    pub fn from_resident_ops(residents: &'resident mut ResidentOps<'_>) -> Self {
+    pub fn from_resident_ops(residents: &'resident mut ResidentOps<'_, '_>) -> Self {
         Self {
             residents,
             local_fun_name_lookup: None,

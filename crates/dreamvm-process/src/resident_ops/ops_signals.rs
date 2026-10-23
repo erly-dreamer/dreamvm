@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> ResidentOps<'a> {
+impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Reserve one exact current-process signal publication and mint its inert
     /// role slots. The scheduler must next supply the complete RootInventory
     /// cohort install; this process facade exposes no mutable slot.

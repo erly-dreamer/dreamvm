@@ -70,7 +70,7 @@ pub trait RustProcess: Send + Sync + 'static {
     #[doc(hidden)]
     fn take_message_owned(
         &mut self,
-        residents: &mut dreamvm_process::ResidentOps<'_>,
+        residents: &mut dreamvm_process::ResidentOps<'_, '_>,
         pid: &dreamvm_term::Pid,
     ) -> Result<
         Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,

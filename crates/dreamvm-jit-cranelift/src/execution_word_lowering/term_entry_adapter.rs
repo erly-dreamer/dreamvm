@@ -19,10 +19,19 @@ use dreamvm_native_statepoint::TermControlPlan;
 /// The helper borrows exactly the contexts supplied to this entry.
 /// Its source, debit and poll inputs are independently joined before codegen.
 pub(crate) type TermOperationHelper =
-    for<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan> extern "C" fn(
+    for<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan> extern "C" fn(
         *mut TermRuntimePrefix<'outer>,
         *const TermCodePrefix<'plan>,
-        *mut TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>,
+        *mut TermFramePrefix<
+            'outer,
+            'services,
+            'scope,
+            'loan,
+            'heap,
+            'dispatch,
+            'term_scope,
+            'plan,
+        >,
         u32,
         u32,
         u32,
@@ -43,7 +52,16 @@ pub(crate) struct TermCodePrefix<'plan> {
 }
 
 #[repr(C)]
-pub(crate) struct TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan> {
+pub(crate) struct TermFramePrefix<
+    'outer,
+    'services,
+    'scope,
+    'loan,
+    'heap,
+    'dispatch,
+    'term_scope,
+    'plan,
+> {
     pub(crate) header: AbiHeader,
     pub(crate) lender: &'outer mut NativeTermControlInvocationScope<
         'services,
@@ -51,13 +69,15 @@ pub(crate) struct TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'disp
         'loan,
         'heap,
         'dispatch,
+        'term_scope,
         'plan,
     >,
     // Entry nomination is checked against the original process IP by the lender.
     pub(crate) source_ordinal: u32,
 }
 
-type ConcreteFrame = TermFramePrefix<'static, 'static, 'static, 'static, 'static, 'static, 'static>;
+type ConcreteFrame =
+    TermFramePrefix<'static, 'static, 'static, 'static, 'static, 'static, 'static, 'static>;
 
 pub(crate) struct TermPrefixGeometry {
     pub(crate) runtime: AbiLayout,

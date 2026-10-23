@@ -2287,7 +2287,7 @@ mod selected_tests {
             "selected-test-host"
         }
 
-        fn drive(&mut self, _residents: &mut dreamvm_process::ResidentOps<'_>) -> DriveOutcome {
+        fn drive(&mut self, _residents: &mut dreamvm_process::ResidentOps<'_, '_>) -> DriveOutcome {
             panic!("the attachment test service owns selected host dispatch")
         }
 

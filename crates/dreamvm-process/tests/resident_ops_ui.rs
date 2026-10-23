@@ -25,8 +25,8 @@ fn resident_ops_remains_thread_bound() {
     struct IfSync;
     impl<T: ?Sized + Sync> AmbiguousIfSync<IfSync> for T {}
 
-    let _ = <dreamvm_process::ResidentOps<'static> as AmbiguousIfSend<_>>::marker;
-    let _ = <dreamvm_process::ResidentOps<'static> as AmbiguousIfSync<_>>::marker;
+    let _ = <dreamvm_process::ResidentOps<'static, 'static> as AmbiguousIfSend<_>>::marker;
+    let _ = <dreamvm_process::ResidentOps<'static, 'static> as AmbiguousIfSync<_>>::marker;
 }
 
 #[test]

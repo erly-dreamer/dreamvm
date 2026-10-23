@@ -21,7 +21,7 @@ impl dreamvm_rust_process::DriveRustProcess for IdleHost {
 
     fn drive(
         &mut self,
-        _: &mut dreamvm_process::ResidentOps<'_>,
+        _: &mut dreamvm_process::ResidentOps<'_, '_>,
     ) -> dreamvm_rust_process::DriveOutcome {
         unreachable!("this test drives the host operation, not its callback")
     }

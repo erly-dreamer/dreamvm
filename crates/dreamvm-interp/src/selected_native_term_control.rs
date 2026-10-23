@@ -358,18 +358,20 @@ impl NativeLocalCallLoan<'_, '_> {
 /// One sealed term plan borrowed beside its original execution owner.
 /// No term values or independent execution state are retained here.
 #[doc(hidden)]
-pub struct NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan> {
-    original: NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch>,
+pub struct NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan> {
+    original: NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch, 'term_scope>,
     plan: &'plan dreamvm_native_statepoint::TermControlPlan,
     binding: dreamvm_ir::CompilerExecutionBinding<'loan, 'plan>,
 }
 
-enum NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch> {
+enum NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch, 'term_scope> {
     Direct(&'scope mut NativeLocalCallLoan<'loan, 'heap>),
-    Context(&'scope mut NativeLocalCallContextLoan<'loan, 'dispatch, 'heap>),
+    Context(&'scope mut NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, 'term_scope>),
 }
 
-impl<'scope, 'loan, 'heap, 'dispatch> NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch> {
+impl<'scope, 'loan, 'heap, 'dispatch, 'term_scope>
+    NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch, 'term_scope>
+{
     fn with_process<R>(
         &mut self,
         operation: impl FnOnce(&mut ProcessImpl, &NativeLocalCallEntryRequest, &mut bool) -> R,
@@ -450,7 +452,7 @@ impl<'loan, 'heap> NativeLocalCallLoan<'loan, 'heap> {
     pub fn with_term_control_plan<'plan, 'dispatch, R>(
         &mut self,
         plan: &'plan dreamvm_native_statepoint::TermControlPlan,
-        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'plan>) -> R,
+        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'heap, 'plan>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal>
     where
         'heap: 'dispatch,
@@ -482,7 +484,9 @@ impl<'loan, 'heap> NativeLocalCallLoan<'loan, 'heap> {
     }
 }
 
-impl<'loan, 'dispatch, 'heap> NativeLocalCallContextLoan<'loan, 'dispatch, 'heap> {
+impl<'loan, 'dispatch, 'heap, 'term_scope>
+    NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, 'term_scope>
+{
     /// Bind the exact plan to the Dispatcher-owned original continuation.
     ///
     /// # Errors
@@ -490,7 +494,9 @@ impl<'loan, 'dispatch, 'heap> NativeLocalCallContextLoan<'loan, 'dispatch, 'heap
     pub fn with_term_control_plan<'plan, R>(
         &mut self,
         plan: &'plan dreamvm_native_statepoint::TermControlPlan,
-        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'plan>) -> R,
+        callback: impl FnOnce(
+            NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>,
+        ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         let request = self.request;
         let binding = plan
@@ -519,8 +525,8 @@ impl<'loan, 'dispatch, 'heap> NativeLocalCallContextLoan<'loan, 'dispatch, 'heap
     }
 }
 
-impl<'scope, 'loan, 'heap, 'dispatch, 'plan>
-    NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan>
+impl<'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
+    NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
 {
     fn request(&self) -> &NativeLocalCallEntryRequest {
         match &self.original {
@@ -579,7 +585,7 @@ impl<'scope, 'loan, 'heap, 'dispatch, 'plan>
     }
 }
 
-impl NativeTermControlLoan<'_, '_, '_, '_, '_> {
+impl NativeTermControlLoan<'_, '_, '_, '_, '_, '_> {
     /// Qualify a helper's exact sealed site and phase before effects.
     ///
     /// The debit and poll arguments are observations of the emitted packet,
@@ -667,7 +673,7 @@ impl NativeTermControlLoan<'_, '_, '_, '_, '_> {
     }
 }
 
-impl NativeTermControlLoan<'_, '_, '_, '_, '_> {
+impl NativeTermControlLoan<'_, '_, '_, '_, '_, '_> {
     /// Consume one sealed operation with the original charge and poll phase.
     ///
     /// Interruption leaves the paid source in the original native holder. A
@@ -905,15 +911,23 @@ impl NativeTermControlInvocationEscape {
 /// Actual invocation services borrowed beside the sole original term lender.
 /// The one-shot escape keeps original control and panic until owner restoration.
 #[doc(hidden)]
-pub struct NativeTermControlInvocationScope<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan> {
-    loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan>,
+pub struct NativeTermControlInvocationScope<
+    'services,
+    'scope,
+    'loan,
+    'heap,
+    'dispatch,
+    'term_scope,
+    'plan,
+> {
+    loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>,
     lexical: NativeLocalCallLexical<'services>,
     escape: NativeTermControlInvocationEscape,
     steps: u32,
     epoch: &'services std::sync::atomic::AtomicU64,
 }
-impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>
-    NativeTermControlInvocationScope<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>
+impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
+    NativeTermControlInvocationScope<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
 {
     /// Borrow the original call services for one generated invocation.
     ///
@@ -924,7 +938,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>
         reason = "the call, workspace, lease and VM authority keep independent borrow contracts"
     )]
     pub fn new(
-        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan>,
+        loan: &'services mut NativeTermControlLoan<
+            'scope,
+            'loan,
+            'heap,
+            'dispatch,
+            'term_scope,
+            'plan,
+        >,
         workspace: &'services mut PreparedLexicalSemanticWorkspace,
         read_used_this_lease: &'services mut bool,
         zero_charge_lexical_root_admissions: &'services mut usize,
@@ -948,14 +969,28 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>
     /// Borrow the same context and sole lexical workspace as slot BIF services.
     #[doc(hidden)]
     pub fn new_with_process_bif_context(
-        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan>,
+        loan: &'services mut NativeTermControlLoan<
+            'scope,
+            'loan,
+            'heap,
+            'dispatch,
+            'term_scope,
+            'plan,
+        >,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         Self::new_with_lexical(loan, NativeLocalCallLexical::Context, epoch)
     }
 
     fn new_with_lexical(
-        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan>,
+        loan: &'services mut NativeTermControlLoan<
+            'scope,
+            'loan,
+            'heap,
+            'dispatch,
+            'term_scope,
+            'plan,
+        >,
         mut lexical: NativeLocalCallLexical<'services>,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {

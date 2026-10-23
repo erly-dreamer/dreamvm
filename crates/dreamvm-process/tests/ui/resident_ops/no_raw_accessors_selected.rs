@@ -1,7 +1,7 @@
 use dreamvm_process::ResidentOps;
 use dreamvm_term::Pid;
 
-fn recover_raw_authority(residents: &mut ResidentOps<'_>, pid: &Pid) {
+fn recover_raw_authority(residents: &mut ResidentOps<'_, '_>, pid: &Pid) {
     let _ = residents.table();
     let _ = residents.process_table_mut();
     let _ = residents.get(pid);

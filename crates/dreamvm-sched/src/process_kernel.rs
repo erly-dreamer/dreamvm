@@ -1833,10 +1833,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Bind current-resident semantics beside this lease's exact heap scope.
-    pub(crate) fn with_resident_ops<R>(
+    pub(crate) fn with_resident_ops<'context, 'term_scope, R>(
         &mut self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        run: impl for<'call> FnOnce(&mut ResidentOps<'call>) -> R,
+        heap_scope: &'context mut dreamvm_gc::ProcessTermScope<'term_scope>,
+        run: impl for<'call> FnOnce(&mut ResidentOps<'call, 'context>) -> R,
     ) -> R {
         let pid = self.process().pid.clone();
         let key = LocalPidKey::validated(self.context.state.identity_domain(), &pid)
@@ -1943,6 +1943,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             port_birth_trace_head: _,
             native_quiet_pending: _,
             migration_home: _,
+            slot_requests: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM root inventory owns its current resident")
@@ -2055,6 +2056,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             port_birth_trace_head: _,
             native_quiet_pending: _,
             migration_home: _,
+            slot_requests: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM prefix fold owns its current resident")
@@ -2441,6 +2443,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             port_birth_trace_head: _,
             native_quiet_pending: _,
             migration_home: _,
+            slot_requests: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM hibernate inventory owns its current resident")

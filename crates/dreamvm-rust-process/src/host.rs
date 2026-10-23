@@ -23,7 +23,7 @@ use crate::trait_def::{ExitDisposition, RustProcess};
 /// Remove one native message without exposing a resident word.
 #[doc(hidden)]
 pub fn take_native_message_with_residents(
-    residents: &mut ResidentOps<'_>,
+    residents: &mut ResidentOps<'_, '_>,
     pid: &DreamPid,
 ) -> Result<Option<(OwnedTerm, Option<OwnedSeqTraceToken>)>, ResidentNativeMailboxTakeFailure> {
     residents.take_native_mailbox_message_owned(pid)
@@ -161,7 +161,7 @@ pub trait DriveRustProcess: Send {
     /// One-message steps keep receive-trace settlement allocation-free and
     /// give the scheduler an exact reduction and retry boundary.
     #[doc(hidden)]
-    fn drive(&mut self, residents: &mut ResidentOps<'_>) -> DriveOutcome;
+    fn drive(&mut self, residents: &mut ResidentOps<'_, '_>) -> DriveOutcome;
 
     /// Whether one removed message is held behind receive-trace settlement.
     #[doc(hidden)]
@@ -212,7 +212,7 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
         std::any::type_name::<T>()
     }
 
-    fn drive(&mut self, residents: &mut ResidentOps<'_>) -> DriveOutcome {
+    fn drive(&mut self, residents: &mut ResidentOps<'_, '_>) -> DriveOutcome {
         let (messages, receive_trace, stop) =
             RustProcessHost::drive_selected_with_residents(self, residents);
         DriveOutcome {
@@ -296,7 +296,7 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// Panics if the resident scope belongs to a different VM than this host.
     fn drive_selected_with_residents(
         &mut self,
-        residents: &mut ResidentOps<'_>,
+        residents: &mut ResidentOps<'_, '_>,
     ) -> (
         u32,
         Option<SelectedNativeReceiveTrace>,

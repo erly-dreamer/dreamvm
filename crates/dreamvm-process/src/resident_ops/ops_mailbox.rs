@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> ResidentOps<'a> {
+impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Begin or acknowledge the original instruction's outer-queue fetch.
     /// Prefix progress belongs to the existing resident Service owner.
     #[doc(hidden)]

@@ -3,7 +3,7 @@
 use crate::*;
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// is_any_native_record {fail, src} -- OTP-29 native-record type test
     /// (opcode 186). Branches to `fail` unless `src` is a native record.
     ///

@@ -2,7 +2,7 @@
 
 use crate::*;
 
-impl<'a> ProcessBifCtx<'a> {
+impl<'a, 'heap> ProcessBifCtx<'a, 'heap> {
     /// Lend this slot's sole Task workspace through all nested dispatch.
     #[doc(hidden)]
     pub fn with_lexical_semantics<R>(
@@ -55,7 +55,7 @@ pub struct SchedulerInfo {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-impl<'a> ProcessBifCtx<'a> {
+impl<'a, 'heap> ProcessBifCtx<'a, 'heap> {
     /// Build a minimal `ProcessBifCtx` for unit tests.
     ///
     /// All optional/vector fields are set to `None` / `Vec::new()`. Tests that
@@ -1567,7 +1567,7 @@ pub(crate) fn shared_selected_equality(
 }
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     pub(crate) fn selected_semantic_hash_with_resident(
         &mut self,
         operand: &Operand,

@@ -1296,7 +1296,7 @@ fn panicking_receive_hook_exits_its_owner_without_unwinding_scheduler() {
     impl dreamvm_rust_process::RustProcess for PanickingReceive {
         fn take_message_owned(
             &mut self,
-            _residents: &mut dreamvm_process::ResidentOps<'_>,
+            _residents: &mut dreamvm_process::ResidentOps<'_, '_>,
             _pid: &DreamPid,
         ) -> Result<
             Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,

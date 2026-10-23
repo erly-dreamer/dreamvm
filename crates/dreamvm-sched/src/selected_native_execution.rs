@@ -143,16 +143,18 @@ impl<'store> SelectedNativeRunLease<'store> {
         &mut self,
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         plan: &'plan dreamvm_interp::TermControlPlan,
-        callback: impl for<'services, 'source, 'loan, 'term, 'dispatch> FnOnce(
+        callback: impl for<'services, 'source, 'loan, 'term, 'dispatch, 'term_scope> FnOnce(
             &mut dreamvm_interp::NativeTermControlInvocationScope<
                 'services,
                 'source,
                 'loan,
                 'term,
                 'dispatch,
+                'term_scope,
                 'plan,
             >,
-        ) -> R,
+        )
+            -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
         let environment = &self.environment;
         let term_lease = self.term_lease;
@@ -188,8 +190,8 @@ impl<'store> SelectedNativeRunLease<'store> {
 /// Borrow the original active quantum without restoring and reopening its lease.
 /// Providers can borrow only the existing typed interpreter entry loan.
 #[doc(hidden)]
-pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
-    source: SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch>,
+pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch, 'ctx> {
+    source: SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch, 'ctx>,
     parked_native_callers: Option<&'scope mut Vec<NativeExternalCallerControl>>,
     epoch: &'scope std::sync::atomic::AtomicU64,
     trace_generation: Option<&'scope std::sync::atomic::AtomicU64>,
@@ -198,13 +200,13 @@ pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
 
 pub(crate) type NativeQuietRefill<'scope> = dyn for<'ctx> FnMut(
         &mut dreamvm_interp::ProcessImpl,
-        &mut dreamvm_interp::ProcessBifCtx<'ctx>,
+        &mut dreamvm_interp::ProcessBifCtx<'ctx, '_>,
         dreamvm_gc::ProcessHeapObservation,
         usize,
         i32,
     ) -> Option<i32>
     + 'scope;
-enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
+enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch, 'ctx> {
     Direct {
         process: &'scope mut dreamvm_interp::ProcessImpl,
         heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
@@ -215,14 +217,14 @@ enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
     },
     Dispatcher {
-        dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap>,
+        dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'ctx, 'heap>,
         // Borrowed from Environment for this RunLease. Entry joins it to the
         // fully validated current key before it can skip later key rechecks.
         identity_runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
     },
 }
 
-impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
+impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'dispatch, 'ctx> {
     /// Read the actual process bank after a scoped entry refuses its loan.
     #[doc(hidden)]
     pub fn frozen_native_integer_bank_pending(&self) -> bool {
@@ -295,7 +297,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     /// Bind the original dispatcher and optional RunLease identity proof.
     /// `None` retains full current-key validation on every context operation.
     pub(crate) fn with_dispatcher(
-        dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap>,
+        dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'ctx, 'heap>,
         epoch: &'scope std::sync::atomic::AtomicU64,
         identity_runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
         parked_native_callers: &'scope mut Vec<NativeExternalCallerControl>,
@@ -554,16 +556,18 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         &mut self,
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         plan: &'plan dreamvm_interp::TermControlPlan,
-        callback: impl for<'services, 'source, 'loan, 'term, 'native_dispatch> FnOnce(
+        callback: impl for<'services, 'source, 'loan, 'term, 'native_dispatch, 'term_scope> FnOnce(
             &mut dreamvm_interp::NativeTermControlInvocationScope<
                 'services,
                 'source,
                 'loan,
                 'term,
                 'native_dispatch,
+                'term_scope,
                 'plan,
             >,
-        ) -> R,
+        )
+            -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
         let epoch = self.epoch;
         match &mut self.source {
@@ -798,7 +802,7 @@ pub trait SelectedNativeExecutor: dreamvm_interp::NativeLocalCallEntryProbe {
     /// boundary.
     fn enter_in_scope(
         &self,
-        _scope: SelectedNativeRunScope<'_, '_, '_>,
+        _scope: SelectedNativeRunScope<'_, '_, '_, '_>,
         _request: dreamvm_interp::NativeLocalCallEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
         None
@@ -1034,7 +1038,7 @@ pub trait SelectedNativeContinuation: Send + Sync {
     /// All original interpreter publication completes before the outcome returns.
     fn resume_in_scope(
         self: Box<Self>,
-        scope: SelectedNativeRunScope<'_, '_, '_>,
+        scope: SelectedNativeRunScope<'_, '_, '_, '_>,
     ) -> SelectedNativeScopedRunResult;
     /// Resume using a fresh lease of the same resident.
     fn resume<'store>(

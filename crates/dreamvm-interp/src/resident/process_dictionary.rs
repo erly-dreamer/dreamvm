@@ -346,7 +346,7 @@ impl ProcessImpl {
 }
 
 #[allow(clippy::result_large_err)]
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Whether `(erlang, func_name, arity)` is one of the process-dictionary
     /// intercepts dispatched directly against the live `Process`'s pdict.
     pub(crate) fn is_pdict_intercept(func_name: &str, arity: u32) -> bool {

@@ -53,7 +53,7 @@ pub(crate) struct PreparedEffectLoopYieldContinuation {
 }
 
 pub(crate) fn enter_in_scope(
-    scope: &mut dreamvm_sched::SelectedNativeRunScope<'_, '_, '_>,
+    scope: &mut dreamvm_sched::SelectedNativeRunScope<'_, '_, '_, '_>,
     request: dreamvm_interp::NativeLocalCallEntryRequest,
     binding: super::super::CodeBindingLease,
 ) -> SelectedNativeScopedRunResult {
@@ -129,7 +129,7 @@ impl SelectedNativeContinuation for PreparedEffectLoopYieldContinuation {
 
     fn resume_in_scope(
         self: Box<Self>,
-        _scope: dreamvm_sched::SelectedNativeRunScope<'_, '_, '_>,
+        _scope: dreamvm_sched::SelectedNativeRunScope<'_, '_, '_, '_>,
     ) -> SelectedNativeScopedRunResult {
         #[cfg(test)]
         super::observation::record_prepared_resume(
@@ -235,8 +235,15 @@ fn finish_entry(
     }
 }
 
-struct CalloutContext<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand> {
-    loan: &'call mut NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan>,
+struct CalloutContext<'call, 'scope, 'loan, 'dispatch, 'heap, 'term_scope, 'plan, 'brand> {
+    loan: &'call mut NativePreparedEffectLoopLoan<
+        'scope,
+        'loan,
+        'dispatch,
+        'heap,
+        'term_scope,
+        'plan,
+    >,
     effect_scope: &'call mut NativePreparedCountersAddScope<'brand>,
     source: dreamvm_ir::BeamSourceIdentity,
     entry_ip: usize,
@@ -248,10 +255,17 @@ struct CalloutContext<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
+pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'term_scope, 'plan, 'brand>(
     text: Option<&crate::safe_artifact_loader::TextArtifact>,
     plan: &'plan PreparedEffectLoopPlan,
-    loan: &'borrow mut NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan>,
+    loan: &'borrow mut NativePreparedEffectLoopLoan<
+        'scope,
+        'loan,
+        'dispatch,
+        'heap,
+        'term_scope,
+        'plan,
+    >,
     effect_scope: &'borrow mut NativePreparedCountersAddScope<'brand>,
     code_epoch: &AtomicU64,
     trace_generation: &AtomicU64,
@@ -424,9 +438,16 @@ where
     // frame immediately before entering the closed artifact. The generated
     // code does not mutate the scope pointer.
     let context = unsafe {
-        &mut *frame
-            .scope
-            .cast::<CalloutContext<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>>()
+        &mut *frame.scope.cast::<CalloutContext<
+            'call,
+            'scope,
+            'loan,
+            'dispatch,
+            'heap,
+            'term_scope,
+            'plan,
+            'brand,
+        >>()
     };
     let Ok(kind) = NativePreparedEffectLoopCalloutKind::try_from(frame.callout_kind) else {
         context.outcome = Some(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure);

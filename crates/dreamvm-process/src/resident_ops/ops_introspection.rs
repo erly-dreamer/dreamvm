@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> ResidentOps<'a> {
+impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Return an owned snapshot of every resident pid.
     #[must_use]
     pub fn resident_pids(&self) -> Vec<Pid> {

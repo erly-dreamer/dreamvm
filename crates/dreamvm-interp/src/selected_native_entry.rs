@@ -37,7 +37,7 @@ pub fn with_native_scoped_caller_admission_refusal<R>(
 #[cfg(feature = "test-observability")]
 type CallTraceFrontier = (
     InstructionSource,
-    Option<Box<dyn for<'a> FnOnce(&mut dreamvm_process::ResidentOps<'a>)>>,
+    Option<Box<dyn for<'ops, 'heap> FnOnce(&mut dreamvm_process::ResidentOps<'ops, 'heap>)>>,
 );
 #[cfg(feature = "test-observability")]
 std::thread_local! {
@@ -49,7 +49,7 @@ std::thread_local! {
 #[doc(hidden)]
 pub fn with_native_call_trace_frontier<R>(
     source: InstructionSource,
-    publish: impl for<'a> FnOnce(&mut dreamvm_process::ResidentOps<'a>) + 'static,
+    publish: impl for<'ops, 'heap> FnOnce(&mut dreamvm_process::ResidentOps<'ops, 'heap>) + 'static,
     run: impl FnOnce() -> R,
 ) -> (R, bool) {
     struct Restore(Option<CallTraceFrontier>);
@@ -76,7 +76,7 @@ pub fn with_native_call_trace_frontier<R>(
 #[cfg(feature = "test-observability")]
 pub(super) fn observe_native_call_trace_frontier(
     source: InstructionSource,
-    resident_ops: &mut dreamvm_process::ResidentOps<'_>,
+    resident_ops: &mut dreamvm_process::ResidentOps<'_, '_>,
 ) {
     let publish = CALL_TRACE_FRONTIER.with_borrow_mut(|frontier| {
         frontier
@@ -687,8 +687,8 @@ pub struct NativeLocalCallLoan<'loan, 'heap> {
 /// process key at entry and keeps that identity domain live for this loan; when
 /// absent, each operation repeats the full key validation.
 #[doc(hidden)]
-pub struct NativeLocalCallContextLoan<'loan, 'dispatch, 'heap> {
-    dispatcher: &'loan mut Dispatcher<'dispatch, 'heap>,
+pub struct NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, 'term_scope> {
+    dispatcher: &'loan mut Dispatcher<'dispatch, 'heap, 'term_scope>,
     request: &'loan NativeLocalCallEntryRequest,
     identity_runtime_owner: Option<&'loan dreamvm_term::VmIdentityRuntimeOwner>,
     published: bool,
@@ -852,8 +852,8 @@ pub struct NativePreparedEffectLoopEntryReceipt {
 /// through it instead of rebuilding the whole execution binding.
 #[cfg(feature = "prepared-effect-loop-jit")]
 #[doc(hidden)]
-pub struct NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan> {
-    original: &'scope mut NativeLocalCallContextLoan<'loan, 'dispatch, 'heap>,
+pub struct NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'term_scope, 'plan> {
+    original: &'scope mut NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, 'term_scope>,
     plan: &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan,
     binding: dreamvm_ir::CompilerExecutionBinding<'scope, 'plan>,
     last_published_steps: u32,
@@ -1282,7 +1282,9 @@ fn apply_prepared_effect_loop_materialization(
 }
 
 #[cfg(feature = "prepared-effect-loop-jit")]
-impl<'loan, 'dispatch, 'heap> NativeLocalCallContextLoan<'loan, 'dispatch, 'heap> {
+impl<'loan, 'dispatch, 'heap, 'term_scope>
+    NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, 'term_scope>
+{
     /// Bind one complete source plan to this exact original callable loan.
     ///
     /// The immutable compiler binding is built once, before the callback can
@@ -1293,7 +1295,7 @@ impl<'loan, 'dispatch, 'heap> NativeLocalCallContextLoan<'loan, 'dispatch, 'heap
         plan: &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan,
         expected_bif: BifRef,
         callback: impl FnOnce(
-            &mut NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan>,
+            &mut NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'term_scope, 'plan>,
         ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         use dreamvm_ir::Register;
@@ -1450,8 +1452,8 @@ impl<'loan, 'dispatch, 'heap> NativeLocalCallContextLoan<'loan, 'dispatch, 'heap
 }
 
 #[cfg(feature = "prepared-effect-loop-jit")]
-impl<'scope, 'loan, 'dispatch, 'heap, 'plan>
-    NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan>
+impl<'scope, 'loan, 'dispatch, 'heap, 'term_scope, 'plan>
+    NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'term_scope, 'plan>
 {
     /// Exact source plan bound once to the original callable.
     pub fn plan(&self) -> &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan {
@@ -2340,7 +2342,7 @@ impl ProcessImpl {
     fn validate_native_local_call_context(
         request: &NativeLocalCallEntryRequest,
         pid: &dreamvm_term::Pid,
-        process_bif_ctx: &ProcessBifCtx<'_>,
+        process_bif_ctx: &ProcessBifCtx<'_, '_>,
         identity_runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
         let identity_domain = process_bif_ctx.services.identity_domain();
@@ -2717,7 +2719,7 @@ impl ProcessImpl {
         consumed
     }
 }
-impl Dispatcher<'_, '_> {
+impl Dispatcher<'_, '_, '_> {
     pub(super) fn retained_external_caller_requires_materialization(&self) -> bool {
         let Some(attachment) = self
             .process
@@ -5749,7 +5751,7 @@ impl Drop for NativeLocalCallLoan<'_, '_> {
     }
 }
 
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Inspect the original process-owned bank after a native entry refusal.
     /// A refused loan cannot hand ordinary bytecode a frozen frame.
     #[doc(hidden)]
@@ -6452,7 +6454,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         &'loan mut self,
         request: &'loan NativeLocalCallEntryRequest,
         identity_runtime_owner: Option<&'loan dreamvm_term::VmIdentityRuntimeOwner>,
-        callback: impl FnOnce(NativeLocalCallContextLoan<'loan, 'a, 'ctx>) -> R,
+        callback: impl FnOnce(NativeLocalCallContextLoan<'loan, 'a, 'ctx, 'term_scope>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         let current_owner = self.cur_module.owner();
         let process_bif_ctx = self
@@ -6494,7 +6496,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         identity_runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
         callback: impl for<'loan, 'heap> FnOnce(
             NativeLocalCallLoan<'loan, 'heap>,
-            &'loan mut ProcessBifCtx<'ctx>,
+            &'loan mut ProcessBifCtx<'ctx, '_>,
         ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         self.process
@@ -6543,7 +6545,7 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
         identity_runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
         operation: impl FnOnce(
             &mut ProcessImpl,
-            &mut ProcessBifCtx<'ctx>,
+            &mut ProcessBifCtx<'ctx, '_>,
             &NativeLocalCallEntryRequest,
             &mut bool,
         ) -> R,
@@ -6568,7 +6570,9 @@ impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
     }
 }
 
-impl<'loan, 'dispatch, 'heap> NativeLocalCallContextLoan<'loan, 'dispatch, 'heap> {
+impl<'loan, 'dispatch, 'heap, 'term_scope>
+    NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, 'term_scope>
+{
     pub(super) fn dispatch_term_operation(
         &mut self,
         source: InstructionSource,
@@ -6662,7 +6666,7 @@ impl<'loan, 'dispatch, 'heap> NativeLocalCallContextLoan<'loan, 'dispatch, 'heap
         &mut self,
         operation: impl FnOnce(
             &mut ProcessImpl,
-            &mut ProcessBifCtx<'heap>,
+            &mut ProcessBifCtx<'heap, '_>,
             &NativeLocalCallEntryRequest,
             &mut bool,
         ) -> R,
@@ -6798,7 +6802,7 @@ impl<'loan, 'dispatch, 'heap> NativeLocalCallContextLoan<'loan, 'dispatch, 'heap
     }
 }
 
-impl Drop for NativeLocalCallContextLoan<'_, '_, '_> {
+impl Drop for NativeLocalCallContextLoan<'_, '_, '_, '_> {
     fn drop(&mut self) {
         if self.published {
             return;

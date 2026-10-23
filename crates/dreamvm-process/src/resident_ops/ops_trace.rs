@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> ResidentOps<'a> {
+impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Return the post-publication trace code barrier, if installed.
     ///
     /// A successful `trace_pattern` publication invokes this so native code

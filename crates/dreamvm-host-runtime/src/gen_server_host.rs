@@ -238,7 +238,7 @@ impl SupervisedGenServer {
 impl RustProcess for SupervisedGenServer {
     fn take_message_owned(
         &mut self,
-        residents: &mut dreamvm_process::ResidentOps<'_>,
+        residents: &mut dreamvm_process::ResidentOps<'_, '_>,
         pid: &DreamPid,
     ) -> Result<
         Option<(

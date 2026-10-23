@@ -925,7 +925,7 @@ impl Publication {
     }
 }
 
-impl<'a, 'ctx> Dispatcher<'a, 'ctx> {
+impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     // InterpError transports move-only terminal owners inline; error propagation
     // must not allocate or lose the exact refused/completed transaction.
     #[allow(clippy::result_large_err)]
