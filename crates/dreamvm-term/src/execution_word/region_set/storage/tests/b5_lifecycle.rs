@@ -80,7 +80,6 @@ fn b5_minor_promotes_only_the_previous_young_survivors_after_growth() {
     let after_minor = LiveB5Source::open(&second.owner).unwrap();
     assert_eq!(after_minor.core.old.words.as_ptr().addr(), old_backing);
     assert_eq!(after_minor.descriptor.old_len, 2);
-    drop(after_minor);
 
     let full = second
         .owner
@@ -148,7 +147,6 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
     let origins_pointer = Arc::as_ptr(&before.core.cold[0].record.hamt().origins);
     assert_eq!(before.descriptor.old_capacity, 0);
     assert_eq!(before.descriptor.cold_len, 2);
-    drop(before);
 
     let first_minor = owner
         .collect_stopped_for(
@@ -183,7 +181,6 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         Arc::as_ptr(&after_first_minor.core.cold[0].record.hamt().origins),
         origins_pointer
     );
-    drop(after_first_minor);
 
     let second_minor = owner
         .collect_stopped_for(
@@ -225,7 +222,6 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         Arc::as_ptr(&after_minor.core.cold[0].record.hamt().origins),
         origins_pointer
     );
-    drop(after_minor);
 
     let third_minor = owner
         .collect_stopped_for(
@@ -254,7 +250,6 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         Arc::as_ptr(&after_third_minor.core.cold[0].record.hamt().origins),
         origins_pointer
     );
-    drop(after_third_minor);
     let current_map = owner
         .descriptor_reference(NonZeroU32::new(1).unwrap())
         .unwrap();
@@ -300,7 +295,6 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         Arc::as_ptr(&after_reuse.core.cold[0].record.hamt().store),
         store_pointer
     );
-    drop(after_reuse);
     assert!(matches!(
         owner.project_descriptor(stale_young),
         Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
@@ -333,7 +327,6 @@ fn b5_minor_preserves_old_store_with_populated_origin_overlay() {
     let source = LiveB5Source::open(&owner).unwrap();
     let origins = Arc::clone(&source.core.cold[0].record.hamt().origins);
     assert_eq!(origins.len(), 1);
-    drop(source);
 
     let mut owner = owner;
     let mut roots: Box<[ExecutionWord]> = vec![external_word(1)].into_boxed_slice();
@@ -384,10 +377,9 @@ fn b5_minor_keeps_an_existing_old_reservation_when_all_young_words_die() {
     )
     .unwrap();
     let before = LiveB5Source::open(&owner).unwrap();
-    let core = core::ptr::from_ref(&*before.core).addr();
+    let core = core::ptr::from_ref(before.core).addr();
     let old_backing = before.core.old.words.as_ptr().addr();
     assert_eq!(before.descriptor.old_capacity, 4);
-    drop(before);
 
     let collected = owner
         .collect_stopped_for(
@@ -400,12 +392,11 @@ fn b5_minor_keeps_an_existing_old_reservation_when_all_young_words_die() {
         .expect("Minor keeps the source Old reservation despite a dead Young set");
     assert_eq!(collected.report.replacement.old_capacity, 4);
     let after = LiveB5Source::open(&collected.owner).unwrap();
-    assert_eq!(core::ptr::from_ref(&*after.core).addr(), core);
+    assert_eq!(core::ptr::from_ref(after.core).addr(), core);
     assert_eq!(after.core.old.words.as_ptr().addr(), old_backing);
     assert_eq!(after.descriptor.young_len, 0);
     assert_eq!(after.descriptor.old_len, 0);
     assert_eq!(after.descriptor.old_capacity, 4);
-    drop(after);
     collected.owner.close();
 }
 
@@ -468,7 +459,6 @@ fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
         imported_source.core.cold[1].generation,
         imported_source.core.cold[2].generation,
     ];
-    drop(imported_source);
     let second = imported
         .owner
         .collect_stopped_for(
@@ -504,7 +494,6 @@ fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
         source.core.cold[2].generation,
         imported_generations[1].successor().unwrap()
     );
-    drop(source);
     let reference = unrooted
         .owner
         .descriptor_reference(NonZeroU32::MIN)
@@ -536,7 +525,6 @@ fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
     assert_eq!(source.descriptor.cold_len, 1);
     assert_eq!(source.core.cold_occupied, 0);
     assert!(source.core.cold[0].record.is_vacant());
-    drop(source);
     after_full.owner.close();
 }
 

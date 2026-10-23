@@ -6619,6 +6619,12 @@ struct PreparedB5Minor {
     dead_slots: Vec<(usize, DescriptorSlotGeneration)>,
 }
 
+struct PreparedB5MinorColdPatches {
+    word_patches: Vec<PreparedB5MinorColdWordPatch>,
+    slot_updates: Vec<PreparedB5MinorSlotUpdate>,
+    dead_slots: Vec<(usize, DescriptorSlotGeneration)>,
+}
+
 struct PreparedB5MinorColdWordPatch {
     slot: usize,
     child: usize,
@@ -13779,9 +13785,7 @@ impl RegionSetOwner {
             });
         }
         match observed_kind {
-            DescriptorRecordKind::Vacant => {
-                return Err(B5ProjectionRejection::SlotOutOfBounds);
-            }
+            DescriptorRecordKind::Vacant => Err(B5ProjectionRejection::SlotOutOfBounds),
             DescriptorRecordKind::ResidentBigInt => {
                 // SAFETY: the qualified slot kind, exact checked record start,
                 // alignment, and complete extent select this concrete type.

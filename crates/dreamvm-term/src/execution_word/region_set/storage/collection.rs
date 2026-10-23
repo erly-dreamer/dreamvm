@@ -942,13 +942,6 @@ impl RegionSetOwner {
         } else {
             roots
         };
-        let expected_binary_vheap = match &collection.literal_release {
-            Some(release) => release.binary_vheap,
-            None => reachability
-                .binary_vheap
-                .after_collection(mode, reachability.young_binary_survivors)?,
-        };
-
         let replacement_descriptor =
             collection.replacement_descriptor(&source, young_capacity_floor)?;
         if collection.preserve_old && mode == B5CollectionMode::Minor {
@@ -959,10 +952,10 @@ impl RegionSetOwner {
                 trace,
                 &collection,
                 replacement_descriptor,
-                expected_binary_vheap,
                 faults,
             );
         }
+        let expected_binary_vheap = collection.expected_binary_vheap(reachability)?;
         let descriptor_for_layout = (replacement_descriptor != CanonicalDescriptor::default())
             .then_some(replacement_descriptor);
         let plan =
@@ -1105,7 +1098,6 @@ impl RegionSetOwner {
         trace: &mut PreparedB5CollectionTrace,
         collection: &B5CollectionPlan,
         replacement: CanonicalDescriptor,
-        expected_binary_vheap: B5BinaryVHeapScan,
         faults: &RelocationFaultSelector,
     ) -> Result<PreparedB5Collection, B5RelocationRejection> {
         debug_assert!(collection.preserve_old);
@@ -1115,6 +1107,7 @@ impl RegionSetOwner {
             replacement.old_capacity == source.descriptor.old_capacity
                 || source.descriptor.old_capacity == 0
         );
+        let expected_binary_vheap = collection.expected_binary_vheap(&trace.reachability)?;
 
         let young_len = collection.destination_live_words(DirectSpace::Young)?;
         let promoted_words_len = collection.young_survivors.live_words;
@@ -1228,14 +1221,17 @@ impl RegionSetOwner {
             },
         )?;
 
-        let (cold_word_patches, slot_updates, dead_slots) =
-            Self::prepare_in_place_minor_cold_patches(
-                source,
-                draft.core(),
-                collection,
-                faults,
-                &mut work,
-            )?;
+        let PreparedB5MinorColdPatches {
+            word_patches: cold_word_patches,
+            slot_updates,
+            dead_slots,
+        } = Self::prepare_in_place_minor_cold_patches(
+            source,
+            draft.core(),
+            collection,
+            faults,
+            &mut work,
+        )?;
         let free_slots_needed = source
             .core
             .free_cold_slots
@@ -1486,14 +1482,7 @@ impl RegionSetOwner {
         collection: &B5CollectionPlan,
         faults: &RelocationFaultSelector,
         work: &mut B5RelocationWork,
-    ) -> Result<
-        (
-            Vec<PreparedB5MinorColdWordPatch>,
-            Vec<PreparedB5MinorSlotUpdate>,
-            Vec<(usize, DescriptorSlotGeneration)>,
-        ),
-        B5RelocationRejection,
-    > {
+    ) -> Result<PreparedB5MinorColdPatches, B5RelocationRejection> {
         let mut cold_word_patches = Vec::new();
         let mut slot_updates = Vec::new();
         let mut dead_slots = Vec::new();
@@ -1674,7 +1663,11 @@ impl RegionSetOwner {
                 prepare_slot(index)?;
             }
         }
-        Ok((cold_word_patches, slot_updates, dead_slots))
+        Ok(PreparedB5MinorColdPatches {
+            word_patches: cold_word_patches,
+            slot_updates,
+            dead_slots,
+        })
     }
 
     /// Record scalar physical backing at an owning collection checkpoint.
@@ -2192,6 +2185,18 @@ fn collected_direct_destination(
 }
 
 impl B5CollectionPlan {
+    fn expected_binary_vheap(
+        &self,
+        reachability: &B5Reachability,
+    ) -> Result<B5BinaryVHeapScan, B5RelocationRejection> {
+        match &self.literal_release {
+            Some(release) => Ok(release.binary_vheap),
+            None => reachability
+                .binary_vheap
+                .after_collection(self.mode, reachability.young_binary_survivors),
+        }
+    }
+
     fn prepare(
         source: &LiveB5Source<'_>,
         reachability: &B5Reachability,
@@ -2284,14 +2289,14 @@ impl B5CollectionPlan {
             record_kinds
                 .try_reserve_exact(source.descriptor.cold_len)
                 .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-            for source_index in 0..source.descriptor.cold_len {
+            for (source_index, destination) in destination_by_source_slot.iter_mut().enumerate() {
                 let slot = source.slot(source_index)?;
                 let (_, source_plan, _) = source.record_pointer(source_index)?;
                 let live = source_plan.kind != DescriptorRecordKind::Vacant
                     && (slot.age == HeapObjectAge::Old
                         || reachability.descriptors[source_index] != 0);
                 if live {
-                    destination_by_source_slot[source_index] = source_index;
+                    *destination = source_index;
                     destination_generations.push(slot.generation);
                     record_kinds.push(source_plan.kind);
                 } else if source_plan.kind == DescriptorRecordKind::Vacant {

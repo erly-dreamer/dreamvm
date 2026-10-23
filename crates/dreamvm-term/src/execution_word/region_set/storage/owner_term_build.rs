@@ -2218,7 +2218,7 @@ impl RegionSetOwner {
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
         let descriptor = source.descriptor;
         let cold_slots =
-            match prepare_cold_slot_append(&source, 1).map_err(map_term_build_build_rejection)? {
+            match prepare_cold_slot_append(source, 1).map_err(map_term_build_build_rejection)? {
                 Some(slots) => slots,
                 None => return Ok(None),
             };
