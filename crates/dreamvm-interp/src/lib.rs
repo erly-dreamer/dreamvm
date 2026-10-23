@@ -20636,30 +20636,30 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let right = selected_operand_small(right, self.process, module, terms)?;
             if let (Some(left), Some(right)) = (left, right) {
                 let value = match operator {
-                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Add => {
-                            left.checked_add(right)
-                        }
-                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Subtract => {
-                            left.checked_sub(right)
-                        }
-                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Multiply => {
-                            left.checked_mul(right)
-                        }
-                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Divide => {
-                            left.checked_div(right)
-                        }
-                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Remainder => {
-                            left.checked_rem(right)
-                        }
-                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::BitAnd => {
-                            Some(left & right)
-                        }
-                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::BitOr => {
-                            Some(left | right)
-                        }
-                        dreamvm_bif_erlang::SelectedSmallArithmeticOperator::BitXor => {
-                            Some(left ^ right)
-                        }
+                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Add => {
+                        left.checked_add(right)
+                    }
+                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Subtract => {
+                        left.checked_sub(right)
+                    }
+                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Multiply => {
+                        left.checked_mul(right)
+                    }
+                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Divide => {
+                        left.checked_div(right)
+                    }
+                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Remainder => {
+                        left.checked_rem(right)
+                    }
+                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::BitAnd => {
+                        Some(left & right)
+                    }
+                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::BitOr => {
+                        Some(left | right)
+                    }
+                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::BitXor => {
+                        Some(left ^ right)
+                    }
                 };
                 if let Some(value) = value
                     && let Ok(word) = terms.small_word(value)

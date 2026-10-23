@@ -44,9 +44,7 @@ fn with_pair_in(
                 ));
                 tuple
                     .with_element(0, |left| {
-                        tuple
-                            .with_element(1, |right| check(left, right))
-                            .unwrap();
+                        tuple.with_element(1, |right| check(left, right)).unwrap();
                     })
                     .unwrap();
             })

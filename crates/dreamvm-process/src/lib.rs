@@ -322,8 +322,8 @@ pub use process_bif::{
     SelectedLocalSpawnReply, SelectedLocalSpawnRequest, SelectedNativeSpawnRequest,
     SelectedProcessApply, SelectedProcessApplyContinuation, SelectedProcessBifEffect,
     SelectedProcessBifFn, SelectedProcessFlag, SelectedProcessInfoTarget,
-    SelectedProcessSuspensionOperation,
-    SelectedSpawnTagPath, SelectedTraceDeliveredRequest, SelectedTraceDeliveredTarget,
+    SelectedProcessSuspensionOperation, SelectedSpawnTagPath, SelectedTraceDeliveredRequest,
+    SelectedTraceDeliveredTarget,
 };
 
 /// Emit one selected process-BIF item when the resident boundary is active.
