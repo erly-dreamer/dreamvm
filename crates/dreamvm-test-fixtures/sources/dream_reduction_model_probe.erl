@@ -201,9 +201,28 @@ measure_saved(Probe, N) ->
 %% Explicit higher declarations and a dynamic timer-options declaration.
 %% Arguments enter exported loops so the compiler cannot fold their BIF calls.
 body_main() ->
-    [report(P, 1000) || P <- [clockcall, clockfun, crccall, crcfun,
-                            timerplain, timeropts]],
+    [report_body_cost(P, 1000) || P <- [clockcall, clockfun, crccall, crcfun,
+                                      timerplain, timeropts]],
     halt(0).
+
+report_body_cost(Probe, N) ->
+    Slope = measure_body_cost(Probe, 2 * N) - measure_body_cost(Probe, N),
+    io:format("~-10s-> ~p~n", [atom_to_list(Probe), Slope]).
+
+%% Isolate declared BIF costs from collection work. OTP erl_gc.c::gc_cost
+%% charges live words / 10 plus resize words / 100, which need not cancel
+%% between independent slope arms. Reserve space for these bounded bodies
+%% and realize the heap floor with a full sweep before sampling reductions.
+measure_body_cost(Probe, N) ->
+    Parent = self(),
+    Pid = spawn_opt(fun() ->
+        true = erlang:garbage_collect(),
+        {reductions, Before} = process_info(self(), reductions),
+        _ = ?MODULE:Probe(N, 0),
+        {reductions, After} = process_info(self(), reductions),
+        Parent ! {self(), After - Before}
+    end, [{min_heap_size, 32768}]),
+    receive {Pid, D} -> D end.
 
 clockcall(0, Acc) -> Acc;
 clockcall(N, _Acc) -> clockcall(N - 1, erlang:timestamp()).
