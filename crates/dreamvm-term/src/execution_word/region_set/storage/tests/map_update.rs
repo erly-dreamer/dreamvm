@@ -2007,6 +2007,9 @@ fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
             DescriptorSlotGeneration::INITIAL,
         ),
     );
+    // The separate Old reserve covers both physical direct extents, even
+    // though these binary windows exclude most words from term traversal.
+    old.capacity = old.words.len() + young.words.len();
     let empty_store =
         Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), vec![]).unwrap());
     let mut owner = RegionSetOwner::build(

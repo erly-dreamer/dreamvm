@@ -1977,7 +1977,7 @@ fn collection_duplicate_root_inventory_preserves_modes_and_fault_rollback() {
                 let input = FreshB5Input {
                     young,
                     old: if has_old {
-                        direct_input(2, DirectStartShape::Cons)
+                        direct_input_with_capacity(2, 4, DirectStartShape::Cons)
                     } else {
                         FreshDirectInput::empty()
                     },
@@ -5637,6 +5637,25 @@ fn b5_invalid_geometry_faults_retire_the_safe_core() {
     let domain = Domain::new();
 
     reset_test_lifecycle();
+    let physical_old_reservation_rejection = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input(2, DirectStartShape::Cons),
+            old: direct_input(2, DirectStartShape::Cons),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .err()
+    .expect("an allocated Old space reserves the complete physical extent");
+    assert!(matches!(
+        physical_old_reservation_rejection,
+        B5BuildRejection::InvalidAllocationLayout
+    ));
+    assert_eq!(test_lifecycle().allocations, 0);
+
+    reset_test_lifecycle();
     let direct_geometry_rejection = RegionSetOwner::build_with_fault(
         &domain.lease,
         inhabited_input(),
@@ -5940,7 +5959,15 @@ proptest! {
             .into_boxed_slice();
         let input = FreshB5Input {
             young: direct_input(young_len, DirectStartShape::Boxed),
-            old: direct_input(old_len, DirectStartShape::Boxed),
+            old: if old_len == 0 {
+                direct_input(0, DirectStartShape::Boxed)
+            } else {
+                direct_input_with_capacity(
+                    old_len,
+                    old_len + young_len,
+                    DirectStartShape::Boxed,
+                )
+            },
             resident_descriptors,
             hamt_descriptors: Box::new([]),
             descriptor_capacity: flat_pairs.len(),
@@ -5997,7 +6024,7 @@ proptest! {
     ) {
         let domain = Domain::new();
         let young_capacity = young_len + young_spare;
-        let old_capacity = old_len + old_spare;
+        let old_capacity = old_len + old_spare.max(young_len);
         let cold_capacity = flat_pairs.len() + cold_spare;
         let resident_descriptors = flat_pairs
             .iter()

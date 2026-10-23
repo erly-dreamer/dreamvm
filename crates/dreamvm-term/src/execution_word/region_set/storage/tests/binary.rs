@@ -263,7 +263,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
             ]),
             capacity: 64,
         },
-        old: direct_input_with_capacity(2, 2, DirectStartShape::Boxed),
+        old: direct_input_with_capacity(2, 8, DirectStartShape::Boxed),
         resident_descriptors: Box::new([Some(binary_storage_lease(
             BinaryLeaseGeneration::Young,
             BinaryStorage::ordinary(bytes.clone().into()),
@@ -286,7 +286,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
             Box::new([binary, tuple]),
             B5Growth {
                 young_capacity: 128,
-                old_capacity: 2,
+                old_capacity: 8,
                 cold_capacity: 16,
             },
             RelocationFaultSelector::default(),

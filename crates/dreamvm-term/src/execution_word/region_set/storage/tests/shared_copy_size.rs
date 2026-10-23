@@ -328,7 +328,7 @@ fn canonical_empty_tuple_matches_legacy_tuple_and_sorts_before_nonempty_tuple() 
         &domain.lease,
         FreshB5Input {
             young: direct_input(1, DirectStartShape::Boxed),
-            old: direct_input(2, DirectStartShape::Boxed),
+            old: direct_input_with_capacity(2, 3, DirectStartShape::Boxed),
             resident_descriptors: Box::new([]),
             hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,

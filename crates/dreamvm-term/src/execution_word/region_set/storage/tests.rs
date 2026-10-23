@@ -3874,7 +3874,7 @@ fn hamt_only_input(
 fn inhabited_input() -> FreshB5Input {
     FreshB5Input {
         young: direct_input(2, DirectStartShape::Boxed),
-        old: direct_input(2, DirectStartShape::Cons),
+        old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
         resident_descriptors: vec![Some(flat_map(2)), Some(native_record(2))].into_boxed_slice(),
         hamt_descriptors: Box::new([]),
         descriptor_capacity: 2,
@@ -3887,7 +3887,7 @@ fn all_admitted_input(domain: &Domain) -> FreshB5Input {
     young.capacity = 9;
     FreshB5Input {
         young,
-        old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+        old: direct_input_with_capacity(2, 9, DirectStartShape::Cons),
         resident_descriptors: vec![
             Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
             Some(float(42.25)),
@@ -3927,7 +3927,7 @@ const RELOCATION_GROWTH: B5Growth = B5Growth {
 
 const ALL_ADMITTED_GROWTH: B5Growth = B5Growth {
     young_capacity: 13,
-    old_capacity: 8,
+    old_capacity: 9,
     cold_capacity: 14,
 };
 
@@ -3938,7 +3938,7 @@ fn external_word(one_based_slot: u32) -> ExecutionWord {
 fn relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[ExecutionWord]>) {
     let input = FreshB5Input {
         young: direct_input_with_capacity(4, 6, DirectStartShape::Boxed),
-        old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+        old: direct_input_with_capacity(2, 6, DirectStartShape::Cons),
         resident_descriptors: vec![Some(flat_map(2)), Some(native_record(2))].into_boxed_slice(),
         hamt_descriptors: Box::new([]),
         descriptor_capacity: 3,
