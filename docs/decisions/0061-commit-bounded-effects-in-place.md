@@ -1,9 +1,10 @@
 # 0061: Commit bounded effects in place and derive allocation origin from placement
 
-Status: Accepted in part. The counters and laws (C1), the small stop type (C2,
-with the 576-byte ratchet below) and the allocation-origin decision (C4) are
-implemented. The inline commit, single-copy delivery and workspace decisions
-land with the rest of S3.
+Status: Accepted in part. Counters and laws, the small stop type (with the
+576-byte ratchet below), allocation-origin placement and eligible dispatcher
+effects are implemented. Peer/self sends, eligible alias replies and local
+monitor/demonitor have production consumers. Full single-copy delivery,
+workspace reuse and the complete gen_server transaction laws remain open.
 Date: 2026-10-18
 
 Amends: ADR 0052 (the origin index and the "does not reopen ... allocator
@@ -18,7 +19,7 @@ custody), ADR 0060 (slot-scoped storage), the
 [runtime operation costs](../design/runtime-operation-costs.md) boundaries,
 and the [S3 design](../design/s3-effects-commit-in-place.md).
 
-## Context
+## Context (October 18 attribution)
 
 The dispatcher commits a send inline only when the target is a pid on the
 same owner and the message is built from tuples, lists and immediates. Alias

@@ -59,7 +59,9 @@ pub enum ImportError {
     /// engine, so it cannot execute an imported MFA.
     Unavailable,
     /// A selected argument could not be sealed into a destination-owned
-    /// encoding recipe.
+    /// encoding recipe, or result decoding failed outside a typed mismatch.
+    /// This variant currently conflates those phases and does not retain the
+    /// failed result source.
     EncodingUnavailable,
     /// The reply arrived but did not decode into the requested Rust type.
     Decode(ConvError),

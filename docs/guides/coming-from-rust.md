@@ -232,8 +232,9 @@ use. There is no second transport format.
 | `Bytes` | Binary |
 | `String` | UTF-8 binary |
 | Tuple | Tuple |
-| `HashMap` or `BTreeMap` | Map |
-| Integer types and `BigInt` | Integer |
+| `HashMap` | Map |
+| Fixed-width integer types | Integer |
+| `BigInt` (encoding only) | Integer |
 | Derived struct | Map by default, or a tuple with `#[term(tuple)]` |
 
 `Vec<u8>` follows the generic list rule. Use `Bytes` when the protocol expects
@@ -347,8 +348,11 @@ returns `noproc`, and dropping the wait future removes the monitor without
 stopping the target.
 
 Call `Vm::stop` for bounded graceful shutdown. Dropping `Vm` performs
-immediate teardown instead. Dropping a pending call future cancels the caller's
-wait, not the target process.
+immediate teardown instead. Dropping a host-side `Node::call` future removes
+its reply wait without stopping the target. Dropping a dispatched
+`AsyncCtx::call`, apply, or generated process-import future terminates its
+original caller. Use caught BEAM calls when the caller should handle an
+exception and continue.
 
 DREAM catches unwinding panics at supported native boundaries and converts
 them into a BEAM exception or process exit. The final binary must use

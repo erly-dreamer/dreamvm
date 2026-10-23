@@ -29,6 +29,11 @@ not establish BEAM compatibility. [Test from Rust](testing-from-rust.md) shows
 how to hold committed `.beam` bytes and an OTP oracle together.
 
 The [Phoenix acceptance suite](acceptance-testing.md) runs real endpoints and
-distribution in daemon processes. The stock Rustler source in
-[`examples/ported-nif`](../../examples/ported-nif/) is an OTP-side corpus for
-a future selected native port. It is not a current three-runtime comparison.
+distribution in daemon processes. The
+[ported-NIF example](../../examples/ported-nif/) builds the same Rustler source
+for stock OTP and a linked DREAM executable. After building that executable,
+compare its value, resource-lifecycle and custom-tracer probes with stock OTP:
+
+```console
+cargo xtask check-rustler-oracle --dream-executable examples/ported-nif/dreamvm
+```

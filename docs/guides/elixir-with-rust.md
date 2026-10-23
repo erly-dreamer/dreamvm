@@ -1,9 +1,10 @@
 # Use Elixir and Rust with DREAM
 
 DREAM runs Elixir applications and exposes a Rust SDK for embedding the VM.
-The selected runtime currently supports Rust calling Elixir through the SDK
-and Rust-only process homes. Elixir starting a linked Rust service as an OTP
-child awaits a selected resident binding.
+Rust can call Elixir through typed imports or eval, and Elixir can call Rust
+services through the ordinary `GenServer.call` protocol. Linked `#[bif]`
+functions also let Elixir call short Rust operations directly; see
+[Call Rust from BEAM code](calling-rust-from-beam.md).
 
 ## Run Elixir from a Rust application
 
@@ -16,6 +17,17 @@ An existing Mix application can be packaged into an executable with
 the checked BEAM-only assembly path; [Application assembly](assembly.md)
 explains its manifest and runtime profile.
 
+## Start a compiled Rust service from Elixir
+
+A runtime-installed Rust service factory can participate in an Elixir
+supervision tree. Its child start function calls
+`:dreamvm.spawn_native(type, arguments, name)`, which returns `{:ok, pid}`
+after initialization and readiness and links the child to its caller. The
+runtime must supply the named factory. See
+[Start a compiled Rust service](erlang-with-rust.md#start-a-compiled-rust-service-from-erlang)
+for arguments and failure results, and [Supervision](supervision.md) for child
+lifecycle rules.
+
 ## Test compatibility
 
 Use the same Elixir input against pinned OTP and DREAM. The
@@ -23,7 +35,3 @@ Use the same Elixir input against pinned OTP and DREAM. The
 LiveView wire behavior, distribution, and code reload. For a single BEAM
 function called from Rust, [Test from Rust](testing-from-rust.md) shows the
 fixture and oracle pattern.
-
-The former supervised counter example used the owning-term native callback
-path and is retained in Git history. It is not a current selected runtime
-example.

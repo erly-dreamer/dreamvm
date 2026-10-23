@@ -1,6 +1,6 @@
 # 0059: The run lease is the custody proof
 
-Status: Proposed
+Status: Proposed (claim-backed implementation integrated; full acceptance open)
 Date: 2026-10-18
 
 Clarifies: ADR 0043 (`RunLease` acquisition and disposition, close, and

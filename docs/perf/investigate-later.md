@@ -462,16 +462,6 @@ byte-compare against regenerated output. Returning the committed text in the
 build tuple or threading a pre-read buffer down eliminates the redundant file
 read per verify per sweep.
 
-## Single-spawn git inventory in `check-runtime-shims`
-
-`git_inventory` in `crates/xtask/src/check_runtime_shims.rs:99-113` spawns three
-separate `git ls-files` processes over the same `crates` pathspec (`--deleted`;
-`--cached --others --exclude-standard`; `--cached`). Spawning once with status
-tags (`git ls-files -t --cached --others --exclude-standard --deleted -z -- crates`)
-emits all three sets distinguished by status tags (`H`, `R`, `?`), at the cost
-of parsing tag characters, handling multiline/duplicate status outputs, and
-tracking git plumbing corner cases.
-
 ## Native-text-corpus duplicate BEAM parsing
 
 `dreamvm_loader::parse_beam(&input.bytes)` runs on every input in the pre-pass

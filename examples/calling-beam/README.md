@@ -55,6 +55,7 @@ Expected output:
    async process    = Total { cents: 850 }
    scheduler fiber  = Total { cents: 850 }
    Node::eval_mfa   = Total { cents: 850 }
+   process service call = 42, same pid = true
 4. what failure looks like
    raised     -> ImportError::Raised(error)
    timed out  -> EvalError::Timeout

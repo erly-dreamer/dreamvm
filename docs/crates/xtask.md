@@ -18,7 +18,7 @@ lives beside the layer map in `check_layers.rs`.
 
 It links the BIF crates as direct dependencies so the registry
 integrity checks (`check-bif-duplicates`, `check-shim-callers`,
-`check-runtime-shims`, `check-compat-matrix`) can walk the real inventory and
+`check-compat-matrix`) can walk the real inventory and
 `PROCESS_BIF_REGISTRY`. It consumes `cargo_metadata` to read the workspace
 dependency graph for layer enforcement.
 
@@ -46,14 +46,6 @@ Layer + integrity gates (wired into `just gate`):
 - `check-shim-callers`: report any direct `bif_*_shim` call outside
   registry field initialisers, the macro crate, and test files (the
   correct cross-BIF pattern is `bif_X_inner`).
-- `check-runtime-shims`: enumerate indexed plus nonignored untracked
-  production Rust sources under `crates/<crate>/src`, excluding generated and
-  output subtrees, then enforce ADR 0048's byte-exact temporary runtime-shim
-  marker grammar and strict `runtime-shim-ledger.toml` schema. Ledger source
-  and canonical `docs/plans/**/*.md` paths must be indexed. Marker and row IDs
-  must be globally unique and form an exact source-path-matched bijection.
-  Review still owns the semantic judgment that each adapter is one-way and
-  state-free and that its deletion gate is exact.
 - `check-facade-aliases`: assert `dreamvm-rustler-shim`'s hidden `__private`
   module exports every name a macro expansion reaches through it. A Rustler
   crate depends on `rustler` alone, so that module is its only route into
@@ -391,9 +383,9 @@ unmodified, on both engines, and compare them per case:
   integrity tier, so a stale page is a gate failure.
 - `corpus-coverage [--check]`: every suite in the corpus has a committed
   baseline.
-- `check-corpus-classification`: no recorded divergence is still
-  `UNCLASSIFIED`. Deliberately outside both `gate` and `preflight`: it is
-  expected-red until the recorded backlog is classified.
+- `check-corpus-classification`: require a valid classification for every
+  recorded divergence and incomplete run, honoring justified suite-wide
+  classifications. Runs in `integrity-core`, `gate`, and `preflight`.
 - `ecosystem <run|list|refresh|cross> [pkg] [selector]`: drive ecosystem
   package suites (`exunit-mix` and `gleeunit` runners). `run` executes both
   engines on the diagonal; `cross` executes the 4-cell crossed-artifact
@@ -562,7 +554,7 @@ baseline without measuring anything more.
   every workspace crate is in `layer_map` or the excluded set
   (verified by a unit test).
 - The integrity gates (`check-bif-duplicates`, `check-shim-callers`,
-  `check-runtime-shims`, `check-facade-aliases`, `check-compat-matrix`,
+  `check-facade-aliases`, `check-compat-matrix`,
   `check-doc-style`, `check-fixture-provenance`) are wired into `just gate`
   AND `just preflight`, so a green preflight implies a green gate set.
 - `preflight` prepares lock-derived Mix dependencies, fails before the build
@@ -630,9 +622,7 @@ baseline without measuring anything more.
   `#[dreamvm_bif_macro::bif(...)]` spellings), the provenance
   drift-trigger and hash helpers, the worktree-porcelain parser, the
   argument parsers, capture output precondition, current-worktree protection
-  predicate, and runtime-shim marker, schema, uniqueness, source-boundary,
-  path, and bijection rules. A committed source-and-ledger fixture exercises
-  the complete runtime-shim validator through filesystem reads.
+  predicate.
 - **Real native capture.** The committed `jit_bitmatch:sum32/2` fixture is
   loaded and lowered with the complete built-in BIF table. Its static and live
   `.ndg` records are decoded, checked across every required matched dimension,
@@ -738,8 +728,7 @@ it, and closing that would need `PR_SET_PDEATHSIG` through an `unsafe`
 - `sha2` / `digest`: source-file hashing for fixture provenance.
 - `zip`: inspect ordered runtime and application archives for exact published
   BEAM entries in the offline boot AOT inventory.
-- `toml`: read/write `.provenance.toml` and strictly decode the runtime shim
-  ledger without adding a serialization model.
+- `toml`: read and write fixture provenance, corpus records and tool manifests.
 - `tempfile`: scratch dirs for the mismatched-module compile path
   and provenance tests.
 - `rustix` and `signal-hook` (Unix only): the interrupt reaper. xtask starts

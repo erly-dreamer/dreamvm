@@ -38,9 +38,7 @@ own the verified per-message, instruction and BIF preparation costs and unused
 ownership protocols. They name concrete source mechanisms, implementation
 seams, workload controls and acceptance gates. Prioritize multiplicative
 graph work through the existing
-[OTP performance gap plan](../plans/otp-performance-gap-closure.md). Proof
-telemetry gating and deletion of unused attachment ownership remain separate
-coherent chunks. No timing gain is claimed before a matched measurement.
+[OTP performance gap plan](../plans/otp-performance-gap-closure.md). No timing gain is claimed before a matched measurement.
 
 Current-runtime corpus qualification and remaining coverage are owned by the
 [conformance plan](../plans/conformance-corpus-breadth.md). The earlier
@@ -75,22 +73,13 @@ duplicate-helper cleanup:
   `resume_ordered_header_pair` share a field schedule but differ in early-out
   and metadata rules; merge only with a differential test over every header
   shape.
-- **`persistent_map_store.rs` five-layer decomposition.** `persistent_map_store.rs`
-  retains ~20,000 lines of production code across five stacked concern layers:
-  (1) representation-neutral semantic kernel and hash/equality engines (lines
-  117-2464, 4861-5889); (2) fragment map schedules and module-literal lineage
-  (`persistent_map_store/schedules.rs`: lines 2465-4860, 15673-16700); (3)
-  resumable owned-map and forest semantic machines
-  (`persistent_map_store/forest.rs`: 6882-10732;
-  `persistent_map_store/owned_machines.rs`: 5890-6881, 11316-15672); (4) the
-  `PersistentMapStore` owner, mutation, and bulk cohorts
-  (`persistent_map_store/store.rs`: lines 10733-11315, 16704-18279); and (5)
-  snapshot selection, borrowed order, lookup/cursor, and observation
-  (`persistent_map_store/snapshot.rs`: lines 18280-20066). Extract each layer
-  into `#![forbid(unsafe_code)]` child modules under
-  `crates/dreamvm-term/src/execution_word/persistent_map_store/` using
-  `use super::*;`, coordinating with the dead-evidence and twin-algorithm
-  cleanups above.
+- **Persistent-map decomposition.** The production monolith still combines
+  semantic hash/equality, schedules and literal lineage, resumable forest and
+  owned-map machines, Store mutation, and snapshot/cursor observation. Existing
+  `semantic_kernel`, `lexical`, `owned_comparison` and `shared_copy_size` child
+  modules do not finish that separation. Extract coherent ownership seams under
+  `execution_word/persistent_map_store/` while coordinating with the dead-field
+  and twin-algorithm cleanup. Avoid stale line-range extraction schedules.
 - **Build/projection layout twins.** `array_layout`, `extend`, and
   `packed_start_bytes` each have a projection edition that differs only in the
   error constructor; a small `LayoutRejection` trait would remove them but
@@ -129,10 +118,12 @@ cannot detect a changed failure reason.
 
 ### Three corpus suites stopped finishing
 
-efile_SUITE, socket_SUITE, and shell_SUITE still have incomplete records with
-unclassified aborts. Reduce the actual failure, distinguish host contention from
-runtime behavior, and complete or classify each record. A partial record must
-not contribute agreement claims.
+efile_SUITE, socket_SUITE, and shell_SUITE retain incomplete records classified
+ADDRESS. Their notes identify the recorded aborts and investigation steps; the
+classification is not a fix. Re-record on the current runtime, preserve the
+actual waiter or timeout reason, and resolve the reproduced cause. Historical
+retired-collector observations do not identify the current mechanism. A partial
+record must not contribute agreement claims.
 
 <a id="1-the-interop-buildout"></a>
 
@@ -497,10 +488,10 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   substrate/service-host crates; pid atomicity to `erly-symbols`.
 - Route `net_kernel:dflag_unicode_io/1` to `erly-net-kernel-tokio` if a
   distribution consumer needs it.
-- Keep the small-message distribution throughput lever in erly's async RTT
-  path. DREAM-side encoding and copying did not move the row. Judge the
-  `perf-dist-small-msg-zerocopy` branch on its own efficiency, not as the RTT
-  fix. See [`docs/perf/status.md`](../perf/status.md).
+- Keep the small-message distribution throughput investigation in erly's async
+  RTT path. Earlier DREAM-side encoding and copying did not move that row;
+  measure the current transport rather than treating an old experiment branch
+  as queued implementation. See [performance status](../perf/status.md).
 
 ### Correctness and parity work
 
@@ -511,11 +502,12 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   The historical dump and retired collector profile do not establish today's
   owner or cost.
 
-- **Remaining SCTP helper boundaries.** Close supported address-list and
-  connectx_init behavior with the required OS/library interfaces and live-peer
-  controls. Classic peeloff already uses the Linux getsockopt path. Preserve
-  the actual current host-capability limits rather than claiming that every
-  libsctp operation is still absent.
+- **Remaining modern SCTP helper boundaries.** Complete modern socket
+  address-list connect behavior against a provider-enabled OTP build and live
+  peers. Classic `gen_sctp:connectx_init/3,4,5` and peeloff already have kernel
+  consumers. The modern list-connect branch still raises `notsup` after valid
+  address decoding. Keep that implementation boundary separate from the
+  validation-host prerequisites below.
 
 - **Distributed application partition heal.** Qualify DREAM's nodeup
   hand-back against OTP, which deliberately leaves both halves running after
@@ -915,9 +907,6 @@ trigger.
   `alloc_error_hook` is stable.
 - **Oracle-format crate.** Split the committed-TOML parser/assert core from
   `dreamvm-test` when an out-of-tree consumer would otherwise pull fixtures.
-- **`dreamvm-types`.** Move the tier-2 preparation crate to the `tier2-prep`
-  branch and remove it from main. Reintroduce it only when JIT tier 2 is active
-  and after a new ADR.
 - **JIT Y-stack.** Port the model only if the JIT grows cross-catch unwinding.
 - **IR move elimination.** Reopen only if
   `safe_move_elimination_opportunities_are_zero_on_the_real_corpus` becomes

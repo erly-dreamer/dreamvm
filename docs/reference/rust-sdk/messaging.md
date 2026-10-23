@@ -224,8 +224,8 @@ Use `send_owned` when the message is already an `OwnedTerm` retained by
 detached work:
 
 ```rust,ignore
-let message = OwnedTerm::encode_owned(result);
-process.send_owned(message).await?;
+// reply is an OwnedTerm returned by a previous BEAM call.
+process.send_owned(reply).await?;
 ```
 
 `Node::send_owned(destination, message)` provides the same path when the

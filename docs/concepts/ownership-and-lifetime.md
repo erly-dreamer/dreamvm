@@ -71,9 +71,11 @@ operation cleans up whatever it owns, and nothing else.
 
 Three patterns cover most of it:
 
-- **Caller-side state is reclaimed.** Cancelling a call unregisters its reply
-  alias and monitor. The target server keeps running; it was never the caller's
-  to stop.
+- **External service-call waits own reply tracking.** Cancelling a host-side
+  `Node::call` unregisters its reply alias and monitor without stopping the
+  target server. Dispatched process-owned apply, generated process imports and
+  the current apply-backed `AsyncCtx::call` instead terminate their original
+  caller when dropped. `Node::with_process` also owns its caller's lifetime.
 - **Some operations commit on first poll, others on success.** `link`,
   `monitor`, and timer creation publish nothing until the poll that returns
   success, so an abandoned future leaves no link and no live timer. Removals

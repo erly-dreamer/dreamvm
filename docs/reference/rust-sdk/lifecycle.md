@@ -17,7 +17,7 @@ selection and supervision setup, see [Where Rust code runs](process-homes.md).
 | `Node::intern_atom` | VM-scoped dynamic `Atom` | `AtomInternError`, distinguishing a stopped VM from a typed atom-policy rejection |
 | `Node::make_ref` | Provenance-bearing `Ref` owned by that VM | `ReferenceMintError::VmStopped` after ingress or identity teardown |
 | `Node::send_owned` or `ProcessHandle::send_owned` | Consumed `OwnedTerm` queued for delivery | `SendError`; the consumed value is dropped on failure |
-| `TermRef::decode` | Rust value | `ConvError` |
+| `OwnedDecodeSession<T>` | Rust value and retained source | `OwnedDecodeRejection`, including typed `ConvError`, with retained source |
 | Native BIF | BEAM term | BEAM exception |
 | `Node::eval` or `Node::eval_terms` | Decoded Rust value or `OwnedTerm` | `EvalError` |
 | Typed BEAM import | Declared Rust return type | `ImportError` |
@@ -35,28 +35,17 @@ it through `source()`.
 
 ## Decode errors
 
-Explicit Rust decoding returns `ConvError`. It distinguishes wrong term shapes,
-integer range errors, invalid UTF-8, missing keys, unknown variants, non-atom
-struct keys, and improper lists. The error includes the full field or element
-path when decoding a nested value, plus the expected and received shapes where
-applicable:
+A typed shape mismatch returns `ConvError` with a compact expected/observed
+message. It has no public kind or nested field/index path API. Explicit
+`OwnedDecodeSession<T>` failures retain the original source and distinguish
+typed mismatch from projection, capacity and ownership failures through
+`OwnedDecodeRejection`. See [Terms and the Rust codec](terms-and-codec.md#conversion-failures).
 
-```rust
-let user: Result<User, ConvError> = term.decode();
-
-match user {
-    Err(error) if matches!(error.kind(), ConvErrorKind::MissingKey { .. }) => {
-        eprintln!("missing field at {}", error.path().unwrap_or("<root>"));
-    }
-    Err(error) => eprintln!("invalid user: {error}"),
-    Ok(user) => use_user(user),
-}
-```
-
-When a generated BIF wrapper cannot decode an argument, the BEAM caller sees
-`error:badarg`. At Rust-facing call and eval boundaries, a success term that
-does not decode becomes `CallError::Decode`, `EvalError::Decode`, or
-`ImportError::Decode`.
+Rustler-compatible NIF wrappers reject invalid arguments with `error:badarg`.
+At Rust-facing call and eval boundaries, typed success-value mismatches become
+`CallError::Decode`, `EvalError::Decode`, or `ImportError::Decode`. A non-typed
+import result-decode failure currently maps to `EncodingUnavailable`; the
+wrapper does not return its source value.
 
 A typed gen_server has an open BEAM mailbox. If a call does not match its
 declared protocol, the default policy stops with the exact owned reason

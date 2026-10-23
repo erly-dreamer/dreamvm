@@ -57,11 +57,11 @@ function, and decodes its return term as `Quote`. Although the declaration says
 `-> Quote`, each generated Rust function returns
 `Result<Quote, ImportError>`.
 
-Binary data uses `Bytes`. An Erlang-style list of integers in the byte range
-uses `ByteList`. The macro rejects direct `Vec<u8>` arguments and returns
-because the Rust type alone too easily looks like a binary buffer while its
-BEAM shape is a proper list. Other `Vec<T>` imports keep the ordinary generic
-list contract.
+Binary data uses `Bytes`. The macro rejects bare `Vec<u8>` arguments and
+returns to catch binary/list mistakes; the native codec has no `ByteList`
+wrapper. An explicitly modeled byte-list field uses `#[term(byte_list)]`, or
+an owned-value call can carry an existing BEAM list. Other supported `Vec<T>`
+imports keep the ordinary list contract.
 
 Use an Elixir module's full atom name, such as `"Elixir.MyApp.Pricing"`. Erlang
 and Gleam modules use their lowercase module atom, such as `"lists"` or
@@ -213,23 +213,27 @@ is an `AtomError`. Both error types live in `dreamvm_native::process`. Prefer
 `eval` in async code. `eval_blocking` follows the blocking-context contract
 described below.
 
-`eval` accepts a slice whose arguments all have the same Rust type. When the
-argument shapes differ or the reply should remain open-ended, use detached
-terms:
+`eval` accepts a slice whose arguments all have the same Rust type. A
+blocking caller can supply heterogeneous Rust values through selected sources:
 
 ```rust
-let reply = node
-    .eval_terms(
-        "audit",
-        "record",
-        vec![
-            OwnedTerm::encode_owned("orders".to_owned()),
-            OwnedTerm::encode(&vec![1001_u64, 1002]),
-        ],
-        std::time::Duration::from_secs(2),
-    )
-    .await?;
+use dreamvm_native::codec::EncodeSource;
+
+let reply = node.eval_selected_sources_blocking(
+    "audit",
+    "record",
+    vec![
+        EncodeSource::from_owned("orders".to_owned()),
+        EncodeSource::from_owned(vec![1001_u64, 1002]),
+    ],
+    std::time::Duration::from_secs(2),
+)?;
 ```
+
+The result remains an `OwnedTerm`; decode it with `OwnedDecodeSession` when its
+shape is known. This is a blocking interface and follows the blocking-context
+contract below. Async code can use a typed import for heterogeneous arguments,
+or `eval_terms` when it already owns the argument terms.
 
 `eval_terms` consumes its `OwnedTerm` arguments and returns the result as an
 `OwnedTerm`. It has the same timeout, exception, and cancellation behavior as
@@ -359,7 +363,8 @@ The variants are:
   stacktrace;
 - `Timeout`: the host's timeout elapsed;
 - `Unavailable`: the selected process context has no BEAM engine;
-- `EncodingUnavailable`: arguments could not be sealed for the destination;
+- `EncodingUnavailable`: argument sealing or a non-typed result decode
+  operation failed;
 - `Decode`: the success term did not decode as the declared Rust type;
 - `Dispatch`: the call could not be submitted to the VM;
 - `VmStopped`: the VM stopped before replying; and

@@ -6,8 +6,6 @@ sole process heap, Fragment manifests and exact BEAM semantics. The
 and measured acceptance; this page retains its term-level optimization
 candidates. These remain independently owned performance work, not prerequisites
 for further interoperability implementation.
-The [backlog](../process/backlog.md) separately owns the resource diagnostic
-crash.
 
 The costs below are verified source mechanisms, not measured product gains.
 Code paths are relative to `crates/dreamvm-term/` unless another crate is named.
@@ -52,7 +50,7 @@ rustdoc, guides or references if an accepted change alters a user contract.
 | Priority | Current evidence and consumer | Candidate and deciding workload |
 | --- | --- | --- |
 | Medium | HAMT socket field projection restarts the Store checkpoint or overlay `nth` search for each key ordinal. An absent optional control-map field scans quadratic prefixes. | Carry one existing snapshot cursor through Store and one overlay iteration, preserving first-match order. Compare incrementally updated TTL control maps of 3/32/33/256/1,027 entries in sendmsg/sendmmsg; distinguish reconstructed Flat controls and valid address-map constraints. |
-| Medium | Persistent-term info starts serialization cursors; `PersistentTermWordMeter` ignores BinaryChunk events after each full payload extraction. | Add a narrow default-true content requirement, opting only the meter out after unchanged joined-view/extent checks. Retain BinaryChunks progression, width, capacity and charge. Coordinate Resource observation with the critical backlog bug; diagnostic constructor substitution alone changes work and MagicRef publication. Compare large binaries, mixed graphs, tiny budgets and default serialization. |
+| Medium | Persistent-term info starts serialization cursors; `PersistentTermWordMeter` ignores BinaryChunk events after each full payload extraction. | Add a narrow default-true content requirement, opting only the meter out after unchanged joined-view/extent checks. Retain BinaryChunks progression, width, capacity and charge. Preserve the current Resource observation, raw-file handle lifetime and absence of MagicRef publication. Compare large binaries, mixed graphs, tiny budgets and default serialization. |
 | Medium | `SemanticHashScratch::reserve_digests` uses exact growth for every scalar child. A wide tuple key reallocates digest storage once per field during persistent-term lookup. | Change only this scratch reservation to amortized growth; retain budget preflight and actual-capacity accounting. Compare tuple arities 1/32/1,024, nested keys, strict scratch limits and typed refusal. Keep exact final boxes and no-growth reservations elsewhere. |
 | Medium | `TermBuildRootMap::from_complete_inventory_ordinals` scans every accepted prefix for duplicate ordinals, including increasing dictionary GetKeys roots. | Track accepted maximum; skip only ordinals above it and keep first-duplicate search otherwise. Preserve range-before-duplicate errors and arbitrary order. Compare increasing/descending/random maps, `[2,1,2]`, out-of-range values, empty maps and dictionary sizes through 1,024. |
 | Medium | Shortest-float midpoint checking constructs BigInts for ordinary nonties with odd final digits. | Reject when the existing mantissa's two-adic valuation cannot equal the decimal exponent; retain exact BigInt equality fallback. Differentially cover finite extremes/subnormals, real midpoint ties, signs/negative zero, all formatting options and option errors; compare representative BIF conversions and scratch. |

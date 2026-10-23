@@ -648,7 +648,7 @@ raw C modules, the unchecked resource-binary helper, and unrelated
 asks Cargo to resolve the declined `allocator` feature and requires that
 resolution to fail.
 The detailed boundary and certification matrix lives in
-[`18-rustler-shim-roadmap.md`](../plans/rustler-shim-ledger.md).
+[Rustler compatibility ledger](../plans/rustler-shim-ledger.md).
 
 The selected native callback identity query can represent a process-independent
 environment without inventing a PID. `Env::pid` retains Rustler's documented

@@ -6,6 +6,13 @@ Status: design for [ADR 0061](../decisions/0061-commit-bounded-effects-in-place.
 and the [S2 design](s2-slot-scoped-storage-access.md)
 ([ADR 0060](../decisions/0060-slot-scoped-storage-access.md)).
 
+Eligible peer/self sends, alias replies and local monitor/demonitor effects
+already have production dispatcher consumers. The remaining work is the full
+transaction, payload and workspace envelope described by the
+[performance plan](../plans/otp-performance-gap-closure.md). Historical source
+locations and measurements below describe the pre-cut baseline; current law
+tests in `dreamvm-sched/tests/inline_effect_laws.rs` retain the accepted bounds.
+
 ## Outcome
 
 A same-owner send, a self-send, a same-owner alias send, and the monitor and
@@ -47,7 +54,7 @@ Hard targets (counter laws, exact):
 | `size_of::<InterpError>()` | n/a | 728 | at most 64 |
 | `size_of::<Task<LatencyPolicy>>()` | n/a | 38,560 | at most 10,240 |
 
-## 1. What an effect costs today
+## 1. Historical baseline (October 18)
 
 ### 1.1 The fitting envelope and its exits
 

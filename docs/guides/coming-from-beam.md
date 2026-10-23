@@ -33,10 +33,12 @@ needs pids, mailboxes, links, monitors, or supervision can use
 
 `#[bif]` and the supported Rustler shim make linked lexical Rust functions
 callable from BEAM with selected codecs and exact resource ownership.
-General process-aware callback reentry remains unfinished. The
-[native function guide](native-functions.md) describes the available boundary
-and current test evidence. The [ported-NIF directory](../../examples/ported-nif/)
-is an OTP oracle for a future selected port.
+A process-aware callback can select an owned same-pid MFA or BEAM fun call,
+then complete through a one-shot Rust continuation. The
+[native function guide](native-functions.md#call-beam-from-a-process-aware-function)
+explains the ownership and suspension rules. The
+[ported-NIF example](../../examples/ported-nif/) builds a linked DREAM
+application and compares its probes with the same source on stock OTP.
 
 ## Test compatibility
 
@@ -45,6 +47,3 @@ Keep a real `.beam` fixture and the same inputs for DREAM and the
 and external effects. [Test from BEAM](testing-from-beam.md) and
 [Acceptance testing](acceptance-testing.md) show the two levels of this
 workflow.
-
-The former Erlang interop and supervised counter examples used the retired
-owning-term native callback path. Their source remains in Git history.

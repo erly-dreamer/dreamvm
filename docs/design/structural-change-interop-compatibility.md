@@ -314,7 +314,8 @@ Each stage's acceptance adds these to its own laws:
   same scheduler and across schedulers;
 - `Node::with_process` with cancellation and VM stop;
 - `beam_veneer` absence and presence, and `virtual_clock` tests;
-- the Rustler stock-NIF differential and the shim ledger fixtures;
+- the Rustler stock-NIF differential, linked-callback lifecycle consumer and
+  external-facade UI tests;
 - a remote-node send, monitor, exit and spawn to a busy process;
 - the SDK consumer modes (default, native-only, feature-unified) and the
   feature-skew stage.

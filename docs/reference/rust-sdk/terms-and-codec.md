@@ -44,8 +44,7 @@ struct User {
 `#[term(rename = "...")]` changes the atom key. `#[term(default)]` uses
 `Default::default()` when the key is absent. An absent `Option<T>` field decodes
 as `None`; encoding `None` omits the key. Extra atom-keyed fields are ignored.
-A non-atom key is rejected with `ConvErrorKind::NonAtomKey` because derived
-field names are atoms. A derive also rejects two fields that resolve to the
+A non-atom key is rejected because derived field names are atoms. A derive also rejects two fields that resolve to the
 same map key, so a rename cannot silently overwrite another field.
 
 Use a tagged tuple when the protocol has a fixed, record-like layout:
@@ -104,19 +103,21 @@ remain supported.
 
 | Rust value | BEAM term |
 | --- | --- |
-| Integer types and `BigInt` | integer |
+| Machine integer types through 64 bits, including `isize`/`usize` | integer |
 | `bool` | atom `true` or `false` |
 | `f32`, `f64` | float |
 | `Atom`, `Pid`, `Ref`, `Port` | matching BEAM identity |
 | `String` | UTF-8 binary |
 | `Bytes` | binary |
-| `ByteList` | proper list of byte integers |
 | `Vec<T>` | proper list |
 | `()` | empty tuple `{}` |
-| `(A, ...)` | tuple, for arities 1 through 8 |
+| `(A, ...)` | tuple; built-in Encode supports arities 1 through 6, Decode 1 through 7 |
 | `Option<T>` | `T` or the atom `nil` |
-| `HashMap<K, V>`, `BTreeMap<K, V>` | map |
+| `HashMap<K, V, S>` | map |
 | `Resource<T>` | local opaque resource term |
+
+`i128`, `u128` and `BigInt` support encoding; the built-in integer decoders
+target the machine types listed above. `BTreeMap` has no built-in codec.
 
 BEAM floats are 64-bit. Decoding into `f32` uses Rust's ordinary lossy
 narrowing conversion, including infinity for values outside the `f32` range.
@@ -131,10 +132,8 @@ Rust's unit value `()` uses the empty tuple `{}`, matching Rustler. It is not
 the atom `nil` and does not stand for an application-level `:ok`; use a fixed
 atom or protocol enum when that is the intended reply.
 
-`Vec<T>` accepts only proper lists. Decoding `[a | b]` returns
-`ConvErrorKind::ImproperList` instead of silently dropping the tail. Its error
-path names the list position where the improper tail begins. Collection
-map keys are ordinary codec values and may have any BEAM shape; the atom-key
+`Vec<T>` accepts only proper lists and rejects an improper tail. Collection
+map keys are ordinary codec values supported by their Rust codec; the atom-key
 rule applies only to derived structs and named enum payloads.
 
 ## Binary data and copies
@@ -145,20 +144,8 @@ rule applies only to derived structs and named enum payloads.
 let payload = Bytes::from(vec![0x44, 0x52, 0x45, 0x41, 0x4d]);
 ```
 
-When a typed BIF, import, or application-environment signature intentionally
-uses an integer byte list, say so with `ByteList`:
-
-```rust
-fn checksum(values: ByteList) -> u64 {
-    values.iter().map(|byte| u64::from(*byte)).sum()
-}
-```
-
-Those macro-owned signatures reject a direct `Vec<u8>` so a binary/list typo
-is caught where the protocol is declared. `ByteList` keeps the proper-list
-wire shape and offers the same slice and owned-`Vec` access as `Bytes`.
-
-A derived protocol makes an intentional byte list explicit:
+An intentional byte list uses `Vec<u8>`. Derived protocol fields acknowledge
+that shape with `#[term(byte_list)]`:
 
 ```rust
 #[derive(Encode, Decode)]
@@ -169,18 +156,19 @@ struct Payload {
 }
 ```
 
-`ByteList` is also available inside a derived protocol. When an existing
-protocol type needs to keep `Vec<u8>`, use the field acknowledgement shown
-above. Without `#[term(byte_list)]`, deriving `Encode` or `Decode` for a field
+Use the field acknowledgement shown above for `Vec<u8>`. Without `#[term(byte_list)]`, deriving `Encode` or `Decode` for a field
 that contains `Vec<u8>` reports the binary/list distinction at compile time.
 The marker only acknowledges the list shape; it does not provide another
 binary codec. Nested forms such as `Option<Vec<u8>>` require the same
 acknowledgement.
 
-Read the buffer through `as_slice()`, `AsRef<[u8]>`, or dereferencing. Use
-`into_vec()` when the next operation should take ownership of the bytes.
-`Bytes` and `ByteList` also implement `Borrow<[u8]>`, so a map or set keyed by
-either wrapper can be queried with an existing byte slice:
+Typed import signatures reject bare `Vec<u8>` to catch binary/list mistakes.
+Use an acknowledged protocol field or the explicit owned-value call interface
+when a BEAM function requires an integer byte list.
+
+Read `Bytes` through `as_slice()` or dereferencing. Use `into_vec()` to take
+ownership. `Bytes` implements `Borrow<[u8]>`, so a map or set keyed by it can
+be queried with an existing byte slice:
 
 ```rust
 use std::collections::HashMap;
@@ -210,8 +198,8 @@ Same-VM binary and resource backing can remain shared.
 Typed replies and messages normally use `Decode` to produce application
 values. An owned BEAM result can instead be obtained with
 `Node::eval_terms_blocking`, or its asynchronous `Node::eval_terms`
-counterpart. These APIs retain the result's exact VM provenance. A bare
-`OwnedTerm` is not a general-purpose Rust decoder or a process heap view.
+counterpart. These APIs retain the result's exact VM provenance. `OwnedTerm` implements `Encode`, not `Decode`; it cannot yet be a decoded
+opaque field inside a derived protocol. It is not a process heap view.
 
 Consume a retained value through `ProcessHandle::send_owned` or
 `Node::send_owned`. Cancellation before ingress or a rejected send retires the
@@ -235,37 +223,9 @@ worker.send(tag).await?;
 The `Node` supplies VM ownership explicitly. There is no ambient term
 construction environment.
 
-## Accept iodata
-
-`IoData` is a decode-only convenience for Erlang and Elixir iodata. It accepts
-a binary, a byte list, nested iolists, and a binary improper tail, then flattens
-the result into owned bytes:
-
-```rust
-use dreamvm_native::codec::IoData;
-
-fn consume(body: IoData) -> Vec<u8> {
-    body.into_vec()
-}
-```
-
-Use `as_slice()`, `AsRef<[u8]>`, or dereferencing when the consumer only needs
-to borrow the flattened bytes. `IoData` also supports the borrowed-slice map
-and set lookup shown above. When a function accepts iodata and returns one
-binary, `into_bytes()` moves the flattened allocation into the binary wrapper:
-
-```rust
-use dreamvm_native::codec::{Bytes, IoData};
-
-fn normalize(body: IoData) -> Bytes {
-    body.into_bytes()
-}
-```
-
-Bytes must be in `0..=255`. A non-binary improper tail or any other invalid
-element returns a `WrongType` conversion error describing the expected iodata
-shape and the value it received. Use `Bytes` when the protocol requires one
-binary instead of general iodata.
+The native codec currently has no `IoData` or `ByteList` wrapper. Normalize
+mixed iodata in BEAM before requesting a `Bytes` result, or use an explicitly
+modeled protocol. This does not limit ordinary BEAM iodata operations.
 
 ## Share Rust state with a resource
 
@@ -286,9 +246,8 @@ fn increment(counter: &Resource<SharedCounter>) -> Result<u64, ResourceError> {
         .with_value(|state| state.0.fetch_add(1, Ordering::Relaxed) + 1)
 }
 
-fn make_counter_term() -> OwnedTerm {
-    let counter = Resource::new(SharedCounter(AtomicU64::new(0)));
-    OwnedTerm::encode(&counter)
+fn make_counter() -> Resource<SharedCounter> {
+    Resource::new(SharedCounter(AtomicU64::new(0)))
 }
 ```
 
@@ -342,61 +301,44 @@ Resources are local handles, not serialized values. ETF encoding and Erlang
 distribution reject resource terms. Send portable data or a pid/reference
 protocol when another node needs to interact with the resource.
 
-A synchronous `#[bif]` can name `Resource<T>` directly in its arguments and
-return type. The macro decodes and encodes the opaque handle without exposing
-its raw term representation. The selected resource echo fixture passes one
-resource through BEAM calls and checks that decoding recovers the same Rust
-allocation.
+Selected owned-result decoding supports `Resource<T>` as the complete
+result. Nested resources in derived structs, lists or maps are not supported
+by the source-free decoder. Keep an opaque result owned or use an explicit
+resource result instead. Lexical native BIFs project arguments through
+`BifArgs` and `NativeCall`; they do not generate typed Rust argument conversion.
+See [Native functions](native-functions.md).
 
 ## Conversion failures
 
-Rust-facing decode operations return `ConvError`. Its display text is meant to
-be useful on its own:
+Typed decode failures contain `ConvError`, whose display reports a compact
+expected/observed mismatch, for example:
 
 ```text
-at profile.age: expected integer, got binary (3 bytes)
+expected map, observed binary
 ```
 
-Derived structs, enums, lists, tuples, and maps retain field or element context
-as decoding descends. `error.path()` returns display text such as
-`profile.rows[2][value]`. Code can match `error.path_segments()` as a slice of
-`ConvErrorPathSegment::Field`, `Index`, `MapKey`, and `MapValue` values without
-parsing that string. Use `error.kind()` to distinguish the reason:
+The current type has no public error-kind or nested path API. The expected and
+observed strings are private; do not parse display text as a stable protocol.
+Use the owning operation's error enum to distinguish conversion from dispatch,
+VM shutdown or a BEAM exception.
 
-- `WrongType` carries the expected and received term shapes.
-- `IntRange` names the Rust integer type that could not hold the value.
-- `Utf8` carries the first invalid byte offset.
-- `MissingKey` names an absent required field.
-- `UnknownVariant` carries the accepted variants and received tag or shape.
-- `NonAtomKey` describes the offending key in a derived map shape.
-- `ImproperList` describes the non-list tail.
+For explicit decoding, `OwnedDecodeSession<T>` retains the exact source across
+pending, capacity and failure outcomes. Its synchronous `drive` helper returns
+`(OwnedTerm, T)` on success or `(OwnedTerm, OwnedDecodeRejection)` on failure,
+so the caller can inspect or decode the same result without replaying BEAM
+code. The helper drives bounded steps synchronously; it does not yield the
+host thread. Generated import wrappers consume their result source and do not
+return it on decode failure.
 
-Match the kind and path in protocol tests when the distinction matters:
-
-```rust
-use dreamvm_native::codec::{ConvError, ConvErrorKind, ConvErrorPathSegment};
-
-fn is_missing_display_name(error: &ConvError) -> bool {
-    matches!(
-        error.kind(),
-        ConvErrorKind::MissingKey { key: "display_name" }
-    ) && matches!(
-        error.path_segments(),
-        [ConvErrorPathSegment::Field("profile"),
-         ConvErrorPathSegment::Field("display_name")]
-    )
-}
-```
-
-At a BIF boundary, all conversion failures become `error:badarg`, matching the
-ordinary BEAM contract for an invalid native argument.
+Rustler-compatible NIF argument decode failures become `error:badarg`.
+DREAM-native lexical functions validate projected arguments and select their
+exception through the call context; see [Native functions](native-functions.md).
 
 ## Atom safety
 
 Decoding does not intern atoms from input. Derived field names and enum tags
 come from the Rust type, and incoming atoms are compared with those fixed
-names. An unknown tag returns `ConvErrorKind::UnknownVariant` rather than
-growing the VM atom table.
+names. An unknown tag fails decoding without growing the VM atom table.
 
 Decoding an arbitrary `Atom` clones the identity already present in the term;
 it does not create an atom from a string or binary.

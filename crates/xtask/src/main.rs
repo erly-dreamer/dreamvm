@@ -7,7 +7,7 @@
 //!   cfg-gated harnesses the default clippy never compiles), test, the private
 //!   object-loader stages, the skewed-feature composition, and the full
 //!   `just gate` integrity set (check-layers, check-bif-duplicates,
-//!   check-shim-callers, check-runtime-shims, check-compat-matrix,
+//!   check-shim-callers, check-compat-matrix,
 //!   check-doc-style, surface-inventory, fixture/oracle checks, external Rust
 //!   consumers, and native SDK lints).
 //! - `check-preflight-prerequisites`: run only the strict, read-only
@@ -175,9 +175,6 @@
 //!   `PROCESS_BIF_REGISTRY` field initialisers, the macro crate, and test
 //!   files. The correct pattern for intra-crate cross-BIF chaining is to call
 //!   `bif_X_inner` instead. Wired into `just gate`.
-//! - `check-runtime-shims`: enforce ADR 0048's strict temporary runtime-shim
-//!   ledger schema, source-marker grammar, globally unique IDs, exact tracked
-//!   source paths, and marker-row bijection. Wired into `just gate`.
 //! - `check-facade-aliases`: assert `dreamvm-rustler-shim`'s hidden
 //!   `__private` module exports every name the macro expansions reach through
 //!   it -- the `::dreamvm_*::` paths `dreamvm-bif-macro` rewrites onto it plus
@@ -260,7 +257,6 @@ mod check_facade_aliases;
 mod check_feature_skew;
 mod check_layers;
 mod check_process_exit_callers;
-mod check_runtime_shims;
 mod check_rustler_oracle;
 mod check_sdk_consumer;
 mod check_shim_callers;
@@ -386,7 +382,6 @@ pub(crate) fn main() {
         Some("check-doc-links") => exit_on_err(check_doc_links::cmd_check_doc_links()),
         Some("check-doc-style") => exit_on_err(check_doc_style::cmd_check_doc_style()),
         Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
-        Some("check-runtime-shims") => exit_on_err(check_runtime_shims::cmd_check_runtime_shims()),
         Some("check-process-exit-callers") => {
             exit_on_err(check_process_exit_callers::cmd_check_process_exit_callers())
         }
@@ -599,7 +594,6 @@ pub(crate) fn usage() {
         "  check-shim-callers    detect direct bif_*_shim calls outside registry declarations; \
          fast-fail gate (use bif_X_inner for cross-BIF chaining)"
     );
-    eprintln!("  check-runtime-shims   validate ADR 0048 runtime shim markers and ledger rows");
     eprintln!(
         "  check-facade-aliases  assert the Rustler shim's `__private` exports every name \
          the `#[bif]`, `#[nif]`, `init!`, and `#[resource_impl]` expansions emit through it"
@@ -634,7 +628,9 @@ pub(crate) fn usage() {
          docs/reference/conformance/; with a corpus name, only that one"
     );
     eprintln!("  corpus-coverage [--check]  every corpus suite has a committed baseline");
-    eprintln!("  check-corpus-classification  no recorded corpus divergence is still UNCLASSIFIED");
+    eprintln!(
+        "  check-corpus-classification  validate divergence and incomplete-run classifications"
+    );
     eprintln!(
         "  corpus-regen-all [--jobs N] [--only PAT] [--rerecord]  baseline every suite that has \
          none, in parallel; --rerecord also re-records the ones that do"
@@ -1013,11 +1009,6 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-shim-callers",
             &["xtask", "check-shim-callers"],
-            None,
-        ),
-        (
-            "xtask check-runtime-shims",
-            &["xtask", "check-runtime-shims"],
             None,
         ),
         (

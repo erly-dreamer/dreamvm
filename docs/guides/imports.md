@@ -147,8 +147,9 @@ which of them deserves a retry.
 
 ## When not to use a typed import
 
-Use `Node::eval` when the target module or function is decided at runtime, or
-for one-off evaluation where a generated wrapper would only add indirection.
+Use a process context's `apply` or `apply_fun` for dynamic targets that should
+share the caller. Use `Node::eval` for isolated one-off evaluation where a
+generated wrapper would only add indirection.
 Typed imports earn their keep on stable functions you call from more than one
 place.
 

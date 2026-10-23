@@ -401,9 +401,10 @@ isolation and failure behavior:
 - **Dropping the future cancels the work.** An async call you stop awaiting
   takes its helper process with it.
 - **State does not persist between calls.** The helper has its own mailbox and
-  dies at the end. If you need something that remembers (a registered name, a
-  gen_server, a supervised worker), you want a *process*, not a call. That is
-  the [other direction's](calling-rust-from-beam.md) territory.
+  dies at the end. Use `Node::with_process` or process-owned calls when several
+  operations should share a caller. Use a
+  [service or supervised worker](supervision.md) when state should outlive
+  that request.
 
 ## Handle the ways a call fails
 
@@ -435,8 +436,10 @@ so you can decode a structured error term instead of parsing a message.
 
 ## Where to go next
 
-- The [calling-beam example](../../examples/calling-beam/) runs everything on
-  this page in one executable.
+- The [calling-beam example](../../examples/calling-beam/) shows isolated
+  imports, eval, and a process-owned service request.
+- [Embedded rules](../../examples/embedded-rules/) shows generated process
+  imports, service initialization, and serialized service BEAM actions.
 - [Calling BEAM functions from Rust](../reference/rust-sdk/imports.md) is the
   complete reference: process imports, every eval variant, and the exact
   cancellation contract for each.

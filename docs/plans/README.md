@@ -1,87 +1,59 @@
 # Remaining work
 
-Native Rust interop and performance have equal priority. The
-[runtime delivery plan](runtime-architecture-ceiling-removal.md) owns the interop
-sequence; the [performance recovery plan](otp-performance-gap-closure.md) owns the
-measured gap, the structural program (S1 to S5, tunables, boot) and performance
-acceptance. [Performance status](../perf/status.md) owns numerical standing and
-evidence limits.
+Native Rust interop and performance are equal shipping requirements. The
+[runtime delivery plan](runtime-architecture-ceiling-removal.md) tracks broader
+native execution and integrated qualification. The
+[performance recovery plan](otp-performance-gap-closure.md) tracks remaining
+structural costs and original-workload recovery; that implementation arc is
+paused. [Performance status](../perf/status.md) owns numerical standing and
+its evidence limits.
 
-## Active plans
+## Implementation and qualification plans
 
-| Plan | Work left |
+| Plan | Current boundary and work left |
 | --- | --- |
-| [Term preparation and ownership](term-preparation-and-ownership.md) | Evaluate remaining preparation, copying and scratch optimizations through measured workloads |
-| [Runtime delivery](runtime-architecture-ceiling-removal.md) | Deliver the Rust interop path and qualify the integrated product |
-| [Performance recovery](otp-performance-gap-closure.md) | Delete the attributed structural costs (S1 to S5), land the tunables and boot work, and recover every original row with exact OTP semantics |
-| [Conformance coverage](conformance-corpus-breadth.md) | Refresh and classify evidence, resolve incomplete runs, add missing upstream paths and cross-engine coverage |
+| [Runtime delivery](runtime-architecture-ceiling-removal.md) | Supported same-pid homes and callbacks are implemented; broader native execution, mixed-language costs, resource/scaling evidence and release acceptance remain |
+| [Performance recovery](otp-performance-gap-closure.md) | Paused; remaining effects, native calls/frames/helpers, data operations, literals, preserving Minor and startup costs need implementation and historical recovery evidence |
+| [Term preparation](term-preparation-and-ownership.md) | Leaf candidates for measured preparation, copying and scratch improvements; independent of further interop implementation |
+| [Conformance coverage](conformance-corpus-breadth.md) | Harness and recording mechanisms exist; refresh current-runtime evidence, resolve partial runs, review classifications and expand useful upstream coverage |
 
-Plans describe unfinished outcomes, dependencies, and acceptance. They do not
-retain completed implementation checklists or dated counts.
+Plans track unfinished outcomes and acceptance, not completed implementation
+sequences. Current behavior belongs in scopes, design contracts and public
+guidance; dated measurements and Git history retain evidence and chronology.
+Delete a plan after its remaining outcomes are accepted and references are
+repaired. Passing an endpoint test does not close shared shipping evidence.
 
-Complete the specialized interop plans one at a time. After a plan's functional
-outcomes and owning validation pass, update the durable design, scope and public
-contracts, then delete the completed plan and repair its references before
-starting the next. Shared dependencies remain in their owning plans; deleting
-a completed implementation plan does not declare shared shipping evidence done.
-Work on conformance coverage after the functional interop outcomes land.
+## Proposed and conditional work
 
-The performance recovery plan runs alongside the interop plans. Its
-[interop compatibility analysis](../design/structural-change-interop-compatibility.md)
-names what each structural change must preserve, so neither track waits for the
-other. The remaining term optimization candidates are leaf work for whichever
-track owns their files.
+[First-class Rust/BEAM interop](first-class-rust-beam-interop.md) is a proposed
+design for typed value/call composition, serialized async service callbacks,
+native authoring and captured Rust funs. Its API sketches are not current SDK
+capabilities or an additional mandatory shipping sequence.
 
-The first mixed-language consumer can use the interpreter and existing ingress,
-bounded detachment, roots, and dispatch. Full generated execution, resident
-movement, and new term layouts need not precede it. A justified physical change
-may proceed alongside it when measurements identify the cost.
+[Conditional runtime extensions](runtime-architecture-continuation.md) keeps
+unselected term layouts, heap/mailbox policies, native-engine and deployment
+candidates. Promote one for a concrete consumer or attributed cost. Literal
+areas, preserving Minor and the remaining S4 native product are already
+selected by the performance plan and are not conditional alternatives.
 
-## Conditional work and the wider queue
+The [backlog](../process/backlog.md) owns smaller cross-cutting work, later
+product work and triggered follow-ups. Crate scopes own local deferred work.
+The [roadmap](../design/roadmap.md) retains milestone and deployment goals.
+Do not duplicate those queues in a new plan or resurrect rejected experiments
+without new evidence.
 
-[First-class Rust/BEAM interop](first-class-rust-beam-interop.md) examines typed
-value and call composition, service callbacks, native authoring, embedding,
-and captured funs. It compares refinements on current owners with larger
-callable designs and records the functional contracts that later optimization
-must preserve. Its proposed APIs do not replace the active shipping sequence.
+## Current references
 
-[Conditional runtime extensions](runtime-architecture-continuation.md) retains
-unselected heap, term-family, mailbox, native-engine, and deployment candidates.
-The preserving minor collection, the literal range, native link cells and the
-helper table are no longer conditional: the performance plan selects them.
-Promote one when a concrete consumer or attributed cost makes it useful. It is
-not a requirement to implement every listed candidate.
+The [Rustler compatibility ledger](rustler-shim-ledger.md) describes the
+supported source profile, deliberate declines and proof boundaries. CLI
+compatibility inspection names its stable path. It remains a reference,
+not an implementation queue. The completed runtime-adapter inventory and its
+checker are removed; [ADR 0048](../decisions/0048-direct-runtime-authority-cutovers.md)
+retains the single-authority cutover rule.
 
-The [backlog](../process/backlog.md) keeps smaller cross-cutting work and
-conditional follow-ups. Crate scopes own local deferred work. Wider goals
-remain there and in their designs: assembly/toolchains,
-[Rust LiveView](../design/rust-liveview.md),
-[compiler harvesting](../design/jit/compiler-observatory.md), virtual time,
-overlays, invariant monitors, and the
-[test veneer](../design/testing/testing-experience.md). The
-[roadmap](../design/roadmap.md) retains deployment and later product goals.
-
-Use small prototypes for expensive choices, focused checks while iterating,
-and integrated validation at actual cutovers. Keep justified gains without a
-fixed percentage threshold. Every abstraction, test, and procedural step needs
-a purpose that pays for its cost.
-
-## Current contracts and references
-
-Completed capability guidance lives with the implementation contracts:
-
-- [AOT compilation](../design/native/aot-compilation.md): private compilation
-  and inspection; public activation remains conditional.
-- [Boot archives and startup](../design/boot-startup.md): measured archive
-  choice; dormant carriage cleanup remains in the backlog.
-- [BIF authoring and costs](../design/native/bif-authoring-ergonomics.md):
-  lexical declarations, provenance, and paused cost automation.
-- [Conformance harness](../design/testing/conformance-harness.md): independent
-  engines, acquisition, partial records, and current test tiers.
-
-The [Rustler shim ledger](rustler-shim-ledger.md) is a tool-consumed surface
-reference retained at its stable path. Its earlier source certification is not
-a substitute for exact-generation activation and selected-runtime evidence.
-The [runtime shim ledger](runtime-shim-ledger.toml) is the tool-consumed register
-for temporary runtime adapters. It also keeps its stable path; neither ledger
-is a separate implementation plan.
+Use the [process contract](../design/process/rust-beam-process-convergence.md),
+[native execution contract](../design/native/native-execution-contract.md),
+[boot design](../design/boot-startup.md) and
+[conformance harness](../design/testing/conformance-harness.md) for implemented
+boundaries. Follow the [working loop](../process/loop.md) for focused checks,
+measured choices and validation at integrated cutovers.

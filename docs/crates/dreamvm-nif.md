@@ -30,9 +30,9 @@ to read a process heap outside its destination scope.
   across their Rust target range. The numeric conversion inspects at most one
   64-bit magnitude limb and retains normal target-range rejection; document
   construction remains independently budgeted.
-- `ConvError` reports a typed shape mismatch. `Bytes` is a BEAM binary,
-  `ByteList` is a proper list of byte integers, and `Vec<T>` is a proper list.
-  `IoData` flattens supported iodata into an owned buffer.
+- `ConvError` reports a typed expected/observed shape mismatch without a
+  public kind or nested path API. `Bytes` is a BEAM binary and `Vec<T>` is a
+  proper list. Native `ByteList` and `IoData` wrappers are not implemented.
 - Generic `HashMap<K, V, S>` values use the canonical map builder. Decoding
   retains partial keys, values, and output across bounded child steps and
   fallible storage admission. Constant-size document sibling links prevent
@@ -97,9 +97,8 @@ source projection; it is not another value owner.
 | `#[term(tuple)]` struct | tuple |
 | Enum unit variant | atom |
 | Enum data variant | tagged tuple |
-| `Vec<T>` / `[T]` | proper list |
+| `Vec<T>` | proper list |
 | `HashMap<K, V, S>` | map with encoded keys and values |
-| `ByteList` | proper list of byte integers |
 | `Bytes` / `String` / `str` | binary |
 | `()` | empty tuple |
 | `Option<T>` | value or the atom `nil` |

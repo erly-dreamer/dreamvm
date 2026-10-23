@@ -1,6 +1,6 @@
 # Remaining conformance coverage
 
-Status: active.
+Status: current-runtime qualification and coverage expansion.
 
 This plan expands useful upstream coverage and turns it into accurate support
 claims. The [conformance harness](../design/testing/conformance-harness.md)
@@ -11,7 +11,7 @@ classification.
 The existing runners, pinned acquisition, PropEr provisioning, per-case
 recording, partial-run records, generated status, and parallel harvesting are
 implemented. Recorded files exist across the current OTP, Elixir, and Phoenix
-candidate sets. They still contain unknowns, incomplete runs, and divergences;
+candidate sets. They still contain unknowns, classified incomplete runs and divergences;
 an inventory entry is not proof of conformance on the current C1/C3 runtime.
 
 ## First refresh and classify the existing evidence
@@ -24,10 +24,9 @@ does not qualify a new runtime authority or fix an unclassified result.
 
 The immediate work is:
 
-- Qualify the current runtime against the Elixir records and classify new
-  differences. The formerly blocked warning, errors, parallel-compiler, and
-  implementation records now exist as completed, classified runs; recording
-  those after the external-fun/autoload fix is not still an implementation task.
+- Qualify the current runtime against the existing records and review changed
+  differences. The warning, errors, parallel-compiler and implementation
+  records already exist; refresh them rather than treating them as missing.
 - Re-record `socket_ttest_SUITE` and `socket_traffic_SUITE` on an idle host
   with stable reference results, as described in the
   [throughput-recording task](../process/backlog.md#re-record-the-two-corpus-throughput-benchmarks-on-an-idle-host).
@@ -35,9 +34,10 @@ The immediate work is:
   [reported regressions](../process/backlog.md#three-corpus-suites-stopped-finishing)
   in `efile_SUITE`, `socket_SUITE`, and `shell_SUITE`. Preserve the abort
   reason and distinguish throughput, harness setup, and runtime liveness.
-- Classify outstanding case and suite results against the register taxonomy.
-  A partial record already has a home; fix or classify its cause rather than
-  implement another pending-state registry.
+- Review outstanding case and suite results against the register taxonomy.
+  Classification is enforced in gate and preflight, including justified
+  suite-wide decisions. A classified ADDRESS record remains unresolved;
+  reduce its cause and re-record after repair. Do not add another registry.
 - Reconcile old notes with the actual recorded verdicts. Changed failures and
   newly passing cases are evidence to review, not a reason to copy yesterday's
   cause into today's classification.
@@ -56,12 +56,10 @@ or reference setup changes. Do not rebuild the executable beneath a run.
   unrun. Distinguish unavailable C artifacts from erroneous helper setup and
   DREAM failures. Neither an oracle setup failure nor a symmetric skip proves
   VM agreement.
-- Add `lib/compiler/test` to the pinned corpus paths and run its feasible
-  suites. This exercises DREAM executing OTP's own compiler. `lib/compiler/test`
-  is now in `otp-matrix.toml` with include path discovery for generated compiler
-  headers (`beam_opcodes.hrl`). Attribute build, helper, environment, and
-  runtime failures independently; a timeout alone does not prove which layer
-  is wrong.
+- Run and qualify feasible `lib/compiler/test` suites. The path is already in
+  `otp-matrix.toml`, with generated-header discovery for `beam_opcodes.hrl`.
+  Attribute build, helper, environment and runtime failures independently;
+  a timeout alone does not prove which layer is wrong.
 - Keep pure Erlang cases from mixed suites visible even where a C-NIF or driver
   case is out of domain. A whole-suite exclusion needs a boundary that applies
   to the whole suite.
@@ -101,14 +99,10 @@ reproducible environment make it useful.
 
 ## Cover both compilation and execution
 
-The default engine-specific Mix build roots already exercise both diagonal
-cells. The crossed cells are executed through `cargo xtask ecosystem cross`
-using separate artifact roots:
-
-| Compiled by | Run by | Status |
-| --- | --- | --- |
-| OTP | DREAM | Exercised via `cargo xtask ecosystem cross` (qualifying DREAM consuming reference artifacts) |
-| DREAM | OTP | Exercised via `cargo xtask ecosystem cross` (qualifying reference consumption of DREAM-built artifacts) |
+The engine-specific Mix build roots and `cargo xtask ecosystem cross` already
+provide diagonal and crossed compilation/execution cells with separate
+artifact roots. Requalify affected packages when their compiler, runtime or
+artifact boundary changes. No new cross-engine runner is needed.
 
 The regex-export interoperability gap shows why both matter. A self-consistent
 DREAM artifact may still fail when another node imports it. Close that gap

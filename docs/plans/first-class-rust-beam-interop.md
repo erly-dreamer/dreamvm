@@ -161,9 +161,8 @@ Use one shared structured BEAM-exception payload where possible, with distinct
 operational errors for eval, apply, import, and service calls. Include target,
 argument/result phase, and a bounded field/index path when relevant. Actual
 [`ConvError`](../../crates/dreamvm-nif/src/types.rs) currently contains only
-private expected/observed strings; richer path/kind claims in public references
-are documentation drift, not existing functionality. Correct the references
-while adding the real contract. Keep class, reason, stacktrace, and retained
+private expected/observed strings. Structured path/kind reporting is proposed
+work, not current functionality. Keep class, reason, stacktrace, and retained
 result accessible; display text should give a useful bounded summary rather
 than force applications to parse it. Never retry user code automatically to
 improve an error report.

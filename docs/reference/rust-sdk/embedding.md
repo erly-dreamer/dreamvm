@@ -80,6 +80,23 @@ hands its worker off, but prefer the async method so the rest of the task can
 continue. A direct call on a current-thread runtime panics. DREAM scheduler
 slots and fibers reject blocking calls and use their scheduler-aware methods.
 
+## Reuse an external async caller
+
+`Node::with_process(async |ctx| { ... })` creates a real caller for an
+external async Rust body. Repeated apply, service-call and mailbox operations
+share its pid, dictionary and resident mailbox. The body can borrow local
+non-Send state on its executor; its exclusive context is not a cloneable
+process handle.
+
+The result is `Result<BodyResult, ProcessScopeError>`. Normal body return closes
+the process before exposing the result. Dropping the future requests that
+caller's termination, and VM close suppresses its pending continuation.
+`Node::eval` remains an isolated operation with a separate caller. See
+[external async process contexts](process-homes.md#borrow-an-external-async-process-context)
+for error and cancellation details and
+[reusable calls](../../guides/calling-beam-from-rust.md#reuse-one-process-from-a-borrowed-async-body)
+for a borrowed-body example.
+
 ## Inspect startup failures
 
 `BootError` has the same exhaustive-match shape in native-only and

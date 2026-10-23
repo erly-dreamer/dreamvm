@@ -97,10 +97,16 @@ ties. The documented `cmp_term` atom-intern-history exception remains:
 DREAM's canonical map comparator follows comparison-operator key order;
 this cut does not claim OTP's exact FlatMap shortcut on those inputs.
 
-Runtime map-query hash, other map-operation and list-operation continuation
-consumers, fences, codecs, scans, collection and literals below remain
-proposed. Their existing consumers are not redirected or deleted by this
-relation cut. This decision remains Proposed until its broader scope is
+ETF encoding also has a production raw-frame consumer joined to the original
+heap/holder movement fence and actual-budget accounting. Its implementation
+lives in `dreamvm-bif-erlang/src/term_to_binary.rs`, interpreter resident
+yielding custody and the GC heap fence. The safe independent-buffer physical
+owner is integrated while retaining replacement collection.
+
+Runtime map-query hash, other map/list continuation consumers, decode,
+remaining short scans, literal areas, complete heap geometry and preserving
+Minor remain proposed. Existing encode and relation consumers do not qualify
+those boundaries. This decision remains Proposed until its broader scope is
 qualified.
 
 ### Relations decide in one pass

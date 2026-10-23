@@ -91,6 +91,21 @@ Outside async context — a dedicated thread, or a plain synchronous `main` — 
 is no executor to yield to. Calling them from inside an async task is the
 mistake to avoid, because it stalls that executor thread.
 
+## Reuse one BEAM caller
+
+Use `Node::with_process` when an external async Rust request should make
+several calls as one BEAM process. Its body runs on your executor and borrows
+an exclusive `AsyncCtx`; local state and call inputs may borrow non-Send
+values. Calls share the same pid, process dictionary and mailbox. Normal body
+completion closes that caller before returning the result; dropping the scope
+future requests its termination and retires pending work. `Node::eval` remains
+an isolated call with a separate caller. See
+[Borrow an external async process context](../reference/rust-sdk/process-homes.md#borrow-an-external-async-process-context)
+for lifecycle details. For the opposite direction, a BEAM-callable Rust
+function can select an owned BEAM child call and finish in a one-shot Rust
+continuation; see
+[Process-aware native functions](native-functions.md#call-beam-from-a-process-aware-function).
+
 ## Shutdown
 
 ```rust

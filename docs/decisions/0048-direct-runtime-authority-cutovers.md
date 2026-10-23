@@ -1,6 +1,6 @@
 # 0048: Cut runtime authorities over directly
 
-Status: Accepted (amended by ADR 0051)
+Status: Accepted (sequencing amended by ADR 0051; shim inventory retired)
 Date: 2026-08-09
 
 Relates to: ADR 0008 (differential testing), ADR 0009 (unsafe performance
@@ -101,37 +101,17 @@ comparison nor rollback requires a selector in the shipped runtime.
 A temporary source adapter is permitted only when it translates one old call
 shape into the already authoritative replacement without owning state,
 choosing a backend, caching identity, publishing lifetime, or allowing reverse
-conversion. It must be mechanically visible with this byte-exact full comment
-line, with no prefix or suffix:
+conversion. Name its remaining caller and exact removal condition in the
+owning plan, and delete it when that caller changes. An adapter that gains
+state blocks the production switch.
 
-```rust
-// TEMP_RUNTIME_SHIM(<domain>/<kebab-id>)
-```
-
-The ID is lower-case ASCII kebab segments and contains at least one `/` so the
-owning runtime domain is explicit. Deletion rationale lives once in
-[`runtime-shim-ledger.toml`](../plans/runtime-shim-ledger.toml), not in a
-second source comment. Each `[[shim]]` row has exactly `id`, `path`, `owner`,
-`plan`, and `delete_when`. `delete_when` names the final caller, feature, type,
-or check whose removal makes the adapter unnecessary. A vague phase,
-milestone, or future intent is not a gate. `owner` is a durable kebab-case
-role, not a person, agent slot, or session label. The ledger carries
-`schema_version = 1`; unknown or missing fields fail validation.
-
-The code markers and ledger rows form a strict path-checked bijection. Every
-marker has exactly one row with the same ID and source path, every row has
-exactly one marker at its declared path, and IDs are globally unique. A marker
-without a row, a row without a marker, a path mismatch, or an adapter that
-gains state blocks the next production switch.
-
-A later dedicated `cargo xtask check-runtime-shims` bootstrap enforces the
-grammar, schema, path match, and bijection through `just integrity`, `just
-gate`, and preflight. Existing production owners awaiting atomic deletion are
-deletion targets, not shims. Permanent OTP, Rustler, wire, and public semantic
-compatibility is also not a runtime shim. The existing compatibility root-scan
-adapter is already a temporary source seam, so this contract commit marks it
-and records its exact deletion row before any caller changes. It is the only
-ledger entry; the checker is not implemented yet.
+The original cutover adapters are removed. Their marker ledger and checker
+are retired with them: marker-to-row consistency did not prove the semantic
+single-authority rule, and an empty inventory has no current consumer.
+Review the complete producer and consumer boundary rather than retaining a
+registration system for hypothetical adapters. Existing production owners
+awaiting atomic deletion are deletion targets. Permanent OTP, Rustler, wire,
+and public semantic compatibility is not a temporary runtime adapter.
 
 ### Verification follows meaningful authority checkpoints
 

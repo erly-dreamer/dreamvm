@@ -2,7 +2,7 @@
 
 The precise behaviour of each part of `dreamvm-native`: errors, edge cases,
 cancellation boundaries, and exact semantics. Each page here pairs with a
-task-shaped [guide](../../guides/README.md) that teaches the same subject —
+task-shaped [guide](../../guides/README.md) that teaches the same subject;
 read the guide first unless you already know what you are looking for. The
 [concepts index](../../concepts/README.md) lists the pairings.
 
@@ -152,8 +152,8 @@ For extensions and tests:
 
 - [Native functions](native-functions.md) explains authoring, codecs, module activation, and
   scheduling for BEAM-callable Rust functions.
-- [Ported NIF](../../../examples/ported-nif) retains a stock OTP Rustler oracle
-  for a future selected runtime port.
+- [Ported NIF](../../../examples/ported-nif) assembles a linked Rustler
+  application and compares its probes with stock OTP using the same source.
 - [Testing from Rust](../../guides/testing-from-rust.md) and
   [testing from BEAM](../../guides/testing-from-beam.md) cover the two
   test-side workflows, including hermetic clusters and virtual time.
@@ -162,7 +162,7 @@ For extensions and tests:
   path for compatibility tests.
 
 The runnable SDK examples above have automated coverage. The ported-NIF
-directory is an OTP oracle, not a DREAM application example.
+example also retains its stock OTP oracle for differential comparison.
 
 ## Continue by task
 

@@ -109,5 +109,8 @@ arrange to resume the same PID after inspection.
 
 ## What to read next
 
-- [Supervised counter](../supervised-counter/) for Elixir supervising Rust
+- [Native supervision](../native-supervision/) for Rust worker restart and
+  registered-name routing
+- [Use Elixir and Rust](../../docs/guides/elixir-with-rust.md) for Elixir
+  supervision of compiled Rust service factories
 - [Embedded rules](../embedded-rules/) for embedding Erlang instead

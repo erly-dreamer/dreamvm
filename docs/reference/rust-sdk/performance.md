@@ -40,8 +40,8 @@ call, call `Handle::block_on`, or run an unbounded loop.
 
 Use owned codec values at the native boundary:
 
-- `Bytes` represents a binary, while `ByteList` explicitly represents byte
-  integers in a list. Generic `Vec<u8>` also uses the list wire shape.
+- `Bytes` represents a binary. `Vec<u8>` has list wire semantics; derived
+  fields require `#[term(byte_list)]` to acknowledge that choice.
 - `String` owns a UTF-8 binary.
 - `OwnedTerm` retains a value whose application shape is not known. It supports
   encoding and direct owned sends, but is not a generic typed decoding target.

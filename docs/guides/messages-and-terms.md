@@ -65,14 +65,14 @@ project.
 | `String` | UTF-8 binary |
 | `Vec<T>` | proper list |
 | `Bytes` | binary |
-| `ByteList` | list of integers |
+| `Vec<u8>` | list of byte integers |
 | `Option<T>` | the value, or the atom `nil` |
 | `bool` | `true` / `false` |
 
 `Bytes` matters more than it looks. `Vec<u8>` is a `Vec<T>` and encodes as a
 list of integers — correct, but far larger and slower than the binary you
-probably meant. Use `Bytes` for raw data and `ByteList` when you genuinely want
-the list form.
+probably meant. Use `Bytes` for binary data and `Vec<u8>` for the list form.
+A derived field can mark an intentional byte list with `#[term(byte_list)]`.
 
 `Option<T>` is asymmetric inside a derived map: `None` omits the key entirely
 rather than writing `nil`. Decoding accepts both.

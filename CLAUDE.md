@@ -214,12 +214,11 @@ No silent OTP-version drift: the supported OTP is named in
   needs a fresh ADR with a real trigger.
 - "Keep the old runtime authority as a selector or shadow during structural
   convergence" -> decline under ADR 0048. Use inactive precursors and source
-  history, cut each complete authority over directly, and ledger only one-way,
-  state-free temporary shims with the exact
-  `// TEMP_RUNTIME_SHIM(<domain>/<kebab-id>)` full comment line and a
-  path-matched row in
-  `docs/plans/runtime-shim-ledger.toml`. Existing owners awaiting deletion and
-  permanent semantic compatibility are not shims.
+  history and cut each complete authority over directly. A temporary adapter
+  may only translate calls into the selected owner without retaining state;
+  its remaining caller and removal condition belong in the owning plan.
+  Delete the adapter with that caller. Permanent semantic compatibility is
+  not a temporary runtime adapter.
 - Novel question that does not map -> research, form a judgment, and
   proceed. Document the reasoning in the relevant design doc or plan.
   Only escalate when the question has material consequences beyond
@@ -362,7 +361,7 @@ integrity           corpus-status, check-corpus-classification,
                     check-ecosystem-anchors,
                     check-layers, check-version-stamps,
                     check-bif-duplicates, check-shim-callers,
-                    check-runtime-shims, check-facade-aliases,
+                    check-facade-aliases,
                     check-process-exit-callers, check-test-deadlines,
                     check-toolchain-resolution, check-build-locks,
                     check-compat-matrix,
