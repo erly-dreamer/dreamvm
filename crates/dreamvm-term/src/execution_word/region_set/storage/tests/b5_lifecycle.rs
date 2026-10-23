@@ -194,8 +194,11 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         )
         .ok()
         .expect("the first Minor reserve receives its direct promotion");
+    let promoted_root = second_minor.roots[0];
     owner = second_minor.owner;
     let after_minor = LiveB5Source::open(&owner).unwrap();
+    let old_backing = after_minor.core.old.words.as_ptr().addr();
+    let old_capacity = after_minor.descriptor.old_capacity;
     assert_eq!(after_minor.core.cold.as_ptr().addr(), cold_backing);
     assert_eq!(after_minor.descriptor.old_len, 2);
     assert_eq!(
@@ -223,6 +226,35 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         origins_pointer
     );
     drop(after_minor);
+
+    let third_minor = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([promoted_root]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("an already-Old direct root remains in the preserved Old buffer");
+    assert_eq!(third_minor.roots[0], promoted_root);
+    owner = third_minor.owner;
+    let after_third_minor = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(
+        after_third_minor.core.old.words.as_ptr().addr(),
+        old_backing
+    );
+    assert_eq!(after_third_minor.descriptor.old_len, 2);
+    assert_eq!(after_third_minor.descriptor.old_capacity, old_capacity);
+    assert_eq!(after_third_minor.core.cold.as_ptr().addr(), cold_backing);
+    assert_eq!(
+        Arc::as_ptr(&after_third_minor.core.cold[0].record.hamt().store),
+        store_pointer
+    );
+    assert_eq!(
+        Arc::as_ptr(&after_third_minor.core.cold[0].record.hamt().origins),
+        origins_pointer
+    );
+    drop(after_third_minor);
     let current_map = owner
         .descriptor_reference(NonZeroU32::new(1).unwrap())
         .unwrap();
