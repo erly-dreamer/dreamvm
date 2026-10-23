@@ -3,6 +3,7 @@
 #![cfg(feature = "beam")]
 
 use std::alloc::System;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
@@ -18,12 +19,71 @@ struct Ping {
     value: u64,
 }
 
-struct Echo;
+#[derive(Default)]
+struct CallbackGate {
+    paused: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl CallbackGate {
+    fn enter(&self) {
+        let mut paused = self.paused.lock().expect("callback gate lock");
+        *paused = true;
+        self.changed.notify_all();
+        let (paused, _) = self
+            .changed
+            .wait_timeout_while(paused, Duration::from_secs(2), |paused| *paused)
+            .expect("callback gate release");
+        assert!(!*paused, "test releases the paused callback");
+    }
+
+    fn pause(&self, process: &ProcessHandle) {
+        process.cast_blocking(true).expect("pause echo callback");
+        let (paused, _) = self
+            .changed
+            .wait_timeout_while(
+                self.paused.lock().expect("callback gate lock"),
+                Duration::from_secs(2),
+                |paused| !*paused,
+            )
+            .expect("callback gate entry");
+        assert!(*paused, "echo callback enters the gate");
+        drop(paused);
+
+        // The callback has completed its previous receive cleanup and cannot
+        // publish another host effect while gated. The scheduler answers this
+        // query after draining those preceding effects on the same home.
+        assert!(
+            process
+                .summary_blocking()
+                .expect("drain echo effects")
+                .is_some()
+        );
+    }
+
+    fn release(&self) {
+        *self.paused.lock().expect("callback gate lock") = false;
+        self.changed.notify_all();
+    }
+}
+
+struct Echo {
+    gate: Arc<CallbackGate>,
+}
 
 impl TypedGenServer for Echo {
     type Calls = calls![Ping];
-    type Cast = NoMessage;
+    type Cast = bool;
     type Info = NoMessage;
+
+    fn handle_cast(
+        &mut self,
+        _pause: bool,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
+        self.gate.enter();
+        TypedAction::Continue
+    }
 }
 
 impl HandleCall<Ping> for Echo {
@@ -36,8 +96,7 @@ impl HandleCall<Ping> for Echo {
     }
 }
 
-fn run_calls(process: &ProcessHandle, count: usize) -> (isize, isize) {
-    let region = Region::new(GLOBAL);
+fn run_calls(process: &ProcessHandle, count: usize) {
     for value in 0..count {
         assert_eq!(
             process
@@ -51,6 +110,15 @@ fn run_calls(process: &ProcessHandle, count: usize) -> (isize, isize) {
             value as u64
         );
     }
+}
+
+fn measure_calls(process: &ProcessHandle, gate: &CallbackGate, count: usize) -> (isize, isize) {
+    // Both snapshots retain the same paused callback and its cast source.
+    // Replies alone do not finish the native body's next receive prompt.
+    let region = Region::new(GLOBAL);
+    gate.release();
+    run_calls(process, count);
+    gate.pause(process);
     let stats = region.change();
     (
         stats.allocations as isize - stats.deallocations as isize,
@@ -61,14 +129,20 @@ fn run_calls(process: &ProcessHandle, count: usize) -> (isize, isize) {
 #[test]
 fn completed_public_calls_do_not_retain_allocations_per_call() {
     let vm = Vm::start_blocking(VmConfig::new().thread_ceiling(1)).expect("start VM");
+    let gate = Arc::new(CallbackGate::default());
+    let service_gate = Arc::clone(&gate);
     let process = vm
         .node()
-        .spawn_service_blocking(ServiceSpec::typed(|| Echo))
+        .spawn_service_blocking(ServiceSpec::typed(move || Echo {
+            gate: Arc::clone(&service_gate),
+        }))
         .expect("spawn echo service");
 
     run_calls(&process, 2_048);
-    let first = run_calls(&process, 8_192);
-    let second = run_calls(&process, 8_192);
+    gate.pause(&process);
+    let first = measure_calls(&process, &gate, 8_192);
+    let second = measure_calls(&process, &gate, 8_192);
+    gate.release();
     eprintln!(
         "first: retained allocations={}, retained bytes={}; second: retained allocations={}, retained bytes={}",
         first.0, first.1, second.0, second.1
