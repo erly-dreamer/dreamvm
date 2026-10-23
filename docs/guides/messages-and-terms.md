@@ -159,9 +159,10 @@ The borrow/own split is the same distinction Rust makes everywhere, applied to
 term memory: `TermRef` is tied to the scope that produced it, and `OwnedTerm`
 is what you need the moment the term outlives that scope.
 
-A retained child shares the source backing. Keeping a small payload can keep a
-large sibling binary or resource alive until that payload is dropped. DREAM
-does not copy every opaque field to shorten that lifetime.
+A retained compound child shares the source backing. Keeping a small compound
+payload can keep a large sibling binary or resource alive until that payload
+is dropped. Inline integers and atoms are portable and do not retain sibling
+backing. DREAM does not copy every opaque field to shorten that lifetime.
 
 ## Typed requests and replies
 

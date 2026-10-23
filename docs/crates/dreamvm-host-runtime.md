@@ -299,8 +299,10 @@ original `OwnedTerm` without parsing text.
 Typed result conversion also retains that exact detached source. `CallError`'s
 and `EvalError`'s `Decode` variants carry it beside the shape error, while
 `DecodeRejected` carries it beside projection or storage refusal. Retained
-`OwnedTerm` fields share the source backing; a small child can keep large
-sibling payloads and resources alive until its last owner is dropped.
+`OwnedTerm` fields share the source backing when they retain a compound
+child; even a small compound child can keep large sibling payloads and
+resources alive until its last owner is dropped. Inline integers and atoms
+remain portable and do not keep the shared backing alive.
 
 Selected resolution distinguishes a semantic non-pid reply from local result
 projection or capacity failure. `ResolveError::ResultUnavailable` returns the

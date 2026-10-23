@@ -41,7 +41,7 @@ impl Drop for DropProbe {
 struct CompositionReply {
     resource: Resource<DropProbe>,
     opaque: OwnedTerm,
-    small_sibling: OwnedTerm,
+    small_compound_sibling: OwnedTerm,
     large_sibling: OwnedTerm,
 }
 
@@ -58,7 +58,7 @@ struct EchoComposition(CompositionReply);
 struct CompositionService {
     resource: Resource<DropProbe>,
     opaque: OwnedTerm,
-    small_sibling: OwnedTerm,
+    small_compound_sibling: OwnedTerm,
     large_sibling: OwnedTerm,
 }
 
@@ -77,7 +77,7 @@ impl HandleCall<GetComposition> for CompositionService {
         TypedCallReply::Reply(CompositionReply {
             resource: self.resource.clone(),
             opaque: self.opaque.clone(),
-            small_sibling: self.small_sibling.clone(),
+            small_compound_sibling: self.small_compound_sibling.clone(),
             large_sibling: self.large_sibling.clone(),
         })
     }
@@ -134,11 +134,23 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
         .eval_selected_sources_blocking(
             "erlang",
             "hd",
-            vec![EncodeSource::from_owned(vec![Bytes::from(vec![0xA5; 65_536])])],
+            vec![EncodeSource::from_owned(vec![Bytes::from(vec![
+                0xA5;
+                65_536
+            ])])],
             TIMEOUT,
         )
         .expect("detach a large binary sibling");
-    let small_sibling = OwnedTerm::portable_atom(atom("small_sibling"));
+    let small_compound_sibling = node
+        .eval_selected_sources_blocking(
+            "erlang",
+            "hd",
+            vec![EncodeSource::from_owned(vec![(OwnedTerm::portable_atom(
+                atom("small_sibling"),
+            ),)])],
+            TIMEOUT,
+        )
+        .expect("detach a small one-field tuple sibling");
 
     let reply_resource_drops = Arc::new(AtomicUsize::new(0));
     let resource = Resource::new_unregistered(DropProbe {
@@ -149,7 +161,7 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
         .spawn_service_blocking(ServiceSpec::typed(move || CompositionService {
             resource,
             opaque,
-            small_sibling,
+            small_compound_sibling,
             large_sibling,
         }))
         .expect("typed service starts");
@@ -173,8 +185,19 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
         .expect("re-encode and decode the retained fields through another call");
     assert_eq!(echoed.opaque, expected_echo);
     drop(expected_echo);
+    let small_child = node
+        .eval_selected_sources_blocking(
+            "erlang",
+            "element",
+            vec![EncodeSource::from_owned(vec![
+                small(1),
+                echoed.small_compound_sibling.clone(),
+            ])],
+            TIMEOUT,
+        )
+        .expect("read the atom inside the retained one-field tuple");
     assert_eq!(
-        echoed.small_sibling.as_portable_atom().map(Atom::as_str),
+        small_child.as_portable_atom().map(Atom::as_str),
         Some("small_sibling")
     );
     assert_eq!(reply_resource_drops.load(Ordering::SeqCst), 0);
@@ -187,21 +210,21 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
     let CompositionReply {
         resource,
         opaque,
-        small_sibling,
+        small_compound_sibling,
         large_sibling,
     } = echoed;
     drop((resource, opaque, large_sibling));
     assert_eq!(
         reply_resource_drops.load(Ordering::SeqCst),
         0,
-        "a small retained sibling keeps its original reply backing alive"
+        "a small compound sibling keeps its original reply backing alive"
     );
     assert_eq!(
         nested_resource_drops.load(Ordering::SeqCst),
         0,
-        "the opaque map's backing remains owned through the small sibling"
+        "the opaque map's backing remains owned through the small compound sibling"
     );
-    drop(small_sibling);
+    drop(small_compound_sibling);
     assert_eq!(reply_resource_drops.load(Ordering::SeqCst), 1);
     assert_eq!(nested_resource_drops.load(Ordering::SeqCst), 1);
 }

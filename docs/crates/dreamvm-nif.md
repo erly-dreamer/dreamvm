@@ -91,8 +91,9 @@ when its visible payload is small or empty.
 decoder state. Its bounded steps never invent a replacement owner on retry.
 Custom decoders use that same cursor, not a second traversal authority.
 Accepted retained roles share the canonical immutable backing and manifest.
-A small opaque child may consequently keep a sibling resource, binary, or fun
-alive until the last owner is dropped. A completed `SemanticTermDocument`
+A small compound opaque child may consequently keep a sibling resource,
+binary, or fun alive until the last owner is dropped. Inline integers and
+atoms do not retain sibling backing. A completed `SemanticTermDocument`
 contains only canonical identities and immutable host storage, so it cannot
 grant a process-heap projection. Magic-reference recovery publishes only
 after typed decoding succeeds; that weak association is not another value

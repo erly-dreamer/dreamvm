@@ -119,9 +119,10 @@ named module. This boundary follows the maintained examples and external SDK
 consumer; it is not a requirement that every public item be glob-importable.
 
 Typed decode errors from calls, evals, imports, and Fibers carry the exact
-failed source for inspection or another decode. A small retained field can
-keep its whole immutable backing, including large sibling payloads, alive
-until that owner is dropped; the codec does not copy every field automatically.
+failed source for inspection or another decode. A small retained compound
+field can keep its whole immutable backing, including large sibling payloads,
+alive until that owner is dropped; the codec does not copy every field
+automatically. Inline integers and atoms do not retain sibling backing.
 
 - `codec` converts Rust values to and from BEAM terms. It owns the `Encode`
   and `Decode` facade paths and derive macros, which require no direct

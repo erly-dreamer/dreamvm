@@ -778,10 +778,38 @@ pub struct OwnedTermVisitCursor {
     source: OwnedTerm,
     work: Vec<BoundedVisitWork>,
     deferred_magic: Option<Vec<DeferredMagicReferenceSave>>,
+    current_node: Option<PendingOwnedTermNode>,
     purpose: OwnedTermVisitPurpose,
     native_record_atom_index_order: bool,
     started: bool,
     terminal: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PendingOwnedTermNode {
+    work_len: usize,
+    deferred_magic_len: Option<usize>,
+}
+
+fn bounded_event_is_term_root(event: &OwnedTermBoundedVisitEvent) -> bool {
+    matches!(
+        event,
+        OwnedTermBoundedVisitEvent::Resource
+            | OwnedTermBoundedVisitEvent::Small(_)
+            | OwnedTermBoundedVisitEvent::Atom(_)
+            | OwnedTermBoundedVisitEvent::Nil
+            | OwnedTermBoundedVisitEvent::Float(_)
+            | OwnedTermBoundedVisitEvent::Reference(_)
+            | OwnedTermBoundedVisitEvent::Port(_)
+            | OwnedTermBoundedVisitEvent::Pid(_)
+            | OwnedTermBoundedVisitEvent::BeginBinary { .. }
+            | OwnedTermBoundedVisitEvent::BeginTuple { .. }
+            | OwnedTermBoundedVisitEvent::BeginCons
+            | OwnedTermBoundedVisitEvent::BeginMap { .. }
+            | OwnedTermBoundedVisitEvent::BeginFun(_)
+            | OwnedTermBoundedVisitEvent::BeginNativeRecord { .. }
+            | OwnedTermBoundedVisitEvent::BeginBigInt { .. }
+    )
 }
 
 fn projection<VisitorError>(_: impl Sized) -> OwnedTermVisitFailure<VisitorError> {
@@ -1043,6 +1071,7 @@ impl OwnedTermVisitCursor {
             source,
             work: Vec::new(),
             deferred_magic: None,
+            current_node: None,
             purpose: OwnedTermVisitPurpose::Serialization,
             native_record_atom_index_order: false,
             started: false,
@@ -1057,6 +1086,7 @@ impl OwnedTermVisitCursor {
             source,
             work: Vec::new(),
             deferred_magic: Some(Vec::new()),
+            current_node: None,
             purpose: OwnedTermVisitPurpose::Serialization,
             native_record_atom_index_order: false,
             started: false,
@@ -1078,6 +1108,7 @@ impl OwnedTermVisitCursor {
             source,
             work: Vec::new(),
             deferred_magic: None,
+            current_node: None,
             purpose: OwnedTermVisitPurpose::Diagnostic,
             native_record_atom_index_order: false,
             started: false,
@@ -1124,6 +1155,7 @@ impl OwnedTermVisitCursor {
             source,
             work: Vec::new(),
             deferred_magic: None,
+            current_node: None,
             purpose: OwnedTermVisitPurpose::Serialization,
             native_record_atom_index_order: true,
             started: false,
@@ -1155,6 +1187,25 @@ impl OwnedTermVisitCursor {
         self.work
             .try_reserve_exact(required - self.work.len())
             .map_err(|_| OwnedTermVisitCursorCapacityRejection::Storage)
+    }
+
+    /// Discard descendants and deferred identity publication for the exact
+    /// term most recently emitted by this cursor.
+    ///
+    /// This lets a pull consumer inspect one event before deciding to skip
+    /// its value. It does not advance the source cursor or visit descendants.
+    #[doc(hidden)]
+    pub fn discard_current_node_subtree(&mut self) -> bool {
+        let Some(current) = self.current_node.take() else {
+            return false;
+        };
+        self.work.truncate(current.work_len);
+        if let (Some(deferred), Some(len)) =
+            (self.deferred_magic.as_mut(), current.deferred_magic_len)
+        {
+            deferred.truncate(len);
+        }
+        true
     }
 
     /// Recover the exact retained source after completion or rejection.
@@ -1208,15 +1259,28 @@ impl OwnedTermVisitCursor {
         }
         macro_rules! emit {
             ($event:expr, $charged:ident) => {{
-                match visitor.visit_with_control($event) {
+                let event = $event;
+                let is_term_root = bounded_event_is_term_root(&event);
+                match visitor.visit_with_control(event) {
                     Ok(OwnedTermVisitControl::Continue) => {}
                     Ok(OwnedTermVisitControl::SkipCurrentSubtree) => {
                         self.work.truncate(subtree_base);
+                        if is_term_root && !visitor.retain_owned_nodes() {
+                            if let (Some(deferred), Some(len)) =
+                                (self.deferred_magic.as_mut(), event_magic_base)
+                            {
+                                deferred.truncate(len);
+                            }
+                        }
                     }
                     Err(error) => {
                         fail!(OwnedTermVisitCursorRejection::Visitor(error), $charged);
                     }
                 }
+                self.current_node = is_term_root.then_some(PendingOwnedTermNode {
+                    work_len: subtree_base,
+                    deferred_magic_len: event_magic_base,
+                });
                 $charged += 1;
             }};
         }
@@ -1239,6 +1303,7 @@ impl OwnedTermVisitCursor {
                 work_charged: 0,
             });
         }
+        self.current_node = None;
         if work_budget == 0 {
             fail!(OwnedTermVisitCursorRejection::EmptyWorkBudget, 0);
         }
@@ -1280,6 +1345,7 @@ impl OwnedTermVisitCursor {
                 return Ok(OwnedTermVisitCursorProgress::Ready { work_charged });
             };
             let subtree_base = self.work.len();
+            let event_magic_base = self.deferred_magic.as_ref().map(Vec::len);
             match task {
                 BoundedVisitWork::End => {
                     emit!(OwnedTermBoundedVisitEvent::End, work_charged);
@@ -2938,6 +3004,7 @@ mod tests {
             VmIdentityDomain, WordCount, WordOffset, execution_word_proof,
         };
         use std::num::NonZeroU32;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct Ignore;
         impl OwnedTermBoundedVisitor for Ignore {
@@ -2946,10 +3013,20 @@ mod tests {
                 Ok(())
             }
         }
+        #[derive(Default)]
+        struct Capture(Vec<OwnedTermBoundedVisitEvent>);
+        impl OwnedTermBoundedVisitor for Capture {
+            type Error = ();
+            fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), ()> {
+                self.0.push(event);
+                Ok(())
+            }
+        }
         const REFS: u64 = 80;
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
         let (_fragment_owner, domain) = FragmentVmOwner::new(vm.clone(), manifest_domain).unwrap();
+        let saves = Arc::new(AtomicUsize::new(0));
         let segment = SegmentId::new(1).unwrap();
         let mut manifest = domain.begin_manifest().unwrap();
         let proof = execution_word_proof();
@@ -2968,7 +3045,13 @@ mod tests {
             let magic = domain
                 .begin_magic_source(
                     vm.mint_ref_words(&[7, 8, index as u32 + 1]).unwrap(),
-                    MagicPayload::with_save_hook(Arc::new(()), |_, _| Ok(())),
+                    MagicPayload::with_save_hook(Arc::clone(&saves), |payload, _| {
+                        payload
+                            .downcast_ref::<AtomicUsize>()
+                            .unwrap()
+                            .fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }),
                 )
                 .unwrap_or_else(|_| panic!("magic source capture"));
             manifest
@@ -3014,6 +3097,35 @@ mod tests {
             .next()
             .unwrap();
 
+        let mut skipped = OwnedTermVisitCursor::new_with_deferred_magic(source);
+        let mut captured = Capture::default();
+        let mut references_seen = 0;
+        while references_seen < 2 {
+            let event_count = captured.0.len();
+            match skipped.resume(&mut captured, 1).unwrap() {
+                OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
+                    skipped.reserve_work_capacity(required).unwrap();
+                }
+                OwnedTermVisitCursorProgress::Pending { .. } => {}
+                OwnedTermVisitCursorProgress::Ready { .. } => {
+                    panic!("the retained tuple has another reference child")
+                }
+            }
+            if matches!(
+                captured.0.get(event_count),
+                Some(OwnedTermBoundedVisitEvent::Reference(_))
+            ) {
+                references_seen += 1;
+                if references_seen == 1 {
+                    assert!(skipped.discard_current_node_subtree());
+                }
+            }
+        }
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        let (source, deferred) = skipped.into_source_and_deferred_magic();
+        assert_eq!(deferred.len(), 1, "the pruned identity has no save token");
+        drop(deferred);
+
         let mut cursor = OwnedTermVisitCursor::new_with_deferred_magic(source);
         loop {
             match cursor.resume(&mut Ignore, 1_000_000).unwrap() {
@@ -3029,6 +3141,7 @@ mod tests {
         for save in deferred {
             save.publish().unwrap();
         }
+        assert_eq!(saves.load(Ordering::SeqCst), REFS as usize);
     }
 
     #[test]

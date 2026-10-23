@@ -182,6 +182,94 @@ fn materialize(plan: PreparedTermBuildPlan) -> (OwnedTerm, OwnedFixture) {
     materialize_in_domain(plan, VmIdentityDomain::new(), None)
 }
 
+fn materialize_value<T: Encode>(value: T) -> (OwnedTerm, OwnedFixture) {
+    let recipe = EncodeRecipe::try_from_owned(value)
+        .unwrap_or_else(|_| panic!("prepare owned source recipe"));
+    let (roles, plan) = recipe.into_parts();
+    assert!(roles.is_empty());
+    materialize(plan)
+}
+
+fn pull_cursor_event(cursor: &mut DecodeCursor) -> usize {
+    let mut work_charged = 0;
+    loop {
+        match cursor.next(false) {
+            DecodeCursorProgress::Value { work_charged: work } => {
+                return work_charged + work;
+            }
+            DecodeCursorProgress::Pending { work_charged: work } => {
+                work_charged += work;
+            }
+            DecodeCursorProgress::NeedCapacity {
+                work_charged: work,
+                required,
+            } => {
+                work_charged += work;
+                cursor
+                    .reserve_capacity(required)
+                    .unwrap_or_else(|_| panic!("reserve cursor traversal work"));
+            }
+            DecodeCursorProgress::Ready { .. } => panic!("expected a source event"),
+            DecodeCursorProgress::Failed { rejection, .. } => {
+                panic!("source cursor rejected: {rejection:?}")
+            }
+        }
+    }
+}
+
+fn skip_first_tuple_value<T: Encode>(
+    value: T,
+    expected_root: impl FnOnce(&DecodeEvent) -> bool,
+) -> usize {
+    let (source, _fixture) = materialize_value((value, 43_i64));
+    let mut cursor = DecodeCursor::new(source);
+    let mut work_charged = pull_cursor_event(&mut cursor);
+    assert!(matches!(
+        cursor.current().map(DecodeCursorValue::event),
+        Some(DecodeEvent::BeginTuple { arity: 2 })
+    ));
+    cursor.consume();
+
+    work_charged += pull_cursor_event(&mut cursor);
+    assert!(expected_root(
+        cursor.current().expect("first tuple field event").event()
+    ));
+
+    let mut skip = DecodeSkipState::default();
+    loop {
+        match cursor.skip_value(&mut skip, 1) {
+            DecodeCursorProgress::Ready { work_charged: work } => {
+                work_charged += work;
+                break;
+            }
+            DecodeCursorProgress::Pending { work_charged: work } => {
+                work_charged += work;
+            }
+            DecodeCursorProgress::NeedCapacity {
+                work_charged: work,
+                required,
+            } => {
+                work_charged += work;
+                cursor
+                    .reserve_capacity(required)
+                    .unwrap_or_else(|_| panic!("reserve cursor traversal work"));
+            }
+            DecodeCursorProgress::Value { .. } => panic!("skipping consumes one value"),
+            DecodeCursorProgress::Failed { rejection, .. } => {
+                panic!("skip rejected: {rejection:?}")
+            }
+        }
+    }
+
+    work_charged += pull_cursor_event(&mut cursor);
+    assert!(matches!(
+        cursor.current().map(DecodeCursorValue::event),
+        Some(DecodeEvent::Small(43))
+    ));
+    cursor.consume();
+    work_charged
+}
+
 #[test]
 fn selected_option_codec_distinguishes_nil_atom_from_empty_list() {
     for expected in [None, Some(Vec::<u8>::new()), Some(vec![7])] {
@@ -682,6 +770,40 @@ fn selected_hash_map_decode_preserves_children_under_small_work_slices() {
             _ => panic!("list cannot decode as an integer map value"),
         }
     }
+}
+
+#[test]
+fn typed_skip_prunes_the_peeked_value_and_preserves_the_next_tuple_field() {
+    let small = skip_first_tuple_value(vec![vec![1_i64, 2], vec![3]], |event| {
+        matches!(event, DecodeEvent::BeginCons)
+    });
+    let large = skip_first_tuple_value(
+        (0..2_048)
+            .map(|value| vec![value, value + 1, value + 2])
+            .collect::<Vec<_>>(),
+        |event| matches!(event, DecodeEvent::BeginCons),
+    );
+
+    assert_eq!(large, small, "ignored list size must not add cursor work");
+}
+
+#[test]
+fn typed_skip_prunes_binary_and_bignum_events_before_the_next_field() {
+    let small_binary = skip_first_tuple_value(Bytes::from(vec![0xA5; 8]), |event| {
+        matches!(event, DecodeEvent::BeginBinary { .. })
+    });
+    let large_binary = skip_first_tuple_value(Bytes::from(vec![0xA5; 65_536]), |event| {
+        matches!(event, DecodeEvent::BeginBinary { .. })
+    });
+    let small_bigint = skip_first_tuple_value(BigInt::from(1_u8) << 128_usize, |event| {
+        matches!(event, DecodeEvent::BeginBigInt { .. })
+    });
+    let large_bigint = skip_first_tuple_value(BigInt::from(1_u8) << 4_096_usize, |event| {
+        matches!(event, DecodeEvent::BeginBigInt { .. })
+    });
+
+    assert_eq!(large_binary, small_binary);
+    assert_eq!(large_bigint, small_bigint);
 }
 
 #[cfg(feature = "derive")]

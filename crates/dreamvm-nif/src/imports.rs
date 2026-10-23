@@ -568,6 +568,7 @@ impl Decode for FirstFrame {
                         charged += 1;
                     }
                     _ => {
+                        charged += 1;
                         state.after_skip = state.phase + 1;
                         state.phase = 20;
                     }
@@ -591,6 +592,7 @@ impl Decode for FirstFrame {
                         charged += 1;
                     }
                     _ => {
+                        charged += 1;
                         state.after_skip = 9;
                         state.phase = 20;
                     }

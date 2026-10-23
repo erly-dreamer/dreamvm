@@ -223,12 +223,13 @@ maps, funs, binaries, resources, or any other owned term. This is local
 in-VM ownership, not portable ETF serialization of a native resource. A
 resource still must belong to the destination VM when encoded.
 
-Retaining a field keeps its original immutable backing. A small opaque field
-can therefore keep a large sibling binary or resource alive until the last
-retained field is dropped. Decoding does not copy every selected field to
-release unrelated siblings sooner; use an explicit bounded copy only when an
-application needs that lifetime tradeoff. `OwnedTerm` is not a process heap
-view.
+Retaining a field keeps its original immutable backing. A small compound
+opaque field can therefore keep a large sibling binary or resource alive
+until the last retained field is dropped. Inline values such as small
+integers and atoms are portable and do not keep that backing alive. Decoding
+does not copy every selected field to release unrelated siblings sooner; use
+an explicit bounded copy only when an application needs that lifetime
+tradeoff. `OwnedTerm` is not a process heap view.
 
 Consume a retained value through `ProcessHandle::send_owned` or
 `Node::send_owned`. Cancellation before ingress or a rejected send retires the

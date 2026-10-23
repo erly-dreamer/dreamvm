@@ -70,9 +70,16 @@ pub enum DecodeCursorProgress {
 }
 
 struct PullOneVisitor {
-    retain_current: bool,
+    mode: PullOneMode,
     node: Option<OwnedTermNodeSource>,
     event: Option<DecodeEvent>,
+}
+
+#[derive(Clone, Copy)]
+enum PullOneMode {
+    Project,
+    Retain,
+    Skip,
 }
 
 impl OwnedTermBoundedVisitor for PullOneVisitor {
@@ -88,15 +95,17 @@ impl OwnedTermBoundedVisitor for PullOneVisitor {
         event: DecodeEvent,
     ) -> Result<OwnedTermVisitControl, Self::Error> {
         self.visit(event)?;
-        Ok(if self.retain_current && self.node.is_some() {
-            OwnedTermVisitControl::SkipCurrentSubtree
-        } else {
-            OwnedTermVisitControl::Continue
+        Ok(match self.mode {
+            PullOneMode::Skip => OwnedTermVisitControl::SkipCurrentSubtree,
+            PullOneMode::Retain if self.node.is_some() => {
+                OwnedTermVisitControl::SkipCurrentSubtree
+            }
+            PullOneMode::Project | PullOneMode::Retain => OwnedTermVisitControl::Continue,
         })
     }
 
     fn retain_owned_nodes(&self) -> bool {
-        self.retain_current
+        matches!(self.mode, PullOneMode::Retain)
     }
 
     fn visit_owned_node(&mut self, node: OwnedTermNodeSource) -> Result<(), Self::Error> {
@@ -118,21 +127,11 @@ pub struct DecodeCursor {
 /// State for incrementally discarding one unknown value subtree.
 #[derive(Default)]
 pub struct DecodeSkipState {
-    phase: DecodeSkipPhase,
-}
-
-#[derive(Default)]
-enum DecodeSkipPhase {
-    #[default]
-    Start,
-    Container(usize),
-    BigInt,
-    Binary,
-    Done,
+    done: bool,
 }
 
 impl DecodeCursor {
-    fn new(source: OwnedTerm) -> Self {
+    pub(crate) fn new(source: OwnedTerm) -> Self {
         Self {
             visit: OwnedTermVisitCursor::new_for_typed_decode(source),
             current: None,
@@ -141,11 +140,19 @@ impl DecodeCursor {
 
     /// Pull one event, retaining its exact source node when requested.
     pub fn next(&mut self, retain_current: bool) -> DecodeCursorProgress {
+        self.next_with_mode(if retain_current {
+            PullOneMode::Retain
+        } else {
+            PullOneMode::Project
+        })
+    }
+
+    fn next_with_mode(&mut self, mode: PullOneMode) -> DecodeCursorProgress {
         if self.current.is_some() {
             return DecodeCursorProgress::Value { work_charged: 0 };
         }
         let mut visitor = PullOneVisitor {
-            retain_current,
+            mode,
             node: None,
             event: None,
         };
@@ -196,134 +203,62 @@ impl DecodeCursor {
         self.current.take()
     }
 
-    /// Skip exactly one value, including all descendants, under a work budget.
+    /// Skip exactly one value by pruning its pending cursor subtree.
+    ///
+    /// If an event is already current, this removes its pending descendants
+    /// without advancing the source. Otherwise the next pull uses skip mode
+    /// and prunes the first term event before visiting any descendants.
     pub fn skip_value(
         &mut self,
         state: &mut DecodeSkipState,
         work_budget: usize,
     ) -> DecodeCursorProgress {
-        if matches!(state.phase, DecodeSkipPhase::Done) {
+        if state.done {
             return DecodeCursorProgress::Ready { work_charged: 0 };
         }
         if work_budget == 0 {
             return DecodeCursorProgress::Pending { work_charged: 0 };
         }
-        let mut work_charged = 0;
-        while work_charged < work_budget {
-            match self.next(false) {
-                DecodeCursorProgress::Value {
-                    work_charged: work,
-                } => {
-                    work_charged += work;
-                    let Some(value) = self.current.as_ref() else {
-                        return DecodeCursorProgress::Failed {
-                            rejection: OwnedDecodeRejection::Projection,
-                            work_charged,
-                        };
-                    };
-                    let event = value.event();
-                    let done = match &mut state.phase {
-                        DecodeSkipPhase::Start => match event {
-                            DecodeEvent::BeginTuple { .. }
-                            | DecodeEvent::BeginCons
-                            | DecodeEvent::BeginMap { .. }
-                            | DecodeEvent::BeginFun(_)
-                            | DecodeEvent::BeginNativeRecord { .. } => {
-                                state.phase = DecodeSkipPhase::Container(1);
-                                false
-                            }
-                            DecodeEvent::BeginBigInt { .. } => {
-                                state.phase = DecodeSkipPhase::BigInt;
-                                false
-                            }
-                            DecodeEvent::BeginBinary { .. } => {
-                                state.phase = DecodeSkipPhase::Binary;
-                                false
-                            }
-                            _ => {
-                                state.phase = DecodeSkipPhase::Done;
-                                true
-                            }
-                        },
-                        DecodeSkipPhase::Container(depth) => match event {
-                            DecodeEvent::BeginTuple { .. }
-                            | DecodeEvent::BeginCons
-                            | DecodeEvent::BeginMap { .. }
-                            | DecodeEvent::BeginFun(_)
-                            | DecodeEvent::BeginNativeRecord { .. } => {
-                                let Some(next_depth) = depth.checked_add(1) else {
-                                    return DecodeCursorProgress::Failed {
-                                        rejection: OwnedDecodeRejection::Storage,
-                                        work_charged,
-                                    };
-                                };
-                                *depth = next_depth;
-                                false
-                            }
-                            DecodeEvent::End => {
-                                *depth -= 1;
-                                if *depth == 0 {
-                                    state.phase = DecodeSkipPhase::Done;
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            _ => false,
-                        },
-                        DecodeSkipPhase::BigInt => {
-                            if matches!(event, DecodeEvent::EndBigInt) {
-                                state.phase = DecodeSkipPhase::Done;
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        DecodeSkipPhase::Binary => {
-                            if matches!(event, DecodeEvent::EndBinary) {
-                                state.phase = DecodeSkipPhase::Done;
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        DecodeSkipPhase::Done => true,
-                    };
-                    self.consume();
-                    if done {
-                        return DecodeCursorProgress::Ready { work_charged };
-                    }
-                }
-                DecodeCursorProgress::Pending { work_charged: work } => {
-                    work_charged += work;
-                }
-                DecodeCursorProgress::NeedCapacity {
-                    work_charged: work,
-                    required,
-                } => {
-                    return DecodeCursorProgress::NeedCapacity {
-                        work_charged: work_charged + work,
-                        required,
-                    };
-                }
-                DecodeCursorProgress::Ready { work_charged: work } => {
-                    return DecodeCursorProgress::Failed {
-                        rejection: OwnedDecodeRejection::Projection,
-                        work_charged: work_charged + work,
-                    };
-                }
-                DecodeCursorProgress::Failed {
-                    rejection,
-                    work_charged: work,
-                } => {
-                    return DecodeCursorProgress::Failed {
-                        rejection,
-                        work_charged: work_charged + work,
-                    };
-                }
+        if self.current.is_some() {
+            if !self.visit.discard_current_node_subtree() {
+                return DecodeCursorProgress::Failed {
+                    rejection: OwnedDecodeRejection::Projection,
+                    work_charged: 0,
+                };
             }
+            self.current.take();
+            state.done = true;
+            return DecodeCursorProgress::Ready { work_charged: 0 };
         }
-        DecodeCursorProgress::Pending { work_charged }
+
+        match self.next_with_mode(PullOneMode::Skip) {
+            DecodeCursorProgress::Value { work_charged } => {
+                self.current.take();
+                state.done = true;
+                DecodeCursorProgress::Ready { work_charged }
+            }
+            DecodeCursorProgress::Pending { work_charged } => {
+                DecodeCursorProgress::Pending { work_charged }
+            }
+            DecodeCursorProgress::NeedCapacity {
+                work_charged,
+                required,
+            } => DecodeCursorProgress::NeedCapacity {
+                work_charged,
+                required,
+            },
+            DecodeCursorProgress::Ready { work_charged } => DecodeCursorProgress::Failed {
+                rejection: OwnedDecodeRejection::Projection,
+                work_charged,
+            },
+            DecodeCursorProgress::Failed {
+                rejection,
+                work_charged,
+            } => DecodeCursorProgress::Failed {
+                rejection,
+                work_charged,
+            },
+        }
     }
 
     /// Grow the existing cursor's checked traversal stack between pulls.

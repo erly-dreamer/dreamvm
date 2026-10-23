@@ -135,12 +135,14 @@ decode without repeating BEAM execution. Cursor stack growth is an explicit
 retry; output storage refusal is terminal in consumers that cannot preadmit a
 specific retry step. The Fiber decoder yields between bounded cursor slices.
 
-Retaining a small field keeps its immutable backing, which may include a large
-sibling binary, resource, or fun. This is tested and documented as the
-retained-source lifetime contract. Decoding does not copy each child to promise
-prompt sibling retirement. Portable ETF remains strict and cannot serialize a
-native resource merely because an in-VM decoder can retain it. `ConvError`
-still reports expected and observed shapes without a public nested path API.
+Retaining a small compound field keeps its immutable backing, which may include
+a large sibling binary, resource, or fun. Inline integers and atoms remain
+portable and do not retain sibling backing. This is tested and documented as
+the retained-source lifetime contract. Decoding does not copy each child to
+promise prompt sibling retirement. Portable ETF remains strict and cannot
+serialize a native resource merely because an in-VM decoder can retain it.
+`ConvError` still reports expected and observed shapes without a public nested
+path API.
 
 Typed argument cohorts remain a possible API simplification. They must keep
 `apply`, isolated `eval`, and monitored service `call` distinct, retain each
