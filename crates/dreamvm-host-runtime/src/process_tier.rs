@@ -38,8 +38,6 @@ use dreamvm_messaging::{
     classify_scoped,
 };
 
-use dreamvm_nif::OwnedDecodeCapacityRequest;
-
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 #[cfg(test)]
 use dreamvm_node_substrate::HostOpSender;

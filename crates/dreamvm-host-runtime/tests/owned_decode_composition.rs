@@ -129,6 +129,18 @@ impl Decode for RefusingCall {
 
 struct DecodeRejectionService;
 
+impl HandleCall<RefusingCall> for DecodeRejectionService {
+    fn handle_call(
+        &mut self,
+        _request: RefusingCall,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<OwnedTerm, Self> {
+        TypedCallReply::StopNoReply {
+            reason: OwnedTerm::portable_atom(atom("unexpected_typed_decode")),
+        }
+    }
+}
+
 impl TypedGenServer for DecodeRejectionService {
     type Calls = RefusingCall;
     type Cast = NoMessage;
