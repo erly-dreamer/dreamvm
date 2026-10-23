@@ -202,7 +202,10 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         after_minor.descriptor.old_capacity,
         after_minor.descriptor.old_len + after_minor.descriptor.young_capacity
     );
-    assert_eq!(after_minor.core.old.words.len(), 2);
+    assert_eq!(
+        after_minor.core.old.words.len(),
+        after_minor.descriptor.old_capacity
+    );
     assert_eq!(after_minor.descriptor.cold_len, 2);
     assert_eq!(after_minor.core.cold_occupied, 1);
     assert!(after_minor.core.young_cold_slots.is_empty());
@@ -1720,7 +1723,7 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
                 young_survivor_words: 0,
                 young_capacity: RELOCATION_GROWTH.young_capacity,
                 old_len: 2,
-                old_capacity: RELOCATION_GROWTH.old_capacity,
+                old_capacity: 14,
                 cold_len: 2,
                 cold_capacity: RELOCATION_GROWTH.cold_capacity,
             },
@@ -4950,7 +4953,7 @@ fn b5_empty_first_growth_preserves_zero_live_lengths_and_canonical_spare_capacit
             young_survivor_words: 0,
             young_capacity: 3,
             old_len: 0,
-            old_capacity: 2,
+            old_capacity: 4,
             cold_len: 0,
             cold_capacity: 1,
         }

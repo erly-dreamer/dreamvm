@@ -224,13 +224,6 @@ impl ColdRecord {
         }
     }
 
-    pub(super) fn hamt_mut(&mut self) -> &mut HamtDescriptor {
-        match self {
-            Self::Hamt(record) => record,
-            _ => panic!("a qualified record retains its HAMT kind"),
-        }
-    }
-
     pub(super) const fn is_vacant(&self) -> bool {
         matches!(self, Self::Vacant)
     }

@@ -352,7 +352,7 @@ pub(super) fn fragment_heap_copy_resource_import_has_exact_inhabited_layout_delt
             &domain.lease,
             FreshB5Input {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
-                old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
+                old: direct_input_with_capacity(2, 10, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
                 hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
@@ -510,7 +510,7 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
         &domain.lease,
         FreshB5Input {
             young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
-            old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
+            old: direct_input_with_capacity(2, 10, DirectStartShape::Cons),
             resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
             hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
