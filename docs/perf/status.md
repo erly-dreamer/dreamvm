@@ -9,50 +9,46 @@ including retained counter lowering, is the recovery reference; do not select
 per-row minima from incompatible products. Current pinned OTP separately owns
 semantic correctness and provides the contemporary performance comparator.
 
-## Published CPU standing against pre-C1/C3
+## Latest selected CPU standing
 
-The [October 22 refresh](runs/runtime-basket-refresh-2026-10-22.md) compares the published
-ordinary release product with a reconstructed August 2 historical default,
-including its retained counter lowering. That coherent pre-C1/C3 product is
-the recovery reference. All seventeen measured commands still cost more CPU;
-none has recovered against that historical CPU reference in this frozen
-comparison. Recovery remains required. Later correctness checks and local improvements
-do not refresh these rows or establish complete basket recovery.
-Selected rows follow; the dated record contains all seventeen commands.
+The [October 23 refresh](runs/runtime-cost-refresh-2026-10-23.md) measures five
+retained commands on the published ordinary release after slot-request, typed
+heap-lender, ordinary occupancy and local MONITOR changes. All five still cost
+more CPU than the reconstructed coherent August 2 default. None has recovered
+on its historical CPU metric.
 
 | Workload | CPU cost vs historical |
 | --- | ---: |
-| External call, 5M | 3.61x |
-| Append call, 5M | 7.72x |
-| Counters, authored 4 x 3M | 1.75x |
-| ETF, 500 | 10.44x |
-| Parser, authored 1 MiB x 200 | 4.95x |
-| Ring, 1,000 x 750K | 4.38x |
-| gen_server, 300K | 4.97x |
-| Fibonacci, 37 | 1.50x |
-| Mutual recursion, authored 40 | 1.06x |
-| Tail chain, authored 100M | 1.20x |
-| External call, authored 100M | 3.25x |
-| Append call, authored 200M | 13.60x |
+| Ring, 1,000 x 750K | 4.47x |
+| gen_server, 300K | 5.08x |
+| Append identity call, 5M | 7.97x |
+| Append identity call, 200M | 13.24x |
+| ETF roundtrip, 500 | 7.69x |
 
-Cost is current divided by historical; lower is better. The historical binary
-is rebuilt from recorded source and its original toolchain, not the original
-August executable. Both products run on the same host and frozen inputs.
-Whole-child CPU includes startup and shutdown. The dated record retains
-hardware instructions, peak RSS, noise controls, output checks and the
-larger mutual-recursion confirmation. This refresh covers its frozen published source. Later literal-origin,
-iterator and receive-control changes are outside this frozen comparison and
-do not change these historical-relative rows. It does not measure the complete
-subsystem, application, startup, density or scaling basket.
+Cost is candidate divided by historical; lower is better. The dated report
+binds DREAM, erly, toolchains, embedded runtimes, features, executable hashes,
+inputs and counter scopes. Both products use the same frozen inputs and
+complete pinned-OTP output checks. The historical side is a source/build-class
+reconstruction, not the original August executable. Whole-child CPU includes
+startup and shutdown; hardware instructions and whole-command RSS have their
+own scopes and do not establish throughput or density recovery.
 
-Against a separate October 20 intermediate product, ETF uses 84.65% less CPU,
-parser 61.66% less, and the long gen_server command 75.34% less. Those are
-recent progress measures. The historical-relative costs above determine
-recovery standing; gains from separate campaigns cannot be added together.
+A separate matched comparison with the pre-batch product finds an ETF win:
+25.49% less CPU and 36.00% fewer instructions on the complete roundtrip. Ring
+and append are near flat. gen_server costs 4.52% more CPU in the primary run;
+a load-monitored independent confirmation finds +3.75%. That regression needs
+attribution and further work. Local gains do not add into a recovery claim or
+justify hiding a slower row.
+
+The [October 22 refresh](runs/runtime-basket-refresh-2026-10-22.md) remains the
+last complete seventeen-command CPU comparison. It found every row above its
+historical reference. Its other commands have not been refreshed here; do not
+combine frozen products into a claim of current complete-basket standing.
 
 ## Remaining coverage
 
-The numerical refresh above covers CPU commands on its frozen source. Original
+The numerical refresh above covers five CPU commands on its frozen source.
+Other CPU rows and original
 socket/TLS, compression, timer, application compiler, distribution, startup,
 memory-density and scaling workloads still need matched current measurements.
 Report CPU, latency, throughput, startup and footprint separately, with the

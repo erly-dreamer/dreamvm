@@ -23,11 +23,14 @@ calls, and the measured iterator and preparation improvements. Their current
 contracts live in the owning scopes and decisions. Do not reimplement them
 from the historical starting points in the S1 to S5 designs.
 
-The [October 22 comparison](../perf/runs/runtime-basket-refresh-2026-10-22.md)
-is frozen before later local changes and does not establish original-basket
-recovery. Use current attribution on the retained workloads to choose the next
-boundary. Earlier instruction projections are design hypotheses, not current
-costs or completion estimates.
+The [October 23 selected refresh](../perf/runs/runtime-cost-refresh-2026-10-23.md)
+records an ETF improvement and a small gen_server regression against its
+pre-batch control; all five refreshed commands remain above the historical
+CPU reference. The [October 22 comparison](../perf/runs/runtime-basket-refresh-2026-10-22.md)
+remains the last complete CPU basket. Attribute the gen_server regression
+through its complete request/reply transaction. Use current measurements on
+the retained workloads to choose the next boundary. Earlier instruction
+projections are design hypotheses, not current costs or completion estimates.
 
 ## Implementation priorities
 
