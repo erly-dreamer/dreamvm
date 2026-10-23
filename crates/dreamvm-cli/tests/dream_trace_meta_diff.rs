@@ -46,7 +46,7 @@ main() ->
         Loop = fun F(Acc) ->
             receive
                 {dump, To} ->
-                    To ! {events, lists:reverse(Acc)},
+                    To ! {events, self(), lists:reverse(Acc)},
                     F([]);
                 Msg ->
                     F([Msg | Acc])
@@ -65,7 +65,7 @@ main() ->
     Ref1 = erlang:trace_delivered(Self),
     receive {trace_delivered, Self, Ref1} -> ok end,
     Collector ! {dump, Self},
-    receive {events, Evs1} ->
+    receive {events, Collector, Evs1} ->
         CallOk = lists:any(fun(E) -> is_tuple(E) andalso element(1, E) =:= trace_ts andalso element(3, E) =:= call andalso element(5, E) =:= meta_tag end, Evs1),
         RetOk = lists:any(fun(E) -> is_tuple(E) andalso element(1, E) =:= trace_ts andalso element(3, E) =:= return_from andalso element(5, E) =:= {result, 42} end, Evs1),
         line("meta_call_and_return", CallOk andalso RetOk)
@@ -79,7 +79,7 @@ main() ->
     Ref2 = erlang:trace_delivered(Self),
     receive {trace_delivered, Self, Ref2} -> ok end,
     Collector ! {dump, Self},
-    receive {events, Evs2} ->
+    receive {events, Collector, Evs2} ->
         ExcOk = lists:any(fun(E) -> is_tuple(E) andalso element(1, E) =:= trace_ts andalso element(3, E) =:= exception_from andalso element(5, E) =:= {error, {boom, 99}} end, Evs2),
         line("meta_exception", ExcOk)
     after 2000 -> error(timeout_evs2)
@@ -110,7 +110,7 @@ main() ->
         Loop2 = fun F(Acc) ->
             receive
                 {dump, To} ->
-                    To ! {events, lists:reverse(Acc)},
+                    To ! {events, self(), lists:reverse(Acc)},
                     F([]);
                 Msg ->
                     F([Msg | Acc])
@@ -123,10 +123,11 @@ main() ->
     {result, 1} = work(1),
     Ref3 = erlang:trace_delivered(Self),
     receive {trace_delivered, Self, Ref3} -> ok end,
+    %% Replies from different collectors can arrive in either order.
     Collector ! {dump, Self},
     OrdinaryCollector ! {dump, Self},
-    MetaCount = receive {events, MEvs} -> length([E || E <- MEvs, is_tuple(E), element(3, E) =:= call]) after 1000 -> error(m_timeout) end,
-    OrdCount = receive {events, OEvs} -> length([E || E <- OEvs, is_tuple(E), element(3, E) =:= call]) after 1000 -> error(o_timeout) end,
+    MetaCount = receive {events, Collector, MEvs} -> length([E || E <- MEvs, is_tuple(E), element(3, E) =:= call]) after 1000 -> error(m_timeout) end,
+    OrdCount = receive {events, OrdinaryCollector, OEvs} -> length([E || E <- OEvs, is_tuple(E), element(3, E) =:= call]) after 1000 -> error(o_timeout) end,
     line("isolation_both_active", MetaCount >= 1 andalso OrdCount >= 1),
 
     %% Now clear ordinary call tracing, meta must still fire
@@ -136,8 +137,8 @@ main() ->
     receive {trace_delivered, Self, Ref4} -> ok end,
     Collector ! {dump, Self},
     OrdinaryCollector ! {dump, Self},
-    MetaCount2 = receive {events, MEvs2} -> length([E || E <- MEvs2, is_tuple(E), element(3, E) =:= call]) after 1000 -> error(m_timeout2) end,
-    OrdCount2 = receive {events, OEvs2} -> length([E || E <- OEvs2, is_tuple(E), element(3, E) =:= call]) after 1000 -> error(o_timeout2) end,
+    MetaCount2 = receive {events, Collector, MEvs2} -> length([E || E <- MEvs2, is_tuple(E), element(3, E) =:= call]) after 1000 -> error(m_timeout2) end,
+    OrdCount2 = receive {events, OrdinaryCollector, OEvs2} -> length([E || E <- OEvs2, is_tuple(E), element(3, E) =:= call]) after 1000 -> error(o_timeout2) end,
     line("isolation_meta_only", MetaCount2 >= 1 andalso OrdCount2 =:= 0),
 
     %% Clear meta tracing
