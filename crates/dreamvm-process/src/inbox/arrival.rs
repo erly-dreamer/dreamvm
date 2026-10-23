@@ -3117,7 +3117,7 @@ impl ArrivalIngress {
             && matches!(staged.wake, ArrivalWakeState::Quiet(_));
         let accepted = staged
             .accepted
-            .checked_add(1)
+            .checked_add(u64::try_from(batch.len()).expect("arrival batch fits u64"))
             .expect("arrival accepted frontier exhausted");
         bump(staged);
         let wake_generation = was_quiet.then(|| {
@@ -3354,7 +3354,16 @@ impl ArrivalIngress {
             .expect("the original ingress guard is held");
         staged
             .accepted
-            .checked_add(1)
+            .checked_add(
+                u64::try_from(
+                    commit
+                        .batch
+                        .as_ref()
+                        .expect("the original cohort remains admitted")
+                        .len(),
+                )
+                .expect("arrival batch fits u64"),
+            )
             .expect("arrival accepted frontier exhausted");
         staged
             .messages
@@ -3609,6 +3618,83 @@ impl Inbox {
 mod monitor_cohort_tests {
     use super::*;
     use crate::ResidentOwner;
+
+    #[test]
+    fn routed_monitor_cohorts_count_every_arrival() {
+        let mut table =
+            crate::ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let reservation = table
+            .reserve_direct_process(crate::SpawnOpts::default())
+            .unwrap();
+        let observer = reservation.pid().clone();
+        reservation.publish(&mut table);
+        let reference = table.state().mint_ref();
+        let monitor = || Signal::Monitor {
+            ref_id: reference.clone(),
+            by: observer.clone(),
+            registered_name: None,
+        };
+        let message = ResidentStagedMessage::try_from_selected_system_payload(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("request")),
+            dreamvm_resources::SelectedMessageFrom::Process(observer.clone()),
+        )
+        .unwrap();
+        let mut message = PreparedResidentMessageBatch::try_new(message).ok().unwrap();
+        message.prepend_monitor(monitor()).unwrap();
+        let ingress = ArrivalIngress::new(false);
+        let wake = ingress
+            .begin_prepared_resident_message_commit_recover(message)
+            .ok()
+            .unwrap()
+            .commit();
+        {
+            let state = ingress.staged.lock().unwrap();
+            assert_eq!(
+                (state.accepted, state.observed, state.retained_len()),
+                (2, 0, 2)
+            );
+            assert_eq!(
+                (
+                    state.messages,
+                    state.signals,
+                    state.high_priority_signals,
+                    state.system_task_requests
+                ),
+                (1, 1, 0, 0)
+            );
+            state.assert_invariants();
+        }
+        drop(wake);
+        let mut signal = PreparedResidentSignalBatch::try_identity(Signal::Demonitor {
+            ref_id: table.state().mint_ref(),
+        })
+        .unwrap();
+        signal.prepend_monitor(monitor()).unwrap();
+        let ingress = ArrivalIngress::new(false);
+        let wake = ingress
+            .begin_prepared_resident_signal_commit(signal)
+            .ok()
+            .unwrap()
+            .commit();
+        {
+            let state = ingress.staged.lock().unwrap();
+            assert_eq!(
+                (state.accepted, state.observed, state.retained_len()),
+                (2, 0, 2)
+            );
+            assert_eq!(
+                (
+                    state.messages,
+                    state.signals,
+                    state.high_priority_signals,
+                    state.system_task_requests
+                ),
+                (0, 2, 0, 0)
+            );
+            state.assert_invariants();
+        }
+        drop(wake);
+    }
 
     #[test]
     fn monitor_prefix_refusal_keeps_the_original_signal_and_sender() {
