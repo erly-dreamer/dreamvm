@@ -13894,6 +13894,7 @@ fn map_empty_build_rejection(rejection: B5BuildRejection) -> RegionSetOwnerBuild
     }
 }
 
+#[cfg(test)]
 fn map_draft_publish_build_rejection(rejection: B5RelocationRejection) -> B5BuildRejection {
     match rejection {
         B5RelocationRejection::Build(rejection) => rejection,

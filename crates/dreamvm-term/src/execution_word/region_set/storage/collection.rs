@@ -735,11 +735,16 @@ impl RegionSetOwner {
         let generation = trace.generation;
         let descriptor = trace.descriptor;
         let mode = trace.mode;
-        let reachability = &trace.reachability;
         if generation != source.marker().generation() || descriptor != source.descriptor {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
         faults.check(RelocationFaultPoint::AfterReachability)?;
+        // A retained trace can reach this admitted terminal directly, without
+        // a layout-selection callback first requesting its marked facts.
+        if trace.marked_geometry.is_none() {
+            self.marked_collection_facts(&source, trace)?;
+        }
+        let reachability = &trace.reachability;
         let collection =
             B5CollectionPlan::prepare(&source, reachability, mode, released_source, faults)?;
         let minor_roots = &trace.minor_roots;

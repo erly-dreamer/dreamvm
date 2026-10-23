@@ -1300,8 +1300,8 @@ fn old_integer_trace_reclamation_uses_qualified_before_generations() {
     }
     assert_eq!(
         heap.observation().old_len,
-        0,
-        "the boxed integer has no direct padding"
+        3,
+        "ordinary occupancy includes the old boxed integer"
     );
     let before = heap.with_term_scope(|scope| scope.gc_info_observation());
     assert_eq!(before.old_len, 3);
