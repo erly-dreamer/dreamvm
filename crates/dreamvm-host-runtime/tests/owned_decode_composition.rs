@@ -8,7 +8,7 @@ use std::sync::{
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    HandleCall, NoMessage, ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply,
+    HandleCall, NoMessage, Node, ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply,
     TypedGenServer, Vm, VmConfig, calls,
 };
 use dreamvm_messaging::Request;
@@ -23,6 +23,21 @@ fn atom(name: &str) -> Atom {
 
 fn small(value: i64) -> OwnedTerm {
     OwnedTerm::portable_small(value).expect("test integer is a canonical immediate")
+}
+
+fn assert_exactly_equal(node: &Node, left: OwnedTerm, right: OwnedTerm) {
+    let result = node
+        .eval_selected_sources_blocking(
+            "erlang",
+            "=:=",
+            vec![
+                EncodeSource::from_owned(left),
+                EncodeSource::from_owned(right),
+            ],
+            TIMEOUT,
+        )
+        .expect("compare retained values with BEAM exact equality");
+    assert_eq!(result.as_portable_atom().map(Atom::as_str), Some("true"));
 }
 
 struct DropProbe {
@@ -176,14 +191,14 @@ fn typed_call_retains_and_reuses_nested_owned_values() {
             .expect("reply resource remains open"),
         73
     );
-    assert_eq!(first.opaque, expected_opaque);
+    assert_exactly_equal(&node, first.opaque.clone(), expected_opaque.clone());
     drop(expected_opaque);
 
     let expected_echo = first.opaque.clone();
     let echoed = process
         .call_blocking(EchoComposition(first), TIMEOUT)
         .expect("re-encode and decode the retained fields through another call");
-    assert_eq!(echoed.opaque, expected_echo);
+    assert_exactly_equal(&node, echoed.opaque.clone(), expected_echo.clone());
     drop(expected_echo);
     let small_child = node
         .eval_selected_sources_blocking(
