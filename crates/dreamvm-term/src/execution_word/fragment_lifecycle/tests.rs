@@ -4125,6 +4125,8 @@ fn owned_term_role_selection_keeps_exact_source_and_same_backing_children() {
             OwnedTermStorage::FragmentRoot(root) => root.resolve().unwrap(),
             OwnedTermStorage::PersistentTermValue(source) => source.root.resolve().unwrap(),
             OwnedTermStorage::Inline(_) => panic!("the declared child is compound"),
+            OwnedTermStorage::PersistentMap(_) =>
+                panic!("the declared child belongs to a Fragment"),
         }
     );
 

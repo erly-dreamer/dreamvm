@@ -3927,7 +3927,7 @@ impl OwnedTermCohort {
 
     fn validate_one_backing(terms: &[OwnedTerm]) -> Result<(), OwnedTermCohortRejection> {
         let mut backing = None;
-        let mut persistent_map = None;
+        let mut persistent_map: Option<&PersistentNestedStoreEdge> = None;
         for term in terms {
             match &term.storage {
                 OwnedTermStorage::Inline(_) => {}

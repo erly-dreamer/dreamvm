@@ -1257,33 +1257,6 @@ impl OwnedTermVisitCursor {
                 });
             }};
         }
-        macro_rules! emit {
-            ($event:expr, $charged:ident) => {{
-                let event = $event;
-                let is_term_root = bounded_event_is_term_root(&event);
-                match visitor.visit_with_control(event) {
-                    Ok(OwnedTermVisitControl::Continue) => {}
-                    Ok(OwnedTermVisitControl::SkipCurrentSubtree) => {
-                        self.work.truncate(subtree_base);
-                        if is_term_root && !visitor.retain_owned_nodes() {
-                            if let (Some(deferred), Some(len)) =
-                                (self.deferred_magic.as_mut(), event_magic_base)
-                            {
-                                deferred.truncate(len);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        fail!(OwnedTermVisitCursorRejection::Visitor(error), $charged);
-                    }
-                }
-                self.current_node = is_term_root.then_some(PendingOwnedTermNode {
-                    work_len: subtree_base,
-                    deferred_magic_len: event_magic_base,
-                });
-                $charged += 1;
-            }};
-        }
         macro_rules! require_slots {
             ($required:expr, $restore:expr, $charged:expr) => {{
                 let required = $required;
@@ -1345,6 +1318,33 @@ impl OwnedTermVisitCursor {
             };
             let subtree_base = self.work.len();
             let event_magic_base = self.deferred_magic.as_ref().map(Vec::len);
+            macro_rules! emit {
+                ($event:expr, $charged:ident) => {{
+                    let event = $event;
+                    let is_term_root = bounded_event_is_term_root(&event);
+                    match visitor.visit_with_control(event) {
+                        Ok(OwnedTermVisitControl::Continue) => {}
+                        Ok(OwnedTermVisitControl::SkipCurrentSubtree) => {
+                            self.work.truncate(subtree_base);
+                            if is_term_root && !visitor.retain_owned_nodes() {
+                                if let (Some(deferred), Some(len)) =
+                                    (self.deferred_magic.as_mut(), event_magic_base)
+                                {
+                                    deferred.truncate(len);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            fail!(OwnedTermVisitCursorRejection::Visitor(error), $charged);
+                        }
+                    }
+                    self.current_node = is_term_root.then_some(PendingOwnedTermNode {
+                        work_len: subtree_base,
+                        deferred_magic_len: event_magic_base,
+                    });
+                    $charged += 1;
+                }};
+            }
             match task {
                 BoundedVisitWork::End => {
                     emit!(OwnedTermBoundedVisitEvent::End, work_charged);
