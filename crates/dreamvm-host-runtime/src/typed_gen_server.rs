@@ -13,11 +13,13 @@
 //! need direct ETF access implement [`GenServer`] and use
 //! [`ServiceSpec::gen_server`](crate::ServiceSpec::gen_server).
 //!
-//! Typed mismatches go to channel-specific foreign callbacks. Projection or
-//! storage refusals go to the channel-specific typed decode-rejection
-//! callbacks, whose default stops with `system_limit` or `badarg`. Unknown
-//! calls stop with `{bad_call, Request}`, and unknown casts and info messages
-//! are dropped. Override the relevant callback when an open protocol is
+//! Typed mismatches go to channel-specific foreign callbacks. After an
+//! envelope selects a callback channel, payload projection or storage refusals
+//! go to its typed decode-rejection callback, whose default stops with
+//! `system_limit` or `badarg`. Storage refusal while selecting the envelope
+//! stops with `system_limit` before a callback channel exists. Unknown calls
+//! stop with `{bad_call, Request}`, and unknown casts and info messages are
+//! dropped. Override the relevant callback when an open protocol is
 //! intentional.
 
 use std::future::Future;
@@ -2484,6 +2486,28 @@ async fn serve_typed_owned<T: TypedGenServer>(
         reply_router,
     } = state;
     match delivery {
+        OpenGenServerDelivery::DecodeRejected { source, rejection } => {
+            crate::process_tier::retire_native_home_value(source);
+            match rejection {
+                OwnedDecodeRejection::Storage => {
+                    apply_action(
+                        tx,
+                        timer,
+                        pid,
+                        reply_router,
+                        service,
+                        TypedAction::Stop {
+                            reason: OwnedTerm::portable_atom(Atom::known("system_limit")),
+                        },
+                    )
+                    .await
+                }
+                rejection => {
+                    crate::process_tier::retire_native_home_value(rejection);
+                    panic!("open typed gen-server decoder rejected its envelope invariant")
+                }
+            }
+        }
         OpenGenServerDelivery::Call { msg, from } => {
             let dispatch = T::Calls::dispatch_owned(
                 service,

@@ -46,16 +46,16 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_user_io:host_write/2` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface: `dreamvm-native` (213 items, 9 modules)
+## The Rust SDK surface: `dreamvm-native` (217 items, 9 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 34 common-path items.
+`use dreamvm_native::prelude::*` names 35 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (34 items)
+### Curated prelude (35 items)
 
 - `Atom`
 - `AtomLimit`
@@ -69,6 +69,7 @@ The named modules below remain the complete facade.
 - `NoMessage`
 - `Node`
 - `NodeName`
+- `OwnedDecodeRejection`
 - `OwnedTerm`
 - `PendingWorkLimits`
 - `Pid`
@@ -92,7 +93,7 @@ The named modules below remain the complete facade.
 - `atom`
 - `calls`
 
-### `dreamvm_native::codec` (tier `candidate`, 20 items)
+### `dreamvm_native::codec` (tier `candidate`, 24 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -102,7 +103,11 @@ The named modules below remain the complete facade.
 | `Bytes` | `dreamvm-nif` |
 | `ConvError` | `dreamvm-nif` |
 | `Decode` | `dreamvm-nif` |
+| `DecodeCursor` | `dreamvm-nif` |
+| `DecodeCursorProgress` | `dreamvm-nif` |
+| `DecodeEvent` | `dreamvm-nif` |
 | `DecodeProgress` | `dreamvm-nif` |
+| `DecodeSkipState` | `dreamvm-nif` |
 | `Encode` | `dreamvm-nif` |
 | `EncodeContext` | `dreamvm-nif` |
 | `EncodeSource` | `dreamvm-nif` |

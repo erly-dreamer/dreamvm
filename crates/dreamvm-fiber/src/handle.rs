@@ -463,44 +463,16 @@ impl<'y> Fiber<'y> {
                     }
                     return delivery;
                 }
-                progress @ SelectedDeliveryProgress::RoleSelectionFailed { .. } => {
-                    let mut progress = progress;
-                    loop {
-                        let rejection = match &progress {
-                            SelectedDeliveryProgress::RoleSelectionFailed { failure, .. } => {
-                                failure.rejection
-                            }
-                            _ => unreachable!("selected role retry state"),
-                        };
-                        if rejection != dreamvm_term::OwnedTermRoleSelectionRejection::Storage {
-                            let SelectedDeliveryProgress::RoleSelectionFailed { failure, .. } =
-                                progress
-                            else {
-                                unreachable!("selected role retry state")
-                            };
-                            let source = failure.source;
-                            retire_contained(source);
-                            panic!("selected mailbox role selection invariant failed")
-                        }
-                        self.yield_decode_slice();
-                        progress = progress.retry_role_selection();
-                        match progress {
-                            SelectedDeliveryProgress::Ready {
-                                delivery,
-                                retired_source,
-                                ..
-                            } => {
-                                if let Some(source) = retired_source {
-                                    retire_contained(source);
-                                }
-                                return delivery;
-                            }
-                            failed @ SelectedDeliveryProgress::RoleSelectionFailed { .. } => {
-                                progress = failed;
-                            }
-                            _ => unreachable!("role retry produces ready or exact failure"),
-                        }
-                    }
+                SelectedDeliveryProgress::RoleSelectionFailed {
+                    failure,
+                    draft,
+                    scope,
+                    ..
+                } => {
+                    let rejection = failure.rejection;
+                    retire_contained(failure.source);
+                    retire_contained((failure.paths, draft, scope));
+                    panic!("selected mailbox role selection invariant failed: {rejection:?}")
                 }
                 SelectedDeliveryProgress::Failed { source, .. } => {
                     retire_contained(source);

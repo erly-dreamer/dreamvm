@@ -138,6 +138,14 @@ pub enum OpenGenServerDelivery {
         /// Exact `timeout` atom child retained from the fire envelope.
         message: OwnedTerm,
     },
+    /// Envelope projection or role storage was refused before a callback
+    /// protocol could be selected.
+    DecodeRejected {
+        /// Exact original mailbox source.
+        source: OwnedTerm,
+        /// Canonical codec rejection that prevented envelope selection.
+        rejection: OwnedDecodeRejection,
+    },
     /// One ordinary or malformed protocol message.
     Info(OwnedTerm),
 }
@@ -232,6 +240,42 @@ impl OpenGenServerDeliveryDraft {
     }
 }
 
+fn finish_open_role_selection(
+    result: Result<Vec<OwnedTerm>, OwnedTermRoleSelectionFailure>,
+    draft: OpenGenServerDeliveryDraft,
+    work_charged: usize,
+) -> OpenGenServerDeliveryProgress {
+    match result {
+        Ok(roles) => OpenGenServerDeliveryProgress::Ready {
+            delivery: draft
+                .finish(roles)
+                .expect("role selection matches open gen-server draft"),
+            retired_source: None,
+            work_charged,
+        },
+        Err(failure)
+            if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+        {
+            let OwnedTermRoleSelectionFailure { source, paths, .. } = failure;
+            drop(paths);
+            drop(draft);
+            OpenGenServerDeliveryProgress::Ready {
+                delivery: OpenGenServerDelivery::DecodeRejected {
+                    source,
+                    rejection: OwnedDecodeRejection::Storage,
+                },
+                retired_source: None,
+                work_charged,
+            }
+        }
+        Err(failure) => OpenGenServerDeliveryProgress::RoleSelectionFailed {
+            failure,
+            draft,
+            work_charged,
+        },
+    }
+}
+
 /// Bounded open gen-server classifier retaining one exact mailbox source.
 #[must_use = "open gen-server classification must resume or recover its source"]
 #[doc(hidden)]
@@ -251,16 +295,7 @@ pub enum OpenGenServerDeliveryProgress {
         /// Work charged by this slice.
         work_charged: usize,
     },
-    /// Source-cursor capacity must grow before retry.
-    NeedCapacity {
-        /// Exact retained classification session.
-        session: OpenGenServerDeliverySession,
-        /// Required capacity class.
-        request: OwnedDecodeCapacityRequest,
-        /// Work charged before the request.
-        work_charged: usize,
-    },
-    /// Exact child-root selection failed after the one source walk.
+    /// A non-storage child-root selection invariant failed after the source walk.
     RoleSelectionFailed {
         /// Original source and paths.
         failure: OwnedTermRoleSelectionFailure,
@@ -285,39 +320,6 @@ pub enum OpenGenServerDeliveryProgress {
         /// Work charged before failure.
         work_charged: usize,
     },
-}
-
-impl OpenGenServerDeliveryProgress {
-    /// Retry exact same-backing role selection after host storage refusal.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the retained envelope draft and its selected roles disagree,
-    /// which violates the classifier's internal schema invariant.
-    pub fn retry_role_selection(self) -> Self {
-        let Self::RoleSelectionFailed {
-            failure,
-            draft,
-            work_charged,
-        } = self
-        else {
-            return self;
-        };
-        match failure.source.select_same_backing_roles(failure.paths) {
-            Ok(selection) => Self::Ready {
-                delivery: draft
-                    .finish(selection.into_roles())
-                    .expect("role selection matches open gen-server draft"),
-                retired_source: None,
-                work_charged,
-            },
-            Err(failure) => Self::RoleSelectionFailed {
-                failure,
-                draft,
-                work_charged,
-            },
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -573,11 +575,6 @@ impl dreamvm_term::OwnedTermBoundedVisitor for EnvelopeHeaderVisitor {
 }
 
 impl OpenGenServerDeliverySession {
-    /// Envelope parsing retains only schema paths, so no document cursor grows.
-    pub fn reserve_cursor_capacity(self, _required: usize) -> Self {
-        self
-    }
-
     /// Read at most one bounded root announcement per work unit.
     ///
     /// # Panics
@@ -597,31 +594,47 @@ impl OpenGenServerDeliverySession {
                             work_charged: charged,
                         };
                     }
-                    return match self.source.select_same_backing_roles(paths) {
-                        Ok(selection) => OpenGenServerDeliveryProgress::Ready {
-                            delivery: draft
-                                .finish(selection.into_roles())
-                                .expect("envelope schema roles"),
-                            retired_source: None,
-                            work_charged: charged,
-                        },
-                        Err(failure) => OpenGenServerDeliveryProgress::RoleSelectionFailed {
-                            failure,
-                            draft,
-                            work_charged: charged,
-                        },
-                    };
+                    return finish_open_role_selection(
+                        self.source
+                            .select_same_backing_roles(paths)
+                            .map(|selection| selection.into_roles()),
+                        draft,
+                        charged,
+                    );
                 }
                 Err(request) => {
                     let Some((path, publish_reference)) = request.header_request() else {
-                        break;
+                        return OpenGenServerDeliveryProgress::Ready {
+                            delivery: OpenGenServerDelivery::DecodeRejected {
+                                source: self.source,
+                                rejection: OwnedDecodeRejection::Storage,
+                            },
+                            retired_source: None,
+                            work_charged: charged,
+                        };
                     };
                     if self.probe.headers.try_reserve(1).is_err() {
-                        break;
+                        return OpenGenServerDeliveryProgress::Ready {
+                            delivery: OpenGenServerDelivery::DecodeRejected {
+                                source: self.source,
+                                rejection: OwnedDecodeRejection::Storage,
+                            },
+                            retired_source: None,
+                            work_charged: charged,
+                        };
                     }
                     let (header, deferred_magic) = match read_header(&self.source, path.clone()) {
                         HeaderRead::Header(header, deferred_magic) => (header, deferred_magic),
-                        HeaderRead::Storage => break,
+                        HeaderRead::Storage => {
+                            return OpenGenServerDeliveryProgress::Ready {
+                                delivery: OpenGenServerDelivery::DecodeRejected {
+                                    source: self.source,
+                                    rejection: OwnedDecodeRejection::Storage,
+                                },
+                                retired_source: None,
+                                work_charged: charged,
+                            };
+                        }
                         HeaderRead::Failed => {
                             return OpenGenServerDeliveryProgress::Failed {
                                 source: self.source,
@@ -1179,8 +1192,8 @@ impl SelectedMetadata {
         SelectedDeliveryDraft::kernel(self.roles, kind)
     }
 
-    // Each call consumes one parser transition. The current task stays live
-    // across source-free allocation refusal; no metadata prefix is replayed.
+    // Each call consumes one parser transition. Allocation refusal leaves the
+    // current task intact so the owner can reject the exact source terminally.
     fn advance(&mut self, source: &OwnedTerm) -> Result<MetadataStep, MetadataRejection> {
         let Some(task) = self.tasks.last().cloned() else {
             return Ok(MetadataStep::Done);
@@ -1652,7 +1665,7 @@ pub enum SelectedDeliveryProgress<T: Decode> {
         /// Work charged before the request.
         work_charged: usize,
     },
-    /// Exact child-root selection failed after the one source walk.
+    /// A non-storage child-root selection invariant failed after the source walk.
     RoleSelectionFailed {
         /// Original source, paths, and typed rejection.
         failure: OwnedTermRoleSelectionFailure,
@@ -1680,49 +1693,6 @@ pub enum SelectedDeliveryProgress<T: Decode> {
         /// Work charged before failure.
         work_charged: usize,
     },
-}
-
-impl<T: Decode> SelectedDeliveryProgress<T> {
-    /// Retry an exact same-backing role selection after host storage refusal.
-    ///
-    /// Other progress variants pass through unchanged. Invalid paths,
-    /// cross-backing paths, and projection failures remain explicit so the
-    /// caller can treat them as authority invariants rather than replaying the
-    /// source walk.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the retained delivery draft and its selected roles disagree,
-    /// which violates the classifier's internal schema invariant.
-    pub fn retry_role_selection(self) -> Self {
-        let Self::RoleSelectionFailed {
-            failure,
-            draft,
-            scope,
-            work_charged,
-        } = self
-        else {
-            return self;
-        };
-        match failure.source.select_same_backing_roles(failure.paths) {
-            Ok(selection) => {
-                let delivery = draft
-                    .finish(selection.into_roles())
-                    .expect("role selection matches selected delivery draft");
-                Self::Ready {
-                    delivery: bind_scope(delivery, scope.as_ref()),
-                    retired_source: None,
-                    work_charged,
-                }
-            }
-            Err(failure) => Self::RoleSelectionFailed {
-                failure,
-                draft,
-                scope,
-                work_charged,
-            },
-        }
-    }
 }
 
 impl<T: Decode> SelectedDeliverySession<T> {
@@ -1777,23 +1747,65 @@ impl<T: Decode> SelectedDeliverySession<T> {
             };
         }
         let paths = std::mem::take(&mut draft.roles).into_boxed_slice();
-        match source.select_same_backing_roles(paths) {
-            Ok(selection) => SelectedDeliveryProgress::Ready {
+        Self::finish_role_selection(
+            source
+                .select_same_backing_roles(paths)
+                .map(|selection| selection.into_roles()),
+            draft,
+            scope,
+            work_charged,
+        )
+    }
+
+    fn finish_role_selection(
+        result: Result<Vec<OwnedTerm>, OwnedTermRoleSelectionFailure>,
+        draft: SelectedDeliveryDraft<T>,
+        scope: Option<ReplyScope>,
+        work_charged: usize,
+    ) -> SelectedDeliveryProgress<T> {
+        match result {
+            Ok(roles) => SelectedDeliveryProgress::Ready {
                 delivery: bind_scope(
                     draft
-                        .finish(selection.into_roles())
-                        .expect("envelope schema roles"),
+                        .finish(roles)
+                        .expect("role selection matches selected delivery draft"),
                     scope.as_ref(),
                 ),
                 retired_source: None,
                 work_charged,
             },
+            Err(failure)
+                if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+            {
+                let OwnedTermRoleSelectionFailure { source, paths, .. } = failure;
+                drop(paths);
+                drop((draft, scope));
+                SelectedDeliveryProgress::Ready {
+                    delivery: Delivery::DecodeRejected {
+                        source,
+                        rejection: OwnedDecodeRejection::Storage,
+                    },
+                    retired_source: None,
+                    work_charged,
+                }
+            }
             Err(failure) => SelectedDeliveryProgress::RoleSelectionFailed {
                 failure,
                 draft,
                 scope,
                 work_charged,
             },
+        }
+    }
+
+    fn storage_rejected(source: OwnedTerm, work_charged: usize) -> SelectedDeliveryProgress<T> {
+        SelectedDeliveryProgress::Ready {
+            delivery: Delivery::DecodeRejected {
+                source,
+                rejection: OwnedDecodeRejection::Storage,
+            },
+            retired_source: None,
+            work_charged,
         }
     }
 
@@ -1853,20 +1865,28 @@ impl<T: Decode> SelectedDeliverySession<T> {
                         }) => {
                             let mut paths = Vec::new();
                             if paths.try_reserve_exact(1).is_err() {
-                                self.phase = SelectedDeliveryPhase::Probe { source, probe };
-                                return SelectedDeliveryProgress::Pending {
-                                    session: self,
-                                    work_charged: charged,
-                                };
+                                return Self::storage_rejected(source, charged);
                             }
                             paths.push(payload.clone());
-                            let selection = match source.clone().select_same_backing_roles(paths.into_boxed_slice()) {
+                            let selection = match source
+                                .clone()
+                                .select_same_backing_roles(paths.into_boxed_slice())
+                            {
                                 Ok(selection) => selection,
-                                Err(failure) if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
-                                    self.phase = SelectedDeliveryPhase::Probe { source, probe };
-                                    return SelectedDeliveryProgress::Pending { session: self, work_charged: charged };
+                                Err(failure)
+                                    if failure.rejection
+                                        == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+                                {
+                                    drop((failure.source, failure.paths));
+                                    return Self::storage_rejected(source, charged);
                                 }
-                                Err(_) => return SelectedDeliveryProgress::Failed { source, work_charged: charged },
+                                Err(failure) => {
+                                    drop((failure.source, failure.paths));
+                                    return SelectedDeliveryProgress::Failed {
+                                        source,
+                                        work_charged: charged,
+                                    };
+                                }
                             };
                             let payload_source = selection
                                 .into_roles()
@@ -1881,18 +1901,10 @@ impl<T: Decode> SelectedDeliverySession<T> {
                         }
                         Err(request) => {
                             let Some((path, publish_reference)) = request.header_request() else {
-                                self.phase = SelectedDeliveryPhase::Probe { source, probe };
-                                return SelectedDeliveryProgress::Pending {
-                                    session: self,
-                                    work_charged: charged,
-                                };
+                                return Self::storage_rejected(source, charged);
                             };
                             if probe.headers.try_reserve(1).is_err() {
-                                self.phase = SelectedDeliveryPhase::Probe { source, probe };
-                                return SelectedDeliveryProgress::Pending {
-                                    session: self,
-                                    work_charged: charged,
-                                };
+                                return Self::storage_rejected(source, charged);
                             }
                             let (header, deferred_magic) = match read_header(&source, path.clone())
                             {
@@ -1900,11 +1912,7 @@ impl<T: Decode> SelectedDeliverySession<T> {
                                     (header, deferred_magic)
                                 }
                                 HeaderRead::Storage => {
-                                    self.phase = SelectedDeliveryPhase::Probe { source, probe };
-                                    return SelectedDeliveryProgress::Pending {
-                                        session: self,
-                                        work_charged: charged,
-                                    };
+                                    return Self::storage_rejected(source, charged);
                                 }
                                 HeaderRead::Failed => {
                                     return SelectedDeliveryProgress::Failed {
@@ -1958,18 +1966,10 @@ impl<T: Decode> SelectedDeliverySession<T> {
                             };
                         }
                         Ok(MetadataStep::Storage) => {
-                            self.phase = SelectedDeliveryPhase::Metadata { source, state };
-                            return SelectedDeliveryProgress::Pending {
-                                session: self,
-                                work_charged: charged,
-                            };
+                            return Self::storage_rejected(source, charged);
                         }
                         Err(MetadataRejection::Storage) => {
-                            self.phase = SelectedDeliveryPhase::Metadata { source, state };
-                            return SelectedDeliveryProgress::Pending {
-                                session: self,
-                                work_charged: charged,
-                            };
+                            return Self::storage_rejected(source, charged);
                         }
                         Err(MetadataRejection::Projection) => {
                             return SelectedDeliveryProgress::Failed {
@@ -2207,14 +2207,8 @@ mod tests {
                     drop(retired_source);
                     return delivery;
                 }
-                progress @ SelectedDeliveryProgress::RoleSelectionFailed { .. } => {
-                    match progress.retry_role_selection() {
-                        SelectedDeliveryProgress::Ready { delivery, .. } => return delivery,
-                        SelectedDeliveryProgress::RoleSelectionFailed { failure, .. } => {
-                            panic!("role selection rejected: {:?}", failure.rejection)
-                        }
-                        _ => unreachable!("role retry terminal"),
-                    }
+                SelectedDeliveryProgress::RoleSelectionFailed { failure, .. } => {
+                    panic!("role selection rejected: {:?}", failure.rejection)
                 }
                 SelectedDeliveryProgress::Failed { .. } => panic!("delivery decode failed"),
             }
@@ -2291,14 +2285,6 @@ mod tests {
                 OpenGenServerDeliveryProgress::Pending {
                     session: pending, ..
                 } => session = pending,
-                OpenGenServerDeliveryProgress::NeedCapacity {
-                    session: pending,
-                    request: OwnedDecodeCapacityRequest::CursorWork(required),
-                    ..
-                } => session = pending.reserve_cursor_capacity(required),
-                OpenGenServerDeliveryProgress::NeedCapacity {
-                    session: pending, ..
-                } => session = pending,
                 OpenGenServerDeliveryProgress::Ready {
                     delivery,
                     retired_source,
@@ -2307,20 +2293,80 @@ mod tests {
                     drop(retired_source);
                     return delivery;
                 }
-                progress @ OpenGenServerDeliveryProgress::RoleSelectionFailed { .. } => {
-                    match progress.retry_role_selection() {
-                        OpenGenServerDeliveryProgress::Ready { delivery, .. } => return delivery,
-                        OpenGenServerDeliveryProgress::RoleSelectionFailed { failure, .. } => {
-                            panic!("open role selection rejected: {:?}", failure.rejection)
-                        }
-                        _ => unreachable!("open role retry terminal"),
-                    }
+                OpenGenServerDeliveryProgress::RoleSelectionFailed { failure, .. } => {
+                    panic!("open role selection rejected: {:?}", failure.rejection)
                 }
                 OpenGenServerDeliveryProgress::Failed { .. } => {
                     panic!("open gen-server classification failed")
                 }
             }
         }
+    }
+
+    #[test]
+    fn selected_storage_role_refusal_becomes_source_preserving_delivery() {
+        let source = OwnedTerm::portable_atom(Atom::known("complete_source"));
+        let original = source.clone();
+        let failure = OwnedTermRoleSelectionFailure {
+            source,
+            paths: vec![OwnedTermRolePath::root()].into_boxed_slice(),
+            rejection: dreamvm_term::OwnedTermRoleSelectionRejection::Storage,
+        };
+
+        let progress = SelectedDeliverySession::<Atom>::finish_role_selection(
+            Err(failure),
+            SelectedDeliveryDraft::foreign(),
+            None,
+            2,
+        );
+        let SelectedDeliveryProgress::Ready {
+            delivery:
+                Delivery::DecodeRejected {
+                    source,
+                    rejection: OwnedDecodeRejection::Storage,
+                },
+            retired_source: None,
+            work_charged: 2,
+        } = progress
+        else {
+            panic!("storage role refusal must be one terminal delivery")
+        };
+        assert!(source.has_same_retained_root(&original));
+        assert_eq!(
+            decode_owned::<Atom>(OwnedDecodeSession::new(source)).as_str(),
+            "complete_source"
+        );
+    }
+
+    #[test]
+    fn open_storage_role_refusal_becomes_source_preserving_delivery() {
+        let source = OwnedTerm::portable_atom(Atom::known("complete_source"));
+        let original = source.clone();
+        let failure = OwnedTermRoleSelectionFailure {
+            source,
+            paths: vec![OwnedTermRolePath::root()].into_boxed_slice(),
+            rejection: dreamvm_term::OwnedTermRoleSelectionRejection::Storage,
+        };
+
+        let progress =
+            finish_open_role_selection(Err(failure), OpenGenServerDeliveryDraft::info(), 2);
+        let OpenGenServerDeliveryProgress::Ready {
+            delivery:
+                OpenGenServerDelivery::DecodeRejected {
+                    source,
+                    rejection: OwnedDecodeRejection::Storage,
+                },
+            retired_source: None,
+            work_charged: 2,
+        } = progress
+        else {
+            panic!("storage role refusal must be one terminal open delivery")
+        };
+        assert!(source.has_same_retained_root(&original));
+        assert_eq!(
+            decode_owned::<Atom>(OwnedDecodeSession::new(source)).as_str(),
+            "complete_source"
+        );
     }
 
     fn decode_owned<T: Decode>(mut session: OwnedDecodeSession<T>) -> T {

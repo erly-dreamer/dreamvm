@@ -14,8 +14,8 @@ use sdk::bif::{
     RegionSetListVisit, TermRefListItem, bif,
 };
 use sdk::codec::{
-    BeamException, BuiltTerm, ConvError, DecodeProgress, EncodeContext, NodeId,
-    RegionSetTermBuildRejection, TermDocument,
+    BeamException, BuiltTerm, ConvError, DecodeCursor, DecodeProgress, EncodeContext,
+    RegionSetTermBuildRejection,
 };
 use sdk::embed::{
     AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamBootErrorNodeExt,
@@ -604,16 +604,23 @@ impl<T> Encode for WireMarker<T> {
 
 impl<T> Decode for WireMarker<T> {
     type State = <() as Decode>::State;
-    fn begin_decode(document: &TermDocument, node: NodeId) -> Result<Self::State, ConvError> {
-        <()>::begin_decode(document, node)
+    fn begin_decode() -> Self::State {
+        <()>::begin_decode()
     }
     fn resume_decode(
         state: &mut Self::State,
-        document: &TermDocument,
+        cursor: &mut DecodeCursor,
         work_budget: usize,
     ) -> DecodeProgress<Self> {
-        match <()>::resume_decode(state, document, work_budget) {
+        match <()>::resume_decode(state, cursor, work_budget) {
             DecodeProgress::Pending { work_charged } => DecodeProgress::Pending { work_charged },
+            DecodeProgress::NeedCursorCapacity {
+                work_charged,
+                required,
+            } => DecodeProgress::NeedCursorCapacity {
+                work_charged,
+                required,
+            },
             DecodeProgress::NeedCapacity {
                 work_charged,
                 additional,
@@ -633,6 +640,13 @@ impl<T> Decode for WireMarker<T> {
                 work_charged,
             } => DecodeProgress::Failed {
                 error,
+                work_charged,
+            },
+            DecodeProgress::Rejected {
+                rejection,
+                work_charged,
+            } => DecodeProgress::Rejected {
+                rejection,
                 work_charged,
             },
         }

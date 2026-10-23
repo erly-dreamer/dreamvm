@@ -5970,14 +5970,8 @@ mod detached_reply_tests {
                     drop(retired_source);
                     return delivery;
                 }
-                progress @ SelectedDeliveryProgress::RoleSelectionFailed { .. } => {
-                    match progress.retry_role_selection() {
-                        SelectedDeliveryProgress::Ready { delivery, .. } => return delivery,
-                        SelectedDeliveryProgress::RoleSelectionFailed { failure, .. } => {
-                            panic!("role selection rejected: {:?}", failure.rejection)
-                        }
-                        _ => unreachable!("role retry terminal"),
-                    }
+                SelectedDeliveryProgress::RoleSelectionFailed { failure, .. } => {
+                    panic!("role selection rejected: {:?}", failure.rejection)
                 }
                 SelectedDeliveryProgress::Failed { .. } => panic!("delivery decode failed"),
             }

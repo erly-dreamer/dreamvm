@@ -857,11 +857,12 @@ decodes and replies directly from DREAM terms, preserving alias tags and
 shared binary backing. Typed timeout fields and `HibernateAfter::After` accept
 `Duration`; typed stop, terminate, and resume-failure reasons use `OwnedTerm`.
 After dequeue, selected typed decoding completes synchronously on the host task
-through fixed positive work slices. Pending and capacity outcomes retain the
-same decode session and exact source; cursor growth either resumes that session
-or returns its source to the foreign-message path. Document and typed-output
-storage refusal yields the host thread before retry. That yield is not Tokio
-cooperation. Decoder scratch therefore never crosses an asynchronous
+through fixed positive work slices. Pending retains the same decode session
+only while budgeted source work remains. Cursor capacity is admitted before
+the session resumes; refusal returns `Delivery::DecodeRejected` with the
+complete original envelope and the `Storage` cause. Header, metadata, role,
+and output storage refusal is terminal for that delivery and is never retried
+as foreign input. Decoder scratch therefore never crosses an asynchronous
 suspension and does not need to implement `Send`, while the completed decoded
 value retains the callback protocol's existing `Send` bound.
 In the selected composition, the mailbox classifier has already validated a
@@ -1059,9 +1060,11 @@ retains independently owned committed results until their consumer retires them.
 
 Async and Thread homes classify their
 owned result synchronously in bounded positive work slices after all resident
-borrows end. The classifier retains its source and workspace through cursor
-capacity or storage refusal without reconstructing or reclassifying it. An
-internal ownership invariant fails through the body's contained panic terminal.
+borrows end. Pending means budgeted work remains in the same classifier
+session. A cursor capacity request is admitted before resuming; storage refusal
+returns one terminal `Delivery::DecodeRejected` carrying the complete source
+and canonical cause. Non-storage role or schema failures remain loud contained
+invariant failures.
 
 Async and Thread `apply` and `apply_caught` lend the same exclusive context to an
 interpreted child through ordinary callable and loading authority. The

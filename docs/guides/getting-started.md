@@ -160,6 +160,12 @@ Handlers take `&mut self`, so the state is plain owned Rust data with no locks
 around it. Only one message is handled at a time, which is what makes that
 safe.
 
+If DREAM cannot retain a selected message because host storage is unavailable,
+the typed service stops with `system_limit` before invoking a channel callback.
+Once a call, cast, or info payload has been selected, its decode-rejection
+callback can inspect the complete original input and codec cause. Typed shape
+mismatches still use the foreign callbacks.
+
 ## Start the VM and talk to it
 
 ```rust

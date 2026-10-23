@@ -56,7 +56,6 @@ use dreamvm_sched::{
     ChildAdmission, ChildConfig, ChildPlan, ChildSeat, ChildSpawnError, ProcessLinkWitness,
 };
 
-use dreamvm_term::OwnedTermRoleSelectionRejection;
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};
 
 use erly_symbols::{Atom, NodeName};

@@ -28,21 +28,6 @@ pub(super) fn drive_selected_task_bridge_delivery<T: Decode>(
                 failure,
                 draft,
                 scope,
-                work_charged,
-            } if failure.rejection == OwnedTermRoleSelectionRejection::Storage => {
-                std::thread::yield_now();
-                SelectedDeliveryProgress::RoleSelectionFailed {
-                    failure,
-                    draft,
-                    scope,
-                    work_charged,
-                }
-                .retry_role_selection()
-            }
-            SelectedDeliveryProgress::RoleSelectionFailed {
-                failure,
-                draft,
-                scope,
                 ..
             } => {
                 let rejection = failure.rejection;

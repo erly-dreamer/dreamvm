@@ -1939,7 +1939,7 @@ impl ReceiveTimeout {
 
 async fn classify_owned_gen_server_message(
     source: dreamvm_term::OwnedTerm,
-) -> Option<dreamvm_messaging::OpenGenServerDelivery> {
+) -> dreamvm_messaging::OpenGenServerDelivery {
     use dreamvm_messaging::{OpenGenServerDeliveryProgress, classify_open_gen_server};
 
     let mut progress = classify_open_gen_server(source).resume(64);
@@ -1949,20 +1949,14 @@ async fn classify_owned_gen_server_message(
                 tokio::task::yield_now().await;
                 progress = session.resume(64);
             }
-            OpenGenServerDeliveryProgress::NeedCapacity {
-                session,
-                request: dreamvm_nif::OwnedDecodeCapacityRequest::CursorWork(required),
-                ..
-            } => {
-                progress = session.reserve_cursor_capacity(required).resume(64);
-            }
-            OpenGenServerDeliveryProgress::NeedCapacity { session, .. } => {
-                tokio::task::yield_now().await;
-                progress = session.resume(64);
-            }
-            retry @ OpenGenServerDeliveryProgress::RoleSelectionFailed { .. } => {
-                tokio::task::yield_now().await;
-                progress = retry.retry_role_selection();
+            OpenGenServerDeliveryProgress::RoleSelectionFailed { failure, draft, .. } => {
+                let rejection = failure.rejection;
+                crate::process_tier::retire_native_home_value((
+                    failure.source,
+                    failure.paths,
+                    draft,
+                ));
+                panic!("open gen-server role selection invariant failed: {rejection:?}");
             }
             OpenGenServerDeliveryProgress::Ready {
                 delivery,
@@ -1970,11 +1964,11 @@ async fn classify_owned_gen_server_message(
                 ..
             } => {
                 drop(retired_source);
-                return Some(delivery);
+                return delivery;
             }
             OpenGenServerDeliveryProgress::Failed { source, .. } => {
-                drop(source);
-                return None;
+                crate::process_tier::retire_native_home_value(source);
+                panic!("open gen-server envelope projection invariant failed");
             }
         }
     }
@@ -2161,9 +2155,7 @@ async fn drive_inner<D: HostedDriver>(
         let Ok(event) = event else { break };
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-                let Some(delivery) = classify_owned_gen_server_message(dream_term).await else {
-                    continue;
-                };
+                let delivery = classify_owned_gen_server_message(dream_term).await;
                 let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
                     continue;
                 };
@@ -2375,9 +2367,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
         let Some(event) = next else { break };
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-                let Some(delivery) = classify_owned_gen_server_message(dream_term).await else {
-                    continue;
-                };
+                let delivery = classify_owned_gen_server_message(dream_term).await;
                 let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
                     continue;
                 };
@@ -2482,6 +2472,28 @@ async fn serve_one_facade_owned<G: RawGenServer>(
     use dreamvm_messaging::OpenGenServerDelivery;
 
     match delivery {
+        OpenGenServerDelivery::DecodeRejected { source, rejection } => {
+            crate::process_tier::retire_native_home_value(source);
+            match rejection {
+                dreamvm_nif::OwnedDecodeRejection::Storage => {
+                    apply_selected_facade_action::<G>(
+                        tx,
+                        timer,
+                        pid,
+                        state.reply_router,
+                        raw::Action::Stop {
+                            reason: EtfTerm::Atom(Atom::known("system_limit")),
+                            state: state.inner,
+                        },
+                    )
+                    .await
+                }
+                rejection => {
+                    crate::process_tier::retire_native_home_value(rejection);
+                    panic!("open gen-server decoder rejected its envelope invariant")
+                }
+            }
+        }
         OpenGenServerDelivery::Call { msg, from } => {
             let caller = from.caller().to_erly();
             let request = match dreamvm_etf::owned_to_etf(msg) {

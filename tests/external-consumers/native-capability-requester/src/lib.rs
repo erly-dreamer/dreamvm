@@ -1084,31 +1084,35 @@ mod tests {
         let target = process.pid().clone();
         let (armed, armed_rx) = std::sync::mpsc::channel();
         let (reason, reason_rx) = std::sync::mpsc::channel();
-        let observer=vm.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
-            let _monitor=context.monitor(target).await.unwrap();
-            context.ready();
-            armed.send(()).unwrap();
-            while let Some(delivery)=context.recv::<()>().await {
-                if let Delivery::Down {reason:source,..}=delivery {
-                    let mut session=sdk::codec::OwnedDecodeSession::<Atom>::new(source);
-                    let value=loop {match session.resume(64) {
-                        sdk::codec::OwnedDecodeProgress::Pending {session:pending,..}=>session=pending,
-                        sdk::codec::OwnedDecodeProgress::NeedCapacity {session:pending,request:sdk::codec::OwnedDecodeCapacityRequest::CursorWork(required),..}=>session=pending.reserve_cursor_capacity(required).unwrap_or_else(|_|panic!("scalar reason cursor capacity")),
-                        sdk::codec::OwnedDecodeProgress::Ready {value,..}=>break value,
-                        _=>panic!("the original terminal reason is one atom"),
-                    }};
-                    reason.send(value).unwrap();
-                    break;
+        let observer = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+                let _monitor = context.monitor(target).await.unwrap();
+                context.ready();
+                armed.send(()).unwrap();
+                while let Some(delivery) = context.recv::<()>().await {
+                    if let Delivery::Down { reason: source, .. } = delivery {
+                        let decoded = sdk::codec::OwnedDecodeSession::<Atom>::drive(source, 64)
+                            .map(|(source, value)| {
+                                drop(source);
+                                value
+                            });
+                        reason.send(decoded).unwrap();
+                        break;
+                    }
                 }
-            }
-            Ok(())
-        })).unwrap();
+                Ok(())
+            }))
+            .unwrap();
         armed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         process.send_blocking(()).unwrap();
-        assert_eq!(
-            reason_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            atom("system_limit")
-        );
+        let value = reason_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_or_else(|(source, rejection)| {
+                panic!("monitor reason decode was refused: {rejection:?}; source {source:?}")
+            });
+        assert_eq!(value, atom("system_limit"));
         assert_eq!(drops.load(Ordering::Relaxed), 2);
         drop((process, observer));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

@@ -7,7 +7,7 @@ use dreamvm_messaging::{
     Delivery, OpenGenServerDelivery, OpenGenServerDeliveryProgress, classify,
     classify_open_gen_server,
 };
-use dreamvm_nif::{Decode, OwnedDecodeCapacityRequest, OwnedTerm};
+use dreamvm_nif::{Decode, OwnedTerm};
 use dreamvm_term::{
     AtomIndex, NodeIdentityReservation, Pid, PreparedTermBuildPlan, Ref, SchedulerTermLease,
     TermBuildRootMap, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
@@ -89,17 +89,11 @@ fn open_delivery(source: OwnedTerm) -> OpenGenServerDelivery {
     loop {
         match session.resume(64) {
             OpenGenServerDeliveryProgress::Pending { session: next, .. } => session = next,
-            OpenGenServerDeliveryProgress::NeedCapacity {
-                session: next,
-                request: OwnedDecodeCapacityRequest::CursorWork(required),
-                ..
-            } => session = next.reserve_cursor_capacity(required),
-            OpenGenServerDeliveryProgress::NeedCapacity { session: next, .. } => session = next,
-            progress @ OpenGenServerDeliveryProgress::RoleSelectionFailed { .. } => {
-                return match progress.retry_role_selection() {
-                    OpenGenServerDeliveryProgress::Ready { delivery, .. } => delivery,
-                    _ => panic!("open role selection retry failed"),
-                };
+            OpenGenServerDeliveryProgress::RoleSelectionFailed { failure, .. } => {
+                panic!(
+                    "open role selection invariant failed: {:?}",
+                    failure.rejection
+                )
             }
             OpenGenServerDeliveryProgress::Ready {
                 delivery,
@@ -126,13 +120,13 @@ fn typed_delivery<T: Decode>(source: OwnedTerm) -> Delivery<T> {
                 required_cursor_work,
                 ..
             } => session = next.reserve_cursor_capacity(required_cursor_work),
-            progress @ dreamvm_messaging::SelectedDeliveryProgress::RoleSelectionFailed {
-                ..
+            dreamvm_messaging::SelectedDeliveryProgress::RoleSelectionFailed {
+                failure, ..
             } => {
-                return match progress.retry_role_selection() {
-                    dreamvm_messaging::SelectedDeliveryProgress::Ready { delivery, .. } => delivery,
-                    _ => panic!("typed role selection retry failed"),
-                };
+                panic!(
+                    "typed role selection invariant failed: {:?}",
+                    failure.rejection
+                )
             }
             dreamvm_messaging::SelectedDeliveryProgress::Ready {
                 delivery,
