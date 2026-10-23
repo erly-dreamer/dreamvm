@@ -315,6 +315,10 @@ impl RegionSetOwner {
         minor: PreparedB5Minor,
         retirement: B5RetirementPlan,
     ) -> Option<B5RetirementIncident> {
+        #[cfg(feature = "test-observability")]
+        let candidate_bytes = candidate
+            .requested_bytes()
+            .expect("a prepared in-place Minor retains its Young backing");
         let source = self
             .core
             .as_deref_mut()
@@ -408,9 +412,7 @@ impl RegionSetOwner {
                     kind,
                     phase: crate::collection_allocation_observation::CollectionAllocationPhase::Committed,
                     source_bytes: retirement.requested_bytes,
-                    candidate_bytes: self
-                        .requested_bytes()
-                        .expect("the in-place Minor retains its physical layout"),
+                    candidate_bytes,
                 },
             );
         }
@@ -1909,6 +1911,25 @@ pub(super) fn appended_cold_heap_word_stock(
     }
     let mut stock = RegionSetHeapWordObservation::default();
     for slot in &core.cold[start..end] {
+        let words = slot.record.ordinary_heap_words()?;
+        if words != 0 {
+            stock.include_cold(slot.age, slot.placement, words)?;
+        }
+    }
+    Ok(stock)
+}
+
+pub(super) fn appended_cold_heap_word_stock_for_slots(
+    core: &RegionSetCore,
+    indices: impl IntoIterator<Item = usize>,
+) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
+    let mut stock = RegionSetHeapWordObservation::default();
+    for index in indices {
+        let slot = core
+            .cold
+            .get(index)
+            .filter(|slot| !slot.record.is_vacant())
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
         let words = slot.record.ordinary_heap_words()?;
         if words != 0 {
             stock.include_cold(slot.age, slot.placement, words)?;

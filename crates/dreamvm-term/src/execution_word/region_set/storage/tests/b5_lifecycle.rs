@@ -47,6 +47,13 @@ fn b5_minor_promotes_only_the_previous_young_survivors_after_growth() {
         .ok()
         .expect("growth relocates the existing survivor boundary");
     owner = grown.owner;
+    let old_backing = LiveB5Source::open(&owner)
+        .unwrap()
+        .core
+        .old
+        .words
+        .as_ptr()
+        .addr();
     let fresh = owner
         .try_append_rooted_snapshot_cons(
             &grown.roots,
@@ -70,6 +77,10 @@ fn b5_minor_promotes_only_the_previous_young_survivors_after_growth() {
         (2, 2),
         "only the prior survivor promotes; the later append remains young"
     );
+    let after_minor = LiveB5Source::open(&second.owner).unwrap();
+    assert_eq!(after_minor.core.old.words.as_ptr().addr(), old_backing);
+    assert_eq!(after_minor.descriptor.old_len, 2);
+    drop(after_minor);
 
     let full = second
         .owner
@@ -98,6 +109,128 @@ fn b5_minor_promotes_only_the_previous_young_survivors_after_growth() {
         .expect("the next minor distinguishes full survivors from fresh data");
     assert_eq!(after_full.owner.generation_word_lens(), (2, 4));
     after_full.owner.close();
+}
+
+#[test]
+fn b5_minor_keeps_old_store_and_reuses_a_dead_young_cold_slot_by_generation() {
+    let domain = Domain::new();
+    let store = persistent_store(&domain);
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(big_int(ResidentBigIntSign::Negative, &[7, 1]))]
+                .into_boxed_slice(),
+            hamt_descriptors: vec![hamt_descriptor_for_store_generation(
+                &store,
+                0,
+                BinaryLeaseGeneration::Old,
+            )]
+            .into_boxed_slice(),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let grown = owner
+        .grow_stopped(
+            Box::new([]),
+            B5Growth {
+                young_capacity: 0,
+                old_capacity: 8,
+                cold_capacity: 4,
+            },
+        )
+        .ok()
+        .expect("the old owner is admitted before preserving Minor");
+    owner = grown.owner;
+    let old_map = owner
+        .descriptor_reference(NonZeroU32::new(1).unwrap())
+        .unwrap();
+    let stale_young = owner
+        .descriptor_reference(NonZeroU32::new(2).unwrap())
+        .unwrap();
+    let before = LiveB5Source::open(&owner).unwrap();
+    let cold_backing = before.core.cold.as_ptr().addr();
+    let old_backing = before.core.old.words.as_ptr().addr();
+    let store_pointer = Arc::as_ptr(&before.core.cold[0].record.hamt().store);
+    let store_count = Arc::strong_count(&before.core.cold[0].record.hamt().store);
+    assert_eq!(before.descriptor.cold_len, 2);
+    drop(before);
+
+    let minor = owner
+        .collect_stopped_for(&domain.lease, Box::new([]), B5CollectionMode::Minor, None)
+        .ok()
+        .expect("Old HAMT storage survives while an unrooted Young record dies");
+    owner = minor.owner;
+    let after_minor = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(after_minor.core.cold.as_ptr().addr(), cold_backing);
+    assert_eq!(after_minor.core.old.words.as_ptr().addr(), old_backing);
+    assert_eq!(after_minor.descriptor.old_capacity, 8);
+    assert_eq!(after_minor.descriptor.cold_len, 2);
+    assert_eq!(after_minor.core.cold_occupied, 1);
+    assert_eq!(after_minor.core.young_cold_slots.as_slice(), []);
+    assert_eq!(after_minor.core.free_cold_slots.as_slice(), [1]);
+    assert!(after_minor.core.cold[1].record.is_vacant());
+    assert_eq!(
+        after_minor.core.cold[1].generation,
+        stale_young.generation.successor().unwrap()
+    );
+    let retained_store = &after_minor.core.cold[0].record.hamt().store;
+    assert_eq!(Arc::as_ptr(retained_store), store_pointer);
+    assert_eq!(Arc::strong_count(retained_store), store_count);
+    drop(after_minor);
+    let current_map = owner
+        .descriptor_reference(NonZeroU32::new(1).unwrap())
+        .unwrap();
+    assert_eq!(current_map.generation, old_map.generation);
+    let current_store = owner.project_hamt_descriptor(current_map).unwrap();
+    assert!(Arc::ptr_eq(&current_store.store, &store));
+    drop(current_store);
+    assert!(matches!(
+        owner.project_descriptor(stale_young),
+        Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
+            | Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+    ));
+
+    let build = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let integer = builder.integer_from_magnitude(true, &[19, 2])?;
+        builder.select_result(integer)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            build,
+        )
+        .unwrap();
+    let after_reuse = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(after_reuse.descriptor.cold_len, 2);
+    assert_eq!(after_reuse.core.cold_occupied, 2);
+    assert!(after_reuse.core.free_cold_slots.is_empty());
+    assert_eq!(after_reuse.core.young_cold_slots.as_slice(), [1]);
+    assert_eq!(
+        after_reuse.core.cold[1].generation,
+        stale_young.generation.successor().unwrap()
+    );
+    assert_eq!(
+        Arc::as_ptr(&after_reuse.core.cold[0].record.hamt().store),
+        store_pointer
+    );
+    drop(after_reuse);
+    assert!(matches!(
+        owner.project_descriptor(stale_young),
+        Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
+            | Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+    ));
+    owner.close();
 }
 
 #[test]

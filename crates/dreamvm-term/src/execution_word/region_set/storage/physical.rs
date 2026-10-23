@@ -511,6 +511,39 @@ impl RegionSetCore {
             .push(u32::try_from(index).expect("cold indices fit their wire slot"));
     }
 
+    pub(super) fn reuse_vacant_record(&mut self, index: usize, record: ColdRecord) -> bool {
+        if record.is_vacant()
+            || self
+                .cold
+                .get(index)
+                .is_none_or(|slot| !slot.record.is_vacant())
+            || self.free_cold_slots.last().copied() != u32::try_from(index).ok()
+        {
+            return false;
+        }
+        let boxed_record_bytes = self
+            .boxed_record_bytes
+            .checked_add(record.boxed_requested_bytes())
+            .expect("prepared cold capacity bounds every owned box extent");
+        let cold_occupied = self
+            .cold_occupied
+            .checked_add(1)
+            .expect("occupied cold slots are bounded by capacity");
+        let generation = self.cold[index].generation;
+        self.free_cold_slots.pop();
+        self.cold[index] = ColdSlot {
+            generation,
+            age: HeapObjectAge::Fresh,
+            placement: HeapObjectPlacement::Heap,
+            record,
+        };
+        self.young_cold_slots
+            .push(u32::try_from(index).expect("cold indices fit their wire slot"));
+        self.cold_occupied = cold_occupied;
+        self.boxed_record_bytes = boxed_record_bytes;
+        true
+    }
+
     pub(super) fn cold_is_vacant(&self, index: usize) -> bool {
         self.cold
             .get(index)
@@ -564,7 +597,10 @@ impl RegionSetCore {
                 .get(index)
                 .expect("a prepared dead slot retains its directory ordinal");
             assert!(!slot.record.is_vacant());
-            (slot.age != HeapObjectAge::Old, slot.record.boxed_requested_bytes())
+            (
+                slot.age != HeapObjectAge::Old,
+                slot.record.boxed_requested_bytes(),
+            )
         };
         let record = std::mem::replace(&mut self.cold[index].record, ColdRecord::Vacant);
         if was_young {
@@ -604,7 +640,8 @@ impl RegionSetCore {
             .checked_sub(1)
             .expect("the withdrawn cold slot is occupied");
         if slot.age != HeapObjectAge::Old {
-            let index_u32 = u32::try_from(self.cold.len()).expect("cold indices fit their wire slot");
+            let index_u32 =
+                u32::try_from(self.cold.len()).expect("cold indices fit their wire slot");
             let position = self
                 .young_cold_slots
                 .iter()

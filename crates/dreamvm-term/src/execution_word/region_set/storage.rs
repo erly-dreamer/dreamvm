@@ -7172,6 +7172,46 @@ struct DescriptorRecordPlan {
     index: usize,
 }
 
+struct ColdSlotAppendPlan {
+    indices: Vec<usize>,
+    cold_len: usize,
+}
+
+fn prepare_cold_slot_append(
+    source: &LiveB5Source<'_>,
+    count: usize,
+) -> Result<Option<ColdSlotAppendPlan>, B5BuildRejection> {
+    let core = source.core;
+    let reused = count.min(core.free_cold_slots.len());
+    let appended = count - reused;
+    if appended
+        > core
+            .descriptor
+            .cold_capacity
+            .saturating_sub(core.cold.len())
+    {
+        return Ok(None);
+    }
+    let cold_len = core
+        .cold
+        .len()
+        .checked_add(appended)
+        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(count)
+        .map_err(|_| B5BuildRejection::AllocationFailure)?;
+    for offset in 0..reused {
+        let free_index = core.free_cold_slots[core.free_cold_slots.len() - 1 - offset] as usize;
+        if !core.cold_is_vacant(free_index) {
+            return Err(B5BuildRejection::MissingDescriptorInput);
+        }
+        indices.push(free_index);
+    }
+    indices.extend(core.cold.len()..cold_len);
+    Ok(Some(ColdSlotAppendPlan { indices, cold_len }))
+}
+
 struct B5LayoutPlan {
     descriptor: Option<CanonicalDescriptor>,
     records: Box<[DescriptorRecordPlan]>,
@@ -8640,17 +8680,16 @@ impl<'owner> LiveB5Source<'owner> {
                             source_index,
                         },
                     )?;
-                let pointer = if collection.preserve_old
-                    && direct.destination_space == DirectSpace::Old
-                {
-                    destination_direct_pointer(self.core, DirectSpace::Old, destination_index)?
-                } else {
-                    destination_direct_pointer(
-                        destination_base,
-                        direct.destination_space,
-                        destination_index,
-                    )?
-                };
+                let pointer =
+                    if collection.preserve_old && direct.destination_space == DirectSpace::Old {
+                        destination_direct_pointer(self.core, DirectSpace::Old, destination_index)?
+                    } else {
+                        destination_direct_pointer(
+                            destination_base,
+                            direct.destination_space,
+                            destination_index,
+                        )?
+                    };
                 work.direct_references_rewritten = work
                     .direct_references_rewritten
                     .checked_add(1)
@@ -9577,6 +9616,224 @@ struct PreparedTermBuildTail<'plan, Words = BuildVec<ObjectStorageWord>> {
         Option<PreparedTermBuildTailRecord>,
         ColdDescriptorSlot,
     )>,
+}
+
+fn remap_cold_append_word(
+    source: &LiveB5Source<'_>,
+    first_logical_slot: usize,
+    slots: &[usize],
+    word: ExecutionWord,
+) -> Result<(ExecutionWord, Option<DescriptorSlotGeneration>), B5RelocationRejection> {
+    let DecodedExecutionWord::External(reference) =
+        word.decode()
+            .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                location: RelocationWordLocation::Root(0),
+                error,
+            })?
+    else {
+        return Ok((word, None));
+    };
+    if reference.kind() != ExternalKind::Boxed {
+        return Ok((word, None));
+    }
+    let logical_index = usize::try_from(reference.owner_slot())
+        .ok()
+        .and_then(|slot| slot.checked_sub(1))
+        .ok_or(B5RelocationRejection::ExternalSlotOutOfBounds {
+            location: RelocationWordLocation::Root(0),
+        })?;
+    let Some(ordinal) = logical_index
+        .checked_sub(first_logical_slot)
+        .filter(|ordinal| *ordinal < slots.len())
+    else {
+        return Ok((word, None));
+    };
+    let destination = slots[ordinal];
+    let generation = source
+        .core
+        .cold
+        .get(destination)
+        .map_or(DescriptorSlotGeneration::INITIAL, |slot| slot.generation);
+    let one_based = u32::try_from(
+        destination
+            .checked_add(1)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+    )
+    .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?;
+    let rewritten =
+        ExecutionWord::external(ExternalKind::Boxed, one_based, reference.word_offset()).map_err(
+            |error| B5RelocationRejection::InvalidExecutionWord {
+                location: RelocationWordLocation::Root(0),
+                error,
+            },
+        )?;
+    Ok((rewritten, Some(generation)))
+}
+
+fn remap_prepared_term_build_tail_slots(
+    source: &LiveB5Source<'_>,
+    plan: &PreparedTermBuild,
+    first_logical_slot: usize,
+    slots: &[usize],
+    words: &mut [ObjectStorageWord],
+    records: &mut [(
+        DescriptorRecordPlan,
+        Option<PreparedTermBuildTailRecord>,
+        ColdDescriptorSlot,
+    )],
+    exported_root: &mut ExecutionWord,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let mut remap_value = |value: usize, word: &mut ExecutionWord| {
+        let Some(PreparedTermBuildValue::Node(node_index)) = plan.values.get(value) else {
+            return Ok(());
+        };
+        let Some(TermBuildNodePlacement::Cold { ordinal }) = plan.node_placements.get(*node_index)
+        else {
+            return Ok(());
+        };
+        if *ordinal >= slots.len() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let (rewritten, generation) =
+            remap_cold_append_word(source, first_logical_slot, slots, *word)
+                .map_err(map_term_build_relocation_rejection)?;
+        if generation.is_none() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        *word = rewritten;
+        Ok(())
+    };
+
+    for (node, placement) in plan.nodes.iter().zip(plan.node_placements.iter()) {
+        match (node, placement) {
+            (TermBuildNode::Cons { head, tail }, TermBuildNodePlacement::Direct { offset, .. }) => {
+                for (field, value) in [*head, *tail].into_iter().enumerate() {
+                    let word_slot = words
+                        .get(offset + field)
+                        .copied()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let mut word_slot = word_slot;
+                    remap_value(value, &mut word_slot)?;
+                    words[offset + field] = ObjectStorageWord::execution(word_slot);
+                }
+            }
+            (TermBuildNode::Tuple { fields }, TermBuildNodePlacement::Direct { offset, .. }) => {
+                for (field, value) in fields.iter().copied().enumerate() {
+                    let word_slot = words
+                        .get(offset + 1 + field)
+                        .copied()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let mut word_slot = word_slot;
+                    remap_value(value, &mut word_slot)?;
+                    words[offset + 1 + field] = ObjectStorageWord::execution(word_slot);
+                }
+            }
+            (
+                TermBuildNode::Binary {
+                    payload: Some(TermBuildBinaryPayload::Leased(binary)),
+                    ..
+                },
+                TermBuildNodePlacement::Binary { offset, .. },
+            ) => {
+                let lease_word = offset + 4 + usize::from(binary.writable_active);
+                let word_slot = words
+                    .get(lease_word)
+                    .copied()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    .decode_execution()
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let (rewritten, generation) =
+                    remap_cold_append_word(source, first_logical_slot, slots, word_slot)
+                        .map_err(map_term_build_relocation_rejection)?;
+                if generation.is_none() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                words[lease_word] = ObjectStorageWord::execution(rewritten);
+                words[lease_word + 1] = ObjectStorageWord::from_raw(
+                    generation
+                        .expect("the leased descriptor maps to a prepared cold slot")
+                        .get(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    for (ordinal, (record_plan, record, _)) in records.iter_mut().enumerate() {
+        record_plan.index = *slots
+            .get(ordinal)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let Some(record) = record.as_mut() else {
+            continue;
+        };
+        let mut rewrite_child = |word: &mut ExecutionWord| {
+            *word = remap_cold_append_word(source, first_logical_slot, slots, *word)
+                .map_err(map_term_build_relocation_rejection)?
+                .0;
+            Ok::<_, RegionSetTermBuildRejection>(())
+        };
+        match record {
+            PreparedTermBuildTailRecord::PendingBigInt { .. } => {}
+            PreparedTermBuildTailRecord::Resident(record) => match record {
+                ColdRecord::Fun(record) => {
+                    for word in &mut record.children.slots {
+                        rewrite_child(word)?;
+                    }
+                }
+                ColdRecord::FlatMap(record) => {
+                    for word in &mut record.children.slots {
+                        rewrite_child(word)?;
+                    }
+                }
+                ColdRecord::MapOrigin(record) => {
+                    for word in &mut record.children {
+                        rewrite_child(word)?;
+                    }
+                }
+                ColdRecord::MatchContext(record) => rewrite_child(&mut record.source)?,
+                ColdRecord::NativeRecord(record) => {
+                    for word in &mut record.children.slots {
+                        rewrite_child(word)?;
+                    }
+                }
+                _ => {}
+            },
+            PreparedTermBuildTailRecord::Hamt(record) => {
+                let mut memo = OtpHamtTopologyRewriteMemo::default();
+                let map = record
+                    .origins
+                    .map
+                    .rewrite_shared_topology(&mut memo, &mut |key, value| {
+                        let rewrite_token = |token: &ResidentMapOriginToken| {
+                            let (word, generation) = remap_cold_append_word(
+                                source,
+                                first_logical_slot,
+                                slots,
+                                token.word,
+                            )?;
+                            Ok(ResidentMapOriginToken {
+                                word,
+                                generation: generation.unwrap_or(token.generation),
+                            })
+                        };
+                        Ok((rewrite_token(key)?, rewrite_token(value)?))
+                    })
+                    .map_err(map_origin_topology_rewrite_error)
+                    .map_err(map_term_build_relocation_rejection)?;
+                let lineage = record.origins.lineage.as_ref().map(Arc::clone);
+                record.origins = Arc::new(ResidentMapOriginOverlay { map, lineage });
+            }
+        }
+    }
+
+    *exported_root = remap_cold_append_word(source, first_logical_slot, slots, *exported_root)
+        .map_err(map_term_build_relocation_rejection)?
+        .0;
+    Ok(())
 }
 
 struct B5Draft {
@@ -10640,7 +10897,9 @@ impl RegionSetOwner {
             let Some(end) = source.descriptor.young_len.checked_add(7) else {
                 return Ok(Err((existing_roots, tail)));
             };
-            if end > source.descriptor.young_capacity {
+            if end > source.descriptor.young_capacity
+                || !collection::direct_tail_fits(source.descriptor, end)
+            {
                 return Ok(Err((existing_roots, tail)));
             }
             for index in source.descriptor.young_len..end {
@@ -11050,7 +11309,9 @@ impl RegionSetOwner {
             let Some(young_end) = descriptor.young_len.checked_add(7) else {
                 return Ok(None);
             };
-            if young_end > descriptor.young_capacity {
+            if young_end > descriptor.young_capacity
+                || !collection::direct_tail_fits(descriptor, young_end)
+            {
                 return Ok(None);
             }
             for index in descriptor.young_len..young_end {
@@ -11792,7 +12053,8 @@ impl RegionSetOwner {
         assert!(young_end <= descriptor.young_capacity && cold_end <= descriptor.cold_capacity);
         assert_eq!(words.as_ref().len(), young_end - descriptor.young_len);
         assert_eq!(starts.len(), words.as_ref().len());
-        assert_eq!(records.len(), cold_end - descriptor.cold_len);
+        assert!(cold_end >= descriptor.cold_len);
+        assert!(records.iter().all(|(plan, _, _)| plan.index < cold_end));
         let mut appended_origin_indices = Vec::new();
         appended_origin_indices
             .try_reserve_exact(append.len())
@@ -11809,7 +12071,7 @@ impl RegionSetOwner {
                 .core
                 .as_deref_mut()
                 .expect("a prepared tail retains its original core");
-            for (ordinal, (plan, record, slot)) in records.iter_mut().enumerate() {
+            for (plan, record, slot) in records.iter_mut() {
                 assert_eq!(slot.age, HeapObjectAge::Fresh);
                 slot.placement = placement;
                 let record = match record
@@ -11824,7 +12086,16 @@ impl RegionSetOwner {
                 };
                 write_resident_descriptor_record_at(core, *plan, record)
                     .expect("the prepared record retains its checked slot and kind");
-                write_initialized_descriptor_slot_at(core, descriptor.cold_len + ordinal, *slot);
+                let generation = core.cold[plan.index].generation;
+                write_initialized_descriptor_slot_at(
+                    core,
+                    plan.index,
+                    ColdDescriptorSlot {
+                        generation,
+                        age: slot.age,
+                        placement: slot.placement,
+                    },
+                );
             }
             if let Some(origins) = literal_origins {
                 replaced_literal_origins =
@@ -11863,9 +12134,11 @@ impl RegionSetOwner {
                 young_end,
             )
             .expect("a prepared direct tail retains exact object boundaries");
-            let cold_delta =
-                collection::appended_cold_heap_word_stock(core, descriptor.cold_len, cold_end)
-                    .expect("a prepared cold tail retains its checked semantic extents");
+            let cold_delta = collection::appended_cold_heap_word_stock_for_slots(
+                core,
+                records.iter().map(|(plan, _, _)| plan.index),
+            )
+            .expect("a prepared cold tail retains its checked semantic extents");
             core.add_heap_word_stock(direct_delta);
             core.add_heap_word_stock(cold_delta);
         }
@@ -11878,6 +12151,7 @@ impl RegionSetOwner {
                         young_end,
                         &mut replaced_literal_origins,
                         appended_origin_indices,
+                        records.iter().map(|(plan, _, _)| plan.index),
                     );
                     return Err((rejection, retirement_incident));
                 }
@@ -11891,6 +12165,7 @@ impl RegionSetOwner {
                             young_end,
                             &mut replaced_literal_origins,
                             appended_origin_indices,
+                            records.iter().map(|(plan, _, _)| plan.index),
                         );
                         return Err((rejection, retirement_incident));
                     }
@@ -11910,23 +12185,28 @@ impl RegionSetOwner {
         young_end: usize,
         replaced_literal_origins: &mut Option<Vec<ResidentLiteralOrigin>>,
         appended_origin_indices: Vec<usize>,
+        cold_slots: impl DoubleEndedIterator<Item = usize>,
     ) -> bool {
         let mut retirement_incident = false;
         let core = self
             .core
             .as_deref_mut()
             .expect("a live RegionSet owner retains one core");
-        core.descriptor = descriptor;
         for index in descriptor.young_len..young_end {
             core.young.words[index] = ObjectStorageWord::uninitialized();
             core.young
                 .set_start(index, DirectStartMetadata::heap(DirectStartShape::Vacant))
                 .expect("the prepared tail retains its admitted start range");
         }
-        while core.cold.len() > descriptor.cold_len {
-            let record = core
-                .pop_record()
-                .expect("the appended descriptor remains initialized");
+        for index in cold_slots.rev() {
+            let record = if index >= descriptor.cold_len {
+                assert_eq!(index + 1, core.cold.len());
+                core.pop_record()
+                    .expect("the appended descriptor remains initialized")
+            } else {
+                let generation = core.cold[index].generation;
+                core.vacate_slot(index, generation)
+            };
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop_cold_record(record);
             })) {
@@ -11934,6 +12214,7 @@ impl RegionSetOwner {
                 core::mem::forget(payload);
             }
         }
+        core.descriptor = descriptor;
         if let Some(previous) = replaced_literal_origins.take() {
             let candidate = core::mem::replace(&mut core.literal_origins, previous);
             if let Err(payload) =
@@ -12380,12 +12661,7 @@ impl RegionSetOwner {
             let core = draft.core_mut();
             let generation = core.cold[index].generation;
             let placement = core.cold[index].placement;
-            core.set_slot_metadata(
-                index,
-                generation,
-                age,
-                placement,
-            );
+            core.set_slot_metadata(index, generation, age, placement);
             #[cfg(test)]
             faults.check(BuildFaultPoint::AfterDescriptorSlot(index + 1))?;
         }
@@ -12471,7 +12747,12 @@ impl RegionSetOwner {
                 source.descriptor.young_capacity
             },
             old_len: source.descriptor.old_len,
-            old_capacity: source.descriptor.old_capacity,
+            old_capacity: collection::physical_old_capacity(
+                source.descriptor.old_capacity,
+                source.descriptor.old_len,
+                young_len,
+            )
+            .map_err(map_term_build_relocation_rejection)?,
             cold_len,
             cold_capacity: Self::term_build_cold_capacity(source.descriptor, cold_len)?,
         };
@@ -15325,8 +15606,7 @@ fn initialize_relocated_descriptors(
                     .records
                     .get(destination_index)
                     .is_none_or(|plan| {
-                        plan.kind != DescriptorRecordKind::Vacant
-                            || plan.index != destination_index
+                        plan.kind != DescriptorRecordKind::Vacant || plan.index != destination_index
                     })
             {
                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -15784,12 +16064,7 @@ fn write_initialized_descriptor_slot_at(
     index: usize,
     metadata: ColdDescriptorSlot,
 ) {
-    core.set_slot_metadata(
-        index,
-        metadata.generation,
-        metadata.age,
-        metadata.placement,
-    );
+    core.set_slot_metadata(index, metadata.generation, metadata.age, metadata.placement);
 }
 
 fn initialize_fragment_descriptor(
@@ -22041,17 +22316,21 @@ fn write_resident_descriptor_record_at(
     record: ColdRecord,
 ) -> Result<(), B5BuildRejection> {
     if plan.kind != record.kind()
-        || plan.index != core.cold.len()
-        || core.cold.len() >= core.descriptor.cold_capacity
+        || plan.index > core.cold.len()
+        || plan.index >= core.descriptor.cold_capacity
     {
         return Err(B5BuildRejection::MissingDescriptorInput);
     }
-    core.append_record(physical::ColdSlot {
-        generation: DescriptorSlotGeneration::INITIAL,
-        age: HeapObjectAge::Fresh,
-        placement: HeapObjectPlacement::Heap,
-        record,
-    });
+    if plan.index == core.cold.len() {
+        core.append_record(physical::ColdSlot {
+            generation: DescriptorSlotGeneration::INITIAL,
+            age: HeapObjectAge::Fresh,
+            placement: HeapObjectPlacement::Heap,
+            record,
+        });
+    } else if !core.reuse_vacant_record(plan.index, record) {
+        return Err(B5BuildRejection::MissingDescriptorInput);
+    }
     Ok(())
 }
 

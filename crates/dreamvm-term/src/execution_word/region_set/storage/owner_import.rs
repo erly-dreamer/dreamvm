@@ -1322,16 +1322,17 @@ impl RegionSetOwner {
             }
             if next_direct > source.descriptor.young_capacity
                 || !collection::direct_tail_fits(source.descriptor, next_direct)
-                || next_descriptor > source.descriptor.cold_capacity
             {
                 return Ok(None);
             }
             let record_count = next_descriptor - source.descriptor.cold_len;
             let Some(record_plans) =
-                Self::prepare_fragment_tail_record_layout(&source, &plans, record_count)?
+                Self::prepare_fragment_tail_record_layout(&source, &mut plans, record_count)?
             else {
                 return Ok(None);
             };
+            Self::assign_fragment_tail_record_layout(&source, &mut plans, &record_plans)?;
+            let cold_end = Self::prepared_fragment_cold_len(&source, &record_plans)?;
             charge(
                 record_plans
                     .iter()
@@ -1409,7 +1410,7 @@ impl RegionSetOwner {
                 &record_plans,
                 &copy_faults,
             )?;
-            tail.cold_end = next_descriptor;
+            tail.cold_end = cold_end;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch)?;
             self.publication_marker()
                 .expect("a borrowed destination retains its marker")
@@ -1798,16 +1799,17 @@ impl RegionSetOwner {
             }
             if next_direct > source.descriptor.young_capacity
                 || !collection::direct_tail_fits(source.descriptor, next_direct)
-                || next_descriptor > source.descriptor.cold_capacity
             {
                 return Ok(None);
             }
             let record_count = next_descriptor - source.descriptor.cold_len;
             let Some(record_plans) =
-                Self::prepare_fragment_tail_record_layout(&source, &plans, record_count)?
+                Self::prepare_fragment_tail_record_layout(&source, &mut plans, record_count)?
             else {
                 return Ok(None);
             };
+            Self::assign_fragment_tail_record_layout(&source, &mut plans, &record_plans)?;
+            let cold_end = Self::prepared_fragment_cold_len(&source, &record_plans)?;
             for index in source.descriptor.young_len..next_direct {
                 if source
                     .start(DirectSpace::Young, index)
@@ -1869,7 +1871,7 @@ impl RegionSetOwner {
                 &record_plans,
                 &copy_faults,
             )?;
-            tail.cold_end = next_descriptor;
+            tail.cold_end = cold_end;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch)?;
             self.publication_marker()
                 .expect("a borrowed destination retains its marker")
@@ -2858,16 +2860,17 @@ impl RegionSetOwner {
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
             if young_end > descriptor.young_capacity
                 || !collection::direct_tail_fits(descriptor, young_end)
-                || next_descriptor > descriptor.cold_capacity
             {
                 return Ok(None);
             }
             let record_count = next_descriptor - descriptor.cold_len;
             let Some(record_plans) =
-                Self::prepare_fragment_tail_record_layout(&source, &plans, record_count)?
+                Self::prepare_fragment_tail_record_layout(&source, &mut plans, record_count)?
             else {
                 return Ok(None);
             };
+            Self::assign_fragment_tail_record_layout(&source, &mut plans, &record_plans)?;
+            let cold_end = Self::prepared_fragment_cold_len(&source, &record_plans)?;
             charge(
                 record_plans
                     .iter()
@@ -3039,7 +3042,7 @@ impl RegionSetOwner {
                 &record_plans,
                 &copy_faults,
             )?;
-            tail.cold_end = next_descriptor;
+            tail.cold_end = cold_end;
             let first_byte = descriptor.young_len / STARTS_PER_BYTE;
             let end_byte = packed_start_bytes(young_end).map_err(map_fragment_build_rejection)?;
             for byte in first_byte..end_byte {
@@ -3138,17 +3141,17 @@ impl RegionSetOwner {
 
     pub(super) fn prepare_fragment_tail_record_layout(
         source: &LiveB5Source<'_>,
-        plans: &[FragmentCopyPlan],
+        plans: &mut [FragmentCopyPlan],
         record_count: usize,
     ) -> Result<Option<BuildVec<DescriptorRecordPlan>>, FragmentHeapCopyRejection> {
-        let descriptor = source.descriptor;
-        if descriptor
-            .cold_len
-            .checked_add(record_count)
-            .is_none_or(|end| end > descriptor.cold_capacity)
-        {
-            return Ok(None);
-        }
+        let cold_slots =
+            match prepare_cold_slot_append(source, record_count).map_err(|error| match error {
+                B5BuildRejection::AllocationFailure => FragmentHeapCopyRejection::Allocation,
+                _ => FragmentHeapCopyRejection::Destination,
+            })? {
+                Some(slots) => slots,
+                None => return Ok(None),
+            };
         let mut record_plans = BuildVec::new_in(capture_allocator());
         record_plans
             .try_reserve_exact(record_count)
@@ -3167,7 +3170,10 @@ impl RegionSetOwner {
                 }
                 _ => return Err(FragmentHeapCopyRejection::InvalidReference),
             };
-            let offset = descriptor.cold_len + record_plans.len();
+            let offset = *cold_slots
+                .indices
+                .get(record_plans.len())
+                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
             record_plans.push(DescriptorRecordPlan {
                 kind,
                 index: offset,
@@ -3177,6 +3183,31 @@ impl RegionSetOwner {
             return Err(FragmentHeapCopyRejection::InvalidReference);
         }
         Ok(Some(record_plans))
+    }
+
+    pub(super) fn assign_fragment_tail_record_layout(
+        source: &LiveB5Source<'_>,
+        plans: &mut [FragmentCopyPlan],
+        record_plans: &[DescriptorRecordPlan],
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        for plan in plans {
+            plan.assign_cold_slots(source.descriptor.cold_len, record_plans)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepared_fragment_cold_len(
+        source: &LiveB5Source<'_>,
+        record_plans: &[DescriptorRecordPlan],
+    ) -> Result<usize, FragmentHeapCopyRejection> {
+        record_plans
+            .iter()
+            .try_fold(source.descriptor.cold_len, |len, plan| {
+                plan.index
+                    .checked_add(1)
+                    .map(|end| len.max(end))
+                    .ok_or(FragmentHeapCopyRejection::Capacity)
+            })
     }
 
     #[allow(
@@ -3216,8 +3247,11 @@ impl RegionSetOwner {
                         if map.pair_count.checked_mul(2) != Some(child_count) {
                             return Err(FragmentHeapCopyRejection::Capacity);
                         }
-                        let object =
-                            copy_plan.cold_object_index(source.descriptor.cold_len + ordinal);
+                        let record_slot = record_plans
+                            .get(ordinal)
+                            .ok_or(FragmentHeapCopyRejection::InvalidReference)?
+                            .index;
+                        let object = copy_plan.cold_object_index(record_slot);
                         for (index, field) in map.source_children.iter().copied().enumerate() {
                             map.destination_children.push(match object {
                                 Some(object) => fragment_message_field_word(

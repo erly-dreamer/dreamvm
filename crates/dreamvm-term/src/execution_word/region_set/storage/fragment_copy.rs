@@ -4604,6 +4604,34 @@ impl FragmentCopyPlan {
         })
     }
 
+    pub(super) fn assign_cold_slots(
+        &mut self,
+        first_descriptor_slot: usize,
+        record_plans: &[DescriptorRecordPlan],
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        let assign = |slot: &mut usize| {
+            let Some(ordinal) = slot.checked_sub(first_descriptor_slot) else {
+                return Ok(());
+            };
+            *slot = record_plans
+                .get(ordinal)
+                .ok_or(FragmentHeapCopyRejection::InvalidReference)?
+                .index;
+            Ok(())
+        };
+        for object in &mut self.objects {
+            if object.reused.is_none()
+                && let FragmentCopyPlacement::Cold { zero_based_slot } = &mut object.placement
+            {
+                assign(zero_based_slot)?;
+            }
+            if let Some(slot) = &mut object.binary_lease_slot {
+                assign(slot)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn message_child(
         &self,
         object: usize,

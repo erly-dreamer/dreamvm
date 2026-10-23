@@ -892,26 +892,36 @@ impl RegionSetOwner {
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let mut grew = false;
         let mut retirement_incident = false;
-        if needed > descriptor.young_capacity {
+        if needed > descriptor.young_capacity || !collection::direct_tail_fits(descriptor, needed) {
             let minimum = needed
                 .max(descriptor.young_capacity.saturating_add(1))
                 .max(64);
-            let capacity = minimum
-                .checked_next_power_of_two()
-                .filter(|capacity| {
-                    u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS)
-                })
-                .unwrap_or(needed);
-            if capacity <= descriptor.young_capacity {
+            let capacity = if needed > descriptor.young_capacity {
+                minimum
+                    .checked_next_power_of_two()
+                    .filter(|capacity| {
+                        u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS)
+                    })
+                    .unwrap_or(needed)
+            } else {
+                descriptor.young_capacity
+            };
+            if needed > descriptor.young_capacity && capacity <= descriptor.young_capacity {
                 return Err(RegionSetTermBuildRejection::Capacity);
             }
+            let old_capacity = collection::physical_old_capacity(
+                descriptor.old_capacity,
+                descriptor.old_len,
+                needed,
+            )
+            .map_err(map_term_build_relocation_rejection)?;
             let (grown_roots, growth_retirement_incident) = self.with_owned(|owner| match owner
                 .grow_stopped_inner(
                     Some(lease),
                     existing_roots,
                     B5Growth {
                         young_capacity: capacity,
-                        old_capacity: descriptor.old_capacity,
+                        old_capacity,
                         cold_capacity: descriptor.cold_capacity,
                     },
                     RelocationFaultSelector::default(),
@@ -1140,23 +1150,38 @@ impl RegionSetOwner {
         imported: Option<(&[ExecutionWord], usize, usize, &[DescriptorRecordPlan])>,
     ) -> Result<Option<PreparedTermBuildTailStage>, RegionSetTermBuildRejection> {
         let mut descriptor = source.descriptor;
-        let imported_roots = if let Some((roots, first_direct, first_descriptor, _)) = imported {
-            // These coordinates name staged inputs, not published current roots.
-            descriptor.young_len = first_direct;
-            descriptor.cold_len = first_descriptor;
-            roots
-        } else {
-            &[]
-        };
+        let imported_layout =
+            if let Some((_, first_direct, first_descriptor, record_plans)) = imported {
+                let expected_fragment_records = first_descriptor
+                    .checked_sub(source.descriptor.cold_len)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                if !source.core.free_cold_slots.is_empty()
+                    || record_plans.len() != expected_fragment_records
+                    || record_plans.iter().enumerate().any(|(ordinal, record)| {
+                        source.descriptor.cold_len.checked_add(ordinal) != Some(record.index)
+                    })
+                {
+                    return Ok(None);
+                }
+                descriptor.young_len = first_direct;
+                descriptor.cold_len = first_descriptor;
+                Some((first_descriptor, record_plans))
+            } else {
+                None
+            };
+        let imported_roots = imported.map_or(&[][..], |(roots, _, _, _)| roots);
         let young_end = descriptor
             .young_len
             .checked_add(plan.direct_words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let cold_end = descriptor
+        let planned_cold_end = descriptor
             .cold_len
             .checked_add(plan.cold_descriptors)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if young_end > descriptor.young_capacity || cold_end > descriptor.cold_capacity {
+        if young_end > descriptor.young_capacity
+            || !collection::direct_tail_fits(descriptor, young_end)
+            || (imported_layout.is_some() && planned_cold_end > descriptor.cold_capacity)
+        {
             return Ok(None);
         }
         // Imported definitions may still be staged outside the published
@@ -1208,6 +1233,25 @@ impl RegionSetOwner {
         if record_count != plan.cold_descriptors || plan.direct_starts.len() != plan.direct_words {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
+        let cold_slots = if imported_layout.is_some() {
+            let mut indices = Vec::new();
+            indices
+                .try_reserve_exact(record_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            indices.extend(descriptor.cold_len..planned_cold_end);
+            ColdSlotAppendPlan {
+                indices,
+                cold_len: planned_cold_end,
+            }
+        } else {
+            match prepare_cold_slot_append(source, record_count)
+                .map_err(map_term_build_build_rejection)?
+            {
+                Some(slots) => slots,
+                None => return Ok(None),
+            }
+        };
+        let cold_end = cold_slots.cold_len;
         // PreparedTermBuild seals the complete reachable node graph, binary
         // extents, placements and packed start shapes before root admission.
         // Restricting this append to the admitted nodes keeps that
@@ -1254,7 +1298,7 @@ impl RegionSetOwner {
         // The complete layout fits before payload preparation starts. Rebuild
         // each checked coordinate directly in the final staged record instead
         // of allocating a second vector for the same kinds and offsets.
-        let mut next_record_index = descriptor.cold_len;
+        let mut next_record_index = 0usize;
         let mut work = B5RelocationWork::default();
         for (node_index, node) in plan.nodes.iter().enumerate() {
             let placement = plan
@@ -1748,7 +1792,10 @@ impl RegionSetOwner {
             if let Some(kind) = kind {
                 let typed_plan = DescriptorRecordPlan {
                     kind,
-                    index: next_record_index,
+                    index: *cold_slots
+                        .indices
+                        .get(next_record_index)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 };
                 next_record_index += 1;
                 let slot = ColdDescriptorSlot {
@@ -1781,11 +1828,11 @@ impl RegionSetOwner {
         }
         if words.len() != plan.direct_words
             || records.len() != plan.cold_descriptors
-            || next_record_index != cold_end
+            || next_record_index != plan.cold_descriptors
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let exported_root = resolve_term_build_value(
+        let mut exported_root = resolve_term_build_value(
             plan,
             roots,
             imported_roots,
@@ -1797,6 +1844,15 @@ impl RegionSetOwner {
             RelocationWordLocation::Root(roots.len()),
             &mut work,
         )?;
+        remap_prepared_term_build_tail_slots(
+            source,
+            plan,
+            descriptor.cold_len,
+            &cold_slots.indices,
+            &mut words,
+            &mut records,
+            &mut exported_root,
+        )?;
         resolve_term_build_cohort_outputs(
             plan,
             roots,
@@ -1806,6 +1862,18 @@ impl RegionSetOwner {
             descriptor.cold_len,
             &mut work,
         )?;
+        if let Some(outputs) = plan
+            .cohort_outputs
+            .as_mut()
+            .and_then(|outputs| outputs.words.as_deref_mut())
+        {
+            for word in outputs {
+                *word =
+                    remap_cold_append_word(source, descriptor.cold_len, &cold_slots.indices, *word)
+                        .map_err(map_term_build_relocation_rejection)?
+                        .0;
+            }
+        }
         let replacement_young_binary_words = binary_base
             .young_binary_words
             .checked_add(plan.young_binary_words)
@@ -1952,7 +2020,7 @@ impl RegionSetOwner {
             .young_len
             .checked_add(words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if end > descriptor.young_capacity {
+        if end > descriptor.young_capacity || !collection::direct_tail_fits(descriptor, end) {
             return Ok(None);
         }
         for index in descriptor.young_len..end {
@@ -2149,17 +2217,17 @@ impl RegionSetOwner {
         self.root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
         let descriptor = source.descriptor;
-        let cold_end = descriptor
-            .cold_len
-            .checked_add(1)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let cold_slots =
+            match prepare_cold_slot_append(&source, 1).map_err(map_term_build_build_rejection)? {
+                Some(slots) => slots,
+                None => return Ok(None),
+            };
+        let slot_index = cold_slots.indices[0];
+        let cold_end = cold_slots.cold_len;
         let kind = DescriptorRecordKind::ResidentMatchContext;
-        if cold_end > descriptor.cold_capacity {
-            return Ok(None);
-        }
         let record_plan = DescriptorRecordPlan {
             kind,
-            index: descriptor.cold_len,
+            index: slot_index,
         };
         let slot = ColdDescriptorSlot {
             generation: DescriptorSlotGeneration::INITIAL,
@@ -2168,7 +2236,7 @@ impl RegionSetOwner {
         };
         let context_word = ExecutionWord::external(
             ExternalKind::Boxed,
-            u32::try_from(cold_end).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+            u32::try_from(slot_index + 1).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
             0,
         )
         .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
@@ -2614,7 +2682,21 @@ impl RegionSetOwner {
         let descriptor = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?
             .descriptor;
-        let capacity = Self::term_build_growth_capacity(descriptor, plan.direct_words)?;
+        let needed = descriptor
+            .young_len
+            .checked_add(plan.direct_words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let capacity = if needed > descriptor.young_capacity {
+            Self::term_build_growth_capacity(descriptor, plan.direct_words)?
+        } else {
+            descriptor.young_capacity
+        };
+        let old_capacity =
+            collection::physical_old_capacity(descriptor.old_capacity, descriptor.old_len, needed)
+                .map_err(map_term_build_relocation_rejection)?;
+        if capacity == descriptor.young_capacity && old_capacity == descriptor.old_capacity {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
         let work = existing_roots
             .len()
             .saturating_add(descriptor.young_len)
@@ -2626,7 +2708,7 @@ impl RegionSetOwner {
                 existing_roots,
                 B5Growth {
                     young_capacity: capacity,
-                    old_capacity: descriptor.old_capacity,
+                    old_capacity,
                     cold_capacity: descriptor.cold_capacity,
                 },
                 RelocationFaultSelector::default(),

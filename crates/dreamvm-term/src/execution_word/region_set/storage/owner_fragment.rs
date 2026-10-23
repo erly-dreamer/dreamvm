@@ -2286,7 +2286,12 @@ impl RegionSetOwner {
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity,
             old_len: source.descriptor.old_len,
-            old_capacity: source.descriptor.old_capacity,
+            old_capacity: collection::physical_old_capacity(
+                source.descriptor.old_capacity,
+                source.descriptor.old_len,
+                next_direct,
+            )
+            .map_err(map_fragment_relocation_rejection)?,
             cold_len: next_descriptor,
             cold_capacity: Self::term_build_cold_capacity(source.descriptor, next_descriptor)
                 .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
@@ -2313,7 +2318,6 @@ impl RegionSetOwner {
         let mut snapshot_build = if imported_append_allowed
             && next_direct <= source.descriptor.young_capacity
             && collection::direct_tail_fits(source.descriptor, next_direct)
-            && next_descriptor <= source.descriptor.cold_capacity
             && plans
                 .iter()
                 .all(|plan| Self::is_fused_term_build_fragment_graph(plan, allow_inline_binary))
@@ -2350,13 +2354,12 @@ impl RegionSetOwner {
             })
             && next_direct <= source.descriptor.young_capacity
             && collection::direct_tail_fits(source.descriptor, next_direct)
-            && next_descriptor <= source.descriptor.cold_capacity
             && plans
                 .iter()
                 .all(|plan| Self::is_fused_term_build_fragment_graph(plan, allow_inline_binary))
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
                 &source,
-                &plans,
+                &mut plans,
                 next_descriptor
                     .checked_sub(plan.cold_descriptors)
                     .and_then(|end| end.checked_sub(source.descriptor.cold_len))
@@ -2425,6 +2428,7 @@ impl RegionSetOwner {
             )
             .map_err(map_term_build_fragment_rejection)?
             {
+                Self::assign_fragment_tail_record_layout(&source, &mut plans, &record_plans)?;
                 let generated_records = stage.records;
                 let records = Self::prepare_fragment_tail_records(
                     &source,
@@ -2526,14 +2530,15 @@ impl RegionSetOwner {
             )
             && next_direct <= source.descriptor.young_capacity
             && collection::direct_tail_fits(source.descriptor, next_direct)
-            && next_descriptor <= source.descriptor.cold_capacity
             && plans.iter().all(Self::is_identity_fragment_graph)
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
                 &source,
-                &plans,
+                &mut plans,
                 next_descriptor - source.descriptor.cold_len,
             )?
         {
+            Self::assign_fragment_tail_record_layout(&source, &mut plans, &record_plans)?;
+            let cold_end = Self::prepared_fragment_cold_len(&source, &record_plans)?;
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
             let literal_origins =
                 source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
@@ -2553,7 +2558,7 @@ impl RegionSetOwner {
                 copy_faults,
             )?;
             tail.records = records;
-            tail.cold_end = next_descriptor;
+            tail.cold_end = cold_end;
             let source_root_counts = finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             return Ok((
@@ -2576,14 +2581,15 @@ impl RegionSetOwner {
             && let MultiFragmentOutputPlan::GetMapElements(selected) = &*output_plan
             && next_direct <= source.descriptor.young_capacity
             && collection::direct_tail_fits(source.descriptor, next_direct)
-            && next_descriptor <= source.descriptor.cold_capacity
             && plans.iter().all(Self::is_identity_fragment_graph)
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
                 &source,
-                &plans,
+                &mut plans,
                 next_descriptor - source.descriptor.cold_len,
             )?
         {
+            Self::assign_fragment_tail_record_layout(&source, &mut plans, &record_plans)?;
+            let cold_end = Self::prepared_fragment_cold_len(&source, &record_plans)?;
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
             let mut exported_roots = Vec::new();
             exported_roots
@@ -2638,7 +2644,7 @@ impl RegionSetOwner {
                 copy_faults,
             )?;
             tail.records = records;
-            tail.cold_end = next_descriptor;
+            tail.cold_end = cold_end;
             tail.placement = new_placement;
             let source_root_counts = finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
