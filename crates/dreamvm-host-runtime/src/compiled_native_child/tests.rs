@@ -56,9 +56,7 @@ impl Decode for Decoded {
                 value: Self { resource: value },
                 work_charged,
             },
-            DecodeProgress::Pending { work_charged } => {
-                DecodeProgress::Pending { work_charged }
-            }
+            DecodeProgress::Pending { work_charged } => DecodeProgress::Pending { work_charged },
             DecodeProgress::NeedCursorCapacity {
                 work_charged,
                 required,

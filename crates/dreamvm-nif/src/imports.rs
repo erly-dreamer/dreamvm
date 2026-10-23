@@ -67,7 +67,10 @@ pub enum ImportError {
     /// source remains available for inspection or retry.
     Decode { source: OwnedTerm, error: ConvError },
     /// The source cursor could not safely project the exact reply.
-    DecodeRejected { source: OwnedTerm, rejection: OwnedDecodeRejection },
+    DecodeRejected {
+        source: OwnedTerm,
+        rejection: OwnedDecodeRejection,
+    },
     /// The call could not be dispatched onto the VM.
     Dispatch {
         /// The runtime's dispatch error.
@@ -99,7 +102,9 @@ impl std::fmt::Display for ImportError {
                 f.write_str("import argument encoding could not be prepared")
             }
             Self::Decode { error, .. } => write!(f, "import reply decode failed: {error}"),
-            Self::DecodeRejected { rejection, .. } => write!(f, "import reply could not be projected: {rejection:?}"),
+            Self::DecodeRejected { rejection, .. } => {
+                write!(f, "import reply could not be projected: {rejection:?}")
+            }
             Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
             Self::VmStopped => f.write_str("VM stopped before import completed"),
             Self::InvalidReply(reply) => write!(f, "invalid import reply: {reply:?}"),
@@ -446,12 +451,10 @@ fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, ImportError> {
             drop(source);
             Ok(value)
         }
-        Err((source, rejection)) => {
-            Err(match rejection {
-                OwnedDecodeRejection::Typed(error) => ImportError::Decode { source, error },
-                rejection => ImportError::DecodeRejected { source, rejection },
-            })
-        }
+        Err((source, rejection)) => Err(match rejection {
+            OwnedDecodeRejection::Typed(error) => ImportError::Decode { source, error },
+            rejection => ImportError::DecodeRejected { source, rejection },
+        }),
     }
 }
 
@@ -472,10 +475,33 @@ impl Decode for IsUndef {
         }
         let progress = cursor.next(false);
         match progress {
-            DecodeCursorProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged },
-            DecodeCursorProgress::NeedCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged, required },
-            DecodeCursorProgress::Failed { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged },
-            DecodeCursorProgress::Ready { work_charged } => return DecodeProgress::Rejected { rejection: OwnedDecodeRejection::Projection, work_charged },
+            DecodeCursorProgress::Pending { work_charged } => {
+                return DecodeProgress::Pending { work_charged };
+            }
+            DecodeCursorProgress::NeedCapacity {
+                work_charged,
+                required,
+            } => {
+                return DecodeProgress::NeedCursorCapacity {
+                    work_charged,
+                    required,
+                };
+            }
+            DecodeCursorProgress::Failed {
+                rejection,
+                work_charged,
+            } => {
+                return DecodeProgress::Rejected {
+                    rejection,
+                    work_charged,
+                };
+            }
+            DecodeCursorProgress::Ready { work_charged } => {
+                return DecodeProgress::Rejected {
+                    rejection: OwnedDecodeRejection::Projection,
+                    work_charged,
+                };
+            }
             DecodeCursorProgress::Value { .. } => {}
         }
         let value = matches!(
@@ -510,7 +536,9 @@ struct FirstFrame {
 impl Decode for FirstFrame {
     type State = FirstFrameDecodeState;
 
-    fn begin_decode() -> Self::State { FirstFrameDecodeState::default() }
+    fn begin_decode() -> Self::State {
+        FirstFrameDecodeState::default()
+    }
 
     fn resume_decode(
         state: &mut Self::State,
@@ -533,9 +561,29 @@ impl Decode for FirstFrame {
                             return finish_first_frame(state, charged);
                         }
                     }
-                    DecodeCursorProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged: charged + work_charged },
-                    DecodeCursorProgress::NeedCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
-                    DecodeCursorProgress::Failed { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
+                    DecodeCursorProgress::Pending { work_charged } => {
+                        return DecodeProgress::Pending {
+                            work_charged: charged + work_charged,
+                        };
+                    }
+                    DecodeCursorProgress::NeedCapacity {
+                        work_charged,
+                        required,
+                    } => {
+                        return DecodeProgress::NeedCursorCapacity {
+                            work_charged: charged + work_charged,
+                            required,
+                        };
+                    }
+                    DecodeCursorProgress::Failed {
+                        rejection,
+                        work_charged,
+                    } => {
+                        return DecodeProgress::Rejected {
+                            rejection,
+                            work_charged: charged + work_charged,
+                        };
+                    }
                     DecodeCursorProgress::Value { .. } => unreachable!("skip consumes one value"),
                 }
                 continue;
@@ -543,27 +591,70 @@ impl Decode for FirstFrame {
 
             let progress = cursor.next(false);
             match progress {
-                DecodeCursorProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged: charged + work_charged },
-                DecodeCursorProgress::NeedCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
-                DecodeCursorProgress::Failed { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
-                DecodeCursorProgress::Ready { work_charged } => return DecodeProgress::Rejected { rejection: OwnedDecodeRejection::Projection, work_charged: charged + work_charged },
+                DecodeCursorProgress::Pending { work_charged } => {
+                    return DecodeProgress::Pending {
+                        work_charged: charged + work_charged,
+                    };
+                }
+                DecodeCursorProgress::NeedCapacity {
+                    work_charged,
+                    required,
+                } => {
+                    return DecodeProgress::NeedCursorCapacity {
+                        work_charged: charged + work_charged,
+                        required,
+                    };
+                }
+                DecodeCursorProgress::Failed {
+                    rejection,
+                    work_charged,
+                } => {
+                    return DecodeProgress::Rejected {
+                        rejection,
+                        work_charged: charged + work_charged,
+                    };
+                }
+                DecodeCursorProgress::Ready { work_charged } => {
+                    return DecodeProgress::Rejected {
+                        rejection: OwnedDecodeRejection::Projection,
+                        work_charged: charged + work_charged,
+                    };
+                }
                 DecodeCursorProgress::Value { .. } => {}
             }
             let event = cursor.current().expect("first-frame event").event();
             match state.phase {
                 0 => match event {
-                    DecodeEvent::BeginCons => { cursor.consume(); state.phase = 1; charged += 1; }
-                    _ => { cursor.consume(); return finish_first_frame(state, charged + 1); }
+                    DecodeEvent::BeginCons => {
+                        cursor.consume();
+                        state.phase = 1;
+                        charged += 1;
+                    }
+                    _ => {
+                        cursor.consume();
+                        return finish_first_frame(state, charged + 1);
+                    }
                 },
                 1 => match event {
-                    DecodeEvent::BeginTuple { arity } if *arity >= 3 => { cursor.consume(); state.phase = 2; charged += 1; }
-                    _ => { cursor.consume(); return finish_first_frame(state, charged + 1); }
+                    DecodeEvent::BeginTuple { arity } if *arity >= 3 => {
+                        cursor.consume();
+                        state.phase = 2;
+                        charged += 1;
+                    }
+                    _ => {
+                        cursor.consume();
+                        return finish_first_frame(state, charged + 1);
+                    }
                 },
                 2 | 3 => match event {
                     DecodeEvent::Atom(atom) => {
                         let atom = atom.clone();
                         cursor.consume();
-                        if state.phase == 2 { state.frame.module = Some(atom); } else { state.frame.function = Some(atom); }
+                        if state.phase == 2 {
+                            state.frame.module = Some(atom);
+                        } else {
+                            state.frame.function = Some(atom);
+                        }
                         state.phase += 1;
                         charged += 1;
                     }
@@ -606,22 +697,50 @@ impl Decode for FirstFrame {
                         state.skip = None;
                         state.phase = 6;
                     }
-                    DecodeCursorProgress::Pending { work_charged } => return DecodeProgress::Pending { work_charged: charged + work_charged },
-                    DecodeCursorProgress::NeedCapacity { work_charged, required } => return DecodeProgress::NeedCursorCapacity { work_charged: charged + work_charged, required },
-                    DecodeCursorProgress::Failed { rejection, work_charged } => return DecodeProgress::Rejected { rejection, work_charged: charged + work_charged },
+                    DecodeCursorProgress::Pending { work_charged } => {
+                        return DecodeProgress::Pending {
+                            work_charged: charged + work_charged,
+                        };
+                    }
+                    DecodeCursorProgress::NeedCapacity {
+                        work_charged,
+                        required,
+                    } => {
+                        return DecodeProgress::NeedCursorCapacity {
+                            work_charged: charged + work_charged,
+                            required,
+                        };
+                    }
+                    DecodeCursorProgress::Failed {
+                        rejection,
+                        work_charged,
+                    } => {
+                        return DecodeProgress::Rejected {
+                            rejection,
+                            work_charged: charged + work_charged,
+                        };
+                    }
                     DecodeCursorProgress::Value { .. } => unreachable!("skip consumes one value"),
                 },
                 6 => match event {
                     DecodeEvent::BeginCons => {
-                        let Some(depth) = state.list_depth.checked_add(1) else { return finish_first_frame(state, charged); };
-                        let Some(count) = state.list_count.checked_add(1) else { return finish_first_frame(state, charged); };
+                        let Some(depth) = state.list_depth.checked_add(1) else {
+                            return finish_first_frame(state, charged);
+                        };
+                        let Some(count) = state.list_count.checked_add(1) else {
+                            return finish_first_frame(state, charged);
+                        };
                         state.list_depth = depth;
                         state.list_count = count;
                         cursor.consume();
                         state.phase = 5;
                         charged += 1;
                     }
-                    DecodeEvent::Nil => { cursor.consume(); state.phase = 7; charged += 1; }
+                    DecodeEvent::Nil => {
+                        cursor.consume();
+                        state.phase = 7;
+                        charged += 1;
+                    }
                     _ => return finish_first_frame(state, charged),
                 },
                 7 => match event {
@@ -639,11 +758,16 @@ impl Decode for FirstFrame {
                 _ => unreachable!("first-frame decoder phase is constructed internally"),
             }
         }
-        DecodeProgress::Pending { work_charged: charged }
+        DecodeProgress::Pending {
+            work_charged: charged,
+        }
     }
 }
 
-fn finish_first_frame(state: &mut FirstFrameDecodeState, work_charged: usize) -> DecodeProgress<FirstFrame> {
+fn finish_first_frame(
+    state: &mut FirstFrameDecodeState,
+    work_charged: usize,
+) -> DecodeProgress<FirstFrame> {
     state.phase = 9;
     DecodeProgress::Ready {
         value: std::mem::take(&mut state.frame),

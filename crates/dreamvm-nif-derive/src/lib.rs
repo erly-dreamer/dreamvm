@@ -1130,10 +1130,18 @@ fn selected_decode_enum_impl(
                 });
             }
             Fields::Unnamed(fields) => {
-                let field_types = fields.unnamed.iter().map(|field| &field.ty).collect::<Vec<_>>();
+                let field_types = fields
+                    .unnamed
+                    .iter()
+                    .map(|field| &field.ty)
+                    .collect::<Vec<_>>();
                 let tuple_type = quote!((#(#field_types,)*));
-                let bindings = (0..field_types.len()).map(|index| format_ident!("__field_{index}")).collect::<Vec<_>>();
-                state_variants.push(quote!(#variant_ident(<#tuple_type as dreamvm_nif::DecodeTupleFields>::State),));
+                let bindings = (0..field_types.len())
+                    .map(|index| format_ident!("__field_{index}"))
+                    .collect::<Vec<_>>();
+                state_variants.push(
+                    quote!(#variant_ident(<#tuple_type as dreamvm_nif::DecodeTupleFields>::State),),
+                );
                 let expected = field_types.len() + 1;
                 tuple_arms.push(quote! {
                     #tag => {
@@ -1172,11 +1180,23 @@ fn selected_decode_enum_impl(
                 });
             }
             Fields::Named(fields) if attrs.tuple => {
-                let field_types = fields.named.iter().map(|field| &field.ty).collect::<Vec<_>>();
-                let field_names = fields.named.iter().map(|field| field.ident.as_ref().expect("named enum field")).collect::<Vec<_>>();
-                let bindings = (0..field_types.len()).map(|index| format_ident!("__field_{index}")).collect::<Vec<_>>();
+                let field_types = fields
+                    .named
+                    .iter()
+                    .map(|field| &field.ty)
+                    .collect::<Vec<_>>();
+                let field_names = fields
+                    .named
+                    .iter()
+                    .map(|field| field.ident.as_ref().expect("named enum field"))
+                    .collect::<Vec<_>>();
+                let bindings = (0..field_types.len())
+                    .map(|index| format_ident!("__field_{index}"))
+                    .collect::<Vec<_>>();
                 let tuple_type = quote!((#(#field_types,)*));
-                state_variants.push(quote!(#variant_ident(<#tuple_type as dreamvm_nif::DecodeTupleFields>::State),));
+                state_variants.push(
+                    quote!(#variant_ident(<#tuple_type as dreamvm_nif::DecodeTupleFields>::State),),
+                );
                 let expected = field_types.len() + 1;
                 tuple_arms.push(quote! {
                     #tag => {
@@ -1224,12 +1244,24 @@ fn selected_decode_enum_impl(
                         &quote!(#ident #ty_generics),
                     ))?;
                 }
-                let field_names = fields.named.iter().map(|field| field.ident.as_ref().expect("named enum field")).collect::<Vec<_>>();
+                let field_names = fields
+                    .named
+                    .iter()
+                    .map(|field| field.ident.as_ref().expect("named enum field"))
+                    .collect::<Vec<_>>();
                 let syn::Fields::Named(payload_named) = &payload_fields else {
                     unreachable!("named enum variant payload remains named")
                 };
-                let payload_names = payload_named.named.iter().map(|field| field.ident.as_ref().expect("named payload field")).collect::<Vec<_>>();
-                let field_types = payload_named.named.iter().map(|field| &field.ty).collect::<Vec<_>>();
+                let payload_names = payload_named
+                    .named
+                    .iter()
+                    .map(|field| field.ident.as_ref().expect("named payload field"))
+                    .collect::<Vec<_>>();
+                let field_types = payload_named
+                    .named
+                    .iter()
+                    .map(|field| &field.ty)
+                    .collect::<Vec<_>>();
                 let payload_impl = selected_decode_map_struct_impl(
                     &payload_ident,
                     visibility,
@@ -1567,9 +1599,10 @@ fn selected_decode_map_struct_impl(
         });
     }
 
-    let scan_arms = wire_names.iter().enumerate().map(|(index, wire_name)| {
-        quote!(#wire_name => ::core::option::Option::Some(#index),)
-    });
+    let scan_arms = wire_names
+        .iter()
+        .enumerate()
+        .map(|(index, wire_name)| quote!(#wire_name => ::core::option::Option::Some(#index),));
     let value_fields = field_idents.iter().enumerate().map(|(index, field_ident)| {
         let tuple_index = syn::Index::from(index);
         quote!(#field_ident: __state.values.#tuple_index.take().expect("decoded map field"))

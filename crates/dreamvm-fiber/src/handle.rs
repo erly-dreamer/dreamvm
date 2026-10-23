@@ -596,9 +596,7 @@ impl<'y> Fiber<'y> {
                     source, rejection, ..
                 } => {
                     let result = match rejection {
-                        OwnedDecodeRejection::Typed(error) => {
-                            CallError::Decode { source, error }
-                        }
+                        OwnedDecodeRejection::Typed(error) => CallError::Decode { source, error },
                         rejection => CallError::DecodeRejected { source, rejection },
                     };
                     return Err(result);
@@ -1240,8 +1238,7 @@ impl<'y> Fiber<'y> {
         };
         self.decode_owned::<Pid>(result)
             .map_err(|error| match error {
-                CallError::Decode { source, .. }
-                | CallError::DecodeRejected { source, .. } => {
+                CallError::Decode { source, .. } | CallError::DecodeRejected { source, .. } => {
                     retire_contained(source);
                     CallError::ServerDown(OwnedTerm::portable_atom(Atom::known("noproc")))
                 }
@@ -1498,7 +1495,8 @@ impl<'y> Fiber<'y> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let outcome = self.eval_raw_owned(module, function, args, timeout)?;
-        self.decode_owned(outcome).map_err(call_decode_to_eval_error)
+        self.decode_owned(outcome)
+            .map_err(call_decode_to_eval_error)
     }
 
     /// Selected counterpart of [`Self::eval_mfa`] using destination recipes.
@@ -1528,7 +1526,8 @@ impl<'y> Fiber<'y> {
             args,
             timeout,
         )?;
-        self.decode_owned(outcome).map_err(call_decode_to_eval_error)
+        self.decode_owned(outcome)
+            .map_err(call_decode_to_eval_error)
     }
 
     /// Selected open-term eval using canonical owners as recipe roles.

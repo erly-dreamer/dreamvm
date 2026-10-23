@@ -343,10 +343,7 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
         scaled(CALL_TIMEOUT),
     )?;
     let retained = node.spawn_service_blocking(ServiceSpec::typed(|| RetainingService))?;
-    let reply = retained.call_blocking(
-        RetainPayload { payload },
-        scaled(CALL_TIMEOUT),
-    )?;
+    let reply = retained.call_blocking(RetainPayload { payload }, scaled(CALL_TIMEOUT))?;
     let session = reply.session.with_value(|session| session.0)?;
     let map_size: usize = node.eval_blocking(
         "maps",

@@ -537,7 +537,10 @@ fn multi_call_blocking_preserves_input_order_across_mixed_outcomes() {
         outcomes[2].destination().as_local_name().map(Atom::as_str),
         Some("mwrong_reply")
     );
-    assert!(matches!(outcomes[2].result(), Err(CallError::Decode { .. })));
+    assert!(matches!(
+        outcomes[2].result(),
+        Err(CallError::Decode { .. })
+    ));
     assert!(outcomes[3].destination().as_global().is_some());
     assert!(matches!(outcomes[3].result(), Err(CallError::Resolve(_))));
 

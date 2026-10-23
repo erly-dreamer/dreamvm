@@ -1316,8 +1316,7 @@ impl OwnedTermVisitCursor {
             }
             let first = match &self.source.storage {
                 OwnedTermStorage::Inline(value) => PortableNode::Inline(value.clone()),
-                OwnedTermStorage::FragmentRoot(_)
-                | OwnedTermStorage::PersistentTermValue(_) => {
+                OwnedTermStorage::FragmentRoot(_) | OwnedTermStorage::PersistentTermValue(_) => {
                     let owner = self
                         .source
                         .storage
@@ -1330,9 +1329,9 @@ impl OwnedTermVisitCursor {
                     };
                     PortableNode::Fragment { owner, resolved }
                 }
-                OwnedTermStorage::PersistentMap(edge) => PortableNode::Store(
-                    edge.clone_for_root().into_map_pair_store(),
-                ),
+                OwnedTermStorage::PersistentMap(edge) => {
+                    PortableNode::Store(edge.clone_for_root().into_map_pair_store())
+                }
             };
             self.work.push(BoundedVisitWork::Node(first));
             self.started = true;

@@ -117,7 +117,9 @@ enum Link {
 impl Decode for Link {
     type State = bool;
 
-    fn begin_decode() -> Self::State { false }
+    fn begin_decode() -> Self::State {
+        false
+    }
 
     fn resume_decode(
         state: &mut Self::State,
@@ -246,7 +248,9 @@ enum RpcCheck {
 impl Decode for RpcCheck {
     type State = u8;
 
-    fn begin_decode() -> Self::State { 0 }
+    fn begin_decode() -> Self::State {
+        0
+    }
 
     fn resume_decode(
         state: &mut Self::State,
@@ -259,7 +263,10 @@ impl Decode for RpcCheck {
                 Ok(pulled) => pulled,
                 Err(progress) => return progress,
             };
-            let event = cursor.current().expect("RPC header event is retained").event();
+            let event = cursor
+                .current()
+                .expect("RPC header event is retained")
+                .event();
             let terminal = match *state {
                 0 => {
                     *state = 1;
@@ -273,11 +280,14 @@ impl Decode for RpcCheck {
                 }
                 2 => {
                     *state = 3;
-                    Some(if matches!(event, dreamvm_nif::DecodeEvent::Atom(atom) if atom.as_str() == "nodedown") {
-                        Self::NodeDown
-                    } else {
-                        Self::BadRpc
-                    })
+                    Some(
+                        if matches!(event, dreamvm_nif::DecodeEvent::Atom(atom) if atom.as_str() == "nodedown")
+                        {
+                            Self::NodeDown
+                        } else {
+                            Self::BadRpc
+                        },
+                    )
                 }
                 _ => return DecodeProgress::Pending { work_charged: 0 },
             };
@@ -1038,8 +1048,7 @@ impl crate::process_kernel::ProcessKernel {
                 OwnedTerm::portable_atom(Atom::known("trap_exit")),
             ),
             Query::Info | Query::Dictionary => {
-                let recipe =
-                    dreamvm_nif::EncodeRecipe::try_from_owned(QueryKeys(query)).ok()?;
+                let recipe = dreamvm_nif::EncodeRecipe::try_from_owned(QueryKeys(query)).ok()?;
                 let (owned, plan) = recipe.into_parts();
                 let source = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
                     self.state().term_domain_lease(),
@@ -1121,10 +1130,7 @@ impl super::Scheduler {
             },
             dreamvm_node_substrate::ProcessApplyArguments::Encoded {
                 arity: 4,
-                source: dreamvm_nif::EncodeSource::from_owned(RpcArguments {
-                    target,
-                    query,
-                }),
+                source: dreamvm_nif::EncodeSource::from_owned(RpcArguments { target, query }),
             },
         );
         match task {

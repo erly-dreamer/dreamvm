@@ -663,7 +663,10 @@ impl RegionSetOwner {
                         retirement_incident: false,
                     })?;
                 terms.push(OwnedTerm {
-                    storage: crate::execution_word::fragment_lifecycle::OwnedTermStorage::PersistentMap(edge),
+                    storage:
+                        crate::execution_word::fragment_lifecycle::OwnedTermStorage::PersistentMap(
+                            edge,
+                        ),
                 });
                 let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
                     terms,

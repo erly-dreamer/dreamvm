@@ -4536,9 +4536,7 @@ impl OwnedTerm {
             OwnedTermStorage::PersistentTermValue(source) => {
                 PreparedOwnedTermStorage::PersistentTermValue(source)
             }
-            OwnedTermStorage::PersistentMap(edge) => {
-                PreparedOwnedTermStorage::PersistentMap(edge)
-            }
+            OwnedTermStorage::PersistentMap(edge) => PreparedOwnedTermStorage::PersistentMap(edge),
         };
         Ok(PreparedOwnedTerm { storage })
     }
@@ -4623,7 +4621,8 @@ impl PreparedSharedOwnedTermImport {
         &mut self,
         lease: &super::SchedulerTermLease,
     ) -> Result<(), OwnedTermImportBatchPreparationRejection<core::convert::Infallible>> {
-        let source = std::mem::replace(&mut self.source, PreparedSharedOwnedTermImportSource::Empty);
+        let source =
+            std::mem::replace(&mut self.source, PreparedSharedOwnedTermImportSource::Empty);
         self.source = match source {
             PreparedSharedOwnedTermImportSource::Fragment {
                 fragment,
@@ -4642,10 +4641,8 @@ impl PreparedSharedOwnedTermImport {
                         persistent_value_source: None,
                     },
                     Err((edge, rejection)) => {
-                        self.source = PreparedSharedOwnedTermImportSource::PersistentMap {
-                            edge,
-                            root_count,
-                        };
+                        self.source =
+                            PreparedSharedOwnedTermImportSource::PersistentMap { edge, root_count };
                         return Err(rejection);
                     }
                 }
@@ -4786,10 +4783,7 @@ fn materialize_persistent_map_import(
         )
     })?;
     if roots.capacity() != root_count {
-        return Err((
-            edge,
-            OwnedTermImportBatchPreparationRejection::Storage,
-        ));
+        return Err((edge, OwnedTermImportBatchPreparationRejection::Storage));
     }
     let (fragment, _) = match super::region_set::seal_nested_store_owned_fragment(lease, &edge) {
         Ok(fragment) => fragment,

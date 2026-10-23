@@ -155,10 +155,9 @@ pub use owned_term_visit::{
     DeferredMagicReferenceSave, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
     OwnedTermFunHeader, OwnedTermNativeRecordHeader, OwnedTermNodePublicationRejection,
     OwnedTermNodeSource, OwnedTermRolePath, OwnedTermRoleSelection, OwnedTermRoleSelectionFailure,
-    OwnedTermRoleSelectionRejection, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
-    OwnedTermVisitControl, OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
-    OwnedTermVisitEvent,
-    OwnedTermVisitFailure, OwnedTermVisitor,
+    OwnedTermRoleSelectionRejection, OwnedTermVisitControl, OwnedTermVisitCursor,
+    OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
+    OwnedTermVisitCursorRejection, OwnedTermVisitEvent, OwnedTermVisitFailure, OwnedTermVisitor,
 };
 pub use persistent_map::{PersistentRoot, PortableImmediate, PortableImmediateRejection};
 #[doc(hidden)]

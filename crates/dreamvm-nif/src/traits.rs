@@ -71,4 +71,3 @@ impl<T: ResourceState> Encode for Resource<T> {
         context.builder.resource(self.as_resource_ref())
     }
 }
-
