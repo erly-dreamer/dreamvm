@@ -34,12 +34,12 @@ costs or completion estimates.
 Use current source and matched measurements to choose the highest-value
 remaining boundary. Large work is not a reason to substitute an easier task.
 
-1. Finish recurring slot/call overhead: S2's slot-request and typed term-lending
-   consumers, current-process identity reuse and immutable BIF/call-site facts.
+1. Finish recurring slot/call overhead: current-process identity and operand
+   coordinate reuse, immutable BIF classification and call-site facts.
    Preserve dynamic costs, panic containment, reductions and trace boundaries.
-2. Replace ordinary heap censuses with committed occupancy, preserve physical
-   Old storage and complete young-data collection through its actual roots,
-   literal, binary and cold-owner consumers.
+2. Preserve physical Old storage and complete young-data collection through
+   actual roots, literal, binary and cold-owner consumers. Extend ordinary
+   stock coverage only with its matching semantic census and real consumers.
 3. Reduce inactive resident storage and large by-value transfers. Price active
    allocation, cancellation and retained peak as well as idle type size.
 4. Finish local message and request transactions through existing S3 effects,
@@ -86,9 +86,10 @@ claim cut. The ADR remains proposed; reconcile its full acceptance requirements
 with the existing lifecycle, movement and counter-law evidence before changing
 its status. [S2](../design/s2-slot-scoped-storage-access.md) is accepted under
 [ADR 0060](../decisions/0060-slot-scoped-storage-access.md), not a new
-implementation stage. Finish its deferred inline slot-request cell and
-typed lender through interpreter, native and fitting-effect consumers; delete
-the old callback/lender path with that complete boundary.
+implementation stage. The resident slot-request cell and typed heap lender
+serve interpreter, native and fitting-effect consumers; the old per-instruction
+callback and erased lender are deleted. Remaining operation costs belong to
+their current identity, operand and immutable call-fact consumers.
 
 Finish the remaining [S3 effect boundaries](../design/s3-effects-commit-in-place.md):
 
@@ -143,8 +144,10 @@ independent execution tier and oracle.
   words or cold children. The safe physical owner is integrated; its current
   replacement collector is not preserving Minor.
 
-Ordinary occupancy and physical Old-buffer preservation can proceed before
-the complete map/literal redesign; retaining conservative Old traversal is an
+Committed ordinary occupancy now serves reporting and policy through the
+existing selected-family census. Native-record admission charges retain their
+broader marked projection without leaking into ordinary stocks. Physical
+Old-buffer preservation can proceed before the complete map/literal redesign; retaining conservative Old traversal is an
 explicit intermediate boundary. Young-only Minor still needs complete strong
 Old retention, legal placement and mutation, literal release and binary-vheap
 escalation. Exclusive-unread accounting depends on shared-graph reachability

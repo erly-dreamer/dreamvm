@@ -104,21 +104,19 @@ the build happens through the backend after the views' callbacks return.
 General reentry (a process-aware BIF calling BEAM) already publishes and
 unwinds before child dispatch; the child opens its own segment.
 
-**Native hosts: adapt.** The `with_term_scope` lease argument has
-non-scheduler callers that the design's fence omits: the prepublication
-admission scopes `ProcessTable::with_initial_term_scope`
-(`crates/dreamvm-process/src/table.rs:13715`) and
-`with_selected_fiber_bootstrap_term_scope` (`:13729`), used to build BEAM,
-fiber and host tasks before publication. They take the scheduler's
-`ProcessState::term_domain_lease` (`table.rs:9703`). S2 commit 6's slot-request
-cell also has to reach the host drive's `ResidentOps` binding
-(`rust_host.rs:2849`), and `clear_slot_entry_one_shots` runs per host drive as
-it does per dispatcher run.
+**Native hosts: current boundary.** Prepublication admission scopes build
+BEAM, fiber and host tasks in their original term domain. `with_term_scope`
+lends the existing heap segment and policy without an extra lease argument.
+Native-host callbacks share that typed heap lender and use a facade-local
+request cell. Borrowed resident request state and dispatcher slot-entry
+clearing belong to active BEAM and generated native-entry consumers. Host
+monitoring retains its existing immediate acknowledgement and owner-service
+contract.
 
 **Fibers: adapt.** The segment is thread-bound (`PhantomData<Rc<()>>`) and
 lives inside one projection, so it cannot survive a fiber park or a scheduler
-move. The fiber bootstrap scope above needs the lease. No change to the
-thread stamp or the deferred-poll rules.
+move. Bootstrap admission retains its original term-domain qualification. The
+thread stamp and deferred-poll rules remain unchanged.
 
 **Virtual time: conflict (narrow).** S2 section 7 observes `VmClock` once per
 slot and reuses it "by in-slot timestamp needs that tolerate slot
@@ -159,8 +157,8 @@ pair against +221 for arenas). The current heavyweight index is deleted
 either way. The CLI and the recommended embedding stay on jemalloc and get
 the full gain; generic embedders keep exactness at a cost below today's.
 
-**Embedding, many VMs: adapt.** Arenas are never recycled, and about 660 VMs
-per process lifetime exhaust them on the development host. Long-lived
+**Embedding, many VMs: adapt.** Arena identities are bounded, so unrecycled
+arenas can exhaust the process-wide budget. Long-lived
 embedders that restart VMs, multi-VM cluster tests and the test harness under
 `cargo test` (one process per test binary) can cross that. Recycle an origin's
 arena when its VM's accounting is dropped and its live bytes reach zero:

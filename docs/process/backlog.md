@@ -137,10 +137,6 @@ receiver checks alias lifetime at fold time, so the historical failure alone
 does not establish a remaining defect. Compare that unsettled shape against
 the pinned OTP before changing its owner or lifting the generator's pause.
 
-Local monitor publication has its own unsettled real-BEAM differential in
-`monitor_publication_oracle`. Its contract is outgoing MONITOR publication,
-including live targets, rather than an alternative signal-fetch rule.
-
 ### The interop buildout
 
 ADR 0029 owns the architecture. Task guides live in

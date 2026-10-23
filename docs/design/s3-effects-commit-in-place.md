@@ -701,9 +701,8 @@ The S3 series ends with one `just preflight` after S1 and S2 have landed.
    Files: term `storage/direct_copy.rs`, `storage/owner_term_build.rs`
    (`finish_prepared_term_tail_stage` signature only); gc
    `heap/scope_build.rs` (`with_prepared_resident_message_copy`, using
-   `owner_mut()`). After S2 commit 2 (gc scope files) and S2 commit 4
-   (`owner_term_build.rs`). C7b (payload families) follows as one commit per
-   family.
+   `owner_mut()`). Use the current S2 scope and fitting append
+   interfaces. C7b completes the required payload families together.
 8. **refactor(runtime): lend the dispatcher one effect interface.** 2.7 trait,
    replacing the fitting-send closure. Files: process
    `resident_ops/backend.rs`, `resident_ops/ops_mailbox.rs`,
@@ -729,8 +728,8 @@ The S3 series ends with one `just preflight` after S1 and S2 have landed.
     `:17716-17726`).
 11. **perf(dreamvm-interp): keep stateless-BIF arguments inline.** The request's
     argument vector (`resident/stateless_prepare.rs:184-186`) becomes inline
-    storage of at most three words. After S2 commit 4. Kept only if 7.1's
-    malloc counters show it at or above 5 percent of the residual per-op
+    storage of at most three words. Use the current S2 append boundary.
+    Keep this only if 7.1's malloc counters show it at or above 5 percent of the residual per-op
     mallocs on any basket row.
 12. **docs: accept ADR 0061.** ADR status; ADR 0043, 0051 and 0052 status
     lines; decisions README; `docs/crates/dreamvm-alloc.md`,
@@ -749,12 +748,10 @@ after S1 commit 6; `owner_exit.rs` cleanup-owner construction (`:46-130`,
 claim-backed peer borrow but not on its deletion of proofs: S3 is correct with
 or without S1.
 
-**Fence against S2.** S3 owns `process_kernel/active_scope/*`,
-`storage/direct_copy.rs` and `dreamvm-alloc`; S2 edits none of them. S3's gc
-scope edit (`scope_build.rs`) lands after S2 commit 2 and uses `owner_mut()`.
-S3's `owner_term_build.rs` and `stateless_prepare.rs` edits land after S2
-commit 4. S3 does not touch `run_slot` (`lib.rs:9835-10120`), the obligations
-word or msacc.
+**S2 interfaces.** Fitting effect consumers use the existing typed heap
+lender, segment mutation guard and append operations. Moving publication keeps
+its complete-root fallback. Reuse those interfaces when changing payload
+families; no parallel heap lender or per-instruction action callback returns.
 
 **Fence against S4.** S3 does not edit `selected_native_entry.rs`,
 `execution_word_invocation.rs`, `dreamvm-jit-cranelift`, native statepoint or
@@ -767,47 +764,18 @@ its helper table.
 
 ## 9. Expected gain
 
-Instructions:u per op. "Laws" are exact; the rest are engineering estimates on
-the 2026-10-18 deltas, to be replaced by measured rows in commit 12. Basis:
+Fitting delivery, retained effect scratch and shared receiver folding remove
+specific source copies, allocations and settlement boundaries. Their combined
+cost still needs matched release measurements on complete ring and gen_server
+transactions, alongside self-send, alias reply, monitor/demonitor and spawn
+controls. Retain trace, priority, refusal and native-receiver cases rather than
+extrapolating from the quiet inline payload alone.
 
-- M5 after S3 = (mallocs per op after C6 and C7) x 221 instructions per pair
-  (the probe's arena overhead), against today's measured M5 delta.
-- M3/M4 removal: 80 percent on the messaging rows, 20 percent on parse and
-  ETF (only the BIF-request share is S3's; their continuations are S5).
-- gen_server settlement: the extra 2.2 slots per call at about 10k each after
-  S1 and S2; about 3 settlement re-entries at about 5k; the alias drain at 30
-  percent of its tip cost once S1 and S2 have removed custody and loans inside
-  it; the double copy of request and reply.
-- The column "after S1+S2" is from the S2 design (section 11).
+Instructions, cycles, allocations, scheduler turns and footprint answer
+different questions. Measure scaling and contention when changing allocation
+or wake owners. Per-layer projections cannot be added into a current-runtime
+recovery claim; the original pre-C1/C3 basket remains the reference.
 
-| Row | base/op | after S1+S2 | M3/M4 removed | M5 removed | settlement and slots removed | after S1+S2+S3 | ratio after S1+S2 | ratio after S3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Ring hop | 15.1k | 34.4k | 1.8k | 3.1k | 2k-3k (containment build) | 26.5k-27.5k | 2.28 | 1.75-1.82 |
-| Gen_server call | 144.6k | 371.6k | 15.9k | 15.5k | 25k-65k | 275k-315k | 2.57 | 1.90-2.18 |
-| Selective receive, per skipped message | 1,362 | 1,934 | 0 | 0 | 0 | 1,934 | 1.42 | 1.42 |
-| Parser, per pass | 239.8M | 755.4M | 3.3M | 8.5M | 0 | 744M | 3.15 | 3.10 |
-| ETF, per iteration | 26.0M | 327.6M | 16M | 6.8M | 0 | 305M | 12.6 | 11.7 |
-| External calls, per call | 173 | 1,024 | 0 | 2 | 0 | 1,022 | 5.92 | 5.91 |
-| Identity append, per call | 100 | 2,908 | 0 | 0 | 0 | 2,908 | 29.1 | 29.1 |
-| Counters, per add | 1,087 | 3,855 | 0-50 | 3 | 0 | 3,800-3,850 | 3.55 | 3.50-3.54 |
-| Fib 37, per call | 45.3 | 68.2 | 0 | 0 | 0 | 68.2 | 1.51 | 1.51 |
-| Boot | 90.2M | 554.6M | 10M | 29.7M | 0 | 515M | 6.15 | 5.71 |
-
-Probe rows (not in the basket; S3 alone, then with S1 and S2):
-
-| Probe | base | tip | after S3 | after S1+S2+S3 |
-| --- | ---: | ---: | ---: | ---: |
-| self-send round | 10.2k | 140.1k | 35k-50k | 15k-25k |
-| alias reply, extra per call | 6k | 145k | 15k-30k | 8k-15k |
-| monitor + demonitor | 21.2k | 89.1k | 36k | 22k-28k |
-| spawn_monitor + exit + DOWN | 80.8k | 630.6k | 540k-560k (Task copy) | S1/S2-dependent |
-
-Cycles should improve more than instructions on the messaging rows: the index
-is the second-largest gen_server cache-miss source, the per-effect 10 KB
-cleanup build and 6.8 KB pending-send moves leave L1, and the index lock is
-the multi-scheduler contention point the 8-thread probe shows. Not projected.
-
-What S3 does not reach: custody and loans (S1, S2), the native host loop
-(S4), the rooted relation and codec engines and map construction (S5), the
-counters row's per-site entry facts (M8a), and cross-owner delivery's second
-copy (ADR 0051 Slice 5c).
+Custody and term qualification, broader native execution, rooted codec work,
+map construction and cross-owner copying keep their respective owners in S1,
+S2, S4, S5 and the continuation plan.

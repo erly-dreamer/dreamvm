@@ -246,15 +246,16 @@ the binary search family at its loop factor (`erl_bif_binary.c:1470-1535`).
   handles it explicitly.
 - **File fence.** The plan names `dreamvm-sched` `process_kernel/kernel/yielding.rs`;
   the file is `crates/dreamvm-sched/src/process_kernel/yielding.rs`.
-- **`dreamvm-gc` `heap/sizing.rs` and `heap.rs`** are S2-fenced for commit 2's
-  mechanical `owner()`/`owner_mut()` change. S5's geometry commit follows it.
+- **`dreamvm-gc` scope and sizing.** Collection geometry uses the current
+  segment mutation guard and heap policy split; it has no pending mechanical
+  prerequisite from the former S2 commit sequence.
 
 ## 2. Invariants
 
 | # | Invariant | Evidence | Holds today? | Needs |
 | --- | --- | --- | --- | --- |
 | R1 | Everything a relation reads is immutable while it reads: process direct and cold objects, activated literal Fragments, persistent map stores, binary windows. | Process storage moves or mutates only through `&mut RegionSetOwner` (S2 J1). Literal state is immutable after activation (`ActivatedModuleLiteralState`, `crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs:192-200`). HAMT stores and semantic forests are `Arc`-shared and persistent (`HamtDescriptor`, `storage.rs:982-1000`). A writable binary's published window stays fixed while later epochs append past it (`ResidentBinaryLeaseDescriptor`, `storage.rs:694-706`). | Yes | S2 segment for the borrow |
-| R2 | A relation allocates nothing in the heap and runs inside one segment borrow. | The kernel is a function of `&RegionSetSegment` and `&mut RelationStack`; the borrow checker ends it before any `owner_mut` (S2 4.1). | By construction | S2 commit 2 |
+| R2 | A relation allocates nothing in the heap and runs inside one segment borrow. | The kernel is a function of `&RegionSetSegment` and `&mut RelationStack`; the borrow checker ends it before any `owner_mut` (S2 4.1). | By construction | Existing S2 segment |
 | R3 | Map field order is canonical per representation. Production flat maps are canonical at build; HAMT iteration order is a function of the key set. | `FlatMapPhysicalOrder::RetainedLifecycleOrder` is test-only (`storage.rs:869-877`). The HAMT preserves OTP iteration and collision order (ADR 0049, "Every valid BEAM graph remains admissible"). | Yes | Property test 8.3 |
 | R4 | Terms are acyclic. | Construction writes only words that already exist (S2 J6). `update_record` copies (`crates/dreamvm-interp/src/dispatch/records.rs:755-761`); no in-place tuple update exists. | Yes | Debug assertion, property test |
 | R5 | OTP relations charge no reductions beyond the instruction or BIF call. | `CMP_EQ` and `eq()` touch no `FCALLS` (`erl_bif_op.c:118`, `utils.c:1125`). | No: compound paths charge engine work | Part A |
@@ -2235,8 +2236,8 @@ state with no inactive precursor or selector; intermediate commits may be red
 and say so in the body. Commits 3, 6, 10, 13 and 16 run workspace nextest. The S5
 series ends with one `just preflight`.
 
-**S5a: relations, fences, codecs, prefixes** (after S2 commits 2 and 3, S3
-commit 6)
+**S5a: relations, fences, codecs, prefixes** (uses the qualified S2 segment
+and S3 effect workspace)
 
 1. **test(runtime): count bounded data work.** 8.1 counters and laws at
    today's values; 8.2 fixtures with their current verdicts. Files: new
@@ -2272,8 +2273,8 @@ commit 6)
    `process_kernel/owner_exit.rs`; process original signal/arrival and
    deferred-builder consumers; interp `resident/yielding.rs` and its existing
    owner-transfer custody. Gate both direct publication and the heap-copy
-   fallback in `process_kernel/send.rs`. After S2 commit 2
-   (gc `heap.rs` policy split) and S4 commit 3 (run-loop yield arm).
+   fallback in `process_kernel/send.rs`. Reuse the current GC policy split
+   and preserve the native run-loop yield contract.
 5. **perf(dreamvm-bif-erlang): encode under the fence with raw frames.**
    Actual-budget first slice, raw encode frames, iovec owned-range handoff,
    synchronous `external_size`; 3.2.4 deletions. Reuse the current yielding
@@ -2284,7 +2285,7 @@ commit 6)
    step 4 and the existing reduction-accounting authority.
 6. **perf(runtime): decode into one claimed tail.** Claim, fill, publish;
    `binary_to_term`, `binary_to_list`, `bitstring_to_list`. Files: term
-   `storage/owner_term_build.rs` (claim writer, after S2 commit 4),
+   `storage/owner_term_build.rs` (claim writer beside fitting appends),
    `storage.rs` (claim publish, by range in the append section with S2's
    agreement); etf `selected_decode.rs` (fill order); bif-erlang
    `term_to_binary.rs`, `stdlib.rs`.
@@ -2299,7 +2300,7 @@ commit 6)
 9. **feat(runtime): relate compound words from native code.** Helper ordinal
    10. Files: as S4 commit 5's helper module, by range. After S4 commit 5.
 
-**S5b: safe physical owner and OTP heap geometry** (after S2 commit 2)
+**S5b: safe physical owner and OTP heap geometry** (uses the current S2 scope)
 
 The safe independent-buffer owner is integrated. It retains replacement
 collection and weak literal origins; remaining work completes the literal,
@@ -2388,12 +2389,11 @@ Major followed by replacement relocation. Neither requires preserving Minor.
 or binding code. Commit 13's spawn-intent change in `dreamvm-process`
 `table.rs` follows S1 commit 3 and edits by range.
 
-**Fence against S2.** S5 consumes the segment, its child rule, the append
-writer and the reservation. Commits 2 to 4 follow S2 commits 2 and 3. Commit 6
-follows S2 commit 4 and edits the append section of `storage.rs` only through
-a claim writer S2 agrees to host beside its append writer. Commits 11 and 16
-follow S2 commit 2's gc mechanical change. S5 owns the collection section of
-`storage.rs`; S2 owns the segment and append sections.
+**S2 interfaces.** Bounded data operations use the existing segment, qualified
+child projection and fitting append writer. Moving or collecting writes retain
+the current complete-root transaction. Keep the selected collector and scope
+interfaces coherent when changing physical storage; no historical commit
+sequence defines a prerequisite or a separate owner.
 
 **Fence against S3.** S5 uses `EffectWorkspace` for `RelationStack` (after S3
 commit 6) and gates both direct delivery and its heap-copy fallback after the
@@ -2410,48 +2410,18 @@ Synchronous `external_size` has no traversal debit, as pinned OTP specifies.
 
 ## 10. Expected gain
 
-Instructions:u per op, work only. The plan's column applies its removal
-fractions (85 percent for relations and codecs, 70 for GC). The floor column is
-the mechanism estimate of what remains when the laws hold: each phase at one
-to two times its historical cost, since the tip's codec cores are already
-cheaper than the historical ones (data deep-dive 2.2). Estimates, not
-measurements; commit 17 replaces them.
+Committed stocks remove ordinary observation walks; preserving Old storage
+and limiting tracing to eligible young data target different collection costs.
+Relations, codecs, literal sharing and bounded copy each need their own actual
+consumer measurement. Reuse ETF, parser, literal-release and retained-map rigs,
+checking sharing, output, original reduction semantics and memory separately.
 
-ETF by phase, per iteration:
-
-| Phase | Historical | Tip | S5 floor | Mechanism |
-| --- | ---: | ---: | ---: | --- |
-| `=:=` | 5.38M | 273.3M | 5M to 11M | kernel at 1 to 2 times historical per value |
-| `term_to_binary` | 4.48M | 66.4M | 5M to 7M | raw frames, no slab, no GC between slices |
-| GC | 5.99M | 40.8M | 5M to 9M | preserving minors; count equals OTP's |
-| `binary_to_term` | 9.98M | 15.4M | 9M to 12M | recipe plus one claimed fill |
-| slices | 0.02M | 2.06M | under 0.3M | fewer slices, in-slot continuation |
-| total | 26.0M | 398.6M | 25M to 40M | |
-
-| Row | after S4 (plan) | S5 removes | S5, plan fractions | S5, floor |
-| --- | ---: | --- | ---: | ---: |
-| ETF | 11.8 | M10 relations and codecs, M11, engine-multiplied M2 | 2.90 | 1.0 to 1.5 |
-| Parser | 2.00 | `binary:split`/`matches` continuations (506 of 538 per field), GC (88 of 104 per field) | 1.70 | 1.45 to 1.7 |
-| Gen_server | 2.01 | M11 22.3k, M10 8.7k per call | 1.86 | 1.84 to 1.88 |
-| Ring | 1.78 | M11 1.0k, M10 0.8k per hop | 1.69 | 1.68 to 1.72 |
-| Boot | 2.62 | M10 23.6M, per-process literal copy share of 35.7M, M11 6.9M | 2.07 | 2.0 to 2.3 |
-| External calls, append, Fib, counters, selective receive | | none | unchanged | unchanged |
-
-Probes: literal operand 30.7K to about 1.5K per element (one word, no
-install); `ddp` cons loop loses its `length/1` continuation (1,015 to under
-60) and most of its GC (2,345 to about 300); a forced GC holding a 20,000-entry
-literal falls from 128M to the cost of the live non-literal heap;
-`=:=` on a 2,000-element list from about 28k to under 270 per element.
-
-Memory: a process touching a large literal stops carrying a private copy
-(about 4 MB per process for the 20,000-entry probe). Independent owner backing
-needs fresh accounting and density evidence. `ProcessHeap` gains the fence
-word (8 bytes) inside the S2 policy struct. Commit 16's run record includes
-the 10K and 100K process density rows.
-
-What S5 does not reach: map construction and update settlement (the 43 times
-`#{a=>N,b=>N}` probe), interpreter dispatch self time, and the rows the
-attribution did not cover.
+A literal-copy reduction is not a density result until live, active and
+post-peak populations are measured. Keep binary backing credit, shared map
+nodes, occupied Old garbage and failure scratch truthful across collection
+and release. Neither a smaller type nor summed per-phase estimates establish
+whole-runtime recovery. Compare the current integrated release with the
+coherent original pre-C1/C3 basket on its recorded inputs and metrics.
 
 ## Not pursued
 

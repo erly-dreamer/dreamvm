@@ -1008,7 +1008,7 @@ relocations remain rejected.
 | N2 | No machine frame, register value or borrow survives an exit from generated code. | Every exit unwinds to the entry adapter; the segment holds words and coordinates only. | Yes, by publication; S4 keeps it with process-owned records. |
 | N3 | At every collection boundary, every live native term is a writable root selected by the exact site inventory and active parent prefix. Uninitialized NonValue Y cells, inactive records and scalar metadata are not roots. | `gc_root_authorities`, the root visitor and its counts agree on the current bank's qualified extent (2.1); mixed extents must add attached banks (2.1.1). | Holds for the active frozen bank; attached banks are next. |
 | N4 | A link target is reached only while its view is `Open` or `Closing` and the caller's scheduler has not passed the barrier that retires it. | Retirement waits for every scheduler's slot generation and zero leases (2.3). | Needs the barrier and pinning. |
-| N5 | Helpers run under the slot's S2 segment and never retain a view, open a second segment, or enter a future, trap, resource or exit record. | Take-once scope cell; `TermRef` borrows the segment (S2 4.3). | Needs S2 commit 2. |
+| N5 | Helpers run under the slot's S2 segment and never retain a view, open a second segment, or enter a future, trap, resource or exit record. | Take-once scope cell; `TermRef` borrows the segment (S2 4.3). | Provided by the existing S2 scope. |
 | N6 | Capability presence is decided per VM. | `BifTable::with_capabilities` and stable `BifRef` indices (`crates/dreamvm-bif-erlang/src/dispatch.rs:539`, ADR 0036). | Yes. |
 | N7 | Each stack extent has one authority: interpreter frames or process-owned native records. Materialization moves authority one way. | The current bank owns one native top extent; section 2.1.1 adds return-frame-attached mixed extents. | Holds for the current top extent. |
 | N8 | In-slot continuation and a real switch perform identical accounting. | The shared real and quiet budget-turn accounting runs in the current Dispatcher. | Yes for Direct; L9 checks it. |
@@ -1245,39 +1245,18 @@ that inventory visits. The native send helper is outside this boundary.
 
 ## 10. Expected gain
 
-Instructions:u per op, work only. "After S3" is the plan's projection
-(tunables, S1, S2, S3). S4 removes the M6, M7 and M8 rows and the M8a
-remainder from the attribution matrix, plus the parts of "BIF boundary" and
-"call, export, module snapshot" that the host loop executes; the floor column
-is the mechanism estimate of what remains. Estimates, not measurements;
-commit 8 replaces them.
+Retained frames, generation-qualified calls and useful native helpers target
+repeated host projection, publication and collection at real call boundaries.
+Their value depends on how much useful work remains native. Measure complete
+external-call, append, counter, parser and binary-match commands with exact
+output, along with interpreter fallback and mixed Rust/BEAM controls.
 
-| Row | base | after S3 | S4 removes | S4 floor estimate | ratio after S3 | ratio after S4 |
-| --- | ---: | ---: | --- | ---: | ---: | ---: |
-| External calls, per call | 173 | about 700 | host loop 357, M8a rest, M7 34, M6, BIF and export share | 60 to 180 (loop, cell call, native `add/2`) | 4.05 | 0.35 to 1.05 |
-| Identity append, per call | 100 | about 700 | host loop 533, M7 28, M8a rest | 130 to 180 (loop, `BIF` helper, `'++'` work) | 6.98 | 1.3 to 1.8 |
-| Fib 37, per call | 45.3 | about 68 | M7 10, M6 3, slot share 28 percent of the gap | 49 to 50 (the native body) | 1.51 | 1.08 to 1.10 |
-| Counters, per add | 1,087 | about 1,100 | host loop 608, M8a rest | 250 to 500 (loop, `BIF` helper, counter update) | 1.01 | 0.23 to 0.47 |
-| Parser, per pass | 239.8M | about 744M | M8 251M, M7 30M, M6 7M at 90 percent | about 485M | 3.10 | 2.0 |
-| Ring, gen_server, selective receive | | | slot ends are real switches | unchanged | 1.79, 2.02, 1.42 | about the same |
-| ETF, per iteration | 26.0M | about 305M | M6 2.1M (single-process yields) | about 303M | 11.7 | 11.7 |
-| Boot | 90.2M | about 515M | quiet yields during boot are rare | small | 5.71 | about 5.7 |
-
-Notes:
-
-- Fib's floor is the generated body, 49 instructions per call against 42 at
-  equal cycles (the attribution's "native code itself"). Its cycle ratio after
-  S4 is therefore close to 1.0; reaching 1.0 in instructions needs the body to
-  shrink, which is lowering work, not boundary work. Whole-command Fib also
-  needs the boot track.
-- The external-call and counter floors are below the historical cost because
-  the tip's native integer code and its refcount-free BIF path are already
-  cheaper than the historical shims; the laws, not these floors, are the gate.
-- The parser's remaining gap after S4 is `binary:split` and `binary:matches`
-  continuations and residual storage reads, which S5 owns.
-- Cycles should improve more than instructions on external calls and append:
-  the host loop's cycle share (42 and 34 percent of the external-call gap) is
-  mostly cache traffic from re-encoding and verification.
+Keep generated-body cost separate from boundary cost, startup from repeated
+work, and single-home instructions from shared-generation traffic across
+schedulers. The selected bounded integer product does not qualify general
+term-bearing frames, collection or cross-binding calls. Earlier composed
+floor estimates do not establish current performance or original-basket
+recovery; use the measured release products and preserved pre-C1/C3 reference.
 
 ## Not pursued
 

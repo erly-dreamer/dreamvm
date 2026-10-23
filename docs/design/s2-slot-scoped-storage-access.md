@@ -27,17 +27,10 @@ Three things change, and nothing else:
    `take_instruction_action` callback becomes a direct read of resident slot
    request state at the same postlude boundary.
 
-Measured targets, 2026-10-18 attribution, instructions:u per op, tip:
-
-| per op | baseline | tip | S2 target |
-| --- | ---: | ---: | ---: |
-| B5 source openings, gen_server call | 0 | not counted yet (commit 1) | movements + 1 per slot segment |
-| `Weak::upgrade` from term reads, gen_server call | 0 | not counted yet (commit 1) | 0 |
-| read-loan layer (M2), ring hop | 4 | 6.4k | under 1.3k |
-| read-loan layer (M2), gen_server call | 1.5k | 107.3k | under 22k |
-| `is_tagged_tuple` per skipped message (sel) | 0 | 1,629 | under 100 |
-| `put_list` rooted build, per cons | ~130 | ~1,505 | under 200 |
-| dispatch prologue and postlude, per instruction | baseline prologue | ~400-630 | baseline prologue + one obligations word and one slot-action check |
+The current production cut removes the erased heap lender and dynamic
+instruction-action callback. Numerical recovery still needs matched release
+measurements; the original call graph below explains the removed work rather
+than reporting the current product's costs.
 
 ## 1. Original per-word proof path
 
@@ -77,17 +70,17 @@ object start, and boxed-or-cons shape in owner-local O(1) work. It performs
 zero attachment-page or VM-domain work and no lookup, lock, reference-count
 operation, allocation, atomic operation, counter update". The `Weak::upgrade`
 on every immediate class test is a reference-count operation with two atomic
-RMWs, and the eager wire-identity read is VM-domain work. **The current read
-path does not conform to ADR 0041.** S2 is mostly a conformance fix; section 6
+RMWs, and the eager wire-identity read is VM-domain work. **That original read
+path violated ADR 0041.** S2 is mostly a conformance fix; section 6
 names the one sentence of ADR 0041 it does amend.
 
 ## 2. Invariants S2 relies on
 
 | # | Invariant | Evidence | Holds? | Needs S1? |
 | --- | --- | --- | --- | --- |
-| J1 | B5 storage moves only through `&mut RegionSetOwner`. | `RegionSetOwner` is one `handle: Option<B5Handle>` (`storage.rs:1944`). Growth, collection and moving installs take the handle out (`owner_term_build.rs:706-711` is one example) under `&mut self`. A scan of `storage.rs` for raw writes inside `&self` methods finds one hit, `prepare_term_build_candidate` (`:12108`), and it writes a fresh draft, not the live allocation. Every other storage submodule is `#![forbid(unsafe_code)]` except `direct_copy.rs`, `flat_copy_size.rs`, `fragment_copy.rs`, and `binary_match_range_evidence.rs`, none of which writes the live owner. The only `&self` interior mutation is a match-context cursor (`bit_position: Cell<u64>`, `storage.rs:836`), which does not change geometry. | Yes | No |
-| J2 | One `ProcessTermScope` holds the heap exclusively for a whole dispatcher run. | `ProcessTermScope { heap: &'scope mut ProcessHeap }` (gc `heap.rs:292`), minted by `with_term_scope` (`heap.rs:870`) inside the lease projection (`resident_store.rs:9717`). The slot builds one `ProcessTermContext::new(&mut heap_scope)` per run and hands it to the dispatcher, native entry and fitting-send callback. `ProcessTermContext` holds a typed `ProcessTermScope::reborrow()` in `Cell<Option<ProcessTermScope>>`; the nested scope shares the parent's segment and policy, and a checked guard restores it on normal return and unwind. Higher-ranked read callbacks and purpose-specific result types prevent heap views from escaping. The native host loop and interpreter loans use the same context (`interp lib.rs:18563`, `selected_native_entry.rs:2820`). | Yes | No: the lease already confers `&mut`; the context preserves that typed authority. |
-| J3 | The owner's term domain cannot terminalize while its scheduler runs. | Each scheduler `ProcessState` owns one `SchedulerTermLease` (`process table.rs:9703`), which holds a strong `Arc<TermDomainState>` (`term_domain.rs:604-607`). The marker holds a `Weak` to the same state (`term_domain.rs:1244-1249`), and `validate_domain_liveness` is only that `Weak::upgrade` (`:1328`). With a strong count held, it cannot fail. Equality of the two pointers is one compare, already used by `advance_scope_epoch` (`:1550`). | Yes, given one compare at segment open | No |
+| J1 | B5 storage moves only through `&mut RegionSetOwner`. | `RegionSetOwner` owns one optional safe `RegionSetCore`. Growth, collection and moving installation replace it under exclusive access. A segment mutation guard discards cached geometry before another view can be minted. Cursor-only interior mutation does not change that geometry. | Yes | No |
+| J2 | One `ProcessTermScope` holds the heap exclusively for a whole dispatcher run. | The scope contains an exclusive `RegionSetSegment` and mutable `ProcessHeapPolicy`. The slot builds one `ProcessTermContext` from its typed reborrow and shares that context with dispatcher, native entry and fitting-send consumers. A checked guard restores the same scope on normal return and unwind; higher-ranked callbacks prevent heap views from escaping. | Yes | No: the lease already confers exclusive access; the context preserves it. |
+| J3 | The owner's term domain remains live throughout qualified reads. | The scheduler retains its term lease. At first read, shared `RegionSetSegmentState` pins the owner's publication-marker domain and retains that pin for the scope. Reborrowed segments share the pin; they do not upgrade a weak domain edge for every value read. | Yes | No |
 | J4 | Immediate words are canonical by decode. | `decode_execution_word` rejects out-of-range smalls and atom indexes (`execution_word.rs:876-907`). Atom words are minted only from registry indexes. Reachability already skips registry membership on the same ground (`execution_word.rs:631-632`). | Yes | No |
 | J5 | Cold descriptor payloads are qualified at installation. | ADR 0041: "complete qualified descriptor payload installation before a reference can name that slot". Installation and reuse need exclusive owner authority (J1). Per-read `validate()` of BigInt, Float, MagicRef and Fun payloads (`storage.rs:8290-8340`) re-checks immutable bytes. | Yes | No |
 | J6 | Heap interiors are valid words of this owner. | Construction admits every stored word (data.md S8), and relocation "rewrites and validates every root and interior" before the swap (ADR 0049). Holder words outside the heap are the only class a missing-root bug can make stale. | Yes | No |
@@ -102,15 +95,15 @@ for the run lease; the callbacks borrow those authorities directly.
 
 ## 3. Proof sites
 
-### 3.1 Removed from the common path
+### 3.1 Common-path contracts
 
-| Site | Today | Under S2 |
+| Site | Original cost | Design contract |
 | --- | --- | --- |
 | `LiveB5Source::open_region_set_detach` per read (`storage.rs:7371`), reached from `owner_read.rs:200`, `:258`, `:328`, `:1048`, `term_ref.rs:61`, `semantic_source.rs:127`, `:169` | header decode, descriptor read and validation, layout reconstruction per operand | Once per segment and once after each movement (J1, J2). The 96 production call sites keep working on their own `&self` owner; the ones on the scope's read path take the segment's source. |
-| `validate_domain_liveness` in immediate classification and `class()` (`semantic_source.rs:133-135`, `term_ref.rs:888`) | `Weak::upgrade` per class test | Deleted. Segment open compares the marker's domain with the scheduler lease's domain once (J3). |
+| `validate_domain_liveness` in immediate classification and `class()` (`semantic_source.rs:133-135`, `term_ref.rs:888`) | `Weak::upgrade` per class test | Deleted. The segment pins its owner domain once at first use (J3). |
 | `CanonicalSmall::new` and `atom_registry::resolve` in classification (`semantic_source.rs:138`, `:142`) | re-check of decoded immediates | `debug_assert!` (J4). |
 | Eager `current_vm_wire_identity` in `LiveRegionSemanticSource::new` and `from_open_source` (`semantic_source.rs:173`, `:191`) | upgrade plus `Atom` clone per semantic source | Lazy: fetched on first identity-bearing use within one operation, then reused for that operation only (J7). |
-| Second `direct_coordinate` in `class_in_open_source` (`term_ref.rs:918`) after `validate_decoded_owner_term_in_source` | two coordinate searches per class | One. The minted view carries its coordinate. |
+| Repeated `direct_coordinate` across qualification and projection | repeated coordinate searches | Remaining work: reuse a validated coordinate within its live borrow. Current `RegionSetTermRef` does not retain one. |
 | Payload `validate()` in `with_validated_external` (`storage.rs:8290-8340`) | per external read | `debug_assert!` (J5). Slot bounds, root offset, kind and record locator stay (3.2). |
 | Exact-start test for children (`direct_coordinate` start lookup on words read out of a qualified object) | per child | `debug_assert!`. Release keeps the range test, which is the memory-safety bound (J6). |
 | `with_owner_term_read_loan` lazy per-operation source (`term_ref.rs:146`, `:52-67`) | one opening per operation | The loan borrows the segment's source. The doc comment changes to "qualified when it enters the loan". |
@@ -125,7 +118,7 @@ for the run lease; the callbacks borrow those authorities directly.
 
 | Site | Why it stays |
 | --- | --- |
-| Segment open: `live_base_and_layout`, `read_canonical_descriptor`, `DirectLayout::reconstruct`, marker domain and generation | The one per-segment qualification. |
+| Segment qualification: current descriptor, initialized buffer extents and owner domain pin | Qualify at first read and after owner mutation. |
 | Mint: `decode` plus `direct_coordinate` (`storage.rs:8212`) for every holder word that enters the segment (registers, Y slots, mailbox words, pins, BIF arguments) | ADR 0041's O(1) owner-local projection, and the check that catches a missing-root bug (J6). About 10-15 instructions. |
 | Mint of external words: slot bound, root offset, `Boxed` kind, record locator and extent (`storage.rs:8274-8289`, `record_pointer` `:8112`) | O(1); the slot may have been reused since the word was written (ADR 0041 reuse law). |
 | Range test on every dereference | Memory safety. A word that fails it is rejected, never followed. |
@@ -141,48 +134,29 @@ for the run lease; the callbacks borrow those authorities directly.
 
 ### 4.1 `RegionSetSegment` (dreamvm-term, `region_set/storage.rs`)
 
+The segment borrows the exact owner and scope-local qualification state:
+
 ```rust
-/// One process owner, opened once for one exclusive scope.
-///
-/// Reads borrow the segment. Mutation takes `owner_mut`, whose guard
-/// re-qualifies the geometry when it drops. No path reaches the owner
-/// mutably except through this guard while the segment exists.
-#[doc(hidden)]
 pub struct RegionSetSegment<'o> {
     owner: &'o mut RegionSetOwner,
-    geometry: Option<SegmentGeometry>,
-    reserved_young_words: usize,
+    state: &'o mut RegionSetSegmentState,
     _thread_bound: PhantomData<Rc<()>>,
 }
-
-/// Private: descriptor copy, direct layout, allocation layout.
-struct SegmentGeometry {
-    allocation: Layout,
-    descriptor: CanonicalDescriptor,
-    direct: DirectLayout,
-}
-
-pub struct RegionSetSegmentMut<'s, 'o> { segment: &'s mut RegionSetSegment<'o> }
-// DerefMut<Target = RegionSetOwner>; Drop re-opens geometry, never panics.
 ```
 
-- **Open.** `RegionSetOwner::open_segment(&mut self, lease: &SchedulerTermLease)`
-  checks marker domain pointer equals lease domain pointer (J3) and runs the
-  existing detach-source qualification once. A closed or malformed owner
-  yields a segment with `geometry: None`, whose reads return the same
-  `OwnerStorageMalformed` rejection they return today.
-- **Read.** `segment.read_loan(&self) -> RegionSetTermReadLoan<'_>` and
-  `segment.term_ref(&self, word) -> Result<RegionSetTermRef<'_>, _>`. Both
-  build a `LiveB5Source` from the geometry by copying it and re-deriving the
-  base from `owner.handle`. That constructor is safe code in `storage.rs`; it
-  reuses the existing `live_header` dereference. `debug_assert!`s re-read the
-  descriptor and compare.
-- **Mutate.** `segment.owner_mut(&mut self) -> RegionSetSegmentMut<'_, 'o>`.
-  It clears `reserved_young_words`. Its `Drop` re-opens the geometry. A panic
-  during the guard re-opens during unwind, and failure stores `None`.
-- **Append.** `try_append_cons(&mut self, head, tail)` and
-  `try_append_tuple(&mut self, elements)` (section 4.4) update the cached
-  descriptor in place.
+- **Open.** `open_segment(&mut self, &mut RegionSetSegmentState)` binds and
+  resets scope-local state. The first read pins the owner's domain and
+  qualifies its descriptor. A closed or malformed owner retains the existing
+  typed read rejection.
+- **Read.** `with_term_read_loan` and `with_term_ref` lend higher-ranked views
+  under shared qualification. The initialized safe core owns the actual
+  buffers and records; descriptor geometry supplies their qualified extents.
+- **Mutate.** `owner_mut` lends an exclusive guard. Its drop discards cached
+  geometry, including during unwinding. The next read qualifies the owner
+  again; the scope retains its domain pin.
+- **Append.** Fitting cons and tuple appends qualify their holder operands,
+  write vacant initialized capacity and update the cached descriptor without
+  reopening the owner. Movement rejoins the complete-root transaction.
 
 Why a word cannot be read outside a proven segment: an `ExecutionWord` is
 inert and grants nothing (ADR 0041). Projection exists only on
@@ -206,16 +180,12 @@ pub struct ProcessTermScope<'scope> {
 }
 ```
 
-It needs the scheduler lease to open the segment, so `with_term_scope` gains
-a `&SchedulerTermLease` argument. The lease is the scheduler's own
-(`ProcessState::term_domain_lease`, `table.rs:9703`); commit 2 threads it into
-the store projections that call `with_term_scope` and into the prepublication
-admission scopes that build BEAM, fiber and native-host tasks before
-publication (`ProcessTable::with_initial_term_scope`, `table.rs:13715`, and
-`with_selected_fiber_bootstrap_term_scope`, `:13729`). The 339 non-test uses of
-`self.heap.region_set` in gc become `self.region.owner()` (shared) or
-`self.region.owner_mut()` (exclusive). The compiler finds every one. There is
-no convention to forget.
+`with_term_scope` opens a segment with scope-local `RegionSetSegmentState`
+and lends both the segment and policy to its higher-ranked callback. The
+segment qualifies geometry and pins the owner's domain at first read. Typed
+reborrows share that state; owner mutation discards geometry so the next read
+requalifies it. The callback never returns raw owner access or a surviving
+term view.
 
 `ProcessTermContext` now stores a typed reborrow of the exact `ProcessTermScope`
 in `Cell<Option<ProcessTermScope>>`. The reborrow shares the parent's segment
@@ -227,13 +197,16 @@ boundary.
 
 ### 4.3 Views
 
-`RegionSetTermRef` keeps its public methods. Its `source` field becomes
-non-optional and points at the segment's source, and it carries the minted
-coordinate (`DirectSpace`, start index, kind) so `class`, `tuple_arity`,
-`with_tuple_element`, `with_cons` and `is_tagged_tuple` do not search again.
-`LiveRegionSemanticSource` gains a lazily filled wire identity
-(`OnceCell<(Atom, u32)>` per operation). The 33 files outside dreamvm-term that use
-`RegionSetTermRef` do not change.
+`RegionSetTermRef` currently carries its owner, an optional borrowed published
+source and an execution word. Scope-backed read loans supply shared source
+qualification; the public methods retain their higher-ranked borrowing
+contract. Reusing a validated coordinate across related projections remains
+work at the actual operand boundary, not a delivered non-optional view layout.
+
+`LiveRegionSemanticSource` already fills wire identity lazily per operation.
+Class and shape reads do not need it, while identity-bearing operations retain
+the current VM observation. A cached coordinate cannot survive mutation or
+collection, and a wider view needs to justify its footprint on real consumers.
 
 ### 4.4 Construction, `test_heap` style
 
@@ -287,8 +260,8 @@ BEAM-observable and should be recorded in the parity register now. S5 fixes it.
 
 ### 5.1 Interpreter gates
 
-`ProcessImpl` gains one private `DispatchGates` holding a `bits: u32` and,
-moved out of `ProcessImpl`, every field the loop tests per instruction:
+`ProcessImpl` carries one private `DispatchGates` holding its obligation bits
+and the fields the dispatch loop tests per instruction:
 
 | Bit | Field(s) | Today (`lib.rs`) |
 | --- | --- | --- |
@@ -411,13 +384,13 @@ ADR.
 
 Each item says what a missed qualification would look like.
 
-1. **Counters (commit 1, test-observability).** Per-thread counts of B5 source
+1. **Counters (test-observability).** Per-thread counts of B5 source
    openings, `Weak::upgrade` from read paths, wire-identity reads, root
    admissions from nonmoving builds, and dispatch slow-prologue entries. Laws
    in `crates/dreamvm-sched/tests/slot_storage_opens.rs` on real `.beam`
    fixtures (ring hop, gen_server call, `selp` past 100 junk messages, the
-   `ddp` cons loop): first at today's bounds, then tightened per commit to
-   openings at most 1 + movements per slot segment, 0 upgrades, 0 admissions
+   `ddp` cons loop): openings at most 1 + movements per slot segment,
+   0 per-read domain upgrades, 0 admissions
    per `put_list`, and 0 slow prologues per instruction on the cons loop.
 2. **Property: segment equals fresh open.** A `proptest` model over one
    `ProcessHeap` interleaves random segment reads of every family (class,
@@ -464,134 +437,25 @@ Each item says what a missed qualification would look like.
    literal (unchanged); and the `ddp` probes. Compare stdout and message
    order.
 8. **Layers.** `cargo xtask check-layers` after each commit. The segment adds
-   no edge: gc already depends on term and gains only a lease argument.
+   no dependency edge: gc already depends on term.
 
-## 10. Commit plan and file fence
+## 10. Implementation and validation
 
-Ordered and compilable. Each commit runs its crates' tests plus
-`check-layers`. Commits 2, 4, 6 and 8 also run workspace nextest. The S1+S2
-series ends with one `just preflight`.
-
-1. **test(runtime): count storage openings and dispatch slow paths.** Counters
-   and laws at current bounds (9.1). Files: term
-   `collection_allocation_observation.rs` (or a sibling observation module),
-   gc observation, `crates/dreamvm-sched/tests/slot_storage_opens.rs`, interp
-   test-observability counter. Parallel with S1 1-5.
-2. **perf(dreamvm-term, dreamvm-gc): read each scope through one storage
-   segment.** `RegionSetSegment`, `ProcessHeapPolicy` split, `ProcessTermScope`
-   holds the segment, `with_term_scope` takes the lease, gc's `region_set`
-   uses become `owner()`/`owner_mut()`, the read loan and `with_owner_term_ref`
-   family take the segment source. Property 9.2 and Miri 9.5 land here. Law:
-   openings per slot segment at most 1 + movements. Files: term
-   `region_set/storage.rs` (segment section), `storage/term_ref.rs`,
-   `storage/owner_read.rs`; gc `heap.rs`, `heap/scope_*.rs`, `heap/collection.rs`,
-   `heap/owner_transfer.rs`, `heap/sizing.rs`; the `with_term_scope` callers
-   (sched `resident_store.rs:1305`, `:2050-2418`, `:9717`,
-   `root_inventory.rs`, `process_kernel/active_scope/port.rs`; process
-   `table.rs:13715` and `:13729`; and tests). The
-   sched lines are the projection helpers, outside S1's lease, peer,
-   acquisition, close and migration sections; S1 is notified of the signature
-   change. Parallel with S1 1-5, after confirming no S1 commit edits those
-   helpers.
-3. **perf(dreamvm-term): classify and project without per-word domain work.**
-   Section 3.1 rows 2 to 9: no liveness upgrade, debug-only immediate and
-   payload re-checks, lazy wire identity, single coordinate, direct
-   `is_tagged_tuple`, child exact start as a debug assertion. Files: term
-   `storage/semantic_source.rs`, `storage/term_ref.rs`, `storage/owner_read.rs`,
-   `storage.rs` (`with_validated_external` only). Law: 0 upgrades and 0 wire
-   reads per class test. Parallel with S1.
-4. **perf(runtime): build cons and tuple cells test_heap-style.**
-   `try_append_cons`/`try_append_tuple` and the reservation;
-   `ProcessTermScope::try_put_list`/`try_put_tuple`; interp `op_test_heap_local`,
-   `op_put_list`, `op_put_tuple` fast path; `try_rooted_cons_build`'s
-   admission and the fitting `ResidentPutListRequest` branch deleted.
-   Property 9.3. Files: term `storage/owner_term_build.rs`, `storage.rs`
-   (append writer); gc `heap/scope_build.rs`; interp `dispatch/data.rs`,
-   `resident/stateless_prepare.rs`. Parallel with S1.
-5. **perf(dreamvm-interp): test per-instruction obligations once.**
-   `DispatchGates`, setters at every assignment site, the fast loop, and the
-   test-only all-slow switch with differential 9.4. Files: interp `lib.rs`
-   (`ProcessImpl` fields, `run_slot` `:9835-10120`, setter sites) and other
-   interp files that assign the moved fields. It does not touch S1's six call
-   sites (`lib.rs:17779`, `:20228`, `:20269`, `:20302`, `:20424`, `:22085`).
-   Parallel with S1, with a rebase if line drift collides.
-6. **perf(runtime): read the slot's self-requests inline.** Delivered as
-   described in section 5.2. The cell follows the resident body and is shared
-   by interpreter, native entry and fitting-send consumers. The postlude keeps
-   the same instruction boundary.
-7. **perf(dreamvm-bif-erlang, dreamvm-sched): keep phase accounting
-   scheduler-local.** Section 7. Files: bif-erlang `msacc.rs`,
-   `vm_registries.rs` (msacc fields); sched `run_loop/mod.rs` (slot prologue
-   and epilogue accounting and the trace-retirement check, not S1's call site
-   at `:6286`), jit-cranelift `native_code_service.rs` (cold-entry observation); interp
-   call-site cache bit. Parallel with S1. It needs S4's agreement if S4 is
-   editing `native_code_service.rs`.
-8. **perf(dreamvm-process): lend scope terms without a dynamic backend.**
-   Delivered with a typed, panic-safe `Cell<Option<ProcessTermScope>>` holding
-   a same-segment reborrow and HRTB consumer boundaries. The
-   single-implementor trait and its backend module are deleted. No additional
-   performance claim is made here.
-9. **docs: accept ADR 0060.** ADR status, ADR 0041 and 0049 status lines, the
-   decisions README, `docs/crates/dreamvm-term.md`, `dreamvm-gc.md` and
-   `dreamvm-interp.md` (segment, mint law, construction, obligations), the
-   parity register row for literal heap sizes, and a perf run record with the
-   measured rows below.
-
-**Fence against S3.** S3 owns the send and effect path: sched
-`process_kernel/active_scope/*`, term `storage/direct_copy.rs`,
-`dreamvm-alloc`. S2 does not edit them. S3 consumes `ProcessTermScope` through
-`with_fitting_send_source`. That signature is unchanged, but gc
-`heap/scope_*.rs` bodies change in commit 2. S3 commits that edit gc scope
-files land after S2 commit 2 and use `owner_mut()`. S2 and S3 meet only at
-that API.
-
-**Fence against S1.** Commits 1 to 5 and 7 run beside S1 1 to 5. Commits 6
-and 8 follow S1 commit 7. The shared files are the `with_term_scope` call
-sites in `resident_store.rs` (commit 2, projection helpers only) and
-`run_loop/mod.rs` (commit 7, accounting lines only).
+The selected segment, typed lender and resident request-cell consumers are
+integrated. Use the [working loop](../process/loop.md) for coherent batches and
+focused checks. Remaining identity, operand and call-fact costs live in the
+[performance plan](../plans/otp-performance-gap-closure.md); reopening an old
+commit sequence does not define their implementation boundaries.
 
 ## 11. Expected gain
 
-Built from the leaf table in the architecture deep-dive (section 2.1: M2,
-M12, M9 per-op deltas, tip minus base). Removal fractions: M2 80% on every
-row except ETF; M12 70%; M9 95%. ETF's M2 is multiplied by the rooted
-relation engine, which re-enters per child and per slice. S2 removes the
-per-child openings inside a slice but not the engine, so ETF is taken at 40%
-(range 30-50%); the rest is S5. Leaf categories do not overlap, so S1 and S2
-add.
-
-| Row | base/op | tip/op | M2 / M12 / M9 delta | removed by S2 | tip after S2 | ratio now | after S2 | after S1+S2 |
-| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Ring hop | 15.1k | 62.9k | 7.5k / 9.1k / 3.8k | 16.0k | 46.9k | 4.18 | 3.11 | 2.28 |
-| Gen_server call | 144.6k | 676.3k | 98.8k / 98.4k / 18.3k | 165.3k | 511.0k | 4.68 | 3.53 | 2.57 |
-| Selective receive, per skipped message | 1,362 | 5,464 | 1,629 / 1,459 / -2 | 2,324 | 3,140 | 4.01 | 2.31 | 1.42 |
-| Parser, per pass | 239.8M | 880.6M | 144.3M / 0.9M / 4.1M | 119.9M | 760.7M | 3.67 | 3.17 | 3.15 |
-| ETF, per iteration | 26.0M | 398.6M | 160.0M / 1.6M / 0.8M | 65.9M | 332.7M | 15.3 | 12.8 | 12.6 |
-| External calls, per call | 173 | 1,108 | 85 / 3 / 4 | 74 | 1,034 | 6.41 | 5.98 | 5.92 |
-| Identity append, per call | 100 | 2,964 | 63 / 2 / 1 | 53 | 2,911 | 29.6 | 29.1 | 29.1 |
-| Counters, per add | 1,087 | 3,936 | 86 / 2 / 3 | 73 | 3,863 | 3.62 | 3.55 | 3.55 |
-| Fib 37, per call | 45.3 | 73.7 | 2 / 0 / 2 | 3.5 | 70.2 | 1.63 | 1.55 | 1.51 |
-| Boot | 90.2M | 656.6M | 37.7M / 17.7M / 17.3M | 59.0M | 597.6M | 7.28 | 6.63 | 6.15 |
-
-The S1+S2 column subtracts S1's own removal estimates (S1 design, section 8).
-
-The construction probe (`ddp` cons loop, 760 base vs 11,946 tip per element)
-should fall to about 8k: `put_list` from 1,505 to under 200, instruction-action
-polling from 300 to under 10, trace gating from 235 to under 10, and the
-`N == 0` test from 1,100 to under 100. GC (2.3k), the `length/1`
-continuation (1k) and call entry remain. The map and literal-operand probes
-do not move; they are S3 and S5.
-
-The removal fractions are engineering estimates on measured deltas, not
-measurements. Commit 9 replaces them with interleaved `perf stat`
-instructions:u rows on the same fixtures and binaries procedure as the
-attribution run. Where a row misses its target, the counters from commit 1
-say which layer kept the cost.
-
-What S2 does not reach: the native host loop and per-call entry facts (M8,
-M8a: cxa, app and cnt stay S4 rows), the rooted relation and codec engines
-(M10: ETF stays an S5 row), and effect settlement (M3/M4: gen_server's 40%
-settlement bucket is S3).
+The cut removes repeated source qualification and dynamic lender/action
+callbacks. That mechanism does not establish a numerical gain for the current
+product. Compare frozen ordinary releases on ring, gen_server, selective
+receive, parser, ETF, call and append controls through the existing rigs.
+Report original pre-C1/C3 recovery separately from progress over a regressed
+intermediate product. Counters explain retained work; local estimates cannot
+be added into whole-runtime recovery.
 
 ## Not pursued
 
