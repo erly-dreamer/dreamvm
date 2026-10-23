@@ -17209,12 +17209,16 @@ mod selected_tests {
             commit_prepared_resident_message_delivery_with(&mut table, delivery, || true),
             Ok(Ok(true))
         ));
-        let entries = table
+        let owner = table
             .get_mut(&target)
             .unwrap()
             .take_arrival_owner_claim()
-            .unwrap()
-            .retire_for_shutdown();
+            .unwrap();
+        let mut drain = crate::ArrivalIngress::begin_guarded_resident_drain(owner);
+        let entries = drain
+            .claim_front()
+            .expect("the accepted cohort has a front")
+            .seal_admission_and_retire();
         let mut entries = entries.into_iter();
         let Some(crate::StagedEntry::Signal(monitor)) = entries.next() else {
             panic!("MONITOR precedes the message");

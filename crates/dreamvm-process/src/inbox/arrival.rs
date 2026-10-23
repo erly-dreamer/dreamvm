@@ -3767,12 +3767,16 @@ mod monitor_cohort_tests {
             Ok(crate::PreparedResidentLinkDeliveryCommit::Settled)
         ));
         assert!(sender_committed);
-        let entries = table
+        let owner = table
             .get_mut(&target)
             .unwrap()
             .take_arrival_owner_claim()
-            .unwrap()
-            .retire_for_shutdown();
+            .unwrap();
+        let mut drain = crate::ArrivalIngress::begin_guarded_resident_drain(owner);
+        let entries = drain
+            .claim_front()
+            .expect("the accepted cohort has a front")
+            .seal_admission_and_retire();
         let mut entries = entries.into_iter();
         let Some(StagedEntry::Signal(first)) = entries.next() else {
             panic!("the monitor remains first");
