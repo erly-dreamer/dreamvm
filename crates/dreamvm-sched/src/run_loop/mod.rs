@@ -6390,8 +6390,7 @@ impl Scheduler {
             let on_load_terminal_effect = std::cell::RefCell::new(None);
             let selected_schedule_out_retained = std::cell::Cell::new(false);
             let selected_gc_start_trace = std::cell::Cell::new(false);
-            let selected_turn_completion =
-                std::cell::Cell::new(crate::beam::BeamTurnCompletion::Service);
+            let selected_turn_completion = std::cell::Cell::new(crate::BeamTurnCompletion::Service);
             let query_environment = slot.env;
             let resuming_slot = same_slot.take();
             let mut native_settlement = same_slot_native_settlement.take();
@@ -6483,8 +6482,7 @@ impl Scheduler {
                                     | PostBeamSlotEffect::FiberResolverStart { .. }
                             )
                         {
-                            selected_turn_completion
-                                .set(crate::beam::BeamTurnCompletion::ScheduleOut);
+                            selected_turn_completion.set(crate::BeamTurnCompletion::ScheduleOut);
                         }
                     }};
                 }
@@ -8155,8 +8153,7 @@ impl Scheduler {
                             native_settlement,
                             Some(crate::process_kernel::NativeStepOutcome::Yield)
                         ) {
-                            selected_turn_completion
-                                .set(crate::beam::BeamTurnCompletion::ScheduleOut);
+                            selected_turn_completion.set(crate::BeamTurnCompletion::ScheduleOut);
                             break (
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
@@ -8669,7 +8666,7 @@ impl Scheduler {
                                 Some(crate::process_kernel::NativeStepOutcome::Yield)
                             ) {
                                 selected_turn_completion
-                                    .set(crate::beam::BeamTurnCompletion::ScheduleOut);
+                                    .set(crate::BeamTurnCompletion::ScheduleOut);
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -10087,7 +10084,7 @@ impl Scheduler {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                                 resume_ip,
                             }) => {
-                                selected_turn_completion.set(crate::beam::BeamTurnCompletion::ScheduleOut);
+                                selected_turn_completion.set(crate::BeamTurnCompletion::ScheduleOut);
                                 break (
                                     Err(InterpError::Yielded { resume_ip }),
                                     slot.take_default_message_wakes(),
@@ -10596,7 +10593,7 @@ impl Scheduler {
                         | InterpError::CallablePurgePending { .. }
                         | InterpError::ModuleNotLoaded { .. })
                 ) {
-                    selected_turn_completion.set(crate::beam::BeamTurnCompletion::ScheduleOut);
+                    selected_turn_completion.set(crate::BeamTurnCompletion::ScheduleOut);
                 }
                 let result = match result {
                     Err(InterpError::SelectedSendOptionsPending { resume_ip }) => {
@@ -12780,7 +12777,7 @@ impl Scheduler {
             | RunResult::ResidentActionWait(pid) => Some(pid.clone()),
             _ => None,
         };
-        if slot.turn_completion == crate::beam::BeamTurnCompletion::ScheduleOut
+        if slot.turn_completion == crate::BeamTurnCompletion::ScheduleOut
             && slot.driven.prepared_terminal.is_none()
             && observer.as_ref().is_some_and(|observer| {
                 self.kernel

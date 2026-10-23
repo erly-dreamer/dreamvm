@@ -11,6 +11,7 @@ run() ->
              fun() -> self_message(Dead) end,
              fun() -> dead_message(Dead) end,
              fun() -> second_monitor(Dead, OtherDead) end,
+             fun() -> gc_service(Dead) end,
              fun() -> signal_flush(Dead) end,
              fun() -> cancel(Dead) end,
              fun() -> reduction_boundary(Dead) end,
@@ -85,6 +86,14 @@ second_monitor(Dead, OtherDead) ->
     erlang:yield(),
     {second_monitor, Messages =:= [{'DOWN', First, process, Dead, noproc}],
      Mons =:= [{process, OtherDead}], down(First, Dead), down(Second, OtherDead)}.
+
+gc_service(Dead) ->
+    Ref = monitor(process, Dead),
+    true = garbage_collect(),
+    {messages, Messages} = process_info(self(), messages),
+    {monitors, Mons} = process_info(self(), monitors),
+    erlang:yield(),
+    {gc_service, Messages =:= [], Mons =:= [{process, Dead}], down(Ref, Dead)}.
 
 signal_flush(Dead) ->
     Ref = monitor(process, Dead),
