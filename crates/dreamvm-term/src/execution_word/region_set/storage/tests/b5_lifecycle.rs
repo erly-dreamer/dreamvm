@@ -304,7 +304,7 @@ fn b5_minor_preserves_old_store_with_populated_origin_overlay() {
     drop(source);
 
     let mut owner = owner;
-    let mut roots = Box::new([external_word(1)]);
+    let mut roots: Box<[ExecutionWord]> = vec![external_word(1)].into_boxed_slice();
     for expected_age in [HeapObjectAge::Survivor, HeapObjectAge::Old] {
         let collection = owner
             .collect_stopped_for(&domain.lease, roots, B5CollectionMode::Minor, None)
@@ -312,7 +312,7 @@ fn b5_minor_preserves_old_store_with_populated_origin_overlay() {
             .expect("the populated Old map origin survives each Minor");
         owner = collection.owner;
         roots = collection.roots;
-        assert_eq!(roots.as_ref(), [external_word(1)]);
+        assert_eq!(roots.as_ref(), &[external_word(1)][..]);
 
         let source = LiveB5Source::open(&owner).unwrap();
         assert_eq!(source.descriptor.cold_len, 2);
@@ -324,13 +324,14 @@ fn b5_minor_preserves_old_store_with_populated_origin_overlay() {
             &origins
         ));
         assert_eq!(source.core.cold[0].record.hamt().origins.len(), 1);
+        let expected_young_slots: &[u32] = if expected_age == HeapObjectAge::Survivor {
+            &[0, 1]
+        } else {
+            &[]
+        };
         assert_eq!(
             source.core.young_cold_slots.as_slice(),
-            if expected_age == HeapObjectAge::Survivor {
-                &[0, 1]
-            } else {
-                &[]
-            }
+            expected_young_slots
         );
     }
     owner.close();
