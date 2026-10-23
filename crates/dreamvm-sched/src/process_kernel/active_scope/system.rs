@@ -54,10 +54,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 | Failure::RootInventory
                 | Failure::ProcessDictionaryBuildAllocation,
             ) => {
-                let target = self.process().pid.clone();
                 task.interp.defer_direct_process_info_completion(
                     call,
-                    target,
+                    dreamvm_process::SelectedProcessInfoTarget::Current,
                     request,
                     item_reductions,
                     force_signal,
