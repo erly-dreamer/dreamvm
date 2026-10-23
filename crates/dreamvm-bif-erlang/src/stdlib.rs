@@ -6413,7 +6413,6 @@ fn selected_float_option(
             let precision = tuple
                 .with_element(1, |child| child.as_small())
                 .map_err(crate::arith::selected_projection_exception)?
-                .map_err(crate::arith::selected_projection_exception)?
                 .ok_or(ExceptionSpec::Badarg)?;
             Ok((tag, precision))
         })
