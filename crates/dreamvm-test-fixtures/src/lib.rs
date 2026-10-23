@@ -576,6 +576,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "receive_foreign_skip_probe",
     "receive_foreign_skip_driver",
     "receive_self_signal_driver",
+    "monitor_publication",
     "recv_marker_test",
     "init_get_argument_probe",
     "map_ops_test",
