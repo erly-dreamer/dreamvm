@@ -10141,10 +10141,9 @@ impl RegionSetOwner {
             .expect("a published RegionSet retains checked physical storage");
         let bytes = source
             .core
-            .cold
-            .len()
+            .cold_occupied
             .checked_mul(size_of::<ColdRecord>())
-            .expect("occupied cold payload bytes fit the original vector allocation");
+            .expect("occupied cold payload bytes fit the original record extent");
         let bytes = bytes
             .checked_add(source.core.boxed_record_bytes())
             .expect("prepared cold capacity bounds occupied payload bytes");

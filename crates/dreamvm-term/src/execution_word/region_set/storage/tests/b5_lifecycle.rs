@@ -131,6 +131,7 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         },
     )
     .unwrap();
+    let occupied_cold_words_before = owner.occupied_cold_record_words();
     let young_root = owner
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
         .unwrap();
@@ -181,6 +182,8 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         Arc::as_ptr(&after_first_minor.core.cold[0].record.hamt().origins),
         origins_pointer
     );
+    let occupied_cold_words_after_vacate = owner.occupied_cold_record_words();
+    assert!(occupied_cold_words_after_vacate < occupied_cold_words_before);
 
     let second_minor = owner
         .collect_stopped_for(
@@ -295,6 +298,8 @@ fn b5_minor_preserves_old_store_from_zero_old_reserve_and_reuses_slots() {
         Arc::as_ptr(&after_reuse.core.cold[0].record.hamt().store),
         store_pointer
     );
+    let occupied_cold_words_after_reuse = owner.occupied_cold_record_words();
+    assert!(occupied_cold_words_after_reuse > occupied_cold_words_after_vacate);
     assert!(matches!(
         owner.project_descriptor(stale_young),
         Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
