@@ -65,10 +65,17 @@ pub enum ImportError {
     EncodingUnavailable,
     /// The reply arrived but did not match the requested Rust type. The exact
     /// source remains available for inspection or retry.
-    Decode { source: OwnedTerm, error: ConvError },
+    Decode {
+        /// Exact reply source, available for inspection or another decode.
+        source: OwnedTerm,
+        /// Typed shape or value-conversion error.
+        error: ConvError,
+    },
     /// The source cursor could not safely project the exact reply.
     DecodeRejected {
+        /// Exact reply source, retained after cursor refusal.
         source: OwnedTerm,
+        /// Projection or storage refusal from the checked source cursor.
         rejection: OwnedDecodeRejection,
     },
     /// The call could not be dispatched onto the VM.

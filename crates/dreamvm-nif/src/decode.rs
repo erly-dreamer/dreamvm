@@ -1951,7 +1951,9 @@ impl_tuple_decode!(TupleDecodeState5; (A, 0), (B, 1), (C, 2), (D, 3), (E, 4));
 impl_tuple_decode!(TupleDecodeState6; (A, 0), (B, 1), (C, 2), (D, 3), (E, 4), (F, 5));
 impl_tuple_decode!(TupleDecodeState7; (A, 0), (B, 1), (C, 2), (D, 3), (E, 4), (F, 5), (G, 6));
 
+/// Resumable state for decoding a BEAM list into a Rust vector.
 pub type ListDecodeState<T> = VecDecodeState<T>;
+/// Resumable state for decoding a BEAM map into a Rust hash map.
 pub type MapEntryDecodeState<K, V, S> = HashMapDecodeState<K, V, S>;
 
 /// Why one bounded owned decode could not finish.

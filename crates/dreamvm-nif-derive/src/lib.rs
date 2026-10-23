@@ -1738,22 +1738,23 @@ fn selected_decode_map_struct_impl(
                     ) {
                         dreamvm_nif::DecodeMapFieldProgress::Key { atom, work_charged } => {
                             __work_charged += work_charged;
-                            match atom.as_str() {
+                            let __field = match atom.as_str() {
                                 #(#scan_arms)*
                                 _ => ::core::option::Option::None,
-                            }.map_or_else(
-                                || {
+                            };
+                            match __field {
+                                ::core::option::Option::None => {
                                     __state.active = ::core::option::Option::Some(#field_count);
-                                },
-                                |__index| {
+                                }
+                                ::core::option::Option::Some(__index) => {
                                     if __state.seen[__index] {
                                         __state.active = ::core::option::Option::Some(#field_count + 1);
                                     } else {
                                         __state.seen[__index] = true;
                                         __state.active = ::core::option::Option::Some(__index);
                                     }
-                                },
-                            );
+                                }
+                            }
                             if __state.active == ::core::option::Option::Some(#field_count + 1) {
                                 return dreamvm_nif::DecodeProgress::Failed {
                                     error: dreamvm_nif::ConvError::wrong_type(
