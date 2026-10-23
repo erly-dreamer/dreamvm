@@ -33,10 +33,7 @@ erasing only this feature. A was built with
 The frozen release peers were 82,463,128 bytes for A (SHA-256
 `700b9e3f069b80945b730505dc7773288e08c0a6295f86854b65cfd6b09089ff`) and
 82,462,288 bytes for B (SHA-256
-`62c48e3a65e58965ad2799e0a283ad106eed4589b7491f2bc2dabb7470c8f036`). The
-source, lockfile, build, functional, graph, and binary bindings remain in the
-external comparison packet at
-`/home/dhedlund/audrey/dreamvm/orchestration/messaging-f0035-raw-context-send-2026-10-19/release-comparison/`.
+`62c48e3a65e58965ad2799e0a283ad106eed4589b7491f2bc2dabb7470c8f036`).
 
 The ten fixed rows were `pid-1`, `pid-4096`, `atom-1`, `atom-4096`,
 `tuple-1`, `tuple-4096`, `invalid-tuple-1`, `invalid-tuple-4096`,
@@ -51,7 +48,7 @@ rejection; it does not measure remote distribution.
 
 For each ordinary row the initial block used seven AA and seven AB pairs. Each
 threaded row also used a follow-up block of seven AA and seven AB pairs, pooled
-after its initial block. In total the campaign retained 360 raw records: 24
+after its initial block. In total the campaign collected 360 observations: 24
 warm and 336 measured invocations, with 84 AA and 84 AB pairs and no
 exclusions. The workload ran on CPU 2 for serial rows and CPUs 2 and 3 for
 threaded rows; the CPU 6 observer sampled every 250 ms. Across the campaign it
@@ -60,8 +57,6 @@ quiet-gate busy fraction of 2.93%, zero observed builders, and zero workload CPU
 ticks. The host was an Intel Core Ultra 9 285HX; Cargo/rustc were 1.95.0 and
 perf was 7.2.2.
 
-Reproduce a phase with
-`python3 /home/dhedlund/audrey/dreamvm/orchestration/messaging-f0035-raw-context-send-2026-10-19/release-comparison/run-row.py ROW RUN_ID`.
 Each phase uses two warm invocations followed by seven interleaved AA and
 seven AB pairs, the fixed quiet-host gate, and the bounded process-group
 supervisor. The comparator uses `--peak-rss --task-cpu wait4-total`. For each

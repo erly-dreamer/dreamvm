@@ -37,8 +37,8 @@ and evidence remain in Git history.
   production while reducing sparse/empty retained capacity. Preserve reservation
   before destination retention and qualify refusal and exact program ownership.
 
-[Raw comparison](../runs/trace-message-counted-2026-10-14.md) retains every
-sample and profiling pair. Trace F6 is still genuine and open; this rejected
+[Dated comparison](../runs/trace-message-counted-2026-10-14.md) summarizes the
+measurements and allocation diagnostics. Trace F6 is still genuine and open; this rejected
 implementation does not defer or dismiss it.
 
 
@@ -67,7 +67,7 @@ implementation does not defer or dismiss it.
   K=2 to192 and K=128 to12288, but K>1 also requests a transient borrowed
   scratch of 32*(S-1) bytes (8160 at S=256). Dense output stays24576.
   No concurrent Rust builds ran during timing. Off/absent/expired/self/module
-  and two-reader controls are retained in the linked packet; no profiler peak,
+  and two-reader controls were also measured; no profiler peak,
   short-row throughput or transitive memory census claim is made.
 - **Source:** `perf-rejected/dreamvm-trace/borrowed-message-eligibility` retains
   the full private candidate. `perf/trace-message-routes/baseline` freezes
@@ -79,8 +79,8 @@ implementation does not defer or dismiss it.
   before all fallible capacity admission. Qualify exact program identity,
   refusal, Port destinations and the complete sparse/partial/dense/readers grid.
 
-[Raw comparison](../runs/trace-message-borrowed-2026-10-14.md) retains every
-sample and allocation pair. Trace F6 remains genuine and open; rejecting this
+[Dated comparison](../runs/trace-message-borrowed-2026-10-14.md) summarizes the
+measurements and allocation diagnostics. Trace F6 remains genuine and open; rejecting this
 kernel does not defer or dismiss the finding.
 
 
@@ -121,8 +121,8 @@ kernel does not defer or dismiss the finding.
   before destination retention. Requalify refusal, exact program and Port
   ownership as well as the complete sparse/partial/dense/shared-reader grid.
 
-[Raw comparison](../runs/trace-message-inline-2026-10-14.md) retains all samples
-and allocation pairs. This rejects the specific inline implementation.
+[Dated comparison](../runs/trace-message-inline-2026-10-14.md) summarizes the
+measurements and allocation diagnostics. This rejects the specific inline implementation.
 
 
 ## Current message reservation decision
@@ -146,5 +146,5 @@ admission before retention, reduces sparse/empty allocations or retained bytes,
 and avoids the demonstrated dense and single-session CPU costs in a matched
 current-code comparison. A broader index/representation change must qualify
 its publication/invalidation costs and resource/refusal behavior as well.
-The preceding source tags and run packets retain the exact tried designs and
-measurements; a future candidate is compared with then-current production.
+The preceding source descriptions and dated summaries explain the tried
+designs; compare any future candidate with then-current production.

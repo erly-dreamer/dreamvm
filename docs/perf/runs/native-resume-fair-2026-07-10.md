@@ -154,8 +154,7 @@ pending wake and `cross_scheduler_wake_breaks_the_batch` FAILS
 ## Env-flag adjudication: DELETED
 
 `DREAM_JIT_FAST_RESUME` and its `fast_resume_limit()` plumbing are the UNFAIR
-predecessor of this lane: two blind batch loops that never re-checked the world.
-The fair default-on version supersedes them entirely, so per the stewardship
+predecessor of this lane: two blind batch loops that never re-checked the world. The fair default-on version supersedes them entirely, so per the stewardship
 pre-1.0 "dead variants get deleted" rule the env flag + `fast_resume_limit()` are
 REMOVED. No test rig still needs the blind flag: the ceiling it measured is
 recorded by the unfair-ceiling values above. The fair-versus-base A/B is the

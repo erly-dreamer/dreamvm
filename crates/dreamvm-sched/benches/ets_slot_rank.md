@@ -17,7 +17,7 @@ observer graph or fault injection is permitted. The original traversal-path
 allocation remains in both peers. Report the actual slot-cursor enum size in
 each binary: its layout cost is part of the comparison.
 
-`ets_slot_rank_inputs.json` fixes twenty rows. Each row performs 4096 aggregate
+Each fixed row performs 4096 aggregate
 point calls or full-walk object calls, equally divided across the original
 homes. Full walks make 4096/N aggregate walks, each with an additional terminal
 call at coordinate N. Thus N1024/four homes means one whole walk per home,

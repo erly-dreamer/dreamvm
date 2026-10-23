@@ -1962,6 +1962,17 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         else default_root / "report.json"
     )
     report_path = (args.report or default_report).resolve()
+    for output_path in (work_root, report_path):
+        if any(
+            (parent / ".git").exists()
+            and ((parent / "crates/dreamvm").is_dir()
+                 or (parent / "crates/erly-symbols").is_dir())
+            for parent in output_path.resolve().parents
+        ):
+            fail(
+                "performance work and reports must be outside DREAM and erly "
+                "checkouts; set an external CARGO_TARGET_DIR and --report"
+            )
     if not args.reuse_generated:
         work_root = reset_owned_work_root(work_root, target)
     work_root.mkdir(parents=True, exist_ok=True)

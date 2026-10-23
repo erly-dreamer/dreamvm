@@ -7,14 +7,10 @@ comparisons, fallible reservations, or checked topology bounds.
 
 ## Comparison
 
-The baseline is the documentation-cleanup tip. The candidate adds sealed
-Fragment span traversal and bulk HAMT evidence gating. Span traversal currently
-has fixture-only callers. Exact source, erly revision, executable hashes,
-fixture hash, command, samples, and host snapshots are in the
-[raw comparison](bulk-hamt-evidence-gating-2026-10-14.json).
+The candidate adds sealed Fragment span traversal and bulk HAMT evidence
+gating. Span traversal currently has fixture-only callers.
 
-Both executables use ordinary release CLI defaults, built with Rust 1.95.0.
-The host is an AMD Ryzen AI Max+ 395 with the powersave governor. All workers
+Both executables use ordinary release CLI defaults, built with Rust 1.95.0. The host is an AMD Ryzen AI Max+ 395 with the powersave governor. All workers
 pause builds and tests during measurement. The existing fixed-work comparison
 runner pins CPU 2 and runs interleaved A/A and A/B comparisons with warmups and
 seven repetitions per phase.
@@ -25,8 +21,7 @@ dreamvm erl +S 1:1 -noshell -pz crates/dreamvm-test-fixtures/fixtures \
 ```
 
 Every invocation reports `work_digest={second,34}`. Fresh VM invocation
-activates the module's large literal HAMT stores through the bulk builder.
-Appending the fixture path avoids shadowing OTP modules during boot.
+activates the module's large literal HAMT stores through the bulk builder. Appending the fixture path avoids shadowing OTP modules during boot.
 
 ## Results and limits
 
@@ -42,8 +37,7 @@ regression. Whole-command counters include boot and the RSS observer process;
 the RSS value itself comes from wait4 on the workload. Perf task-clock:u
 retains its scheduled-clock provider; independent wait4 child user-plus-system
 CPU was not collected. Literal activation is
-only part of the command, so this is not an isolated bulk-builder measurement.
-Repeated map updates within one VM are not repeated module activation.
+only part of the command, so this is not an isolated bulk-builder measurement. Repeated map updates within one VM are not repeated module activation.
 
 The change is retained for removing proof bookkeeping from production while
 preserving its test consumers. Existing bulk semantic, bounded-work,

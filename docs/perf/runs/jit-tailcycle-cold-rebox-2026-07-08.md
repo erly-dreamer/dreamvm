@@ -25,10 +25,10 @@ labels carry raw accumulator state.
 Baseline is `4104c814` built in a detached worktree:
 
 ```bash
-git worktree add --detach /home/devuser/projects/dreamvm-tailcold-base 4104c814
-CARGO_TARGET_DIR=/home/devuser/dream-tailcold-base-target \
+git worktree add --detach <working-directory> 4104c814
+CARGO_TARGET_DIR=<working-directory> \
   cargo build --release -p dreamvm-cli --features unsafe-jit
-cp /home/devuser/dream-tailcold-base-target/release/dreamvm \
+cp <working-directory> \
   /tmp/dreamvm-tailcold-base
 ```
 
@@ -66,8 +66,7 @@ perf stat -x, -r 5 \
 | `jit_tailchain:run/1 100000000` | 360.6 ms +/- 5.6 ms | 275.5 ms +/- 6.3 ms | 1.31x +/- 0.04 faster |
 
 The first broken intermediate shape returned correct answers on small smokes but
-made `jit_tailchain:run/1 3000000` take 5.36 s while the baseline took 35 ms.
-After raw internal branch labels were added, the same candidate completed
+made `jit_tailchain:run/1 3000000` take 5.36 s while the baseline took 35 ms. After raw internal branch labels were added, the same candidate completed
 3000000 in 33 ms, 10000000 in 60 ms, and `DREAM_JIT_RECURSION_BURST=64`
 1000000 in 44 ms.
 

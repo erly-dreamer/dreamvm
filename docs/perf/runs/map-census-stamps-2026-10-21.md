@@ -20,8 +20,7 @@ blanket noninferiority, whole-runtime recovery or total peak-memory claim.
 
 The rejected touched-index precursor is `30811b7c1f`; monotonic stamps are
 `0de713fc07`. The observed Jemalloc pair uses `84cca4b263`. Final production
-source `8e703d4ff5` removes the selector and adds the generic keyless bypass.
-All use erly `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e`.
+source `8e703d4ff5` removes the selector and adds the generic keyless bypass. All use erly `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e`.
 
 The direct `map-census-consumer` bench calls one shared owning helper in the
 normal Term library. Build with `cargo build --release -p dreamvm-term --bench
@@ -47,25 +46,21 @@ measurements.
 
 Sibling cases construct separate singleton maps. Deep keys add 16 nested tuple
 levels; shared keys reuse that graph. Empty cases construct keyless maps;
-nonmap controls construct tuples, and zero controls construct an empty root.
-Each command validates the completed shape, key/value contents, depth and
+nonmap controls construct tuples, and zero controls construct an empty root. Each command validates the completed shape, key/value contents, depth and
 applicable aliases. Decoded work digests must also match the original complete
 logical receipt. Transfer uses 32 deep-key maps with one-unit slices and moves
-the actual partial owner between advances. Exact environments and repetitions
-are retained per command in the raw packet.
+the actual partial owner between advances.
 
 The host is an AMD RYZEN AI MAX+ 395, powersave governor, CPU 0 with SMT sibling
 16. Builds, tests and formatters are held during measurement. The existing
 `scripts/perf-fixed-compare.py` warms both frozen products, records A/A, then
 alternates A/B order. User instructions and cycles accompany scheduled
-`perf task-clock:u` for the complete command, including startup and teardown.
-No wait4 observation wrapper runs in these timing campaigns.
+`perf task-clock:u` for the complete command, including startup and teardown. No wait4 observation wrapper runs in these timing campaigns.
 
 ## Final results
 
 Percentages are ratios of medians; lower is better. Every row uses the final
-production binary, not the experiment selector. Raw samples retain matching
-payload/work digests, CPU snapshots and host process observations.
+production binary, not the experiment selector.
 
 ### Observed Jemalloc host thread
 
@@ -106,8 +101,7 @@ use 10,000 resamples with seed 904. Jemalloc singleton paired medians are
 +2.216% [0.875%, 3.108%] and +4.490% [2.496%, 6.469%]. System 32-map,
 deep and shared paired medians are +5.650% [4.945%, 6.242%],
 +7.145% [6.572%, 7.340%] and +6.505% [6.334%, 6.910%]. All final
-command-window SMT busy medians are zero; maxima reach 16.7% in short windows.
-These discrete CPU snapshots do not prove every window was idle. The repeated
+command-window SMT busy medians are zero; maxima reach 16.7% in short windows. These discrete CPU snapshots do not prove every window was idle. The repeated
 System deep/shared regressions also appear in the preceding 21-pair campaign.
 
 The Jemalloc decoded nonmap and decoded zero intervals cross zero. The transfer
@@ -119,13 +113,11 @@ general transfer speedup. No-map controls do not justify a runtime-wide claim.
 Touched-index reset adds two more vectors and materially regresses small
 System commands: 21-pair CPU medians of paired changes are +13.218% for one
 synchronous map and +10.631% for 32 maps. It is rejected despite large-input
-wins. Monotonic stamps remove those touched vectors; source history and the raw
-packet retain both attempts without keeping another branch or runtime path.
+wins.
 
 In the pre-selection monotonic System deep-key diagnostic, seven interleaved
 bare-child pairs independently show median user CPU falling from 0.293956 to
-0.266709 seconds, while system CPU rises from 0.002003 to 0.047980 seconds.
-Minor faults rise from 1,102 to 126,450; major faults remain zero. This explains
+0.266709 seconds, while system CPU rises from 0.002003 to 0.047980 seconds. Minor faults rise from 1,102 to 126,450; major faults remain zero. This explains
 why lower user-mode cycles do not establish lower total scheduled CPU. The
 separate resource split is diagnostic evidence, not a replacement timing metric.
 
@@ -137,14 +129,10 @@ separate resource split is diagnostic evidence, not a replacement timing metric.
 | Partial session transfer | 688 | 712 |
 | Pending operation | 288 | 288 |
 
-A keyed builder allocates a 96-byte scratch owner plus two growing mark vectors.
-Final empty/nonmap/zero controls report no owner and zero mark capacity.
-Marks remain live during sealing and are absent from the sealed plan.
-These are targeted payload/capacity observations, not total transient peaks.
+A keyed builder allocates a 96-byte scratch owner plus two growing mark vectors. Final empty/nonmap/zero controls report no owner and zero mark capacity. Marks remain live during sealing and are absent from the sealed plan. These are targeted payload/capacity observations, not total transient peaks.
 
 Separate instrumented `cfg(test)` diagnostics at `0de713fc07`, before the
-keyless bypass and allocator observation, count allocation/reallocation calls.
-Synchronous singleton calls increase 13 to 14; 1,024 siblings decrease 6,170 to
+keyless bypass and allocator observation, count allocation/reallocation calls. Synchronous singleton calls increase 13 to 14; 1,024 siblings decrease 6,170 to
 4,144; deep keys decrease 5,662 to 5,175. Decoded siblings decrease 7,203 to
 5,177. Nonmap calls are unchanged. Singleton mark capacity increases 16 to
 32 bytes, siblings 32,752 to 40,960, and deep keys 73,712 to 131,072, plus
@@ -156,16 +144,11 @@ Fresh Luna and Sol reviews cover monotonic range burning on refusal,
 reset-before-growth on checked stamp exhaustion, partial-transfer custody,
 logical receipts and selector deletion. Controls cover overlapping/shared key
 graphs, refusal and retry, bounded rollover progress and keyless allocation
-fault preservation. Both final products pass every fixed correctness smoke.
-Integrated source `4309454ee5` joins the reviewed global-empty-tuple lifetime
+fault preservation. Both final products pass every fixed correctness smoke. Integrated source `4309454ee5` joins the reviewed global-empty-tuple lifetime
 correction and passes 1,034 Term library tests with seven skipped, plus strict
-Term all-targets Clippy with the consumer and Jemalloc features. Its exact
-commands, raw logs and results accompany the packet. This is focused validation,
+Term all-targets Clippy with the consumer and Jemalloc features. This is focused validation,
 not a fresh workspace nextest or full preflight claim.
 
-The [compressed evidence](map-census-stamps-2026-10-21.json.zst) retains rejected
-and selected campaigns, final confirmations, profiles, hashes, resource-only
-diagnostics and integration validation. Replay a row with the existing runner,
-the corresponding frozen products and the environment recorded in that row.
-The packet is 673,606 bytes; its SHA256 is
+Replay a row with the existing runner,
+the corresponding frozen products and the environment recorded in that row. The packet is 673,606 bytes; its SHA256 is
 `b7abe563e9f5c4555f2ae891ea4b921ddf800f81690b6213436ff9659d6e233e`.

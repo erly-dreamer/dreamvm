@@ -60,8 +60,7 @@ original pointers, allocation refusal, counters and lifetime rules. The actual
 provider's focused tests and strict-provenance Miri remain green.
 
 Matched executables rebuilt from the corrected source use the same test
-profile, backend, affinity, scheduler count, fixture and inputs described above.
-Interleaved runs return `1562` for both executables. Raw evidence stays outside
+profile, backend, affinity, scheduler count, fixture and inputs described above. Interleaved runs return `1562` for both executables. Raw evidence stays outside
 Git. The corrected installation still fails the five percent CPU gate.
 
 | Metric | Baseline | Observer | Increase |
@@ -79,8 +78,7 @@ work must address evidenced callback cost before another qualification.
 
 A focused corrected-provider profile attributes approximately 11.7% of sampled
 self time to index admission and removal, and 4.8% to origin capture. Address
-sharding no longer appears above the profile's one percent display threshold.
-These samples locate remaining callback work; they do not prove a precise cost
+sharding no longer appears above the profile's one percent display threshold. These samples locate remaining callback work; they do not prove a precise cost
 split or justify removing required final-release accounting.
 
 ## Release execution after Host resize forwarding
@@ -89,8 +87,7 @@ The next frozen installation includes direct backend resize for untracked Host
 backing. Its actual-provider regression and strict-provenance Miri pass. A new
 matched release pair uses the default optimized release profile, the same
 jemalloc backend, host, affinity, scheduler count, warm cache, fixture and
-inputs. An initial pair warms execution before the interleaved measured pairs.
-Every result is `1562`; raw counters and binaries remain outside Git.
+inputs. An initial pair warms execution before the interleaved measured pairs. Every result is `1562`; raw counters and binaries remain outside Git.
 
 | Metric | Baseline | Observer | Increase |
 | --- | ---: | ---: | ---: |
@@ -146,18 +143,15 @@ fixture, inputs and warm-pair protocol apply. Every result remains `1562`.
 Baseline measured CPU spans 2954.34 to 2981.02 ms; observer CPU spans 3314.14 to
 3337.37 ms. All pairs exceed the gate. Stop the attempt and delete the private
 installation feature. Remove the more complex raw-entry lookup and its feature:
-this qualification provides no measured benefit that warrants retaining it.
-Keep the simpler exact atomic subtraction, with its focused correctness and
+this qualification provides no measured benefit that warrants retaining it. Keep the simpler exact atomic subtraction, with its focused correctness and
 strict-provenance Miri proof, but assert no speed gain. No ordinary installation
 or query activation is authorized by these results.
 
 ## Grouped original-account retention
 
 The matched release candidate borrows the current account across admitted
-built-in backends and retains one account handle per active origin and shard.
-Object entries carry an equality key and requested extent. The same inputs,
-backend, CPU affinity and warm-pair protocol apply. Every result is `1562`.
-Allocation tests, supported-backend Clippy and strict-provenance Miri pass.
+built-in backends and retains one account handle per active origin and shard. Object entries carry an equality key and requested extent. The same inputs,
+backend, CPU affinity and warm-pair protocol apply. Every result is `1562`. Allocation tests, supported-backend Clippy and strict-provenance Miri pass.
 
 | Metric | Baseline | Observer | Increase |
 | --- | ---: | ---: | ---: |
@@ -167,8 +161,7 @@ Allocation tests, supported-backend Clippy and strict-provenance Miri pass.
 
 Baseline measured CPU spans 2912.93 to 2937.56 ms; observer CPU spans 3269.14 to
 3373.54 ms. Every pair exceeds the gate. Reject grouping and delete its metadata,
-borrowed capture, sealed backend restriction and private installation feature.
-Restore the previously qualified header-free provider. This result does not
+borrowed capture, sealed backend restriction and private installation feature. Restore the previously qualified header-free provider. This result does not
 justify retaining more complex metadata or opening ordinary memory queries.
 
 ## Dense reusable accounting slots
@@ -176,8 +169,7 @@ justify retaining more complex metadata or opening ordinary memory queries.
 The matched release candidate replaces the second origin hash map with direct
 per-shard vector indexing through reusable accounting coordinates. Original
 account lifetime prevents reuse while any recorded entry survives. The same
-inputs, backend, CPU affinity and warm-pair protocol apply; results are `1562`.
-Allocation tests, supported-backend Clippy, strict-provenance Miri and the
+inputs, backend, CPU affinity and warm-pair protocol apply; results are `1562`. Allocation tests, supported-backend Clippy, strict-provenance Miri and the
 independent source review pass, including multi-provider retention and reuse.
 
 | Metric | Baseline | Observer | Increase |
@@ -190,8 +182,7 @@ Baseline measured CPU spans 2929.75 to 2958.51 ms; observer CPU spans 3262.43 to
 3281.03 ms. Every pair exceeds the unchanged gate. Delete dense groups, reusable
 slot metadata, borrowed capture, backend restriction and the private executable
 feature. Restore the previously qualified header-free provider. This design
-provides no CPU qualification for global installation or query activation.
-Stop metadata variants without a distinct evidenced cause; the safety proof
+provides no CPU qualification for global installation or query activation. Stop metadata variants without a distinct evidenced cause; the safety proof
 cannot substitute for the production execution-time requirement.
 
 ## Safe flat address table
@@ -219,14 +210,10 @@ observation and memory-query activation remain closed.
 ## Traced tuple caller simplification
 
 Live debugger captures, gated after ordinary token sends begin, reach cold
-holder admission, tuple settlement scratch and transient-pin root mapping.
-These spaced captures identify repeated callers, not their relative dominance.
-The committed correction avoids cold holder admission for fitting tuples and
-retains contiguous transient-root bounds instead of an allocated ordinal array.
-Existing pinned-OTP tuple alias oracles and affected production lints pass.
+holder admission, tuple settlement scratch and transient-pin root mapping. These spaced captures identify repeated callers, not their relative dominance. The committed correction avoids cold holder admission for fitting tuples and
+retains contiguous transient-root bounds instead of an allocated ordinal array. Existing pinned-OTP tuple alias oracles and affected production lints pass.
 
-A matched release pair includes the current exact connection-source cleanup.
-The same selected header-free provider, backend, affinity, scheduler count,
+A matched release pair includes the current exact connection-source cleanup. The same selected header-free provider, backend, affinity, scheduler count,
 fixture, input and warm-pair protocol apply. Every result remains `1562`.
 
 | Metric | Baseline | Observer | Increase |
@@ -244,8 +231,7 @@ caller attribution, rather than another index layout or a larger packet.
 ## Combined publication allocation reductions
 
 The next frozen source additionally reserves import descriptor maps only when
-their families occur and retains data-construction argument prefixes by count.
-Existing descriptor-family rollback laws and real-BEAM construction oracles
+their families occur and retains data-construction argument prefixes by count. Existing descriptor-family rollback laws and real-BEAM construction oracles
 pass. The same matched release protocol and selected provider apply; every
 execution returns `1562`. Raw evidence remains outside Git.
 
@@ -295,8 +281,7 @@ strict-provenance Miri pass; all affected term and GC tests pass.
 The same committed-source matched release comparison uses the selected
 provider around jemalloc, the existing fixture, CPU affinity, scheduler count
 and warm-pair protocol. The actual global-instance probe publishes the handle
-route before VM construction without certifying memory queries. Every result
-is `1562`; raw output and binaries remain outside Git.
+route before VM construction without certifying memory queries.
 
 | Metric | Baseline | Observer | Increase |
 | --- | ---: | ---: | ---: |
@@ -308,8 +293,7 @@ Each measured pair still exceeds the five percent gate. Baseline execution
 time is essentially unchanged from the preceding receiver cut, so this result
 does not manufacture an acceptance by slowing the comparison class. Delete
 the private installation feature. The handle seam and safe graph-control
-custody do not qualify ordinary installation; memory support remains closed.
-Further integration needs a complete remaining control-buffer boundary before
+custody do not qualify ordinary installation; memory support remains closed. Further integration needs a complete remaining control-buffer boundary before
 another comparison, rather than another isolated caller or index variant.
 
 ## Complete prepared-build control custody
@@ -322,7 +306,7 @@ source-backed custody or refusal defect.
 
 The same committed-source matched release protocol probes the actual global
 provider around jemalloc before VM construction. Every execution returns
-`1562`. Raw output and binaries remain outside Git.
+`1562`.
 
 | Metric | Baseline | Observer | Increase |
 | --- | ---: | ---: | ---: |
@@ -333,8 +317,7 @@ provider around jemalloc before VM construction. Every execution returns
 Each measured pair exceeds the unchanged five percent limit. The baseline
 also increases relative to the preceding executable, so a smaller relative
 overhead is not evidence of an isolated execution-time improvement. Delete
-the private installation feature. Keep ordinary memory activation closed.
-Further work needs evidence for a complete remaining ownership boundary,
+the private installation feature. Keep ordinary memory activation closed. Further work needs evidence for a complete remaining ownership boundary,
 rather than another caller or index variant or repeated qualification packet.
 
 ## Complete remaining graph-control custody
@@ -346,7 +329,7 @@ including non-map roots, remains unchanged. Independent review, strict
 affected lints and existing term and GC ownership tests pass.
 
 The same committed-source matched release protocol returns `1562` on every
-execution. Raw output and executables remain outside Git.
+execution.
 
 | Metric | Baseline | Observer | Increase |
 | --- | ---: | ---: | ---: |
@@ -356,10 +339,7 @@ execution. Raw output and executables remain outside Git.
 
 Every measured pair exceeds the unchanged five percent bound. Baseline
 execution is slower than before these control migrations; the smaller
-relative overhead supplies no isolated execution-time improvement proof.
-Delete the private installation feature and leave memory activation closed.
-Do not chase the remaining fraction with another caller or index variant.
-The separate ordinary CLI run-account construction gap remains a correctness
+relative overhead supplies no isolated execution-time improvement proof. Delete the private installation feature and leave memory activation closed. Do not chase the remaining fraction with another caller or index variant. The separate ordinary CLI run-account construction gap remains a correctness
 join to close before certification; fixing it cannot waive CPU qualification.
 
 ## Complete canonical Fragment payload custody
@@ -372,7 +352,6 @@ and cross-thread retirement, strict affected lints and pinned provenance
 Miri pass before measurement.
 
 The unchanged matched release ring protocol returns `1562` throughout.
-Raw output and executables remain outside Git.
 
 | Metric | Baseline | Observer | Increase |
 | --- | ---: | ---: | ---: |
@@ -380,11 +359,9 @@ Raw output and executables remain outside Git.
 | User cycles | 14,635,692,588 | 15,208,233,668 | 3.91% |
 | User instructions | 29,332,940,094 | 30,767,555,704 | 4.89% |
 
-Every measured task-time pair stays below the unchanged five percent bound.
-The baseline is slightly slower than the preceding cut, while the observed
+Every measured task-time pair stays below the unchanged five percent bound. The baseline is slightly slower than the preceding cut, while the observed
 executable is slightly faster; this establishes the matched activation bound,
 not an isolated attribution of execution-time gain. Remove the measurement
-selector and install the same provider around the ordinary selected backend.
-Certify only the original accounts supplied before CLI run and daemon
+selector and install the same provider around the ordinary selected backend. Certify only the original accounts supplied before CLI run and daemon
 construction. Ordinary memory, Observer, integrated tests and final preflight
 remain the acceptance requirements.

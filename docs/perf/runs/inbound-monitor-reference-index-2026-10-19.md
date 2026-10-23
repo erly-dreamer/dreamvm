@@ -2,8 +2,7 @@
 
 The per-peer inbound remote-monitor table now keeps its `Vec` as the payload
 and ordering authority and uses a derived `HashMap` from reference to first row
-and duplicate count for membership, name binding, and queued terminal lookup.
-The map is rebuilt after stable removals; `swap_remove` updates the moved and
+and duplicate count for membership, name binding, and queued terminal lookup. The map is rebuilt after stable removals; `swap_remove` updates the moved and
 removed references. Prepared admissions reserve both containers before
 publication. The accepted implementation preserves first-match duplicate
 semantics, name-monitor resolution, refusal/retry behavior, and wire fan-out
@@ -64,21 +63,16 @@ same pair. `N` is the number of measured A/A or A/B pairs for each phase; the
 singleton name and steady 64 × 64 rows each received one additional seven-pair
 follow-up, for N=14. Other rows have N=7.
 
-The supervisor pinned the workload to CPU 2 and used CPU 6 for host monitoring.
-Each block had two warm records and seven paired repetitions per phase; the
-host quiet gate and 250 ms monitor sampling passed. There are 15 blocks, 450
-raw records, 30 warm records, 420 measured invocations, 105 A/A pairs, and 105
-A/B pairs. No records were excluded. A/A runs the baseline executable on both
+The supervisor pinned the workload to CPU 2 and used CPU 6 for host monitoring. Each block had two warm records and seven paired repetitions per phase; the
+host quiet gate and 250 ms monitor sampling passed. No records were excluded. A/A runs the baseline executable on both
 legs and measures order/host variation; A/B compares the baseline with the
 indexed executable. Within each pair the leg order alternated. For each metric,
 the effect is the median of paired `100 × (B/A − 1)` percentages. The 95%
 interval uses 10,000 bootstrap resamples with `Random(20261018).choices`, reset
-per phase and metric, taking sorted zero-based entries 249 and 9,749.
-The two N=14 rows concatenate their initial seven-pair block followed by the
+per phase and metric, taking sorted zero-based entries 249 and 9,749. The two N=14 rows concatenate their initial seven-pair block followed by the
 seven-pair follow-up before this paired calculation.
 
-`task-clock` below is direct workload-child CPU from `wait4` in milliseconds.
-Cycles and instructions are perf counters for the `taskset`/shim/C-collector/
+`task-clock` below is direct workload-child CPU from `wait4` in milliseconds. Cycles and instructions are perf counters for the `taskset`/shim/C-collector/
 workload launch chain; they exclude the outer comparator. Peak RSS is the
 `wait4` high-water mark for the direct workload child in KiB. It is not an
 allocation count or a claim about retained memory. Perf task-clock was also
@@ -132,8 +126,7 @@ workload-child peak RSS by 5.404–7.427% (about 532–660 KiB). The N=14
 singleton name row raised child CPU
 by 2.092% (0.876 to 0.8915 ms; 95% interval +0.113% to +4.879%), and the N=14
 64 × 64 steady name row raised child CPU by 0.983% (25.7225 to 25.990 ms;
-+0.720% to +1.187%), with cycles and instructions also higher in that row.
-These small-workload costs remain part of the selected trade.
++0.720% to +1.187%), with cycles and instructions also higher in that row. These small-workload costs remain part of the selected trade.
 
 The selected default implementation passed the full
 `cargo nextest run --locked -p dreamvm-distribution` crate suite (173 passed,

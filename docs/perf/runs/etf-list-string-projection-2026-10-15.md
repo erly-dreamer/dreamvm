@@ -5,7 +5,7 @@ about 0.50 percent of user-mode instructions on the unchanged ETF-500
 workload. CPU, cycles, and peak RSS ranges overlap. Retain the simpler deletion
 of unnecessary work, without claiming a speed or footprint improvement.
 
-The [complete samples, source, and executable identities](etf-list-string-projection-2026-10-15.json)
+The complete samples, source, and executable identities
 come from `experiment/etf-list-string-projection`. Ordinary release control
 and candidate executables share the same committed source. Only the direct,
 default-off `dreamvm-bif-erlang/perf-etf-list-string-projection` feature differs;
@@ -16,8 +16,7 @@ no facade forwards it. Accepted production removes the experiment selector.
 The yielding list scanner previously projects each head as a small integer
 even after an earlier head rules out a byte string. Use ordinary boolean
 short-circuiting once eligibility is false. Keep every head and tail captured,
-every cell charged, and the existing root, retry, yield, and output transaction.
-The non-string Value path still classifies and validates each emitted value.
+every cell charged, and the existing root, retry, yield, and output transaction. The non-string Value path still classifies and validates each emitted value.
 
 Existing stream and adapter controls pass, including wire forms, minor
 collection, compression, MagicRef ownership, and typed rejection. The real
@@ -46,8 +45,7 @@ controls.
 | User cycles, billions | 68.6303 / 68.7367 | +0.1551% | 68.7059 | 68.9239 | +0.3173% |
 | Peak RSS, KiB | 150,708 / 152,284 | +1.0457% | 150,184 | 150,664 | +0.3196% |
 
-Instruction ranges are disjoint and the change exceeds the A/A variation.
-CPU ranges overlap: control 13,473.627 to 13,603.580 ms and candidate
+Instruction ranges are disjoint and the change exceeds the A/A variation. CPU ranges overlap: control 13,473.627 to 13,603.580 ms and candidate
 13,497.112 to 13,632.162 ms. Cycles and RSS ranges also overlap. These data
 establish fewer executed instructions, not time equivalence or a qualified
 timing regression or improvement. Historical ETF recovery remains open.

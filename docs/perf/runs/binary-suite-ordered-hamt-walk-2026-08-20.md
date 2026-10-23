@@ -37,8 +37,7 @@ read as a ratio for that reason (see the bias note below).
 
 ## The 124 GB matters: the heavy leg actually runs
 
-`t2b_deterministic/1` gates its expensive half on `total_memory() > 15` (GB).
-On this host that is taken, so `t2b_deterministic_heavy/1` merges the seeded
+`t2b_deterministic/1` gates its expensive half on `total_memory() > 15` (GB). On this host that is taken, so `t2b_deterministic_heavy/1` merges the seeded
 map into `make_map(1_000_000)`. A smaller host would skip it and never see the
 wedge at all.
 
@@ -49,8 +48,7 @@ whose case 5 is `self()` and case 6 is `make_ref()`
 (`erts/emulator/test/binary_SUITE.erl:874-898`, read at the pinned tag). A
 VM-local pid, port or ref is exactly what denies the map its cached key
 schedule, so essentially every run of this case produces an uncached map: the
-mix varies per run, the presence of at least one identity key does not.
-`test_deterministic/1` then matches `Map = binary_to_term(Bin)`, and that map
+mix varies per run, the presence of at least one identity key does not. `test_deterministic/1` then matches `Map = binary_to_term(Bin)`, and that map
 equality is the ordered walk.
 
 The commit's own note that `dreamvm-etf` already sorts its borrowed pair vector
@@ -62,8 +60,7 @@ the quadratic path. The match on the way back was.
 The previously recorded partial's `[suite.dream]` table covers `all/0` in order
 through `b2t_used_big` and stops. Common Test's own line in the recorded abort
 detail agrees: `*** SKIPPED test case 22 of 54 ***`, and `b2t_used_big` is case
-22 once the `iolist_size_benchmarks` group expands to its six cases.
-`t2b_deterministic` is case 23, the very next one and the first case in
+22 once the `iolist_size_benchmarks` group expands to its six cases. `t2b_deterministic` is case 23, the very next one and the first case in
 `all/0` order with no DREAM record at all.
 
 The abort sat on the predicted case exactly, with no cases skipped in between.
@@ -114,8 +111,7 @@ not need to be.
 ~9 minutes, DREAM leg to the 45-minute unbudgeted ceiling.
 
 **`t2b_deterministic` ran and passed**, started 02:00:27 and ended 02:00:53,
-**26 seconds**, taken at loadavg 55-80, so a quiet host would only improve it.
-It is recorded `ok` under both engines and is no longer a divergence row.
+**26 seconds**, taken at loadavg 55-80, so a quiet host would only improve it. It is recorded `ok` under both engines and is no longer a divergence row.
 
 Cases newly reached and newly visible as divergences, all of them previously
 hidden behind the wedge rather than created by it: `t2b_minor_version`,
@@ -179,5 +175,4 @@ C5 has end-to-end evidence. The case the microbenchmark predicted was the case
 the suite died on, it died on it for the predicted reason, and it passes now:
 a corpus row that read `absent` reads `ok`.
 
-The suite is still a partial record, and no partial record counts as agreement.
-`recovered_cases` 25 -> 33 is the honest measure of what was bought.
+The suite is still a partial record, and no partial record counts as agreement. `recovered_cases` 25 -> 33 is the honest measure of what was bought.

@@ -23,7 +23,7 @@ Command:
 ```bash
 perf record -F 999 -e task-clock:u -g \
   -o /tmp/dreamvm-perf-jit-tailchain.data \
-  -- /home/devuser/dream-dreamvm-perf-jit-disk/release/dreamvm \
+  -- <working-directory> \
   run crates/dreamvm-test-fixtures/fixtures/jit_tailchain.beam \
   'jit_tailchain:run/1' 100000000
 ```

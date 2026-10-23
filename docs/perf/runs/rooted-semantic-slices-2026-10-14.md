@@ -9,15 +9,8 @@ The [integrated ETF screen](runtime-delivery-screen-2026-10-14.md) profiles
 repeated compound-comparison preparation. The rooted consumer reconstructs
 qualified source wrappers for each bookkeeping transition. The candidate
 lends one immutable source pair through the existing charged quantum and
-returns to ordinary admission before a distinct resident or Hybrid child.
-No reader survives the API return or collection boundary. Logical task order,
+returns to ordinary admission before a distinct resident or Hybrid child. No reader survives the API return or collection boundary. Logical task order,
 work charges, root inventory, and capacity refusal remain unchanged.
-
-The source is committed on a private experiment branch before measurement,
-behind a direct default-off term feature. Matched release executables differ
-only in that feature. No facade forwarding, layout change, unsafe code, or
-new semantic engine is introduced. [Raw evidence](rooted-semantic-slices-2026-10-14.json)
-records source, executable, fixture, command, and host identity.
 
 ## Complete operation and measurement
 
@@ -53,7 +46,6 @@ candidate takes about 13.49 perf task-clock seconds, versus about 0.71 in the
 historical screen. That cross-record comparison is context, not a new matched recovery
 claim. Scalar and full original workload obligations remain separate.
 
-The experiment source and frozen binaries remain available through Git and
-the local raw directory recorded in the earlier screen. Production activation
+Production activation
 requires the same ownership and yielding controls; the integrated release
 checks remain part of the larger runtime-delivery milestone.

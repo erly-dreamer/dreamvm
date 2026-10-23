@@ -9,11 +9,9 @@ The private cfg(test) kernel caches eight borrowed eligible entries inline;
 overflow admits a Vec of S-8 entries at the ninth eligible membership. Each
 entry borrows the session ID, canonical flags/association/order tuple and
 message-event source. Output admits exact K seats before any destination
-retention or program cloning. Suppression and original session sorting follow.
-Production did not consume this kernel and is unchanged after rejection.
+retention or program cloning. Suppression and original session sorting follow. Production did not consume this kernel and is unchanged after rejection.
 
-Both peers use the same default-feature release owning message-route driver.
-Source was committed before measurement. Thirty-four rows each have seven
+Both peers use the same default-feature release owning message-route driver. Source was committed before measurement. Thirty-four rows each have seven
 alternating A/A followed by seven alternating A/B pairs, pinned to CPU 2 or
 CPUs 2/3 under two fixed RwLock readers. Counter units, >=99.5% scheduling,
 work-count digests, binary hashes, source tags and per-leg host snapshots
@@ -62,8 +60,7 @@ snapshots per worker. Medians of user instructions/cycles and task CPU follow.
 | normal-s256-k9 | -0.229 | +2.038 | +0.083 | +0.230 |
 
 The inline cache does not repair the control cost. Full 8/64/256 CPU deltas
-are +23.563%/+19.951%/+22.963%; instructions +8.509%/+7.441%/+6.799%.
-Full two-reader 64/256 CPU +8.301%/+15.058%. S=K=1 costs +24.119% CPU and
+are +23.563%/+19.951%/+22.963%; instructions +8.509%/+7.441%/+6.799%. Full two-reader 64/256 CPU +8.301%/+15.058%. S=K=1 costs +24.119% CPU and
 +26.115% instructions. Even the full eight case adds no scratch allocation
 but still regresses. K=8/9 of S=64 have CPU 0.000%/+5.882%; S=256 boundary
 rows -0.690%/+0.230% amid overlapping ranges. The empty ~1ms CPU row increases
@@ -77,10 +74,8 @@ bytes: S=256,K=1 gives96 rather than24576; K=8 gives768; K=9 gives864; dense
 K=S stays24576. Expired K=1 emits zero but retains the conservative96-byte bound.
 
 Each borrowed entry has three references (24 bytes on this target); the inline
-array has a 192-byte Rust layout; generated stack usage was not measured.
-K>8 adds source-requested transient scratch of
-24*(S-8) bytes alongside owned output (5952 bytes at S=256, including K=9).
-These are source/layout backing calculations, not measured whole-process peak
+array has a 192-byte Rust layout; generated stack usage was not measured. K>8 adds source-requested transient scratch of
+24*(S-8) bytes alongside owned output (5952 bytes at S=256, including K=9). These are source/layout backing calculations, not measured whole-process peak
 or transitive owner memory. Profiler timing/RSS is not codec performance.
 
 Owning unit, flag integration and doc tests, formatter and all-target clippy
@@ -90,10 +85,7 @@ Port qualification would be required before adopting a future design; this
 kernel is rejected on measured cost and has no runtime semantic claim.
 
 Source tags `perf/trace-message-routes/baseline` and
-`perf-rejected/dreamvm-trace/inline-message-eligibility` freeze both peers.
-The historical branch label `experiment/trace-message-inline-cache` identifies
+`perf-rejected/dreamvm-trace/inline-message-eligibility` freeze both peers. The historical branch label `experiment/trace-message-inline-cache` identifies
 the archived private kernel;
-it is absent from accepted source. The [raw packet](trace-message-inline-2026-10-14.json)
-includes all thirty-four comparison rows, eighteen allocation pairs and build,
-test and lint logs. This rejects the inline cache implementation. Documentation
+it is absent from accepted source. This rejects the inline cache implementation. Documentation
 effect is private experiment evidence; no production selector or backlog entry.

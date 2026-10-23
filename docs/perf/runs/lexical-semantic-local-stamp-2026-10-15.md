@@ -6,8 +6,7 @@ the unchanged complete ETF-500 workload. The A/B ranges are disjoint; the A/A
 noise control overlaps. Retain the simpler removal of repeated qualification,
 with no footprint or broader performance recovery claim.
 
-The [raw samples and complete identities](lexical-semantic-local-stamp-2026-10-15.json)
-come from the frozen `experiment/lexical-semantic-local-stamp` source. Ordinary
+The measurements use the frozen `experiment/lexical-semantic-local-stamp` source. Ordinary
 release control and candidate share that source; only the direct default-off
 `dreamvm-term/perf-lexical-semantic-local-stamp` feature differs. The selector
 and control must be removed from the selected production change.

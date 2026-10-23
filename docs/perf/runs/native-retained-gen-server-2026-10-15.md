@@ -6,7 +6,7 @@ Keep scoped term-control execution disabled by default. On the unchanged
 from control; the A/A noise ranges overlap. Correct native execution does not
 establish a useful production activation.
 
-The [complete samples, identities and profiles](native-retained-gen-server-2026-10-15.json)
+The complete samples, identities and profiles
 describe ordinary release products from the same frozen
 `experiment/native-retained-gen-server-20261015` source. Control uses the CLI
 defaults; candidate adds only the direct
@@ -19,8 +19,7 @@ The owning runtime test uses the ordinary asynchronous compilation worker and
 requires actual native returns from the retained counter, a natural pending
 heap check, and the unchanged 5,000-call result. Independent pinned OTP returns
 the same result. Original transaction controls cover roots, moving collection,
-linked callbacks, trace takeover, reload, cancellation and resource retirement.
-These are functional qualifications, separate from release timing.
+linked callbacks, trace takeover, reload, cancellation and resource retirement. These are functional qualifications, separate from release timing.
 
 Every timed run uses the original command and must print exactly `300000`:
 
@@ -69,8 +68,7 @@ or establish the cost of the newer native service implementation.
 
 Separate ordinary-release runs record user cycles at 199 Hz with 16 KiB DWARF
 stack captures. Control has 4,266 samples and candidate 5,078; neither reports
-lost samples, and both return `300000`. The sidecar retains flat self reports,
-raw hashes and executable identities. These runs are diagnostic, not additional
+lost samples, and both return `300000`. These runs are diagnostic, not additional
 timing samples.
 
 Both flat profiles retain dispatcher, generation validation, ArcSwap and

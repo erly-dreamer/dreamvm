@@ -24,7 +24,7 @@ Both peers use default-feature release builds. Each workload performs 20,000
 operations, with seven alternating A/A pairs followed by seven alternating A/B
 pairs on CPU 2. Counter units, >=99.5% scheduling and equal work digests are
 checked by the frozen `perf-fixed-compare.py` runner. No Rust compilation ran
-during measurement; host snapshots and per-leg CPU counters retain the mostly
+during measurement; host observations and per-leg CPU counters showed the mostly
 idle background services and actual sample variation.
 
 `w` is tuple width, `d` is destination count, and `f` is final prefix arity.
@@ -67,12 +67,10 @@ Two worker-local heaps also execute under leases from one term domain, sharing
 its protocol and publication state. This tests concurrent export under a shared
 domain; it does not create contention on one shared Fragment backing. The first
 10,000-operation CPU-set-only experiment allowed worker migration and produced
-wide timing ranges, including a +11.987% median in one row. Its complete packet
-is retained as an inconclusive diagnostic, rather than supporting acceptance.
+wide timing ranges, including a +11.987% median in one row. That comparison remains inconclusive and does not support acceptance.
 
 The refined peers pin each worker separately to CPUs 2 and 3 before fixture
-setup, synchronize their loops, and perform 100,000 operations per worker.
-They again run seven A/A and seven A/B pairs:
+setup, synchronize their loops, and perform 100,000 operations per worker. They again run seven A/A and seven A/B pairs:
 
 | Workload | A/A CPU % | A/B instructions % | A/B cycles % | A/B CPU % |
 | --- | ---: | ---: | ---: | ---: |
@@ -92,18 +90,14 @@ about concurrent performance needs better timing control.
 
 Complete GC tests, formatter and all-target clippy pass. Resource tests cover
 one/two-role destinations, mixed prefixes, shared reasons, final drop exactly
-once, and separate reason/label payloads when the final prefix omits the label.
-The canonical detached Fragment retains the shared manifest, so omitted label
-payloads can live until the final reason owner retires. Shape rejection remains
+once, and separate reason/label payloads when the final prefix omits the label. Shape rejection remains
 before detach. Fresh-eyes source and measurement review found no blocker and
 confirmed that threaded timing must remain inconclusive.
 
 Tags `perf/gc-final-fanout/baseline` and `final-candidate` freeze the single-worker
 and locked-instruction peers. `threaded-baseline`/`threaded-candidate` and
 `pinned-threaded-baseline`/`pinned-threaded-candidate` under that same tag prefix
-freeze the two concurrent experiments. The [packet](gc-final-fanout-2026-10-14.json)
-retains executable hashes, compiler, source tags, all samples, counters,
-commands, work counts and host evidence.
+freeze the two concurrent experiments.
 
 Replay the owning comparison with `scripts/perf-fixed-compare.py --baseline
 <baseline> --candidate <candidate> --cpu 2 --output <packet>` and environment
@@ -111,8 +105,7 @@ Replay the owning comparison with `scripts/perf-fixed-compare.py --baseline
 `DREAM_GC_FANOUT_FINAL_ARITY`, `DREAM_GC_FANOUT_ITERS`, followed by
 `-- --ignored --exact fanout_fixed_work --nocapture`. Concurrent replay uses
 `--cpu 2,3` and `fanout_threaded_fixed_work`; the fixed worker affinities are
-Linux-only. The locked-instruction packet retains each exact perf command.
+Linux-only.
 
 Documentation effect: public Rust method documentation now describes consuming
-final-role custody; BEAM behavior and destination contracts are unchanged.
-GC F4 is resolved.
+final-role custody; BEAM behavior and destination contracts are unchanged. GC F4 is resolved.

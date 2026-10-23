@@ -49,6 +49,5 @@ or, mask, and unpack work on the hot continuation path. The mutual row made the
 cost visible: retired instructions rose by about 6.5% and cycles got worse.
 
 Do not resume this exact packed-continuation-word shape unless generated-code
-inspection proves the pack and unpack work moved cold or disappeared entirely.
-The next useful work is generated control-flow or scheduler slot-boundary cost,
+inspection proves the pack and unpack work moved cold or disappeared entirely. The next useful work is generated control-flow or scheduler slot-boundary cost,
 not another compact-stack encoding.

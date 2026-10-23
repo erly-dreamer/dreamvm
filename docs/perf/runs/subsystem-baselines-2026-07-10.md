@@ -16,8 +16,7 @@ before this run.
   the binary_parse section used a `-Cforce-frame-pointers=yes` rebuild;
   frame-pointers cost < 1% and do not move the baseline).
 - Method: REPEAT=5, OTP 29.0.1 `+S N +sbwt none`, DREAM default parking.
-  instructions:u is the determination (~0.02% under load); cycles alongside.
-  Box was busy with sibling lanes throughout.
+  instructions:u is the determination (~0.02% under load); cycles alongside. Box was busy with sibling lanes throughout.
 
 ## Baseline table (REPEAT=5, +S1 unless noted)
 
@@ -203,8 +202,7 @@ every class (verified against OTP 29.0.1 goldens: atom flatmap, > 32 atom HAMT,
 prefix/length atom ordering `a<ab<abc<b`, large int map). It is deliberately
 NOT equal to OTP's plain order, which is unspecified and (for atom flatmaps)
 not even reproducible OTP-to-OTP. Matching OTP plain would make DREAM's output
-non-canonical and require forking erts map internals: wrong on both counts.
-`[deterministic]`, the only order a cross-VM content-address can rely on,
+non-canonical and require forking erts map internals: wrong on both counts. `[deterministic]`, the only order a cross-VM content-address can rely on,
 already matches. No encoder change; coverage extended
 (`crates/dreamvm-etf/tests/term_to_binary_map_order.rs`,
 `dreamvm-bif-erlang/src/term_to_binary.rs`). Full write-up + citations:

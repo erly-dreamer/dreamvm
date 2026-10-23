@@ -42,8 +42,9 @@ long-running application sample. Exact results and slot digests agree.
 Build each peer with
 `cargo test -p dreamvm-sched --release --lib --no-run --message-format=json`;
 only the private peer has `DREAM_HEAP_MONITOR_ONLY_GC=1` at compile time.
-Recover the private workload from the frozen source bindings before rebuilding;
-it was deleted with the rejected peers. Run the frozen executable with `--ignored --exact
+The private workload was deleted with the rejected peers. These commands
+describe the historical run and require reconstructing that workload from Git
+history. Its test executable used `--ignored --exact
 run_loop::module_load::heap_monitor_perf::fixed_work --nocapture`, setting
 `DREAM_HEAP_MONITOR_WORK`, `DREAM_HEAP_MONITOR_TOTAL` and
 `DREAM_HEAP_MONITOR_CPUS` from the table. The common
@@ -71,9 +72,7 @@ if gc_did_run {
 consumer establishes a real CPU/cycle benefit for this separate guard. A
 branch-sharing shape is a distinct candidate and requires its own comparison.
 
-The [twenty-four-row packet](../runs/sched-heap-monitor-2026-10-15.json)
-binds exact source trees, compiler environments, executable identities and raw
-results for this experiment. The first peer uses these executable SHA-256 values:
+The first peer uses these executable SHA-256 values:
 
 | Peer | Executable SHA-256 |
 | --- | --- |
@@ -134,18 +133,14 @@ and fresh paired smoke checks. Every phase stays within the ten-second budget.
 | merged-long | self-gc | 8192 | 1 | -0.247 | +0.172 | +0.172 | -0.243 |
 | merged-long | self-gc | 8192 | 4 | -0.236 | -1.864 | -1.682 | -0.289 |
 
-Build with `cargo test -p dreamvm-sched --release --lib --no-run
---message-format=json`, with only `DREAM_HEAP_MONITOR_MERGED=1` selecting the
-private peer. Recover its private workload from the packet's source bindings;
-production and workload are restored/deleted after rejection. Run the frozen
-executable with `--ignored --exact
-run_loop::module_load::heap_monitor_perf::fixed_work --nocapture`, setting
-`DREAM_HEAP_MONITOR_WORK`, `DREAM_HEAP_MONITOR_TOTAL` and
-`DREAM_HEAP_MONITOR_CPUS` from the table, through
-`scripts/perf-fixed-compare.py --task-cpu wait4-total`. Feature-enabled census
-proves real collecting/noncollecting cases separately; timed peers use default
-features. The private selector does not select integration-library code, so no
-monitor-event integration coverage is attributed to this rejected peer.
+The historical private workload used a release library test, with
+`DREAM_HEAP_MONITOR_MERGED=1` selecting the candidate. Inputs were
+`DREAM_HEAP_MONITOR_WORK`, `DREAM_HEAP_MONITOR_TOTAL`, and
+`DREAM_HEAP_MONITOR_CPUS` as shown in the table. The selector and private
+workload are deleted; this is a description of the measured comparison, not a
+current replay command. Feature-enabled census checked real collecting and
+noncollecting cases separately; timing used default features. No monitor-event
+integration coverage is attributed to this private peer.
 
 **Source:** The private measured body, before deleting its selector/duplicate
 original path, is equivalent to:
@@ -172,16 +167,6 @@ completion guard. It stays at the original capture point at the end of the
 proc borrow's scope; NLL ends the last proc use before completing self-GC.
 Pre-GC, max-heap, collection/refusal, monitor and tracing observations are
 otherwise unchanged.
-
-The [raw packet index](../runs/sched-heap-monitor-2026-10-15.json) records all
-source/binary identities and raw medians/ranges. Executable SHA-256 values:
-
-| Peer | Executable SHA-256 |
-| --- | --- |
-| baseline | `3ebbfc9108bf45e9a67fa9e16adc99d8e776b30f94bac5c3b5b7f1f277801251` |
-| candidate2 | `a8740e0f87e7fd2852e5e44940dbe90e5016ae2378f6ba039d0c1bc375c2c5e6` |
-
-Compressed raw packet SHA-256: `7c5e024cc3813535c8097bf42b703d0b431772dd081c73d35edf5880fcb3007c`.
 
 **Reopen when:** A changed compiler/layout, another concrete capture shape or
 a newly representative application consumer demonstrates a CPU/cycle benefit
@@ -251,9 +236,6 @@ Selected median deltas against Vec (positive is worse):
 | due | 10000 | 0 | 1 | -82.402 | -71.374 | -72.817 | +0.167 |
 | due | 10000 | 0 | 4 | -83.811 | -73.576 | -72.212 | -0.195 |
 
-The [frozen evidence index](../runs/sched-pending-fifo-unconditional-2026-10-15.json)
-and [immutable raw packet](../runs/sched-pending-fifo-unconditional-2026-10-15.json.zst)
-bind complete source snapshots, input/feature identities and all fifty rows.
 The baseline executable SHA-256 is `1fc4dbf86858a00645e630086fe9f4fd8a87cc4d19bae0a19757798330461df3`;
 the candidate is `85db9ca802400d85a8612bd721a4ccb4f8c4db183e72c3b0d14a47fa961a9d3e`.
 These are file-content identities, not rebasing commit references.
@@ -347,17 +329,13 @@ The following AB deltas are one/four owners respectively, CPU then cycles:
 | Deferred Service | 10000 | -81.830 / -81.243 | -80.415 / -82.700 |
 | Due Service | 10000 | -72.487 / -72.256 | -71.252 / -73.729 |
 
-The [thirty-row report](../runs/sched-pending-fifo-identity-guard-2026-10-15.md),
-[index](../runs/sched-pending-fifo-identity-guard-2026-10-15.json) and
-[raw packet](../runs/sched-pending-fifo-identity-guard-2026-10-15.json.zst)
-preserve all medians, ranges, AA noise, instructions, CPU, cycles, RSS, exact
-input rounds, source snapshots, features and build identities. Across all
+The [thirty-row report](../runs/sched-pending-fifo-identity-guard-2026-10-15.md) summarizes the measured comparison. Across all
 rows the largest absolute AA CPU delta is 1.485%; do not extrapolate that
 into a universal confidence bound. The header still costs eight extra bytes
 per index (48 across six); capacities are requested extents, not RSS.
 
 **Replay:** Use the same normal-library build commands shown above and the
-packet's `guard_rows`, environment mapping and frozen controllers. Run the
+documented fixed-work rows and controllers. Run the
 resulting executable without test arguments through the maintained comparison
 runner with `--task-cpu wait4-total --peak-rss`. Rebuild both peers together;
 do not compare this candidate against an earlier source revision.
@@ -424,11 +402,7 @@ Selected A/B changes, one/four owners respectively:
 | deferred | 10000 | -82.825 / -84.933 | -80.665 / -83.079 | -81.923 / -81.562 |
 | due | 10000 | -82.485 / -83.897 | -71.760 / -73.926 | -73.050 / -72.556 |
 
-The [thirty-row report](../runs/sched-pending-fifo-indexed-discovery-2026-10-15.md),
-[index](../runs/sched-pending-fifo-indexed-discovery-2026-10-15.json) and
-[raw packet](../runs/sched-pending-fifo-indexed-discovery-2026-10-15.json.zst)
-preserve every median/range, AA delta, source/build/feature/input identity,
-smoke, process RSS sample and host snapshot. Requested capacities remain
+The [thirty-row report](../runs/sched-pending-fifo-indexed-discovery-2026-10-15.md) summarizes the measured comparison. Requested capacities remain
 stable; the index header is 80 versus 72 bytes, adding 48 across six indices.
 This does not establish allocator usable-byte or RSS savings.
 
@@ -442,13 +416,11 @@ present and the reviewer was idle. The largest absolute AA CPU delta was
 perfect-idleness claim is made. Substantial remaining regressions also
 appeared in the separately matched guard-only campaign.
 
-**Replay:** Recover the packet's full source snapshots, compile the owning
-`pending_fifo` bench with the feature sets above using `cargo bench
--p dreamvm-sched --bench pending_fifo --no-run --message-format=json`,
-and use frozen `guard_rows` plus the environment mapping. Run each executable
-without test arguments using `scripts/perf-fixed-compare.py --task-cpu
-wait4-total --peak-rss` and the saved controller. No source or optional
-observer change may differ between matched peers.
+**Replay limits:** The historical private peer and controller are not retained
+as runnable captures. A new comparison must reconstruct the candidate described
+above against current code, using ordinary `pending_fifo` release libraries,
+the same operation controls, and `scripts/perf-fixed-compare.py --task-cpu
+wait4-total --peak-rss`. Keep source and observer settings matched.
 
 **Reopen when:** A concrete revised shape qualifies the remaining small
 rotation/restore/cancel/custody and full-drain costs alongside these Service
@@ -502,7 +474,7 @@ Fresh-eyes source/input review found no ownership or semantic blocker.
 
 Host prechecks captured intermittent activity, including 18% on CPU5; timing
 began after all selected cores were below 5% over five seconds, without builds
-or active child-agent work. A/A and raw per-sample snapshots qualify uncertainty;
+or active child-agent work. A/A controls and observed load qualify uncertainty;
 no sub-percent claim is made. Positive numbers mean more work/time.
 
 | Work | Live | Prefill | Owners | AB instructions % | AB cycles % | AB CPU % | AA cycles % | AA CPU % |
@@ -546,10 +518,7 @@ no sub-percent claim is made. Positive numbers mean more work/time.
 
 Peak RSS samples do not establish a memory saving. The key uses bounded local
 stack fields and borrowed lookup; layout and returned reference/PID owners
-are unchanged. Full samples, medians/ranges, source and binary identities,
-controllers and host evidence are retained in the
-[packet index](../runs/sched-alias-reply-keyed-2026-10-15.json) and
-[raw packet](../runs/sched-alias-reply-keyed-2026-10-15.json.zst).
+are unchanged.
 
 **Reopen:** a concrete revised shape qualifies empty/singleton/first-entry
 controls alongside populated and sparse gains; the first-entry-preserving
@@ -601,7 +570,7 @@ the maximum complete per-home callback batch (eight calls divided by homes), in
 milliseconds, excluding
 teardown/control release; it is not a common-start whole-command wall clock.
 A/A columns are ratio-of-median CPU/batch percentages. Every CPU, cycle, batch
-and RSS A/B range overlaps; raw ranges and every pair remain in the packet.
+and RSS A/B range overlaps.
 
 | Size / finite / homes | Pairs | I millions (Δ) | C millions (Δ) | CPU ms (Δ) | Max batch ms (Δ) | RSS KiB | A/A CPU / batch % |
 | --- | ---: | --- | --- | --- | --- | --- | --- |
@@ -635,9 +604,8 @@ ranges overlap: there is no memory-saving conclusion. Candidate ELF was
 the reply-latency cost or establish a runtime-layout benefit.
 
 The original 5% CPU quiet gate refused before ANY sample. The user explicitly
-authorized a noisy-host campaign; all samples, including busy records, were
-retained. Per-command CPU snapshots and before/after process observations are
-preserved. Reserved CPUs 2–5 background estimates subtract actual child CPU from
+authorized a noisy-host campaign with no busy-sample exclusions. Reserved
+CPUs 2-5 background estimates subtract actual child CPU from
 busy ticks; they include wrapper/perf work and tick quantization, so tiny
 negative estimates are not physical idle percentages. Large-idle residual-busy
 median baseline→candidate was 2.914%→3.506% for one home and 1.640%→1.659% for four;
@@ -652,13 +620,9 @@ paired median batch increases were 1.387% and 1.888%. These are descriptive
 load checks, not filtered replacements for the complete table. The repeated
 latency cost at both topologies was sufficient to stop sampling this policy.
 
-**Source and reproduction:** restore the archived consumer and sole direct
-feature from the frozen source identity recorded in the external
-`sched-native-result-single-retry-current-2026-10-16` packet before rebuilding;
-the rejected consumer is deleted from current source. Its bound inputs specify
-all eight fixed rows and runtime environment. The source decision was only:
-retain the ordinary `arm_selected_native_continuation_retry()` in the pending
-inner result arm, or omit it while retaining the unchanged outer arm.
+**Source and reproduction limits:** The rejected consumer is deleted from
+current source. The measured policy change omits only the inner retry while
+retaining the unchanged outer retry:
 
 ```diff
  // In drive_one_pending_selected_native_apply_result, after restoring Pending:
@@ -672,11 +636,6 @@ DREAM_NATIVE_RESULT_SIZE=1024 DREAM_NATIVE_RESULT_POPULATED=0 DREAM_NATIVE_RESUL
 ```
 
 Candidate build additionally enables only `native-result-single-retry`.
-The external packet under `/home/dhedlund/dream-main-disk/perf/` preserves both
-ELFs, exact source/dependency/tool/configuration hashes, build/profile and smoke
-receipts, all raw samples, load snapshots, sampling amendments and independent
-statistics.
-
 **Reopen when:** a concrete cheaper wake plan preserves complete-reply latency
 and FIFO/once/source/retirement semantics on idle multi-slice results while
 pricing small and finite-companion controls, or an explicitly different
@@ -712,14 +671,6 @@ acceptance, or test-observability feature. Both builds succeeded. Their
 normalized Cargo artifact graphs each contain 835 rows (394 `opt-level=0`,
 441 `opt-level=3`), including duplicates; exactly one target-profile scheduler
 feature row differs.
-The ordinary-release build packet is
-`/home/dhedlund/audrey/dreamvm/orchestration/sched-f0233-resident-hash-cli-release-builds-2026-10-16/`.
-It contains the complete build bindings and the frozen executables. The OFF
-executable is `frozen/dreamvm-off`, SHA-256
-`426ae661f6c564cf0e7cff053a5610040b987467e907897e36e1b7277d56cdbb`; the ON
-executable is `frozen/dreamvm-on`, SHA-256
-`316f1001cf172cf809fde49ece32ead122237d081fabaae5d9d9659599934706`.
-
 The matched build commands were:
 
 ```console
@@ -776,16 +727,8 @@ lookup count. RSS and source-level fingerprint reasoning do not establish a
 memory saving or general hash quality.
 
 **Source:** The production mechanism candidate changes only the private feature
-and final hash value; key identity and equality remain unchanged. The complete
-experiment snapshot also contains three workload-script changes, focused tests,
-and scheduler-scope wording, which are needed for its fixed consumers and
-qualification rather than changes to the hash algorithm. The preserved source
-is in
-`/home/dhedlund/audrey/dreamvm/orchestration/sched-f0233-candidate-preservation-2026-10-16/`;
-use its verified `agent-slot-3-full.bundle` for complete-history replay.
-The compact `agent-slot-3.bundle` and
-`0001-perf-sched-add-resident-hash-finalizer.patch` are also preserved, with
-their checksums in `SHA256SUMS.txt`.
+and final hash value; key identity and equality remain unchanged. The historical comparison also included workload-script changes and focused
+tests for its consumers. The candidate mechanism is:
 
 ```diff
  fn finish(&self) -> u64 {
@@ -794,9 +737,8 @@ their checksums in `SHA256SUMS.txt`.
  }
 ```
 
-With the feature disabled, the original `self.0` result remains. Restore the
-frozen source from the source-preservation packet above to replay; the
-candidate is not integrated. The feature can alter `HashMap` iteration order
+With the feature disabled, the original `self.0` result remains. The candidate
+is not integrated; any new comparison must reconstruct it against current code. The feature can alter `HashMap` iteration order
 used by migration candidate selection, so passing identity and migration
 invariants does not claim identical nomination order or readiness.
 
@@ -925,7 +867,7 @@ All six functional legs passed.
 
 Each row used an initial block and an extra-seven block. Each block had two
 warmups, followed by seven AA pairs and seven AB pairs; together they provide
-14 AA and 14 AB pairs per row. The campaign retained 120 raw records: 112
+14 AA and 14 AB pairs per row. The campaign collected 120 observations: 112
 measured records and 8 warmups, with no timing exclusions. One initial
 quiet-gate check failed at a busy fraction of 0.196; it launched no workload
 and is reported separately, not counted as a measurement. The maximum

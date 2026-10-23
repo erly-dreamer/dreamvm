@@ -15,8 +15,7 @@ PULLED (9 docs copied to our tree, see each file's triage note):
 binary-bif-borrowed-inputs, decode-packet-borrowed-parse, allocator-and-arenas
 (allocator-A/B sub-idea only), lists-hot-bifs, list-sort-and-term-ordering,
 rand-seed-virtual-pdict, process-bif-context-setup,
-password-hashing-dirty-and-marshalling, scheduler-task-process-slot-join.
-Plus: wakeup-queue-batching's capacity-preserving-drain leg was folded into the
+password-hashing-dirty-and-marshalling, scheduler-task-process-slot-join. Plus: wakeup-queue-batching's capacity-preserving-drain leg was folded into the
 in-flight papercut bundle (the dedup leg stays gated on a storm-attribution
 counter).
 
@@ -30,12 +29,10 @@ Cross-cutting corrections to zeek's premises (applies to many docs):
   is v0.9 "beyond BEAM" material: it trades the additive-extension
   stewardship rule for throughput; not v0.7-actionable.
 - One reviewer note referenced the inline-SmallVec-tuple attempt as "reverted";
-  it RE-LANDED later that day (TupleElems = SmallVec<[Term;4]> is the tree).
-  Verdicts affected (small-result-tuple-builders SKIP, tuple-update MAYBE,
+  it RE-LANDED later that day (TupleElems = SmallVec<[Term;4]> is the tree). Verdicts affected (small-result-tuple-builders SKIP, tuple-update MAYBE,
   boxed-term-ownership DONE) do not change, if anything the SKIP strengthens.
 
 The four reviewer reports follow verbatim.
-
 
 ===================================================================
 == REVIEWER CHUNK 00
@@ -133,8 +130,7 @@ many-small-allocations pattern. The gen_server/app-latency profiles are
 allocation-spread with no single hot caller, which is the shape a better
 allocator moves broadly rather than a single bench.
 
-Effort: S (feature flag + wire the benches; the rigs already exist). Risk: low.
-Feature-gated, safe default stays glibc malloc; the only real gotchas are
+Effort: S (feature flag + wire the benches; the rigs already exist). Risk: low. Feature-gated, safe default stays glibc malloc; the only real gotchas are
 packaging/platform behavior and being explicit that it's off by default.
 
 Corrections/improvements: (1) The doc lists this as "low to medium, cheap to
@@ -218,8 +214,7 @@ Risk / BEAM-compat: low. The only compat surface is improper-list error TIMING
 the doc's own `keymember_miss_improper_tail_error` bench name is the right guard.
 
 Improve / correct: (1) recalibrate the `member/2` cost model (currently ~`len/16`)
-against measured post-fix work so scheduler preemption on long scans stays correct.
-The doc mentions this, don't skip it. (2) The doc's "exact-match fast paths"
+against measured post-fix work so scheduler preemption on long scans stays correct. The doc mentions this, don't skip it. (2) The doc's "exact-match fast paths"
 (atom-vs-atom, smallint-vs-smallint) can drift from `Term::eq`; only special-case
 immediates that are provably identical to the general equality path, keep the
 generic helper conservative. (3) Acceptance signal is the qlc microbench re-run,
@@ -238,8 +233,7 @@ streaming `keydelete/keyreplace/keystore/keytake` (stop at first match instead o
 vectorizing the whole list then rebuilding).
 
 Why it matters: `cmp_equiv` / the ordering path is a shared primitive under
-`lists:sort/usort/keysort/merge/umerge`, qlc sort, and Elixir `Enum.sort`.
-Compound-term sort (records, tuples, maps) is common in real code, and the
+`lists:sort/usort/keysort/merge/umerge`, qlc sort, and Elixir `Enum.sort`. Compound-term sort (records, tuples, maps) is common in real code, and the
 double-walk is a clean up-to-2x on the comparator for exactly those terms.
 
 Risk / BEAM-compat: MEDIUM. This is the compat-sensitive one. Numeric ties
@@ -250,8 +244,7 @@ map keys / internal Rust containers (only the BEAM sort surface gets the loose
 comparator).
 
 Improve / correct: the doc's aggressive keysort variant ("store indices, not
-cloned keys") risks driving the design into unsafe under borrow-checker pressure.
-Start with cloned-key decoration (still wins if tuple-reopen dominates), measure,
+cloned keys") risks driving the design into unsafe under borrow-checker pressure. Start with cloned-key decoration (still wins if tuple-reopen dominates), measure,
 and only then consider indices under ADR 0009. Fold the single-pass comparator
 into `dreamvm-term` so lists/maps/qlc share ONE audited implementation rather than
 a lists-local fork.
@@ -325,14 +318,11 @@ compact `Process::rand_state` AND then build a full Erlang state tuple
 (`randstate_to_tuple`) + queue a `(rand_seed, State)` deferred pdict write +
 interpreter drain — every draw. The tuple is only observable via
 `get(rand_seed)` / `get()` / `get_keys`. Make `rand_seed` a virtual pdict slot
-backed by `rand_state`; materialize the tuple lazily only when observed.
-Why it matters now: rand draws are common in real code (ID generation, backoff,
+backed by `rand_state`; materialize the tuple lazily only when observed. Why it matters now: rand draws are common in real code (ID generation, backoff,
 Phoenix, test-data) and this is pure per-draw allocation waste — a whole tuple +
-pdict pair + drain on the hot path for a value almost nobody reads.
-Effort: M. Risk: LOW-MED (BEAM-compat) — the pdict-visibility contract is the
+pdict pair + drain on the hot path for a value almost nobody reads. Effort: M. Risk: LOW-MED (BEAM-compat) — the pdict-visibility contract is the
 delicate part: user `put(rand_seed, V)` / `erase(rand_seed)` must interact
-exactly with the implicit state, and state-passing rand fns must NOT touch pdict.
-Improve/correct: the doc's four-state override model (absent / rand-owned /
+exactly with the implicit state, and state-passing rand fns must NOT touch pdict. Improve/correct: the doc's four-state override model (absent / rand-owned /
 user-owned / erased) is right; drive the differential gate off exactly those
 transitions plus `get()`/`get_keys(Value)` echo. Add the rand-loop bench FIRST
 (uniform/0 tight loop with and without a periodic `get(rand_seed)`) so the win
@@ -343,15 +333,12 @@ Core idea: every scheduler slot builds a fresh `ProcessBifCtx` — clones the ET
 registry / code server / code path / persistent-term / other Arc handles, reads
 the module-registry RwLock to clone the dispatch-table snapshot, loads scheduler
 count, and allocates 5 fresh Vecs (spawn_requests, wakeups, signal_wakeups,
-loaded_modules, deleted_modules) that are ~always empty in steady state.
-Why it matters now: this is per-slot, on the hot path, and adjacent to the
+loaded_modules, deleted_modules) that are ~always empty in steady state. Why it matters now: this is per-slot, on the hot path, and adjacent to the
 already-measured ~11% `run_one` slot prologue. It's the same family as the
 scheduler drains that frame-pointer perf already caught (build-a-Vec-when-nothing
--to-drain, drain_spawn_intents 11%→1.3%) — a clean, now-measurable lever.
-Effort: M. Risk: MED — capacity-reused scratch Vecs must not leak stale
+-to-drain, drain_spawn_intents 11%→1.3%) — a clean, now-measurable lever. Effort: M. Risk: MED — capacity-reused scratch Vecs must not leak stale
 pids/module names/spawn requests across slots; a generation-stamped module
-snapshot must preserve code-load/purge/`init:get_argument` slot semantics.
-Improve/correct: two concrete moves, do them independently. (1) Per-scheduler
+snapshot must preserve code-load/purge/`init:get_argument` slot semantics. Improve/correct: two concrete moves, do them independently. (1) Per-scheduler
 scratch for the 5 output Vecs (clear-don't-realloc, hand to the dispatcher, drain
 and reclaim capacity) — mirrors the shipped drain fixes. (2) Generation-stamped
 dispatch snapshot cached on the scheduler so a slot skips the module-registry
@@ -363,21 +350,17 @@ to size it against the run_one prologue.
 ### password-hashing-dirty-and-marshalling (PULL)
 Core idea: bcrypt/argon2/scrypt run synchronously inside the BIF on the scheduler
 thread (fixed reduction costs 100/300 that don't reflect the real 100-300ms of
-CPU). While one process hashes, every other process on that scheduler is frozen.
-Route these through a dirty-CPU pool and deliver the result async; separately,
+CPU). While one process hashes, every other process on that scheduler is frozen. Route these through a dirty-CPU pool and deliver the result async; separately,
 verify+fix the likely argon2 double-compute (`hash_password_into` for raw THEN
-`hash_password` for the PHC string — recomputes the KDF).
-Why it matters now: this is the exact anti-pattern DREAM already forbids for
+`hash_password` for the PHC string — recomputes the KDF). Why it matters now: this is the exact anti-pattern DREAM already forbids for
 sync syscalls ("no Handle::block_on in a BIF body — it freezes every other BEAM
 process"; resilience.md + ADR 0012). phx.gen.auth login/registration is a real
 Phoenix path, and 100-300ms of scheduler starvation per hash is a latency-fairness
-bug by DREAM's own standard, not a throughput micro-opt.
-Effort: the argon2 double-compute fix is S (verify with a bench, then build the
+bug by DREAM's own standard, not a throughput micro-opt. Effort: the argon2 double-compute fix is S (verify with a bench, then build the
 PHC string from the already-computed raw output — must stay byte-identical to
 :argon2_elixir). The dirty-routing is M-L and DEPENDS on a dirty-CPU substrate
 existing (the doc references [[dirty-work-and-long-bifs]], itself unbuilt) — that
-dependency is the real cost and should be scoped as its own arc.
-Risk: MED — result delivery on caller death, dirty-pool sizing; PHC/bcrypt/scrypt
+dependency is the real cost and should be scoped as its own arc. Risk: MED — result delivery on caller death, dirty-pool sizing; PHC/bcrypt/scrypt
 output bytes must not drift (existing compat tests guard this). Correction to the
 doc: don't lead with borrowed-input marshalling — the CPU work dominates by 3-4
 orders of magnitude, so marshalling is noise; the win is entirely WHEN the work
@@ -439,12 +422,10 @@ Core idea: the hot `run_one` slot boundary looks the same pid up ~5 times across
 two independent maps (`Pool.tasks` for task state, `ProcessTable.processes` for
 status/trace-flags/signal-len/save-calls). Introduce a `RunningSlot` handle built
 once after dequeue that snapshots the small hot lifecycle state and collapses the
-repeated same-pid reads into one pre-slot read + one post-slot writeback.
-Why it matters now: the current message-passing profile names the run_one slot
+repeated same-pid reads into one pre-slot read + one post-slot writeback. Why it matters now: the current message-passing profile names the run_one slot
 prologue at ~11%: the single biggest non-dispatch message-passing residual. The
 local-pid keying arc (shipped) already made each lookup cheap, but this attacks
-the NUMBER of lookups, which keying did not.
-Corrections/sharpening: the cheap leg ("redundant ~5x `table.get` in slot setup
+the NUMBER of lookups, which keying did not. Corrections/sharpening: the cheap leg ("redundant ~5x `table.get` in slot setup
 -> one `get_mut`") is ALREADY in the in-flight papercut bundle: this doc is the
 principled follow-on, so scope it as "after the papercut lands, does a RunningSlot
 snapshot remove the residual?" The doc's own risk note is right: the hard part is
@@ -462,12 +443,10 @@ slot, dropping the vector's retained capacity so it reallocates on the next
 non-empty slot; and storm producers (monitor/link/purge/timer fanout) can push
 duplicate pids that each cost a table+pool lookup. Fix: capacity-preserving drain
 (append into per-scheduler scratch, clear-retain) + thresholded dedup only for
-large lists.
-Why it matters now: the capacity-dropping per-slot drain is the exact same
+large lists. Why it matters now: the capacity-dropping per-slot drain is the exact same
 "per-slot allocation churn" class that already paid off this arc (the
 `drain_spawn_intents` and dist-link-exit-leak fixes cut ~10%+ combined). It is
-low-risk, measurable, and complements the papercut bundle.
-Corrections/sharpening: do NOT sell this as the fanout app-gate fix: PubSub 1->N
+low-risk, measurable, and complements the papercut bundle. Corrections/sharpening: do NOT sell this as the fanout app-gate fix: PubSub 1->N
 fanout wakes N DISTINCT pids, so dedup does nothing there; dedup only helps
 monitor/link/purge STORMS (one exit -> many re-wakes). The honest ceiling is the
 doc's own "low for ordinary, medium for bursts." Recommend BUNDLING the

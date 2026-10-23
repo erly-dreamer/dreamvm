@@ -2,8 +2,7 @@
 
 The checked fixed-width reader removes substantial component CPU work from
 signed/little-endian integers, floats and UTF reads. Preserving the original
-aligned unsigned shortcut recovers the initial candidate's large regression.
-The arbitrary-width fallback has a small measured cost, retained explicitly
+aligned unsigned shortcut recovers the initial candidate's large regression. The arbitrary-width fallback has a small measured cost, retained explicitly
 below. These measurements support the component tradeoff, not a parser,
 ordinary CLI or historical performance-recovery claim.
 
@@ -19,21 +18,18 @@ test-observability. Candidate alone uses
 cargo test --release -p dreamvm-term --lib --no-run --message-format=json
 ```
 
-Each executable passes its complete TERM run (943 tests) before timing.
-Baseline SHA-256 is
+Each executable passes its complete TERM run (943 tests) before timing. Baseline SHA-256 is
 `ef16dfdd71da1be3b3f71886090e24a025732cef9eaae6aff904059641a39b90`;
 candidate is
 `33666fff4ff56c99375f34a46c0657720bb5eb7d4f4b1c5c6b6bd66476dc503c`.
-The [raw artifact](resident-binary-reader-2026-10-20.json.zst) retains exact
-commands, compiler identity, every sample, correctness logs and CPU snapshots.
+
 The [rejection ledger](../rejected/dreamvm-term.md#initial-resident-binary-reader)
 preserves the earlier losing experiment separately.
 
 The host is an AMD RYZEN AI MAX+ 395, pinned to CPU 8 with SMT sibling 24 and
 the powersave governor. The precheck finds no Cargo, rustc, nextest or OTP
 process, 0.75% whole-host activity, and idle CPU 8 and 24. Workers continue
-source work but stop builds, tests, formatting and fixture compilation.
-One-second CPU snapshots cover the full campaign, in addition to snapshots
+source work but stop builds, tests, formatting and fixture compilation. One-second CPU snapshots cover the full campaign, in addition to snapshots
 around every sample. Whole-host activity averages 4.070% including the
 workload; sibling 24 averages 0.064%. During extended controls these are
 4.080% and 0.109% respectively.
@@ -47,8 +43,7 @@ teardown. All digests agree. No allocation-count or VM-owned-byte observation
 is enabled.
 
 The ignored harness is
-`execution_word::region_set::storage::tests::basics::measure_resident_binary_reader`.
-`DREAMVM_BINARY_READER_CASE` selects the case and
+`execution_word::region_set::storage::tests::basics::measure_resident_binary_reader`. `DREAMVM_BINARY_READER_CASE` selects the case and
 `DREAMVM_BINARY_READER_REPS` selects reads per sample.
 
 ## Component results

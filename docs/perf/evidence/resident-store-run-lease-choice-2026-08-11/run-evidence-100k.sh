@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-binary=/home/devuser/dream-slot-2-disk/resident-choice-target/release/resident-choice-prototype
-results=/home/devuser/dream-slot-2-disk/tmp/resident-choice-results
+binary=${BENCH_BINARY:?set BENCH_BINARY to the built prototype executable}
+results=${RESULTS_DIR:?set RESULTS_DIR to a working directory outside the checkout}
+mkdir -p "$results"
+if git -C "$results" rev-parse --show-toplevel >/dev/null 2>&1; then
+  echo "RESULTS_DIR must be outside any Git checkout" >&2
+  exit 1
+fi
 
 run_perf() {
   local candidate=$1

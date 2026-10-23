@@ -9,6 +9,7 @@ Both legs must be frozen at the same committed source before any timing.
 
 import argparse
 import json
+import tomllib
 import os
 from pathlib import Path
 import shutil
@@ -68,7 +69,7 @@ def main():
                       f"crates/dreamvm-test-fixtures/sources/{name}.erl"))
     files.extend(f"crates/dreamvm-test-fixtures/fixtures/otp/{name}.beam" for name in OTP_FIXTURES)
     hashes = {name: sha(root / name) for name in files}
-    inputs = json.loads((root / INPUT).read_text())
+    inputs = tomllib.loads((root / INPUT).read_text())
     cpus = {int(cpu) for row in inputs["rows"] for cpu in row["cpu"].split(",")}
     out.mkdir(parents=True, exist_ok=True)
     assert not (out / args.leg).exists()
@@ -82,7 +83,7 @@ def main():
             shutil.copy2(src, dst)
         return sha(dst)
 
-    retain(root / INPUT, out / "inputs.json")
+    retain(root / INPUT, out / "inputs.toml")
     scripts = {name: retain(Path(__file__).parent / name, out / name) for name in SCRIPT_NAMES}
     for name in ("perf-fixed-compare.py", "perf-peak-rss.py"):
         scripts["runner/" + name] = retain(root / "scripts" / name, out / "runner" / name)
@@ -97,7 +98,7 @@ def main():
     assert Path(build_env["TMPDIR"]).resolve().is_relative_to(target)
     metadata = {
         "frozen_utc": utc(), "leg": args.leg, "source": source, "erly": erly,
-        "source_files": hashes, "inputs_sha256": sha(out / "inputs.json"),
+        "source_files": hashes, "inputs_sha256": sha(out / "inputs.toml"),
         "binary_sha256": sha(out / args.leg), "binary_bytes": (out / args.leg).stat().st_size,
         "library_features": lib["features"], "library_profile": lib["profile"],
         "bench_profile": bench["profile"], "library_artifact": lib, "bench_artifact": bench,

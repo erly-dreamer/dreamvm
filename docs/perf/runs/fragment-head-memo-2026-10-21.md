@@ -2,8 +2,7 @@
 
 Select one invocation-local memo with a linear prefix through 64 entries and
 one fallibly reserved PlanMap thereafter. The large independent-head commands
-use 2.0% to 6.3% less child CPU than the conservative unbounded Vec control.
-This accepts an asymptotic CPU tradeoff with larger scratch and real small-case
+use 2.0% to 6.3% less child CPU than the conservative unbounded Vec control. This accepts an asymptotic CPU tradeoff with larger scratch and real small-case
 costs. The earlier all-Map candidate is rejected. These are owning Term release
 libtests, not CLI products or whole-runtime recovery evidence.
 
@@ -21,16 +20,14 @@ separately. No threshold sweep or second production authority is selected.
 The all-Map candidate pays index costs on every invocation. Its confirmed
 32-head flat command costs +4.492% CPU; the 1,024-binding command costs +4.550%
 CPU and +11.486% whole-command peak RSS. The latter paired CPU median interval
-is +4.205% to +4.989%. Retain that rejection; bounded results do not replace it.
-The bounded form limits prefix search while avoiding promotion on small memo
+is +4.205% to +4.989%. Retain that rejection; bounded results do not replace it. The bounded form limits prefix search while avoiding promotion on small memo
 cardinalities. Its readability and large-input work bound justify the measured
 costs below, without a claim about real-program input frequencies.
 
 ## Frozen products and method
 
 Ordinary products use default System allocation, Rust 1.95.0, release opt-level
-3, no debug assertions or overflow checks, no RUSTFLAGS and two build jobs.
-The baseline has no direct Term feature; the candidate adds only the private
+3, no debug assertions or overflow checks, no RUSTFLAGS and two build jobs. The baseline has no direct Term feature; the candidate adds only the private
 `fragment-head-memo-index` test selection. Neither enables test observation or
 allocation counting. Both compare conservative prequalified Store/binding keys;
 the Vec control already omits former repeated binding projection, so these
@@ -51,37 +48,24 @@ cargo test --release -p dreamvm-term --lib --no-run --message-format=json \
 | Earlier all-Map resources | `4678789ac830c636b91b823f4009dbad9c961cb8`, `perf/head-memo-resources-2026-10-21` |
 | Bounded resources | `b4cd45ca45627537210e5c5c2cf6bdbd88506c6e`, `perf/head-memo-bounded-resources-2026-10-21` |
 
-All products retain erly `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e`.
-Exact trees, lock hashes, Cargo feature closures, build commands and frozen
-executable identities are in the manifests and raw packet. Ordinary hashes:
+All products retain erly `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e`. Ordinary hashes:
 
 | Form | Baseline SHA-256 | Candidate SHA-256 |
 | --- | --- | --- |
 | All-Map | `40066ca5d070543bffe73581e2ef040cf7a55c4c94ddb644d40ff9dce55b594f` | `b01da001413db0cc436ca60a3fc59661d436af32bc1fd553179ba37393261c47` |
 | Bounded | `a70ebb8ca2131af863bd746d48d35088148d27a553264838fa5313dccb8b4a54` | `1c80f9bddb7085dccfb8c9410d0c8ec5d3a1920ab5207174fcea6b589f70047c` |
 
-The [raw packet](fragment-head-memo-2026-10-21.json.zst) keeps every original
-comparison phase, command, wrapper, smoke and parameter check, host series,
-quiet-window record, frozen manifest, actual Cargo JSON and qualification log,
-with per-file SHA-256 hashes. It separately retains both resource campaigns and
-their stdout/stderr/exits. Source snapshots are also retained in the named Git
-tags. Binaries are identified by hash and omitted from the compressed packet.
-Measurements precede the rebase and deletion of experimental source.
-
-The AMD RYZEN AI MAX+ 395 host uses CPU 8, SMT sibling 24 and powersave.
-The bounded window starts at 2026-10-21 02:41 UTC with compiler process group
+The AMD RYZEN AI MAX+ 395 host uses CPU 8, SMT sibling 24 and powersave. The bounded window starts at 2026-10-21 02:41 UTC with compiler process group
 4154444 stopped at a compiler-only boundary; its Cargo, nextest and rustc
 processes are present in stopped state. Agent source work continues. The
-retained host series observes the window throughout; it is not evidence that
+host series observed the window throughout; it is not evidence that
 there is no other host activity. No additional timing is taken for selection.
 
 `scripts/perf-fixed-compare.py` runs seven A/A and seven interleaved A/B pairs
 for every bounded case. Twelve cases receive a separate 21 A/A and 21 A/B
-confirmation at exactly the frozen work. The initial phases remain in the
-packet. The table uses confirmation where present, otherwise the initial run;
+confirmation at exactly the frozen work. The table uses confirmation where present, otherwise the initial run;
 no samples or negative cases are excluded. CPU is wait4 child user plus system
-time, including fixture construction, installation, checks and retirement.
-User-mode instructions/cycles include the Python wrapper. Peak RSS is the
+time, including fixture construction, installation, checks and retirement. User-mode instructions/cycles include the Python wrapper. Peak RSS is the
 whole-command child peak. Wrappers require the exact arguments, a passing test
 and digest `77 * repetitions * (heads + bindings)`; matching digests establish
 completion, not a separate OTP equivalence proof.
@@ -89,8 +73,7 @@ completion, not a separate OTP equivalence proof.
 ## Bounded fixed-work results
 
 All entries are percent changes between product medians, without subtracting
-A/A variation. Repetitions and all five workload parameters are frozen in the
-packet. Shared cases reuse one head; independent nested cases include their
+A/A variation. Shared cases reuse one head; independent nested cases include their
 outer and child heads. Bindings qualify repeated immutable kernels under
 separate persistent-source bindings.
 
@@ -118,15 +101,12 @@ separate persistent-source bindings.
 | h1024-shared-nested | 7 | -0.063% | +0.002% | +0.101% | -0.026% | -0.107% |
 | h1024-bindings | 21 | -2.013% | -0.927% | -1.452% | -7.760% | -0.228% |
 
-The 1,024 independent flat and nested cases improve CPU and instructions.
-Their paired CPU median 95% bootstrap intervals are -3.825% to -2.740% and
--6.561% to -6.076%. The confirmed binding interval is -2.196% to -1.634%.
-Bootstrap uses seed 20261021 and 5,000 resamples; these are paired-median
+The 1,024 independent flat and nested cases improve CPU and instructions. Their paired CPU median 95% bootstrap intervals are -3.825% to -2.740% and
+-6.561% to -6.076%. The confirmed binding interval is -2.196% to -1.634%. Bootstrap uses seed 20261021 and 5,000 resamples; these are paired-median
 intervals, distinct from the ratio-of-medians CPU column above.
 
 Costs remain: confirmed one-head nested and shared-nested CPU is +0.810% and
-+0.550%, with paired intervals +0.186% to +0.859% and +0.134% to +0.865%.
-At 65 flat heads, promotion costs +0.346% CPU and +1.412% instructions, with
++0.550%, with paired intervals +0.186% to +0.859% and +0.134% to +0.865%. At 65 flat heads, promotion costs +0.346% CPU and +1.412% instructions, with
 paired CPU interval +0.115% to +0.794%. The initial 32-head shared-nested row
 costs +0.112% CPU, with paired interval +0.012% to +0.377%. These observations
 are retained as regressions, not dismissed through an average or input-mix
@@ -164,7 +144,7 @@ Resource products are separate release libtests. The baseline adds
 allocator's `count-allocations`; these diagnostics cannot supply ordinary CPU
 or instruction evidence. The bounded resource freeze asserts exact HEAD and
 a clean source tree before and after builds. Its actual Cargo artifact feature
-closures and executable hashes are retained, not inferred from command flags.
+closures were checked directly rather than inferred from command flags.
 
 ```sh
 cargo test --release -p dreamvm-term --lib --no-run --message-format=json \
@@ -181,8 +161,7 @@ Bounded diagnostic executable SHA-256:
 
 The temporary observer isolates memo backing in Other while graph production
 stays in Processes. Counts cover memo allocation/reallocation calls, not all
-graph work. Live-byte observations are requested backing bytes after insert.
-Every fresh diagnostic process completes one memo with its expected digest
+graph work. Live-byte observations are requested backing bytes after insert. Every fresh diagnostic process completes one memo with its expected digest
 and zero live memo bytes after drop. The two passes separately observe call
 counts and accounted requested bytes. Independent nested cardinality is twice
 the head count; binding cardinality is heads plus one, so 64 heads need not be
@@ -212,8 +191,7 @@ memo bytes. Earlier all-Map diagnostics remain historical evidence only.
 
 ## Selection and limits
 
-Production and ordinary owning tests now use the same bounded implementation.
-The experiment feature, unbounded Vec control and temporary resource observer
+Production and ordinary owning tests now use the same bounded implementation. The experiment feature, unbounded Vec control and temporary resource observer
 are deleted; Git tags preserve their source. The existing fixed-work consumer
 and 64/65 promotion, fallible refusal/retry, strong-custody, identity and
 complexity laws remain. Documentation effect is maintainer-only: no public API

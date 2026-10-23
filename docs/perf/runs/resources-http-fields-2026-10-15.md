@@ -1,8 +1,7 @@
 # HTTP field scratch storage — 2026-10-15
 
 Select binary-only `SmallVec` with inline capacity three and the original
-borrowed-slice payload helper. Keep charlist completion's original vector.
-Normal binary GET and known-header controls improve; one uncommon request has a
+borrowed-slice payload helper. Keep charlist completion's original vector. Normal binary GET and known-header controls improve; one uncommon request has a
 small explicit cost. Fixed Option arrays and charlist replacement were measured
 and rejected. No application throughput was measured.
 
@@ -16,8 +15,7 @@ System allocator, not the CLI allocation provider. Each runs seven alternating
 pinned A/A pairs followed by seven alternating pinned A/B pairs. One owner uses
 CPU 2; four independent owners use CPUs 2–5 on the same cpu_core PMU. No Rust
 build overlaps decision-bearing timing. CPU is wait4 child user plus system
-time; instructions/cycles exclude kernel work and include the common launcher.
-Raw perf task-clock is also retained. The packet has 98 rows and 80 separate
+time; instructions/cycles exclude kernel work and include the common launcher. Perf task-clock was also recorded. The campaign covers 98 rows and 80 separate
 interpreted heaptrack traces.
 
 The baseline reserves a `Vec<BuiltTerm>`: three handles for binary HTTP, the
@@ -30,8 +28,7 @@ head-to-head results between different campaigns from their relative deltas.
 
 The controlling workload stays in the owning crate. It constructs and publishes
 actual partial charlist plans under a legitimate runtime owner, lease and heap,
-admits every root and writes relocated values back before each next slice.
-Timed work prepares and drops final plans against those live roots, without
+admits every root and writes relocated values back before each next slice. Timed work prepares and drops final plans against those live roots, without
 further heap mutation. Binary controls call the actual rootless helper and
 retain no unrelated charlist builder. Before timing, real publication verifies
 every exact string byte and fingerprints tuple/atom/scalar structure. Resource
@@ -39,11 +36,8 @@ identity is normalized in the fingerprint; final strong counts and open-resource
 checks separately verify custody. This measures plan preparation, not full
 message delivery, socket or application throughput.
 
-Sources, trees, binary hashes, build metadata, commands, inputs, environments,
-digests and counters are in the [index](resources-http-fields-2026-10-15.json)
-and its compressed raw sidecar. All measured source remains in branch ancestry;
-no prototype selector or rejected representation remains in production.
-Build with `cargo test -p dreamvm-resources --release --lib --no-run
+All measured source remains in branch ancestry;
+no prototype selector or rejected representation remains in production. Build with `cargo test -p dreamvm-resources --release --lib --no-run
 --message-format=json`. The fixed-work unit reads `DREAM_HTTP_MODE`,
 `DREAM_HTTP_CASE`, `DREAM_HTTP_ITERS` and `DREAM_HTTP_CPUS`; exact replay commands
 are retained per row.
@@ -56,14 +50,11 @@ private helper's missing/surplus checks. Three handles cover an unknown method
 plus two URI strings, or unknown header plus original name/value. The standard
 safe API can reserve beyond inline capacity if the model changes. SmallVec was
 already used elsewhere in DREAM; its locked package and union feature are the
-same on both sides. It is a normal dependency in the selected production build.
-There is no custom unsafe or added public API.
+same on both sides. It is a normal dependency in the selected production build. There is no custom unsafe or added public API.
 
 The frozen narrowed peer has 26 rows: nine binary fixtures and four unchanged
 charlist controls, each at one/four owners. Ordinary binary GET CPU improves
-1.846%/1.582%; known-header 2.847%/4.619%; end-of-headers 7.012%/6.828%.
-Long binary improves 1.387%/0.835%, despite some higher instruction counts.
-Unknown method with scheme URI costs 0.916% for one owner and improves 1.816%
+1.846%/1.582%; known-header 2.847%/4.619%; end-of-headers 7.012%/6.828%. Long binary improves 1.387%/0.835%, despite some higher instruction counts. Unknown method with scheme URI costs 0.916% for one owner and improves 1.816%
 with four. The response/four-owner near-zero median establishes no equivalence.
 
 Six longer rows run two million operations each from the final ordinary
@@ -99,8 +90,7 @@ decision; no further container or unsafe tuning is retained.
 
 ## Counter results
 
-All values are median percentage deltas from the matching campaign baseline.
-`zero` is end-of-headers; `get` a known method with absolute path; `header` a
+All values are median percentage deltas from the matching campaign baseline. `zero` is end-of-headers; `get` a known method with absolute path; `header` a
 known header; `response` a phrase; `two` a known request with absolute URI;
 `three` an unknown short header; `long` an unknown header with 1,300 value bytes;
 `request` an unknown method with scheme URI; `one` an error line.
@@ -212,16 +202,14 @@ Forty initial heaptrack traces compare 1,400 and 2,800 operations over ten
 mode/case combinations for baseline/consuming-array peers; eight more check
 borrowed-array short/long three-field cases. A few prior slope estimates differ
 by one 116-byte whole-command allocation (0.000714 calls/0.082857 bytes per
-operation); exact raw counts are retained without assuming a universal slope.
-The source removes one 24-byte binary scratch request, or an 8/16/24-byte
+operation); the measured counts do not establish a universal slope. The source removes one 24-byte binary scratch request, or an 8/16/24-byte
 populated charlist request; empty charlist originally needs none.
 
 Thirty-two final traces compare the expanded vector baseline and actual
 production binary-only SmallVec at zero/GET/known-header/long inputs in both
 modes, at 1,400 and 2,800 operations. All four binary slopes remove exactly one
 allocation and 24 requested bytes per operation; all four charlist slopes are
-identical. Actual source field counts remain within inline capacity.
-Scratch handles retire inside preparation and retain no payload ownership;
+identical. Actual source field counts remain within inline capacity. Scratch handles retire inside preparation and retain no payload ownership;
 returned plans, binary buffers, cons nodes and complete roots keep their prior
 owners. Inline storage is transient stack storage, not a persistent cache or a
 claimed RSS reduction. Instrumented timings are not release performance proof.
@@ -232,16 +220,13 @@ Completion previously rebuilt the entire field after earlier 256-cell slices;
 a 1,300-byte value became 2,580 bytes. Both timing sides include the correction:
 completion receives only `bytes[start..next_byte]`. The real-heap regression
 fails before and passes after. Exact bytes cover all parsed variants, URI
-shapes, empty strings and 256/257/300/512/1,300-byte boundaries in both modes.
-Pinned OTP `decode_packet(httph, ...)` confirms the original 1,300-byte list,
+shapes, empty strings and 256/257/300/512/1,300-byte boundaries in both modes. Pinned OTP `decode_packet(httph, ...)` confirms the original 1,300-byte list,
 matching `inet_drv.c::http_load_string`'s `LOAD_STRING` branch. Public rustdoc
 states exact byte preservation across slices.
 
-Owning formatting, 299 tests including doctests and all-target clippy pass.
-Both actual scheduler partial-delivery/shutdown HTTP controls pass on the final
+Owning formatting, 299 tests including doctests and all-target clippy pass. Both actual scheduler partial-delivery/shutdown HTTP controls pass on the final
 production source. Fresh-eyes review checked byte bounds, complete roots,
 reservation, field ordering and source cleanup. It also caught the unsupported
-broader Option rejection, leading to separately measured narrower cuts.
-Final fresh-eyes packet review verified all 98 timing rows, 80 allocation
+broader Option rejection, leading to separately measured narrower cuts. Final fresh-eyes packet review verified all 98 timing rows, 80 allocation
 traces, source trees and artifact hashes before finding closure. No whole-suite
 sweep was run.

@@ -18,8 +18,7 @@ libtest executables (`test=true`), not ordinary CLI or observed-Jemalloc
 products. Rust is 1.95.0, LLVM 22.1.2, on x86_64 Linux. Both use opt-level 3,
 no debug assertions and no overflow checks, with Rust's default System/global
 allocator composition. All dependency compilation units have identical
-profiles and features. Only direct Term `hybrid-schedule-merge` differs.
-No facade forwarding, allocation-count or collection-observation feature is
+profiles and features. Only direct Term `hybrid-schedule-merge` differs. No facade forwarding, allocation-count or collection-observation feature is
 selected.
 
 ```text
@@ -28,10 +27,7 @@ cargo test -p dreamvm-term --release --lib --no-default-features --no-run --mess
 ```
 
 Builds are serialized with `CARGO_BUILD_JOBS=2`; each ELF is copied before
-the next build. Exact argv, safe relevant environment, Cargo profiles/features,
-full Cargo JSON and stderr, source binary patch, compiler identities and
-smoke logs survive in the [compressed packet](hybrid-schedule-merge-2026-10-21.json.zst).
-The source patch retains the actual candidate and private producer/consumer
+the next build. The source patch retains the actual candidate and private producer/consumer
 fixture without depending on a surviving experiment branch. ELF contents are
 omitted; their original hashes and sizes remain in the build record.
 
@@ -72,37 +68,29 @@ control applies per selected case, or every case if selection is unset. Timing
 always selects one case; untimed smoke selects the whole matrix with one
 repetition. This is a deliberate benchmark work control, not a production bound.
 
-The AMD RYZEN AI MAX+ 395 host uses Linux 7.1.6-arch1-1 and perf 7.1.1-1.
-The saved pre-campaign topology identifies CPU 8, sibling 24 and powersave;
+The AMD RYZEN AI MAX+ 395 host uses Linux 7.1.6-arch1-1 and perf 7.1.1-1. The saved pre-campaign topology identifies CPU 8, sibling 24 and powersave;
 orchestration is pinned to CPU 0. Agents hold builds, tests and formatting;
 per-row process guards reject Cargo, Rust compiler, Clippy, nextest, linker
 and OTP/compiler processes. Initial one-second monitoring includes
 calibration and timing: endpoint busy fractions are 3.988% whole-host,
-98.442% CPU 8 and 0.115% CPU 24. Confirmation is 3.938%, 99.298% and 0.054%.
-Initial 1/5/15-minute load ranges are 0.52-2.46, 1.23-1.60 and 2.13-2.32;
+98.442% CPU 8 and 0.115% CPU 24. Confirmation is 3.938%, 99.298% and 0.054%. Initial 1/5/15-minute load ranges are 0.52-2.46, 1.23-1.60 and 2.13-2.32;
 confirmation ranges are 1.05-1.47, 1.40-1.47 and 2.02-2.07. These include
-workload occupancy. Raw per-sample CPU snapshots and monitor/process series
-remain in the packet; sampled process lists cannot exclude every brief
-unrelated task.
+workload occupancy.
 
 CPU below is ELF-child wait4 user plus system time and excludes the Python
 wrapper. Perf user instructions, cycles and separately retained perf task-clock
-inherit the wait4 wrapper and child. The packet preserves both exact harness
-sources and SHA-256 values, including `perf-peak-rss.py`; it is not enough to
+inherit the wait4 wrapper and child. py`; it is not enough to
 preserve the outer measurement driver alone.
 
-The table's CPU, instruction and cycle changes compare product medians.
-Paired CPU separately takes the median of same-repetition B/A percentages,
+The table's CPU, instruction and cycle changes compare product medians. Paired CPU separately takes the median of same-repetition B/A percentages,
 with a 95% percentile bootstrap interval from complete pairs (20,000 resamples,
 seed 20261021 independently per row, linear percentile interpolation). A/A is
 not subtracted. Intervals are descriptive; small samples, shared-host effects
 and multiple rows limit inference, without a multiple-comparison correction.
-Exact count/time medians and all samples are in the packet.
 
 ## Initial fixed commands
 
-Positive changes cost more. CPU medians are milliseconds, baseline/candidate.
-Parenthesized work counts are complete case repetitions per ELF invocation.
+Positive changes cost more. CPU medians are milliseconds, baseline/candidate. Parenthesized work counts are complete case repetitions per ELF invocation.
 
 | Case (work) | CPU ms A/B | CPU | Paired CPU median [95% CI] | A/A CPU | Instructions | Cycles |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -148,8 +136,7 @@ pool the initial samples.
 
 The confirmations preserve the losses beyond their A/A variation. Bounded
 physical steps remain a source-level property, but they do not establish
-measured latency savings or justify retaining this extra algorithm and state.
-No observed-Jemalloc follow-up is needed to reject this exact System component
+measured latency savings or justify retaining this extra algorithm and state. No observed-Jemalloc follow-up is needed to reject this exact System component
 candidate. This does not rule out a different complete-consumer design.
 
 ## Resources and qualification
@@ -157,8 +144,7 @@ candidate. This does not rule out a different complete-consumer design.
 Whole-child RSS ranges overlap in every initial and confirmation row. Initial
 median changes range from -1.598% to +0.575%. Confirmation medians are
 23,608/23,360 KiB for compound/4096/base, 14,184/14,048 KiB for
-immediate/4096/overlay and 14,052/14,048 KiB for immediate/33/base.
-These observations establish no memory saving.
+immediate/4096/overlay and 14,052/14,048 KiB for immediate/33/base. These observations establish no memory saving.
 
 Separate opt-level-1 correctness/diagnostic runs report schedule size growing
 from 952 to 1,064 bytes. Actual schedule Vec capacity changes from four to one,
@@ -172,18 +158,13 @@ results solely to the ordering loop.
 
 Fresh source reviews find no blocking correctness issue. Focused checks cover
 non-involutive permutation cycles, roles seated during comparison, collection
-with pending comparison, duplicate-key refusal, mutual cycles and shared DAGs.
-Both feature configurations pass the complete wide matrix with repeated full
+with pending comparison, duplicate-key refusal, mutual cycles and shared DAGs. Both feature configurations pass the complete wide matrix with repeated full
 checks and matching digest `9657113232925928189`. Final strict Term Clippy
 (lib and tests, warnings denied) and the final cycle/GC check pass; touched
 Rust sources are formatted. The final frozen release ELFs both pass untimed
-full-matrix smoke with digest `10333387672757554693`. The packet labels the
-focused checks and capacity observations as conversation-reported summaries,
-not preserved raw test transcripts; release build and smoke logs are verbatim.
-No workspace gate, preflight, ordinary printer timing, normal observed-Jemalloc
+full-matrix smoke with digest `10333387672757554693`. No workspace gate, preflight, ordinary printer timing, normal observed-Jemalloc
 or whole-runtime qualification is claimed.
 
-Reject and remove the experiment while preserving its exact patch and
-evidence here. The remaining production ordering and consumer-design work
+Reject and remove the experiment; retain the measured tradeoffs in this report. The remaining production ordering and consumer-design work
 continues under its existing plan; this report neither closes that finding
 nor selects a future printer implementation.

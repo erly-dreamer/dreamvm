@@ -14,7 +14,7 @@ unrelated-exit controls use real sibling schedulers and their production
 registry observer. No row executes loaded BEAM code or measures application
 throughput.
 
-`inputs.json` specifies the complete fourteen-row workload. Build the ordinary
+The workload covers fourteen fixed-work rows. Build the ordinary
 consumer benchmark with `cargo bench -p dreamvm-sched --bench socket_exit
 --no-run --features socket-exit-consumer-bench`. The consumer feature enables
 only the existing owning inet benchmark interface. At the historical frozen
@@ -112,7 +112,7 @@ Arcs drop. Neither row invents opaque requests or substitutes mock callbacks.
 
 Measure whole executable invocations, including fixture construction,
 publication, thread startup, host I/O, teardown, validation, and output. Fixed
-totals are specified prospectively in `inputs.json`. There is no measured
+totals must be fixed before timing. There is no measured
 performance result in this contract. Before decision-bearing timing, freeze
 and bind exact source, toolchain, erly source, normal-library profile,
 features, executable, scripts, and input hashes, then validate every row for

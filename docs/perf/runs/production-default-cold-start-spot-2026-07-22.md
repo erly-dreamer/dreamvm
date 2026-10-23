@@ -20,7 +20,7 @@ rustc 1.94.0, and Cargo 1.94.0. The host was Linux 7.1.3 on an Intel Core Ultra
 governor. No governor or cache state was changed.
 
 After building and checking a detached-image diagnostic, the campaign settled
-for 45 seconds. Two retained process/load snapshots showed no relevant Cargo,
+for 45 seconds. Two process/load observations showed no relevant Cargo,
 rustc, BEAM, benchmark, or perf processes and ended at 99% idle with 0% I/O
 wait. A watcher repeated that process scan every 250 ms during measurement: all
 134 scans were clear. The canonical invocation was:
@@ -49,8 +49,7 @@ absolute deviation (MAD).
 | Production CLI `erl -noshell -eval halt(0).` | 415.434 ms median | 1.476 ms MAD |
 | Resource-observer process wall | 418.476 ms median | 10 repetitions |
 
-The ten primary process observations ranged from 411.557 to 427.754 ms.
-Repeated `perf stat` observations recorded 1.116 billion instructions, 0.501
+The ten primary process observations ranged from 411.557 to 427.754 ms. Repeated `perf stat` observations recorded 1.116 billion instructions, 0.501
 billion cycles, and 126.04 ms task clock. Their reported relative standard
 deviations were 0.01%, 0.17%, and 0.26%, respectively, with every event running
 100% of the time. The resource lane recorded 125,652 KiB peak RSS, 14,224
@@ -65,8 +64,7 @@ configuration confirmation rather than a new cross-policy performance claim.
 The diagnostic resolved, prepared, and published 74 unique modules. All came
 from the embedded archive; 70 reads were Stored and four were Deflated. It
 reported 31,157 us parsing, 22,522 us lowering, 59,587 us preparing, 5,242 us
-resolving, 1,296 us reading the archive, and 13 us publishing generations.
-Resolution contains archive-read time, so those observations are not additive.
+resolving, 1,296 us reading the archive, and 13 us publishing generations. Resolution contains archive-read time, so those observations are not additive.
 
 Admission was exactly the production-detached shape: zero image entries
 accepted, zero raw fallbacks, and 74 entries not considered. The resolved,
@@ -78,24 +76,12 @@ same 74-module population crossed each stage.
 The selector was absent and every embedded archive override was scrubbed. The
 archive classified as `boot-beams-stored`: 202 Stored entries and 1,326
 Deflated entries, 43,946,674 bytes total, SHA-256
-`57effe9cf90b77d98d2f84b0ec88d4f917120d93a35df9387ae8b649ec9ca673`.
-The carried 202-module BootImage remained detached.
+`57effe9cf90b77d98d2f84b0ec88d4f917120d93a35df9387ae8b649ec9ca673`. The carried 202-module BootImage remained detached.
 
 The ordinary production release was 135,156,384 bytes with SHA-256
-`db4197b0fb5376bff50fbe4fc0740006e46e2a6f827c8797cd13d7a79fbe15aa`.
-Before Criterion built its OTP-only benchmark subject, the harness copied that
+`db4197b0fb5376bff50fbe4fc0740006e46e2a6f827c8797cd13d7a79fbe15aa`. Before Criterion built its OTP-only benchmark subject, the harness copied that
 exact executable to on-disk scratch. Every production wall, counter, resource,
 diagnostic, and post-measurement identity check used the immutable copy. Cargo
 later replaced the mutable release-path executable with its feature-specific
-benchmark build, but the measured copy retained the original size and digest.
-This is the expected overwrite that the snapshot boundary prevents from
+benchmark build, but the measured copy retained the original size and digest. This is the expected overwrite that the snapshot boundary prevents from
 changing the process subject.
-
-## Raw evidence
-
-The [canonical schema-v1 report](production-default-cold-start-spot-2026-07-22.json)
-retains all ten ordered process observations, the Criterion interval, counter
-repeat variability, resources, exact archive and executable identities,
-admission and stage diagnostics, scrubbed environment, toolchain, host, CPU,
-and affinity provenance. Its SHA-256 is
-`bee31a7c41644fe20db919954f2fa731a0dc8db3eaff29f616731f857d80921c`.

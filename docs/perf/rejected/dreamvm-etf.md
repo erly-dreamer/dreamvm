@@ -40,7 +40,7 @@ and evidence remain in Git history.
   and code size along with quiet-host timing. This rejects these specific
   candidates rather than treating the finding as resolved.
 
-Raw commands, samples, iteration counts, A/A ranges, source tags and digests:
+Method, iteration counts, A/A ranges, and conclusions:
 [cons comparison](../runs/etf-owned-cons-audit-2026-10-14.md).
 
 ## Preserve default ETF segments through version framing
@@ -78,8 +78,8 @@ Raw commands, samples, iteration counts, A/A ranges, source tags and digests:
   logical reduction/slice charges and wins a matched quiet-host comparison
   against the current contiguous-buffer handoff.
 
-[Raw comparison](../runs/etf-default-segments-audit-2026-10-14.md) retains all
-samples, A/A ranges, inputs and command details. F2 is resolved by the
+[Dated comparison](../runs/etf-default-segments-audit-2026-10-14.md) summarizes
+A/A ranges, inputs, and command details. F2 is resolved by the
 [accepted contiguous-buffer handoff](../runs/etf-buffer-handoff-2026-10-14.md),
 whose comparison ran without concurrent Rust compilation.
 
@@ -154,9 +154,7 @@ list1 +4.671%, list256 -13.366%, and mixed tuple/list +2.168%. The direct-root
 variant reports +5.455%/+5.523%, list1 +4.630%, list256 -13.127%, and mixed
 +1.871%. Root publication was the only delta between those two experimental
 sources; every row is compared with the same current Vec peer, not with a
-separate modified baseline. Full raw samples, medians/ranges, iterations,
-executable hashes, compiler identity and per-leg host CPU snapshots are in the
-[raw packet](dreamvm-etf-cons-counted-2026-10-14.json).
+separate modified baseline.
 
 The shared pending-cons stack was subsequently accepted against current code;
 see [its qualification](../runs/etf-cons-shared-2026-10-14.md). The rejected
@@ -171,7 +169,7 @@ inline-seat kernels remain absent from production.
   32 KiB and nested-container commands cost +0.436% and +1.579% child CPU;
   paired bootstrap intervals remain above zero. Whole-command RSS ranges
   overlap, and no real-runtime staging-hit fraction is measured.
-- **Evidence:** [Dated report and compressed source/raw packet](../runs/retained-etf-decode-input-2026-10-21.md).
+- **Evidence:** [Dated report](../runs/retained-etf-decode-input-2026-10-21.md).
   Actual baseline and candidate sources predate the later upstream integration
   and independent encoder completion fix. No broader decode finding is closed.
 - **Disposition:** Delete the temporary feature and implementation, retain

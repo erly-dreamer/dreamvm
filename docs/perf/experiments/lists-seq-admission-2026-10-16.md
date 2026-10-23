@@ -15,7 +15,7 @@ identities are read back before any worker is published. Use normal libraries wi
 artifacts must establish matching library profiles and this sole decision delta
 before measurement. The bench driver is a harness-free Cargo bench target.
 
-The adjacent input JSON fixes twelve rows before data: empty and singleton
+The fixed workload includes empty and singleton
 small calls, length-32 calls, a length-4096 construction control, both sequence
 directions, bignum endpoints, a bignum increment, and two four-home controls.
 `DREAM_LISTS_SEQ_CASE`, `DREAM_LISTS_SEQ_TOTAL` and `DREAM_LISTS_SEQ_CPUS` select

@@ -9,7 +9,7 @@ library builds may participate. The original truncated-tag decrypt and all
 encryption paths remain controls; this comparison does not resolve duplicate
 work for truncated tags.
 
-`crypto_aead_inputs.json` fixes twelve rows and1024 actual AEAD calls per row.
+Each fixed row performs 1024 actual AEAD calls.
 Reduced semantic replays make four calls with the SAME payloads. Empty,
 16-byte and16384-byte rows have equal call counts, not equal byte counts.
 One-time encryption, full-tag success/failure, truncated1/15-byte tags,

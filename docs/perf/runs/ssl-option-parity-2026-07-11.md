@@ -13,11 +13,7 @@ differential escript on the same box.
 
 ### OTP behaviour (cited)
 
-OTP's `ssl` keeps the listen socket's *emulated options*
-(`[mode, packet, active, header, packet_size]`,
-`lib/ssl/src/tls_socket.erl:280`) in an option tracker created at listen
-(`tls_socket:inherit_tracker/3`, `tls_socket.erl:299`, called from
-`tls_socket:listen/3`, `tls_socket.erl:92`). Each `tls_socket:accept/3` reads
+Each `tls_socket:accept/3` reads
 the tracker's emulated options back (`get_emulated_opts(Tracker)`,
 `tls_socket.erl:123`) and starts the accepted connection with them
 (`start_tls_server_connection(SslOpts, Port, Socket, EmOpts, ...)`). The emulated
@@ -183,8 +179,7 @@ send buffer), but bounded and scheduler-safe" (done below).
 - `ssl_accept_active_inherit_diff` (3 tests) + `ssl_bufopts_parity_diff` (2
   tests): GREEN vs OTP 29.0.1 (RED before each fix, captured in the failing-test
   commits).
-- `dreamvm-bif-ssl` 288 + `dreamvm-bif-inet` 288 (all targets): pass, incl.
-  `resource::drain_close_tests::drain_before_close_prevents_rst_truncation`
+- `dreamvm-bif-ssl` 288 + `dreamvm-bif-inet` 288 (all targets): pass, incl. `resource::drain_close_tests::drain_before_close_prevents_rst_truncation`
   (#56) and the ssl `setopts`/`getopts` unit tests.
 - `dreamvm::tls_acceptor_failed_handshake_liveness`,
   `dreamvm::phase6_endpoint_bind_https`, `dreamvm::httpd_https_diff` (full HTTPS
@@ -207,14 +202,12 @@ read, `None` for a passive socket); `socket_recv_binary` is gen_tcp and untouche
 
 - **getopts multi-key ordering** (b, residual above): flip DREAM's `bif_getopts_2`
   to OTP's reverse-request order in a focused change + sweep.
-- **ssl:send buffer sizing** (c, residual): DREAM blocks at ~68 KB vs OTP ~280 KB.
-  A larger effective send buffer (socket sndbuf or a tokio-rustls buffer bump)
+- **ssl:send buffer sizing** (c, residual): DREAM blocks at ~68 KB vs OTP ~280 KB. A larger effective send buffer (socket sndbuf or a tokio-rustls buffer bump)
   would narrow the gap; benign (backpressure + delivery are correct), so left as
   a tuning follow-up rather than risking the `tls_record` row.
 - **Active-mode `subsys_tls`** (#63): item (a) arms the accepted socket active,
   which RESOLVES the active-mode hang the fixture header and
-  `tls-bulk-record-drop-fix` warned about (the active receiver never armed).
-  Verified byte-exact vs OTP 29.0.1: `subsys_tls:run(active, ...)` at 65536 x 8
+  `tls-bulk-record-drop-fix` warned about (the active receiver never armed). Verified byte-exact vs OTP 29.0.1: `subsys_tls:run(active, ...)` at 65536 x 8
   (`{active,524288,...}`) and 262144 x 20 (`{active,5242880,...}`) match, where it
   previously hung. Recommend closing #63; I left it open for the orchestrator to
   adjudicate against any residual sustained-load receive-stall (a separate,

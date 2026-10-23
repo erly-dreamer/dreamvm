@@ -5,20 +5,12 @@ qualified semantic controls do not justify more native/interpreter transitions
 in the complete retained client. The one-round product screen supplies no
 performance reason to keep it, and scoped default activation remains rejected.
 
-The [commands, outputs, counters and identities](native-atom-guard-rejection-2026-10-15.json)
-retain ordinary release executables for the same-source default and scoped
-controls, plus the scoped candidate. The controls are frozen at
-`experiment/native-counter-loop-control-20261015`; rejected source and its
-fixtures remain at `experiment/native-atom-guard-rejected-20261015`. Source
-before this experiment is restored. No artifact golden changes survive.
-
 ## Complete client screen
 
 Every product runs the unchanged `ping_pong_bench:run(300000)` CLI command and
 returns `300000`. All requested counters are fully scheduled. Workers
 acknowledge CPU holds, the integrator verifies no compiler or test workload
-remains, and commands run serially on CPU 2. The governor remains `powersave`.
-Workers resume after the screen.
+remains, and commands run serially on CPU 2. The governor remains `powersave`. Workers resume after the screen.
 
 | Product | perf task-clock:u, seconds | User instructions, billions | User cycles, billions |
 | --- | ---: | ---: | ---: |
@@ -41,8 +33,7 @@ error still handled before its instruction by the interpreter. It adds no
 private atom ranks, helper ABI, selector or observer API.
 
 The owning companion observes actual atom projection, moving collection,
-bounded yielding, sibling progress and exact caught mismatch class/value/MFA.
-The unchanged 5,000-call full-client control returns the same result under the
+bounded yielding, sibling progress and exact caught mismatch class/value/MFA. The unchanged 5,000-call full-client control returns the same result under the
 public selected factory and independent interpreter. That full-facade test does
 not count its native entries. Pinned OTP, fixture bytes, strict owning lint and
 unchanged artifact goldens pass after separating full-facade test linkage from the

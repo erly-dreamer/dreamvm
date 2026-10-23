@@ -3,8 +3,7 @@
 ## Question
 
 After native recursion seam state sharing, the hot rows were still dominated
-by generated fused bodies with scheduler `run_one` as the shared second row.
-The generated bodies still carried a lot of duplicated cold-exit work:
+by generated fused bodies with scheduler `run_one` as the shared second row. The generated bodies still carried a lot of duplicated cold-exit work:
 materializing typed X/Y state, spilling the current activation, and returning
 from arity-1 and arity-2 raw tail-cycle budget exits.
 
@@ -13,8 +12,7 @@ without disturbing the hot typed state path?
 
 ## Change
 
-- Add `shim_typed_current_spill` for typed fused non-tail recursion exits.
-  Generated code stores the live `fcalls` and continuation length, then the
+- Add `shim_typed_current_spill` for typed fused non-tail recursion exits. Generated code stores the live `fcalls` and continuation length, then the
   shim materializes raw X0/Y0 and spills the current frame.
 - Add `shim_raw_tail_unwind` for arity-1 and arity-2 raw tail-cycle budget
   exits. It materializes raw X args, spills the empty-Y tail frame, and returns
@@ -178,8 +176,7 @@ The integrated status harness stayed correctness-clean:
 | `callext` | 39.21 | 29.03 | 1.35x |
 | `callext_bif` | 39.75 | 33.43 | 1.19x |
 
-On this busy host, the direct hardware counters remain the better A/B signal.
-The status table is still useful as a correctness and whole-suite trend check.
+On this busy host, the direct hardware counters remain the better A/B signal. The status table is still useful as a correctness and whole-suite trend check.
 
 ## Profile Check
 

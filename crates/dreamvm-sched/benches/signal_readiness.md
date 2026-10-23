@@ -27,8 +27,7 @@ seconds for every invocation. Per-home `preparation_elapsed_ns` reports spawning
 prefix preparation only, as setup diagnostics; it does not replace whole-command
 CPU, PMU or RSS accounting.
 
-[Fixed inputs](signal_readiness.inputs.json) contain fourteen controls with these
-exact case shapes:
+The fixed controls use these case shapes:
 
 | Work | Prefix | Aggregate total | Homes |
 | --- | --- | --- | --- |

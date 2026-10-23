@@ -2,8 +2,7 @@
 
 This is the preserved historical benchmark summary formerly carried in
 performance status. Its measurements describe their recorded products and
-toolchains, including later pre-cut followups, not the current C1/C3 runtime.
-Use dated source records to select the exact recovery comparator.
+toolchains, including later pre-cut followups, not the current C1/C3 runtime. Use dated source records to select the exact recovery comparator.
 
 ## Historical baseline
 
@@ -13,24 +12,16 @@ cutover and its disabled legacy generated execution. Its tables characterize
 the historical product, not the current runtime composition.
 
 The latest complete baseline is
-[v0.8-full-baseline-2026-08-02.md](v0.8-full-baseline-2026-08-02.md).
-It refreshes CPU, subsystem, daemon, wall-clock, hot-BIF, application,
+[v0.8-full-baseline-2026-08-02.md](v0.8-full-baseline-2026-08-02.md). It refreshes CPU, subsystem, daemon, wall-clock, hot-BIF, application,
 scheduler-saturation, distribution, memory, startup, native-boundary, and
 application-compiler measurements. Every maintained measurement completed;
-the dated record includes the setup failures repaired before rerunning them.
-The preceding CPU-focused baseline is
-[v0.8-pre-aot-baseline-2026-08-01.md](v0.8-pre-aot-baseline-2026-08-01.md).
-The binary-match ownership follow-up and refreshed subsystem rows are in
-[bitmatch-ownership-repair-2026-08-02.md](bitmatch-ownership-repair-2026-08-02.md).
-The rejected shared-command follow-up is in
-[bitmatch-shared-command-rejection-2026-08-02.md](bitmatch-shared-command-rejection-2026-08-02.md).
-The retained startup and multi-VM AOT matrix is in
-[aot-multivm-startup-2026-08-02.md](aot-multivm-startup-2026-08-02.md).
-The bounded native-cost observation is in
-[native-cost-encode-hex-2026-08-02.md](native-cost-encode-hex-2026-08-02.md).
-The second bounded observation is in
-[native-cost-term-to-binary-2026-08-02.md](native-cost-term-to-binary-2026-08-02.md).
-The retained shared AOT/JIT counter lowering and refreshed counter baseline are
+the dated record includes the setup failures repaired before rerunning them. The preceding CPU-focused baseline is
+[v0.8-pre-aot-baseline-2026-08-01.md](v0.8-pre-aot-baseline-2026-08-01.md). The binary-match ownership follow-up and refreshed subsystem rows are in
+[bitmatch-ownership-repair-2026-08-02.md](bitmatch-ownership-repair-2026-08-02.md). The rejected shared-command follow-up is in
+[bitmatch-shared-command-rejection-2026-08-02.md](bitmatch-shared-command-rejection-2026-08-02.md). The retained startup and multi-VM AOT matrix is in
+[aot-multivm-startup-2026-08-02.md](aot-multivm-startup-2026-08-02.md). The bounded native-cost observation is in
+[native-cost-encode-hex-2026-08-02.md](native-cost-encode-hex-2026-08-02.md). The second bounded observation is in
+[native-cost-term-to-binary-2026-08-02.md](native-cost-term-to-binary-2026-08-02.md). The retained shared AOT/JIT counter lowering and refreshed counter baseline are
 in
 [counters-native-boundary-2026-08-02.md](counters-native-boundary-2026-08-02.md).
 
@@ -95,8 +86,7 @@ making a TLS throughput decision.
 
 The timer signal-queue fix retains its July 17 result. The checked unique
 match-context projection reduced the binary-parse row by 44.1% of DREAM
-instructions and improved its cycle ratio by 52.8% from the August 1 baseline.
-Its Criterion A/B is 5.26 times faster than the former generic copy-on-write
+instructions and improved its cycle ratio by 52.8% from the August 1 baseline. Its Criterion A/B is 5.26 times faster than the former generic copy-on-write
 projection. Small shifts in boot-sensitive rows are not regression evidence.
 
 **Two rows in this table have moved a long way since it was taken, in opposite
@@ -161,8 +151,7 @@ the shared command engine at 57.58% of AOT and 45.62% of JIT samples. The next
 exact shared-Rust specialization saved only 0.05% of interpreter instructions
 and 0.15% of JIT instructions, so it is rejected. Its 12.79% JIT cycle
 improvement was not kept under an earlier retain rule that also required an
-instruction gain; that rule no longer applies, so it is open for re-evaluation.
-Backend-specific fixed-field lowering and an SSA cursor remain closed for this
+instruction gain; that rule no longer applies, so it is open for re-evaluation. Backend-specific fixed-field lowering and an SSA cursor remain closed for this
 subject.
 
 The retained startup and multi-VM matrix separates native execution value from
@@ -172,8 +161,7 @@ within 0.09% of interpreter instructions. The OTP profile instead pays 4.53%
 more AOT instructions and 7.00% more cycles at ready. The same overhead appears
 in the dynamic-JIT and process-per-VM controls. Current AOT is a hot-code win,
 not a time-to-first-boot accelerator. Clone versus fresh bundle construction
-does not clear a reuse gate, so archive and catalog reuse remain unimplemented.
-Exactly 636 dynamic native completions and 9 cache insertions recur per VM
+does not clear a reuse gate, so archive and catalog reuse remain unimplemented. Exactly 636 dynamic native completions and 9 cache insertions recur per VM
 before OTP ready, which opens diagnostic boot-closure coverage and
 publication-contract research. Loader-integrated runtime AOT remains gated on
 that inventory.
@@ -205,8 +193,7 @@ self-tail window now calls the shared checked semantic seam directly. Relative
 to matched pre-candidate binaries, it removes 79.38% of JIT instructions and
 78.93% to 78.94% of AOT instructions. Median cycles improve by 71.38% to
 76.17%. The exact observer records one completing native Entry after eight
-interpreter warmup calls, with no deoptimization or interpreter trampoline.
-The linked AOT executable retains and executes the same Entry shape.
+interpreter warmup calls, with no deoptimization or interpreter trampoline. The linked AOT executable retains and executes the same Entry shape.
 
 The improvement moves the remaining owner. Post-candidate JIT profiles put the
 checked helper closure, `Term::clone`, and `drop_word` at 85.70% to 86.50% of
@@ -247,8 +234,7 @@ low end is call_ext BIF, where OTP is itself doing real O(n) work in
 the JIT.
 
 The cost is not uniform. It falls entirely on dispatch-bound execution: tight
-self and mutual recursion, tail-call chains, and cross-module call loops.
-Rows dominated by term construction and GC (sieve, 1.39x), by process and
+self and mutual recursion, tail-call chains, and cross-module call loops. Rows dominated by term construction and GC (sieve, 1.39x), by process and
 message machinery (ring and gen_server, 1.06x), or by module loading (both CLI
 one-liners, within 3%) do not move. Compile-heavy work gets 35% cheaper, because
 the JIT was already losing there. On a quiet host the wall-clock ratios are
@@ -295,8 +281,7 @@ this host is invariant to load. Cell medians taken at a one-minute load average
 of 294 and at 3 agree to within 0.019% across 24 CPU cells, while task-clock on
 an unchanged instruction count moved by a factor of 3.3 over the same range. The
 comparator run reproduces that on 46 subsystem and daemon cells across a loadavg
-range of 5.5 to 167, worst disagreement 0.299% once `timer churn` is excluded.
-An instruction A/B does not need a quiet box; a time A/B does. The exception is
+range of 5.5 to 167, worst disagreement 0.299% once `timer churn` is excluded. An instruction A/B does not need a quiet box; a time A/B does. The exception is
 worth knowing: `timer churn` arms its timers against a fixed 300 ms deadline, so
 under load it genuinely does different work and its instruction count moves by
 11% to 14%. Instructions are invariant when the work is fixed, not
@@ -350,8 +335,7 @@ warm page cache and is not a first-access latency guarantee.
 ## Scheduler scaling
 
 The last migration-era Phoenix saturation curve used the locked assembled
-Tokenboard host, 32 clients, pipeline depth 8, and matched scheduler counts.
-Every request completed without an error. It is retained as historical evidence
+Tokenboard host, 32 clients, pipeline depth 8, and matched scheduler counts. Every request completed without an error. It is retained as historical evidence
 until a fixed-residency campaign replaces it.
 
 | Schedulers | DREAM requests/s | Scale from DREAM +S1 | OTP requests/s | OTP/DREAM throughput |
@@ -401,8 +385,7 @@ OTP release is booted.
 
 The full baseline refreshes the native-boundary medians. Raw and typed
 gen_servers cost 32.300 us and 32.939 us for the control request, while async,
-thread, and fiber callbacks cost 30.888 us, 32.850 us, and 42.675 us.
-`send_owned` reduces deep-list delivery from 51.665 us to 6.2811 us, while the
+thread, and fiber callbacks cost 30.888 us, 32.850 us, and 42.675 us. `send_owned` reduces deep-list delivery from 51.665 us to 6.2811 us, while the
 small and shared-binary rows remain near parity. Use
 `just native-boundary-bench` for the maintained smoke measurement. The codec,
 resident service, and cross-runtime comparison rules are described in
@@ -424,14 +407,11 @@ policy recommendation.
 ## Jiffy native path
 
 The current split record is
-[Jiffy encode and decode, measured separately](jiffy-split-2026-07-15.md).
-At roughly 23 KiB, encode is 1.30x OTP instructions and 1.88x cycles, within the
+[Jiffy encode and decode, measured separately](jiffy-split-2026-07-15.md). At roughly 23 KiB, encode is 1.30x OTP instructions and 1.88x cycles, within the
 2x Jiffy guidance. The latest decode follow-up is 4.09x instructions and 4.83x
 cycles. Batching parser phases to the existing scheduler-slice limit reduced
-the current-tree 23 KiB row by 12.31% in instructions and 17.07% in cycles.
-The earlier small-call loaded-module lookup problem is fixed; current profiles
-point to general term construction, result ownership, and GC live-box tracking.
-The old combined Jiffy ratio predates the direct parser and should not be used.
+the current-tree 23 KiB row by 12.31% in instructions and 17.07% in cycles. The earlier small-call loaded-module lookup problem is fixed; current profiles
+point to general term construction, result ownership, and GC live-box tracking. The old combined Jiffy ratio predates the direct parser and should not be used.
 
 ## Application compiler workload
 
@@ -464,11 +444,9 @@ is 2.97x OTP's off the filesystem and pays once. The record is
 About 40% of that compile is the JIT reacting to module loading rather than
 compiling Erlang. Interleaving one `code:load_binary/3` between compiles makes
 the JIT cost 66.3% more instructions than an admission-off control in the same
-binary; without the load, the same admission on the same functions costs 2.1%.
-The difference is that `CraneliftLeafJit::sync_epoch` clears the whole cache
+binary; without the load, the same admission on the same functions costs 2.1%. The difference is that `CraneliftLeafJit::sync_epoch` clears the whole cache
 whenever the VM-global code-load epoch moves, and every module publication moves
-it, so the same 218 compiler functions are recompiled about eleven times each.
-Raising the hotness threshold only reduces the loss by admitting less, and the
+it, so the same 218 compiler functions are recompiled about eleven times each. Raising the hotness threshold only reduces the loss by admitting less, and the
 setting that reaches the interpreter floor compiles nothing at all. The
 admission threshold is not the defect; scoped invalidation is the open work. The
 record is
@@ -483,10 +461,7 @@ cheaper. All of it is the VM-global cache invalidation described above, at
 real-workload scale rather than on the `compile:forms/2` probe. The record is
 [jit-less-comparator-2026-08-19.md](jit-less-comparator-2026-08-19.md).
 
-The maintained sampler now interleaves DREAM and OTP, retains raw samples,
-pins matching scheduler counts, verifies the exact generated module and
-artifact set, and measures an already-built fresh-VM no-op through the same
-launcher. A same-VM warm rebuild remains a separate measurement boundary: it
+ A same-VM warm rebuild remains a separate measurement boundary: it
 needs a dedicated driver that re-enables Mix compiler tasks and invalidates
 manifests while proving a complete rebuild, rather than accidentally measuring
 Mix's task cache.

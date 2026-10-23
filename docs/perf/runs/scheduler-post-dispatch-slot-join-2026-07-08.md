@@ -54,8 +54,7 @@ The same command shape was used for `rec_mutual:mf/1 36` and
 
 ## Focused Counters
 
-Baseline is the release binary after scheduler continuation cache gates.
-Current is this post-dispatch slot-join pass.
+Baseline is the release binary after scheduler continuation cache gates. Current is this post-dispatch slot-join pass.
 
 | Row | Build | Cycles | Instructions | Branches | Branch misses | CSV time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |

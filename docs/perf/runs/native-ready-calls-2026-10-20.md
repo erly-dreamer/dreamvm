@@ -33,10 +33,7 @@ the pinned OTP 29.0.5. The existing real-scheduler test independently verifies
 positive ready transfers and only one cold generic callsite hit on these
 modules. This workload is a focused consumer, not a historical recovery row.
 
-The [raw artifact](native-ready-calls-2026-10-20.json.zst) retains executable
-freeze manifests, wrappers, fixture sources and bytes, hashes, harness sources,
-exact commands, every sample, and host observations. It also retains the
-original external-call control below. All sample outputs agree.
+All sample outputs agree.
 
 The host is an AMD RYZEN AI MAX+ 395, CPU 8 with SMT sibling 24 and the
 powersave governor. No builds, tests, formatting or fixture compilation run
@@ -58,8 +55,7 @@ count or retained-owner measurement runs.
 | Child CPU, ms | 555.730 | 356.399 | -35.868% | +0.520% |
 | Peak RSS, KiB | 139,136 | 139,052 | -0.060% | +1.244% |
 
-CPU ranges are disjoint: 546.976-565.294 ms versus 354.918-367.788 ms.
-Every candidate sample uses less CPU than its paired control. Median paired
+CPU ranges are disjoint: 546.976-565.294 ms versus 354.918-367.788 ms. Every candidate sample uses less CPU than its paired control. Median paired
 CPU change is -35.126%, with a 95% bootstrap interval of -36.037% to
 -35.062%. The A/A paired median is +0.076%, with an interval of -0.114%
 to +0.872%. Intervals use 5,000 resamples, seed 20261020, and sorted order

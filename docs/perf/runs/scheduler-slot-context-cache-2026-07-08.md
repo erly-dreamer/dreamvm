@@ -57,8 +57,7 @@ Current `jit_tailchain:run/1 100000000` flat profile:
 | `try_jit_local_leaf` | 0.89% |
 | `CrossSched::Receiver::drain` | 0.83% |
 
-`DistInboxReceiver::drain` is no longer in the visible top rows.
-`ProcessTable::get` fell to 0.34% in this sample. The remaining scheduler seam
+`DistInboxReceiver::drain` is no longer in the visible top rows. `ProcessTable::get` fell to 0.34% in this sample. The remaining scheduler seam
 is mostly thread-local/current-context publication, cross-scheduler empty drain,
 GC root setup, and the slot boundary around generated-code handoff.
 

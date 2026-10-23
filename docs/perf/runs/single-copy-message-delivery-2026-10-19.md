@@ -22,8 +22,7 @@ so every call took the double copy.
 ## Method
 
 Frame-pointer release builds, `perf stat -e instructions:u`, median of three
-interleaved runs; attribution with `perf record -c 1000003 --call-graph fp`.
-Probe `ping_pong_bench:run/1` with 300000 calls (gs) and the other rows of the
+interleaved runs; attribution with `perf record -c 1000003 --call-graph fp`. Probe `ping_pong_bench:run/1` with 300000 calls (gs) and the other rows of the
 storage record.
 
 ## Result
@@ -43,8 +42,7 @@ flattened plan arrays and their allocations. A ring hop opens storage 21 times
 ## Evidence against OTP
 
 `dream_send_identity_message_diff` sends seven shapes of pids and references
-to receivers in both queue modes. Flat size and copy equality match C BEAM.
-DREAM's `process_info` heap columns do not follow OTP's fragment accounting
+to receivers in both queue modes. Flat size and copy equality match C BEAM. DREAM's `process_info` heap columns do not follow OTP's fragment accounting
 (a register row records the gap), so they are pinned to the placement the
 detached path gave; the direct path reproduces it exactly. The existing
 max-heap, flat-size and priority-message differentials pass.

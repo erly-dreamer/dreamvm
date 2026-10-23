@@ -1186,11 +1186,6 @@ isolate that Store change from intervening runtime changes. It also does not
 establish restoration of the pre-arc ceiling or qualify the unaffected full
 workload basket. The bounded attribution detour stops here.
 
-External logs, summary and hashes are under
-`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/prepared-address-053ebc138/paired-ring-genserver-3pairs/`.
-The adjacent candidate and comparator manifests record source and binary
-identities. No raw perf output is tracked in Git.
-
 #### Graphtrace-to-tail staging screen
 
 The direct-trace candidate removed intermediate generic term-plan staging
@@ -1227,8 +1222,6 @@ the full maintained basket or restore the overall performance ceiling.
 
 An already-running third parent run also completes with a correct answer;
 it has no candidate counterpart and is excluded from paired comparisons.
-Copied binaries, exact source manifests, hashes and logs remain externally
-under `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/row-pin-screen/`.
 The dedicated source worktrees and build targets are removed after measurement.
 
 Sources: [ordinary Dispatcher send](../../crates/dreamvm-interp/src/lib.rs),
@@ -1376,32 +1369,14 @@ constraints; small footprint differences do not determine these priorities.
 The subsequent frame-pointer caller recordings and broader script measurements
 are documented in the [broader runtime record](runs/c1-c3-broader-runtime-2026-10-11.md).
 They recover useful ordinary Rust parents while remaining diagnostic build
-evidence. The original recordings below retain their original limits.
+evidence. The earlier observations retain their original limits.
 
-Original raw recordings remain outside Git under
-`/home/devuser/dream-main-disk/tmp/c1-post-closeout-perf/`.
-
-- `before-reference-commit.txt` binds the historical DREAM/erly sources.
-- `scoped-term-wrap-source.txt` binds the frozen same-source releases and their
-  executable SHA-256 digests. Current research has no intervening source,
-  harness, fixture or lock changes relative to that benchmark boundary.
-- `scoped-term-wrap-*` and the command-prefixed logs preserve the qualified
-  repeated timings and correctness boundaries.
-- `structural-research-{default,term}-profile-macro.log` contains the complete
-  diagnostic harness outcome. The matching `*.command` files distinguish
-  rebuild, no-op and boot recordings.
-- `structural-research-{default,term}-{rebuild,noop}-self.txt` retains the leaf
-  reports. Default recordings contain approximately 4,000 rebuild samples and
-  469 no-op samples; term recordings approximately 11,000 and 741.
-- `structural-research-term-{observe,ready}-annotate.txt` retains the annotated
-  admission functions. These are local event-period percentages.
-
-The external diagnostic wrapper forwards the existing harness arguments to
+The diagnostic wrapper forwards the existing harness arguments to
 the exact frozen executable with:
 
 ```console
 perf record -F 99 -e cycles:u --call-graph dwarf,8192 \
-  -o RECORD.data -- FROZEN_DREAM_EXECUTABLE HARNESS_ARGUMENTS
+  -o <external-work-dir>/record.data -- FROZEN_DREAM_EXECUTABLE HARNESS_ARGUMENTS
 ```
 
 It is supplied as `DREAM_CLI_BIN` to `scripts/perf-macro.sh` with `ROUNDS=1`,

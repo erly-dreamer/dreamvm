@@ -13,9 +13,7 @@ Both frozen ordinary release CLI executables use identical source and default
 features, except the candidate enables the direct term-crate experiment
 `perf-normalized-binary-copy`. It writes aligned normalized chunks as bytes,
 reads aligned full-width Fragment chunks directly, and copies an activated
-append prefix through the existing reserved writer. Exact source revisions,
-binary hashes, command arguments, compiled probe source and digest, raw samples,
-and host snapshots are in the [comparison data](normalized-binary-copy-2026-10-14.json).
+append prefix through the existing reserved writer.
 
 The host is an AMD Ryzen AI Max+ 395 with the powersave governor. Every agent
 pauses builds and tests during each comparison. The existing fixed-work runner
@@ -36,8 +34,7 @@ compiled with pinned OTP because the CLI eval parser does not accept that
 whole expression; execution uses the actual compiled BEAM module.
 
 The unaffected control runs the existing `subsys_binparse:run(1048576,20)`
-fixture. Every invocation returns `{1048576,33816576,4096,4097,1044480}`.
-The original 200-pass historical row remains a separate obligation.
+fixture. Every invocation returns `{1048576,33816576,4096,4097,1044480}`. The original 200-pass historical row remains a separate obligation.
 
 ## Results
 
@@ -48,8 +45,7 @@ The original 200-pass historical row remains a separate obligation.
 | Perf task-clock, ms | -0.598% | 630.83 | 555.14 | -11.998% |
 | Workload peak RSS, KiB | +0.902% | 200,572 | 197,828 | -1.368% |
 
-Instructions, cycles and task-clock ranges separate in the affected consumer.
-RSS ranges overlap, so the comparison establishes no memory reduction.
+Instructions, cycles and task-clock ranges separate in the affected consumer. RSS ranges overlap, so the comparison establishes no memory reduction.
 
 | Parser control metric | A/A delta | A/B delta |
 | --- | ---: | ---: |
@@ -61,7 +57,5 @@ RSS ranges overlap, so the comparison establishes no memory reduction.
 The parser differences lie within overlapping sample ranges. The affected
 result measures the combined copy candidate, not separate attribution to each
 of its byte-reader and writer changes. It covers a bounded loopback consumer,
-not general networking throughput or every activated-literal append shape.
-Focused term controls and fresh source review retain owner qualification,
-fallible reservations, logical copy charges, partial tails and zero padding.
-Production integration removes the experiment flag after final qualification.
+not general networking throughput or every activated-literal append shape. Focused term controls and fresh source review retain owner qualification,
+fallible reservations, logical copy charges, partial tails and zero padding. Production integration removes the experiment flag after final qualification.

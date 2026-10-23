@@ -5,16 +5,13 @@ operation costs and recovery prioritization, not release acceptance.
 
 ## Measurement boundary
 
-The ordinary integrated release is recorded in the [raw evidence](runtime-delivery-screen-2026-10-14.json).
-All agents acknowledged a pause, and no compiler or test workload remained.
-Every command was serialized on physical CPU 2 of the Ryzen AI MAX+ 395 host,
+All agents acknowledged a pause, and no compiler or test workload remained. Every command was serialized on physical CPU 2 of the Ryzen AI MAX+ 395 host,
 with the powersave governor unchanged. The actual compiler is Rust 1.95.0.
 
 The recovered historical default and interpreter executables each contain a
 source archive matching every archived DREAM and erly file at the historical
 revisions recorded in the JSON. Their actual compiler is also Rust 1.95.0;
-their embedded OTP pin is 29.0.1, while the current release embeds 29.0.5.
-Historical feature sets differ from the current selected runtime. These are
+their embedded OTP pin is 29.0.1, while the current release embeds 29.0.5. Historical feature sets differ from the current selected runtime. These are
 whole-product controls, not attribution of the difference to one change.
 
 ## Same-pid operation costs
@@ -80,8 +77,3 @@ DWARF callchains, the report provides no usable caller attribution. This
 supports investigating repeated compound-comparison preparation; it does not
 prove that a similarly named map helper is doing map work in this map-free
 fixture, or establish a codec or GC share.
-
-Frozen binaries, complete stderr, profile data, and raw reports remain in the
-local raw directory recorded in the JSON. The committed evidence retains
-commands, executable identities, outputs, counters, and Criterion samples.
-Further changes require fresh complete-operation measurements.

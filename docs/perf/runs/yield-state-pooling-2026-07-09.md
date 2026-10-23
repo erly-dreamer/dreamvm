@@ -1,7 +1,6 @@
 # R1: yield-state continuation-buffer pooling: NEGATIVE result
 
-Date: 2026-07-09. Lane R1 (see `docs/perf/ideal/reduction-model.md`).
-Branch: `lane/yield-state-pooling` (experiment; do NOT land; see verdict).
+Date: 2026-07-09. Lane R1 (see `docs/perf/ideal/reduction-model.md`). Branch: `lane/yield-state-pooling` (experiment; do NOT land; see verdict).
 
 ## Question
 
@@ -26,9 +25,7 @@ Process-owned-via-thread-local pool, release-on-drop. Simplest safe shape; it
 keeps the copy but removes the malloc/free:
 
 - `dreamvm-interp`: a `thread_local!` free-list `CONT_BUFFER_POOL:
-  RefCell<Vec<Vec<usize>>>` (const-init, cap `CONT_BUFFER_POOL_MAX = 16`).
-  `pub fn acquire_cont_buffer()` pops a cleared buffer or allocates.
-  `impl Drop for NativeRecursionYieldState` returns the buffer via
+  RefCell<Vec<Vec<usize>>>` (const-init, cap `CONT_BUFFER_POOL_MAX = 16`). `pub fn acquire_cont_buffer()` pops a cleared buffer or allocates. `impl Drop for NativeRecursionYieldState` returns the buffer via
   `release_cont_buffer(mem::take(&mut self.cont_stack))`.
 - `dreamvm-jit-cranelift`: `execute_jit`'s `JITFRAME_NATIVE_RECURSION_YIELD`
   arm draws the buffer from `acquire_cont_buffer()` and `extend_from_slice`s
@@ -108,9 +105,7 @@ Default burst (the ship config: fast-resume is default-off, burst=4096):
 
 CONTROL-GROUP PROOF the cycles deltas are noise: tailchain is a self-tail loop
 with no continuation stack, so this change provably cannot touch it, and its
-instructions ARE byte-identical (2264423504 vs 2264422753 = 751 ins of 2.26B).
-Yet its cycles still moved -1.5%, the SAME direction and magnitude as mf/fib.
-So the ~1.5% "cycles win" on all three is contended-box variance, not the
+instructions ARE byte-identical (2264423504 vs 2264422753 = 751 ins of 2.26B). Yet its cycles still moved -1.5%, the SAME direction and magnitude as mf/fib. So the ~1.5% "cycles win" on all three is contended-box variance, not the
 change. The deterministic signal (instructions) shows a tiny INCREASE.
 
 Burst=64 (yield-heavy stress; a yield every 64 reductions instead of 4096:
@@ -151,8 +146,7 @@ decrements it, for the SAME compiled-function metadata array every time. That
 per-yield atomic churn is the cost, and buffer pooling does not touch it.
 
 A future lane that wants the yield-path win should attack the Arc churn, not the
-buffer: e.g. do not store the `Arc<[Site]>` in the parked state at all.
-Re-derive `sites` from the compiled function at resume/materialize time (the
+buffer: e.g. do not store the `Arc<[Site]>` in the parked state at all. Re-derive `sites` from the compiled function at resume/materialize time (the
 resume path already has `module` + `function`/`arity` and can look the compiled
 entry up in the JIT cache). That removes both the per-yield `Arc::clone` and the
 per-drop decrement. It is out of R1's "buffer pooling" scope and touches the

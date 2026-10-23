@@ -18,7 +18,7 @@ linked ELF immediately after building and bind exact source/assets, erly,
 toolchain, profiles, features, scripts, build/config/runtime environments and
 FD limits. The separate fourteen-row scan-gate inputs remain unchanged.
 
-The eight fixed rows in `inputs.json` retain 0/1/8/16 UDP descriptors
+The eight fixed rows retain 0/1/8/16 UDP descriptors
 **globally**, distributed across one or four genuine shared-VM SchedulerSet
 homes. Four homes with sixteen sockets means four sockets per home. Every row
 executes exactly thirty-two ordinary target `run_one` polls globally, evenly
@@ -37,7 +37,7 @@ unchanged. The primary CPU is 2, or the four homes use CPUs 2/3/4/5. The one
 Tokio driver inherits CPU2 and shares it with the primary. FD soft limit is
 8192 with the same retained hard limit in both peers. Sixteen sockets is a
 fixed bounded control, not a count chosen by timing calibration. The old
-4096-socket failure packet retains its original source and is not overwritten
+4096-socket failure is separate from the successful comparison
 or presented as a completed comparison.
 
 Each final worker takes two `Instant` observations around its actual stop
@@ -116,14 +116,4 @@ stop latency; owner medians 34.055/34.973/34.973/33.911 become
 all seven pairs improving. All RSS ranges overlap. This selection makes no
 application-throughput, memory-saving or scheduler-scaling claim.
 
-The immutable external primary packet is
-`/home/dhedlund/dream-slot-3-disk/perf/port-owner-exit-progress-backoff-2026-10-15/`;
-the independent wall packet is its sibling
-`port-owner-exit-progress-wall-supplement-2026-10-15/`. Their bindings retain
-actual source, build/runtime environments, inputs and helpers. The frozen
-baseline ELF SHA256 is
-`70f29782e7092be0e7180f514bcdd2a2970eaa2df8358a2dc74fd101bf853d8d`
-(57,499,768 bytes); candidate is
-`4efb317e7d05cdc3442765e574596b38ab847d9ea869ef6e68c8e048f5b26ff8`
-(57,480,296 bytes). ELFs remain external. Existing failed 4096-Port evidence
-is preserved separately and does not contribute a successful comparison row.
+The failed 4096-Port attempt does not contribute a successful comparison row.

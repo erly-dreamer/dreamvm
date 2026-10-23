@@ -45,11 +45,8 @@ cargo build --release --locked -p dreamvm-bif-pg --bench selected_pg_fiber_tail_
 ```
 
 B added only
-`dreamvm-messaging/selected-metadata-list-tail-cursor` to that feature list.
-The measured selector is now deleted; the B PG traversal is the sole
-implementation. The exact source, lockfile, toolchain, full build graphs,
-functional receipts, and timing records are retained in the external
-qualification packet.
+`dreamvm-messaging/selected-metadata-list-tail-cursor` to that feature list. The measured selector is now deleted; the B PG traversal is the sole
+implementation.
 
 | Frozen benchmark executable | Size | SHA-256 |
 | --- | ---: | --- |
@@ -103,8 +100,7 @@ A/B, they are baseline A then cursor B.
 | `batch4096` | 2,266.239→188.280; −91.683% [−91.734,−91.612] | 19,479,863,463→2,000,533,336; −89.732% [−89.736,−89.708] | 12,067,886,251→946,619,298; −92.155% [−92.204,−92.152] | 123,716→125,396; +1.180% [+0.883,+1.827] |
 
 The batch64, batch1024, and batch4096 CPU intervals are below zero. The
-single-member CPU interval crosses zero, so that control remains uncertain.
-The whole-child peak-RSS increase is positive on `single`
+single-member CPU interval crosses zero, so that control remains uncertain. The whole-child peak-RSS increase is positive on `single`
 (+0.462% [+.054,+.970]) and `batch4096`
 (+1.180% [+.883,+1.827]); the other two RSS intervals cross zero. RSS is a
 resource measurement, not an allocation-count or retained-memory result. These

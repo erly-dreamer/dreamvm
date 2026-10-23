@@ -13,15 +13,9 @@ from 0.37% lower to 1.12% higher than A, while its instruction aggregates are
 2.14% to 2.82% higher. B requests exactly the same representation bytes and
 shows no consistent or material setup-RSS benefit.
 
-The [machine-readable sidecar](arrival-ingress-choice-2026-08-11.json) retains
-the complete derived matrix used for the decision: every elapsed-time sample,
-setup-RSS sample, aggregate perf counter, fixed-work denominator, requested-
-byte total, layout fact, validation classification, and artifact digest.
-
 ## Candidates and authority law
 
-Candidate A uses the route mutex to gate lifecycle and lazy ingress install.
-Once installed, one ingress-state mutex owns admission, staged work, accepted
+Candidate A uses the route mutex to gate lifecycle and lazy ingress install. Once installed, one ingress-state mutex owns admission, staged work, accepted
 and observed frontiers, wake state, admitted NIF reservations, and begun owner
 batches. The queued-count atomic is only an optimistic hint. A move-only
 `WakeClaim` and queued move-only `WakeNotice` are prompts. Close waits admitted
@@ -41,47 +35,23 @@ interception, and process effects are outside the measured operation.
 
 ## Environment and provenance
 
-The host was `zeek`, an x86_64 AMD Ryzen AI MAX+ 395 running Linux 7.1.6. The
+The comparison used an x86_64 AMD Ryzen AI MAX+ 395 running Linux 7.1.6. The
 tools were Rust and Cargo 1.95.0, LLVM 22.1.2, and perf 7.1.1. Single-producer
 rows used CPU 0. Two-producer and blocking-park rows used effective CPUs 0 and
-1, which were distinct cores in the same socket and maximum-frequency class.
-This was not a quiet-host production benchmark.
+1, which were distinct cores in the same socket and maximum-frequency class. This was not a quiet-host production benchmark.
 
-The reviewed evidence boundary is:
-
-| Artifact | SHA-256 |
-| --- | --- |
-| Source manifest | `21abdd2d9cd157c0f3b9e5026d916beed00140d8daa95d66be2096a6bff3af1a` |
-| Accepted premeasurement manifest | `dd5c838c9388e701cfafb3ade0553d1cbfb61b3a65e76d58acc36ee4a285962b` |
-| Physical binary | `7180d09f44ebfbe17ead4323b3ac9bf1dafe1c2d5fd2f9214007e034398f65b9` |
-| Observer binary | `314a4afc5e9ebe0d60773f4e5c63e96c5cd6392dbcd213a31b3347840051281a` |
-| Validation log | `d0ef313c6002ca658518ba3f41b50e79a151e6944395f98a5575505f6ff0a1c0` |
-| Reviewed report | `0d7ca7cfb5e2f3c5665ccec37dfa6e7b8e60e1953b7582a72969f0111bf44cf0` |
-| Complete evidence manifest | `71772eeb28c72de5a2ad4aa7884ad417f131b758208d5e8e1a3085cea99ccffe` |
-| Committed-subset manifest | `47ee3a7cea428ee949fc19f57ceec44fd181c5b2ad56299f2eaeacd2ff2dc5cc` |
-
-The complete manifest covers the Cargo inputs, source, scripts, binaries,
-environment, validation, every raw command, JSON output and perf CSV, and the
-reviewed report. These hashes are provenance, not an external dependency for
-the numeric record. The adjacent JSON sidecar keeps the derived decision data
-inside the repository.
-
-The complete nonbinary proof is retained in the
-[durable evidence archive][arrival-ingress-evidence].
-It preserves the original manifest and external path, all source, tests,
-scripts, raw rows, logs, and a repository-relative replay manifest. Compiled
-binaries and build directories remain excluded; their reviewed identities are
-retained above and in the archive. The committed-subset manifest covers the
-178 archived inputs and metadata files other than itself.
-
-[arrival-ingress-evidence]: ../evidence/arrival-ingress-choice-2026-08-11/README.md
+The [historical prototype](../evidence/arrival-ingress-choice-2026-08-11/README.md) retains source, tests, replay scripts and the
+reviewed Markdown decision.
 
 ## Exact build and run
 
-The frozen external evidence root was:
+For current-source replay, copy the prototype outside the checkout and update
+its dependency path as described in the prototype README. Set the external
+working paths before building:
 
 ```console
-root=/home/devuser/dream-slot-2-disk/arrival-ingress-choice-2026-08-11
+root=<working-directory>
+export PACKET_ROOT="$root"
 export CARGO_TARGET_DIR="$root/target"
 export TMPDIR="$root/tmp"
 mkdir -p "$CARGO_TARGET_DIR" "$TMPDIR" "$root/artifacts"
@@ -121,7 +91,7 @@ taskset -c "$affinity" perf stat -x, -r 5 \
   > "$raw/$label.stdout.jsonl"
 ```
 
-The JSON sidecar records all concrete arguments. The source uses a full-cycle
+The source uses a full-cycle
 key sequence and validates every retained queue, responsibility, generation,
 and payload outcome instead of relying on a checksum alone. Two-producer timing
 starts after both workers reach a second release barrier. The park row asserts
@@ -130,7 +100,7 @@ records one blocking wait per iteration.
 
 ## Validation
 
-The retained validation log records:
+Validation observes:
 
 - deterministic protocol and injected-fault tests passing;
 - property state-machine tests passing;
@@ -156,11 +126,9 @@ real mailbox folding remain outside this evidence.
 
 Across all physical rows, accepted equals observed plus terminal, applied
 equals observed, and queue, reservation, batch, prompt, and payload ownership
-settles. Fixed transactions, entries, and blocking waits match requested work.
-Every observer and fault field is zero in the physical binary.
+settles. Fixed transactions, entries, and blocking waits match requested work. Every observer and fault field is zero in the physical binary.
 
-Each queued notice owns its exact old-cell pin and route and wake stamp.
-Movement holds the episode. Finish installs the destination route and rearms
+Each queued notice owns its exact old-cell pin and route and wake stamp. Movement holds the episode. Finish installs the destination route and rearms
 the same wake generation under the route and ingress locks. The armed claim
 then captures and posts a current-route replacement before eventual resident
 and runnable publication. A stale stamp cannot target a fresh cell.
@@ -199,14 +167,12 @@ B's whole-process aggregate perf values relative to A.
 | movement restamp | 211.967 | 212.061 | +0.04% | 813,136,988 | 833,736,865 | +2.53% | -5.75% |
 | close and reuse | 87.348 | 87.253 | -0.11% | 367,836,212 | 376,736,150 | +2.42% | +3.10% |
 
-The one-operation N=1 first-install row is retained in the sidecar but is too
-small for a useful elapsed-time percentage. A and B aggregate 337,768 and
+A and B aggregate 337,768 and
 337,842 instructions. B's only separated nontrivial loop advantage is 1.15%
 on the 100K burst-64 row, below the threshold and accompanied by 2.73% more
 instructions.
 
-The outside-spread check uses `(max - min) / median` for loop percent spread.
-Loop RSD is the sample standard deviation divided by the arithmetic mean. The
+The outside-spread check uses `(max - min) / median` for loop percent spread. Loop RSD is the sample standard deviation divided by the arithmetic mean. The
 instruction RSD is the percentage emitted by `perf stat -r 5`. The remote
 selection rows were:
 
@@ -224,7 +190,7 @@ discarded and explains that row's large spread.
 One-producer checksums are stable across repeats and candidates. Two-producer
 checksums vary because legal cross-sender interleaving changes the global fold
 order. Each sender's FIFO, accepted and observed counts, terminal accounting,
-and applied work remain fixed. The sidecar retains every checksum sample.
+and applied work remain fixed.
 
 ## Density
 

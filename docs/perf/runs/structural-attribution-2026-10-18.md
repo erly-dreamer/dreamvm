@@ -22,13 +22,11 @@ S1 to S3 designs. It measures; it does not select anything.
 ## Method
 
 - `perf stat -e instructions:u,cycles:u` pinned to one CPU, products
-  interleaved with the order flipped each round; 5 to 15 rounds per row.
-  Instruction spread was at most 0.13% on every row and usually under 0.05%.
+  interleaved with the order flipped each round; 5 to 15 rounds per row. Instruction spread was at most 0.13% on every row and usually under 0.05%.
 - Per-op figures are slopes between two input sizes, or whole runs minus a
   same-product boot control, so startup is excluded unless named.
 - Profiles: `perf record -g --call-graph fp -e instructions:u` with periods
-  chosen per row so throttling stayed under 0.3%, folded by sample period.
-  Profile totals reproduce the counters within 3%.
+  chosen per row so throttling stayed under 0.3%, folded by sample period. Profile totals reproduce the counters within 3%.
 - Two classifiers: leaf (the innermost frame that matches a mechanism) and
   boundary (the structural transition a sample ran under). The native-loop
   bridge is inlined into the owner read-loan symbol; its self time is booked
@@ -57,8 +55,7 @@ gen_server call, one ETF iteration, one skipped message, or one boot.
 | Selective receive, per skipped message | 1,362 | 5,464 | 4.0 | |
 | Boot | 90.2M | 656.6M | 7.28 | 8.1 |
 
-These differ from the spike table in [performance status](../status.md).
-Append, counters, external calls and ETF regressed after the spike (per-call
+These differ from the spike table in [performance status](../status.md). Append, counters, external calls and ETF regressed after the spike (per-call
 canonical-BIF classification and the rooted equality engine); the parser
 improved. Boot is roughly 80 ms of CPU per command on tip and 15 ms on the
 historical default, so whole-command CPU ratios on short rows are dominated by
@@ -159,8 +156,7 @@ mailbox cursor itself is about 420 instructions cheaper on tip.
 
 ## Reduction divergences found
 
-- ETF: tip charges 618.8M reductions for the 500-iteration run, OTP 4.0M.
-  Decode alone 379M against 234K.
+- ETF: tip charges 618.8M reductions for the 500-iteration run, OTP 4.0M. Decode alone 379M against 234K.
 - `=:=` on compound terms charges reductions on the rooted engine; OTP's
   `eq()` charges none.
 - `element/2` as a guard `bif` charged a reduction (since fixed).

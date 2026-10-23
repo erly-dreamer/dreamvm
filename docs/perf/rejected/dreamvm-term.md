@@ -11,11 +11,7 @@ retain +2.468% for compound/4,096/mostly-base, +8.358% for immediate/4,096/
 all-overlay and +20.518% for immediate/33/mostly-base. Keep the existing
 implementation without further merge threshold or scratch tuning.
 
-**Evidence:** The [dated report](../runs/hybrid-schedule-merge-2026-10-21.md)
-and [self-contained packet](../runs/hybrid-schedule-merge-2026-10-21.json.zst)
-preserve the exact source patch, products' build composition and hashes,
-wait4 wrapper, initial and confirmation samples, and separate resource
-qualification. At width 4,096 the candidate adds 65,536 index-capacity bytes;
+**Evidence:** The [dated report](../runs/hybrid-schedule-merge-2026-10-21.md) records the comparison. At width 4,096 the candidate adds 65,536 index-capacity bytes;
 metadata allocation geometry also changes. RSS ranges overlap, with no
 allocator-byte or memory-saving claim. This rejects the measured component
 pair, not merge sorting generally, and leaves the map/list ordering finding
@@ -34,11 +30,7 @@ literal shared/1,024 costs +2.683% on Jemalloc and +7.200% on System. The
 additional scratch and complexity do not pay for these common-path penalties.
 Retain existing linear grouping, without further threshold tuning.
 
-**Evidence:** The [dated report](../runs/owned-input-grouping-2026-10-21.md)
-and [raw packet](../runs/owned-input-grouping-2026-10-21.json.zst) separate the
-three frozen campaigns, ordinary observed-Jemalloc and System products, and
-instrumented resource-only products. Actual rejected source patches and file
-contents survive in the packet without branch or tag dependencies. Final group
+**Evidence:** The [dated report](../runs/owned-input-grouping-2026-10-21.md) separates the three campaigns and allocator controls. Final group
 builders return from 80 to 32 bytes, but composite-root entries grow to 24
 payload bytes; usable index capacity is not bucket bytes or total peak scratch.
 No whole-runtime gain or memory saving is established.
@@ -53,10 +45,7 @@ paired-median CPU costs of +13.218% for one synchronous map and +10.631% for
 32 maps. Retain the revised monotonic-stamp form with its explicit singleton,
 System allocator and retained-storage costs.
 
-**Evidence:** The [selection report](../runs/map-census-stamps-2026-10-21.md)
-and [raw packet](../runs/map-census-stamps-2026-10-21.json.zst) retain rejected
-and revised products, final selector-free confirmation and separate resource
-diagnostics. The touched-index code and temporary feature are deleted.
+**Evidence:** The [selection report](../runs/map-census-stamps-2026-10-21.md) records the rejected and revised comparisons. The touched-index code and temporary feature are deleted.
 
 ## Universal literal-origin seal index
 
@@ -68,10 +57,7 @@ runtime node with 1,024 origins costs roughly +59% CPU and +70% instructions.
 Large-input gains do not justify that tiny-command cost. Retain the revised
 structural single-actual-node scan with explicit remaining small-case costs.
 
-**Evidence:** The [selection report](../runs/literal-origin-sealing-2026-10-21.md)
-and [raw packet](../runs/literal-origin-sealing-2026-10-21.json.zst) preserve the
-precursor and revised campaigns separately, including frozen source/products
-and allocation-only diagnostics. The selector and retired control are deleted.
+**Evidence:** The [selection report](../runs/literal-origin-sealing-2026-10-21.md) records the precursor and revised comparisons. The selector and retired control are deleted.
 No whole-runtime or heap-footprint gain is claimed.
 
 ## All-Map Fragment head memo
@@ -85,10 +71,7 @@ bindings, with +11.486% whole-command peak RSS in the latter. Its paired CPU
 median 95% interval is +4.205% to +4.989%. These observations remain separate
 from later bounded measurements.
 
-**Evidence:** The [dated selection report](../runs/fragment-head-memo-2026-10-21.md)
-and [raw packet](../runs/fragment-head-memo-2026-10-21.json.zst) retain original
-source tags, ordinary System-allocator products, every A/A and A/B phase,
-confirmation and separate allocation diagnostics. The bounded linear-prefix
+**Evidence:** The [dated selection report](../runs/fragment-head-memo-2026-10-21.md) records the comparison and allocation observations. The bounded linear-prefix
 form is selected for its large-input CPU and work bound with explicit tiny
 and promotion costs; the all-Map feature and control are deleted. No selected
 RSS saving or whole-runtime recovery is claimed.
@@ -110,9 +93,7 @@ measurement configuration are removed from production source.
 including the integrated module-literal heap changes. These are optimized
 `dreamvm-term` release unit-test executables, not ordinary CLI products. Both
 products use Rust 1.95.0 and identical default crate features; only the private
-candidate test configuration differs. Source, build commands, executable
-hashes, every sample and per-sample CPU snapshots are in the
-[raw artifact](dreamvm-term-append-scratch-2026-10-20.json.zst).
+candidate test configuration differs.
 
 The host is an AMD RYZEN AI MAX+ 395, pinned to CPU 8 with sibling 24 and the
 powersave governor. Active workers pause builds, tests and formatting. The
@@ -150,8 +131,7 @@ not execute the fitting array. The instruction reduction alone does not
 qualify this variant. The experiment does not establish the machine-level
 cause of the cycle changes.
 
-The raw artifact also retains the earlier comparisons. The combined candidate
-starts with seven A/A and seven A/B pairs at 4,096 appends. Adverse seed/control
+In the earlier comparisons, the combined candidate starts with seven A/A and seven A/B pairs at 4,096 appends. Adverse seed/control
 CPU results lead to 21 pairs of each phase with 64 times the work. The extended
 combined run improves fitting CPU by 8.7% but increases inline-seed CPU by
 0.6% to 1.1% and leased-seed CPU by 1.4% to 2.5%, against at most 0.163% A/A
@@ -187,7 +167,7 @@ The exact ignored test is
 `execution_word::region_set::storage::tests::binary::measure_active_writable_append_scratch_baseline_or_candidate`.
 The runner is `scripts/perf-fixed-compare.py --cpu 8 --reps 21 --peak-rss
 --task-cpu wait4-total`; environment selects the workload, source byte size and
-repetitions. The raw artifact retains the complete command vectors.
+repetitions.
 
 **Reopen when:** a changed tail writer or toolchain gives a new physical
 candidate that removes the observed CPU and cycle regressions under the same
@@ -211,17 +191,13 @@ writer view and scheduler-local copy scratch. Both use erly
 `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e` and Rust 1.95.0. The original
 candidate stays outside production. Tag
 `perf-rejected/dreamvm-term/message-copy-field-views` retains its source.
-The [raw artifact](dreamvm-term-message-copy-field-views-2026-10-20.json.zst)
-contains exact build commands, executable hashes, frozen CLI fixture hashes,
-wrapper source, every sample and CPU snapshots.
 
 The host is an AMD RYZEN AI MAX+ 395, CPU 8 with SMT sibling 24, powersave
 governor. Workers stop builds, tests, formatting and fixture compilation for
 timing. The precheck observes 1.2% whole-host activity and idle CPU 8 and 24,
 with no Cargo, rustc, nextest or OTP process. During the extended campaign,
 whole-host activity averages 4.013%, including the measured workload; sibling
-24 averages 0.084%. Per-sample CPU snapshots and an additional one-second load
-series retain the evidence. Source-only work continues.
+24 averages 0.084%. Source-only work continues.
 
 The first component comparison uses seven A/A pairs and seven interleaved A/B
 pairs per row, 65,536 operations each. Both optimized TERM test products use
@@ -307,9 +283,7 @@ Baseline executable SHA-256 is
 `5b47bdf3b183762847bdf8b112978377f5cbda70fb4d3e9797f55e672957bbb5`;
 candidate is
 `22a79c4532675426d8bef5a7913d0379d522f6c6f7b11cf957be34f722f3447b`.
-The [raw artifact](dreamvm-term-message-copy-refinement-2026-10-20.json.zst)
-retains the freeze manifest, fixture and wrapper hashes, commands, build
-and correctness logs, every sample and CPU snapshots. Candidate-source full
+Candidate-source full
 TERM default and scratch runs each pass 961 tests with one skipped. Both
 frozen CLI products execute the same `ping_pong_bench:run/1` input at 30,000
 rounds and check exact stdout `30000` followed by a newline. All work
@@ -318,8 +292,7 @@ digests agree.
 The AMD RYZEN AI MAX+ 395 is pinned to CPU 8, with SMT sibling 24 and the
 powersave governor. Workers stop builds, tests, formatting and fixture
 compilation during timing. The precheck observes 0.938% whole-host activity
-and idle CPU 8 and 24. Per-sample snapshots and continuous one-second load
-records cover both campaigns. During the extended campaign, whole-host
+and idle CPU 8 and 24. During the extended campaign, whole-host
 activity averages 3.844% including the workload; sibling 24 averages 0.067%.
 
 `scripts/perf-fixed-compare.py` first runs seven A/A and seven interleaved
@@ -355,10 +328,7 @@ its own measurements.
 
 **Source and products:** tag
 `perf-rejected/dreamvm-term/binary-reader-initial` retains the experiment.
-The [raw artifact](dreamvm-term-binary-reader-initial-2026-10-20.json.zst)
-contains source and erly identities, build commands, executable hashes, every
-sample, per-sample CPU snapshots and the extended one-second host-load
-series. Both products are optimized default-feature TERM unit-test binaries,
+Both products are optimized default-feature TERM unit-test binaries,
 without test-observability. Only the candidate uses the private
 `dreamvm_resident_binary_reader_candidate` configuration. Both pass their
 full TERM correctness run before measurement. These are component timings,
@@ -376,8 +346,8 @@ Seven A/A and seven interleaved A/B pairs exercise each reader case with
 cases reduce median CPU by 74.1% to 84.4%; UTF cases reduce it by 18.9% to
 85.5%. The aligned unsigned control instead increases CPU by 64.292% and
 instructions by 132.608%. The wide-80 fallback increases CPU by 2.096%
-despite 0.545% fewer instructions. The artifact retains every case rather
-than selecting only the improved operations.
+despite 0.545% fewer instructions. These adverse controls prevent accepting
+the candidate based only on improved operations.
 
 Adverse controls then run twenty-one further pairs of each phase with closer
 host monitoring. The aligned control increases work to 33,554,432 reads per

@@ -15,8 +15,7 @@ one worktree: base `810315759`, and `2b090028d` with fix C.
 | `trav_local` (unrelated control) | 9,242 | 9,260 |
 
 A literal argument call falls by about 6.3k instructions, 38%, and costs less
-than the atom-argument loop whose shape differs (the control rows did not move).
-Reductions per call went from 28 to 43 (and 52 for a 100-element list) to
+than the atom-argument loop whose shape differs (the control rows did not move). Reductions per call went from 28 to 43 (and 52 for a 100-element list) to
 OTP's count; the literal-operand differential
 (`dream_literal_operand_slot_diff.rs`) pins that: eight literal shapes charge
 OTP's reductions relative to a call with no literal and open at most a few
@@ -34,8 +33,7 @@ slices own them (fix A in the design record).
   and writes it to the destination register in place. No holder, no scheduler
   settlement, no charge.
 - A miss (never copied, or the copy moved by a collection) declines into the
-  unchanged installing path, which copies the literal and records the origin.
-  The probe therefore touches each shape once after its collection.
+  unchanged installing path, which copies the literal and records the origin. The probe therefore touches each shape once after its collection.
 - The per-step charge of the origin lookup's binary search is gone, which made
   the same move cost 29 or 41 reductions depending on the module.
 

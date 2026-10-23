@@ -73,8 +73,7 @@ Harness composition and canonical runtime registrations. It constructs, claims
 and retires each independent VM on its final pinned worker. It has bounded
 Ready/Run/Done control messages and propagates worker failures; process-wide
 profiling includes fixture setup, verification and teardown. It does not claim
-shared-VM scaling or isolated provider latency. The prospective twelve-row input
-file compares one/wide binding sets, retained and collecting entries, and the
+shared-VM scaling or isolated provider latency. The [TOML inputs](sched-ets-binding-root-scope-inputs-2026-10-15.toml) compare one/wide binding sets, retained and collecting entries, and the
 recursion control with one/four independent owners. Its work total is divided
 across workers. Warmup/calibration and the exact decision workload remain subject
 to source review and the root's execution lease.
@@ -103,10 +102,7 @@ A small pinned OTP oracle passed one-row, sixteen-row retained, collecting and
 sixty-four-row inputs, checking exact {Rounds, Rows, Retained} returns, plus the
 recursion control. Disassembly confirms the real ets:match/2 call. Loading uses
 code:load_abs after OTP boot: placing the complete fixture directory first on
-OTP's startup path would shadow kernel modules with unrelated fixtures. The
-initial incorrect path invocation and corrected passing oracle are both retained
-under the slot target's tmp/f274 log directory with tool versions and commands.
-These are fixture checks, not scheduler correctness or performance evidence.
+OTP's startup path would shadow kernel modules with unrelated fixtures. These are fixture checks, not scheduler correctness or performance evidence.
 
 ## Source-prepared callback qualification
 

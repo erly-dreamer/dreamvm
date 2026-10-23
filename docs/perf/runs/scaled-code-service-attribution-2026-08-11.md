@@ -2,8 +2,7 @@
 
 ## Decision
 
-Do not optimize the explicit code service for the current compiler residual.
-The positive scaled-minus-control sums of whole-operation wall elapsed remain
+Do not optimize the explicit code service for the current compiler residual. The positive scaled-minus-control sums of whole-operation wall elapsed remain
 below 0.3% of the preceding uninstrumented task-clock authority. The current
 profile places the entire runtime worker pool at 2.03% at its highest and below
 the performance plan's 2% integrated floor otherwise, before isolating
@@ -20,8 +19,7 @@ imports, handles, or recording branches.
 ## Subjects and output identity
 
 The subjects and controls match the preceding
-[scaled compiler attribution](scaled-elixir-compiler-attribution-2026-08-11.md).
-Both diagnostic binaries use the release profile, unsafe arena, embedded OTP,
+[scaled compiler attribution](scaled-elixir-compiler-attribution-2026-08-11.md). Both diagnostic binaries use the release profile, unsafe arena, embedded OTP,
 embedded Elixir, embedded source, jemalloc, and `test-observability`. The JIT
 binary additionally enables `unsafe-jit`.
 
@@ -38,10 +36,6 @@ The Plug byte count differs from the preceding run, while source, lock, and
 current-mode outputs remain identical. This record uses its own exact output
 identity and does not treat the earlier byte count as current evidence.
 
-The [machine-readable sidecar](scaled-code-service-attribution-2026-08-11.json)
-retains binary and fixture digests, every nonzero raw row, the fixed operation,
-fallback, terminal, and field orders, and every runtime and output digest.
-
 ## Counter contract
 
 Each trapped submission belongs to one of 18 closed operation classes and
@@ -57,8 +51,7 @@ per configured scheduler, then waits for every reservation and consumes and
 resets the observer once. A bounded scheduler detach skips the take and report.
 
 Synchronous fallbacks use four fixed classes. Rows contain no module,
-application, function, process, term, bytecode, address, or other identity.
-The fixed operation set is the only label set. Counters saturate and the report
+application, function, process, term, bytecode, address, or other identity. The fixed operation set is the only label set. Counters saturate and the report
 states whether saturation occurred.
 
 Queue wait, preparation, apply, lock wait, and whole-operation durations are
@@ -105,7 +98,7 @@ command was:
 
 ```console
 env \
-  ERL_LIBS=/home/devuser/projects/dreamvm/acceptance/phoenix_app/_build/prod/lib \
+  ERL_LIBS=<working-directory> \
   ELIXIR_ERL_OPTIONS='+S 1:1' \
   DREAMVM_PERF_RUNTIME_JSON=/absolute/plug-MODE-runtime.json \
   /absolute/dreamvm-MODE-observe elixir -e \
@@ -116,7 +109,7 @@ The Plug control changed the output path and expression:
 
 ```console
 env \
-  ERL_LIBS=/home/devuser/projects/dreamvm/acceptance/phoenix_app/_build/prod/lib \
+  ERL_LIBS=<working-directory> \
   ELIXIR_ERL_OPTIONS='+S 1:1' \
   DREAMVM_PERF_RUNTIME_JSON=/absolute/plug0-MODE-runtime.json \
   /absolute/dreamvm-MODE-observe elixir -e \
@@ -124,7 +117,7 @@ env \
 ```
 
 Here `/absolute` expanded to
-`/home/devuser/dream-slot-3-disk/perf-code-service-attribution`. Each row is one
+`<working-directory>`. Each row is one
 stopped counter snapshot. Runs were mode-blocked, unpinned, and executed on an
 active host under the `powersave` governor. There is no median or statistical
 aggregation. The earlier uninstrumented perf run remains the integrated time
@@ -141,7 +134,7 @@ independent feature-off erasure check:
 
 ```console
 cargo build -p dreamvm-cli --release
-nm -C /home/devuser/dream-slot-3-disk/release/dreamvm | \
+nm -C <working-directory> | \
   rg 'CodeServiceObservation|code_service_observation'
 ```
 
@@ -180,8 +173,7 @@ Whole-operation elapsed sums provide a conservative routing signal only:
 
 These ratios divide one instrumented, control-subtracted elapsed sum by the
 preceding uninstrumented task clock. They do not turn overlapping wall time
-into CPU attribution, and control subtraction includes run-to-run boot noise.
-The negative EEx JIT difference demonstrates that uncertainty directly.
+into CPU attribution, and control subtraction includes run-to-run boot noise. The negative EEx JIT difference demonstrates that uncertainty directly.
 
 The preceding flat profiles place all displayed `tokio-rt-worker` worker rows,
 including unrelated work, at 1.93% and 2.03% for EEx interpreter and JIT, and

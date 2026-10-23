@@ -8,7 +8,8 @@ The unresolved decision is whether derived PID-to-socket lookup pays for its
 admission, liveness, allocation, and synchronization costs by avoiding unrelated
 socket scans on process exit. Keep or reject that one decision after normal
 release A/A and seven interleaved A/B repetitions. Delete the private selector
-and losing implementation after selection; preserve source and raw evidence.
+and losing implementation after selection. Git retains the source; record
+useful findings concisely and keep raw captures outside the repository.
 
 ## Original authority and lookup lifetime
 

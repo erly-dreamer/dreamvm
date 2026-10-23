@@ -9,9 +9,7 @@ waiter ceilings. The selected values are reservation ceilings. They allocate
 no memory, create no store, and grant no mapping, binding, publication, or
 invocation authority.
 
-The representative packet contains 1,415 inputs, 1,356 distinct module names,
-and 59 exact duplicate groups contributed by the Ready transcript and complete
-OTP root. Of the distinct candidates, 921 complete object emission, P1 load,
+ Of the distinct candidates, 921 complete object emission, P1 load,
 P2 seal, and final drop. Another 427 produce no native definitions. Eight fail
 object emission and remain typed interpreter fallbacks.
 
@@ -58,17 +56,6 @@ mise exec -- cargo xtask native-text-corpus \
   --output <target>/perf-aot-multivm/native-text-corpus-otp-full-plus-aot-probe.json
 ```
 
-The packet's internal content SHA-256 is
-`b1961cec6f8773738f4c938dd8bcf0ba96b0a245208fa15b6ed2884fa637b55f`.
-The serialized file SHA-256 is
-`4f8278cd18475baf98ee859cabeea10929f463d3d162b417a892f3956a6ade9e`.
-Its input SHA-256 is
-`ede0e8dc4e3e9a5cb6e3b997076422def843d8656e8c54cc22a9b4710b0af17a`.
-The provider fingerprint is
-`ee01ae1e53a6cc773265842c8f35520b005a587e8dae256bdbc4cf21dce91818`.
-The path-free build identity is exact and clean, using Rust 1.95.0 and
-Cranelift 0.133.1 for `x86_64-unknown-linux-gnu` with a 4,096-byte page.
-
 ## Successful unique-artifact evidence
 
 All available requested-byte and lifecycle arithmetic is exact and
@@ -111,16 +98,14 @@ high-water unavailable.
 
 ## Selected envelope
 
-The sequential corpus measures no concurrent builds and observes no waiters.
-It therefore supplies no empirical concurrency or fan-in values. The entry cap
+The sequential corpus measures no concurrent builds and observes no waiters. It therefore supplies no empirical concurrency or fan-in values. The entry cap
 is the next power of two above the 1,356-module population. Byte ceilings are
 the next power-of-two MiB bounds above the observed successful totals or
 maxima.
 
 The in-flight and joiner limits are conservative admission policy, not corpus
 measurements. Eight in-flight builds bound simultaneous maximum declarations
-at the selected 32 MiB retained and 64 MiB transient aggregate byte ceilings.
-The 128-joiner per-build ceiling bounds singleflight fan-in. The VM-wide joiner
+at the selected 32 MiB retained and 64 MiB transient aggregate byte ceilings. The 128-joiner per-build ceiling bounds singleflight fan-in. The VM-wide joiner
 ceiling is the checked, reachable product `8 * 128 = 1,024`; it adds no
 unobserved concurrency claim. The store remains future work, so all refusals
 preserve the interpreter rather than becoming VM correctness failures.
@@ -149,8 +134,7 @@ arithmetic enforces that retained bytes equal text plus material plus metadata,
 transient bytes contain the object reservation, every artifact limit fits its
 aggregate limit, and count and byte additions cannot overflow. Eight maximum
 pre-build declarations exactly fill the 32 MiB retained and 64 MiB transient
-aggregate reservations. None of these values preallocates storage.
-Those eight builds at 128 joiners each also exactly fill the reachable 1,024
+aggregate reservations. None of these values preallocates storage. Those eight builds at 128 joiners each also exactly fill the reachable 1,024
 VM-wide joiner ceiling; the next joiner is refused.
 
 | Simultaneous VMs | Retained ceiling | Transient ceiling | Combined logical ceiling |
@@ -160,11 +144,9 @@ VM-wide joiner ceiling; the next joiner is refused.
 | 20 | 640 MiB | 1.25 GiB | 1.875 GiB |
 
 These are logical requested-byte ceilings if every VM reaches its limit at the
-same time. They are not committed memory, RSS, or complete host physical cost.
-The unavailable physical dimensions remain outside the arithmetic rather than
+same time. They are not committed memory, RSS, or complete host physical cost. The unavailable physical dimensions remain outside the arithmetic rather than
 being assigned fabricated constants.
 
-The population covers the pinned OTP product and one generated application.
-It does not prove exhaustive user-application sizing. A candidate outside any
+The population covers the pinned OTP product and one generated application. It does not prove exhaustive user-application sizing. A candidate outside any
 selected declaration or aggregate budget must receive a typed refusal and run
 in the interpreter.

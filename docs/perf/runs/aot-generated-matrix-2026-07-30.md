@@ -39,9 +39,7 @@ time.
 | Typed float fallback | 19,349,535,777 | 19,348,384,359 | 1.000060 |
 
 Retained and fallback workload relative standard deviations were 0.00 percent
-and 0.06 percent for mutual recursion, and 0.00 percent for both float rows.
-The retained-resume fix therefore removes the earlier instruction regression.
-The effectively neutral typed-fallback control supports attribution to retained
+and 0.06 percent for mutual recursion, and 0.00 percent for both float rows. The retained-resume fix therefore removes the earlier instruction regression. The effectively neutral typed-fallback control supports attribution to retained
 text rather than an unmatched executable or runtime policy.
 
 Pinned OTP net instructions were 12,006,047,664 for mutual recursion and
@@ -75,11 +73,5 @@ seconds, but it is not a product build-time row.
 
 The host had 32 available logical CPUs with `powersave` governors. Concurrent
 gates materially changed load during the campaign, and the readiness samples
-remain noisy. No AOT build-time, startup, fault, or RSS advantage is claimed.
-A quiet-host rerun remains required before those rows can close the broader A4
+remain noisy. No AOT build-time, startup, fault, or RSS advantage is claimed. A quiet-host rerun remains required before those rows can close the broader A4
 measurement gate.
-
-The [canonical schema-v3 report](aot-generated-matrix-2026-07-30.json) contains
-the clean source provenance, toolchain and host inventory, ordered samples,
-exact fixture and executable digests, and all counter baselines. Its SHA-256 is
-`1d87ded138980a3a7433965ccea20961bf24e91b872d86c3c815172de7fbd36b`.

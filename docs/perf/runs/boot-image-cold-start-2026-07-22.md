@@ -4,8 +4,7 @@ The bounded hybrid archive is a real startup improvement. Storing the 202 BEAM
 entries selected by OTP's own no-dot boot script reduced the primary embedded
 CLI median by 3.25% and the integrated boot-to-ready estimate by 8.00%, while
 adding 2,028,592 bytes to the embedded archive. It improved every measured
-Erlang, Elixir, and Gleam workload in both image modes by 1.96% to 4.70%.
-Those policy comparisons use separate policy-specific executables. This is
+Erlang, Elixir, and Gleam workload in both image modes by 1.96% to 4.70%. Those policy comparisons use separate policy-specific executables. This is
 enough evidence to promote the hybrid policy in a separate implementation
 change.
 
@@ -108,8 +107,7 @@ counter, or memory result.
 
 ## Counters and resources
 
-Counters are repeated-run means from `perf stat -r 10`, with perf-reported RSD.
-Every event ran 100% of the time. Instruction RSD was at most 0.01%, cycle RSD
+Counters are repeated-run means from `perf stat -r 10`, with perf-reported RSD. Every event ran 100% of the time. Instruction RSD was at most 0.01%, cycle RSD
 at most 0.22%, and task-clock RSD at most 0.36%. Resource wall time, peak RSS,
 and fault fields are medians over ten repetitions. Resource collection is an
 independent corroborating lane, not the primary AB/BA row.
@@ -162,19 +160,6 @@ Exact identities:
 - Stored executable: `a28b0d63432c3136db18cf705a58733e026e54ded127c5c7257b3ccd46fa1b01`.
 - Deflated-paired BootImage: `fdfff7e7aac6cfc18dbf85b640392c1827a8d0d83889365b929b09c1227fce4b`.
 - Stored-paired BootImage: `9749ced14c9e312adb7e44ed7e3abb589f870902ab49328c1924a2dc496e6f19`.
-
-## Raw evidence
-
-The canonical schema-v4 reports retain every ordered observation, confidence
-interval, counter repeat/RSD, resource value, diagnostic digest, command
-description, archive method/byte total, toolchain version, host identity, and
-CPU provenance:
-
-- [Deflated report](boot-image-cold-start-2026-07-22-deflated.json), SHA-256
-  `5af0828ed24436faea18ed32d2c95951237d90606a9699f257c28aa9334aa7c4`.
-- [Stored boot-BEAM report](boot-image-cold-start-2026-07-22-boot-beams-stored.json),
-  SHA-256
-  `7a22c29ca1731f12956aa09d49b96e7cefdcdae33a637ed7b5fa2141915a9527`.
 
 ## Decision
 

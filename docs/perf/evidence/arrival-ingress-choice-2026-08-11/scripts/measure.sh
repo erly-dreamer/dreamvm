@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+ROOT=${PACKET_ROOT:?set PACKET_ROOT to an external working copy of this prototype}
+# Copy this historical prototype packet outside the checkout before running it.
+if git -C "$ROOT" rev-parse --show-toplevel >/dev/null 2>&1; then
+  echo "copy this packet to a working directory outside any Git checkout" >&2
+  exit 1
+fi
 BIN="$ROOT/artifacts/arrival-bench"
 RAW="$ROOT/results/raw"
 CPU_P1=${ARRIVAL_BENCH_CPU_P1:-0}
@@ -56,8 +61,6 @@ fi
   getconf PAGESIZE
   rustc -Vv
   cargo -V
-  git -C /home/devuser/projects/dreamvm/.claude/agent-pool/slot-2 rev-parse HEAD
-  git -C /home/devuser/projects/dreamvm/.claude/agent-pool/slot-2 rev-parse 'HEAD^{tree}'
   cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null || true
   cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
 } > "$ROOT/results/environment.txt"

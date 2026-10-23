@@ -11,8 +11,7 @@ exponent sign1 and at most3 exponent digits. The existing31-character field
 cannot reject a finite value. Ordinary float formatting remains unchanged.
 
 Default-feature release executables, CPU2, one million scalar operations per
-leg, seven alternating A/A pairs followed by seven alternating A/B pairs.
-The same private workload validates independent generic ETF bytes and widths
+leg, seven alternating A/A pairs followed by seven alternating A/B pairs. The same private workload validates independent generic ETF bytes and widths
 before timing, and black-boxes full results. `scripts/perf-fixed-compare.py`
 checks equal digests, counter units and >=99.5% scheduling and records host
 CPU counters around every leg. The window was mostly idle with no Rust/workflow
@@ -34,20 +33,11 @@ First/last non-Latin-1 names improve both work and CPU time. The maximal
 Latin-1 boundary retains the same two scans with changed ordering: CPU median
 +0.757%, ranges 346.75–351.01 and 349.04–356.72 ms. This small boundary trade is
 retained explicitly; short/default names are comparable or better. The simpler
-UTF-8 fallback removes unnecessary work without a cache or new representation.
-Legacy float-size queries improve about 98%, and ordinary/V2 control medians
+UTF-8 fallback removes unnecessary work without a cache or new representation. Legacy float-size queries improve about 98%, and ordinary/V2 control medians
 remain comparable: ordinary float CPU +0.084% with overlapping 696.34–702.73 and
 698.95–702.12 ms ranges; V2 size CPU unchanged and wire CPU +0.144%, both with
 overlapping ranges. Acceptance uses the current code and observed trade, without
 an arbitrary minimum gain or a claim that every control improves.
-
-The [packet](etf-scalar-accepted-2026-10-14.json) retains every sample, binary
-digest, exact command, input count, A/A range and host evidence. Both candidates
-were frozen before their first run; the unchanged scalar helpers remain in the
-current code. Later buffer-handoff work does not alter these scalar algorithms.
-Replay the named frozen executables using `scripts/perf-fixed-compare.py`
-with `DREAM_ETF_PERF_CASE=<case>`, `DREAM_ETF_PERF_ITERS=1000000` and
-`-- --ignored --exact selected_encode::perf::scalar_encoding --nocapture`.
 
 Validation covers minor versions 0/1/2, maximal Latin-1/UTF-8 names, signed zeros,
 subnormal and maximal finite values and nonfinite rejection. Current 43 ETF tests

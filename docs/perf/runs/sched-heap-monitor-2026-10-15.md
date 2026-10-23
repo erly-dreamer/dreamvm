@@ -4,8 +4,7 @@ Retain the original scheduler implementation. The monitor-only post-slot heap
 observation is genuinely unused on noncollecting slots, and assembly retains
 its helper call before the later collection check. Neither a separate guard nor
 sharing the existing self-GC completion branch establishes a target CPU/cycle
-improvement in the matched comparisons. No fixed percentage threshold is used.
-The [owning rejected ledger](../rejected/dreamvm-sched.md) carries both variants,
+improvement in the matched comparisons. No fixed percentage threshold is used. The [owning rejected ledger](../rejected/dreamvm-sched.md) carries both variants,
 complete measurements, source sketches and reopen conditions.
 
 ## Work and evidence
@@ -19,17 +18,13 @@ and failure reports prevent a peer panic from wedging a barrier.
 Tail runs one jit_tailchain compute job per owner. Yield runs short processes
 calling real selected erlang:yield/0. Allocation returns the length of a live
 20000-element list; explicit self-GC calls real minor collection. Default-
-release smokes and every comparison leg check exact results and logical slots.
-The feature-enabled separate census proves target slots without collection and
+release smokes and every comparison leg check exact results and logical slots. The feature-enabled separate census proves target slots without collection and
 actual collecting controls; its counters are absent from timed binaries. The
-short allocation8/four row has two jobs per owner; it is not long steady state.
-Long allocation32/four has eight per owner, still a bounded control.
+short allocation8/four row has two jobs per owner; it is not long steady state. Long allocation32/four has eight per owner, still a bounded control.
 
-Commands include construction, loading, spawning, result checks and teardown.
-They do not measure an isolated header lookup, mutex, wake latency or application
+Commands include construction, loading, spawning, result checks and teardown. They do not measure an isolated header lookup, mutex, wake latency or application
 throughput. CPU is wait4 child user+system time. Userspace instructions/cycles
-include the common launcher; raw perf task-clock, ranges, complete outputs and
-host snapshots are retained. All rows use seven alternating A/A pairs before
+include the common launcher. All rows use seven alternating A/A pairs before
 seven alternating A/B pairs, CPU2 or CPUs2–5, default release and System
 allocation. No builds or other timing campaigns run concurrently. Pinned OTP
 independently confirms compute results, yield=true, live-list length20000 and
@@ -37,7 +32,7 @@ minor self-GC=true. Erly and lock/toolchain identities are recorded.
 
 The first smoke wrapper used the previous experiment's occupancy field in a
 print label and stopped after one successful input. No decision timing ran;
-its partial log and exclusion note are retained. The corrected full eight-input
+The corrected full eight-input
 smoke passes for each peer, and every longer input passes for both frozen
 original and MERGED executables. Longer comparisons reuse those exact binaries
 under a separately committed input revision; they never overwrite short rows.
@@ -47,8 +42,7 @@ under a separately committed input revision; they never overwrite short rows.
 Separate-guard target yield CPU is -0.013%/-0.178%, cycles -0.064%/+0.796%;
 compute CPU is +1.731%/+0.711%. MERGED short yield CPU is +0.402%/-0.292%,
 cycles +0.379%/-0.062%. Longer MERGED yield removes 0.458%/0.387%
-instructions but is +0.849%/+0.613% CPU and +0.394%/+0.656% cycles.
-Four-owner A/A CPU +1.323% prevents calling the latter an established cost
+instructions but is +0.849%/+0.613% CPU and +0.394%/+0.656% cycles. Four-owner A/A CPU +1.323% prevents calling the latter an established cost
 or parity bound. Longer tail CPU is +0.772%/+0.505%, with A/A +0.785%/
 +0.114%. Longer allocation4 costs +2.980% CPU/+3.013% cycles, with A/A
 CPU -2.307%. Longer self-GC4 improves CPU1.682%/cycles1.864%; the complete
@@ -58,9 +52,7 @@ not make the original easier to read, so an unqualified tie is not selected.
 
 Both private peers, selectors and their temporary workload are deleted. The
 production scheduler files match the source before this experiment byte for
-byte. The [index](sched-heap-monitor-2026-10-15.json) and compressed packet bind
-three frozen source trees/binaries, exact compile environments, all24 rows,
-inspection scripts and output, guards and exclusions. Git retains historical
+byte. Git retains historical
 workload sources for replay. No public behavior or API changes; no backlog entry.
 
 Private unit selection does not affect the production library used by separate

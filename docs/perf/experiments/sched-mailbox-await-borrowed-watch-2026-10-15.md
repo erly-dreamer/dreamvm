@@ -2,12 +2,12 @@
 
 `cargo bench -p dreamvm-sched --bench mailbox_await --features mailbox-await-bench`
 builds the ordinary-library workload with the selected borrowed scan and scalar
-deadline observation. The fixed inputs are in
-[`sched-mailbox-await-borrowed-watch-inputs-2026-10-15.json`](sched-mailbox-await-borrowed-watch-inputs-2026-10-15.json).
+deadline observation.
 The historical comparison added the direct `mailbox-await-borrowed-watch`
 feature to a baseline that already used the scalar deadline getter. That
 selector and its duplicate owned scan implementation have been removed;
-replaying the historical comparison requires its preserved source and binaries.
+replaying the historical comparison requires reconstructing that source from
+Git history and building both peers.
 The maintained workload runs the selected implementation without optional
 observers or a test-configured library.
 

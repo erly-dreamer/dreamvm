@@ -13,8 +13,7 @@ The identical shim-spill mechanic `get_list`/`put_list` already ship:
 - **get_tuple_element / put_tuple2**: a Y-register src / element decodes directly
   (`encode_process_operand` -> the shim's `decode_operand` reads a Y slot); a
   Y-register dst is built into a per-call-site scratch X slot then copied to its
-  Y slot with `shim_move_x_y` (the same mechanic the BIF Y-dst path ships).
-  Admitted in leaf, recursion, and process regions (the shared lowering handles
+  Y slot with `shim_move_x_y` (the same mechanic the BIF Y-dst path ships). Admitted in leaf, recursion, and process regions (the shared lowering handles
   all three). More permissive than `get_list`/`put_list`, which each widened only
   one direction. W3 admits BOTH the Y src and the Y dst.
 - **swap**: a Y operand routes through two scratch X slots (1019/1020) + the move
@@ -45,8 +44,7 @@ Real OTP-compiled shapes (`jit_ytuple` fixture), all now admit + byte-identical
 to the interpreter (`tests/w3_ytuple`):
 - `firstsum/1`: `get_tuple_element` Y-src.
 - `pairbuild/1`: `put_tuple2` Y-source.
-- `nest/1`: `put_tuple2` Y-dest + Y-source.
-Constructed-IR `w3_swap` covers X<->Y and Y<->Y swap. Full
+- `nest/1`: `put_tuple2` Y-dest + Y-source. Constructed-IR `w3_swap` covers X<->Y and Y<->Y swap. Full
 `dreamvm-jit-cranelift` suite (162 tests) green both build configs; the pre-W3
 `swap_with_y_reg_operand_deopts` test is retargeted to assert compilation now
 succeeds.

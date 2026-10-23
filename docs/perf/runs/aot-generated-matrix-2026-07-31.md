@@ -1,7 +1,6 @@
 # Generated AOT workload matrix: 2026-07-31
 
-This A4 run repeats the generated-release matrix on an otherwise idle host.
-It closes the measurement inventory for the current private AOT boundary:
+This A4 run repeats the generated-release matrix on an otherwise idle host. It closes the measurement inventory for the current private AOT boundary:
 build time, retained object and executable size, readiness, faults, RSS, and
 representative instruction counts all have current-tree evidence. It does not
 close semantic certification or make AOT a supported user workflow.
@@ -38,8 +37,7 @@ time.
 | Typed float fallback | 19,349,108,224 | 19,347,760,083 | 1.000070 |
 
 Retained and fallback workload relative standard deviations were 0.00 percent
-and 0.08 percent for mutual recursion, and 0.00 percent for both float rows.
-The retained result reproduces the earlier resume-fixed attribution. The
+and 0.08 percent for mutual recursion, and 0.00 percent for both float rows. The retained result reproduces the earlier resume-fixed attribution. The
 neutral typed-fallback control supports attribution to retained text rather
 than an unmatched executable or runtime policy.
 
@@ -86,8 +84,3 @@ product claim.
 The measurement inventory is complete enough for the eventual product
 decision. That decision remains blocked on the open semantic matrix, not on a
 missing wall or procfs row.
-
-The [canonical schema-v3 report](aot-generated-matrix-2026-07-31.json) contains
-source provenance, toolchain and host inventory, ordered samples, exact fixture
-and executable digests, and all counter baselines. Its SHA-256 is
-`886dfa51db13fc15c5ef07879cf8bc23c260c4dea6eea60e4f6e5eed9b55e512`.

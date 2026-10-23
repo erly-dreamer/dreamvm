@@ -1,9 +1,7 @@
 # Broad native machine-child transport rejected
 
-Reject the measured tagged ABI 2.1 implementation as a broad default.
-The initial cross-module run improves, but Fibonacci costs substantially
-more CPU and instructions in both the initial run and independent confirmation.
-The actual linked-call mechanism remains promising; narrower placement remains
+Reject the measured tagged ABI 2.1 implementation as a broad default. The initial cross-module run improves, but Fibonacci costs substantially
+more CPU and instructions in both the initial run and independent confirmation. The actual linked-call mechanism remains promising; narrower placement remains
 under investigation. This is an early frozen-source hypothesis result, not
 historical recovery, current-tip qualification, a global speedup or S4 completion.
 
@@ -60,24 +58,19 @@ reviews are clean after process-name truncation and timeout-group fixes; no
 timing precedes those fixes. Each initial row runs one warm leg per product,
 then seven A/A and seven A/B pairs. Separate confirmations of the two controls
 use eleven pairs of each kind on unchanged operands. Phases remain separate;
-A/A is not subtracted. All 182 records, including warm legs, remain available.
-ELF-child wait4 user plus system CPU excludes Python. Perf user instructions,
+A/A is not subtracted. All 182 records, including warm legs, remain available. ELF-child wait4 user plus system CPU excludes Python. Perf user instructions,
 cycles and separately retained perf task-clock inherit the wrapper and child.
 
-The AMD RYZEN AI MAX+ 395 host uses Linux 7.1.6-arch1-1 and perf 7.1.1-1.
-Work is pinned to CPU 8, sibling 24, with powersave governor; orchestration uses
+The AMD RYZEN AI MAX+ 395 host uses Linux 7.1.6-arch1-1 and perf 7.1.1-1. Work is pinned to CPU 8, sibling 24, with powersave governor; orchestration uses
 CPU 0. The quiet-window record explicitly says the root gate is interrupted
 and its process group terminated, with all worker commands complete. It does
-not claim a green gate. Process guards report no compiler/test/OTP workers.
-Raw UTC timestamps place initial sampling at 2026-10-21 23:55 and confirmation
+not claim a green gate. Process guards report no compiler/test/OTP workers. Raw UTC timestamps place initial sampling at 2026-10-21 23:55 and confirmation
 at 23:56; this report is dated the following day.
 
 Initial endpoint whole-host/CPU8/CPU24 busy fractions are
 3.398%/76.260%/0.000%; confirmation is 3.375%/76.787%/0.136%. These include
 workload occupancy. Initial 1/5/15-minute loads change from 1.16/2.82/4.04 to
-1.19/2.69/3.96; confirmation changes from 1.79/2.47/3.77 to 1.48/2.36/3.71.
-Complete monitor, topology, process and per-sample snapshots remain in the
-packet. Sampling cannot exclude every short unrelated task.
+1.19/2.69/3.96; confirmation changes from 1.79/2.47/3.77 to 1.48/2.36/3.71. Sampling cannot exclude every short unrelated task.
 
 ## Results and decision
 
@@ -97,34 +90,21 @@ shared-host effects limit inference; no multiple-comparison adjustment applies.
 
 Fibonacci confirmation shows substantial A/A CPU drift (+4.291%); the exact
 CPU percentage should not be treated as stable. Its roughly 44.47% instruction
-increase persists independently and is decisive against broad placement.
-Nested confirmation's paired CPU interval includes zero and its small median
+increase persists independently and is decisive against broad placement. Nested confirmation's paired CPU interval includes zero and its small median
 cost is comparable to A/A variation. It does not establish a precise CPU loss;
 the roughly 8.86% instruction increase remains visible. The cross-module gain
 supports investigating the linked-call mechanism with narrower admission,
 without accepting its cost on all integer entries.
 
-RSS ranges overlap in every row. Exact medians and ranges remain in the packet.
-There is no allocation-count, allocator-byte or memory-saving claim.
+RSS ranges overlap in every row. There is no allocation-count, allocator-byte or memory-saving claim.
 
-## Qualification and preserved evidence
-
-The [compressed packet](native-machine-child-transport-2026-10-22.json.zst)
-contains all raw runs/stdout/stderr, holds and host series, original/adapted
-harnesses, wait4/RSS wrapper, initial/confirmation drivers and hashes, adaptation
-records, exact build snapshots/full Cargo JSON/composition, helper sources,
-source patch, manifests, smokes and original fixture source/BEAM bytes. Every
-asset has a hash and length. ELF bytes are omitted; identity and size remain.
-The bootstrap/monitor computation is included. Product/composition QA and both
-harness reviews are conversation-reported clean, with raw product records
-preserved rather than reconstructed.
+## Qualification
 
 The author reports generated runtime proofs with native compilation and
 registry=3, epoch=1 and cold-scalar=1 observations, actual BigInt/Float/Atom entry returning
 status 3 at the original child guard (Label 2, offset 4), matching native and
 interpreter results/traces/reductions, and active-breakpoint refusal before
-entry. The final raw proof transcript is not available in these artifacts.
-Earlier raw runtime logs are included with explicitly unpinned provenance;
+entry. The final raw proof transcript is not available in these artifacts. Earlier raw runtime logs are included with explicitly unpinned provenance;
 they do not substitute for that final receipt. Independent source-proof
 reviews are reported clean. Broader runtime, low-budget and full-release
 qualification remain pending. No source-only S4 completion, historical

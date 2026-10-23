@@ -1,36 +1,17 @@
 # Safe ResidentBox physical-choice report
 
-This is scratch evidence outside the DREAM worktree. The prototype has no
+This is a historical prototype report. The prototype has no
 production consumer. This report recommends an ADR amendment but does not make
 or implement a durable project decision.
 
 ## Frozen boundary
 
-The frozen inputs and exact commands are:
-
-- `/home/devuser/dream-slot-2-disk/tmp/resident-choice-prototype/Cargo.toml`
-- `/home/devuser/dream-slot-2-disk/tmp/resident-choice-prototype/src/main.rs`
-- `/home/devuser/dream-slot-2-disk/tmp/resident-choice-prototype/run-evidence.sh`
-- `/home/devuser/dream-slot-2-disk/tmp/resident-choice-prototype/run-evidence-100k.sh`
-
-The source SHA-256 is
-`5c6545b67f8697b13e6b149329b5077057bd754339ea94a4acc6e4950565bdaa`.
-The release binary SHA-256 is
-`0fd02c67cd8f6c4ac41865b27129c42740fbb44488cd5be37ffcf059fa6255e8`.
-The host is an AMD Ryzen AI MAX+ 395. The compiler is Rust 1.95.0 and perf is
-7.1.1. Commands pin CPU 0 and use `perf stat -x, -r 5`.
-
-The release binary was built with:
-
-```console
-CARGO_TARGET_DIR=/home/devuser/dream-slot-2-disk/resident-choice-target \
-  cargo build --release \
-  --manifest-path /home/devuser/dream-slot-2-disk/tmp/resident-choice-prototype/Cargo.toml
-```
-
-The two scripts contain every evidence-execution command. Raw CSV, stdout,
-stderr, environment, and validation outputs are retained beside this report.
-The manifest is generated only after this report is frozen.
+The preserved prototype source and replay manifest are in the parent directory.
+The host was an AMD Ryzen AI MAX+ 395, with Rust 1.95.0 and perf 7.1.1.
+Commands pinned CPU 0 and used `perf stat -x, -r 5`. The parent
+[README](../README.md) provides portable build and workload examples. The
+historical run scripts describe the compared operations; raw session captures
+and host-specific manifests are not retained here.
 
 ## What is compared
 

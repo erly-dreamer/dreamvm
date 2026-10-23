@@ -14,8 +14,7 @@ microbenchmarks.
 - After: the integrated state after the terminal and allocation evidence
   landed.
 
-The subjects include later correctness fixes on top of the original cut.
-Results therefore describe these two repository states; they do not attribute
+The subjects include later correctness fixes on top of the original cut. Results therefore describe these two repository states; they do not attribute
 a delta to one commit.
 
 ## Environment and method

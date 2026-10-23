@@ -3,19 +3,15 @@
 Select the existing queue-readiness check before resolving erl_signal_server
 and claiming the OS-signal queue, only when this scheduler has no retained
 fanout holder. The ordinary async-I/O pass reaches this drain every logical
-slot. An empty observation now avoids the atom/name lookups and queue mutex.
-Positive observations keep the existing claim and recipient snapshot. No owner,
+slot. An empty observation now avoids the atom/name lookups and queue mutex. Positive observations keep the existing claim and recipient snapshot. No owner,
 queue, cache, allocation path or layout is added. The experiment selector is
-deleted; the owning workload remains behind a direct default-off bench feature.
-Documentation effect: maintainer-only implementation and evidence; public API
+deleted; the owning workload remains behind a direct default-off bench feature. Documentation effect: maintainer-only implementation and evidence; public API
 and BEAM behavior are unchanged.
 
 The existing Relaxed queue count is only a readiness hint. A producer can race
-a false observation; later ordinary polls retain the existing progress bound.
-The actual watcher enqueues without notifying a scheduler. Watcher arms run
+a false observation; later ordinary polls retain the existing progress bound. The actual watcher enqueues without notifying a scheduler. Watcher arms run
 before the drain, retained fanout bypasses the new check, and parking/wakes are
-unchanged. Source review confirms atom/name lookups have no required side effect.
-The new concurrent-publication regression checks empty-poll watcher-arm service
+unchanged. Source review confirms atom/name lookups have no required side effect. The new concurrent-publication regression checks empty-poll watcher-arm service
 and exact ordered delivery of 32 alternating signal occurrences. Existing tests
 cover retained fanout, peer claims, subscriber pruning, dropped-holder retry,
 server policy and VM isolation.
@@ -25,8 +21,7 @@ candidate feature. The final ordinary source has no experiment selector and
 uses the same features as the frozen original baseline. All called libraries
 are ordinary release optimization 3, test=false, without optional observers,
 System allocator. Cargo marks the bench main artifact test=true; the called
-library is not test-configured. All builds, source/fixture/input hashes, binary
-hashes and features are bound in the index and raw packet.
+library is not test-configured.
 
 The 24 planned rows plus three unchanged-binary repeats each have seven pinned
 A/A pairs, seven interleaved A/B pairs and two warm samples. Twelve representative
@@ -37,8 +32,7 @@ scheduler destruction are included. All three builds pass all 24 small smoke
 shapes with matching occurrence/recipient digests.
 
 Workers operate actual SchedulerSet siblings on CPU 2 or CPUs 2–5, sharing one
-VM queue/registry. Native/server recipients are taskless constructed residents.
-Queued cases push real occurrences before running. Claimed cases retain a real
+VM queue/registry. Native/server recipients are taskless constructed residents. Queued cases push real occurrences before running. Claimed cases retain a real
 peer claim until the fixed-count main polling finishes, then release/deliver it
 in included cleanup. Stream cases push through the actual watcher publication
 boundary on CPU 6 without notification. Main-phase poll/slot counts remain in
@@ -66,37 +60,27 @@ both signs. The read/branch is real added work, accepted against the simple
 empty-path savings. No attributable compute gain or exact timing parity claim.
 
 Experimental peak RSS changes span -1.245% to +1.561%. No algorithmic storage
-owner changes, allocation reduction or application memory saving is established.
-Linked section totals shrink by 12,344 bytes in the experimental executable;
-this does not quantify resident application memory. Production RSS and section
-sizes are retained separately below and in the packet.
+owner changes, allocation reduction or application memory saving is established. Linked section totals shrink by 12,344 bytes in the experimental executable;
+this does not quantify resident application memory.
 
 No builds or active child-agent work ran during timing. The initial five-second
-precheck observed selected cores below 2.8% activity; its overwritten file is not
-retained, so the campaign's own before/after host and per-CPU records remain its
-raw host evidence. The retained repeat precheck is below 1.0%. Governors remain
+precheck observed selected cores below 2.8% activity; the repeat precheck observed activity below 1.0%. Governors remain
 powersave. A/A CPU variation reaches -6.712% on the contended empty helper;
-perfect host quietness and sub-percent conclusions are not asserted. Production
-precheck and every A/A control are retained separately.
+perfect host quietness and sub-percent conclusions are not asserted.
 
 Fresh-eyes review verifies source/ownership, the ingress cleanup correction,
-all experimental pairs, exact digests, profiles and recomputed summaries.
-Default scheduler library tests pass 480 with one existing skip. The broader
+all experimental pairs, exact digests, profiles and recomputed summaries. Default scheduler library tests pass 480 with one existing skip. The broader
 scheduler-only observer run passes 1,400 and fails one, with one skipped:
 `rust_host_action_retry_retains_rooted_front_until_exact_inventory_install`
-at selected_resident_action_retry.rs:269 expects delivery count 1 but sees 0.
-It repeats on the exact test target. A pre-gate control restores the previous
+at selected_resident_action_retry.rs:269 expects delivery count 1 but sees 0. It repeats on the exact test target. A pre-gate control restores the previous
 drain with the candidate cfg replaced by always-false cfg(any()) (the feature
 was removed at promotion), verifies that this is the only source difference,
-and reproduces the identical failure. Production source is restored afterward.
-Both logs are retained; no green integration-suite claim is made and no unrelated
+and reproduces the identical failure. Production source is restored afterward. no green integration-suite claim is made and no unrelated
 Rust-host change is included. All-target Clippy with required integration-test
-observers and ordinary library/bench Clippy pass, as does formatter/diff checking.
-The eleven earlier focused signal tests also pass.
+observers and ordinary library/bench Clippy pass, as does formatter/diff checking. The eleven earlier focused signal tests also pass.
 
 The ordinary-source replay confirms registered-server empty-slot CPU changes
--5.746%/-3.929%, cycles -4.669%/-3.894%, instructions -4.456%/-4.464%.
-Without the server, CPU is -2.134%/-1.982%. Claimed four-owner CPU +1.830%,
+-5.746%/-3.929%, cycles -4.669%/-3.894%, instructions -4.456%/-4.464%. Without the server, CPU is -2.134%/-1.982%. Claimed four-owner CPU +1.830%,
 cycles +3.909%, instructions +1.346% remain accepted positive-readiness cost;
 there is no stable claim of positive-path timing parity. Populated helper and
 slot CPU are -0.805%/-1.566%; stream slot CPU +0.143%. No attributable compute
@@ -105,20 +89,16 @@ gain is asserted. The production precheck is below 3.8% on selected cores.
 **The production component footprint cost is accepted explicitly.** Peak RSS
 increases 13.930–26.570% across the twelve rows. Two separate matched long-compute
 smaps pairs attribute executable-file RSS 21,040→28,464 KiB and
-20,672→28,272 KiB, while Pss_Anon is 5,316→5,328 KiB and 5,328→5,320 KiB.
-That is an actual roughly 7.3 MiB file-image residency increase, not a memory
+20,672→28,272 KiB, while Pss_Anon is 5,316→5,328 KiB and 5,328→5,320 KiB. That is an actual roughly 7.3 MiB file-image residency increase, not a memory
 saving or discarded noise. It does not establish application RSS cost or
 harmlessness under pressure. Linked production section totals shrink by 40
-bytes (text +24, BSS -64); no allocation path or storage owner changes.
-Profiler/smaps diagnostic commands are separate from ordinary timing, and no
+bytes (text +24, BSS -64); no allocation path or storage owner changes. Profiler/smaps diagnostic commands are separate from ordinary timing, and no
 allocation-count reduction is claimed. Acceptance rests on the small existing
 read/branch and demonstrated recurring empty-work saving, with this observed
 component memory cost retained. These affected-crate
 checks are not workspace-wide tests or release acceptance.
 
-The [index](sched-os-signal-gate-2026-10-15.json) and
-[raw packet](sched-os-signal-gate-2026-10-15.json.zst) retain all samples,
-controllers, host evidence and validation logs. Positive percentages mean more
+ Positive percentages mean more
 work/time. Component ratios cannot be added to earlier changes or substituted
 for full application recovery.
 

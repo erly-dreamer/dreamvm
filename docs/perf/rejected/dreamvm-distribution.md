@@ -170,7 +170,7 @@ with the same row arguments, pinned to CPU 2, using seven repetitions per
 phase. The invocation shape was:
 
 ```text
-python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <mode>
+python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <outside-repo-work/result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <mode>
 ```
 
 The population/mode rows were 0, 1, 7, 8, 9, 64, and 1024 for `tail`;
@@ -331,7 +331,7 @@ userspace counters; task-clock is whole-command milliseconds. Each row
 used the fixed comparison command:
 
 ```text
-python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <workload>
+python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <outside-repo-work/result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <workload>
 ```
 
 The host observer recorded 69 samples. CPU 2 steal deltas were zero;
@@ -530,7 +530,7 @@ causal host-load explanation.
 Each row used the fixed comparator in this form:
 
 ```text
-python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <workload>
+python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <outside-repo-work/result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <workload>
 ```
 
 The tables report absolute arm medians as `instructions / cycles /

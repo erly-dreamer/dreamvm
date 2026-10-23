@@ -6,13 +6,6 @@ shutdown. The 100,000-process attempt does not reach receiving inside the
 original 300-second bound. Neither result qualifies lightweight density or
 useful scheduler scaling.
 
-The [phase observations, identities and diagnostic](native-owner-service-population-2026-10-15.json)
-use a frozen ordinary release SDK example from
-`experiment/native-owner-service-population-20261015`. The default composition
-has `beam`, `default` and `native-processes`, without scoped term-control
-execution or the CLI allocation-origin provider. Source includes resident-owned
-native service, startup metadata and the integrated interop consumers.
-
 ## Complete 10,000-process observation
 
 All workers acknowledge CPU holds; the integrator verifies no compiler or test
@@ -39,8 +32,7 @@ This closes the completion gap in the
 for this input. It is a different source with startup and interop changes, not
 a matched A/B speed result. Occupied heap words exclude other Rust allocations
 and retained capacity. Logical reclamation and exact capture drops do not prove
-physical backing returned to the OS; RSS remains near its receiving level.
-The new startup dictionary allocation scope is under investigation separately.
+physical backing returned to the OS; RSS remains near its receiving level. The new startup dictionary allocation scope is under investigation separately.
 
 ## Bounded 100,000-process attempt
 

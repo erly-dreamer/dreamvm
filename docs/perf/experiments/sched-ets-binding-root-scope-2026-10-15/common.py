@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import tomllib
 import os
 from pathlib import Path
 import re
@@ -9,7 +10,7 @@ import subprocess
 import time
 
 TOOL_DIR = "docs/perf/experiments/sched-ets-binding-root-scope-2026-10-15"
-INPUT = "docs/perf/experiments/sched-ets-binding-root-scope-inputs-2026-10-15.json"
+INPUT = "docs/perf/experiments/sched-ets-binding-root-scope-inputs-2026-10-15.toml"
 FIXTURE = "ets_binding_scope_probe"
 OTP_FIXTURES = ("erlang", "erts_internal", "lists", "maps", "ets")
 SCRIPT_NAMES = ("common.py", "freeze.py", "smoke.py", "controller.py")
@@ -140,9 +141,9 @@ def frozen_pair(out):
     for leg, binding in (("baseline", baseline), ("candidate", candidate)):
         assert sha(out / leg) == binding["binary_sha256"], leg
         check_runtime_files(out, binding)
-    assert sha(out / "inputs.json") == baseline["inputs_sha256"]
+    assert sha(out / "inputs.toml") == baseline["inputs_sha256"]
     for relative, digest in baseline["qualification_scripts"].items():
         assert sha(out / relative) == digest, relative
-    inputs = json.loads((out / "inputs.json").read_text())
+    inputs = tomllib.loads((out / "inputs.toml").read_text())
     validate_inputs(inputs)
     return baseline, candidate, inputs

@@ -2,13 +2,10 @@
 
 The frozen product from the [integration basket screen](caller-native-basket-screen-2026-10-15.md)
 spends sampled CPU across interpreter dispatch, shared publication lookups,
-trace-retirement checks and term operations on the retained gen_server input.
-Investigate avoidable work at those actual consumers before adding another
+trace-retirement checks and term operations on the retained gen_server input. Investigate avoidable work at those actual consumers before adding another
 numeric fast path. This profile does not measure an improvement or refresh
 the current tip.
 
-The [capture identity and raw artifact hashes](genserver-attribution-2026-10-15.json)
-preserve the exact ordinary release executable, fixture identity and command.
 The basket screen records 21.42 seconds of scheduled task-clock on
 `ping_pong_bench:run(300000)`, compared with 2.93 for the reconstructed historical
 default. That earlier single-round screen lacks A/A noise qualification.
@@ -35,8 +32,7 @@ and reports no lost samples. Workers resume immediately afterward.
 | VM clock observation | 1.14% |
 | Term classification | 1.14% |
 
-These are self samples, not inclusive operation costs or instruction shares.
-Several allocator and libc sites also appear; unresolved libc names and
+These are self samples, not inclusive operation costs or instruction shares. Several allocator and libc sites also appear; unresolved libc names and
 inlining limit attribution. Do not combine the table into an additive claim
 about mailbox, locking, allocation or same-pid handoff cost.
 
@@ -45,8 +41,7 @@ about mailbox, locking, allocation or same-pid handoff cost.
 The trace drain and publication implementations are unchanged between this
 frozen source and the integration source inspected for this report. The
 scheduler invokes the bounded trace-session retirement drain at an ordinary
-slot boundary. Its empty pop currently acquires the finalizer queue mutex.
-Evaluate whether the existing enqueue and drain owners can avoid that empty
+slot boundary. Its empty pop currently acquires the finalizer queue mutex. Evaluate whether the existing enqueue and drain owners can avoid that empty
 lock while preserving reservation, final-owner cleanup, wakeup races and the
 bounded batch. The profile motivates a matched experiment; it does not prove
 that the mutex accounts for the symbol's whole share.

@@ -6,8 +6,7 @@ instructions, and no demonstrated peak-memory improvement. This evidence
 does not justify the additional capacity policy. It does not establish
 performance equivalence or rule out a benefit on other workloads.
 
-The [raw samples, executable identities, and exact runner sources](cold-slot-headroom-compiler-2026-10-14.json)
-preserve the complete comparison. The
+ The
 [construction census](compiler-construction-census-2026-10-14.md) motivates
 this experiment but supplies no timing evidence.
 

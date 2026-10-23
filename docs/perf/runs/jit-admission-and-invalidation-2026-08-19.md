@@ -4,8 +4,7 @@ The [`compile:forms/2` attribution](erlang-compile-forms-attribution-2026-08-19.
 recorded, as an incidental result, that the JIT costs 58% more instructions than
 it saves on a repeated Erlang compile, with Cranelift and regalloc2 at 28.6% of
 the profile, and filed it as a "big code, low reuse" case for the admission
-policy to answer. **The hypothesis is wrong.** Reuse on this workload is fine.
-What destroys it is that a `code:load_binary/3` anywhere in the VM throws the
+policy to answer. **The hypothesis is wrong.** Reuse on this workload is fine. What destroys it is that a `code:load_binary/3` anywhere in the VM throws the
 entire JIT cache away, so the same 218 functions are compiled about eleven times
 each and the amortisation window is truncated to a median of 18 native entries.
 
@@ -27,8 +26,7 @@ the same probe with the load replaced by `byte_size(Bin)`: identical compile
 work, no module publication. Marginal cost per compile is `(N=12 - N=4) / 8`.
 
 The interpreter does not care which one it runs: with `unsafe-jit` off, the two
-probes cost 1714.9 M and 1713.8 M instructions per compile, a 0.06% difference.
-A module load is essentially free on the interpreter's marginal path (its 20 ms
+probes cost 1714.9 M and 1713.8 M instructions per compile, a 0.06% difference. A module load is essentially free on the interpreter's marginal path (its 20 ms
 is a code-server round trip, not user instructions). **Every difference between
 the two probes on a JIT build is the JIT reacting to the load.**
 
@@ -63,9 +61,6 @@ under it.
 An instrumented build accumulated, per `module:function/arity`, hook entries,
 entries that found compiled code, compiles, and nanoseconds inside
 `compile_function_with_ext`. The instrument was a measurement build only and is
-not in the tree; the exact diff and both raw censuses are the
-`-census.patch`, `-census-load.tsv` and `-census-noload.tsv` sidecars beside
-this record.
 
 | | cperf2 (load) | cperf3 (no load) |
 | --- | ---: | ---: |
@@ -179,8 +174,7 @@ that would protect it regresses the non-churning case.
 **The defect is the invalidation policy.** A VM-global cache clear on every
 module publication is disproportionate to a content-addressed cache key, and on
 any workload that interleaves module loads with execution it converts a
-break-even JIT into a 66% instruction loss and suppresses admission during boot.
-The actionable follow-up is to scope invalidation to the module that was
+break-even JIT into a 66% instruction loss and suppresses admission during boot. The actionable follow-up is to scope invalidation to the module that was
 actually published, which is carried in the backlog. It is not a lane-scoped
 change: retained text interacts with ADR 0042's generation bindings and with the
 dispatch-slot generation, and the runtime arc's 5b switch will disable generated
@@ -242,8 +236,7 @@ perf stat -r 5 -e instructions:u,task-clock:u \
   ./dreamvm run --pa "$J" cperf2 cperf2:run/1 "[4,'$J/probe58.erl']"
 
 # admission-off control, and the compiled-function census
-DREAM_JIT_HOTNESS=4294967295 ...
-DREAM_JIT_DUMP_DIR=/tmp/clif ...   # one .clif per compile
+DREAM_JIT_HOTNESS=4294967295 ... DREAM_JIT_DUMP_DIR=/tmp/clif ...   # one .clif per compile
 
 # the interpreter control
 cargo build --release -p dreamvm-cli --bin dreamvm --no-default-features \

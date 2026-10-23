@@ -11,16 +11,10 @@ ArrivalIngress frontier.
 
 Candidate B reduces every measured operation-loop median. At 100K residents it
 reduces dequeue and release by 39.82%, keyed withdraw and exact restore by
-41.45%, cross-priority relink by 40.62%, and close and same-key reuse by 31.65%.
-Its direct-construction RSS median is 1,268 KiB above A, about 13.0 bytes per
+41.45%, cross-priority relink by 40.62%, and close and same-key reuse by 31.65%. Its direct-construction RSS median is 1,268 KiB above A, about 13.0 bytes per
 resident. Geometric growth leaves B with capacity for 160K slots after growing
 from 10K to 100K, so production reservation and shrink policy remains an
 integrated density gate.
-
-The [machine-readable sidecar](resident-store-run-lease-choice-2026-08-11.json)
-contains every loop sample, RSS sample, retained operation-loop aggregate perf
-counter, layout size, source-level probe count, output checksum, arithmetic
-result, artifact digest, and validation classification used below.
 
 ## Candidates
 
@@ -40,8 +34,7 @@ production `ResidentBody`, whose BEAM execution payload is lazy and out of
 line. Production layout and density remain an integrated gate.
 
 The schematic renames the prototype-local alias `PrototypePidKey` for rejected
-candidate A and uses the selected production spelling `ResidentKey` for B.
-Candidate A stores keyed links directly in the resident map:
+candidate A and uses the selected production spelling `ResidentKey` for B. Candidate A stores keyed links directly in the resident map:
 
 ```text
 HashMap<PrototypePidKey, ResidentSlot {
@@ -83,45 +76,24 @@ The target's measured type sizes are:
 
 ## Environment and provenance
 
-The perf measurements used CPU 0 on `zeek`, an x86_64 host with an AMD Ryzen AI
-MAX+ 395, 32 logical CPUs, and Linux 7.1.6. The tools were Rust 1.95.0 with LLVM
-22.1.2 and perf 7.1.1-1. The run was not a quiet-host product comparison.
-Candidate blocks were not alternated. The large topology differences inform a
+The perf measurements used CPU 0 on an x86_64 AMD Ryzen AI MAX+ 395, 32 logical CPUs, and Linux 7.1.6. The tools were Rust 1.95.0 with LLVM
+22.1.2 and perf 7.1.1-1. The run was not a quiet-host product comparison. Candidate blocks were not alternated. The large topology differences inform a
 physical design choice, not a retained statistical performance guarantee for
 production DREAM.
 
-The reviewed evidence boundary is:
-
-| Artifact | SHA-256 |
-| --- | --- |
-| `Cargo.toml` | `106282a7917dc816ca280b1b5c3268c686f0df9b5f4ecd922f743c20aad360a3` |
-| `Cargo.lock` | `02f293c12c8aaa9db151e335d3526ed68eb83748882f1e9757aa132f85209aaf` |
-| Prototype source | `5c6545b67f8697b13e6b149329b5077057bd754339ea94a4acc6e4950565bdaa` |
-| Release binary | `0fd02c67cd8f6c4ac41865b27129c42740fbb44488cd5be37ffcf059fa6255e8` |
-| Reviewed report | `30ec90990c1120468981171f45a6d64f557a5322a651b23afcfe34016b75a7a9` |
-| Complete evidence manifest | `9ad4bc94bfcaf6e793e84d58478a6cc3d2f06e84aaf718c48d2dd2ba3a5a9d9c` |
-
-The original manifest covers the build manifest and lock, source, scripts,
-binary, environment, raw CSV, stdout, stderr, validation, and reviewed report.
-Those external paths and hashes remain the execution provenance. The durable
-[evidence archive](../evidence/resident-store-run-lease-choice-2026-08-11/README.md)
-now preserves every original source and result file except the compiled
-release binary. Its archived-file manifest has 90 entries and SHA-256
-`776125f64532c7a26cb28e2f8da4beec6c68c42e8aaef1c108ca8247b0804c4d`.
-The archive also supplies a standalone replay manifest without changing the
-reviewed original manifest. The adjacent JSON sidecar preserves the complete
-numeric evidence used for the decision.
+The [historical prototype](../evidence/resident-store-run-lease-choice-2026-08-11/README.md)
+retains source, replay scripts and the reviewed Markdown decision.
 
 ## Exact commands
 
 The historical run used these paths outside the worktree:
 
 ```console
-prototype=/home/devuser/dream-slot-2-disk/tmp/resident-choice-prototype
-results=/home/devuser/dream-slot-2-disk/tmp/resident-choice-results
-binary=/home/devuser/dream-slot-2-disk/resident-choice-target/release/resident-choice-prototype
+prototype=<working-directory>
+results=<working-directory>
+binary=<working-directory>
 
-CARGO_TARGET_DIR=/home/devuser/dream-slot-2-disk/resident-choice-target \
+CARGO_TARGET_DIR=<working-directory> \
   cargo build --release --manifest-path "$prototype/Cargo.toml"
 
 sha256sum "$prototype/Cargo.toml" "$prototype/Cargo.lock" \
@@ -198,8 +170,7 @@ for candidate in a b; do
 done
 ```
 
-The `panic` case catches dispatch while the outer scope still owns the lease.
-The `abnormal` case moves the armed lease into a panicking closure, runs its
+The `panic` case catches dispatch while the outer scope still owns the lease. The `abnormal` case moves the armed lease into a panicking closure, runs its
 destructor during unwind, observes `RecoveryPending`, and publishes exactly one
 owner recovery.
 
@@ -220,9 +191,7 @@ slot-generation plus lease-generation recovery.
 
 Immediate same-key reuse leaves B's final free list empty, so that final walk
 is vacuous for retained entries. The close workload separately exercises the
-slot push and pop, and the validator checks the reused slot generation. Every
-A and B workload produces the same exact final checksum; the sidecar records
-each value.
+slot push and pop, and the validator checks the reused slot generation.
 
 It does not capture expected VM, PID, directory, route, or lifecycle values at
 lease acquisition. Production must prove those checks, resident generation,

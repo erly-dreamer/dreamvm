@@ -17,18 +17,15 @@ adds no second append authority, selector, or public API.
 - The current implementation synchronously returns the exact LHS only for a
   singleton proper list with nil RHS; longer proper nil-RHS lists return it
   through the continuation.
-- Multi-cell, improper, or declined projections fall back with original roots.
-  Other nonempty appends also use the continuation, which copies left cells,
+- Multi-cell, improper, or declined projections fall back with original roots. Other nonempty appends also use the continuation, which copies left cells,
   preserves the right tail, and raises `badarg` for an improper left spine.
 
 The first implementation used `TermRef::visit_list` with cycle detection and a
-31-cell bound below the continuation's 32-cells-per-reduction nil-RHS debit.
-Boundary evidence showed that 32-cell fallback still paid both the probe and
+31-cell bound below the continuation's 32-cells-per-reduction nil-RHS debit. Boundary evidence showed that 32-cell fallback still paid both the probe and
 continuation walk, causing a material regression. Root's initial bound was a
 tradeoff mistake; fresh review had raised the bounded `HashSet` allocation
 concern. The current code uses existing `TermRef::with_cons` to recognize one
-cons with nil tail. Declined projections preserve continuation roots and debit.
-It reuses `NativeCall::return_argument` and adds no owner storage or result
+cons with nil tail. Declined projections preserve continuation roots and debit. It reuses `NativeCall::return_argument` and adds no owner storage or result
 construction.
 
 ## Delegation and review
@@ -45,8 +42,7 @@ orchestration, integration, and execution. Supervision caught these issues:
   canonical integer form.
 - Fresh review found no material runtime bug. Integration review corrected
   the function rustdoc and qualified the scope summary for nil RHS.
-- Fresh review had flagged the bounded walk's `HashSet` allocation concern.
-  Root's initial 31-cell compromise still admitted costly fallback work; the
+- Fresh review had flagged the bounded walk's `HashSet` allocation concern. Root's initial 31-cell compromise still admitted costly fallback work; the
   singleton redesign removes that walk.
 
 This supports supervised bounded implementation, existing API reuse, and
@@ -120,8 +116,7 @@ passes. Profiling flags were absent (`RUSTFLAGS` and
 focused compilation and release build were not concurrent.
 
 The regenerated fixture matches live pinned OTP 29.0.5, including this result:
-`{not_a_list,1,2,31,32,8193,{error,badarg,{erlang,'++',[[1|tail],[]]}}}`.
-The initial 31-cell candidate's existing `scripts/perf-counters.sh`
+`{not_a_list,1,2,31,32,8193,{error,badarg,{erlang,'++',[[1|tail],[]]}}}`. The initial 31-cell candidate's existing `scripts/perf-counters.sh`
 `callext_bif` workload, with
 `CALLEXT_BIF_N=5000000` and `REPEAT=3`, also confirms candidate answers match
 OTP. No new benchmark harness was added.
@@ -141,9 +136,7 @@ expected answer in all three runs.
 | First 31-cell candidate, 3 direct runs | 10.296 s | 117.823 B | 52.223 B |
 | Final singleton candidate, 3 direct runs | 9.661 s | 112.975 B | 48.900 B |
 
-The direct runs are DREAM-only and include DREAM CLI startup, not OTP boot.
-Final task-clock variability was 0.74%; baseline variability was 0.07%.
-Against baseline, final task-clock fell 63.4% (2.73x), instructions 56.0%, and
+The direct runs are DREAM-only and include DREAM CLI startup, not OTP boot. Final task-clock variability was 0.74%; baseline variability was 0.07%. Against baseline, final task-clock fell 63.4% (2.73x), instructions 56.0%, and
 cycles 63.6%. These rows support this workload result but do not isolate the
 BIF.
 
@@ -153,16 +146,11 @@ The earlier script net table was a distinct lane: first candidate was
 boot accounts for 51% of its instruction total. Do not mix net and direct
 totals or read their cross-VM ratio as isolated BIF performance.
 
-Raw artifacts are under
-`/home/devuser/dream-main-disk/tmp/luna-append-experiment-2026-10-11` and are
-not committed as JSON.
-
 ### Boundary evidence and redesign
 
 The first 31-cell candidate improved the 31-cell case's cycles (0.740 B vs
 1.058 B baseline), but at 32 cells it regressed 16.3% in cycles and 29.7% in
-instructions. It paid the synchronous probe and then the continuation walk.
-Root narrowed the fast path to a singleton. Final singleton boundary results
+instructions. It paid the synchronous probe and then the continuation walk. Root narrowed the fast path to a singleton. Final singleton boundary results
 and same-case baselines, 20,000 iterations and three perf repeats:
 
 | Left cells | Final instructions | Baseline instructions | Final cycles | Baseline cycles | Change |
@@ -196,8 +184,7 @@ establish a small regression and remains diagnostic, not a verdict.
 ## Acceptance boundary
 
 The final singleton candidate passes focused checks and has positive direct
-whole-command counter evidence, with a small measured multi-cell fallback tax.
-Retain this bounded experiment as a branch candidate and stop the current
+whole-command counter evidence, with a small measured multi-cell fallback tax. Retain this bounded experiment as a branch candidate and stop the current
 microoptimization loop. This does not establish the broader OTP performance
 goal or mainline acceptance. No workspace nextest, full gate, or preflight was
 run.

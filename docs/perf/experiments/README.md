@@ -1,21 +1,18 @@
 # Experiments
 
-One experiment is one lever is one file: what was changed, what it measured,
-and what happened. A parked `perf/<lever>` branch's logbook lives here too, so
-a stalled attempt stays findable.
+Selected experiments explain what changed, what was measured, and what was
+learned. Retain notes when they explain a maintained decision or prevent a
+useful negative result from being repeated. Correct or remove obsolete and
+redundant notes rather than maintaining a session logbook.
 
-Negative results are the point. An experiment that measured a lever and found
-no win is worth more than a missing file, because it stops the next person
-re-treading it. Entries are updated in place as a lever progresses rather than
-being deleted when it fails.
+Keep a rejected idea in its owning crate's file under
+[`../rejected/`](../rejected/README.md). Link to a longer experiment note only
+when it adds useful explanation. Raw session captures belong outside the
+checkout, not beside either document.
 
-When a lever's change is not adopted, its verdict also goes in the owning
-crate's file under [`../rejected/`](../rejected/README.md), linking back here;
-that is where a reader looks first.
-
-[`TEMPLATE.md`](TEMPLATE.md) is the shape for a new entry. Dated measurement
-records live in [`../runs/`](../runs/README.md); the method and current
-standing are in [`../README.md`](../README.md) and
+[`TEMPLATE.md`](TEMPLATE.md) suggests the useful content for an entry. Dated
+measurement summaries live in [`../runs/`](../runs/README.md); the method and
+current standing are in [`../README.md`](../README.md) and
 [`../status.md`](../status.md).
 
 ## Index

@@ -36,32 +36,16 @@ Both candidates use a non-Copy, drop-counted, 32-byte and 8-byte-aligned
 representative payload. Compile-time assertions bind those dimensions to the
 workspace's current public `StagedEntry` representation.
 
-## Frozen provenance
+## Measurement boundary
 
-The workspace input was clean at:
-
-- HEAD: `e7e778a280cd7c61e4b9e59e2fb968a6dd1eaec1`
-- tree: `ed1cfeb5d4ec4cb5aa677616624b31cf7563890a`
-
-The frozen source manifest SHA-256 is
-`21abdd2d9cd157c0f3b9e5026d916beed00140d8daa95d66be2096a6bff3af1a`.
-It binds Cargo inputs, both candidates, the common transport, the benchmark,
-the validation suites, and every execution script. The complete accepted
-pre-measurement manifest SHA-256 is
-`dd5c838c9388e701cfafb3ade0553d1cbfb61b3a65e76d58acc36ee4a285962b`.
-
-The measured physical binary SHA-256 is
-`7180d09f44ebfbe17ead4323b3ac9bf1dafe1c2d5fd2f9214007e034398f65b9`.
-It is byte-identical to the final ordinary release build. The separate
-observer binary SHA-256 is
-`314a4afc5e9ebe0d60773f4e5c63e96c5cd6392dbcd213a31b3347840051281a`.
-Validation-only fault markers are absent from the physical binary and present
-in the observer binary. All observer and fault counters report zero in every
-physical result row.
+The historical comparison used an ordinary release binary and a separate
+observer binary. Validation-only fault markers were absent from the physical
+binary. All observer and fault counters reported zero in physical result rows.
+The source, tests, and replay instructions remain beside this report.
 
 ## Correctness evidence
 
-The retained validation log records:
+The historical validation run reported:
 
 - deterministic protocol and fault tests passing;
 - property state-machine tests passing;
@@ -104,9 +88,8 @@ Cargo 1.95.0, and perf 7.1.1. Single-producer rows ran on CPU 0. Two-producer
 and blocking-park rows had an effective mask of CPUs 0 and 1, which are
 distinct cores in the same socket and reported maximum-frequency class.
 
-Every row retains the exact command, five JSON outputs, and one
-`perf stat -r 5` CSV. Loop time and RSS numbers below are medians of the five
-JSON rows.
+Each row used five samples and `perf stat -r 5`. Loop time and RSS numbers
+below are medians of the five samples.
 Instruction and cache-miss numbers are the five-run perf aggregate means.
 Perf counters cover construction, the operation loop, validation, output, and
 destruction. Only `elapsed_ns` isolates the operation loop. Density rows have
@@ -130,8 +113,7 @@ Across all physical runs:
 
 The two-producer checksum is intentionally order-sensitive and varies with
 legal cross-sender interleaving. Per-sender order, accepted work, observed
-work, applied work, and terminal conservation remain fixed. The raw checksum
-for every run is retained rather than normalized away.
+work, applied work, and terminal conservation remain fixed.
 
 ## Loop and counter results
 
@@ -156,8 +138,7 @@ and `B cache` are candidate B's aggregate perf counters relative to A.
 | movement restamp | 211.967 | 212.061 | +0.04% | 813,136,988 | 833,736,865 | +2.53% | -5.75% |
 | close and reuse | 87.348 | 87.253 | -0.11% | 367,836,212 | 376,736,150 | +2.42% | +3.10% |
 
-The one-operation first-install N=1 row is retained in raw evidence but is too
-small for a useful percentage. Candidate A and B aggregate 337,768 and
+The one-operation first-install N=1 row is too small for a useful percentage. Candidate A and B aggregate 337,768 and
 337,842 instructions respectively.
 
 Candidate B's only separated, nontrivial loop-time advantage is 1.15% on the
@@ -176,7 +157,7 @@ The packed word therefore does not reduce the selected allocation footprint.
 
 `Requested` includes cell and ingress storage, shared transport requested
 storage, and estimated Arc control blocks. It excludes the common benchmark
-`Vec<AnyCell>` backing, which is reported separately in every raw row. It is a
+`Vec<AnyCell>` backing. It is a
 requested-capacity accounting, not allocator-exact RSS.
 
 | Population | Installed | Requested bytes per resident, A and B | A median setup RSS MiB | B median setup RSS MiB | B minus A MiB |
@@ -234,24 +215,3 @@ end-to-end signal production or mailbox folding. In particular:
 
 These obligations do not create a reason to retain candidate B. They are the
 next integration work for the selected candidate A protocol.
-
-## Evidence map
-
-- `results/environment.txt` records host, affinity, toolchain, workspace input,
-  and CPU policy observations.
-- `results/raw/*.command.txt` records every exact invocation.
-- `results/raw/*.stdout.jsonl` retains all per-run loop, RSS, fixed-work,
-  layout, capacity, conservation, and checksum rows.
-- `results/raw/*.perf.csv` retains all aggregate task-clock, cycles,
-  instructions, branches, branch misses, cache misses, and page faults.
-- `results/validation.stdout` retains focused correctness, Loom, layout,
-  clippy, feature, and smoke evidence.
-- `results/p2-smoke.stdout` independently binds the physical binary to the
-  effective two-CPU mask and fixed-work park and producer smokes.
-- `results/source-sha256.txt`, `results/workspace-input-sha256.txt`, and
-  `results/binary-identity.txt` bind source, workspace inputs, and binaries.
-- `results/premeasurement-all-artifact-sha256.txt` preserves the exact
-  independently accepted pre-measurement manifest.
-- `results/all-artifact-sha256.txt` is generated last and covers every retained
-  source, script, binary, raw result, validation output, environment record,
-  and this report except itself.

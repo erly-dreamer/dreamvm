@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-packet_root=/home/devuser/dream-slot-2-disk/arrival-ingress-tokio-notify-2026-08-11
+packet_root=${PACKET_ROOT:?set PACKET_ROOT to an external working copy of this prototype}
+if git -C "$packet_root" rev-parse --show-toplevel >/dev/null 2>&1; then
+  echo "PACKET_ROOT must be outside any Git checkout" >&2
+  exit 1
+fi
 subject="$packet_root/artifacts/tokio-notice-bench"
 control="$packet_root/artifacts/arrival-condvar-reference"
 raw="$packet_root/results/raw"
@@ -11,8 +15,6 @@ reps=${TOKIO_NOTICE_REPS:-5}
 events=task-clock:u,cycles:u,instructions:u,branches:u,branch-misses:u,cache-misses:u,minor-faults,major-faults
 
 test "$reps" = 5
-test "$(sha256sum "$control" | cut -d' ' -f1)" = \
-  7180d09f44ebfbe17ead4323b3ac9bf1dafe1c2d5fd2f9214007e034398f65b9
 test -x "$subject"
 test ! -e "$raw"
 mkdir -p "$raw"
@@ -29,9 +31,6 @@ mkdir -p "$raw"
   taskset -c "$cpu_p1" grep '^Cpus_allowed_list:' /proc/self/status
   taskset -c "$cpu_p2" grep '^Cpus_allowed_list:' /proc/self/status
   sha256sum "$subject" "$control"
-  sha256sum /home/devuser/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.52.3/src/sync/notify.rs
-  git -C /home/devuser/projects/dreamvm/.claude/agent-pool/slot-2 rev-parse HEAD
-  git -C /home/devuser/projects/dreamvm/.claude/agent-pool/slot-2 rev-parse HEAD^{tree}
 } > "$packet_root/results/environment.txt"
 
 run_row() {

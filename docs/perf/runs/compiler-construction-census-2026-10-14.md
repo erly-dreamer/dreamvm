@@ -2,10 +2,9 @@
 
 Cold-slot capacity is the first refusal in most generated construction
 attempts observed during a Plug/Bandit rebuild. This supports measuring a
-small cold-capacity growth change before widening young-word capacity.
-It does not establish a performance improvement.
+small cold-capacity growth change before widening young-word capacity. It does not establish a performance improvement.
 
-The [complete reports and executable identity](compiler-construction-census-2026-10-14.json)
+The complete reports and executable identity
 come from a frozen release executable with temporary `test-observability`
 instrumentation on `experiment/term-construction-census`. This source predates
 the subsequent upstream performance rebase. The observer is diagnostic;
@@ -21,8 +20,7 @@ the following no-op uses the resulting artifacts.
 
 Both DREAM commands succeed. The rebuilt artifact names match the reference
 set, and the no-op preserves the rebuilt artifact hashes. DREAM and reference
-BEAM hashes differ, so these checks do not assert byte-identical compilation.
-Observations are captured on the actual scheduler before exit, then collected
+BEAM hashes differ, so these checks do not assert byte-identical compilation. Observations are captured on the actual scheduler before exit, then collected
 after the complete join. Each aggregate matches its sole per-scheduler row.
 
 ## First-refusal attempts
@@ -37,8 +35,7 @@ after the complete join. Each aggregate matches its sole per-scheduler row.
 | No-op, Fragment | 68 | 77 | 0 | 286 | 431 |
 
 These are refused attempts, including repeated probes and installation
-attempts. They are not successful allocation counts or moving-commit counts.
-Masks in the sidecar are 1 for direct words, 2 for cold slots, 3 for both,
+attempts. They are not successful allocation counts or moving-commit counts. The census masks are 1 for direct words, 2 for cold slots, 3 for both,
 and 8 for unsupported shape. Checks stop at the first refusal, so an earlier
 capacity or shape refusal leaves later record-byte and alignment checks
 unobserved. No record-byte refusal row appears in this run.
@@ -46,8 +43,7 @@ unobserved. No record-byte refusal row appears in this run.
 Cold-only refusals account for 76.4% of generated rebuild attempts. Across
 those attempts, direct capacity minus live words sums to 23,731,507 words,
 while required minus live words sums to 6,795 words. These sums repeatedly
-sample residents; they are neither unique retained memory nor copied volume.
-They establish that cold-slot capacity can refuse construction while direct
+sample residents; they are neither unique retained memory nor copied volume. They establish that cold-slot capacity can refuse construction while direct
 word capacity fits.
 
 Of the imported shape refusals during rebuild, 608 reach and pass capacity

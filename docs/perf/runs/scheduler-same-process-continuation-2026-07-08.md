@@ -27,8 +27,7 @@ fairness whenever another runnable process or scheduler-boundary event exists?
   `ProcessTable::has_pending_trap_candidates()` and
   `SocketDeliveryRegistry::has_registrations()`.
 
-The shape deliberately keeps the optimization in the drive-until-done paths.
-Tests, diagnostics, and callers that need to observe each scheduler slot still
+The shape deliberately keeps the optimization in the drive-until-done paths. Tests, diagnostics, and callers that need to observe each scheduler slot still
 call `run_one()` and receive a single logical slot.
 
 ## Runtime

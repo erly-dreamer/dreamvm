@@ -1,10 +1,9 @@
 # Ordinary allocation-provider density qualification
 
 The existing guarded process-density harness runs the committed
-`spawn_idle.beam` on the ordinary default dev CLI and pinned OTP 29.0.5.
-The executable includes the qualified allocation provider and the completed
+`spawn_idle.beam` on the ordinary default dev CLI and pinned OTP 29.0.5. The executable includes the qualified allocation provider and the completed
 C1 authority cuts. Source and executable identities remain unchanged during
-the run. Raw output and identity records stay outside Git.
+the run.
 
 The campaign retains the existing single-scheduler topology, readiness,
 process-conservation, pressure, swap, cleanup and 8 GiB memory guards. It
@@ -70,8 +69,7 @@ well above OTP. No comparative memory-performance claim follows.
 The completed ordinary-product campaign closes the unchanged 8 GiB physical
 population cap. Existing integrated ownership and lifetime laws separately
 cover conservative simultaneous allocation, finite backlog release, live-root
-decrease without backing growth, and final release after owner death.
-Together they qualify the file 02 resource boundary. This does not establish
+decrease without backing growth, and final release after owner death. Together they qualify the file 02 resource boundary. This does not establish
 exact instantaneous RSS peaks, comparative shrink ratios or general backlog
 policy; further policy work remains governed by ADR 0051.
 
@@ -83,8 +81,8 @@ work. Use the main checkout's configured on-disk target and scratch paths.
 ```sh
 cargo build -p dreamvm-cli
 python3 scripts/perf-process-density.py \
-  --dream-bin /home/devuser/dream-main-disk/debug/dreamvm \
-  --erl /home/devuser/.local/share/mise/installs/erlang/29.0.5/bin/erl \
+  --dream-bin <working-directory> \
+  --erl <working-directory> \
   --counts 10000,100000 --repetitions 3 --memory-cap-mib 8192 \
-  --output /home/devuser/dream-main-disk/tmp/c1-origin-density.json
+  --output <working-directory>
 ```

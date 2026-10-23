@@ -12,7 +12,7 @@ opt3, debug0, assertions and overflow checks off), without optional observers.
 Freeze each actual linked runner immediately after building, together with
 source/assets, erly, toolchain, features, profiles, environment and fixture bindings.
 
-The fourteen rows in `inputs.json` declare fixed work. Idle rows drive
+The fourteen-row workload uses fixed work. Idle rows drive
 exactly the stated number of ordinary `Scheduler::run_one` calls, divided over
 one or four actual SchedulerSet owners. The global socket population is
 0/1/64/4096, distributed across those homes, not multiplied by four. Owners

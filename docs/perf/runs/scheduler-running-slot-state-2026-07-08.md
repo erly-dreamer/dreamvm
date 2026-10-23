@@ -19,8 +19,7 @@ bursts?
 - Collapse the slot-boundary GC prepass from repeated task and process lookups
   into one task root-size tuple and one process GC snapshot.
 - Keep the pid-bearing async-BIF attribution slot installed across
-  same-process continuation bursts, clearing it when the burst guard drops.
-  Plain public `run_one()` still sets and clears it once per slot.
+  same-process continuation bursts, clearing it when the burst guard drops. Plain public `run_one()` still sets and clears it once per slot.
 
 ## Wall Time
 
@@ -28,12 +27,12 @@ Interleaved release A/B against `61046e08`:
 
 ```bash
 scripts/perf-ab-interleaved.sh 9 \
-  'base-fib=/home/devuser/dreamvm-baseline-perf-disk/release/dreamvm run crates/dreamvm-test-fixtures/fixtures/fib.beam fib:fib/1 37' \
-  'slot-fib=/home/devuser/dreamvm-running-slot-perf-disk/release/dreamvm run crates/dreamvm-test-fixtures/fixtures/fib.beam fib:fib/1 37' \
-  'base-mutual=/home/devuser/dreamvm-baseline-perf-disk/release/dreamvm run crates/dreamvm-test-fixtures/fixtures/rec_mutual.beam rec_mutual:mf/1 36' \
-  'slot-mutual=/home/devuser/dreamvm-running-slot-perf-disk/release/dreamvm run crates/dreamvm-test-fixtures/fixtures/rec_mutual.beam rec_mutual:mf/1 36' \
-  'base-tail=/home/devuser/dreamvm-baseline-perf-disk/release/dreamvm run crates/dreamvm-test-fixtures/fixtures/jit_tailchain.beam jit_tailchain:run/1 100000000' \
-  'slot-tail=/home/devuser/dreamvm-running-slot-perf-disk/release/dreamvm run crates/dreamvm-test-fixtures/fixtures/jit_tailchain.beam jit_tailchain:run/1 100000000'
+  'base-fib=<working-directory> run crates/dreamvm-test-fixtures/fixtures/fib.beam fib:fib/1 37' \
+  'slot-fib=<working-directory> run crates/dreamvm-test-fixtures/fixtures/fib.beam fib:fib/1 37' \
+  'base-mutual=<working-directory> run crates/dreamvm-test-fixtures/fixtures/rec_mutual.beam rec_mutual:mf/1 36' \
+  'slot-mutual=<working-directory> run crates/dreamvm-test-fixtures/fixtures/rec_mutual.beam rec_mutual:mf/1 36' \
+  'base-tail=<working-directory> run crates/dreamvm-test-fixtures/fixtures/jit_tailchain.beam jit_tailchain:run/1 100000000' \
+  'slot-tail=<working-directory> run crates/dreamvm-test-fixtures/fixtures/jit_tailchain.beam jit_tailchain:run/1 100000000'
 ```
 
 | Row | Build | Min | Median |
@@ -83,7 +82,7 @@ Fresh profile:
 
 ```bash
 perf record -F 999 -g -o /tmp/dreamvm-running-slot-async-fib37.data \
-  -- /home/devuser/dreamvm-running-slot-perf-disk/release/dreamvm \
+  -- <working-directory> \
   run crates/dreamvm-test-fixtures/fixtures/fib.beam fib:fib/1 37
 
 perf report --stdio --no-children --sort=symbol \

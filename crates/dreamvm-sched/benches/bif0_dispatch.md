@@ -8,7 +8,6 @@ indices before dispatch. Hint-stripped rows exercise the existing name-lookup
 fallback. This benchmark no longer selects between dispatch implementations.
 Observer-enabled or test-library compositions are rejected.
 
-Inputs are fixed in `docs/perf/experiments/bif0-dispatch-hints-inputs-2026-10-16.json`.
 Set `DREAM_BIF0_CASE`, `DREAM_BIF0_TOTAL`, `DREAM_BIF0_POPULATION`,
 `DREAM_BIF0_STRIP_HINTS` (`true`/`false`) and comma-separated `DREAM_BIF0_CPUS`.
 There are twelve rows: self, node, alternating and no-Bif0 controls on one/four

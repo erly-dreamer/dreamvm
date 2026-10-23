@@ -8,7 +8,7 @@ packet rejects only the unconditional replacement.
 Both peers use the same committed source and 36 prospective inputs. The normal
 optimized library has neither test configuration nor optional observers. Each
 row has seven pinned interleaved A/A pairs followed by seven A/B pairs, plus two
-retained warm samples. CPU is child user+system time; userspace counters include
+warm observations. CPU is child user+system time; userspace counters include
 the common Python launcher. Each worker owns an independent kernel, pinned to
 CPU2 or CPUs2–5. Setup, assertions and teardown are included. Constructed local
 reference registries exercise actual reply-demonitor preparation, not alias
@@ -22,15 +22,11 @@ found no ownership or semantic blocker. No storage layout changes; local key
 construction uses bounded stack fields and borrowed lookup. Reference/PID
 retirement is unchanged. Peak RSS samples do not establish memory savings.
 
-Host prechecks recorded intermittent background work, including 18% on CPU5.
-Timing began after all four selected cores were below 5% over five seconds;
+Host prechecks recorded intermittent background work, including 18% on CPU5. Timing began after all four selected cores were below 5% over five seconds;
 there were no Cargo/rustc/nextest processes or active child-agent work. Raw
-per-sample host snapshots, A/A ranges and output are retained; no perfectly idle
+host observations and A/A ranges show noise; no perfectly idle
 host or sub-percent gain is claimed.
 
-The [index](sched-alias-reply-keyed-2026-10-15.json) and
-[raw packet](sched-alias-reply-keyed-2026-10-15.json.zst) retain exact inputs,
-commands/controllers, source/build/binary identities, snapshots and samples.
 Positive percentages mean more time/work.
 
 | Work | Live | Prefill | Owners | AB instructions % | AB cycles % | AB CPU % | AA cycles % | AA CPU % |

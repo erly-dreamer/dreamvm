@@ -11,26 +11,21 @@ regression. This is a local improvement, not historical performance recovery.
 
 Both frozen ordinary release CLI executables use identical source, with the
 normalized binary-copy change selected in both. The candidate alone enables
-`dreamvm-term/perf-scalar-root-preparation`. Source revisions, executable hashes,
-commands, probe source and BEAM digest, raw samples, and host snapshots are in
-[the comparison data](scalar-root-preparation-2026-10-14.json).
+`dreamvm-term/perf-scalar-root-preparation`.
 
 The candidate projects left then right once. Scalar pairs use the canonical
 exact/equivalent equality or total-order comparison with the same single
 comparison receipt. They need no task or memo traversal allocation. Mixed and
-compound pairs reuse the projected roots in the existing fallible traversal.
-Source qualification remains required; projection refusals precede traversal
+compound pairs reuse the projected roots in the existing fallible traversal. Source qualification remains required; projection refusals precede traversal
 capacity refusals. This does not remove other source preparation or the
 separate lexical reader's workspace admission.
 
 The probe repeats the committed real BEAM fixture
 `selected_persistent_term_hybrid_detach:run/0` in one process. Each iteration
 starts from an activated numeric-key HAMT, adds a compound overlay key, forces
-major GC, and exercises persistent-term put, put_new, get, enumeration and erase.
-The compound roots and shared values remain part of the workload. The wrapper
+major GC, and exercises persistent-term put, put_new, get, enumeration and erase. The compound roots and shared values remain part of the workload. The wrapper
 checks each result and reports `{100,hybrid,34,true,missing}`. Pinned OTP 29.0.5
-and both frozen DREAM executables agree. The wrapper is compiled with pinned
-OTP; its exact source is retained in the data.
+and both frozen DREAM executables agree.
 
 The same-source control runs `subsys_binparse:run(1048576,20)`. Every invocation
 returns `{1048576,33816576,4096,4097,1044480}`. The original historical 200-pass
@@ -40,8 +35,7 @@ All agents pause builds and tests for each comparison. The existing fixed-work
 runner pins CPU 2 on the AMD Ryzen AI Max+ 395, using the powersave governor,
 symmetric warmups and seven interleaved pairs for both A/A and A/B. Perf
 task-clock:u and user-event instructions:u/cycles:u include VM startup and
-the Python RSS observer. Peak RSS is the workload child wait4 ru_maxrss.
-Independent wait4 child user-plus-system CPU was not collected.
+the Python RSS observer. Peak RSS is the workload child wait4 ru_maxrss. Independent wait4 child user-plus-system CPU was not collected.
 
 ## Results and limits
 

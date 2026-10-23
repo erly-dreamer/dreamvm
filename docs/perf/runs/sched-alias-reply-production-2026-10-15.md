@@ -11,14 +11,10 @@ candidate is freshly built after deleting selector cfgs. Both enable the same
 scheduler `alias-lookup-bench` feature. Baseline's process helper feature was
 deleted by promotion; the accessor is ordinary in the candidate. Exact source,
 feature/build and binary identities are retained, rather than claiming binary
-identity with the experimental candidate. The maintained harness is unchanged.
-Normal libraries have no test configuration or optional observers. Seven pinned
-A/A pairs precede seven interleaved A/B pairs per row, plus two warm samples.
-CPU is child user+system time; userspace counters include the common launcher.
-Workers own independent kernels on CPU2 or CPUs2–5. Setup, assertions and
+identity with the experimental candidate. The maintained harness is unchanged. Normal libraries have no test configuration or optional observers. Seven pinned
+A/A pairs precede seven interleaved A/B pairs per row, plus two warm samples. CPU is child user+system time; userspace counters include the common launcher. Workers own independent kernels on CPU2 or CPUs2–5. Setup, assertions and
 teardown are included; constructed local registries exercise real preparation,
-not full alias publication, lifecycle, shared-VM throughput or application speed.
-The broader [36-row revision](sched-alias-reply-first-entry-2026-10-15.md)
+not full alias publication, lifecycle, shared-VM throughput or application speed. The broader [36-row revision](sched-alias-reply-first-entry-2026-10-15.md)
 qualifies dense/sparse non-reply and middle-hit controls separately.
 
 Final first-hit CPU medians range from -0.011% to +0.712%; these small differences
@@ -27,12 +23,10 @@ or speedups. Empty CPU is about4% lower, singleton misses about2.2–2.5% lower,
 and non-reply singleton CPU0.4–1.7% lower. Large populated gains persist. The
 former unconditional candidate's16–48% small penalties are absent. No build or
 active reviewer CPU work ran during timing. All selected cores were below5%
-over five seconds before starting; A/A and raw host snapshots retain noise.
-All16 smoke digests and every timed digest agree.
+over five seconds before starting; A/A and host observations show noise. All16 smoke digests and every timed digest agree.
 
 Ordinary correctness:191 process tests and478 scheduler-library tests pass;
-522 selected observer-enabled alias/monitor/pinned-OTP controls also pass.
-Process and observer scheduler all-target Clippy, ordinary bench Clippy,
+522 selected observer-enabled alias/monitor/pinned-OTP controls also pass. Process and observer scheduler all-target Clippy, ordinary bench Clippy,
 native-only scheduler compilation and formatter pass. An initial ordinary
 integration command failed because cross_sched_alias_send used an observer-only
 mailbox hook without declaring its feature requirement; the manifest now
@@ -40,12 +34,9 @@ requires that feature, and the observer control passes. Native compilation
 retains existing warnings; no native lint-clean claim is made. Fresh-eyes review
 approved source, identity/domain/owner contracts and the final selector removal.
 
-RSS rises7.66–15.23% for these component binaries: retain this measured cost.
-Initial singleton rollup samples show888KiB anonymous memory for both peers;
-executable-file residency is6256 versus8400KiB in the repeated full-smaps sample.
-The binary section total grows8236bytes, mostly text. File-page layout/residency
-is a plausible explanation for RSS, not a proven application-memory effect.
-The measured file-backed cost is accepted alongside the lookup gains; no zero
+RSS rises7.66–15.23% for these component binaries: retain this measured cost. Initial singleton rollup samples show888KiB anonymous memory for both peers;
+executable-file residency is6256 versus8400KiB in the repeated full-smaps sample. The binary section total grows8236bytes, mostly text. File-page layout/residency
+is a plausible explanation for RSS, not a proven application-memory effect. The measured file-backed cost is accepted alongside the lookup gains; no zero
 footprint or application RSS saving is claimed.
 
 Separate heaptrack diagnostics are not timing evidence. Singleton positive
@@ -55,11 +46,8 @@ peak at862.21Kbytes. Sparse live64/prefill4096 four-owner later-hit controls
 each make489 calls and peak at12.03Mbytes. Source review confirms no new local
 allocation path or persistent field, with unchanged returned reference/PID
 retirement. Heaptrack itself adds overhead; its RSS is not used for selection.
-Reports, traces, scripts and process maps are retained in the raw packet.
 
-The [index](sched-alias-reply-production-2026-10-15.json) and
-[raw packet](sched-alias-reply-production-2026-10-15.json.zst) retain every sample,
-range, command, controller, input and source/build/binary identity. Positive
+ Positive
 percentages mean more time/work. RSS columns are absolute A/B medians in KiB.
 
 | Work | Live | Prefill | Owners | AB instructions % | AB cycles % | AB CPU % | AA cycles % | AA CPU % | A RSS KiB | B RSS KiB |

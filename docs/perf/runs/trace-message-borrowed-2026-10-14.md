@@ -6,8 +6,7 @@ and evidence remain in Git history.
 Status: Candidate rejected; Trace F6 remains open
 
 The private test-configured kernel scans membership and event eligibility once,
-keeps the first borrowed row inline and caches remaining borrowed rows in a Vec.
-The second eligible row admits S-1 scratch slots; complete output reserves exact
+keeps the first borrowed row inline and caches remaining borrowed rows in a Vec. The second eligible row admits S-1 scratch slots; complete output reserves exact
 K slots before weak upgrades, destination retention or program cloning. Empty
 eligibility returns without an allocation. Production remained unchanged.
 
@@ -60,10 +59,7 @@ per worker. Hardware user instructions/cycles and task CPU medians follow.
 
 Caching reduces repeated lookup work relative to the rejected counted kernel,
 but the comparison is against current production. Full 8/64/256 snapshots cost
-24.000%/20.741%/21.983% more CPU, with instructions +13.831%/+10.180%/+7.314%.
-Full two-reader 64/256 cost +10.166%/+17.728% CPU. S=K=1 costs +7.008% CPU.
-Partial K=32 of S=64 and K=128 of S=256 also regress +10.801%/+11.589% CPU.
-Several zero/single-eligibility rows improve slightly, but short runtimes and A/A
+24.000%/20.741%/21.983% more CPU, with instructions +13.831%/+10.180%/+7.314%. Full two-reader 64/256 cost +10.166%/+17.728% CPU. S=K=1 costs +7.008% CPU. Partial K=32 of S=64 and K=128 of S=256 also regress +10.801%/+11.589% CPU. Several zero/single-eligibility rows improve slightly, but short runtimes and A/A
 variation limit those claims. In particular the S=0 row has ~1.2ms task CPU and
 increased instructions; it does not establish application throughput.
 
@@ -75,8 +71,7 @@ falls 24576->96; K=2 falls 24576->192; K=128 falls 24576->12288; K=S stays
 24576. Expired K=1 retains 96 output bytes despite emitting zero routes.
 
 Returned capacity does not describe the transient memory trade. The cached
-borrowed tuple contains u64, u32 and two references (32 bytes on this target).
-Once K>1, source requests 32*(S-1) scratch bytes alongside the 96*K output:
+borrowed tuple contains u64, u32 and two references (32 bytes on this target). Once K>1, source requests 32*(S-1) scratch bytes alongside the 96*K output:
 8160 bytes at S=256 even for K=2. Dense selection thus adds that scratch to an
 unchanged 24576-byte output. These are source-requested backing sizes, not a
 measured transitive owner census or process RSS claim. Heaptrack independently
@@ -85,8 +80,7 @@ overhead and are not compared as codec performance.
 
 Fresh-eyes review found no correctness blocker. Source borrowing, complete
 capacity admission before destination retention, weak/self suppression, original
-program cloning and default-first/newest-custom-first ordering remain intact.
-Trace unit, flag integration and doc tests pass; owning all-target clippy and
+program cloning and default-first/newest-custom-first ordering remain intact. Trace unit, flag integration and doc tests pass; owning all-target clippy and
 formatter pass. The kernel is private cfg(test), had no runtime consumer and
 is absent from accepted source. Refusal, exact program identity and Port tests
 would be required before adoption of a future kernel; these performance results
@@ -94,10 +88,7 @@ already reject this one, so no runtime semantic qualification is claimed.
 
 Source tags are `perf/trace-message-routes/baseline` and
 `perf-rejected/dreamvm-trace/borrowed-message-eligibility`; historical experiment label
-`experiment/trace-message-borrowed` identifies the archived candidate. The
-[raw packet](trace-message-borrowed-2026-10-14.json) includes all thirty comparison
-rows, fourteen allocation pairs, compile/test/lint output and exact commands.
-The finding remains genuine and open. The next design must address the dense
+`experiment/trace-message-borrowed` identifies the archived candidate. The finding remains genuine and open. The next design must address the dense
 extra allocation/control cost as well as sparse retained capacity. No backlog
 entry or production selector was introduced. Documentation effect is private
 experiment evidence only.

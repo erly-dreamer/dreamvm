@@ -23,10 +23,8 @@ pairs followed by seven alternating A/B pairs per row. One/four independent
 journals each have one drain; threaded traffic adds one real producer per
 journal. Single-owner cores are 2 or 2..5; producer/owner pairs use 2/3 or 0..7
 on the same cpu_core PMU. No Rust builds overlap timing. Instructions and cycles
-are user hardware counters, while CPU is actual child wait4 user+system time.
-Raw perf task-clock and hardware counts include the common wrapper; child CPU
-excludes wrapper CPU. Source/tree, executables, environment, commands, work
-digests and all samples are retained in the sidecar. These are journal costs,
+are user hardware counters, while CPU is actual child wait4 user+system time. Raw perf task-clock and hardware counts include the common wrapper; child CPU
+excludes wrapper CPU. These are journal costs,
 not VM throughput, tail latency, or application speedups.
 
 The harness exercises actual reserve/activate/drop/front/pop with canonical
@@ -34,8 +32,7 @@ Port identities, exact sequence and active/inactive ordering, and zero final
 reserved credits/active workers. Empty uses 10 million total probes, populated
 3 million retained-edge peeks, synchronous traffic 500 thousand complete
 operations. Short threaded traffic uses 250 thousand operations; extended and
-final threaded rows use one million. Work divides evenly across four journals.
-The timestamp callback assigns sequence within each journal; this does not
+final threaded rows use one million. Work divides evenly across four journals. The timestamp callback assigns sequence within each journal; this does not
 measure shared VM-wide timestamp contention.
 
 Threaded owners enable Notified before checking and await on empty; producers
@@ -80,8 +77,7 @@ no RSS gain is claimed. No extra allocation or mutable authority is added.
 The boundary-only store alternative adds queue-length conditionals. Its
 extended CPU is -2.107%/+3.754%, A/A -0.038%/-3.061%, instructions
 +31.473%/+47.195%, cycles +6.612%/+22.479%. It establishes no advantage over
-the simpler selected implementation and is deleted from the current source.
-The owning rejection ledger retains its source shape and reopen condition.
+the simpler selected implementation and is deleted from the current source. The owning rejection ledger retains its source shape and reopen condition.
 
 The older [busy-poll record](resources-port-profile-hints-2026-10-14.md) remains
 immutable. Its rows are valid stress evidence, but a faster empty probe changes
@@ -91,13 +87,10 @@ provisional verdict without rewriting its raw data.
 
 Owning formatter, full resources tests/doctests and all-target clippy pass;
 seven final release journal tests pass. The real cross-scheduler profile test
-and all six statistics/profile fixture tests pass with test-observability.
-Fresh-eyes review checked mutation ordering, notifications, cancellation unwind
+and all six statistics/profile fixture tests pass with test-observability. Fresh-eyes review checked mutation ordering, notifications, cancellation unwind
 and the global sequence gate, and corrected the initial description of owner
 waiter arming. No production scheduler source or oracle changes are needed.
 
-The [index](resources-port-profile-qualification-2026-10-15.json) and compressed
-raw sidecar retain all 20 new matched rows and exact source identities.
 Replay the owning test port_profile::perf::fixed_work with each recorded
 environment and scripts/perf-fixed-compare.py --task-cpu wait4-total. No new
 branch or tag is created. Documentation effect: maintainer contract/evidence;

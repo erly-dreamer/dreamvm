@@ -31,8 +31,7 @@ pairs, pinned to CPU 2. The shared-reader driver instead pins two workers to
 CPUs 2 and 3 under one registry RwLock, retaining and retiring routes after its
 read loan. It also checks module-tracer destinations with a retained portable
 atom state. Counter units, >=99.5% scheduling, matching digests, exact iterations,
-executable hashes and host evidence are retained by `perf-fixed-compare.py`.
-No Rust compilation ran during measurement; mostly idle background services
+executable hashes and host evidence are retained by `perf-fixed-compare.py`. No Rust compilation ran during measurement; mostly idle background services
 remain visible in the snapshots. These measure owning route snapshots, not
 application throughput or tracer callback execution.
 
@@ -72,8 +71,7 @@ application throughput or tracer callback execution.
 | untraced-s1-extended | +0.066 | +0.000 | +1.448 | +0.522 |
 | untraced-s256-extended | -0.120 | -0.000 | +0.137 | -0.120 |
 
-All nineteen initial eligible/surface cases improve CPU by 7.692–71.440%.
-Module-tracer controls improve 30.965–36.973%; the five eligible threaded
+All nineteen initial eligible/surface cases improve CPU by 7.692–71.440%. Module-tracer controls improve 30.965–36.973%; the five eligible threaded
 controls improve 21.174–30.908%. No fixed percentage threshold decides adoption.
 
 The first call-ineligible controls were only 1.9–4.2 ms, so their approximately
@@ -106,9 +104,7 @@ empty surfaces save sixteen. Function/module/all fallback saves six/four/two;
 a miss over both populated surfaces saves four. Call-lookup allocation stacks
 attribute each full difference to the changed route boundary. Output capacity
 remains identical, including 28,672 bytes for 256 routes. These capacity bytes
-cover the returned Vec backing, not a total heap or transitive owner census.
-Module state, destination and program owners retain their original semantics.
-Profiler peak/RSS and timings include its injected overhead and are not product
+cover the returned Vec backing, not a total heap or transitive owner census. Module state, destination and program owners retain their original semantics. Profiler peak/RSS and timings include its injected overhead and are not product
 claims.
 
 ## Validation and replay
@@ -126,17 +122,12 @@ The initial combined `cargo test` invocation passed the legacy call oracle and
 five session cases but failed `trace_session_info_matches_otp_29`, observing
 weak ID 2 rather than its fresh-process expected 0. A serial combined run saw
 ID 16; the isolated case passed. The existing process-wide
-`NEXT_SELECTED_WEAK_ID` monotonically advances across test-created runtimes.
-Nextest’s prescribed fresh-process isolation avoids that fixture assumption.
-No oracle or identity semantics were changed. Fresh-eyes source,
+`NEXT_SELECTED_WEAK_ID` monotonically advances across test-created runtimes. Nextest’s prescribed fresh-process isolation avoids that fixture assumption. No oracle or identity semantics were changed. Fresh-eyes source,
 ownership and measurement review found no blocking issue.
 
 `perf/trace-call-pattern/final-baseline` and `final-candidate` freeze the initial
 matrix and allocation peers; `control-baseline` and `control-candidate` freeze
-identical expanded controls on both kernels. The
-[packet](trace-call-pattern-2026-10-14.json) retains all commands, compiler,
-source tags, samples, digests, counters, environments, allocation summaries and
-lookup stacks. The raw heaptrack paths are retained in each profiling leg.
+identical expanded controls on both kernels.
 
 Replay with `scripts/perf-fixed-compare.py --baseline <baseline> --candidate
 <candidate> --cpu 2 --output <packet>` and environment variables
@@ -144,8 +135,7 @@ Replay with `scripts/perf-fixed-compare.py --baseline <baseline> --candidate
 `DREAM_TRACE_ITERS`, followed by `-- --ignored --exact
 registry::perf::call_routes_fixed_work --nocapture`. Shared-reader replay uses
 `--cpu 2,3` and `registry::perf::call_routes_threaded_fixed_work`; worker affinity
-setup is Linux-only. Allocation legs retain exact heaptrack commands.
+setup is Linux-only.
 
-Documentation effect: internal lookup and maintainer performance contract.
-Public BEAM/Rust behavior and the learning path remain unchanged. Trace F1 is
+Documentation effect: internal lookup and maintainer performance contract. Public BEAM/Rust behavior and the learning path remain unchanged. Trace F1 is
 resolved.

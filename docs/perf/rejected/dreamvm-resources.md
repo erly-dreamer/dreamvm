@@ -15,7 +15,7 @@
   measured producer-origin peak by about 47.4%. Reject this whole-cohort
   deferral, not the genuine redundant-freeze finding or every narrower
   ownership design. The candidate remains unselected; its complete source is
-  preserved in experiment history and frozen source/binary bindings.
+  described in experiment history.
 - **Evidence:** 2026-10-15, Linux x86-64, Intel Core Ultra 9 285HX, System
   allocator. Matched ordinary release BIF, resource and scheduler libraries
   used opt3/debug0/test=false without observers. The sole candidate feature
@@ -116,9 +116,7 @@ original sixteen numerical rows retain their original source scope.
       else: copy bytes directly into accumulator after terminal admission
   ```
 
-  Frozen bindings, original sixteen AA/AB packets, twelve initial profiles and
-  four supplementary profiles preserve exact source, tools, ELF hashes and
-  original outputs. Retry pointer-identity and actual scheduler RootInventory
+  Retry pointer-identity and actual scheduler RootInventory
   refusal/resume laws are separate functional evidence, not profiler outcomes.
 - **Reopen when:** A narrower producer freezes inputs whose own length already
   guarantees direct append before retaining the cohort, and a new matched
@@ -165,8 +163,7 @@ original sixteen numerical rows retain their original source scope.
   Monitor entries remain 64 bytes, with the same index vectors and no added
   allocation. The later cutoff16 and production campaigns compare separately
   against the original baseline; their ratios are not a direct cutoff1-versus-
-  cutoff16 comparison. All raw results remain in the
-  [monitor-cohort packet](../runs/resources-monitor-cohort-2026-10-15.json).
+  cutoff16 comparison.
 - **Source:** In both bulk methods, borrow the immutable withdrawn vector
   in registration order. After each original primary-map removal, use the
   original opposite-index single-token helper if cohort.len() <= 1; otherwise
@@ -213,10 +210,7 @@ original sixteen numerical rows retain their original source scope.
   callback. front probes Acquire false before the authoritative mutex.
   Reservations do not set the hint. All mutations remain under that mutex.
   Current code removes the conditions and stores the exact post-mutation
-  nonempty state; no selector or alternative remains. Exact source/tree,
-  all proper-wait rows and original stress snapshots remain in ancestry and
-  [new evidence](../runs/resources-port-profile-qualification-2026-10-15.json)
-  and [original stress data](../runs/resources-port-profile-hints-2026-10-14.json).
+  nonempty state; no selector or alternative remains.
 - **Reopen when:** A direct comparison against the selected simple hint shows
   a repeatable advantage under actual notification and capacity waits, with
   populated and empty checks, callback unwind and source order preserved.
@@ -283,9 +277,7 @@ original sixteen numerical rows retain their original source scope.
   slot when no prefix exists. Full/close drains take prefix and pending into
   one two-part exact FIFO iterator. The final private head helper has
   `#[inline]`, not forced inlining. Earlier forms always stored or moved the
-  prefix per head. All source is retained in branch history and deleted from
-  the selected tree; exact source/binary identities, all 166 rows and replay
-  inputs are in [the packet index](../runs/resources-channel-head-rejection-2026-10-15.json).
+  prefix per head. The rejected prefix implementation is deleted from the selected tree.
 - **Reopen when:** A concrete implementation preserves the common actual-signal
   singleton cost while eliminating repeated suffix work and qualifying the
   populated, notification, refusal, storage and full-drain controls. The existing
@@ -369,8 +361,6 @@ original sixteen numerical rows retain their original source scope.
   compaction/all-match variants and retains only the no-match check, followed
   by the original matched/mixed implementation. Every path publishes exact
   queue depth under the original mutex; producer gauge behavior is unchanged.
-  Exact source/tree and executable identities, all rows, allocation traces and
-  diagnostics are in [the packet](../runs/resources-native-inbox-partition-2026-10-15.json).
 - **Reopen when:** A simpler safe alternative beats the selected no-match guard
   plus original matched partition on actual singleton and populated carriers,
   with baseline-equivalent queue/returned custody and bounded spare storage.

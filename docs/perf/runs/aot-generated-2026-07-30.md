@@ -6,13 +6,10 @@ retained one exact AOT object in the release executable, matched pinned OTP's
 `rec_mutual:mf(40)` result, and collected all artifact, readiness, resource, and
 instruction rows.
 
-The stable execution result does not justify a supported public AOT workflow.
-The generated workload retired 3.219 times the boot-subtracted instructions of
+The stable execution result does not justify a supported public AOT workflow. The generated workload retired 3.219 times the boot-subtracted instructions of
 pinned OTP. This is one recursive workload, not a general AOT speed claim, but
-it provides no physical-work evidence for widening the product boundary.
-Generated fallback controls, broader representative workloads, remaining
-semantic certification, and quiet-host wall measurements are still required.
-AOT therefore remains an internal generated-build implementation detail and
+it provides no physical-work evidence for widening the product boundary. Generated fallback controls, broader representative workloads, remaining
+semantic certification, and quiet-host wall measurements are still required. AOT therefore remains an internal generated-build implementation detail and
 must not be combined with BootImage or wider application packaging on this
 evidence.
 
@@ -37,9 +34,7 @@ overrides removed. OTP retained the maintainer environment and ran with
 `+S 1:1 +sbwt none`.
 
 The host was Linux 7.1.3 on an AMD Ryzen AI MAX+ 395 with 32 logical CPUs. The
-process could use CPUs 0-31 and every reported governor was `powersave`.
-One-minute load average rose from 2.13 before the campaign to 14.76 afterward.
-The host was therefore not quiet. Wall-time rows below are contended-host
+process could use CPUs 0-31 and every reported governor was `powersave`. One-minute load average rose from 2.13 before the campaign to 14.76 afterward. The host was therefore not quiet. Wall-time rows below are contended-host
 smoke that proves the boundary runs; they are not latency or throughput
 measurements.
 
@@ -111,9 +106,3 @@ This campaign supports a bounded hold:
   startup, RSS, faults, or build cost to AOT;
 - expand stable instruction evidence beyond one recursive fixture; and
 - run wall-time rows on a quiet host before making latency or build-time claims.
-
-The [canonical schema-v1 report](aot-generated-2026-07-30.json) retains all ten
-ordered readiness/resource samples, counter variability, exact artifacts,
-toolchain, host load, environment limitations, and source provenance. Its
-SHA-256 is
-`6f8951845612909b9fc9ef06aab9d08386667decea38e3e2e5e7a79e39e7da4c`.

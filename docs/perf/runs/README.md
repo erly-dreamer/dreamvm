@@ -1,12 +1,16 @@
 # Measurement runs
 
-Dated, immutable records of what was measured, on what, and what came out.
-A run record is not revised after the fact: a later run gets a new file, so the
-history of a number stays readable.
+Selected dated Markdown summaries of what was measured, the relevant settings,
+and the result. Use `<slug>-<date>.md` when a maintained document needs a more
+detailed explanation than fits beside its claim. Keep replay commands, limits,
+and small useful tables; correct errors and remove obsolete or redundant notes.
+Git history preserves earlier versions.
 
-A record is `<slug>-<date>.md` plus any sidecar data files sharing its stem
-(`.json`, `.json.zst`). The sidecars are the evidence behind the prose and
-belong beside it; a record cited without its data is a number nobody can check.
+Raw session captures, including JSON/JSONL, compressed dumps, logs, profiles,
+and host or environment inventories, belong in a working directory outside the
+repository while useful. Do not commit sidecars. Review summaries for host
+paths, identifiers, and incidental environment details before committing.
+Permanent raw receipts are not required to retain a useful finding.
 
 The method behind these runs is in [`../README.md`](../README.md), current
 standing in [`../status.md`](../status.md), and the levers that produced them

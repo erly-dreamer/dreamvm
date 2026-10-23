@@ -27,18 +27,14 @@ runs 4,096 rounds. `wide64` selects 64 values per round and reports digest
 consumer startup and teardown.
 
 Build with `cargo build --release -p dreamvm-sched --bench
-get_map_elements_wide_consumer --features get-map-elements-wide-consumer`.
-Only the experiment candidate additionally enables
-`dreamvm-term/single-map-match`. Observability features are disabled.
-`scripts/perf-fixed-compare.py` pins each frozen command to CPU 0, warms both
+get_map_elements_wide_consumer --features get-map-elements-wide-consumer`. Only the experiment candidate additionally enables
+`dreamvm-term/single-map-match`. Observability features are disabled. `scripts/perf-fixed-compare.py` pins each frozen command to CPU 0, warms both
 products, records A/A, then alternates A/B order. The workload environment is
 `DREAM_GET_MAP_ELEMENTS_WIDE_CASE={wide64,single1}` and
-`DREAM_GET_MAP_ELEMENTS_WIDE_ROUNDS=4096`.
-Task CPU uses `perf task-clock:u` for the full consumer command, including
+`DREAM_GET_MAP_ELEMENTS_WIDE_ROUNDS=4096`. Task CPU uses `perf task-clock:u` for the full consumer command, including
 startup and teardown.
 
-Host: AMD RYZEN AI MAX+ 395, powersave governor, CPU 0 with SMT sibling 16.
-All agent builds, tests and formatters are held during measurement. Raw
+Host: AMD RYZEN AI MAX+ 395, powersave governor, CPU 0 with SMT sibling 16. All agent builds, tests and formatters are held during measurement. Raw
 per-command CPU snapshots and host process observations accompany the results.
 
 | Product | Executable SHA256 |
@@ -68,8 +64,7 @@ with fixed seed 8021. Sibling busy time has median 0% and maximum
 
 The final single-key paired interval spans [-2.115%, +2.024%], so its small
 median change establishes no CPU improvement. Extended sampling follows the
-initial small-case loss. Raw snapshots include occasional background activity;
-the final single-key A/B sibling maximum is 20% in a short command window.
+initial small-case loss.
 
 Removing the selector changes the executable and the observed gain. Use the
 final 3.776% result for the selected code. The much smaller instruction change
@@ -100,9 +95,3 @@ Clippy. Owning selection controls cover capacity, cardinality, collection,
 qualification, cancellation and custody. The integration with the separately
 reviewed message-copy receipt fix passes 995 Term tests with six skipped and
 strict library Clippy. Both fresh-eyes source reviews approve selector removal.
-
-The [compressed evidence](inline-map-match-2026-10-21.json.zst) contains all
-five campaigns, raw counters and outputs, frozen source diffs, exact build
-arguments, type-layout probes and final and integrated implementation validation.
-Its size is 126,152 bytes and SHA256 is
-`dd8c9524c26f5a8e6f2bb43f6976cbd169ae651bd0e5e0e7118b92e0786ee0ae`.

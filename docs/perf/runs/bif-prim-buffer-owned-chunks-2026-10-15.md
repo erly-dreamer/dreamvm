@@ -4,8 +4,7 @@ The selected producer keeps small collected binary buffers owned until the
 resource chooses direct publication or accumulator copying. Inputs of at least
 2048 bytes freeze immediately because they already guarantee direct append;
 this sheds spare Vec capacity before another input is collected. Refused result
-admission keeps the same chunks, frozen backings and original partial-commit law.
-The full-cohort deferral variant was rejected separately in the
+admission keeps the same chunks, frozen backings and original partial-commit law. The full-cohort deferral variant was rejected separately in the
 [resource rejection ledger](../rejected/dreamvm-resources.md).
 
 The 2026-10-15 Linux x86-64 comparison used an Intel Core Ultra 9 285HX, ordinary
@@ -21,8 +20,7 @@ and workers; CPU is actual child user+system time. RSS is child peak.
 
 The maintained [workload contract](../../../crates/dreamvm-bif-erlang/benches/README.md)
 identifies all input sizes, repeat counts, independent VM/resource versus shared
-VM/four-home topology, partial commits and whole-command validation/cleanup.
-Original one-binary cases and partial 65 perform 32 writes per process; the
+VM/four-home topology, partial commits and whole-command validation/cleanup. Original one-binary cases and partial 65 perform 32 writes per process; the
 64×65536 large-cohort control performs one 4 MiB write per process. Its eight
 aggregate batches total 32 MiB of checked target bytes. Shared controls retain
 32 MiB until all writers finish and validate one actual global FIFO. No topology
@@ -69,23 +67,18 @@ allocations whose trace contains `PrimBufferWriteContinuation::resume`:
 | partial 65×8 | 139.3125 → 74.3125 | 5188.5 → 4620.5 |
 
 Fractional common costs are actual 32-write flush amortization. The 64-seat chunk
-slab is 1024→1536 B (element stride 16→24 B), retained through continuation clear.
-For one large-cohort write, producer-origin simultaneous live peak is
-4321800→4322312B (+512B,+0.01185%); two writes reproduce the same 512 B increase.
-Those origins include backing later held by the resource. Whole-process heap
+slab is 1024→1536 B (element stride 16→24 B), retained through continuation clear. For one large-cohort write, producer-origin simultaneous live peak is
+4321800→4322312B (+512B,+0.01185%); two writes reproduce the same 512 B increase. Those origins include backing later held by the resource. Whole-process heap
 peaks differ by about 1.7 KiB amid setup/metadata variation, versus the rejected
 fully-deferred variant's roughly 2 MiB increase. These are intercepted requested
 heap bytes, not allocator RSS. No profiler timing or memory-saving claim follows.
 
 Measured source is the frozen e57c51731 source tree; exact source/build/config/
 erly/tool/runtime bindings, all receipts and raw counters are preserved under
-`/home/dhedlund/dream-slot-4-disk/perf/prim-buffer-guaranteed-direct-e57c51731-2026-10-15`.
-Its separate sixteen-profile diagnostic sibling is
-`prim-buffer-guaranteed-direct-alloc-e57c51731-2026-10-15`.
-Frozen ELF SHA256 values are
+`<working-directory>`. Its separate sixteen-profile diagnostic sibling is
+`prim-buffer-guaranteed-direct-alloc-e57c51731-2026-10-15`. Frozen ELF SHA256 values are
 `acdad1ffbab21def22b67387de34cca5c587695288d8645c1ccf35f841be9445` and
-`36ab8f3c8ae9165dd20b98358e14a482f1a2c9e049f5c992329d5eb9724f56c1`.
-Root and an independent reviewer recomputed the raw timing and heaptrack
+`36ab8f3c8ae9165dd20b98358e14a482f1a2c9e049f5c992329d5eb9724f56c1`. Root and an independent reviewer recomputed the raw timing and heaptrack
 counts, requested bytes and simultaneous peaks. Functional private-source
 qualification includes original resource/refusal laws and the real pinned-OTP
 64/65-element/late-badarg differential; canonical-cutover validation is recorded
@@ -98,9 +91,7 @@ Clippy, both actual scheduler Buffer/Query destination-refusal laws, and the
 required pinned-OTP buffer differential (one pass, zero skips). A fresh ordinary
 release build passed all eighteen reduced semantic replays, matching the
 measured candidate's exact environments and digests, including the shared-home
-receipts. No new performance comparison is inferred from those replays.
-Source/profile/fixture/runtime bindings and the selected ELF are preserved in
-`/home/dhedlund/dream-slot-4-disk/perf/prim-buffer-canonical-de6a41553-2026-10-15`;
-functional command logs are in the same target's `tmp/prim-buffer-canonical-controls`.
-The selected ELF SHA256 is
+receipts. No new performance comparison is inferred from those replays. Source/profile/fixture/runtime bindings and the selected ELF are preserved in
+`<working-directory>`;
+functional command logs are in the same target's `tmp/prim-buffer-canonical-controls`. The selected ELF SHA256 is
 `79eb1c20cf25dd662f824fbe5a88458d44c17d9c455b5c0fb0658eaeaf7d15bd`.

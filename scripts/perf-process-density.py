@@ -1954,8 +1954,17 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--dream-bin", type=pathlib.Path)
     parser.add_argument("--erl", type=pathlib.Path)
-    parser.add_argument("--output", type=pathlib.Path)
-    return parser.parse_args(argv)
+    parser.add_argument("--output", type=pathlib.Path,
+                        help="raw session JSON destination outside DREAM and erly checkouts")
+    args = parser.parse_args(argv)
+    if args.output is not None and any(
+        (parent / ".git").exists()
+        and ((parent / "crates/dreamvm").is_dir()
+             or (parent / "crates/erly-symbols").is_dir())
+        for parent in args.output.resolve().parents
+    ):
+        parser.error("--output must be outside DREAM and erly checkouts")
+    return args
 
 
 def host_provenance(

@@ -246,8 +246,7 @@ What the static model **cannot** see, and where it may diverge from the real JIT
    hand-written recursion. Acceptance %s are over every function in the `.beam`
    (faithful to "fraction of code"), but the rejected population is inflated by
    this glue.
-5. **Hotness weight is a proxy** (`ncode x 8` for hot modules), not a profile.
-   Count columns are the load-bearing numbers.
+5. **Hotness weight is a proxy** (`ncode x 8` for hot modules), not a profile. Count columns are the load-bearing numbers.
 6. **`y_open` tracking after a rejected `trim`** can drift (the JIT lowers `trim`
    as a no-op and rejects it; the model rejects it too but keeps scanning for the
    full blocker set, so a later `callonly_yopen` on a trimming function may be
@@ -256,15 +255,3 @@ What the static model **cannot** see, and where it may diverge from the real JIT
 7. **The filter-rem shim matches only the exact `X rem P =/= 0` comprehension**
    (0 occurrences in this corpus outside the sieve test): faithful to the real
    17-instruction matcher, which is equally specific.
-
-## Files (scratchpad, prefix `corpus-`)
-
-- `corpus-analyze.escript`: the model / analyzer.
-- `corpus-per-fn.csv`: raw per-function classification (module, fn/arity,
-  ncode, scc_size, shape, category, primary reason, full reason string, W1, W2,
-  hot, weight).
-- `corpus-full-output.txt`: the aggregate report (all histograms + top-20).
-- `corpus-optags.escript`: corpus-wide opcode/test-tag frequency (built the
-  classifier's coverage).
-- `corpus-probe.escript` / `corpus-probe2.escript`: disasm-format probes.
-- `sanity/`: validation fixtures (`sanity_fib.erl`/`.beam`, `sanity.csv`).

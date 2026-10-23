@@ -30,13 +30,6 @@ consumers are all retained under their matching cfg. Native Windows validation
 remains official-release qualification under the maintainer's instruction;
 Linux cannot establish native Windows behavior.
 
-The [raw census](timer-linux-drift-layout-2026-10-14.json) includes both frozen
-source revisions, compiler identity, exact command, complete output and hashes.
-Documentation effect: maintainer storage contract only; public clock values
-and BEAM publication semantics remain unchanged.
-
-
 After the layout change, the real clock-monitor fixture again agrees with the
-pinned OTP and preserves both tagged notifications through single finalization.
-No Windows compile or replay is claimed. F6 is resolved; the timer report has
+pinned OTP and preserves both tagged notifications through single finalization. No Windows compile or replay is claimed. F6 is resolved; the timer report has
 no remaining findings.

@@ -15,8 +15,7 @@ still find capacity without actually parking. A normal executable
 keeps the package's scheduler/observer test dependencies out of the product
 library graph. Actual Cargo artifacts must prove normal release `test=false`,
 opt-level 3, debug 0, assertions/overflow checks off and no optional observers.
-[Fixed inputs](node-substrate-blocking-ingress-inputs-2026-10-15.json) contain
-twelve rows. This is an owning bounded-ingress component, not a VM or public
+This is an owning bounded-ingress component, not a VM or public
 SDK throughput benchmark. The seven public blocking-context guard laws are
 separate functional evidence.
 

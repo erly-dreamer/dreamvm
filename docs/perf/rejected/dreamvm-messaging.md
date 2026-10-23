@@ -22,16 +22,14 @@ used the candidate source with the direct feature off; B enabled only
 --message-format=json-render-diagnostics` for A, with
 `--features dreamvm-messaging/selected-envelope-role-scratch-reuse` added for
 B. Both full Cargo artifact graphs contained 549 records and differed only in
-the owning library's selector. The measured source freeze includes the four isolated candidate changes and
+the owning library's selector. The measured source freeze includes the four isolated candidate
+changes and
 the bench/test repairs; A and B share that source, lockfile, and release
-profile. The packet records the exact source and toolchain bindings. Frozen peer A is
+profile. Measured peer A is
 89,216,120 bytes (SHA-256
 `4dbb992ea2eb43262d68b26e3f82b87326d1472c0e096e200ca5f1eca8245a56`); peer B
 is 89,228,632 bytes (SHA-256
-`5c26963a989f438a21ef9e3d2131c024403afd6db0aac8df7ef52cd50d8e6e66`). The
-raw records and build, functional, environment, and peer-binding receipts are
-retained under
-`/home/dhedlund/audrey/dreamvm/orchestration/messaging-f0002-selected-envelope-role-scratch-reuse-2026-10-19/release-comparison/`.
+`5c26963a989f438a21ef9e3d2131c024403afd6db0aac8df7ef52cd50d8e6e66`).
 
 All six rows passed both functional arms with exact two-line output, status 0,
 and empty stderr. Each starts the same VM and native typed service, checks the
@@ -42,18 +40,14 @@ scheduler shutdown. Rows are `call-1`, `call-64`, `call-4096`, `cast-64`,
 its first argument). The measured command includes VM and
 service startup and shutdown; it does not isolate envelope parsing.
 
-Seven timing phases retained 210 raw records: 14 warm and 196 measured, with
+Seven timing phases collected 210 observations: 14 warm and 196 measured, with
 49 paired A/A controls and 49 paired A/B comparisons, no exclusions. The
 pooled `call-4096` summary combines the `confirm-7` block before `initial-7`. Each phase used CPU 2, seven pairs, the fixed row argument, the matched quiet-host
 gate, a CPU 6 observer on a different physical core sampled every 250 ms, and
 the direct-child wait4 CPU plus peak-RSS collector. Instructions and cycles
 count the measured shim/C supervisor plus workload context; they exclude the
 outer comparator process. The host was an Intel Core Ultra 9 285HX running x86_64 Linux 7.2.2
-(glibc 2.44), with perf 7.2.2. `call-4096` has two seven-pair blocks (N=14); each other row has one (N=7). Reproduce a phase with
-`python3 /home/dhedlund/audrey/dreamvm/orchestration/messaging-f0002-selected-envelope-role-scratch-reuse-2026-10-19/release-comparison/run-row.py ROW RUN_ID`,
-for example `call-4096 initial-7` and `call-4096 confirm-7`. The runner checks
-the frozen source, peer, comparator and collector bindings before and after the
-phase and retains full records and host observations. The comparator runs with
+(glibc 2.44), with perf 7.2.2. `call-4096` has two seven-pair blocks (N=14); each other row has one (N=7). The comparator runs with
 `--cpu 2 --reps 7 --peak-rss --task-cpu wait4-total`; wait4 task CPU is the
 direct workload child's user+system time. Peak RSS is the whole direct
 child's peak across the full command, including setup and shutdown.

@@ -19,7 +19,7 @@ A/A pairs before seven alternating A/B pairs per row. Independent full-wire
 assertions precede fixed loops, and complete outputs are black-boxed and
 retired. Whole-process counters include equal setup and validation. No Rust
 compilation ran during measurement; the host was mostly idle with background
-VM/services and brief podman starts visible in the packet. Results qualify
+VM/services and brief podman starts observed during measurement. Results qualify
 the encoding boundary, not application or scheduler throughput.
 
 The owned geometry driver stages an actual leased backing and builds its
@@ -48,22 +48,16 @@ generic ETF encoding; full bytes and per-resume budgets are checked.
 | retained-1048576 | -0.419 | +0.018 | +0.714 | +0.837 |
 | size-1048576 | -0.008 | -15.558 | -8.153 | -8.376 |
 
-Large scalar output reduces CPU by 72.717% and instructions by 70.124%.
-Its separate RSS comparison reports 20028/11424 KiB, -42.960%; all peak ranges
+Large scalar output reduces CPU by 72.717% and instructions by 70.124%. Its separate RSS comparison reports 20028/11424 KiB, -42.960%; all peak ranges
 are disjoint (19800–20108 versus 11388–11432 KiB). Wrapped CPU measurements
-include the Python wait4 wrapper and are separate from the plain CPU estimate.
-Real unaligned/partial owned geometry improves CPU by 24.564%/24.152% while
+include the Python wait4 wrapper and are separate from the plain CPU estimate. Real unaligned/partial owned geometry improves CPU by 24.564%/24.152% while
 preserving exact source work.
 
-The scalar state grows 40 to 48 bytes, and the visitor grows 120 to 128 bytes.
-Small binary8 CPU medians 27.08/27.25 ms (+0.628%) have overlapping ranges.
-The retained-body control reports 4.78/4.82 ms (+0.837%), also overlapping.
-Actual owned aligned retention reports 36.19/37.03 ms (+2.321%), with ranges
+The scalar state grows 40 to 48 bytes, and the visitor grows 120 to 128 bytes. Small binary8 CPU medians 27.08/27.25 ms (+0.628%) have overlapping ranges. The retained-body control reports 4.78/4.82 ms (+0.837%), also overlapping. Actual owned aligned retention reports 36.19/37.03 ms (+2.321%), with ranges
 35.73–36.60 and 36.29–37.46 ms; this is a measured small fixed-leaf trade,
 not a claimed improvement. It is accepted alongside replacing 131072 per-event payload
 allocations with one buffer per large scalar occurrence, the substantial scalar/fallback gains,
-and explicit single-payload ownership. No fixed percentage threshold applies.
-Counting mode, empty, local, compression and iovec controls are included above.
+and explicit single-payload ownership. No fixed percentage threshold applies. Counting mode, empty, local, compression and iovec controls are included above.
 
 Validation: 43 ETF unit tests pass, including exact bytes/widths, admission
 refusal without cursor advancement, huge declaration under a tiny cap, patched
@@ -73,9 +67,7 @@ ETF/MagicRef and local/iovec/backing differentials already cover this unchanged
 buffering kernel. Fresh-eyes review found no blocking concerns; it prompted the
 additional backing-pointer and exact-work checks in the real-owner driver.
 
-The [raw packet](etf-binary-current-2026-10-14.json) retains compiler identity,
-source tags, executable hashes, iterations, digests, every sample, per-leg CPU
-snapshots and host evidence. Reproduce with
+ Reproduce with
 `scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu 2
 --output <packet> --env DREAM_ETF_BINARY_CASE=<case> --env DREAM_ETF_PERF_ITERS=<n>
 -- selected_encode::perf::<driver> --exact --ignored --nocapture`; drivers are

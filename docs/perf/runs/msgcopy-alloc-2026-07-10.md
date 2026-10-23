@@ -7,8 +7,7 @@ now the measured biggest fish on those rows.
 
 ## DESIGN: fresh profiles + decomposition (written before code)
 
-Slot-1 binary, `unsafe-jit` + `unsafe-arena` defaults, toolchain 1.94.0.
-`perf record -e cycles:u --call-graph fp` on a loaded box (sibling lanes
+Slot-1 binary, `unsafe-jit` + `unsafe-arena` defaults, toolchain 1.94.0. `perf record -e cycles:u --call-graph fp` on a loaded box (sibling lanes
 building), self% (`--no-children`). Rows: `ring 1000 50000`, `gen_server`
 (`ping_pong_bench:run/1 100000`), `mutual mf(32)` control. Correctness verified
 each build: ring->50, gen_server->100000, mutual->2178309.
@@ -86,8 +85,7 @@ cloning it per receive op). LOW risk, compiler-enforced.
 The irreducible per-message cost under the current design is one `Rc::new(Boxed)`
 + one free per boxed term copied (ring: 1/hop; gen_server: ~6/round-trip, i.e.
 the 3-tuple, the {From,Ref} 2-tuple, the Ref, the Pid, then the reply 2-tuple
-+ its Ref). That is `malloc` + `Rc::drop_slow` + the bulk of `clone_boxed`.
-Collapsing it needs a recycling slab for fixed-size `Rc<Boxed>` blocks (the
++ its Ref). That is `malloc` + `Rc::drop_slow` + the bulk of `clone_boxed`. Collapsing it needs a recycling slab for fixed-size `Rc<Boxed>` blocks (the
 boxed analogue of `cons_pool`), NOT reachable as a safe increment in this
 lane. See Leads.
 
@@ -114,8 +112,7 @@ mutual->2178309).
 | gen_server 100000|  10.043B      | 10.039B    | -0.04%  |
 | mutual mf(32)    |   423.54M     |  423.48M   |  ~0     |
 
-Interleaved A/B on ring (6 pairs): base 629.64-629.68M, A 628.50-628.64M.
-A is below base on EVERY pair by ~1.05M, far outside the ~100K run-to-run
+Interleaved A/B on ring (6 pairs): base 629.64-629.68M, A 628.50-628.64M. A is below base on EVERY pair by ~1.05M, far outside the ~100K run-to-run
 spread. So the ring win is REAL, just small; gen_server + mutual are noise.
 
 **Why small.** Under arc A a process-local message box is a NON-atomic `Rc`,
@@ -151,8 +148,7 @@ sender's collectable heap AND thread. This is WHY OTP copies too.
 The viable structural win. `Rc<Boxed>` is a FIXED-size block, so a thread-local
 slab pool with a cross-thread-safe reclaim (the exact shape `cons_pool`
 already implements for cons cells) would collapse the libc `malloc`/`free`
-traffic into a free-list push/pop, keeping copy + refcount semantics intact.
-NOT reachable as a safe increment in THIS lane: std `Rc`'s `drop` frees through
+traffic into a free-list push/pop, keeping copy + refcount semantics intact. NOT reachable as a safe increment in THIS lane: std `Rc`'s `drop` frees through
 the global allocator and `Rc::new_in` (custom allocator) needs `allocator_api`
 (unstable on the 1.94.0 stable toolchain), so pooling requires REPLACING std
 `Rc`/`Arc` for boxed with a hand-rolled pooled refcount (touching `boxed_alloc`
@@ -188,8 +184,7 @@ for a contained DREAM redundancy:
 2. **Caching global allocator experiment (fast, LOW-risk, safe capture).**
    A `#[global_allocator]` swap to mimalloc/jemalloc pools the fixed-size
    `Rc<Boxed>` blocks in per-thread heaps and would capture most of S4b's win
-   with a ONE-LINE change + a dep: no term-layer risk, trivially reverted.
-   Not testable here (crate not cached offline). Recommend the team run it as
+   with a ONE-LINE change + a dep: no term-layer risk, trivially reverted. Not testable here (crate not cached offline). Recommend the team run it as
    the cheap first cut before committing to the hand-rolled pool: measure
    ring/gen_server/mix-compile, and if it lands most of the win, S4b may not be
    worth the arc-A risk at all.

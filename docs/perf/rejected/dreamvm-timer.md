@@ -22,8 +22,7 @@ and evidence remain in Git history.
   +1.813%/+3.987%. Sparse rows use2000 loops. Dense64/4096/65536 use
   1562/24/10 loops; CPU -0.935%/+0.517%/-0.359%, instructions
   +0.368%/+0.037%/+0.003%. No concurrent Rust compilation ran during timing.
-  RandomState and removal tombstones vary per-process capacity; raw packets
-  retain exact reported values. Lookup costs outweigh sparse bucket scanning
+  RandomState and removal tombstones vary per-process capacity. Lookup costs outweigh sparse bucket scanning
   for smaller peaks. No allocation or memory census claim is made.
 - **Source:** `perf-rejected/dreamvm-timer/historical-heap-scan` retains the
   private kernel; `perf/timer-compaction/baseline` freezes current production
@@ -37,7 +36,7 @@ and evidence remain in Git history.
   is a distinct untested candidate; qualify original-ref/FIFO semantics,
   optional map/heap reserve refusal and real churn plus dense controls.
 
-[Raw comparison](../runs/timer-compaction-scan-2026-10-14.md) retains all nine
+[Dated comparison](../runs/timer-compaction-scan-2026-10-14.md) summarizes the
 matched rows. Timer F3 remains genuine and open, not backlogged or dismissed.
 
 
@@ -70,8 +69,8 @@ matched rows. Timer F3 remains genuine and open, not backlogged or dismissed.
   controls against then-current guarded production. There is no reason to
   reopen the accepted ownership transfer merely to reintroduce this call.
 
-[Full comparison](../runs/timer-sparse-map-rebuild-2026-10-14.md) and its packet
-retain the three independently frozen comparisons and allocation evidence.
+[Dated comparison](../runs/timer-sparse-map-rebuild-2026-10-14.md) summarizes
+the independently frozen comparisons and allocation diagnostics.
 
 
 ## Split native sampling with the original exclusive reader mutex

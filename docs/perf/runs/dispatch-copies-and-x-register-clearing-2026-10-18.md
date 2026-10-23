@@ -58,8 +58,7 @@ not a candidate while error paths must not allocate.
 ## Lead 5: X-register high-water clearing
 
 The clearing loop in `op_call_only_with_native_entry`
-(`crates/dreamvm-interp/src/lib.rs:14056`) walks every X slot above the arity.
-A temporary counter at that loop recorded the largest `x_regs.len()` it saw:
+(`crates/dreamvm-interp/src/lib.rs:14056`) walks every X slot above the arity. A temporary counter at that loop recorded the largest `x_regs.len()` it saw:
 
 - compiling a 400-line module to `to_kernel`: 21;
 - compiling `gen_server.erl` and starting `ssl`: 16.

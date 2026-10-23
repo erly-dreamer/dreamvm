@@ -9,6 +9,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import tomllib
 import os
 from pathlib import Path
 import subprocess
@@ -64,7 +65,7 @@ def main():
     for directory, leg, binding in ((original, "baseline", baseline),
                                      (out, "production", production)):
         assert sha(directory / leg) == binding["binary_sha256"]
-        assert sha(directory / "inputs.json") == binding["inputs_sha256"]
+        assert sha(directory / "inputs.toml") == binding["inputs_sha256"]
         for relative, digest in binding["qualification_scripts"].items():
             assert sha(directory / relative) == digest, relative
         smoke = json.loads((directory / (leg + "-smoke.json")).read_text())
@@ -77,7 +78,7 @@ def main():
         assert sha(original / "runner" / name) == sha(out / "runner" / name), name
 
     quiet = json.loads(args.quiet_evidence.read_text())
-    inputs = json.loads((out / "inputs.json").read_text())
+    inputs = tomllib.loads((out / "inputs.toml").read_text())
     cpus = {int(cpu) for row in inputs["rows"] for cpu in row["cpu"].split(",")}
     assert cpus <= set(map(int, quiet["selected_cpu_busy_percent"]))
     assert max(quiet["selected_cpu_busy_percent"][str(cpu)] for cpu in cpus) < 5

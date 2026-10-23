@@ -1,7 +1,6 @@
 # Broader C1/C3 runtime measurements
 
-Research date: 2026-10-11.
-Documentation effect: maintainer performance evidence and investigation scope.
+Research date: 2026-10-11. Documentation effect: maintainer performance evidence and investigation scope.
 
 ## Standing
 
@@ -13,8 +12,7 @@ reproduces its recorded instruction and cycle baseline.
 
 This row contains no maps. Its regression cannot be explained by the
 structural map-ordering hypothesis. Current caller profiles identify compound
-comparison, generic invocation/continuation costs and repeated service work.
-They do not select a replacement design. Independent numeric work improves
+comparison, generic invocation/continuation costs and repeated service work. They do not select a replacement design. Independent numeric work improves
 over the predecessor and scales usefully, while whole-command startup
 regresses. The [structural review](../c1-c3-structural-review.md) prioritizes
 these findings and preserves their qualifications.
@@ -50,8 +48,7 @@ is a product comparison, not an isolated C1 implementation experiment.
 
 The unchanged input is `subsys_etf:run(500)`. It constructs a 4,000-element
 list, a 3,000-entry proplist and nested tuples, binaries and bignums. Each
-pass encodes, decodes, compares the decoded term and computes the ETF CRC.
-The answer checks byte size, CRC and aggregate roundtrip equality.
+pass encodes, decodes, compares the decoded term and computes the ETF CRC. The answer checks byte size, CRC and aggregate roundtrip equality.
 
 | Product | Raw task time s | Net instructions B | Net cycles B | Instructions / OTP | Cycles / OTP |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -60,15 +57,12 @@ The answer checks byte size, CRC and aggregate roundtrip equality.
 | Adjacent OTP, current campaign | 0.164 | 2.730 | 0.463 | 1.00 | 1.00 |
 
 Current task time is about 56.8 times the historical product's whole-command
-counter. Net instructions rise about 36.8 times and cycles about 61.7 times.
-Current boot is only two percent of the ETF instruction total. The gap is
+counter. Net instructions rise about 36.8 times and cycles about 61.7 times. Current boot is only two percent of the ETF instruction total. The gap is
 substantial useful-work overhead, not mainly startup. Higher cycle growth
-than instruction growth also requires considering traversal and data access.
-It does not by itself prove a particular cache or bulk-copy defect.
+than instruction growth also requires considering traversal and data access. It does not by itself prove a particular cache or bulk-copy defect.
 
 The fresh historical row agrees with the [full v0.8 baseline](v0.8-full-baseline-2026-08-02.md#subsystem-counters):
-12.790 B instructions and 3.615 B cycles. Its adjacent OTP row also agrees.
-This is a stronger comparison boundary than applying old caller percentages
+12.790 B instructions and 3.615 B cycles. Its adjacent OTP row also agrees. This is a stronger comparison boundary than applying old caller percentages
 to current source.
 
 ### Current ETF callers
@@ -90,8 +84,7 @@ decode shares.
 
 Comparison performs the fixture's `Back =:= Term`: genuine traversal of the
 decoded and original lists/tuples, with repeated lexical-source processing,
-resident-role qualification, rooted-child preflight and root fulfillment.
-Lexical-source processing is 9.65 percent inclusive and child preflight 3.84
+resident-role qualification, rooted-child preflight and root fulfillment. Lexical-source processing is 9.65 percent inclusive and child preflight 3.84
 percent, both inside the comparison total. Reused `MapUpdate` workspace names
 do not imply that these are map operations.
 
@@ -130,13 +123,11 @@ update contention and external-call execution, not independent compute scaling.
 
 The one-scheduler current command uses about 38 times the predecessor's task
 time and 23.4 times its net instructions. Four-scheduler task time is cumulative
-CPU consumption. Its increase does not establish worse wall-time scaling.
-The adjacent four-scheduler OTP cycle variation is about nine percent; it does
+CPU consumption. Its increase does not establish worse wall-time scaling. The adjacent four-scheduler OTP cycle variation is about nine percent; it does
 not affect the conclusion that the current gap is large.
 
 Historical source admits this fixture's complete counter loop into generated
-code, including the saved handle, external update and native tail backedge.
-The current integer bank cannot carry its tuple/magic-reference handle; current
+code, including the saved handle, external update and native tail backedge. The current integer bank cannot carry its tuple/magic-reference handle; current
 static projection rejects `counters:add/3`. The term experiment rejects its
 frames and backedge. Lost native coverage is therefore established for this
 specific operation, rather than inferred from the size of the aggregate.
@@ -224,8 +215,8 @@ existing `callext_bif_loop:run(5000000, [0])` counter row. The exact command per
 sample was:
 
 ```console
-taskset -c 2 env DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-loop-counter-7715c68a002/ordinary/dreamvm CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
-taskset -c 2 env DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-loop-counter-7715c68a002/candidate/dreamvm CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
+taskset -c 2 env DREAM_CLI_BIN=<working-directory> CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
+taskset -c 2 env DREAM_CLI_BIN=<working-directory> CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
 ```
 
 Pinned OTP 29.0.5 (`+S 1:1 +sbwt none`) and both DREAM binaries returned `[0]`;
@@ -244,7 +235,7 @@ and net cycles also regress by 229.0586%, 197.1601% and 227.8574%. The fixed
 laws pass, while CPU acceptance fails. The maintained 200-million-iteration
 row was not run, and this result does not support product promotion. Raw logs,
 binary copies and the full manifest remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-loop-counter-7715c68a002/`.
+`<working-directory>`.
 
 ### Grouped-operation and source-binding screen, 2026-10-11
 
@@ -290,8 +281,8 @@ exact answer `[0]`.
 The exact sample commands were:
 
 ```console
-taskset -c 2 env DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-loop-counter-218849d5072e/ordinary/dreamvm CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
-taskset -c 2 env DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-loop-counter-218849d5072e/candidate/dreamvm CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
+taskset -c 2 env DREAM_CLI_BIN=<working-directory> CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
+taskset -c 2 env DREAM_CLI_BIN=<working-directory> CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
 ```
 
 | Pair | Ordinary total/net task-clock s | Ordinary net instructions/cycles B | Candidate total/net task-clock s | Candidate net instructions/cycles B | Total task-clock change |
@@ -301,8 +292,7 @@ taskset -c 2 env DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-loop-count
 | 3 | 5.550320 / 5.484020 | 77.781 / 28.038 | 17.286650 / 17.219810 | 220.284 / 88.057 | +211.45% |
 
 Positive changes denote candidate regressions. The median paired whole-command
-task-clock regression was +211.45%, or 3.11 times the ordinary task-clock.
-Median paired net task-clock, instructions, and cycles regressed by +214.00%,
+task-clock regression was +211.45%, or 3.11 times the ordinary task-clock. Median paired net task-clock, instructions, and cycles regressed by +214.00%,
 +183.37%, and +214.06%, respectively. The predeclared gate requires at
 least a 20% whole-command task-clock improvement, so this trial failed. The
 maintained 200-million-iteration row was not run. The grouped-span trial was
@@ -311,15 +301,14 @@ performance claim.
 
 Build logs, binary copies, per-pair logs, the answer-check record, and paired
 calculations remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-loop-counter-218849d5072e/`.
+`<working-directory>`.
 
 After the rejected spans and source-binding work were deleted, the same three
 focused laws passed again on the restored generic path: source-atomic tail
-proof, one-shot CallExt completion/handoff, and the three-iteration real loop.
-This confirms the retained bounded behavior but does not establish interior
+proof, one-shot CallExt completion/handoff, and the three-iteration real loop. This confirms the retained bounded behavior but does not establish interior
 span yield/resume or change the failed CPU gate. The run used the same nextest
 selection above; its output remains outside Git at
-`/home/devuser/dream-main-disk/tmp/luna-loop-98b38059a-focused3.log`.
+`<working-directory>`.
 
 ### Generic scoped term-control caller profile, 2026-10-11
 
@@ -330,16 +319,15 @@ the direct default-off
 `RUSTFLAGS='-C force-frame-pointers=yes'`:
 
 ```console
-env CARGO_TARGET_DIR=/home/devuser/dream-main-disk TMPDIR=/home/devuser/dream-main-disk/tmp RUSTFLAGS='-C force-frame-pointers=yes' mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm --features dreamvm-jit-cranelift/scoped-term-control-jit
+env CARGO_TARGET_DIR=<working-directory> TMPDIR=<working-directory> RUSTFLAGS='-C force-frame-pointers=yes' mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm --features dreamvm-jit-cranelift/scoped-term-control-jit
 ```
 
 The preserved profile binary is
-`/home/devuser/dream-main-disk/tmp/luna-term-control-fp-836bcb6b0/dreamvm`,
-SHA-256 `77a44abc3fa0a7fe81cfd8526e0b686375bebb7ee49e998837bb859986a8146c`.
-The single run used 99 Hz user cycles, frame-pointer call graphs and CPU 2:
+`<working-directory>`,
+SHA-256 `77a44abc3fa0a7fe81cfd8526e0b686375bebb7ee49e998837bb859986a8146c`. The single run used 99 Hz user cycles, frame-pointer call graphs and CPU 2:
 
 ```console
-taskset -c 2 perf record -F 99 -e cycles:u --call-graph fp -o /home/devuser/dream-main-disk/tmp/luna-term-control-fp-836bcb6b0/profile.data -- /home/devuser/dream-main-disk/tmp/luna-term-control-fp-836bcb6b0/dreamvm run /home/devuser/projects/dreamvm/crates/dreamvm-test-fixtures/fixtures/callext_bif_loop.beam callext_bif_loop:run/2 5000000 '[0]' --pa /home/devuser/projects/dreamvm/crates/dreamvm-test-fixtures/fixtures
+taskset -c 2 perf record -F 99 -e cycles:u --call-graph fp -o <working-directory> -- <working-directory> run <working-directory> callext_bif_loop:run/2 5000000 '[0]' --pa <working-directory>
 ```
 
 The exact result was `[0]`. The fixture SHA-256 was
@@ -401,8 +389,7 @@ from work under `with_term_lexical_context` and
 `invoke_dispatcher_operation_site`; the full identity-function self shares
 must not be attributed to only one branch. No named sample landed in one-time
 term admission functions such as
-`should_nominate_term_control` or `selected_term_control_entry_ready`.
-`with_term_control_plan` has 99.80% inclusive share because it encloses the
+`should_nominate_term_control` or `selected_term_control_entry_ready`. `with_term_control_plan` has 99.80% inclusive share because it encloses the
 whole invocation; that is not an admission-only cost. A single 99 Hz profile
 does not provide a reliable estimate for one-time admission work. The profile
 is consistent with much of the remaining operation share coming from repeated
@@ -410,7 +397,7 @@ PID/source checks and dispatcher work, rather than from term admission alone.
 
 The raw profile, saved binary, build output, command, stdout, stderr and
 `perf` reports remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-term-control-fp-836bcb6b0/`.
+`<working-directory>`.
 
 ### Earlier append caller capture
 
@@ -428,8 +415,7 @@ correct `[0]` answer.
 | Yielding resume | 7.58% | Append validation, root publication and wrapper destruction |
 | Source retirement | 4.07% | Retirement after restoring the original lender |
 
-These inclusive parents overlap with their descendants and are not additive.
-The broad active-owner and scheduler parents contain useful execution too;
+These inclusive parents overlap with their descendants and are not additive. The broad active-owner and scheduler parents contain useful execution too;
 their full inclusive share is not scheduler overhead.
 
 Nonoverlapping self samples include one libc bulk-copy instruction at 9.79
@@ -441,8 +427,7 @@ not established. These are carrier/protocol copies, not evidence of copying
 the one-cell append result.
 
 Source explains a specific re-entry boundary. Yielding readiness and a
-synchronous first-resume completion can continue under the withdrawn loan.
-However, replay completion reuses admission-owner storage inline only for an
+synchronous first-resume completion can continue under the withdrawn loan. However, replay completion reuses admission-owner storage inline only for an
 ordinary `Continue`. Yielding installation schedules source retirement. Its
 barrier restores the original RunLease, retires that source outside the
 borrower, and re-enters the same slot with the saved budget. This is a lease
@@ -500,16 +485,14 @@ for `subsys_counters.beam` and
 | Append: `BifArgs` visitor | 2.52% | 0.00% |
 | Append: `BifTable::dispatch` / append shim | 7.67% / 7.02% | 0.53% / 0.70% |
 
-The BIF shim and argument visitor are only part of the term-reader totals.
-The same reader is called by interpreter lexical operations, including
+The BIF shim and argument visitor are only part of the term-reader totals. The same reader is called by interpreter lexical operations, including
 selected arithmetic order, operand-class, and equality checks. That explains
 why `ProcessTermContext::with_term_ref` exceeds `BifTable::dispatch` in both
 captures. In append, the caller tree includes `selected_equality` at 8.97%,
 `selected_operand_class` at 4.85%, and `selected_arithmetic_order` at 4.15%;
 these are instruction callers within the same sample population, not extra
 term-reader costs to add. The counter caller tree includes
-`selected_equality` at 1.74% and `selected_native_local_call_entry` at 0.67%.
-For the counter, the owner-reader tree also includes tuple
+`selected_equality` at 1.74% and `selected_native_local_call_entry` at 0.67%. For the counter, the owner-reader tree also includes tuple
 projection (6.11% and 3.36%), external-descriptor validation (3.08%, including
 `LiveB5Source::validate_external` at 1.57%), lexical magic-reference downcast
 (2.97%, including `Atom::known` at 2.35%), and decoded-owner validation
@@ -529,7 +512,7 @@ above describe the earlier source only.
 
 The binary, build output, exact commands, answers, fixture hashes, perf data,
 and self/inclusive reports remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-8603129925-20261012/`.
+`<working-directory>`.
 
 ### Current ordinary BIF callers, 2026-10-12
 
@@ -541,11 +524,11 @@ with LLVM 22.1.2 on x86_64 Linux. The release build uses only frame-pointer
 flags:
 
 ```sh
-env -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR=/home/devuser/dream-main-disk TMPDIR=/home/devuser/dream-main-disk/tmp RUSTFLAGS="-C force-frame-pointers=yes" mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm
+env -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR=<working-directory> TMPDIR=<working-directory> RUSTFLAGS="-C force-frame-pointers=yes" mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm
 ```
 
 The diagnostic binary is
-`/home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/dreamvm`,
+`<working-directory>`,
 SHA-256 `e949434961e14bb121cfb384a95024913c7d85390a00adae8613af09b7d36529`,
 Build ID `1bdb515fd1dd94bf3c57628a57bc4c0066eb8833`. The frame-pointer build
 is for caller attribution, not timing comparison.
@@ -554,14 +537,13 @@ Each DREAM command was recorded once at 99 Hz for `cycles:u` with frame-pointer
 call chains, pinned to CPU 2 and one scheduler. The counter command was:
 
 ```sh
-env TMPDIR=/home/devuser/dream-main-disk/tmp taskset -c 2 /usr/sbin/perf record -F 99 -e cycles:u --call-graph fp -o /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/counters-add-s1.data -- /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/dreamvm erl +S 1:1 -noshell -pz /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/subsystem-ebin -eval 'io:format("~p~n", [subsys_counters:run(4,3000000)]), erlang:halt(0).'
+env TMPDIR=<working-directory> taskset -c 2 /usr/sbin/perf record -F 99 -e cycles:u --call-graph fp -o <working-directory> -- <working-directory> erl +S 1:1 -noshell -pz <working-directory> -eval 'io:format("~p~n", [subsys_counters:run(4,3000000)]), erlang:halt(0).'
 ```
 
-It returned `{4,3000000,12000000}` and captured 1,739 samples with none lost.
-The adjacent pinned OTP 29.0.5 command was:
+It returned `{4,3000000,12000000}` and captured 1,739 samples with none lost. The adjacent pinned OTP 29.0.5 command was:
 
 ```sh
-mise exec -- erl +S 1 +sbwt none -noshell -pz /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/subsystem-ebin -eval 'io:format("~p~n", [subsys_counters:run(4,3000000)]), halt(0).'
+mise exec -- erl +S 1 +sbwt none -noshell -pz <working-directory> -eval 'io:format("~p~n", [subsys_counters:run(4,3000000)]), halt(0).'
 ```
 
 It returned the same value. The fixture, `subsys_counters.beam`, has SHA-256
@@ -570,14 +552,14 @@ It returned the same value. The fixture, `subsys_counters.beam`, has SHA-256
 The append command was:
 
 ```sh
-env TMPDIR=/home/devuser/dream-main-disk/tmp taskset -c 2 /usr/sbin/perf record -F 99 -e cycles:u --call-graph fp -o /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/identity-append-5m.data -- /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/dreamvm run /home/devuser/projects/dreamvm/crates/dreamvm-test-fixtures/fixtures/callext_bif_loop.beam callext_bif_loop:run/2 5000000 '[0]' --pa /home/devuser/projects/dreamvm/crates/dreamvm-test-fixtures/fixtures
+env TMPDIR=<working-directory> taskset -c 2 /usr/sbin/perf record -F 99 -e cycles:u --call-graph fp -o <working-directory> -- <working-directory> run <working-directory> callext_bif_loop:run/2 5000000 '[0]' --pa <working-directory>
 ```
 
 DREAM returned `[0]` and the capture contains 561 samples with none lost. The
 adjacent pinned OTP 29.0.5 command was:
 
 ```sh
-mise exec -- erl +S 1 +sbwt none -noshell -pz /home/devuser/projects/dreamvm/crates/dreamvm-test-fixtures/fixtures -eval 'io:format("~p~n", [callext_bif_loop:run(5000000, [0])]), halt(0).'
+mise exec -- erl +S 1 +sbwt none -noshell -pz <working-directory> -eval 'io:format("~p~n", [callext_bif_loop:run(5000000, [0])]), halt(0).'
 ```
 
 It also returned `[0]`. The fixture, `callext_bif_loop.beam`, has SHA-256
@@ -654,12 +636,7 @@ must not be assigned to the BIF callback or treated as admission/setup cost.
 
 The source and profile identify the current reader and callback ancestry, not
 a timing gain or a causal savings estimate. Inclusive rows contain descendants
-and overlap. The full build and source identities, capture commands, OTP
-answers, raw profiles (`counters-add-s1.data` and `identity-append-5m.data`),
-and separate inclusive/self reports (`counters-inclusive.txt`,
-`counters-self.txt`, `append-inclusive.txt`, and `append-self.txt`) remain
-outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/`.
+and overlap.
 
 ## Binary parser: bounded diagnostic, full row still unqualified
 
@@ -673,16 +650,14 @@ isolated bit-match instruction.
 | Pre-arc default | 0.329 | 4.973 | 1.194 |
 | Adjacent OTP | 0.092 | 0.414 | 0.094 |
 
-The current whole-command task counter is about 44.3 times the predecessor.
-OTP's instruction total is 63 percent boot, so precise subtracted OTP ratios
+The current whole-command task counter is about 44.3 times the predecessor. OTP's instruction total is 63 percent boot, so precise subtracted OTP ratios
 are not promoted as qualified useful-work evidence. The one-pass pilot is
 even more boot-sensitive. Neither diagnostic qualifies the unchanged
 200-pass row that previously reached its correctness deadline.
 
 Pinned fixture disassembly and current source narrow the next capture without
 selecting a performance winner. The field walk uses `bs_match` with a 32-bit
-ensure and integer extraction, about 5.24 million fields over twenty passes.
-Both the interpreter and native helper have a path for those commands. Each
+ensure and integer extraction, about 5.24 million fields over twenty passes. Both the interpreter and native helper have a path for those commands. Each
 pass separately scans the same subject with `binary:matches` and global
 `binary:split`, then folds the parts. Their scanners borrow binary windows;
 this is not evidence of a subject payload copy.
@@ -699,20 +674,17 @@ source optimization or full-row CPU claim follows from this trace alone.
 A subsequent single capture uses the retained ordinary release immediately
 before the rejected current-row pin trial. DREAM and pinned OTP both return
 `{1048576,33816576,4096,4097,1044480}` for the twenty-pass input. The
-CPU-pinned cycles capture has 1,480 samples over 15 seconds with none lost.
-Caller stacks remain unavailable: child attribution equals self attribution.
-Named DREAM symbols account for 87.57% of self samples; the remaining material
+CPU-pinned cycles capture has 1,480 samples over 15 seconds with none lost. Caller stacks remain unavailable: child attribution equals self attribution. Named DREAM symbols account for 87.57% of self samples; the remaining material
 share is unresolved libc offsets, not an observed anonymous DREAM/JIT region.
 
 Allocator allocation/deallocation, allocator capture, and origin admission
 and removal each contribute substantial self samples, alongside lexical
 semantic workspace and BIF-context work. Dispatcher instruction dispatch is
 5.75%; binary-window validation is 2.51%. These shares identify actual costs
-but do not assign them to field extraction, scanning or split publication.
-Trace a concrete indexed scratch producer before changing its lifetime; stop
+but do not assign them to field extraction, scanning or split publication. Trace a concrete indexed scratch producer before changing its lifetime; stop
 origin-index tuning and further unwinder captures here. Exact product hashes,
 answer logs and the one raw capture remain under
-`/home/devuser/dream-main-disk/tmp/parser-row-evidence-20261011/`.
+`<working-directory>`.
 
 ### Inline SmallVec destination trial: rejected
 
@@ -729,13 +701,12 @@ pinned OTP answer
 
 The median task-clock change is +1.378% slower. This fails the required bar:
 at least 5% improvement, with no pair regressing by more than 2%. Reject without
-repeats. This compares integrated products, not an isolated SmallVec effect.
-The parent binary SHA-256 is
+repeats. This compares integrated products, not an isolated SmallVec effect. The parent binary SHA-256 is
 `ea60145edfe873424787d5542299c0573dfe77565de64afc8c87206fb433df67`; the
 candidate is
 `76685527e153b8a02e3ab1a4ab579b5dbf310c38161bd75edd38dbb63e7ba796`. Raw
 artifacts remain under
-`/home/devuser/dream-main-disk/tmp/smallvec-parser-cpu-screen-20261011/` and
+`<working-directory>` and
 are not committed. The full two-hundred-pass parser row remains unqualified.
 
 ### BsMatch execution boundary
@@ -743,8 +714,7 @@ are not committed. The full two-hundred-pass parser row remains unqualified.
 The interpreter settlement passes one qualified source through command
 evaluation and cohort preparation, then commits the fitting context and
 extracted values together ([settle_running_bs_match](../../../crates/dreamvm-interp/src/lib.rs),
-[source-tail builder](../../../crates/dreamvm-term/src/execution_word/region_set/storage.rs)).
-There is no repeated per-command source projection to remove in that path;
+[source-tail builder](../../../crates/dreamvm-term/src/execution_word/region_set/storage.rs)). There is no repeated per-command source projection to remove in that path;
 the interpreter still repeats one source qualification and result transaction
 per `BsMatch`. Cranelift emits one helper call per IR `BsMatch`
 ([compiler](../../../crates/dreamvm-jit-cranelift/src/compiler.rs)). The
@@ -802,27 +772,21 @@ The harness SHA-256 is
 hashes were `ring.beam`
 `5c3f840cc004c25d22c144096e336f5b0dc293e651e982bf16cbee7239401c60` and
 `ping_pong_bench.beam`
-`21cfc2f3fcd02f77805023f2715eb3c52b781e7c6a7afe162819b3dd9a9fb055`. The six
-invocation logs, build manifest and paired screen manifest remain outside Git
-under
-`/home/devuser/dream-main-disk/tmp/luna-graphtrace-tail-a29a9ed8d/`.
+`21cfc2f3fcd02f77805023f2715eb3c52b781e7c6a7afe162819b3dd9a9fb055`.
 
 ## Current generic ring caller capture
 
 After deleting the direct-tail candidate, one frame-pointer capture used the
-restored generic runtime at checkpoint `2d37e5d97399fd89c8349e07aa6dfbc3c23deaad`.
-The build checkout was `9858897951e20ee74c2fc2f6477c22b24bb27d91`, a docs-only
+restored generic runtime at checkpoint `2d37e5d97399fd89c8349e07aa6dfbc3c23deaad`. The build checkout was `9858897951e20ee74c2fc2f6477c22b24bb27d91`, a docs-only
 descendant. It was a default-feature release with only
 `RUSTFLAGS='-C force-frame-pointers=yes'`; the preserved binary SHA-256 is
 `7b0cc4aeb562ab25e6caef76d63becf6d6173c4a9458008e9fa8d8ab9fcaf0fc`. A single
 CPU 2 run used `perf record -F 999 -e cycles:u --call-graph fp` on
 `ring:run(1000,750000)`. DREAM and pinned OTP 29.0.5 both returned `750`; the
 fixture SHA-256 is
-`5c3f840cc004c25d22c144096e336f5b0dc293e651e982bf16cbee7239401c60`.
-The capture has 6,169 samples, zero lost samples and approximately
+`5c3f840cc004c25d22c144096e336f5b0dc293e651e982bf16cbee7239401c60`. The capture has 6,169 samples, zero lost samples and approximately
 30,987,926,754 event cycles. Its recorded DREAM build ID matches the preserved
-binary. The raw data, reports, build manifest and answer log remain outside Git
-under `/home/devuser/dream-main-disk/tmp/luna-graphtrace-tail-current-profile-985889795/`.
+binary.
 
 The sampled libc vector-copy body accounts for 833 samples and 4,181,989,136
 period cycles, about 13.5 percent of the full recording's sampled period. In
@@ -863,8 +827,7 @@ enum conversion ([Inbox constructor](../../../crates/dreamvm-process/src/inbox.r
 [scheduler commit](../../../crates/dreamvm-sched/src/process_kernel.rs)). Four
 focused nextest laws passed before measurement: the direct constructor law,
 same-owner root and slot cancellation, owner-local FIFO coalescing and target
-revalidation, and the production scheduler copied-front publication fixture.
-The selection used `dreamvm-sched/test-observability`; all four selected tests
+revalidation, and the production scheduler copied-front publication fixture. The selection used `dreamvm-sched/test-observability`; all four selected tests
 passed: `owner_local_same_owner_arrival_prepares_its_final_fifo_batch_first`,
 `same_owner_arrival_preparation_retains_invisible_roots_and_rejects_stale_slots`,
 `owner_local_arrival_revalidates_target_and_coalesces_fifo_batches`, and
@@ -875,8 +838,7 @@ The candidate runtime source was
 release binary was built from clean checkout
 `b623cb53206f5afeb1524131c911b1fefa2737eb`, a docs-only descendant, with no
 `RUSTFLAGS`. The build command was
-`CARGO_TARGET_DIR=/home/devuser/dream-main-disk TMPDIR=/home/devuser/dream-main-disk/tmp mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm`.
-Its SHA-256 is
+`CARGO_TARGET_DIR=<working-directory> TMPDIR=<working-directory> mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm`. Its SHA-256 is
 `b4de3f809b12d310cf9e30c3f42bd2215d14ddc2b8379414714652d3ca95b390` and its
 build ID is `d891f6da0af3754b62984a11ef9a8ff246eb4914`. The baseline was the
 ordinary default-feature release from
@@ -916,14 +878,11 @@ for deleting the complete intermediate conversion and clarifying
 custody. These workloads showed no regression, but the result does not qualify
 a 5% speedup. The harness marked the OTP comparator rows boot-dominated; the
 paired criterion uses DREAM's whole-command task-clock. No extra repeats or
-profile followed. Raw invocation logs, the focused test log and the build
-manifest remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-owner-local-batch-1c75a3cf/`.
+profile followed.
 
 The subsequent shared slot-preparation factoring at `7a56d25a9` passed the
 same four focused laws. Its log is
-`/home/devuser/dream-main-disk/tmp/luna-owner-local-batch-factoring-focused-20261011.log`.
-The timing results above belong to the preserved pre-factoring binary.
+`<working-directory>`. The timing results above belong to the preserved pre-factoring binary.
 
 ## Full boot is a separate expensive subject
 
@@ -946,8 +905,7 @@ compilation. Eval/halt is not a dominant displayed branch.
 Autoload and explicit code operations both reach
 `commit_code_service_candidates`, with existing-collection key iteration
 visible in each branch. `prepare_registration_batch` copies the current
-dispatch, exports, function and ETF collections into a successor snapshot.
-Old-snapshot retirement follows publication. This is code-publication
+dispatch, exports, function and ETF collections into a successor snapshot. Old-snapshot retirement follows publication. This is code-publication
 preparation, not module-status inspection. The small recording establishes
 the mechanism and broad phases, not precise savings or a complete partition.
 
@@ -976,8 +934,7 @@ frame-pointer build.
 | OTP | 0.407 | 0.104 | 3.93 | 0.489 | 0.185 |
 
 The current worker span beats the historical product at both scheduler counts,
-while remaining behind OTP. Whole-command latency regresses at both counts.
-The non-worker command time includes boot, coordinator evaluation and shutdown;
+while remaining behind OTP. Whole-command latency regresses at both counts. The non-worker command time includes boot, coordinator evaluation and shutdown;
 full boot independently shows a large regression. This is a concrete benefit
 for the restored numeric execution and current placement combination, with
 separate command overhead. It does not qualify
@@ -1020,12 +977,10 @@ Inspection of the maintained scripts identifies useful scope limits:
 - `perf-subsystems.sh` selects rows and preserves comparable answers. Plain
   answer checks have a 120-second deadline; repeated counter and boot legs
   lack one. This campaign applies an outer process-group deadline.
-- The binary parser includes field walking, matches, split and list folding.
-  It is not a pure bit-match benchmark. A one-pass pilot is boot-dominated;
+- The binary parser includes field walking, matches, split and list folding. It is not a pure bit-match benchmark. A one-pass pilot is boot-dominated;
   smaller diagnostics do not qualify the unchanged 200-pass row.
 - ETF deliberately excludes maps despite its introductory source comment.
-- Timer churn depends on arming and canceling before a fixed 300 ms deadline.
-  Slow setup can change the answer; it is deferred as an attribution subject.
+- Timer churn depends on arming and canceling before a fixed 300 ms deadline. Slow setup can change the answer; it is deferred as an attribution subject.
 - `counters_add` measures shared-counter contention, not independent compute
   scaling. `parscale.escript` provides a real BEAM worker forest; its Rust
   example separately seeds workers through one explicit scheduler.
@@ -1037,42 +992,6 @@ Inspection of the maintained scripts identifies useful scope limits:
   distributed-spawn semantics.
 - Private generated-AOT scripts build a different composition. Their native
   classification does not establish ordinary dynamic-JIT coverage.
-
-## Evidence location
-
-Raw evidence stays outside Git in
-`/home/devuser/dream-main-disk/tmp/c1-c3-broader-perf-2026-10-11/`.
-`identity.txt` records source and executable identities. The
-`subsystems-default-parser1-etf500.log` and
-`subsystems-before-parser20-etf500.log` retain ETF reports. The
-`subsystems-default-parser20-counters-full.log` and
-`subsystems-before-counters-full.log` retain counter reports;
-`callext-bif-{default,before}-5m.log` retains the external-BIF control. Matching
-`perf-*.command`, `perf-*.output` and `perf-*.exit` files preserve exact
-commands, CSV counters, variation and exits through an external forwarding
-wrapper.
-
-The separate diagnostic executable and `frame-pointer-build.log` record a
-default-feature release with only forced frame pointers. Captures use
-`perf record -F 99 -e cycles:u --call-graph fp`, with 999 Hz for short boot.
-`{append,etf,counters,boot}-default-fp.*` retain commands' answers, recordings
-and leaf/caller reports. The unchanged macro harness uses an external
-forwarding wrapper with `ROUNDS=1` and `SCHEDULERS=1`; its rebuilt artifact set
-and subsequent no-op preservation checks pass. `macro-default-fp.log` and
-`macro-fp-*.{command,data}` retain the diagnostic pair. The rebuild recording
-has 4,143 samples and no-op 464, with zero lost samples. These build-flag
-diagnostics are not new performance verdicts.
-
-`numeric-scaling.py` is an external bounded orchestration of the existing BEAM
-fixture, not a new committed rig. `numeric-scaling.log`, per-leg command/log
-files and raw rows preserve the interleaved normal-product timings. The
-CPU-tagged recording uses `perf record --sample-cpu -T -F 999 -e cycles:u`;
-`numeric-default-s4-cpus-*` retains its samples and thread/CPU summary. An
-earlier capture omitted CPU attributes and supports no placement claim.
-
-No runtime, benchmark script, fixture or lock implementation changes occur.
-The normal frozen executable remains the product comparator; the warm target's
-latest release output is the separate frame-pointer diagnostic build.
 
 ## Scoped semantic source loan qualification
 
@@ -1090,10 +1009,8 @@ changes that fixture's oracle setup to fail loudly if pinned OTP is absent.
 
 Focused nextest passes the nested comparison receipt and live-collection
 laws, compound-key hash differential, Hybrid order, cross-side duplicate,
-shared DAG child, capacity rollback, and distinct-child postcollection laws.
-The external log is
-`/home/devuser/dream-main-disk/tmp/scoped-semantic-pair-focused-nextest-20261011.log`.
-The scheduler library check also passes. These are behavior qualifications;
+shared DAG child, capacity rollback, and distinct-child postcollection laws. The external log is
+`<working-directory>`. The scheduler library check also passes. These are behavior qualifications;
 the bounded paired ETF screen below is the only performance evidence for this
 candidate, and it does not establish broader recovery.
 
@@ -1153,10 +1070,6 @@ repeated improvement without material regression; the source loan is retained
 for its explicit lifetime and shared-service cleanup, not as a broad runtime
 recovery claim. No rescue repetitions followed.
 
-Build logs, preserved binaries, six invocation logs and raw perf records remain
-outside Git under
-`/home/devuser/dream-main-disk/tmp/semantic-pair-etf-screen-20261011/`.
-
 ### Fitting-import focused behavior qualification, 2026-10-11
 
 After the ETF screen, six narrow laws passed against the fitting-import source
@@ -1168,10 +1081,9 @@ replacement, and existing B5 replacement faults. The sixth scheduler law,
 Hybrid detach across major collection. The first five passed together; the
 scheduler law passed in a separate exact-name invocation. Logs remain outside
 Git at
-`/home/devuser/dream-main-disk/tmp/scoped-term-import-focused-nextest-20261011.log`
+`<working-directory>`
 and
-`/home/devuser/dream-main-disk/tmp/scoped-term-import-persistent-detach-nextest-20261011.log`.
-This qualifies those bounded behaviors only. The import cut was not present in
+`<working-directory>`. This qualifies those bounded behaviors only. The import cut was not present in
 the paired ETF binaries and has no performance result here.
 
 ### Scoped local PID custody screen, 2026-10-11
@@ -1180,15 +1092,12 @@ The three focused real-fixture laws passed on candidate source
 `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`:
 `real_scheduler_term_call_ext_completes_effect_once_and_hands_off_once`,
 `real_scheduler_term_loop_keeps_canonical_call_ext_in_one_invocation`, and
-`real_scheduler_term_control_preserves_compound_return_and_guard_failure`.
-The focused log is
-`/home/devuser/dream-main-disk/tmp/luna-scoped-term-three-law-9e1a40653-20261011.log`.
-These laws qualify the selected effect, loop, and guard behaviors. They are
+`real_scheduler_term_control_preserves_compound_return_and_guard_failure`. The focused log is
+`<working-directory>`. These laws qualify the selected effect, loop, and guard behaviors. They are
 separate from the independent source reviews and do not constitute macro
 acceptance.
 
-Three normal release binaries ran the unchanged `callext_bif` counter row.
-The feature-on pre-cut baseline is source
+Three normal release binaries ran the unchanged `callext_bif` counter row. The feature-on pre-cut baseline is source
 `dd75c7a6e429c726e5a119ab223b41b67fc19115`; the feature-on custody candidate
 is source `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`; the ordinary control is
 also from `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`, with the scoped feature
@@ -1199,18 +1108,16 @@ off. All used `cargo build --release -p dreamvm-cli --bin dreamvm`, Rust
 and ordinary binary SHA-256 values are respectively
 `5c0ed7eb78df6a6a042eca40010a0069828dae3fb67b50c0d775fd88b8dadcee`,
 `526a32716b6a4644f001bb752d86b2f49f1874b823b2eaa2dad55d7b02b75b46`, and
-`08ea4919728e07e505656dc2b178333d5ab075b5359a2649812e64b21c3087b7`.
-The preserved paths are
-`/home/devuser/dream-main-disk/tmp/luna-scoped-localpid-screen-20261011/baseline/dreamvm`,
-`/home/devuser/dream-main-disk/tmp/luna-scoped-localpid-screen-20261011/candidate/dreamvm`,
+`08ea4919728e07e505656dc2b178333d5ab075b5359a2649812e64b21c3087b7`. The preserved paths are
+`<working-directory>`,
+`<working-directory>`,
 and
-`/home/devuser/dream-main-disk/tmp/luna-scoped-localpid-screen-20261011/ordinary/dreamvm`.
+`<working-directory>`.
 
 The unchanged `scripts/perf-counters.sh` has SHA-256
 `b335e2670ed5fffe130c65fa3afdbac03da26b1772523f3f1ef6b5005dad7735`; the
 unchanged `callext_bif_loop.beam` has SHA-256
-`b58b464958df29151758a0b83cdab7d85346e6ea07053d6bf91c8af70439ed04`.
-Every invocation used `CALLEXT_BIF_N=5000000`, `WORKLOADS=callext_bif`,
+`b58b464958df29151758a0b83cdab7d85346e6ea07053d6bf91c8af70439ed04`. Every invocation used `CALLEXT_BIF_N=5000000`, `WORKLOADS=callext_bif`,
 `REPEAT=1`, taskset CPU 2, and the corresponding preserved binary. The run
 order was baseline, candidate, ordinary; candidate, ordinary, baseline;
 ordinary, baseline, candidate. This places the ordinary control last, middle,
@@ -1222,12 +1129,11 @@ Each invocation used this command, with `SAVED_BINARY` set to the saved
 executable path listed above:
 
 ```console
-taskset -c 2 env TMPDIR=/home/devuser/dream-main-disk/tmp DREAM_CLI_BIN="$SAVED_BINARY" CALLEXT_BIF_N=5000000 REPEAT=1 WORKLOADS=callext_bif bash scripts/perf-counters.sh
+taskset -c 2 env TMPDIR=<working-directory> DREAM_CLI_BIN="$SAVED_BINARY" CALLEXT_BIF_N=5000000 REPEAT=1 WORKLOADS=callext_bif bash scripts/perf-counters.sh
 ```
 
 The table records the whole-row DREAM task-clock, boot-subtracted net
-task-clock, and the harness-reported boot-subtracted instructions and cycles.
-Task-clock includes VM boot. Instruction and cycle values follow the harness
+task-clock, and the harness-reported boot-subtracted instructions and cycles. Task-clock includes VM boot. Instruction and cycle values follow the harness
 display precision of 0.001 billion.
 
 | Round | Role | Total task-clock s | Net task-clock s | Net instructions B | Net cycles B |
@@ -1265,7 +1171,7 @@ The script flags its OTP side as boot-dominated at this 5M input. The paired
 DREAM task-clock comparison remains the stated evidence; no larger run or
 rescue repetition was added. Build logs, preserved executables, and all nine
 invocation logs remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-scoped-localpid-screen-20261011/`.
+`<working-directory>`.
 
 ### Current Mix no-op startup caller capture, 2026-10-11
 
@@ -1316,10 +1222,7 @@ or a precise recoverable share for any caller.
 
 No changed-bucket code-publication operation was separately visible in this
 capture, so its current cost remains unmeasured here. The absence of a
-publication symbol does not prove that publication is cheap. Raw
-data, reports, wrapper logs, build identity, and manifests remain outside Git
-under
-`/home/devuser/dream-main-disk/tmp/luna-current-mix-noop-fp-ab23b7fe6/`.
+publication symbol does not prove that publication is cheap.
 
 ### ETS object index-storage reuse screen, 2026-10-11
 
@@ -1335,12 +1238,9 @@ Rust 1.95.0, and no `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`. It was measured
 against the saved ordinary release binary from before the reuse change. The
 implementation changes in the measured candidate are confined to
 `dreamvm-ets/src/selected_trace_match.rs` and `dreamvm-interp/src/lib.rs`; the
-other candidate changes are the fixture, test, and scope documentation.
-Baseline source is `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`, with executable
-SHA-256 `08ea4919728e07e505656dc2b178333d5ab075b5359a2649812e64b21c3087b7`.
-Candidate source is `cba68ef2d0976d443f50b2e9ee6bb056073ab2b2`, with executable
-SHA-256 `52c35232aac4963c670e5485299a0297aa46b02f1797ca49af252214f31cd5fe`.
-The later shared-writable COW change is absent from both measured binaries.
+other candidate changes are the fixture, test, and scope documentation. Baseline source is `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`, with executable
+SHA-256 `08ea4919728e07e505656dc2b178333d5ab075b5359a2649812e64b21c3087b7`. Candidate source is `cba68ef2d0976d443f50b2e9ee6bb056073ab2b2`, with executable
+SHA-256 `52c35232aac4963c670e5485299a0297aa46b02f1797ca49af252214f31cd5fe`. The later shared-writable COW change is absent from both measured binaries.
 
 The unchanged `scripts/perf-macro.sh` has SHA-256
 `50394c0700dd808ccd2805c1d84c53d7f36cb1d1225e66aff0058373b3c81a0f`. It ran
@@ -1381,12 +1281,6 @@ not require DREAM and OTP BEAM files to have identical bytes; this is a bounded
 performance screen, while the real ETS fixture and CLI differential laws
 provide the behavior oracle. All six macro invocations completed successfully.
 
-The candidate build log, saved binaries, forwarding wrapper, per-invocation
-macro logs, exact counter files, and campaign manifest remain outside Git at
-`/home/devuser/dream-main-disk/tmp/luna-ets-index-recycle-mix-screen-cba68ef2d-20261011/`.
-The focused test and fixture-provenance logs remain at
-`/home/devuser/dream-main-disk/tmp/ets-match-index-recycle-20261011/`.
-
 ### Active writable COW behavior qualification, 2026-10-11
 
 The bounded `dreamvm-term` selection covers fitting shared appends, fallback
@@ -1410,11 +1304,11 @@ checks passed with `-D warnings` for both `dreamvm-term --lib --tests` and
 `dreamvm-ets --lib --tests`.
 
 The focused test logs remain outside Git at
-`/home/devuser/dream-main-disk/tmp/luna-term-cow-fit-tests-20261011/`. Miri
+`<working-directory>`. Miri
 output is at
-`/home/devuser/dream-main-disk/tmp/luna-shared-cow-miri-20261011/miri.log`;
+`<working-directory>`;
 the term and ETS Clippy logs are at
-`/home/devuser/dream-main-disk/tmp/luna-cow-lint-20261012/`.
+`<working-directory>`.
 
 ### Independent writable-copy tail qualification, 2026-10-12
 
@@ -1422,8 +1316,7 @@ The non-current writable-source branch copies the source window and append
 payload into an independent epoch-one writer. Its sealed singleton plan now
 uses the existing stopped tail transaction when the new direct words and
 typed record fit, preserving the original roots instead of replacing the
-complete B5 owner. Generic active-writer tail admission remains unchanged.
-A capacity or layout miss still uses the complete-root replacement path.
+complete B5 owner. Generic active-writer tail admission remains unchanged. A capacity or layout miss still uses the complete-root replacement path.
 
 The new law retains an inline binary and a resident tuple pointing to it,
 then appends a partial byte. It verifies the original bytes and tuple child,
@@ -1440,7 +1333,7 @@ law also passed strict-provenance Miri on `nightly-2026-01-19`. Independent
 Luna and bounded Sol custody reviews found no publication or failure-atomicity
 blocker. No performance result follows from these behavioral checks.
 
-Raw outputs remain outside Git under `/home/devuser/dream-main-disk/tmp/`:
+Raw outputs remain outside Git under `<working-directory>`:
 `luna-seeded-tail-term-20261012.log`, `luna-seeded-tail-law-20261012.log`,
 `luna-seeded-tail-private-append-20261012.log`, and
 `luna-seeded-tail-miri-20261012.log`.
@@ -1504,19 +1397,13 @@ separate behavior evidence. No-op and rebuild CPU totals cover the complete
 DREAM command. The elapsed column is secondary. The boot proxy is a different
 subject and is not subtracted.
 
-The candidate build log, build manifest, both saved binaries, wrapper,
-per-invocation harness logs, perf-stat files, and fixture hashes remain
-outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-seeded-tail-mix-screen-2a6057dff-20261012/`.
-
 ### Current ring send and receive caller capture, 2026-10-12
 
 One frame-pointer capture of the preserved ordinary release executable
 returned `750` for `ring:run(1000,750000)`. `perf` recorded 6,322
 `cycles:u` samples and reported zero lost samples. The captured executable
 resolved to Build ID `1e46c4735e896a51616d4289f97248a2b8980aeb`, matching
-SHA-256 `ed497723ae793ea344777ccf66686b30cfc9f2f87a1e5c9d22e2bac500b8f869`.
-It was built at checkout `ab23b7fe6667bdf48eb6f7d9868055bac9322323`
+SHA-256 `ed497723ae793ea344777ccf66686b30cfc9f2f87a1e5c9d22e2bac500b8f869`. It was built at checkout `ab23b7fe6667bdf48eb6f7d9868055bac9322323`
 from runtime source `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`, with
 ordinary release settings, default features, and frame pointers enabled for
 attribution. That saved runtime includes the direct owner-local batch path;
@@ -1525,9 +1412,8 @@ writable-binary changes.
 
 The same committed `ring.beam` was run separately on pinned OTP 29.0.5 with
 the same arguments and returned `750`. Its SHA-256 is
-`5c3f840cc004c25d22c144096e336f5b0dc293e651e982bf16cbee7239401c60`.
-The OTP command and result are recorded in
-`/home/devuser/dream-main-disk/tmp/luna-ring-directbatch-caller-profile-20261012/otp-ring-oracle.log`.
+`5c3f840cc004c25d22c144096e336f5b0dc293e651e982bf16cbee7239401c60`. The OTP command and result are recorded in
+`<working-directory>`.
 
 The sampled send path runs from `Dispatcher::op_send` through
 `finish_or_request_selected_send`,
@@ -1539,10 +1425,8 @@ at 7.94 percent inclusive. Both are nested under the send continuation and
 must not be added. The receive-removal path is separate:
 `op_remove_message`, `try_remove_tokenless_current_receive`,
 `commit_prepared_resident_receive_payload_from`, then
-`Inbox::commit_resident_receive_candidate`, whose self share is 0.20 percent.
-These are attribution samples from one short run, not stable cost estimates
-or evidence of a CPU gain. Raw data and reports remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-ring-directbatch-caller-profile-20261012/`.
+`Inbox::commit_resident_receive_candidate`, whose self share is 0.20 percent. These are attribution samples from one short run, not stable cost estimates
+or evidence of a CPU gain.
 
 ### Direct Inbox ring and gen_server screen, 2026-10-12
 
@@ -1550,8 +1434,7 @@ The owner-local direct Inbox change passed four focused laws:
 `owner_local_same_owner_arrival_prepares_its_final_fifo_batch_first`,
 `same_owner_arrival_preparation_retains_invisible_roots_and_rejects_stale_slots`,
 `owner_local_self_send_round_trips_without_installing_ingress`, and
-`owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order`.
-The first three process and scheduler laws passed in one selection. The new
+`owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order`. The first three process and scheduler laws passed in one selection. The new
 real scheduler law passed after a test-only correction to its post-drain
 Action expectation. Its pre-drain assertion checks that an older arrival or
 trace work retains the Action.
@@ -1571,8 +1454,7 @@ acceptance.
 Affected `dreamvm-process` and `dreamvm-sched` library Clippy passed with
 `test-observability` and `-D warnings`. The typed hidden refusal error
 replaced a unit error for the fallible arrival storage constructor. The
-11-argument helper has a narrow lint allowance, and the fallback uses `?`.
-No broader lint or test sweep was run.
+11-argument helper has a narrow lint allowance, and the fallback uses `?`. No broader lint or test sweep was run.
 
 The fixed screen compared normal release binaries with default features and
 no `RUSTFLAGS`: baseline runtime source
@@ -1581,8 +1463,7 @@ no `RUSTFLAGS`: baseline runtime source
 candidate runtime source `5d94c2c56cc205e1a1bada1e506e4b9899da985c`,
 built at docs-only checkout `2e986f593e5dc2b66de79ca0e634cce3a1234266`,
 SHA-256
-`ba1f1de2609f0046a0c5f8f8ad2eb50a26b008cade296dfcf7d09a82eeecf9d3`.
-The candidate ELF Build ID is
+`ba1f1de2609f0046a0c5f8f8ad2eb50a26b008cade296dfcf7d09a82eeecf9d3`. The candidate ELF Build ID is
 `0b64584f52533665baa3cb93b51679bcd758dc12`.
 
 Three paired runs used CPU 2, `REPEAT=1`, and `WORKLOADS='ring gen_server'`
@@ -1613,11 +1494,9 @@ The tracked harness was `scripts/perf-counters.sh`, SHA-256
 `b335e2670ed5fffe130c65fa3afdbac03da26b1772523f3f1ef6b5005dad7735`. An
 external copy changed only its cleanup trap to preserve raw perf-stat CSVs;
 that copy has SHA-256
-`d025cf84cde343b43097b8413f51dce79faa09d35034ed3cee6ef21214b5425c`.
-The external manifest records commands, settings, and binary identities.
-Build logs, saved binaries, all six invocation logs, and raw CSVs remain
+`d025cf84cde343b43097b8413f51dce79faa09d35034ed3cee6ef21214b5425c`. The external manifest records commands, settings, and binary identities. Build logs, saved binaries, all six invocation logs, and raw CSVs remain
 outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-ring-direct-inbox-screen-5d94c2c56-20261012/`.
+`<working-directory>`.
 
 ### Native remote trace publication barrier qualification, 2026-10-12
 
@@ -1632,8 +1511,7 @@ helper; the corrected feature composition passed both selected laws.
 
 A one-file counterfactual restored only `process_kernel.rs` to its parent
 version and reran the new remote-route law. It failed at the expected
-`completed live tracee-row publication advances the original epoch` assertion.
-The current `process_kernel.rs` was restored byte-for-byte afterward, and the
+`completed live tracee-row publication advances the original epoch` assertion. The current `process_kernel.rs` was restored byte-for-byte afterward, and the
 worktree was clean. This confirms that the new publication barrier is required
 for this law; it is not a broader trace or performance qualification.
 
@@ -1646,13 +1524,11 @@ The first exact JIT library Clippy pass used default features and the direct
 borrows and dereferences, used `matches!`, documented the three loan helpers'
 explicit inputs, and made module-dispatch preparation failures typed. The next
 pass exposed one scheduler `explicit_auto_deref`; its single redundant deref
-was removed. Both exact configurations then passed with `-D warnings`.
-No broader lint or test sweep was included.
+was removed. Both exact configurations then passed with `-D warnings`. No broader lint or test sweep was included.
 
 Nextest and Clippy logs, the parent-source snapshot, restored-source hash, and
 counterfactual manifest remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-trace-route-tests-20261012/`.
-The final green Clippy logs are `jit-clippy-default-final.log` and
+`<working-directory>`. The final green Clippy logs are `jit-clippy-default-final.log` and
 `jit-clippy-scoped-final.log` in that directory.
 
 ### Scoped counter-loop qualification, 2026-10-12
@@ -1667,24 +1543,20 @@ foreign-role boundary. The selected command was
 `cargo nextest run -p dreamvm-native-code --lib` with
 `product::tests::historical_product_retains_its_artifact_identity`,
 `artifact::tests::scoped_counter_loop_key_has_its_own_product_commitments`,
-and `manifest::tests::legacy_product_rejects_scoped_counter_loop_roles`.
-Three tests passed and 77 were skipped.
+and `manifest::tests::legacy_product_rejects_scoped_counter_loop_roles`. Three tests passed and 77 were skipped.
 
 These laws qualified the persistent identity and role boundary only. They did
 not qualify counter-loop execution, runtime admission, performance, or the
 product as a whole. The focused test log remains outside Git at
-`/home/devuser/dream-main-disk/tmp/luna-counter-loop-product-identity-20261012/nextest.log`.
+`<working-directory>`.
 
 The source-plan producer's narrow library compile and two fixture-backed laws,
 `maintained_counter_loop_seals_complete_source_and_virtual_frame` and
-`counter_loop_rejects_wrong_function_or_arithmetic_identity`, also passed.
-Both load the committed `subsys_counters` BEAM; two tests passed and 31 were
+`counter_loop_rejects_wrong_function_or_arithmetic_identity`, also passed. Both load the committed `subsys_counters` BEAM; two tests passed and 31 were
 skipped. The compile exposed that `dreamvm_ir::BifRef` is private, so the plan
-API used the canonical `dreamvm_term::BifRef` type through a direct dependency.
-These checks qualified source-plan construction from that fixture only. They
-did not exercise generated code, runtime admission, execution, or performance.
-The library check and focused test logs remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-counter-loop-statepoint-20261012/`.
+API used the canonical `dreamvm_term::BifRef` type through a direct dependency. These checks qualified source-plan construction from that fixture only. They
+did not exercise generated code, runtime admission, execution, or performance. The library check and focused test logs remain outside Git under
+`<working-directory>`.
 
 The scheduled runtime attempt was recorded at checkpoint `d80ccd27e`. Its
 ordinary control returned `{1, 8, 8}`. The candidate raised
@@ -1696,7 +1568,7 @@ gate failed; no CPU comparison or CPU claim followed. The ABI 3.2 product and
 source plan were deleted; see
 [ADR 0054](../../decisions/0054-scoped-term-control-native-product.md). The
 focused diagnostic remains outside Git at
-`/home/devuser/dream-main-disk/tmp/nextest-counter-loop-scheduler-d80ccd27e.log`.
+`<working-directory>`.
 
 ### Current default Mix rebuild caller profile, 2026-10-12
 
@@ -1731,7 +1603,7 @@ smaller nested copy and installation path does not by itself support another
 fit-specific recipe. See the [structural review](../c1-c3-structural-review.md)
 for the existing workload priorities. Raw reports, executable, and capture
 metadata remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-current-mix-rebuild-fp-63ba02d99-20261012/`.
+`<working-directory>`.
 
 ### Optimistic resident semantic-pair completion screen, 2026-10-12
 
@@ -1751,8 +1623,7 @@ external forwarding wrapper with SHA-256
 `1d9aca77bf9e3a0478dea7b829c6401228d09667320f477e365d0e3b764d535a` recorded
 whole-command `task-clock:u`, `cycles:u`, and `instructions:u` for the exact
 DREAM `mix compile --verbose` rebuild and no-op commands. Other harness work,
-including the OTP and boot checks, ran unchanged and was not subtracted.
-Negative values below mean lower candidate counters relative to baseline.
+including the OTP and boot checks, ran unchanged and was not subtracted. Negative values below mean lower candidate counters relative to baseline.
 
 | Workload and counter | Pair 1 | Pair 2 | Pair 3 | Paired median | Range |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1779,9 +1650,7 @@ Luna review accepted the source with no charge, role, GC, or cursor blocker.
 
 The sub-one-percent rebuild task-clock change and near-flat instruction counts
 do not establish meaningful structural CPU recovery. The completion design is
-retained with no material regression. Full harness output, perf CSVs, manifests,
-and saved binaries remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-optimistic-semantic-pair-mix-screen-41b30fb0f-20261012/`.
+retained with no material regression.
 
 ### Resident semantic-pair reader screen, 2026-10-12
 
@@ -1821,19 +1690,18 @@ successfully and remains a separate subject. The five focused tests listed in
 the preceding section passed after the slot-count continuity change. The
 interpreter and scheduler library/test Clippy check passed with
 `scoped-term-control-jit,test-observability` and `-D warnings`. Sol reviewed
-the loan custody, and fresh Luna reviewed the final counter continuity fix.
-This small screen shows lower counters
+the loan custody, and fresh Luna reviewed the final counter continuity fix. This small screen shows lower counters
 and no material regression; it sets no gain threshold. It does not establish
 a broad performance claim or whole-workspace acceptance.
 
 Harness output, raw perf CSVs, manifests and saved binaries remain outside Git
 under
-`/home/devuser/dream-main-disk/tmp/luna-semantic-pair-mix-screen-0637a706c-20261012/`
+`<working-directory>`
 and the saved candidate directory named for the same source. The focused test
 log is under
-`/home/devuser/dream-main-disk/tmp/luna-semantic-pair-continuity-nextest-ab82f1e9d-20261012/`;
+`<working-directory>`;
 the final Clippy log is under
-`/home/devuser/dream-main-disk/tmp/luna-semantic-pair-final-clippy-0637a706c-20261012/`.
+`<working-directory>`.
 
 ### Cold term refusal readiness screen, 2026-10-12
 
@@ -1868,14 +1736,12 @@ pinned OTP 29.0.5 and the same fixture and lockfile.
 | No-op cycles | -1.03% | -0.60% | -1.58% | -1.03% | -1.58% to -0.60% |
 | No-op instructions | -0.63% | -0.62% | -0.62% | -0.62% | -0.63% to -0.62% |
 
-All six macro invocations passed the pinned OTP and harness artifact checks.
-Rebuilds compiled the expected sources; each following no-op compiled none and
+All six macro invocations passed the pinned OTP and harness artifact checks. Rebuilds compiled the expected sources; each following no-op compiled none and
 preserved its manifest. Every perf event was counted at 100%, and fixture
 hashes were unchanged. These small lower measurements show no material regression,
-but do not establish meaningful speedup, structural recovery, or JIT promotion.
-The screen qualifies only the direct-feature cold-readiness change. Build logs,
+but do not establish meaningful speedup, structural recovery, or JIT promotion. The screen qualifies only the direct-feature cold-readiness change. Build logs,
 raw perf CSVs, fixture hashes, manifests, and binaries remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-cold-term-admission-mix-20261012/`.
+`<working-directory>`.
 
 ### Saved ordinary baseline for mixed scalar and CallExt work, 2026-10-12
 
@@ -1887,8 +1753,7 @@ and canonical CallExt work. The release binary was built from checkout
 `7e0b12b99d7e8c11a39b8b5a6d59bfd0d7be178405ccc44c42ce463b041c41ac` and its
 Build ID is `79dce75171016d009a676598cad0cb6c61c918c2`. The executable and
 build log are outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-current-ordinary-baseline-ebf45fc64-20261012/`.
-The `erly-*` path dependencies use the sibling `../erly` checkout. Its
+`<working-directory>`. The `erly-*` path dependencies use the sibling `../erly` checkout. Its
 exact source state was not separately captured for this build. The two maintained fixture files have
 the same bytes at this checkout as at the recorded source revision: the
 `subsys_counters.beam` SHA-256 is
@@ -1911,8 +1776,7 @@ instructions and cycles, not task-clock. Raw output is
 `runs/counters-full.log` in the external directory.
 
 The maintained 5M identity-append row used `scripts/perf-counters.sh`,
-`CALLEXT_BIF_N=5000000`, CPU 2 and the harness's default `+S1` configuration.
-DREAM and OTP both returned `[0]`. DREAM measured 5.559160s total task-clock,
+`CALLEXT_BIF_N=5000000`, CPU 2 and the harness's default `+S1` configuration. DREAM and OTP both returned `[0]`. DREAM measured 5.559160s total task-clock,
 5.467770s net CPU, 74.596B net instructions and 28.104B net cycles. OTP
 29.0.5 measured 0.103850s total task-clock, 0.005480s net CPU, 0.705B net
 instructions and 0.172B net cycles. The harness subtracts its boot proxy from
@@ -1931,9 +1795,9 @@ The `scripts/perf-counters.sh` SHA-256 is
 exact saved-binary invocations were:
 
 ```console
-DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-current-ordinary-baseline-ebf45fc64-20261012/dreamvm SUBSYSTEM_ROWS=counters_add CPU_SET_S1=2 CPU_SET_S4=0-3 REPEAT=3 bash scripts/perf-subsystems.sh
-taskset -c 2 env TMPDIR=/home/devuser/dream-main-disk/tmp DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-current-ordinary-baseline-ebf45fc64-20261012/dreamvm WORKLOADS=callext_bif CALLEXT_BIF_N=5000000 REPEAT=3 bash scripts/perf-counters.sh
-taskset -c 2 env TMPDIR=/home/devuser/dream-main-disk/tmp DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-current-ordinary-baseline-ebf45fc64-20261012/dreamvm WORKLOADS=callext_bif CALLEXT_BIF_N=200000000 REPEAT=1 bash scripts/perf-counters.sh
+DREAM_CLI_BIN=<working-directory> SUBSYSTEM_ROWS=counters_add CPU_SET_S1=2 CPU_SET_S4=0-3 REPEAT=3 bash scripts/perf-subsystems.sh
+taskset -c 2 env TMPDIR=<working-directory> DREAM_CLI_BIN=<working-directory> WORKLOADS=callext_bif CALLEXT_BIF_N=5000000 REPEAT=3 bash scripts/perf-counters.sh
+taskset -c 2 env TMPDIR=<working-directory> DREAM_CLI_BIN=<working-directory> WORKLOADS=callext_bif CALLEXT_BIF_N=200000000 REPEAT=1 bash scripts/perf-counters.sh
 ```
 
 The append and 200M commands, the subsystem comparison, their boot proxies and
@@ -1945,8 +1809,7 @@ result. Focused loan qualification is separate: the owner law
 CallExt law
 `real_call_ext_original_argument_completion_invokes_once_and_charges_once`,
 four native-code identity/graph laws, and the native-statepoint law
-`maintained_mixed_loops_retain_exact_sources_and_frame_transitions` passed.
-The native-code tests were
+`maintained_mixed_loops_retain_exact_sources_and_frame_transitions` passed. The native-code tests were
 `mixed_scalar_key_commits_plan_and_layout_without_reusing_old_tags`,
 `mixed_scalar_manifest_accepts_only_its_closed_entry_body_thunk_graph`,
 `mixed_scalar_roles_use_the_new_reserved_product_vocabulary`, and
@@ -1973,14 +1836,12 @@ optimized release profile, with `RUSTFLAGS` and
 ID `5330c87200026c92bd15b7554879abf286a95b7f`. Its exact build command was:
 
 ```console
-env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR=/home/devuser/dream-main-disk TMPDIR=/home/devuser/dream-main-disk/tmp mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm --features dreamvm-jit-cranelift/scoped-term-control-jit
+env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR=<working-directory> TMPDIR=<working-directory> mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm --features dreamvm-jit-cranelift/scoped-term-control-jit
 ```
 
 This is a combined candidate containing the reader-loan change, the existing
 ABI 3.0 term-control experiment and the mixed ABI 3.3 counter loop. The direct
-feature enables both scoped products; this screen cannot isolate their costs.
-The baseline's sibling `../erly` source state was not captured at build time.
-The candidate manifest records the clean sibling checkout at
+feature enables both scoped products; this screen cannot isolate their costs. The baseline's sibling `../erly` source state was not captured at build time. The candidate manifest records the clean sibling checkout at
 `1493771451d02e677afb7aaac6495ae8a9438cd1`. The
 `subsys_counters.beam` SHA-256 was
 `def6d2a80d8503e5137f57ae8d137d0e2f0544b71c2f3eb86c73e2d12ba29b5a` for the
@@ -2005,10 +1866,9 @@ candidate regressions.
 | +S4 boot-subtracted cycles | 106.224B | 164.372B | +54.74% |
 | +S4 boot-subtracted instructions | 215.175B | 421.299B | +95.79% |
 
-The whole-row event totals are the retained raw +S4 perf-stat invocation. The
+The whole-row event totals are the measured +S4 perf-stat invocation. The
 existing script reuses one raw filename for both scheduler rows, so the
-`+S1` raw task-clock was overwritten by the later `+S4` run and is unavailable.
-The `+S1` figures above are only the script's boot-subtracted cycles and
+`+S1` raw task-clock was overwritten by the later `+S4` run and is unavailable. The `+S1` figures above are only the script's boot-subtracted cycles and
 instructions. No +S1 whole-row task-clock is inferred from them. This is one
 observation per binary, not a paired median. The +S4 whole-row regression is
 well beyond the no-regression limit and fails the performance screen. ADR 0055
@@ -2030,19 +1890,6 @@ promotion or performance claim. One bounded profile of the saved candidate
 may help locate the measured work, but cannot repair this failed screen or
 qualify the combined candidate for promotion.
 
-Build manifest, build log, per-run logs, raw perf data and saved binaries are
-outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-mixed-cold-candidate-b1b790504-20261012/`
-and
-`/home/devuser/dream-main-disk/tmp/luna-mixed-cold-cpu-screen-b1b790504-20261012/`.
-The candidate manifest is `manifest.txt`; the screen logs are
-`baseline-counters.log` and `candidate-counters.log`. The raw whole-row
-`+S4` files are
-`baseline-counters-raw/run.p7M3guUZ/counters_add_d` and
-`candidate-counters-raw/run.zrpoQ314/counters_add_d`. The cold generated
-service law log is
-`/home/devuser/dream-main-disk/tmp/luna-mixed-counter-cold-retirement-law-retry-20261012.log`.
-
 #### One bounded diagnostic profile
 
 The saved candidate binary was profiled once on the same `+S4`
@@ -2050,7 +1897,7 @@ The saved candidate binary was profiled once on the same `+S4`
 used the existing `perf` tool without rebuilding or changing binary flags:
 
 ```console
-env TMPDIR=/home/devuser/dream-main-disk/tmp taskset -c 0-3 perf record -F 99 -e cycles:u --call-graph dwarf -o /home/devuser/dream-main-disk/tmp/luna-mixed-cold-cpu-screen-b1b790504-20261012/candidate-counters-profile/profile.data -- /home/devuser/dream-main-disk/tmp/luna-mixed-cold-candidate-b1b790504-20261012/dreamvm erl +S 4 -noshell -pz /home/devuser/dream-main-disk/tmp/luna-mixed-cold-cpu-screen-b1b790504-20261012/candidate-counters-raw/run.zrpoQ314/ebin -eval 'io:format("~p~n", [subsys_counters:run(4, 3000000)]), halt(0).'
+env TMPDIR=<working-directory> taskset -c 0-3 perf record -F 99 -e cycles:u --call-graph dwarf -o <working-directory> -- <working-directory> erl +S 4 -noshell -pz <working-directory> -eval 'io:format("~p~n", [subsys_counters:run(4, 3000000)]), halt(0).'
 ```
 
 The profiled command returned `{4,3000000,12000000}`. `perf` recorded 3,394
@@ -2092,7 +1939,7 @@ RX. It does not provide a source-level cost breakdown for the anonymous JIT
 addresses, prove which row instructions used the generated body, or change
 the failed CPU result. No additional profile or timing run was made. The raw
 profile and report files remain under
-`/home/devuser/dream-main-disk/tmp/luna-mixed-cold-cpu-screen-b1b790504-20261012/candidate-counters-profile/`.
+`<working-directory>`.
 
 #### Deletion verification
 
@@ -2102,10 +1949,8 @@ native-statepoint and native-code library check and the direct scoped JIT
 library check pass without warnings. Focused retained laws cover the lexical
 reader, real CallExt completion and debit, ABI 3.0 map-GC replay, native BIF
 precedence, the ABI 3.0 loop, canonical artifact keys and historical product
-identity. The decoder law rejects product tag 6 and role tags 15 through 17.
-Logs remain outside Git under
-`/home/devuser/dream-main-disk/tmp/luna-mixed-rejection-cleanup-20261012/`.
-These checks qualify deletion and the retained composition, not performance
+identity. The decoder law rejects product tag 6 and role tags 15 through 17. Logs remain outside Git under
+`<working-directory>`. These checks qualify deletion and the retained composition, not performance
 recovery or a new native product. No integrated gate or preflight is claimed.
 
 ### Complete borrowed-loop candidate screen, 2026-10-12
@@ -2123,22 +1968,20 @@ the direct `dreamvm-jit-cranelift/borrowed-loop-jit` feature. Both Rust flag
 variables were unset. The exact build command was:
 
 ```console
-env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR=/home/devuser/dream-main-disk TMPDIR=/home/devuser/dream-main-disk/tmp cargo build --release -p dreamvm-cli --bin dreamvm --features dreamvm-jit-cranelift/borrowed-loop-jit
+env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR=<working-directory> TMPDIR=<working-directory> cargo build --release -p dreamvm-cli --bin dreamvm --features dreamvm-jit-cranelift/borrowed-loop-jit
 ```
 
 The candidate binary SHA-256 is
 `a1077c2b134996055f98008403fab4c9c1b171fe401bff61b9471df97e8d5a10`, Build
 ID `9ffc0f956c05919f325f722a1d95c465c18111e5`. The saved executable is
-`/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/artifacts/candidate-dreamvm`.
-The retained `subsys_counters.beam` SHA-256 is
+`<working-directory>`. The retained `subsys_counters.beam` SHA-256 is
 `def6d2a80d8503e5137f57ae8d137d0e2f0544b71c2f3eb86c73e2d12ba29b5a`.
 
 Three interleaved pairs, baseline/candidate, candidate/baseline,
 baseline/candidate, used the maintained `scripts/perf-subsystems.sh`
 `counters_add` row: four workers, 3,000,000 additions per worker, `REPEAT=1`,
 `+S1` pinned to CPU 2 and `+S4` pinned to CPUs 0-3. The maintained harness
-SHA-256 is `3101c3760264c0e915a8fbd69cc7d3245eee1e76abf17b0e3f25e4214e9a6341`.
-The external copy changed only the checkout root and scheduler-specific raw
+SHA-256 is `3101c3760264c0e915a8fbd69cc7d3245eee1e76abf17b0e3f25e4214e9a6341`. The external copy changed only the checkout root and scheduler-specific raw
 filenames so the two rows remained available; its SHA-256 is
 `a5e754f2d25c871cc3d15bee85638605cdde888ff799f21439366107db7b641b`. Each
 candidate and baseline answer matched pinned OTP at
@@ -2193,8 +2036,7 @@ reported 0.723 seconds at +S1 and 0.877 seconds at +S4, with 12.403B and
 12.390B net instructions. Those are historical measurements, not reruns in
 this screen; this candidate remains far above that reference. Against the
 adjacent pinned OTP net counters, candidate medians were 66.55x instructions
-and 79.15x cycles at +S1, and 66.56x instructions and 100.43x cycles at +S4.
-All six answer checks still matched OTP. No append row, regression control,
+and 79.15x cycles at +S1, and 66.56x instructions and 100.43x cycles at +S4. All six answer checks still matched OTP. No append row, regression control,
 rescue repeat or additional timing run was made.
 
 #### One bounded candidate profile
@@ -2203,14 +2045,13 @@ The saved candidate was profiled once with the same `run(4,3000000)` workload,
 `+S1`, and CPU 2. The command used the existing executable and fixture bytes:
 
 ```console
-env TMPDIR=/home/devuser/dream-main-disk/tmp taskset -c 2 perf record -F 99 -e cycles:u --call-graph dwarf -o /home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/candidate-counters-profile/profile.data -- /home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/artifacts/candidate-dreamvm erl +S 1 -noshell -pz /home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/runs/pair3-candidate/raw/run.iILEnpUw/ebin -eval 'io:format("~p~n", [subsys_counters:run(4, 3000000)]), halt(0).'
+env TMPDIR=<working-directory> taskset -c 2 perf record -F 99 -e cycles:u --call-graph dwarf -o <working-directory> -- <working-directory> erl +S 1 -noshell -pz <working-directory> -eval 'io:format("~p~n", [subsys_counters:run(4, 3000000)]), halt(0).'
 ```
 
 The profile returned `{4,3000000,12000000}`. It recorded 1,491 samples over
 15.087 seconds, approximately 75.83B cycles, with zero lost samples. The
 profile SHA-256 is
-`8343d8deb7f1d1ffa3233da7de59c52c39d23770c5007c762b1e111adc5b7523`.
-The executable contains `.eh_frame` unwind data and `.symtab`, but no
+`8343d8deb7f1d1ffa3233da7de59c52c39d23770c5007c762b1e111adc5b7523`. The executable contains `.eh_frame` unwind data and `.symtab`, but no
 `.debug_*` sections. Rust symbols resolve, while source lines and usable caller
 chains do not. The largest resolved self rows were:
 
@@ -2233,24 +2074,20 @@ The report also contains a 0.14 percent anonymous `[JIT]` row, with no
 generated symbol or source location. `perf report` and `perf script` provided
 no usable callers for the sampled runtime functions, so these self shares do
 not identify inclusive cost or prove which row instructions entered generated
-code. The profile is diagnostic only and does not change the failed CPU gate.
-The borrowed-loop source, product metadata, runtime bridge, direct feature,
+code. The profile is diagnostic only and does not change the failed CPU gate. The borrowed-loop source, product metadata, runtime bridge, direct feature,
 fixture and candidate law were subsequently deleted. The focused deletion
 checks passed: native-statepoint/native-code/fixture/xtask library compilation,
 JIT default and scoped-term library compilation, three native-code identity
 and decoder laws, two retained scheduler laws, and the ABI 3.0 generated term
 loop law. Their logs remain under
-`/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-deletion-20261012/`.
-No integrated gate or preflight is claimed.
-The raw profile, report and script output remain under
-`/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/candidate-counters-profile/`;
+`<working-directory>`. No integrated gate or preflight is claimed. The raw profile, report and script output remain under
+`<working-directory>`;
 the paired screen, logs, copied harnesses and binaries remain under
-`/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/`.
+`<working-directory>`.
 
 ## Bounded semantic-pair root-bank screen (2026-10-12)
 
-The selected root-bank interface is retained as a reviewed simplification.
-The unchanged full ETF row improved locally, while the affected Mix rows were
+The selected root-bank interface is retained as a reviewed simplification. The unchanged full ETF row improved locally, while the affected Mix rows were
 neutral. This does not establish structural recovery of the broader runtime
 gap and did not trigger further tuning.
 
@@ -2270,8 +2107,7 @@ identities are retained outside Git. The oracle is pinned OTP 29.0.5.
 Three interleaved pairs used the existing harnesses and fixtures, in
 baseline/candidate, candidate/baseline, baseline/candidate order. Each ETF
 invocation ran `subsys_etf:run(500)` at CPU 2 with one scheduler and `REPEAT=1`,
-and checked the pinned OTP answer `{85316,2588744882,true}` before measurement.
-Its fixture SHA-256
+and checked the pinned OTP answer `{85316,2588744882,true}` before measurement. Its fixture SHA-256
 is `a861ba008bc490ad6b32f0e757ffe092a7294ec663adaa0ab7cfde1ce380d631` and
 `scripts/perf-subsystems.sh` SHA-256 is
 `3101c3760264c0e915a8fbd69cc7d3245eee1e76abf17b0e3f25e4214e9a6341`.
@@ -2311,8 +2147,7 @@ whole-command forwarder SHA-256 is
 | 3 | No-op | 3134.24 / 3122.84 | -0.364% |
 
 Median Mix task-clock changes were -0.2316% for rebuild and -0.2927% for
-no-op. The paired ranges were -0.8335% to -0.0541% and -0.3639% to +0.5277%.
-Median wall changes were -0.2467% for rebuild and +0.1830% for no-op. Median
+no-op. The paired ranges were -0.8335% to -0.0541% and -0.3639% to +0.5277%. Median wall changes were -0.2467% for rebuild and +0.1830% for no-op. Median
 whole cycles changed by -0.2990% and -0.2613%; whole instructions changed by
 0.0597% and -0.1068%, respectively. Wall time is reported separately from
 perf task-clock. The macro boot proxy is a different subject and is not
@@ -2338,10 +2173,8 @@ Mechanical lint cleanup after measurement removes identity error conversions
 and redundant callback closures and preserves conditional polling. Affected
 term, interpreter and scheduler library clippy passes with warnings denied at
 `30f076fd8`; its log remains at
-`/home/devuser/dream-main-disk/tmp/luna-root-bank-clippy-30f076fd8-20261012.log`.
-This does not qualify a whole-workspace gate or the remaining workload basket.
+`<working-directory>`. This does not qualify a whole-workspace gate or the remaining workload basket.
 
 Raw ETF results and binary/harness provenance remain under
-`/home/devuser/dream-main-disk/tmp/luna-semantic-pair-etf-screen-51d51ca48-20261012/`.
-Raw Mix logs, perf CSVs, commands and artifact manifests remain under
-`/home/devuser/dream-main-disk/tmp/luna-semantic-pair-mix-screen-51d51ca48-20261012/`.
+`<working-directory>`. Raw Mix logs, perf CSVs, commands and artifact manifests remain under
+`<working-directory>`.

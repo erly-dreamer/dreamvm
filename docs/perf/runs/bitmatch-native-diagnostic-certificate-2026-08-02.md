@@ -1,8 +1,7 @@
 # Bit-match native diagnostic certificate: 2026-08-02
 
 The maintained `jit_bitmatch:sum32/2` diagnostic proof remains equal across
-retained-AOT and live-JIT compilation after the unique match-context repair.
-The repair changes term ownership below `NativeHelper::BsMatch`; it does not
+retained-AOT and live-JIT compilation after the unique match-context repair. The repair changes term ownership below `NativeHelper::BsMatch`; it does not
 change shared native lowering.
 
 The proof compiles entry label 2 from the committed real `.beam` fixture

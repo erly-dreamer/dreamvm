@@ -14,8 +14,7 @@ differential-locked by `dream_reduction_model_diff.rs` and lands the counter
 0.25% from OTP's; this question has no parity content at all, which is what
 makes it safe to settle on measurement.
 
-Result: `JIT_IDLE_SLOTS_TO_DISABLE` 3 -> 6 and `JIT_REARM_SLOTS` 64 -> 128.
-The binary-parse row falls **50.9%**, from 139.011 B instructions to 68.287 B
+Result: `JIT_IDLE_SLOTS_TO_DISABLE` 3 -> 6 and `JIT_REARM_SLOTS` 64 -> 128. The binary-parse row falls **50.9%**, from 139.011 B instructions to 68.287 B
 and from 50.73x OTP to 24.92x. Seven CPU rows do not move at all. Four
 subsystem rows and VM boot pay between 0.3% and 3.5%.
 
@@ -93,15 +92,13 @@ spends running no native code:
 
 `subsys_binparse`'s loop walks 1 MiB of bit syntax natively, about 65 slots at
 one reduction per call, and then spends **five** consecutive slots in
-`binary:matches`, `binary:split` and a `lists:foldl` over 4 097 sub-binaries.
-Any threshold of five or less demotes it once per iteration, and because the
+`binary:matches`, `binary:split` and a `lists:foldl` over 4 097 sub-binaries. Any threshold of five or less demotes it once per iteration, and because the
 re-arm interval of 64 is almost exactly the length of the walk, the demotion
 covers the whole of the next one. Six removes the demotion entirely, and
 nothing above six buys the row anything.
 
 VM boot's own interlude is **four**. That is the awkward part of this result:
-the two workloads are one slot apart, so no idle threshold separates them.
-Six is chosen knowing it takes boot's full penalty.
+the two workloads are one slot apart, so no idle threshold separates them. Six is chosen knowing it takes boot's full penalty.
 
 ### Re-arm trades recovery against cold admission
 

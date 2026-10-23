@@ -3,8 +3,7 @@
 This campaign separates AOT execution value from VM startup, bundle
 construction, and process-level sharing. Retained AOT materially reduces the
 work of the measured recursive module, but it does not improve realistic OTP
-boot. No archive or catalog-reuse implementation clears the evidence gate.
-The repeated boot JIT work does clear the narrower gate for a diagnostic-only
+boot. No archive or catalog-reuse implementation clears the evidence gate. The repeated boot JIT work does clear the narrower gate for a diagnostic-only
 boot-closure inventory and publication-contract study.
 
 ## Subject and method
@@ -12,14 +11,12 @@ boot-closure inventory and publication-contract study.
 The generated release embeds the committed `rec_mutual.beam` fixture and runs
 each VM with one scheduler. The matched fallback executable differs only by an
 empty static catalog and link plan. Minimal-runtime counters prove the selected
-interpreter, retained-AOT, and dynamic-JIT tier independently for every VM.
-OTP-runtime counters remain observational because boot can compile unrelated
+interpreter, retained-AOT, and dynamic-JIT tier independently for every VM. OTP-runtime counters remain observational because boot can compile unrelated
 functions.
 
 The wall campaign uses ten rotated repetitions. Resource medians use seven
 held-process repetitions. Populations are 1, 2, 8, and 20 VMs. In-process rows
-compare one cloned application/runtime bundle with a fresh bundle per VM.
-Separate-process controls always construct one bundle per process and run both
+compare one cloned application/runtime bundle with a fresh bundle per VM. Separate-process controls always construct one bundle per process and run both
 round-major sequential and simultaneous coordinator modes.
 
 The focused perf campaign uses seven repetitions at the ready, JIT-trigger,
@@ -28,8 +25,7 @@ standard deviation is at most 0.11% in the focused in-process rows. The N=20
 OTP cycle relative standard deviations are at most 0.47%.
 
 The host was Linux 7.1.3 on x86-64 with Rust and Cargo 1.94.0. The source tree
-was clean, and the generated subjects were built before retained measurement.
-The AOT executable is 92,777,264 bytes and the fallback executable is
+was clean, and the generated subjects were built before retained measurement. The AOT executable is 92,777,264 bytes and the fallback executable is
 92,750,408 bytes, a 26,856-byte AOT increase. The hard loader-population gate
 matched every in-process scenario group.
 
@@ -89,8 +85,7 @@ native-tier setup cost: AOT and dynamic JIT both add about 4.5% instructions
 and 7% cycles at N=20. By the warm boundary AOT recovers instruction parity,
 but not the cycle cost.
 
-The simultaneous process-per-VM perf control reaches the same conclusion.
-At N=20 OTP ready, AOT adds 4.34% instructions and 6.11% cycles, while dynamic
+The simultaneous process-per-VM perf control reaches the same conclusion. At N=20 OTP ready, AOT adds 4.34% instructions and 6.11% cycles, while dynamic
 JIT adds 4.28% and 7.18%. The repeated overhead outside the shared address
 space argues against an in-process bundle-clone explanation.
 
@@ -142,25 +137,3 @@ PSS for every tier.
   useful coverage and a written exact-generation publication contract exists.
 - Keep one-process-many-VMs as the preferred memory topology. AOT does not
   remove the per-process runtime and allocator cost.
-
-## Retained packets
-
-The exact wall/resource packet is compressed because the uncompressed JSON
-contains every raw loader and child record. Inspect it with:
-
-```console
-zstd -dc docs/perf/runs/aot-multivm-wall-resource-2026-08-02.json.zst \
-  | jq .
-```
-
-The focused in-process counter packet remains plain JSON. The process-control
-counter packet is compressed. Their file names are:
-
-- `aot-multivm-wall-resource-2026-08-02.json.zst`;
-- `aot-multivm-perf-focused-2026-08-02.json`; and
-- `aot-multivm-perf-process-control-2026-08-02.json.zst`.
-
-The packets retain exact executable, fixture, archive, manifest, object,
-source-bundle, toolchain, and clean-tree identities. They also retain raw perf
-file hashes, rotated samples, per-child tier counters, loader-population
-digests, and the coordinator-separated resource records.

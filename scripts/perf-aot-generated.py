@@ -666,6 +666,17 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
     except ValueError as error:
         fail(str(error))
     report_path = (args.report or default_root / "report.json").resolve()
+    for output_path in (work_root, report_path):
+        if any(
+            (parent / ".git").exists()
+            and ((parent / "crates/dreamvm").is_dir()
+                 or (parent / "crates/erly-symbols").is_dir())
+            for parent in output_path.resolve().parents
+        ):
+            fail(
+                "performance work and reports must be outside DREAM and erly "
+                "checkouts; set an external CARGO_TARGET_DIR and --report"
+            )
     dreamvm = target / "release/dreamvm"
     if not args.skip_cli_build:
         print("perf-aot-generated: building release dreamvm-cli", file=sys.stderr)

@@ -12,7 +12,7 @@ the background residents and VM owners until all workers stop. The public
 convenience sibling-table constructor claims a fresh term owner and is therefore
 not used inside this already-established term domain.
 
-The fixed inputs are in `alias_owner_inputs.json`. `total` is aggregate across
+`total` is aggregate across
 workers, not per worker. A four-worker row executes the same total work as its
 one-worker peer. Environment inputs are:
 

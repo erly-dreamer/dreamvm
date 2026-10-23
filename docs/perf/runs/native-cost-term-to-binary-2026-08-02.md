@@ -7,9 +7,7 @@ recommend, or rewrite its explicit authoritative reduction policy.
 
 ## Subject and method
 
-The checked sidecar binds exactly one stateless `erlang:term_to_binary/1`
-census row and the term family `lists:duplicate(N, 256)` at 0, 64, 256, 1,024,
-and 4,000 cells. Repeating the integer 256 avoids ETF byte-list compaction and
+ Repeating the integer 256 avoids ETF byte-list compaction and
 keeps proper-list cells as the single work axis. Pinned OTP 29.0.1 supplied the
 exact result and outcome hashes for every case.
 
@@ -60,25 +58,3 @@ This confirms that one constant descriptor does not describe the physical
 encoding work. It does not establish a BEAM reduction value, make the native
 body preemptible, or authorize an overlay. A policy change still requires
 scheduler-semantics and fairness evidence plus explicit review.
-
-## Retained packets
-
-- `native-cost-term-to-binary-census-2026-08-02.json.zst` is the exact
-  executable census.
-- `native-cost-term-to-binary-sidecar-2026-08-02.json` is the checked input
-  plan.
-- `native-cost-term-to-binary-evidence-2026-08-02.json` is the accepted
-  evidence packet.
-- `native-cost-term-to-binary-oracle-verification-2026-08-02.json` records the
-  pinned OTP oracle match.
-- `native-cost-term-to-binary-verification-2026-08-02.json` records both fit
-  gates and the accepted observational disposition.
-- `native-cost-term-to-binary-diagnostic-2026-08-02.txt` is the diagnostic
-  stream from the collector. It is zero bytes, and that is the evidence: the
-  collector emitted no diagnostics. Keep the file. An empty artifact here
-  records a clean run, while a missing one records nothing at all.
-
-The evidence packet has file SHA-256
-`b51b00220af94c8abb0453c00b154e94f16bd084bfd09710f934447be230be04`
-and internal canonical evidence digest
-`177cbe41360d5cd94fadce98dfb0645f50bef048f8205e5b0b6265a17adffd31`.

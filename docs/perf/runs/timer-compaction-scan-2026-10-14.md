@@ -8,8 +8,7 @@ Status: Candidate rejected; Timer F3 remains open
 The private cfg(test) candidate keeps the existing compaction trigger and
 optional fallible heap-scratch reservation. When current heap length is less
 than the map's capacity it scans heap slots, looks up each ref and retains only
-matching live sequences; otherwise it uses the original live-map enumeration.
-It preserves deadline/FIFO ordering and publishes the new heap only after
+matching live sequences; otherwise it uses the original live-map enumeration. It preserves deadline/FIFO ordering and publishes the new heap only after
 scratch admission. Production has no new selector or runtime consumer.
 
 The common owning driver constructs real TimerWheel entries and refs, expires
@@ -17,8 +16,7 @@ an early batch, then retains equal-deadline survivors. A prebuilt cohort comes
 from actually armed/cancelled payload-free timers. Each timed loop replays that
 already-cancelled cohort into the current heap and compacts it, retiring the
 cohort before reuse. Final assertions check surviving refs, equal-deadline
-FIFO, original destination, delivery kind and absence of message payload.
-This measures canceled-cohort replay plus compaction, not complete arm/cancel
+FIFO, original destination, delivery kind and absence of message payload. This measures canceled-cohort replay plus compaction, not complete arm/cancel
 traffic or application throughput. Whole-process counters also include setup,
 initial expiry and final validation. Dense controls retain the full live set.
 
@@ -62,9 +60,7 @@ claim. CPU regressions already reject its scan trade.
 Source tags `perf/timer-compaction/baseline` and
 `perf-rejected/dreamvm-timer/historical-heap-scan` identify both archived peers. Historical label
 `experiment/timer-compaction-scan` identifies the archived private kernel; accepted source
-has only the common owning harness and refusal seam, not the rejected scan.
-The [raw packet](timer-compaction-scan-2026-10-14.json) retains all nine rows,
-commands, samples and compilation/test/lint outputs. F3 is genuine and remains
+has only the common owning harness and refusal seam, not the rejected scan. F3 is genuine and remains
 in its findings report, with no backlog deferral. A fallible sparse-map rebuild
 is the next distinct candidate: admit map and heap storage before moving any
 entries, scan historical buckets once, and keep later compactions on a dense

@@ -3,13 +3,14 @@
 import ast
 import hashlib
 import json
+import tomllib
 import os
 from pathlib import Path
 import re
 import subprocess
 import time
 
-INPUT = "docs/perf/experiments/sched-host-op-capture-inputs-2026-10-15.json"
+INPUT = "docs/perf/experiments/sched-host-op-capture-inputs-2026-10-15.toml"
 FIXTURES = ("jit_tailchain", "system_monitor_large_heap", "trace_port_lifecycle")
 OTP_FIXTURES = ("erlang", "erts_internal", "lists")
 SCRIPT_NAMES = ("common.py", "freeze.py", "smoke.py", "controller.py", "production_replay.py")
@@ -112,7 +113,7 @@ def frozen_pair(out):
     assert set(baseline["library_features"]) <= set(candidate["library_features"])
     for leg, binding in (("baseline", baseline), ("candidate", candidate)):
         assert sha(out / leg) == binding["binary_sha256"], leg
-    assert sha(out / "inputs.json") == baseline["inputs_sha256"]
+    assert sha(out / "inputs.toml") == baseline["inputs_sha256"]
     for relative, digest in baseline["qualification_scripts"].items():
         assert sha(out / relative) == digest, relative
-    return baseline, candidate, json.loads((out / "inputs.json").read_text())
+    return baseline, candidate, tomllib.loads((out / "inputs.toml").read_text())

@@ -7,7 +7,7 @@ replace its explicit authoritative reduction policy.
 
 ## Subject and method
 
-The checked sidecar binds exactly one stateless `binary:encode_hex/1` census
+The checked plan uses exactly one stateless `binary:encode_hex/1` census
 row and deterministic binary inputs of 0, 64, 1,024, and 16,384 bytes. Every
 case uses the `repeatable-side-effect-free` execution contract and the input
 byte count as its physical-work axis.
@@ -65,17 +65,3 @@ per-level spreads are 19.3% and 29.0%. The four-point range also gives the
 physical-work characterization, not a universal latency or cost model. The
 census lacks assembled-build provenance, although executable digest and size
 are verified before and after measurement.
-
-## Retained packets
-
-- `native-cost-encode-hex-census-2026-08-02.json.zst` is the exact executable
-  census.
-- `native-cost-encode-hex-sidecar-2026-08-02.json` is the checked input plan.
-- `native-cost-encode-hex-evidence-2026-08-02.json` is the accepted evidence
-  packet.
-
-The evidence packet has SHA-256
-`e51d0cb21e3dd8ef9ed88443b14c00efbd1be7788a68f358154a69592a6785f1`
-and internal canonical evidence digest
-`322d514ba28872d98d9eaf4c25c754b79000ca8502c2abd2efe1e1a677751a9b`.
-The compressed census can be inspected with `zstd -dc`.

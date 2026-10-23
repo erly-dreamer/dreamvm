@@ -15,8 +15,7 @@ command engine, not term ownership or backend-specific generated code.
 
 The acceptance subject is the committed `subsys_binparse.beam` fixture with
 SHA-256
-`561b291175dc9743d89d3e7b49d4249a0d7b77a7cc51a059ebc7be1dba4d9317`.
-It walks a 1 MiB binary as 32-bit unsigned big-endian fields for 200
+`561b291175dc9743d89d3e7b49d4249a0d7b77a7cc51a059ebc7be1dba4d9317`. It walks a 1 MiB binary as 32-bit unsigned big-endian fields for 200
 iterations, then exercises `binary:matches/2` and `binary:split/3`. DREAM and
 pinned OTP 29.0.1 returned
 `{1048576,33816576,4096,4097,1044480}`.
@@ -24,8 +23,7 @@ pinned OTP 29.0.1 returned
 The host was Linux 7.1.3 on an AMD Ryzen AI MAX+ 395 with 32 logical CPUs. All
 CPUs reported the `powersave` governor. The release build completed before the
 quiet measurement window. No other build, test, or benchmark ran during the
-focused, subsystem, profile, Criterion, or repeated generated-AOT campaigns.
-Tool versions were:
+focused, subsystem, profile, Criterion, or repeated generated-AOT campaigns. Tool versions were:
 
 - rustc and Cargo 1.94.0;
 - Cranelift 0.133.1;
@@ -36,8 +34,7 @@ Tool versions were:
 
 The focused probe loads the real `jit_bitmatch:sum32/2` fixture. Seven rounds
 alternated interpreter and JIT order, subtracted a same-mode zero-iteration
-control, and required every hardware event to run at least 99% of the time.
-Each invocation extracted 16,777,216 fields.
+control, and required every hardware event to run at least 99% of the time. Each invocation extracted 16,777,216 fields.
 
 The following command records the original measurement. The legacy probe and
 harness were retired with owning-term generated execution; their source remains
@@ -147,7 +144,7 @@ and is not an AOT memory claim.
 ## Residual profiles
 
 User-cycle profiles sampled at 1,999 Hz with frame-pointer call graphs. The
-live JIT profile retained 5,213 samples and the AOT profile retained 4,317;
+live JIT profile records 5,213 samples and the AOT profile retained 4,317;
 neither lost samples.
 
 | Self cost | Retained AOT | Live JIT |

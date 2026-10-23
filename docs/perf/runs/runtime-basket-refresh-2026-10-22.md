@@ -34,33 +34,26 @@ the current executable is
 The original August executable was unavailable. Its recorded SHA-256,
 `7d6785184d620936bb8c493f5f30543e4fa39e694c5e01707de57017375d39b0`,
 is not reproduced. These are new same-host measurements of the historical
-source/build class, not a claim to reproduce original absolute numbers.
-Toolchain, dependencies, embedded OTP and runtime composition differ between
+source/build class, not a claim to reproduce original absolute numbers. Toolchain, dependencies, embedded OTP and runtime composition differ between
 products. This comparison measures their combined cost, not an isolated C1/C3
 counterfactual. Historical reduction inaccuracies do not become correctness
 authority: the current pinned OTP remains the semantic oracle.
 
-The current product includes only published source at the identity above.
-Unpublished literal-import, map-iterator, bounded-query and receive visibility
+The current product includes only published source at the identity above. Unpublished literal-import, map-iterator, bounded-query and receive visibility
 work is absent. Documentation effect: maintainer measurement only.
 
 ## Method and confidence
 
 The host is an AMD Ryzen AI Max+ 395. Timed processes use CPU 8, with sibling
-24 verified and the powersave governor unchanged before and after the run.
-Orchestration uses CPU 0. Agents hold builds, tests and other CPU work during
+24 verified and the powersave governor unchanged before and after the run. Orchestration uses CPU 0. Agents hold builds, tests and other CPU work during
 timing. Before each case, the driver rejects concurrent Cargo, compiler,
-nextest, DREAM and OTP workload processes. One-second host CPU/load samples,
-periodic process lists and each leg's CPU snapshots are retained. The primary
-run retains 694 host samples: one-minute load spans 1.21 to 2.57 on the
+nextest, DREAM and OTP workload processes. The primary run observes 694 one-second host samples: one-minute load spans 1.21 to 2.57 on the
 32-logical-CPU host, and sibling 24 uses about 0.07% CPU over the campaign.
 
 Each command has symmetric warmups, seven A/A pairs and seven alternating
-interleaved A/B pairs. Every sample must produce the complete expected stdout.
-Fresh stock OTP 29.0.5 checks produce that same stdout for every input. Each
+interleaved A/B pairs. Every sample must produce the complete expected stdout. Fresh stock OTP 29.0.5 checks produce that same stdout for every input. Each
 child has a 90-second bound with process-group cleanup; all primary commands
-complete. The unchanged retained fixtures and the full authored controls are
-listed with their arguments and hashes in the raw packet.
+complete.
 
 CPU is direct DREAM child user plus system CPU from `wait4`. Peak RSS is that
 same child's maximum resident set. Both include startup, loading, execution
@@ -104,8 +97,7 @@ executable sizes contribute to it.
 | External call, authored 100M | 0.47073 | 1.53107 | 3.25x | 2.49x | 77.04 / 106.01 |
 | Append call, authored 200M | 0.55653 | 7.57057 | 13.60x | 9.50x | 76.79 / 106.27 |
 
-The independent mutual-recursion confirmation uses 21 A/A and 21 A/B pairs.
-Historical/current CPU medians are 0.60229 / 0.64665 seconds
+The independent mutual-recursion confirmation uses 21 A/A and 21 A/B pairs. Historical/current CPU medians are 0.60229 / 0.64665 seconds
 (+7.37%), with A/A median difference
 +0.04%. Historical CPU ranges from 0.59271 to 0.61760 seconds and current
 from 0.63954 to 0.68739 seconds, with no overlap. Its 59 host samples record
@@ -123,8 +115,7 @@ reduction parity or full lifecycle acceptance.
 A separate comparison against the October 20 ordinary release product uses
 DREAM `988aef1b95db194225e5d60b9648efed1ec908f8`, erly
 `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e`, Rust 1.95.0 and executable
-SHA-256 `65c0edfc60aeb0fbaf9bbd9c4160b87b46743356579431ebda9d1669d4f70580`.
-It completes the seven commands below under the same seven-pair method. The
+SHA-256 `65c0edfc60aeb0fbaf9bbd9c4160b87b46743356579431ebda9d1669d4f70580`. It completes the seven commands below under the same seven-pair method. The
 driver is then deliberately stopped between cases to prioritize the historical
 reference; it is not a completed second seventeen-command campaign.
 
@@ -142,15 +133,3 @@ Ring CPU is approximately flat in this secondary comparison. Its RSS rises
 3.25%; long gen_server RSS rises 15.89%. Recent gains therefore do not imply
 uniform memory savings. This intermediate product is a progress checkpoint,
 not the historical recovery target.
-
-## Retained evidence
-
-The [compressed raw packet](runtime-basket-refresh-2026-10-22.json.gz) contains all timing records,
-stdout, fresh OTP checks, exact commands, product/build metadata, source archive
-and fixture hashes, host observations, runner and restore source, and the
-explicit secondary stop record. The original baseline capture is labeled as
-inherited provenance: its older candidate and input describe that earlier
-experiment, while the refresh identities and row hashes identify the products
-timed here. Binary executables and source archives remain
-outside the repository. Packet SHA-256:
-`4658d75a6ba2a068273164ff43464966ed43727b22000334ad9f824b2939382e`.

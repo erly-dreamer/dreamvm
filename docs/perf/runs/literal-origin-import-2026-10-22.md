@@ -11,19 +11,15 @@ no-origin controls and their confirmation remain separate below.
 ## Change and rejected precursor
 
 Publication sorts the existing detached-origin vector by its exact packed
-root selector and rejects duplicate roots before accounting or publication.
-Lookup retains activated-origin precedence, VM qualification, exact original
-coordinates, borrow eligibility and retirement checks. No additional index,
-cache, owner, feature or production environment selector is retained.
+root selector and rejects duplicate roots before accounting or publication. Lookup retains activated-origin precedence, VM qualification, exact original
+coordinates, borrow eligibility and retirement checks.
 
 Unconditional binary search is rejected. The extended campaign records
 medium shared child CPU +11.209%, medium independent +29.414%, and populated
 independent +30.238%. Large shared and independent improve by 63.025% and
-68.672%, respectively; those gains do not excuse medium regressions.
-The separate width sweep places the crossover: width 32 loses 9.503% shared
+68.672%, respectively; those gains do not excuse medium regressions. The separate width sweep places the crossover: width 32 loses 9.503% shared
 and 14.891% independent; width 64 improves 5.927% and 12.926%; width 128
-improves 39.059% and 51.139%. Each tuple has width + 1 detached-origin entries.
-The private cutoff of 64 origins conservatively separates the observed
+improves 39.059% and 51.139%. Each tuple has width + 1 detached-origin entries. The private cutoff of 64 origins conservatively separates the observed
 33-entry loss and 65-entry gain. Sorting and duplicate validation still apply
 to every published vector, including direct-scan vectors.
 
@@ -36,18 +32,14 @@ The extended all-binary campaign uses baseline source
 `67d01c8fb920ca81e7d4136e39c8ecf0b8567342`. The hybrid uses that same
 width-capable baseline and candidate
 `dc34a554a4fca89bef0da2cff206eee76989ddc7`. These are frozen measurement
-identities, not instructions to compare unrelated parent checkouts.
-The baseline reverses the publication sorting/duplicate validation and lookup
+identities, not instructions to compare unrelated parent checkouts. The baseline reverses the publication sorting/duplicate validation and lookup
 change while preserving the same consumer and all other code.
 
-All products retain erly `76b9f48a2cfbeb146241be1eaab4dcd58ecaa6f4`.
-The hybrid baseline ELF SHA-256 is
+All products retain erly `76b9f48a2cfbeb146241be1eaab4dcd58ecaa6f4`. The hybrid baseline ELF SHA-256 is
 `f823ee8d83e1e17126f0bd9f9c2e323396c0825f534d50654b1c81cb947b4c7e`;
 the hybrid candidate is
-`7372b972286b9d8b95bfb1bdeee18b90fd8c8a6c3f0248aa49c4824f55d475c5`.
-Rust is 1.95.0, LLVM 22.1.2, x86_64 Linux. Cargo records release opt-level 3,
-no debug assertions or overflow checks, and an empty Term feature set.
-RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS and RUSTDOCFLAGS are unset. The ordinary
+`7372b972286b9d8b95bfb1bdeee18b90fd8c8a6c3f0248aa49c4824f55d475c5`. Rust is 1.95.0, LLVM 22.1.2, x86_64 Linux. Cargo records release opt-level 3,
+no debug assertions or overflow checks, and an empty Term feature set. RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS and RUSTDOCFLAGS are unset. The ordinary
 System allocator is used; no allocation observation feature is enabled.
 
 The exact build recipe is:
@@ -59,8 +51,7 @@ CARGO_BUILD_JOBS=6 mise exec -- cargo test -p dreamvm-term --release --lib --no-
 The existing `scripts/perf-fixed-compare.py` runner executes frozen libtests
 with `--cpu 8 --peak-rss --task-cpu wait4-total --reps 7`, environment
 `DREAMVM_LITERAL_IMPORT_CASE`, `DREAMVM_LITERAL_IMPORT_OWNERS`,
-`DREAMVM_LITERAL_IMPORT_REPS`, and optional `DREAMVM_LITERAL_IMPORT_WIDTH`.
-The libtest arguments are:
+`DREAMVM_LITERAL_IMPORT_REPS`, and optional `DREAMVM_LITERAL_IMPORT_WIDTH`. The libtest arguments are:
 
 ```text
 execution_word::region_set::storage::tests::imported_build::measure_literal_origin_owned_import
@@ -106,8 +97,7 @@ The small independent and shared CPU costs remain visible, despite much
 smaller instruction changes. Medium and populated direct scans also retain
 small instruction costs. Boundary width 63 remains on the direct scan;
 width 64 selects binary search. Initial small shared and independent CPU costs
-are +1.865% and +2.552%; separate confirmation reports +0.182% and +0.607%.
-These campaigns remain separate, without attributing their difference to an
+are +1.865% and +2.552%; separate confirmation reports +0.182% and +0.607%. These campaigns remain separate, without attributing their difference to an
 unmeasured cause.
 
 ## Independent confirmation
@@ -175,9 +165,7 @@ Assertions check full nested tuple values, shared physical root aliasing,
 distinct independent roots, equal-value controls, rewritten existing receiver
 roots, exported-root accounting and no retirement incident. Receiver close
 must restore the retained-input snapshot's live registrations, backing bytes
-and allocations, manifest bytes and allocations, and retained binary bytes.
-Dropping source inputs and cohorts must restore the initial resource snapshot.
-The runner requires equal completed-work digests across both products. These
+and allocations, manifest bytes and allocations, and retained binary bytes. Dropping source inputs and cohorts must restore the initial resource snapshot. The runner requires equal completed-work digests across both products. These
 checks establish the measured ownership and resource contract, not a separate
 OTP differential proof or a process PSS guarantee.
 
@@ -187,36 +175,11 @@ activated module-literal inputs. Cases use one and 32 heads without nesting,
 and 128 nested heads; all set shared and bindings selectors to zero. Their
 Python wrappers require one passing test and the expected
 `77 * heads * repetitions` digest before emitting `work_digest`. Ordinary child CPU includes the target Python adapter and its waited
-libtest child, including setup, detach/import, checks and retirement.
-Instructions and cycles additionally include the outer measurement wrapper. These are no-origin runtime graph
+libtest child, including setup, detach/import, checks and retirement. Instructions and cycles additionally include the outer measurement wrapper. These are no-origin runtime graph
 controls, not isolated child-only CPU or prepared-literal import measurements.
 
-## Evidence packet
-
-The [compressed raw packet](literal-origin-import-2026-10-22.json.gz) has
-SHA-256 `5648435c37b3706f2bae87fce9902d3d8dc22a88745e520fd769294f3e4b8e79`.
-Its schema, campaign map and per-file manifest preserve extended all-binary,
-width-sweep, initial hybrid, hybrid confirmation and ordinary confirmation
-phases separately. Result JSON, identities, source patches, consumer snapshots,
-exact commands, runners, ordinary adapters, topology and host monitors retain
-exact text or JSON content and SHA-256 identities. Correctness smokes and all
-Cargo `compiler-artifact` rows preserve the actual dependency feature closure,
-with original build-stream hashes. The Term artifact's empty feature list
-alone does not establish that closure. Confirmation inherits the identified
-hybrid frozen products and build closure through explicit symlink records.
-Frozen ELFs, verbose compiler messages, build logs and scratch are omitted.
-The assembler and uncertainty scripts are ephemeral evidence sources retained
-in the packet, not a new repository framework.
-
-The exact reversible reconstruction `source.patch` records the frozen
-candidate base, direction, result identity and hash. Its preimage blob IDs
-also identify the selected files in production history after rebasing. Apply
-it to those matching files to recover the two linear-control functions; the
-recorded source identities describe the original timed trees. The consumer
-and surrounding code are identical between the timed peers. No retained
-counterfactual branch is required.
+## Decision
 
 The unconditional binary-search precursor remains rejected. The selected
-hybrid accepts the reported small-input costs for measured large-vector gains.
-This qualifies the measured owning Term consumers, not original application
+hybrid accepts the reported small-input costs for measured large-vector gains. This qualifies the measured owning Term consumers, not original application
 rows, whole-runtime recovery, heap density or general interop performance.

@@ -3,8 +3,7 @@
 Release build (`cargo build --release -p dreamvm-cli`, default features, so the
 bounded native-code candidate is active). Counts are `instructions:u` per loop
 iteration from `scripts/perf-rigs/op-cost-instructions.py`, which takes the
-difference between N=1000 and a large N, so they do not depend on host load.
-Three binaries built from one worktree:
+difference between N=1000 and a large N, so they do not depend on host load. Three binaries built from one worktree:
 
 | label | commit | content |
 | --- | --- | --- |

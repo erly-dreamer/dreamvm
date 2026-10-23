@@ -4,16 +4,14 @@ Reject invocation-local generic grouping indexes. Large independent-backing
 and distinct-literal-root batches improve, but confirmed shared, mixed and
 small controls cost more CPU. The gains do not pay for common-path penalties,
 additional scratch and index complexity. Retain the existing linear grouping;
-no producer split, new threshold or further kernel revision is selected.
-These are complete Term component consumers, not whole-runtime recovery or
+no producer split, new threshold or further kernel revision is selected. These are complete Term component consumers, not whole-runtime recovery or
 input-frequency evidence.
 
 ## Candidates and products
 
 The experiment compares identical source with the direct default-off
 `owned-input-grouping` feature disabled or enabled. First-seen source and root
-ordinals remain in the original vectors. Index capacity reserves are fallible;
-keys retain exact backing/persistent-purpose or activation identity. Literal
+ordinals remain in the original vectors. Literal
 root aliases retain their original lineage checks. No second runtime owner is
 introduced. The three campaigns are separate frozen comparisons:
 
@@ -27,15 +25,7 @@ Each initial row runs seven A/A and seven interleaved A/B pairs. Extended
 controls run twenty-one further pairs of each phase. The final initial commands
 multiply each original repetition count to target at least 150 ms of baseline
 child CPU using the earlier baseline measurement; extended commands target
-300 ms. There is no separate timed calibration. Final `commands.json` retains
-inherited `calibration_*` fields from the initial campaign and an inherited
-`repetitions` field; those describe earlier preparation, not final calibration
-or the final repetition operand. The final operand is in `comparison_command`:
-the original fixed count is multiplied by the ceiling of the target milliseconds
-divided by that row's miss-only baseline A/B median child CPU. Packet metadata
-annotates these inherited fields without rewriting the original raw records.
-Earlier short campaigns retain
-their own repetition counts and cannot substitute for the final confirmation.
+300 ms. There is no separate timed calibration.
 
 Ordinary release products use Rust 1.95.0, opt-level 3, no debug assertions or
 overflow checks, and library `test=false`. The normal provider is observed
@@ -52,22 +42,18 @@ inputs at 1, 3, 32 and 1,024 roles, independent backings, shared roots, distinct
 roots, inline controls and the additional owned mixed family. All six products
 agree on work digests at the same repetition count, within and across allocator
 compositions. Formatting, the focused 18-test nextest filter, strict feature-on
-Term all-targets Clippy and diagnostic compilation pass at the final source.
-This focused qualification is not workspace preflight acceptance.
+Term all-targets Clippy and diagnostic compilation pass at the final source. This focused qualification is not workspace preflight acceptance.
 
 ## Final measured cost
 
 Timing pins CPU 8 on the AMD RYZEN AI MAX+ 395, with sibling 24 monitored and
 the powersave governor. Builds, tests and fixture compilation stop during the
-quiet windows. Per-sample CPU snapshots and one-second host monitoring remain
-in the raw packet. The comparison records user-mode instructions and cycles,
+quiet windows. The comparison records user-mode instructions and cycles,
 wait4 child user plus system CPU, peak RSS and completed-work digests. Child CPU
 includes complete fixture setup, preparation, validation and retirement plus
 startup and teardown. The selected `task-clock` field is wait4 ELF-child CPU;
-`perf-task-clock` is retained separately and includes wrapper context time.
-Hardware counts include the Python wait4 wrapper and its inherited child, not
-only the ELF or grouping kernel.
-Do not subtract A/A variation from A/B or infer CPU improvement from instruction
+`perf-task-clock` is retained separately and includes wrapper context time. Hardware counts include the Python wait4 wrapper and its inherited child, not
+only the ELF or grouping kernel. Do not subtract A/A variation from A/B or infer CPU improvement from instruction
 counts alone.
 
 The large-command improvements are real, but do not establish a representative
@@ -84,8 +70,7 @@ application mix. These initial final-geometry rows retain seven pairs per phase:
 
 The extended adverse controls confirm the decision. CPU and A/A columns below
 are ratios of medians. The paired interval is a bootstrap interval for the
-median of per-pair CPU percentage changes, not an interval for that ratio.
-It uses 5,000 resamples, seed 20261021, and sorted order statistics 125 and
+median of per-pair CPU percentage changes, not an interval for that ratio. It uses 5,000 resamples, seed 20261021, and sorted order statistics 125 and
 4874 (zero based). Every interval excludes zero. All controls have 21 positive
 pairs except System owned inline/1, which has 20.
 
@@ -140,14 +125,6 @@ allocation scope. Ordinary peak RSS is whole-command evidence, not isolated
 index scratch.
 
 ## Retained evidence and reopening
-
-The [raw packet](owned-input-grouping-2026-10-21.json.zst) retains all three
-campaigns, commands, individual samples, environment and host series, provider
-and source manifests, actual Cargo JSON, executable hashes, correctness output,
-resource observations and qualification logs. It also retains complete changed
-base and candidate file contents and binary-safe source patches for every
-candidate, so deleting experiment branches does not destroy the rejected code.
-Final product identities are:
 
 | Provider | Baseline SHA-256 | Candidate SHA-256 |
 | --- | --- | --- |

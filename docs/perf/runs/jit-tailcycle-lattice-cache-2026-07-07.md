@@ -28,8 +28,7 @@ old behavior.
 - Burst sweep: the default `DREAM_JIT_RECURSION_BURST=4096` was already the
   best point within noise on `jit_tailchain:run/1 100000000`.
 - Broad guarded-X caching for all recursion segments improved tailchain, but
-  regressed `fib:fib/1 37` by roughly 8 to 9 percent on the first large A/B.
-  The final change gates the cache to multi-function tail cycles only.
+  regressed `fib:fib/1 37` by roughly 8 to 9 percent on the first large A/B. The final change gates the cache to multi-function tail cycles only.
 
 Burst sweep:
 

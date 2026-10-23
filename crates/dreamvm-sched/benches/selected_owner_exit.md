@@ -15,7 +15,7 @@ artifacts. Production owner-exit preparation reserves only the roots it will
 publish, and inbound registered-name cleanup uses exact target buckets while
 retaining the original peer/reference keys.
 
-The fixed 18 rows are in `selected_owner_exit_inputs.json`. Each full row has
+Each full row has
 1024 aggregate natural exits, divided exactly across one or four homes. Reduced
 semantic runs have four exits and retain the complete declared populations.
 Input environment is `DREAM_NAME_EXIT_WORK` (`exit`, `demonitor`, `peer`),

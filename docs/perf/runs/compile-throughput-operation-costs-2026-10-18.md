@@ -14,8 +14,7 @@ no wall-clock number here is evidence.
 
 - Executable: the `dreamvm` produced by `cargo nextest run -p dreamvm-cli`, that
   is cargo's `test` profile (optimized, with debug information). Default
-  `dreamvm-cli` features: embedded OTP, Elixir and source archives, jemalloc.
-  `unsafe-jit` and `test-observability` were off. No release-profile executable
+  `dreamvm-cli` features: embedded OTP, Elixir and source archives, jemalloc. `unsafe-jit` and `test-observability` were off. No release-profile executable
   was measured; absolute counts may differ there.
 - Each probe runs at `N = 1000` as a startup control and at a larger `N` chosen
   so the difference is at least 1.5G user instructions. Startup varies by about
@@ -24,8 +23,7 @@ no wall-clock number here is evidence.
   `scripts/perf-rigs/op-cost-instructions.py`. The compile workload was
   `compile:file("m.erl", [to_kernel, binary])` on a generated 400-line module.
 - The Erlang-level distribution came from a sampler process polling
-  `process_info(Pid, current_stacktrace)` of the compiler process every 20 ms.
-  Sampling perturbs the run, so treat the shares as ordering, not magnitude.
+  `process_info(Pid, current_stacktrace)` of the compiler process every 20 ms. Sampling perturbs the run, so treat the shares as ordering, not magnitude.
 
 ## Results
 
@@ -56,8 +54,7 @@ no wall-clock number here is evidence.
 | spawn, monitor and exit | 2,162,899 |
 
 OTP's JIT takes roughly 6 to 25 ns for the same operations. The register and
-arithmetic path is competitive; the cost sits in operations that leave it.
-`setelement/3` cost does not depend on live heap size: 5.8k instructions with 0
+arithmetic path is competitive; the cost sits in operations that leave it. `setelement/3` cost does not depend on live heap size: 5.8k instructions with 0
 to 100,000 live words, whether the live data is a list, map, binary or float
 sequence.
 

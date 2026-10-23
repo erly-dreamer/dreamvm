@@ -14,8 +14,7 @@ regressions. The process-row boxed-churn win is modest (2-4%), but the swap ALSO
 lands a large, unexpected win on GC-region-churn workloads that the slab pool
 would never touch: `sieve` -32% instructions / -23% wall / -34% peak RSS, and
 `mix compile` (the heaviest real-world term-churn row) -7% instructions /
--9% wall. mimalloc edges jemalloc on speed; jemalloc has the leaner RSS profile.
-Verdict: **adopt-candidate behind the feature flag already wired; the swap
+-9% wall. mimalloc edges jemalloc on speed; jemalloc has the leaner RSS profile. Verdict: **adopt-candidate behind the feature flag already wired; the swap
 captures most of the slab pool's targeted win PLUS a much bigger bonus, so
 lane #28 (multi-day, arc-A knife-edge) is not worth the risk.**
 
@@ -150,8 +149,7 @@ fixed blocks.
   (mimalloc) / +4.5% (jemalloc).
 - **binary_parse: modest win.** -2.1% ins / -3.4% cyc. The 24% boxed match-
   context churn is real, but per-op it is small FIXED blocks where glibc's tcache
-  is already decent, so the pooling gain is a couple percent, not a landslide.
-  The real binary_parse lever stays the unboxed match-context walk (#34/#38).
+  is already decent, so the pooling gain is a couple percent, not a landslide. The real binary_parse lever stays the unboxed match-context walk (#34/#38).
 - **ring: instruction-only, cyc/wall flat.** -3.4% ins is mostly boot floor +
   a little message churn; the process-row copy is nearly free under arc-A, so
   there is no cycle/wall win to capture here. Consistent with lane M.
@@ -240,8 +238,7 @@ fixture-provenance / trace-oracle) is green on the default config; `cargo clippy
 
 ## Leads
 
-1. **mimalloc secure/eager-commit knobs, not tested.** Default mimalloc was used.
-   `MIMALLOC_PAGE_RESET` / purge-decay tuning could trade back some of the +12%
+1. **mimalloc secure/eager-commit knobs, not tested.** Default mimalloc was used. `MIMALLOC_PAGE_RESET` / purge-decay tuning could trade back some of the +12%
    gen_server RSS for the same speed; a knob sweep is a cheap follow-up IF the
    default flip lands on mimalloc and the RSS cost matters.
 2. **Re-baseline sieve after any GC-region-sizing change.** The sieve win is a

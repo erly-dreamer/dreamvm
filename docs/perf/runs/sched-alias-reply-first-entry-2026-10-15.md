@@ -3,26 +3,24 @@
 The revision preserves the first iterator entry, stops singleton misses, and
 uses the existing VM-qualified key for the remaining search. Empty and singleton
 negative cases improve; populated misses/non-replies and later hits improve
-substantially. The source adds no persistent state or local allocation path.
-Selection remains subject to ordinary production correctness qualification.
+substantially. The source adds no persistent state or local allocation path. Selection remains subject to ordinary production correctness qualification.
 
 Both normal release peers use the same revised committed source and 36 workload
 shapes. Seven pinned A/A pairs precede seven interleaved A/B pairs per row,
-with two retained warm samples. CPU is wait4 child user+system time; userspace
+with two warm observations. CPU is wait4 child user+system time; userspace
 counters include the common launcher. Each worker constructs, claims and
 destroys an independent kernel on CPU2 or CPUs2–5. Whole-command setup,
 assertions and teardown are included. Constructed local registries exercise
 the actual preparation consumer, not full alias publication, monitor lifecycle,
 shared-VM throughput or application speed. All smoke digests agree; 522 selected
 scheduler semantic tests and the process entry guard pass. Source/input fresh
-eyes found no ownership or semantic blocker. Logs are embedded in the raw packet.
+eyes found no ownership or semantic blocker.
 
 First-entry CPU changes range from -0.10% to +1.12%. Sparse first-entry one-owner
 CPU is +1.117%, cycles +0.597%, with overlapping CPU ranges 391.915–410.381ms
 baseline and 394.066–409.201ms candidate. Four-owner CPU is +0.302%. Sparse
 iteration starts vary with randomized placement: even baseline A/A instructions
-in the one-owner row differ -1.918%. Query IDs and all ranges are retained.
-Disassembly confirms the matched first-entry path reaches the original paired
+in the one-owner row differ -1.918%. Query IDs and all ranges are retained. Disassembly confirms the matched first-entry path reaches the original paired
 monitor lookup directly without calling the new key accessor; its empty bucket
 group walk remains. This does not establish a sub-percent first-entry gain or
 prove all small costs equal; the former 16–18% penalty is absent. The residual
@@ -32,12 +30,8 @@ not omitted from the selection decision.
 No builds or active child-agent work ran during timing. Prechecks captured
 intermittent background activity; all selected cores were below 5% over five
 seconds before starting. A/A CPU differences reach 3.375% on dense64 miss and
--2.610% on dense64 middle; large gains exceed that observed noise. Raw samples
-retain per-CPU/host snapshots. No perfectly idle-host claim is made.
+-2.610% on dense64 middle; large gains exceed that observed noise. No perfectly idle-host claim is made.
 
-The [index](sched-alias-reply-first-entry-2026-10-15.json) and
-[raw packet](sched-alias-reply-first-entry-2026-10-15.json.zst) retain commands,
-inputs, source/build/binary bindings, controllers, assembly and all measurements.
 Both layouts are unchanged; stack key construction introduces no local heap
 allocation, and returned reference/PID owner retirement is unchanged. Peak RSS
 samples do not establish a memory saving. Positive percentages mean more work/time.

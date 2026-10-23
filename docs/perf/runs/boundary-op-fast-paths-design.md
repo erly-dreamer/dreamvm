@@ -1,8 +1,7 @@
 # Boundary-operation fast paths: compound map queries and remote calls
 
 Design for leads 1 and 3 of the
-[compile throughput record](compile-throughput-operation-costs-2026-10-18.md).
-Lead 2 (allocation) is out of scope. This is a design record, not a
+[compile throughput record](compile-throughput-operation-costs-2026-10-18.md). Lead 2 (allocation) is out of scope. This is a design record, not a
 measurement record; the new numbers below are spot measurements taken to
 check the leads' premises before designing against them.
 
@@ -69,8 +68,7 @@ is outside the loop.
 
 So a local non-tail call costs about 5.8k, and a remote call about 1.84k more
 than that. From a native-candidate integer loop (`rm(N-1, ?MODULE:id(N))`) a
-remote call costs 42,961 against 10,244 for the same loop with a local call.
-That 33k difference is the native-to-interpreter external call boundary, not
+remote call costs 42,961 against 10,244 for the same loop with a local call. That 33k difference is the native-to-interpreter external call boundary, not
 export resolution (see 3c).
 
 ## Common root cause: leaving the slot
@@ -106,8 +104,7 @@ and ordinary yields.
    `maps:get/2`, `erlang:map_get/2` and `maps:get/3`, only for an immediate key,
    only on a Flat map in canonical build order, and only when the key is found
    (`:302-346`, through `RegionSetTermRef::project_immediate_flat_map_field_into`,
-   `crates/dreamvm-term/src/execution_word/region_set/storage/term_ref.rs:1132`).
-   `maps:is_key/2` and `erlang:is_map_key/2` never take it. The
+   `crates/dreamvm-term/src/execution_word/region_set/storage/term_ref.rs:1132`). `maps:is_key/2` and `erlang:is_map_key/2` never take it. The
    `get_map_elements` opcode has the same found-only immediate block
    (`dispatch/maps.rs:740-760`). `sets:is_element/2` in OTP 29 compiles to
    `{bif,is_map_key,{f,0},...}`, so the compiler's hottest query has no inline
@@ -180,16 +177,14 @@ operations on `RegionSetTermRef`, each taking the other operand as either a
 resident `RegionSetTermRef` or an `ActivatedModuleLiteralTermRef`, and a
 `&mut InlineWork` counter:
 
-- `exact_equal_bounded(...) -> Result<Option<bool>, RegionSetTermProjectionRejection>`.
-  `None` means undecided. It generalizes the existing `borrowed_word_equal`
+- `exact_equal_bounded(...) -> Result<Option<bool>, RegionSetTermProjectionRejection>`. `None` means undecided. It generalizes the existing `borrowed_word_equal`
   (`term_ref.rs:3535`), with three changes: a fixed-capacity task stack
   instead of `Vec` plus `HashMap` (no allocation; overflow is undecided); the
   `is_same` shortcut on identical words (OTP `utils.c:1133`); and coverage of
   every representation the non-yielding `semantic_equal_with_limit`
   comparator already reads (Direct, External descriptors, Fragment and Store
   sources through `LiveRegionSemanticSource`). Scalars go through the one
-  existing comparator, `persistent_map_store::scalar_equal_with(.., Exact)`.
-  Cycle detection is dropped: valid terms are acyclic, and a malformed cyclic
+  existing comparator, `persistent_map_store::scalar_equal_with(.., Exact)`. Cycle detection is dropped: valid terms are acyclic, and a malformed cyclic
   graph exhausts the bound and reaches the engine, which still reports it.
 - `exact_map_query_bounded(...) -> Result<InlineMapQuery, ...>` with
   `InlineMapQuery::{Present(Option<ExecutionWord>), Absent, Undecided}`.
@@ -207,16 +202,14 @@ resident `RegionSetTermRef` or an `ActivatedModuleLiteralTermRef`, and a
     `exact_equal_bounded`.
   - `Present(Some(word))` only when the stored value is already an
     owner-qualified resident word, checked with
-    `validate_decoded_owner_term_in_source` as the current fast path does.
-    A Store-base value that would need importing is `Present(None)`.
+    `validate_decoded_owner_term_in_source` as the current fast path does. A Store-base value that would need importing is `Present(None)`.
 
 **Interpreter (`dreamvm-interp`).** One helper, called before any holder,
 barrier or debit exists:
 
 - `maps:is_key/2`, `erlang:is_map_key/2`, and the `has_map_fields` opcode:
   `Present(_)` and `Absent` both settle inline with the `true`/`false` atom.
-- `maps:get/2`, `erlang:map_get/2`: `Present(Some(word))` settles inline.
-  `Absent` (a `{badkey, K}` exception) and `Present(None)` fall back.
+- `maps:get/2`, `erlang:map_get/2`: `Present(Some(word))` settles inline. `Absent` (a `{badkey, K}` exception) and `Present(None)` fall back.
 - `maps:get/3`: as above; `Absent` settles inline when the default operand is
   an immediate or resident word.
 - `get_map_elements`: all keys are decided before any destination is
@@ -241,8 +234,7 @@ and goes to the continuation plan rather than a tournament. Compiler keys are
 records of a few words, far below it.
 
 **Reductions.** The inline path charges nothing beyond the instruction's
-ordinary cost, which matches OTP. The fallback keeps its current work debits.
-Those debits are an existing reduction divergence (14 to 35 reductions
+ordinary cost, which matches OTP. The fallback keeps its current work debits. Those debits are an existing reduction divergence (14 to 35 reductions
 against OTP's 0 on these probes), and `docs/stewardship/performance.md` counts
 reduction behaviour as observable. This lane fixes the inline cases. The
 fallback divergence goes on the upstream-footgun/backlog list as its own item.
@@ -256,8 +248,7 @@ fallback divergence goes on the upstream-footgun/backlog list as its own item.
   by the signatures: both term operations take `&self` on an immutable view
   and return values.
 - **I2, an undecided attempt is pure.** It creates no holder, barrier, root,
-  or debit, so the fallback starts from exactly the pre-instruction state.
-  Enforced by calling the helper before `prepare_selected_map_query_bif`, and
+  or debit, so the fallback starts from exactly the pre-instruction state. Enforced by calling the helper before `prepare_selected_map_query_bif`, and
   by a `debug_assert` that the holder, the lexical workspace and `fcalls` are
   unchanged on `Undecided`.
 - **I3, one exactness law.** Scalar comparison goes only through
@@ -306,8 +297,7 @@ already matches OTP byte for byte on the current binary):
    heap and refc binaries, sub-binaries and bitstrings (`<<1:3>>`), strings,
    improper lists, nested tuples mixing integers and floats, maps as keys
    (Flat and HAMT, with `1` versus `1.0` values), pids, refs, local and
-   export funs, ports, an external pid from `binary_to_term`, `[]`, `{}`.
-   Queried against maps built by `from_list`, by successive puts, by
+   export funs, ports, an external pid from `binary_to_term`, `[]`, `{}`. Queried against maps built by `from_list`, by successive puts, by
    `M#{K := V}` updates, by `maps:remove`, as module literals, received in a
    message, read from ETS, and from `persistent_term`. Sizes 0, 1, 32, 33, 64,
    1000. Keys both resident and literal. Every query kind listed in the
@@ -400,15 +390,12 @@ lookups. None dominates.
 ### What OTP does
 
 The loader resolves each import to an `Export*` once
-(`erts_export_get_or_make_stub`, `erts/emulator/beam/export.c:228`).
-`call_ext` is `DISPATCH_EXPORT`, which jumps to
+(`erts_export_get_or_make_stub`, `erts/emulator/beam/export.c:228`). `call_ext` is `DISPATCH_EXPORT`, which jumps to
 `ep->dispatch.addresses[erts_active_code_ix()]`
-(`erts/emulator/beam/emu/macros.tab:175-183`), with no lookup and no lock.
-Loading writes the staging index and `erts_commit_staging_code_ix`
+(`erts/emulator/beam/emu/macros.tab:175-183`), with no lookup and no lock. Loading writes the staging index and `erts_commit_staging_code_ix`
 (`erts/emulator/beam/code_ix.c:124`) flips the active index. Undefined
 functions, `on_load` deferral and global call tracing are export
-*trampolines* (`export.h`, `trampoline.not_loaded` and `.breakpoint`).
-`delete_code` points a deleted module's exports at `op_call_error_handler`
+*trampolines* (`export.h`, `trampoline.not_loaded` and `.breakpoint`). `delete_code` points a deleted module's exports at `op_call_error_handler`
 (`erts/emulator/beam/beam_bif_load.c:2410-2441`). Local call tracing is a
 breakpoint in the callee's code info, independent of the export.
 
@@ -426,8 +413,7 @@ breakpoint in the callee's code info, independent of the export.
   generation commit. Making the field private to `entry.rs` turns a missed
   bump into a compile error rather than a stale cache.
 - `dreamvm-interp` keeps one slot per call-site instruction in each
-  activated module: an `ArcSwapOption` of `{epoch, observer, entry_ip}`.
-  `observer` is the existing weak `CallableGenerationObserver`
+  activated module: an `ArcSwapOption` of `{epoch, observer, entry_ip}`. `observer` is the existing weak `CallableGenerationObserver`
   (`registry/callable.rs:89`). The slots live in the interpreter, not in
   `dreamvm-ir`, because the observer is a code-server type and `ir` sits
   below it.
@@ -453,8 +439,7 @@ checks (`saved_call_refresh_pending`, `save_calls_depth`,
 `any_breakpoint_active`, and the named trace and ETS-fold replay preflight)
 stay per call because they are flags. The lane must first prove that both BIF
 tables are immutable for the VM's lifetime. If one can grow (NIF or runtime
-BIF registration), the classification also keys on that table's generation.
-Also move the idle-trace gate before `function_at_ip` in
+BIF registration), the classification also keys on that table's generation. Also move the idle-trace gate before `function_at_ip` in
 `selected_call_trace_preflight_surface`, keeping a `debug_assert` for the
 label-validity check that the move skips.
 
@@ -482,8 +467,7 @@ lead, sized next.
   generation, which OTP also allows. Local calls keep running the old
   generation; nothing changes for them.
 - **Purge.** The slot holds only a weak observer, so it never pins old code,
-  and `check_process_code` and soft purge see exactly what they see today.
-  Purging an old generation does not change the current one. Deleting the
+  and `check_process_code` and soft purge see exactly what they see today. Purging an old generation does not change the current one. Deleting the
   current one bumps the epoch.
 - **`on_load`.** A pending candidate is not callable (`pending_module` is
   separate from `admit_current_module`), so nothing is cached for it. Commit
@@ -498,8 +482,7 @@ lead, sized next.
 - **Fun calls.** Local funs dispatch through their own callable generation,
   which this cache does not touch. Export funs and `apply/2,3` keep
   `resolve_dynamic_mfa_target`, still under the mutex. Moving them to an
-  OTP-shaped VM export table is the follow-on that removes the lock entirely.
-  It is noted here and not designed, because it reshapes code-server
+  OTP-shaped VM export table is the follow-on that removes the lock entirely. It is noted here and not designed, because it reshapes code-server
   publication alongside the C1 callable-generation work.
 
 ### Test plan
@@ -521,8 +504,7 @@ Differential against OTP, green before and after, as real fixtures:
 4. `on_load`: a second process calls into the module while `on_load` runs,
    then after it succeeds and after it fails.
 5. `erlang:trace_pattern` with `[global]` and `[local]`, and `call_count`,
-   switched on and off mid-loop at a call site that is already cached.
-   Expect the identical trace message sequence and counts.
+   switched on and off mid-loop at a call site that is already cached. Expect the identical trace message sequence and counts.
 6. Export funs and `apply/3` across a reload.
 
 Performance:
@@ -538,8 +520,7 @@ Performance:
    (tests 2 to 6).
 2. `refactor(dreamvm-code-server): route callable writes through one epoch-bumping setter`
    (test 1; scope doc).
-3. `perf(dreamvm-interp): resolve remote calls through a callsite target cache`.
-   Delete `resolve_export_call_cached` and the `dreamvm-ir` slots.
+3. `perf(dreamvm-interp): resolve remote calls through a callsite target cache`. Delete `resolve_export_call_cached` and the `dreamvm-ir` slots.
 4. `perf(dreamvm-interp): skip the static intercept chain at plain user call sites`,
    with the trace-gate reorder.
 5. `docs(perf): record the remote call run` (tests 7 and 8).
@@ -564,15 +545,13 @@ The release self-profile of the local non-tail call loop puts libc `memmove`
 first (about 23% of the run). This binary predates `c9e626c2a`, which removed
 the largest per-instruction copy, so re-measure on the tip first. Next is the
 native-entry probe that runs on every call (`should_nominate`,
-`selected_native_local_call_entry` and `probe_integer_entry`, about 4%).
-`function_at_ip` and `function_instruction_range` follow. List
+`selected_native_local_call_entry` and `probe_integer_entry`, about 4%). `function_at_ip` and `function_instruction_range` follow. List
 deconstruction costs 3.6k per element on its own. None of these are leads 1
 or 3. They are recorded so the next measurement starts from them.
 
 ## Conflicts and coordination
 
-- **ADR 0048.** Neither change adds a selector, shadow or second authority.
-  The inline map and equality path is a pure, bounded pre-decision in front
+- **ADR 0048.** Neither change adds a selector, shadow or second authority. The inline map and equality path is a pure, bounded pre-decision in front
   of the unchanged engine, which remains the only resumable authority. The
   call cache replaces the registry-free cache instead of adding one beside
   it. Neither ships behind a feature flag.
@@ -587,8 +566,7 @@ or 3. They are recorded so the next measurement starts from them.
   literal and lexical dispatch files the selected C1 arm reworks (per-word
   validation, Err-unwind per BIF and literal, and the compound BIF argument
   copy at `interp/lib.rs:15724` on that branch). Sequence the lanes or fix a
-  file boundary before both start. Lead 3 touches callable-generation leases.
-  The cache deliberately holds only the weak observer, so it cannot change
+  file boundary before both start. Lead 3 touches callable-generation leases. The cache deliberately holds only the weak observer, so it cannot change
   the lease lifetime the C1 work depends on.
 - **Compat flags raised by this research.** (1) Engine-path map queries and
   compound `=:=` overcharge reductions against OTP (above). (2)
@@ -596,6 +574,5 @@ or 3. They are recorded so the next measurement starts from them.
   every engine service exit counts as a slot (`orddict` compile: 321,843
   against 1,636). Lead 1 shrinks both. Neither disappears while the fallback
   exists.
-- **Measurement method.** Future perf records should name the build profile.
-  The `test` profile is `opt-level = 1` with debug assertions, and it
+- **Measurement method.** Future perf records should name the build profile. The `test` profile is `opt-level = 1` with debug assertions, and it
   produced both disproved premises above.

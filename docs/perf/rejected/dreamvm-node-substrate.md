@@ -20,7 +20,7 @@ Whole-command CPU is child user+system time from wait4; PMU scope includes the f
 
 ### Full comparison
 
-A/B values are seven-run medians; deltas are relative to baseline. I/C are user instructions/cycles in millions, CPU is child user+system milliseconds and RSS is KiB. A/A deltas below are I/C/CPU against the same baseline binary. All raw warm observations, A/A and A/B ranges and paired signs remain in the external packet.
+A/B values are seven-run medians; deltas are relative to baseline. I/C are user instructions/cycles in millions, CPU is child user+system milliseconds and RSS is KiB. A/A deltas below are I/C/CPU against the same baseline binary.
 
 | Work | Instructions M A→B (%) | Cycles M A→B (%) | CPU ms A→B (%) | A/A I/C/CPU % | RSS KiB A→B |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -66,7 +66,7 @@ Four-producer release median maximum delay rises 47.615→896.103 µs; gate-only
 
 ### Allocation diagnostics
 
-Six separate heaptrack profiles use the exact frozen normal binaries, same input/environment bindings and original semantic receipts: fast blocking one producer, capacity release one producer, and capacity release four producers, each baseline/candidate. They do not supply timing or RSS comparison evidence. Raw allocation counts independently recompute and match heaptrack_print. All stacks, unresolved sites, source hashes and traces remain external; normal debug-0 inlining limits symbol attribution.
+Six separate heaptrack profiles use the exact frozen normal binaries, same input/environment bindings and original semantic receipts: fast blocking one producer, capacity release one producer, and capacity release four producers, each baseline/candidate. They do not supply timing or RSS comparison evidence. Raw allocation counts independently recompute and match heaptrack_print. Normal debug-0 inlining limits symbol attribution.
 
 | Profile | Allocation calls A→B | Requested bytes A→B | Peak live requested bytes A→B |
 | --- | ---: | ---: | ---: |
@@ -95,5 +95,3 @@ on Full:
 The original operation stays outside the future and every refusal returns that exact owner. The unpark token covers wake-before-park; retaining the reservation preserves Tokio FIFO position across spurious wakes. Physical close, gate-only close, capacity/close races, poison recovery, cancellation/drop and original source conservation passed nine deterministic candidate laws, alongside the original mechanism’s 92 default / 101 candidate owning tests, one doctest per configuration and seven SDK context guards. The private consumer separately passed normal library/executable Clippy in both configurations. Both frozen binaries passed all twelve full fixed-work controls (24 smokes). Correctness qualification does not negate the measured populated cost.
 
 - **Reopen when:** One fixed initial scheduling opportunity and one additional `try_reserve` before creating/polling the retained parking future avoids transient Full costs while preserving long-wait CPU savings, gate-close recovery, exact HostOp ownership and the final publication fence. Compare that one bounded alternative against the current baseline with the same steady/pressure rows; do not infer success from the previous saturation gains or tune thresholds against these samples.
-
-The immutable external run packet is `/home/dhedlund/dream-slot-1-disk/perf/node-substrate-blocking-ingress-2026-10-15-6642c1ea4/`; its qualification, tool/input/profile/dependency/quiet/source bindings and all 360 records are retained. The separate `node-substrate-blocking-ingress-alloc-2026-10-15-6642c1ea4/` sibling retains six heaptrack diagnostics. Executable bytes and complete source history remain outside this ledger; no source archive or duplicate raw archive is added here.

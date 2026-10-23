@@ -1,7 +1,6 @@
 # Ordinary scheduler finalizer guard qualification
 
-Select the existing pending-bit guard for empty slot-boundary finalizer drains.
-It removes two empty shared-queue mutex acquisitions while retaining positive
+Select the existing pending-bit guard for empty slot-boundary finalizer drains. It removes two empty shared-queue mutex acquisitions while retaining positive
 bounded drains, publication/wakes, callback ordering, stopping and last-detach
 authority. No queue layout, allocation path or retained owner is added. The
 experiment selector is deleted. The maintained workload remains private to the
@@ -12,8 +11,7 @@ The [initial comparison](sched-resource-finalizer-gate-2026-10-15.md) retains
 retain twelve representative shapes each. Both source boundaries were committed
 before measurement. Every row has seven pinned A/A pairs, seven interleaved A/B
 pairs and two warm samples. The baseline is the frozen original unconditional
-drain; both ordinary candidates have the same non-experimental feature set.
-All called libraries are release optimization 3, test=false, no optional observers,
+drain; both ordinary candidates have the same non-experimental feature set. All called libraries are release optimization 3, test=false, no optional observers,
 System allocator. The bench main's Cargo artifact is test=true; its library is
 not test-configured. CPU is wait 4 child user+system; userspace PMUs include the
 common launcher. All counters have 100% scheduling.
@@ -28,14 +26,13 @@ Running/Stopping, shared-domain DOWN, late enqueue during timer parking and
 other wakes. Formatting and all-target Clippy with required integration-test
 observers pass, as does ordinary library/bench Clippy. An initial observer-free
 all-target command could not compile existing observer-dependent integration
-helpers; its log is retained. The bench-entry items-after-test-module lint was
+helpers. The bench-entry items-after-test-module lint was
 fixed before these final builds. These are owning-crate checks, not a workspace
 suite or release acceptance.
 
 Empty helper CPU is -94.150%/-99.467% in the first ordinary replay and
 -94.133%/-99.477% in the final replay (one/four siblings). Complete idle-entry
-CPU is -2.113%/-2.174%, then -0.555%/-2.851%; instructions fall about 0.55%.
-This qualifies removing empty auxiliary work, not a corresponding application
+CPU is -2.113%/-2.174%, then -0.555%/-2.851%; instructions fall about 0.55%. This qualifies removing empty auxiliary work, not a corresponding application
 speedup. Populated results vary: four-sibling batch 64 complete-entry CPU is
 +3.122% then -2.934%, with initial experimental results +3.185%/-4.559% also
 retained. One-job complete entries improve -1.558% then -4.390%. Saturated helper
@@ -43,15 +40,13 @@ costs remain mixed, including possible small positive costs. Compute CPU stays
 near zero with both signs; no attributable compute gain or exact parity claim.
 
 **The measured component RSS cost is accepted explicitly.** Peak RSS increases
-19.833–32.315% in the first ordinary replay and 18.628–32.455% in the final one.
-Two paired compute smaps repetitions on the final source observe executable-file
+19.833–32.315% in the first ordinary replay and 18.628–32.455% in the final one. Two paired compute smaps repetitions on the final source observe executable-file
 RSS 20,256→29,172 KiB and 20,376→29,188 KiB, while anonymous memory differs by at most
 4 KiB. Both peers run exactly 4,199 compute slots and the same digest. The earlier
 pair reproduces the same file-page effect. This is actual observed component
 footprint, not noise or a memory saving. It does not establish application RSS
-cost, permanent algorithmic storage growth, or harmlessness under pressure.
-The linked section total is +4 bytes against the original binary; initial private
-experiment total +40 bytes. Exact size output is retained.
+cost, permanent algorithmic storage growth, or harmlessness under pressure. The linked section total is +4 bytes against the original binary; initial private
+experiment total +40 bytes.
 
 A benchmark source-placement hypothesis was tested by restoring the private
 module declaration after production inclusion while keeping its public entry
@@ -73,13 +68,10 @@ No builds or active child-agent work ran during timing. Successful five-second
 prechecks put selected cores below 3.9% activity, governors powersave held
 constant. A boundary precheck at 5.0% stopped before timing; its snapshot is
 retained. Contended A/A CPU variation reaches -13.567% on the first empty helper
-and +5.876% in the final replay. The raw host/per-CPU snapshots retain background
+and +5.876% in the final replay. Host/per-CPU observations showed background
 activity; perfect quietness or sub-percent conclusions are not claimed.
 
-The [index](sched-resource-finalizer-production-2026-10-15.json) and
-[raw packet](sched-resource-finalizer-production-2026-10-15.json.zst) bind source,
-input/fixture hashes, profiles, features, binaries, all samples, diagnostics,
-heap traces, controllers and validation logs. Positive percentages mean more
+ Positive percentages mean more
 work/time. These component ratios cannot be combined with earlier changes or
 substituted for full application recovery.
 

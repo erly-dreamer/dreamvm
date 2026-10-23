@@ -7,30 +7,22 @@ task-clock reduction is 2.48 percent. ETF changes little. Gen_server does not
 establish a gain or non-regression. This is local progress, not historical
 recovery or release acceptance.
 
-The [commands, identities, counters and profile](binary-operation-reuse-2026-10-15.json)
-retain the full comparison and hashes of the frozen executables and raw data.
-Control source is preserved on `experiment/binary-scanner-reuse-control-20261015`;
-the candidate is on `experiment/binary-scanner-reuse-candidate-20261015`.
-Both use Rust 1.95.0 and the same ordinary default CLI features and allocator.
-Scoped term-control execution remains disabled. Later Fiber generated imports,
+The historical comparison used separate control and candidate source variants. Both use Rust 1.95.0 and the same ordinary default CLI features and allocator. Scoped term-control execution remains disabled. Later Fiber generated imports,
 TLS qualification and service callback imports are absent from these images.
 
 ## Method and source limits
 
 The integrator receives CPU-hold acknowledgements from every worker, checks for
-remaining compiler, test and VM processes, and pins each command to CPU 2.
-Governors remain `powersave` before and after the campaign. Workers resume after
+remaining compiler, test and VM processes, and pins each command to CPU 2. Governors remain `powersave` before and after the campaign. Workers resume after
 the separate diagnostic capture; every measurement child has exited.
 
-Each original workload runs an A/A pair followed by A/B, B/A and A/B pairs.
-All eight legs per row return the exact answer previously confirmed against
+Each original workload runs an A/A pair followed by A/B, B/A and A/B pairs. All eight legs per row return the exact answer previously confirmed against
 pinned OTP, rather than merely agreeing with each other. Every requested
 user-mode instruction and cycle counter and `task-clock:u` event is fully
 scheduled. A 90-second command bound kills and reaps the process group on
 timeout; no command times out.
 
-Whole commands include startup, code admission, existing logging and shutdown.
-There is no boot subtraction or RSS measurement. The table reports the median
+Whole commands include startup, code admission, existing logging and shutdown. There is no boot subtraction or RSS measurement. The table reports the median
 of the three individual paired percentage changes, not a ratio of pooled
 medians. The initial A/A pair is a small noise control, not a confidence
 interval or a comprehensive noise distribution.
@@ -56,27 +48,23 @@ initial A/A controls. Negative changes favor the candidate.
 Parser paired task-clock reductions range from 1.89 to 3.47 percent, with
 instruction reductions from 5.59 to 5.62 percent. Initial A/A differences are
 0.14 percent task-clock and 0.0032 percent instructions. Parser ranges are
-disjoint in this campaign, supporting the complete operation's local reduction.
-The three source changes do not receive separate gain estimates.
+disjoint in this campaign, supporting the complete operation's local reduction. The three source changes do not receive separate gain estimates.
 
 ETF paired task-clock reductions range from 0.81 to 1.17 percent; its A/A
 difference is -0.33 percent. This small observed change does not close its
 historical gap or identify which codec phase changes. Gen_server paired
 task-clock changes range from +0.14 to +2.19 percent, with overlapping product
-ranges and one higher candidate run. Its A/A difference is +0.15 percent.
-Do not infer equivalence, non-regression or a general speedup from these samples.
+ranges and one higher candidate run. Its A/A difference is +0.15 percent. Do not infer equivalence, non-regression or a general speedup from these samples.
 
 Focused owning tests cover scanner progress and reduction charges, real raw and
 compiled-pattern behavior, pinned OTP output, lease relocation and faults,
 aligned and unaligned scalar fields, endian and signed fallbacks, short-source
-refusal and cursor conservation. The merged scanner controls also pass.
-Integrated gate and release qualification remain separate requirements.
+refusal and cursor conservation. The merged scanner controls also pass. Integrated gate and release qualification remain separate requirements.
 
 ## Separate ETF diagnostic
 
 The unchanged 500-iteration command returns its exact tuple under a separate
-199 Hz user-cycle capture with 16 KiB DWARF stacks: 2,604 samples, none lost.
-This capture supplies no timing value in the table.
+199 Hz user-cycle capture with 16 KiB DWARF stacks: 2,604 samples, none lost. This capture supplies no timing value in the table.
 
 Leading self symbols include an unresolved libc location (5.57 percent), rooted
 pair-child preflight (5.04), the lexical semantic-source engine (4.83), SipHash

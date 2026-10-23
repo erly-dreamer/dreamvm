@@ -6,8 +6,7 @@ Can the scheduler derive the running process's packed local key once and reuse
 it for its own slot-boundary work, instead of repeatedly resolving the same
 full pid before and after dispatch?
 
-The process-row design permits retaining identity but not a `Process` borrow.
-The acceptance bar was neutral `fib`, better message rows, and no change to
+The process-row design permits retaining identity but not a `Process` borrow. The acceptance bar was neutral `fib`, better message rows, and no change to
 process ownership or mailbox behavior.
 
 ## Profile
@@ -63,8 +62,7 @@ Expected results matched: `24157817`, `750`, and `300000`, respectively.
 
 The scheduler suite covers slot entry and exit states, reduction yields,
 receive parking and timed waits, migration handoff, mailbox ordering,
-`AwaitMailbox`, alias-channel replies, process exit, and multi-VM isolation.
-The repository gate covers formatting, clippy, rustdoc, layer rules, SDK
+`AwaitMailbox`, alias-channel replies, process exit, and multi-VM isolation. The repository gate covers formatting, clippy, rustdoc, layer rules, SDK
 consumers, examples, and the Rust-surface lint.
 
 ## Verdict

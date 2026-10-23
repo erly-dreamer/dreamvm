@@ -1,11 +1,9 @@
 # Slot-exit reduction: yielding slices, literal moves and re-seat
 
 Design record for the slot exits that remain after the inline map query and
-compound `=:=` work ([inline map query record](inline-map-query-2026-10-18.md)).
-The brief named three causes: (a) a runtime-built compound argument costing
+compound `=:=` work ([inline map query record](inline-map-query-2026-10-18.md)). The brief named three causes: (a) a runtime-built compound argument costing
 about 33 reductions per call, (b) a compound literal move costing about 24
-reductions, and (c) re-seat and pid-route validation on every slot re-entry.
-Measurement changes that picture. (a) does not exist; it is (b). Neither (a)
+reductions, and (c) re-seat and pid-route validation on every slot re-entry. Measurement changes that picture. (a) does not exist; it is (b). Neither (a)
 nor (b) is the main source of slot exits in the `orddict.erl` compile. 84% of
 those exits come from yielding BIF slices that surrender the slot while the
 reduction budget is unspent. That cause is designed here as fix A, ahead of
@@ -18,8 +16,7 @@ the three that were asked for.
   `9dfad5d24`. The branch has since moved on and `process_kernel.rs` has been
   split into `process_kernel/`. Code is cited by symbol, and file paths are
   given at the current tip.
-- Probe executable: the same tree in a scratch copy, plus a counting patch.
-  It tags `charge_reductions` with the settlement that is running, records the
+- Probe executable: the same tree in a scratch copy, plus a counting patch. It tags `charge_reductions` with the settlement that is running, records the
   site of every `InterpError::Yielded` the scheduler produces and every
   `finish_slot!`, and records the concrete type of each
   `YieldingBifContinuation` that returns `Yielded`. The counts are the
@@ -125,8 +122,7 @@ and a latency problem, not a throughput problem. The compile's instructions go
 to engine work: 224k map-update settlements, 46k `update_record`
 materializations (none of which charge reductions), and the yielding
 `maps:next/1` and `maps:from_list/1` slices themselves. `maps:from_list/1` on 3
-pairs costs 243k instructions and 1,008 reductions, against OTP's 1 reduction.
-Those costs belong to the allocation and engine leads, not to this record.
+pairs costs 243k instructions and 1,008 reductions, against OTP's 1 reduction. Those costs belong to the allocation and engine leads, not to this record.
 
 ## Per-operation rows for the differential
 
@@ -161,8 +157,7 @@ call. Maps hold `{{k, I}, I}` entries.
 `run_one_slot` (`crates/dreamvm-sched/src/run_loop/mod.rs`) resumes a
 resident yielding BIF at the top of its in-slot loop through
 `ActiveBeamKernelResidentScope::resume_running_yielding_bif`
-(`crates/dreamvm-sched/src/process_kernel/active_scope/resident_bif.rs`).
-A continuation returns `YieldingBifStep::Yielded { reductions }` whenever an
+(`crates/dreamvm-sched/src/process_kernel/active_scope/resident_bif.rs`). A continuation returns `YieldingBifStep::Yielded { reductions }` whenever an
 engine step reports `Pending`. Engine steps are bounded at 64 work units
 (`advance_semantic_pair(..., 64)`, `advance_map_snapshot`), so `Yielded` means
 one bounded slice is done, not that the budget is spent. The scheduler arm
@@ -174,8 +169,7 @@ compatibility. A 3-pair `maps:from_list/1` takes three slots.
 
 ### What OTP does
 
-A yielding BIF traps only when it runs out of reductions.
-`maps_from_list_1` (`erts/emulator/beam/erl_map.c:612`) runs through
+A yielding BIF traps only when it runs out of reductions. `maps_from_list_1` (`erts/emulator/beam/erl_map.c:612`) runs through
 `erts_ycf_trap_driver` with `iterations_per_red = 40` and yields when
 `ERTS_BIF_REDS_LEFT` is exhausted. A trap re-enters through the trap export as
 an ordinary call in the same slot. The process is scheduled out only when
@@ -192,8 +186,7 @@ yielding BIF still lets an exit signal in at the next real slot boundary.
   `has_resident_yielding_bif() && has_pending_signals()` check, which moves the
   process to `Waiting` and services signals. Continuing in the slot therefore
   keeps today's signal priority between slices. Nothing new is needed.
-- Progress: every in-slot continuation must charge at least one reduction.
-  `resume_running_yielding_bif` charges `max(reductions, 1)` for a `Yielded`
+- Progress: every in-slot continuation must charge at least one reduction. `resume_running_yielding_bif` charges `max(reductions, 1)` for a `Yielded`
   step. Otherwise a continuation that yields with zero reductions and no
   progress would spin inside one slot. Today that would only waste slots; after
   the change it would be a livelock. This is a hard invariant, so it is
@@ -257,16 +250,14 @@ above.
 
 1. `test(dreamvm-cli): pin yielding BIF slot openings against OTP`. Tests 1
    and 3, plus promotion of the slot and map probes into `scripts/perf-rigs/`.
-2. `fix(dreamvm-sched): continue yielding BIF slices inside the open slot`.
-   Test 2, the arm change, the floor and the comments.
+2. `fix(dreamvm-sched): continue yielding BIF slices inside the open slot`. Test 2, the arm change, the floor and the comments.
 3. `docs(perf): record the yielding slice run`.
 
 ### Expected gain and risk
 
 - orddict compile: 41.9k to about 10.9k slot openings (measured with the
   prototype), with an identical compile result. About 1% of instructions.
-- `A < B` row: 677k to 408k instructions per call (probe build, -40%).
-  `maps:from_list/1` on 3 pairs: -18%.
+- `A < B` row: 677k to 408k instructions per call (probe build, -40%). `maps:from_list/1` on 3 pairs: -18%.
 - After fix A, budget exhaustion becomes the main source of slot exits:
   24.5M reductions divided by 4,000 is about 6.1k. Fix B removes most of it.
 
@@ -285,10 +276,8 @@ Files: `crates/dreamvm-sched/src/run_loop/mod.rs` (the arm),
 
 Two separate overcharges.
 
-1. Yielding map BIFs charge engine work rather than OTP's per-BIF rate.
-   `maps:from_list/1` charges 1,008 reductions for 3 pairs, while OTP charges 1
-   per 40 iterations (`erl_map.c:612`, `iterations_per_red = 40`).
-   `maps:next/1`, `maps:keys/1`, `maps:to_list/1` and `maps:fold/3` charge
+1. Yielding map BIFs charge engine work rather than OTP's per-BIF rate. `maps:from_list/1` charges 1,008 reductions for 3 pairs, while OTP charges 1
+   per 40 iterations (`erl_map.c:612`, `iterations_per_red = 40`). `maps:next/1`, `maps:keys/1`, `maps:to_list/1` and `maps:fold/3` charge
    250 to 2,000 times OTP's cost (table above). The charge reaches the
    interpreter through `charge_resident_yielding_reductions`, unchanged from
    each continuation's `reductions` field, and most of that field is engine
@@ -298,8 +287,7 @@ Two separate overcharges.
    tests) is a yielding continuation (`ComparisonContinuation` in
    `crates/dreamvm-bif-erlang/src/cmp.rs`). OTP's `erts_cmp` never yields and
    charges nothing beyond the instruction (`A < B` on two 3-element lists:
-   0.01 reductions a call on OTP, 108 and 12 slot openings on DREAM).
-   `bounded_compound_exact_equality` in the same file already decides `=:=`
+   0.01 reductions a call on OTP, 108 and 12 slot openings on DREAM). `bounded_compound_exact_equality` in the same file already decides `=:=`
    inline. Ordering has no such path.
 
 ### Design
@@ -325,8 +313,7 @@ Two separate overcharges.
   with a bounded `term_order_bounded` that returns `Less`, `Equal`, `Greater`
   or `Undecided`, with the same pending stack and 4,096-unit budget. Call it
   from the `<`, `>`, `=<`, `>=`, `==` and `/=` BIF bodies and from the
-  `is_lt`, `is_ge`, `is_eq` and `is_ne` tests before any holder exists.
-  `Undecided` falls back to the unchanged `ComparisonContinuation`. Term order
+  `is_lt`, `is_ge`, `is_eq` and `is_ne` tests before any holder exists. `Undecided` falls back to the unchanged `ComparisonContinuation`. Term order
   follows OTP `erts_cmp_compound` (`erts/emulator/beam/utils.c:1658`): number-type ordering with
   integer and float equality for `==`, atom text order, tuple arity before
   elements, map size then keys in term order, and the existing semantics for
@@ -404,8 +391,7 @@ installs a `ResidentOperandCohort`, nils the destination and returns
 `run_slot`. The scheduler's `settle_running_non_send_materialization` calls
 `ActiveBeamKernelResidentScope::install_running_operand_materialization`
 (`crates/dreamvm-sched/src/process_kernel/active_scope/materialize.rs`), and
-re-enters the dispatcher, which replays the `move` against the ready holder.
-The same path serves `put_tuple2` elements, call arguments and every other
+re-enters the dispatcher, which replays the `move` against the ready holder. The same path serves `put_tuple2` elements, call arguments and every other
 operand that names an image literal.
 
 The install has three tiers. In the compile, 92% of the 22,715 requests hit
@@ -431,14 +417,12 @@ holder allocation and the replay.
 
 ### What OTP does
 
-`move(Src, Dst) { $Dst = $Src; }` (`erts/emulator/beam/emu/instrs.tab:606`).
-A literal is a tagged pointer into the module's literal area. It is never
+`move(Src, Dst) { $Dst = $Src; }` (`erts/emulator/beam/emu/instrs.tab:606`). A literal is a tagged pointer into the module's literal area. It is never
 copied for a register move and is not counted as heap. Copying happens only at
 purge (`erts_check_copy_literals_gc_need`,
 `erts/emulator/beam/beam_bif_load.c:1006-1085`) and when a message or ETS copy
 leaves a literal area that is being purged (`size_object_x` and
-`copy_struct_x` with `erts_literal_area_t`, `erts/emulator/beam/copy.c:88-133`).
-Zero reductions.
+`copy_struct_x` with `erts_literal_area_t`, `erts/emulator/beam/copy.c:88-133`). Zero reductions.
 
 ### Design
 
@@ -510,8 +494,7 @@ the continuation plan, not as a backlog item without one.
 
 Failing-first:
 
-1. Differential fixture: the literal-argument and literal-element rows above.
-   DREAM reductions per iteration equal OTP's (3.00 and 1.00), and slot
+1. Differential fixture: the literal-argument and literal-element rows above. DREAM reductions per iteration equal OTP's (3.00 and 1.00), and slot
    openings per 1,000 are at most 1. This is red today (43.04, 37.03, 10.8).
 2. `dreamvm-term` unit tests: `reused_module_literal_word` returns the same word
    as `try_reuse_activated_module_literals` for a hit, `None` for a miss and for
@@ -531,10 +514,8 @@ Green before and after:
 
 1. `test(dreamvm-cli): pin literal operand reductions against OTP`. Test 1 and
    the corpus rename and extra key from test 4.
-2. `refactor(dreamvm-term): expose literal-origin reuse as a read-loan query`.
-   Test 2. The existing reuse function routes through the new query.
-3. `perf(dreamvm-interp): publish reused module literals without leaving the instruction`.
-   Also `dreamvm-gc` and `dreamvm-process` forwarding.
+2. `refactor(dreamvm-term): expose literal-origin reuse as a read-loan query`. Test 2. The existing reuse function routes through the new query.
+3. `perf(dreamvm-interp): publish reused module literals without leaving the instruction`. Also `dreamvm-gc` and `dreamvm-process` forwarding.
 4. `fix(dreamvm-term): stop charging per binary-search step on literal reuse`.
 5. `docs(perf): record the literal operand run`.
 
@@ -630,8 +611,7 @@ while this scheduler holds the body, but each one pays for three shard
   `prevalidate_address`.
 
 **D2. Keep the lease across a native and interpreter handoff; amends ADR
-0053.** ADR 0053 states: "Admission consumes the actual production RunLease.
-Return, yield, interrupt and deopt return that lease once before queue or park
+0053.** ADR 0053 states: "Admission consumes the actual production RunLease. Return, yield, interrupt and deopt return that lease once before queue or park
 publication. Resume consumes a fresh lease." That rule is the reason for two
 lease cycles per external call. The scoped term path already enters native
 code inside the dispatcher's live slot (`SelectedNativeExecutor::enter_in_scope`
@@ -649,8 +629,7 @@ remaining remote-call cost.
 
 ### Invariants
 
-- D1: an armed lease is still proved complete at acquisition and at restore.
-  Within the lease, only the scheduler holding the body can change its
+- D1: an armed lease is still proved complete at acquisition and at restore. Within the lease, only the scheduler holding the body can change its
   lease-local state.
 - D2: every term reconstructs into the canonical interpreter inventory before
   the native banks retire, as ADR 0053 already requires for the generated
@@ -711,8 +690,7 @@ Files: D1 is `crates/dreamvm-sched/src/resident_store.rs`,
 `crates/dreamvm-sched/src/process_kernel/kernel/drive.rs`,
 `crates/dreamvm-sched/src/selected_native_execution.rs` (projection count),
 and possibly `crates/dreamvm-process/src/live_set.rs` and
-`crates/dreamvm-process/src/pid_directory.rs` (a cell-state read).
-D2 adds `crates/dreamvm-jit-cranelift/src/native_code_service/execution_word_invocation.rs`
+`crates/dreamvm-process/src/pid_directory.rs` (a cell-state read). D2 adds `crates/dreamvm-jit-cranelift/src/native_code_service/execution_word_invocation.rs`
 and `crates/dreamvm-sched/src/run_loop/mod.rs`
 (`run_dispatcher_with_native_term_entry`).
 
@@ -748,16 +726,14 @@ that lane's last move commit.
 ## Collisions with parked branches
 
 - `origin/wip/atomic-trap-holder-root-cutover`: its tip (`docs(perf):
-  prioritize complete runtime operation costs`) is an ancestor of this branch.
-  No unmerged commits are visible on that ref. The selected-arm work described
+  prioritize complete runtime operation costs`) is an ancestor of this branch. No unmerged commits are visible on that ref. The selected-arm work described
   in the C1 queue lives on `mizu/02-atomic-cutover`.
 - `origin/mizu/02-atomic-cutover`: 68 commits on a base from 2026-08-23, which
   is 9,418 commits behind this branch. It touches every file group above:
   `run_loop/mod.rs`, `process_kernel.rs`, `resident_store.rs`,
   `dreamvm-process` `live_set.rs`, `pid_directory.rs` and `resident_ops.rs`,
   `dreamvm-interp` `lib.rs` and `dispatch/data.rs`, `dreamvm-term`
-  `storage.rs`, and `dreamvm-bif-maps` (`construction.rs`, `iteration.rs`).
-  Reviving it is a re-port regardless of these fixes. Two of its recorded
+  `storage.rs`, and `dreamvm-bif-maps` (`construction.rs`, `iteration.rs`). Reviving it is a re-port regardless of these fixes. Two of its recorded
   defects bear directly on this record. Its arm decodes a module literal on
   every evaluation where the default arm memoizes, which is fix C's path. Its
   arm also deep-copies every compound BIF argument on every call, which would
@@ -771,6 +747,5 @@ that lane's last move commit.
   compile. Fixes A and B bring it to about 5k. The rest is the retry item.
 - `process_info(reductions)` and `statistics(reductions)`: 24.5M against
   2.1M. Fixes B and C remove about 18M of that.
-- `statistics(garbage_collection)`: 151 against OTP's 534 on the same compile.
-  The collector runs on a different schedule. Not investigated here.
+- `statistics(garbage_collection)`: 151 against OTP's 534 on the same compile. The collector runs on a different schedule. Not investigated here.
 - None of these is an upstream OTP issue. Each is a DREAM divergence.

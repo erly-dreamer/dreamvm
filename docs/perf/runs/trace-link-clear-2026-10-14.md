@@ -24,8 +24,7 @@ publication boundary; this change adds no effect to those outcomes.
 
 Private owning `registry::perf::link_source_fixed_work` freezes a real canonical
 inheritance source over 1/8/64/256 sessions. Dense one-shot, persistent set-on-link
-and sparse one-session inheritance exercise the same preparation/commit API.
-Each iteration black-boxes the full preparation Result, commits actual clearing,
+and sparse one-session inheritance exercise the same preparation/commit API. Each iteration black-boxes the full preparation Result, commits actual clearing,
 asserts all aggregate flags, and resets the same one-shot flags for the next
 iteration. This ensures the baseline’s scalar calculation is retained. The reset
 is common measured fixture work; it does not simulate scheduler publication.
@@ -68,16 +67,14 @@ compilation ran during measurement; ordinary background services remain visible.
 
 All twenty cases improve CPU: 11.905–44.609% on one worker and 13.901–37.594%
 under contention. Some one-session A/A CPU drift reaches 4.459%, smaller than
-those cases’ 14–22% A/B gains. The complete ranges remain in the packet rather
-than treating instruction reductions alone as a win. No fixed percentage
+those cases’ 14–22% A/B gains. Instruction reductions alone do not establish a win. No fixed percentage
 threshold determines adoption; the simpler validation/publication boundary also
 removes an independently redundant calculation.
 
 ## Allocation and retained storage
 
 Matched heaptrack runs over 100 operations observe identical allocation-call
-totals on both peers. No preparation/commit/reset loop allocation stack appears.
-The original retained inheritance vector also keeps identical capacity:
+totals on both peers. No preparation/commit/reset loop allocation stack appears. The original retained inheritance vector also keeps identical capacity:
 
 | Case | Sessions | Whole-process allocation calls, both peers | Retained change Vec capacity bytes, both peers |
 | --- | ---: | ---: | ---: |
@@ -99,8 +96,7 @@ Complete trace tests pass: eight unit invariants, eight flag-oracle cases and
 one doctest. The source tests preserve changed-membership refusal without flag
 mutation, destroyed-session handling, revision exhaustion, unrelated-session
 flags in the committed aggregate and no second one-shot clear. Formatter and
-all-target clippy pass for trace and the scheduler with `test-observability`.
-The initial scheduler all-target lint without that feature failed to compile
+all-target clippy pass for trace and the scheduler with `test-observability`. The initial scheduler all-target lint without that feature failed to compile
 existing integration targets using test-only scheduler helpers; supplying their
 owning feature resolves the configuration. Existing interpreter dependency
 dead-code warnings remain nonfatal and unrelated.
@@ -111,15 +107,10 @@ Fifteen real-BEAM runtime cases pass under focused nextest over
 `test-observability`. They cover one-shot and persistent inheritance, ordered
 spawn/link events, monitor/link signal behavior, linked-exit ordering and session
 teardown. Source review of the existing delivery boundary confirms retry and
-lifecycle revocation invoke no sender-clear closure before accepted enqueue.
-Fresh-eyes review covers the cross-crate guard and publication order as well as
+lifecycle revocation invoke no sender-clear closure before accepted enqueue. Fresh-eyes review covers the cross-crate guard and publication order as well as
 the owning measurement and refusal contracts.
 
 `perf/trace-link-clear/baseline` and `final-candidate` freeze both sources.
-The [packet](trace-link-clear-2026-10-14.json) retains every sample and command,
-source tags, compiler, executable hashes, work counts, environments, allocation
-summaries and runtime validation log. Native heaptrack recordings remain at the
-packet’s on-disk scratch paths.
 
 Replay using `scripts/perf-fixed-compare.py --baseline <baseline> --candidate
 <candidate> --cpu 2 --output <packet>` and environment `DREAM_TRACE_CASE`

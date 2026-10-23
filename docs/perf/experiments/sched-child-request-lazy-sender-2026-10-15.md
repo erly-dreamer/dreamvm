@@ -8,8 +8,7 @@ FIFO, admission, startup cancellation and unreleased-drive requeue are unchanged
 Run the owning normal-library workload with `cargo bench -p dreamvm-sched
 --features child-request-bench --bench child_request_drain`. Set the
 `DREAM_CHILD_WORK`, `DREAM_CHILD_CASE`, `DREAM_CHILD_BATCH`, `DREAM_CHILD_TOTAL`
-and `DREAM_CHILD_CPUS` environment variables from the
-[fixed inputs](sched-child-request-lazy-sender-inputs-2026-10-15.json).
+and `DREAM_CHILD_CPUS` environment variables for the workload below.
 Timing requires an ordinary release library without test configuration or
 optional observers and the [quiet-host procedure](../quiet-host-measurement.md).
 

@@ -57,8 +57,8 @@ This directory is organised as method, standing, levers, and evidence:
 [`status.md`](status.md) is where things stand now,
 [`rejected/`](rejected/README.md) holds one file per crate listing the changes
 tried and not adopted, with verdicts, [`experiments/`](experiments/README.md)
-holds the longer logbook of a multi-step lever, [`runs/`](runs/README.md) holds dated immutable measurement
-records with their sidecar data, and [`ideal/`](ideal/README.md) is a bounded
+holds explanations of multi-step investigations, [`runs/`](runs/README.md) holds
+selected dated Markdown summaries, and [`ideal/`](ideal/README.md) is a bounded
 study. The rigs those runs execute are executables and live in
 `scripts/perf-rigs/`.
 
@@ -339,8 +339,8 @@ bytes, 60,000,000 list cells, and no binary-header list branch. Compare the
 collection movement delta as `(minor_promoted_words +
 major_evacuated_words) / (2 * list_cells_constructed)`: a byte charlist uses
 two BEAM words per cons cell, so a ratio above one means the spine moved more
-than once on average. Retain the raw request, escalation, pass, root-slot, kept,
-and dropped counters beside that derived diagnostic.
+than once on average. Include the relevant request, escalation, pass, root-slot, kept, and dropped
+counter totals in the small summary table beside that derived diagnostic.
 The provenance-adoption follow-up and remaining 0.58-spine movement are
 recorded in
 [passive socket list trap adoption](runs/socket-list-trap-adoption-2026-08-02.md).
@@ -428,7 +428,13 @@ remove the entry when the branch merges or no longer warrants retention.
   dead end from being repeated.
 - Keep a dated file in `runs/` only when a current status, experiment, ADR, or
   design document points to its detailed evidence.
-- Let git history own superseded snapshots and unreferenced raw output.
+- Keep useful raw outputs in a working directory outside the repository. Do
+  not commit session JSON/JSONL, compressed dumps, logs, profiles, host
+  inventories, or environment captures.
+- Review Markdown findings, commands, settings, and small tables for host paths,
+  identifiers, and incidental environment details before committing.
+- Remove superseded or redundant notes; git history retains prior prose. A
+  decision does not need permanent raw receipts.
 
 The durable implementation queue belongs in
 [the project backlog](../process/backlog.md), not in run notes.

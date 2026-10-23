@@ -7,6 +7,7 @@ reports; use a new evidence directory for another campaign rather than overwrite
 
 import argparse
 import json
+import tomllib
 import os
 from pathlib import Path
 import subprocess
@@ -33,11 +34,11 @@ def main():
     binding_path = out / (args.leg + "-binding.json")
     binding = json.loads(binding_path.read_text())
     assert sha(out / args.leg) == binding["binary_sha256"]
-    assert sha(out / "inputs.json") == binding["inputs_sha256"]
+    assert sha(out / "inputs.toml") == binding["inputs_sha256"]
     for relative, digest in binding["qualification_scripts"].items():
         assert sha(out / relative) == digest, relative
     check_runtime_files(out, binding)
-    inputs = json.loads((out / "inputs.json").read_text())
+    inputs = tomllib.loads((out / "inputs.toml").read_text())
     validate_inputs(inputs)
     records = []
 

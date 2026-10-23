@@ -1,8 +1,7 @@
 # Skip empty autoload retry work
 
 Select an empty-flight guard inside the scheduler retry helper. The helper now
-acquires its original first coordinator lock before creating the wake owner.
-With no active flight it returns; otherwise it creates the original wake,
+acquires its original first coordinator lock before creating the wake owner. With no active flight it returns; otherwise it creates the original wake,
 polls activation, explicitly releases the guard, installs ready candidates,
 and polls publication through the original fresh second guard. The outer
 admission and completed-intent drains remain unconditional and in order.
@@ -10,8 +9,7 @@ admission and completed-intent drains remain unconditional and in order.
 The source removes one wake allocation/retirement, one Notify retain/release
 pair and the second lock/poll per empty helper call. These are source operation
 counts, not allocator instrumentation or retained-memory measurements. Active
-calls add an emptiness branch and construct their wake under the first lock.
-No readiness cache, new owner or concurrency authority is introduced. This is
+calls add an emptiness branch and construct their wake under the first lock. No readiness cache, new owner or concurrency authority is introduced. This is
 a private implementation change; public behavior and API documentation do not
 change.
 
@@ -20,8 +18,7 @@ change.
 The maintained owning `run_loop::module_load::retry_perf::fixed_work` driver
 runs actual helper polls, complete one-shot `run_one` drains and committed
 `jit_tailchain.beam` compute through `run_entry`. Every compute owner crosses
-at least 65 logical slots, exercising the 64-slot busy-loop drain throttle.
-One/four actual SchedulerSet siblings share one VM and coordinator, keep strong
+at least 65 logical slots, exercising the 64-slot busy-loop drain throttle. One/four actual SchedulerSet siblings share one VM and coordinator, keep strong
 Notify owners and run each claimed resident store on its final worker through
 shutdown. Empty, one/64 loading-flight, activation and publication cases are
 all covered. Loading flights are supported taskless coordinator entries, not
@@ -30,23 +27,15 @@ permission retry futures and prepared fixture modules; publication runs the
 real committed on-load hook before its permission is released.
 
 Fixed work includes setup, module lowering, publication, output validation and
-teardown. It is not an isolated mutex measurement or application workload.
-One-shot drains do not measure parked idle CPU or wake latency. Separate guards
+teardown. It is not an isolated mutex measurement or application workload. One-shot drains do not measure parked idle CPU or wake latency. Separate guards
 check exact flight completions and publication, wake delivery after the local
 wake Arc drops, and real pending-intent progress after its last flight is
-removed. A helper-only early return must never become an outer-drain return.
-Parent/worker commands have 10-second phase deadlines and disconnect on panic.
+removed. A helper-only early return must never become an outer-drain return. Parent/worker commands have 10-second phase deadlines and disconnect on panic.
 
 Each row has seven pinned alternating A/A pairs followed by seven alternating
 A/B pairs, on CPU 2 or CPUs 2–5. Both peers use the ordinary default release
 profile and System allocator; test-observability is used for owning integration
-checks only. CPU means wait4 child user+system time. Instructions and cycles
-are userspace counters including the common launcher; raw perf task-clock,
-host snapshots, complete outputs, medians and ranges remain in the packet.
-No builds or other measurement campaigns run during timing. Exact source
-trees, executable hashes, compiler environments, dependency/lock identities,
-commands and logs are bound by the [index](sched-autoload-retry-2026-10-15.json)
-and compressed raw evidence. The [input plan](../experiments/sched-autoload-retry-2026-10-15.json)
+checks only. CPU means wait4 child user+system time. No builds or other measurement campaigns run during timing. The input plan
 was committed before timing. The selected production body is replayed after
 deleting the private compile-time selector and duplicate helper.
 
@@ -56,8 +45,7 @@ with one owner, 69 each with four). The initial OTP command put the fixture
 directory on the boot path and failed because its `global.beam` shadowed OTP's
 kernel module. This harness invocation is excluded. The corrected independent
 OTP probe loads only exact fixture files after boot, confirms tailchain's
-result, runs the on-load hook and observes its persistent term and answer.
-Both excluded smoke/probe logs are preserved.
+result, runs the on-load hook and observes its persistent term and answer. Both excluded smoke/probe logs are preserved.
 
 ## Results and accepted costs
 
@@ -73,27 +61,20 @@ cycles +0.399% to +0.845% except loading64 (-1.439%). Four-owner shared helper
 results are noisy: publication CPU -21.371% accompanies cycles +15.891%
 (A/A cycles -2.320%, broad ranges); activation cycles +2.379% accompanies
 CPU -10.509%. Full publication slot4 costs +2.059% CPU/+1.139% cycles,
-with A/A CPU -0.128%/cycles -0.388%. These costs remain part of the decision.
-The empty-drain saving justifies the simple guard while preserving the same
+with A/A CPU -0.128%/cycles -0.388%. These costs remain part of the decision. The empty-drain saving justifies the simple guard while preserving the same
 active protocol; no universal active/concurrent improvement is established.
 
-All thirty final-source rows reproduce output and logical-slot coverage.
-Empty helper CPU improves 71.999%/76.488%, cycles 64.055%/68.928%.
-Complete empty one-shot CPU improves 5.921%/1.222%; cycles are -2.701%/
+All thirty final-source rows reproduce output and logical-slot coverage. Empty helper CPU improves 71.999%/76.488%, cycles 64.055%/68.928%. Complete empty one-shot CPU improves 5.921%/1.222%; cycles are -2.701%/
 +0.591%, with A/A cycles +0.064%/-0.662%. Four-owner full-slot cycle
-improvement is therefore not established; its sample ranges overlap.
-All populated single-owner helper rows cost about 0.230–1.057% instructions,
+improvement is therefore not established; its sample ranges overlap. All populated single-owner helper rows cost about 0.230–1.057% instructions,
 with cycles +0.573–0.640% except loading64 (-1.499%). Their CPU deltas
 are negative in this replay, demonstrating why instruction counts alone do
 not decide the change. Four-owner loading1 costs +2.163% CPU (A/A +6.228%);
-loading64 costs +6.480% CPU/+0.154% cycles (A/A CPU -0.704%).
-Publication helper4 again costs cycles: +19.073%, alongside -22.767% CPU
+loading64 costs +6.480% CPU/+0.154% cycles (A/A CPU -0.704%). Publication helper4 again costs cycles: +19.073%, alongside -22.767% CPU
 (A/A cycles -2.366%, CPU +0.891%). Accept this observed cycle cost for
 saturated shared retry polling; do not describe it as parity or a concurrency
 gain. Full publication slot4 is -2.077% CPU/-0.671% cycles in replay,
-so the private peer's +2.059% CPU cost does not persist consistently.
-Activation slot1 costs +2.257% cycles with -0.245% CPU (A/A cycles +0.662%).
-Busy compute still has essentially identical instruction counts and no
+so the private peer's +2.059% CPU cost does not persist consistently. Activation slot1 costs +2.257% cycles with -0.245% CPU (A/A cycles +0.662%). Busy compute still has essentially identical instruction counts and no
 attributable algorithmic gain. Selection rests on removing unconditional
 empty-drain work while keeping the active protocol simple, with these
 explicit active costs and uncertainty. No aggregate application percentage,
@@ -109,14 +90,12 @@ hash and the exact production restoration are recorded. They concern map
 entry order in counters error-info and process/system-flag assertions. This
 establishes independence from this helper change, not a green whole-crate
 result or proof that they predate all earlier audit work. The oracles are
-unchanged. Actual retry lifetime/intent guards pass on baseline and candidate.
-Fresh-eyes review independently checks source ordering/lifetime, all private
+unchanged. Actual retry lifetime/intent guards pass on baseline and candidate. Fresh-eyes review independently checks source ordering/lifetime, all private
 rows and slot coverage, the failure control, and the final packet.
 
 ## All measurements
 
-Negative values mean less work/time. CPU is wait4 child CPU. The index retains
-absolute medians and ranges; this table gives every comparison delta.
+Negative values mean less work/time. CPU is wait4 child CPU.
 
 | Campaign | Work | Occupancy | Owners | Instructions % | Cycles % | CPU % | A/A cycles % | A/A CPU % |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

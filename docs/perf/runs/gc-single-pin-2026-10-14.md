@@ -37,16 +37,12 @@ Heaptrack allocation stacks attribute the same exact difference to the append
 facade. Fit allocates three times per operation in the baseline and twice in the
 candidate; pinned fallback and refusal allocate twice versus once. The candidate
 retains its root-scratch allocation. These are allocation-call counts, including
-ordinary reallocation calls where applicable, rather than live-byte accounting.
-Heaptrack’s injected overhead and RSS are not product measurements.
+ordinary reallocation calls where applicable, rather than live-byte accounting. Heaptrack’s injected overhead and RSS are not product measurements.
 
 Tags `perf/gc-single-pin/final-baseline` and `final-candidate` freeze the matched
 sources. The baseline restores only GC’s pin-vector staging and uses the common
 term-core refactor and driver. Default-feature release builds use the same Cargo
-profile and toolchain. The [packet](gc-single-pin-2026-10-14.json) retains compiler
-and profiler identities, executable hashes, exact commands, profiler summaries,
-work counts, digests and all append allocation stacks. Full native profiler
-records remain at the packet’s on-disk scratch paths. Reproduce each leg with
+profile and toolchain. Reproduce each leg with
 `DREAM_GC_PIN_CASE=<fit|pinned|refuse> DREAM_GC_PIN_ITERS=<100|1000>
 heaptrack --record-only -o <output> <executable> --ignored --exact
 heap::active_writable_process_facade_tests::writable_pin_allocation_profile

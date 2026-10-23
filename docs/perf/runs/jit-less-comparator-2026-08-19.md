@@ -7,8 +7,7 @@ of any plausible size is invisible underneath it. The arc's own "we proved it
 broke nothing" evidence stops working on the exact commit where it matters most.
 
 The fix is a like-for-like comparator: the maintained baselines retaken in the
-JIT-less configuration, before the 5b centre commit.
-[The interval record](jit-less-interval-2026-08-19.md) does that for the seven
+JIT-less configuration, before the 5b centre commit. [The interval record](jit-less-interval-2026-08-19.md) does that for the seven
 CPU rows. **This record does it for the subsystem rows, the daemon rows and the
 application compiler rows.**
 
@@ -218,8 +217,7 @@ build than on the synthetic probes.**
   it.
 - **The JIT costs 34% on an Elixir boot and returns nothing for it.** The
   `elixir` boot control is the sharpest single number in this record: 9.153 B
-  instructions with the JIT against 6.814 B without, a `nojit`/`jit` of 0.74.
-  The invalidation run explains it exactly: 40 epoch clears during an
+  instructions with the JIT against 6.814 B without, a `nojit`/`jit` of 0.74. The invalidation run explains it exactly: 40 epoch clears during an
   `elixir -e` boot compile nine functions, so the admission machinery runs, pays
   for itself repeatedly, and is cleared before anything it produced can be
   reached.
@@ -319,7 +317,7 @@ EEx-200 is 1.08x on task-clock against 1.09x on instructions, Plug.Debugger
 gains on time as well.
 
 The task-clock and cycle columns in the subsystem and daemon verdict censuses
-(`-subsys-samples.tsv`, `-daemon-samples.tsv`) are **contaminated and must not
+(the subsystem and daemon verdict sweeps) are **contaminated and must not
 be quoted.** The clearest demonstration is `socket receive, binary` in the
 loaded sweep: the two arms agree on instructions to four significant figures and
 its task-clock ratio still reads 0.71.
@@ -447,20 +445,7 @@ cargo build --release -p dreamvm-cli --bin dreamvm --no-default-features \
   --features unsafe-arena,embedded-otp,embedded-elixir,embedded-source,alloc-jemalloc
 ```
 
-The three harnesses and the reduction script are the `-subsys.sh`,
-`-daemon.sh`, `-app.sh` and `-analyse.py` sidecars beside this record. The raw
-per-sample censuses, each carrying its own one-minute load average and ISO start
-and end timestamps, are `-subsys-samples.tsv`, `-daemon-samples.tsv` and
-`-app-samples.tsv` for the verdict sweeps, and `-subsys-colour-samples.tsv` and
-`-daemon-colour-samples.tsv` for the quiet-host time sweep. Reduce with
-`analyse.py <tier> <census> [arms]`, where `arms` is the comma-separated arm
-list the census actually carries: `jit,deny,nojit,otp` for the subsystem and
-daemon verdict censuses (the default), `jit,deny,nojit,oracle` for the
-application one, and `jit,nojit` for the two colour censuses.
-
-The colour sweep is the same two harnesses with `ARMS="jit nojit"`,
-`SKIP_ANSWERS=1` and `ROUNDS=2`, which is how it stays a rerun of the same rows
-rather than a second rig.
+The quiet-host sweep uses two rounds and compares the JIT and no-JIT arms.
 
 **No instrumentation was added to the tree.** `DREAM_JIT_HOTNESS` and
 `DREAM_JIT_DUMP_DIR` are the existing perf-lab controls, and the harnesses only

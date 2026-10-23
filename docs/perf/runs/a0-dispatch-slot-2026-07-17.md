@@ -90,8 +90,7 @@ Reading:
   load + indirect call vs a direct call) and cycles a wash. Replacing the
   baked scheme costs the already-native path nothing.
 - **Staying native through the slot beats the current fallback by ~3.6x
-  instructions (~3.4x cycles) on this workload**, driver dilution included.
-  The "current whole-region deoptimization at the call site" steady state
+  instructions (~3.4x cycles) on this workload**, driver dilution included. The "current whole-region deoptimization at the call site" steady state
   for a boundary the baked scheme cannot lower is a fully interpreted
   caller (Defer retries exhaust, then interpreter_only); the transient A0
   alternative (compiled caller trampoline-deopting while the callee warms)

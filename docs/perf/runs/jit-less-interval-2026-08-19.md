@@ -116,8 +116,7 @@ those rows the interpreted path is slower per instruction as well as longer, so
 **a wall-clock harness will see a larger regression than the instruction table
 predicts.** The flat rows stay flat on every counter.
 
-The compile row is the interval's only outright gain, and it is a large one.
-That run established that a `code:load_binary/3` between compiles throws the
+The compile row is the interval's only outright gain, and it is a large one. That run established that a `code:load_binary/3` between compiles throws the
 entire JIT cache away, so on a compile-plus-load loop the JIT costs 66.3% more
 instructions than admitting nothing. Removing it removes that loss.
 
@@ -141,18 +140,15 @@ not "compute versus I/O". It is what dominates the row:
   JIT compiles into native loops. Interpreted, every iteration is a dispatch.
 - **Term-construction and GC-bound rows barely move.** Sieve is the sharpest
   demonstration: it is a compute workload, it is the worst row on the
-  wall-clock table at 14.92x OTP, and denying the JIT costs it 39%, not 3900%.
-  Its cost was never dispatch.
+  wall-clock table at 14.92x OTP, and denying the JIT costs it 39%, not 3900%. Its cost was never dispatch.
 - **Process and message rows do not move at all.** ring and gen_server are 1.06x,
   and the same-binary `deny` arm is 1.005x and 0.996x, so even that 6% is the
-  cross-binary interpreter difference described below rather than the JIT.
-  `jit-net-win.md` predicted this: the JIT was a 2 to 3% regression on pure
+  cross-binary interpreter difference described below rather than the JIT. `jit-net-win.md` predicted this: the JIT was a 2 to 3% regression on pure
   message passing, which is why ADR 0024 needed an argument to flip it on.
 - **Module-loading phases do not move.** Both CLI one-liners are within 3% on
   instructions, and on a quiet host their end-to-end task-clock is 216 ms
   against 228 ms for the Erlang one-liner and 328 ms against 275 ms for the
-  Elixir one, so CLI latency is unchanged in any direction a user would notice.
-  The
+  Elixir one, so CLI latency is unchanged in any direction a user would notice. The
   invalidation run explains why: 40 epoch clears during an `elixir -e` boot
   compile 9 functions for 8 ms, so the JIT is already effectively absent there.
 - **Compile-heavy work gets faster.** 0.65x.
@@ -298,13 +294,6 @@ cargo build --release -p dreamvm-cli --bin dreamvm --no-default-features \
   --features unsafe-arena,embedded-otp,embedded-elixir,embedded-source,alloc-jemalloc
 ```
 
-The harness, the OTP side, the CLI-latency probe and the reduction script are
-the `-harness.sh`, `-otp.sh`, `-cli.sh` and `-analyse.py` sidecars beside this
-record. The raw per-sample censuses, each carrying its own one-minute load
-average, are the `-samples.tsv` (three-round verdict sweep, saturated host),
-`-colour-samples.tsv` (two-round time sweep, quiet host), `-otp-samples.tsv`,
-`-sieve-samples.tsv`, `-cli-samples.tsv` and `-cli-samples-quiet.tsv` sidecars.
-Everything except the first two carries ISO start and end timestamps per sample.
 **No instrumentation was added to the tree**: `DREAM_JIT_HOTNESS` and
 `DREAM_JIT_DUMP_DIR` are the existing perf-lab controls, and the harness only
 invokes the two binaries.

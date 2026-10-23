@@ -2,7 +2,7 @@
 
 - **Lever**: Replace thief-selected runnable tokens with coalesced idle demand
   and owner-selected whole-record grants.
-- **Branch**: retained as a completed decision packet.
+- **Scope**: historical balancing decision.
 - **Status**: selected for a bounded proof; its executable shadow kernel was
   deleted after the production victim-token path was removed.
 - **Current state**: Production keeps residents on their admission home. No

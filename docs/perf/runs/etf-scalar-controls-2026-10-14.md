@@ -6,13 +6,11 @@ The frozen atom and legacy-float candidates were compared again with the same
 release/default-feature private scalar driver, CPU 2, one million operations,
 seven alternating A/A pairs then seven alternating A/B pairs. Exact generic ETF
 bytes and external widths are checked before timing. Signed zeros, subnormals,
-maximal finite and rejected nonfinite values remain covered by normal tests.
-These reuse the source tags and executables from the earlier scalar audit;
+maximal finite and rejected nonfinite values remain covered by normal tests. These reuse the source tags and executables from the earlier scalar audit;
 no new scalar kernel or source-dependent samples were mixed in.
 
 During the first window, before and after each workload, host snapshots showed
-no Rust/workflow build load. The raw packet retains those observations and a
-later series after concurrent builds resumed. The original window used the
+no Rust/workflow build load. The original window used the
 existing frozen runner with host snapshots from the measurement shell; the
 later runner integrated whole-comparison snapshots. Final per-leg recording
 was subsequently added. This record does not silently certify later loaded
@@ -42,7 +40,3 @@ small control uncertainty rather than declaring that all controls improved.
 Fresh-eyes review and current ETF tests/clippy remain green. The relevant audit
 blocks remain open until final current-source control qualification. No backlog
 entry was created. Documentation effect is maintainer measurement evidence only.
-
-The [packet](etf-scalar-controls-2026-10-14.json) contains every sample, exact
-commands, environment, digest and frozen source tag. The original
-[loaded-host setup](etf-scalar-audit-2026-10-14.md) remains a separate record.

@@ -5,7 +5,7 @@ performance changes that were tried and not adopted, so nobody repeats an
 experiment without knowing its result. Ideas not yet tried belong in
 [investigate later](../investigate-later.md); adopted changes carry their
 measurements in their commit messages. A lever investigated over many steps
-keeps its logbook in [experiments](../experiments/README.md); its entry here
+keeps its explanation in [experiments](../experiments/README.md); its entry here
 carries the verdict and links to it.
 
 A change that spans crates goes in the file of the crate that owns the
@@ -13,10 +13,12 @@ mechanism it changes.
 
 ## Rules
 
-- **Self-contained.** An entry must make sense if every other document in the
-  repository is gone. Put the change, the workload and how it was run, and
-  the numbers in the entry itself. A link to a run record or ADR is optional
-  extra reading, never the evidence.
+- **Self-contained.** An entry states the change, workload, replay command, relevant
+  settings, useful numbers, and limits concisely. Link to an existing summary
+  rather than duplicating a long explanation. Raw session captures stay in a
+  working directory outside the repository; permanent sidecars are not required.
+  Review the entry for host paths, identifiers, and incidental environment
+  details before committing.
 - **Verified before recording.** Record only a result measured against the
   current code at the time of recording, by whoever is deciding the change.
   A rejection found in older documents is a lead, not a ledger entry:

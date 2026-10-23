@@ -16,8 +16,7 @@ DREAM-to-OTP gap without changing code solely because the gap is large.
 ## Subject and environment
 
 The subject was the committed `subsys_binparse.beam` fixture, raw-BEAM digest
-`561b291175dc9743d89d3e7b49d4249a0d7b77a7cc51a059ebc7be1dba4d9317`.
-The selected definition was `subsys_binparse:walk/2`, Entry label 7, ordinary
+`561b291175dc9743d89d3e7b49d4249a0d7b77a7cc51a059ebc7be1dba4d9317`. The selected definition was `subsys_binparse:walk/2`, Entry label 7, ordinary
 recipe. Its workload walks a 1 MiB binary as 32-bit big-endian fields for 200
 iterations and also runs the fixture's `binary:matches/2` and
 `binary:split/3` checks.
@@ -51,8 +50,7 @@ cargo xtask capture-native-code \
 ```
 
 Both records used comparison digest
-`242486cb161ee74c9ef07211bc78abf40a27ef211755b45b84bf1f1d907a3f06`.
-The inspector established these shared values:
+`242486cb161ee74c9ef07211bc78abf40a27ef211755b45b84bf1f1d907a3f06`. The inspector established these shared values:
 
 - canonical completed-CLIF SHA-256
   `dc33ddf9f24b7ae09eba2e383a6ff3662c6df65fe42c79f2327ca17c65efbb16`;
@@ -70,13 +68,6 @@ The producer evidence remained truthfully different:
 | --- | --- | --- | ---: | --- |
 | Static AOT | baseline ISA, PIC | `d54cdd480cb63b9864f83e96ec23b4bbbc2b9a125ca471153d7fd6aecbf10931` | 744 | `e503f8e70d0d49747854a321b4148dbe5c9c67de9f0732fa93ce44dfd0fa09a7` |
 | Live JIT | host ISA, non-PIC | `e3c9985cbbacc0b2b8f5dfdfe302adf3b75e6b9914fd17c7deaada008790460d` | 696 | `8057ebc14c0f9fcef949bcc9a64e3595c8e344ee6fe9af495f476d4f94b93aaf` |
-
-The canonical static and live record SHA-256 values were
-`2c0680440c1fa983dfc07751370268a83f9090391c061efd92c468945d327d25`
-and
-`58fce81950413bdcc78d005acad13df58575dcf361917a0fb126abee355912bd`.
-The raw records remain the authority for every source range, compiler flag,
-runtime fingerprint, byte, relocation, and disassembly line.
 
 ## Linked AOT proof
 
@@ -101,17 +92,15 @@ object. Their SHA-256 values were:
 
 `perf record -F 1999 -e cycles:u --call-graph fp` resolved the executing static
 symbol as
-`dream_aot_f01_a242486cb161ee74c9ef07211bc78abf40a27ef211755b45b84bf1f1d907a3f06_e00000007_r00`.
-The stock release profile resolved the corresponding live symbol as
+`dream_aot_f01_a242486cb161ee74c9ef07211bc78abf40a27ef211755b45b84bf1f1d907a3f06_e00000007_r00`. The stock release profile resolved the corresponding live symbol as
 `dream_jit_f01_n0000000000000009_e00000007_r00`. These names, the matching
 result, and the profiles prove retained-static and live-JIT activation instead
 of inferring a tier from build configuration.
 
 ## Profiles
 
-Both profiles sampled user cycles at 1,999 Hz with frame-pointer call graphs.
-The generated AOT profile retained 10,535 samples, and the live JIT profile
-retained 10,168 samples. No samples were lost.
+Both profiles sampled user cycles at 1,999 Hz with frame-pointer call graphs. The generated AOT profile records 10,535 samples, and the live JIT profile
+records 10,168 samples. No samples were lost.
 
 | Self cost | Retained AOT | Live JIT |
 | --- | ---: | ---: |
@@ -126,8 +115,7 @@ retained 10,168 samples. No samples were lost.
 
 The selected code has visible guards and helper calls, but removing every
 cycle in the generated body would still fall below the two-percent gate on
-both tiers. That is a generous ceiling, not a forecast for removing one guard.
-The previous same-binary type-fact comparison was also neutral at -0.0030% of
+both tiers. That is a generous ceiling, not a forecast for removing one guard. The previous same-binary type-fact comparison was also neutral at -0.0030% of
 instructions. A new fact consumer is therefore rejected for this subject.
 
 The larger opportunity is the boxed bit-match context and the ownership work
@@ -182,8 +170,6 @@ machine body is not the remaining local hotspot.
 
 No implementation change lands from this experiment.
 
-- Preserve the exact AOT/JIT capture and inspector as a maintainer-only
-  performance microscope.
 - Do not add a type-fact consumer for `walk/2`; both the measured type-fact
   experiment and the profile ceiling fail the two-percent gate.
 - Route the remaining binary-walk cost to the bit-match context and term
@@ -194,9 +180,3 @@ No implementation change lands from this experiment.
   benefit but no startup or RSS advantage, while this matched code-generation
   subject is effectively neutral between AOT and JIT. The current value is
   diagnostic and assembly-internal, not a supported user capability.
-
-The raw perf-data SHA-256 values were
-`c5ad2443473938d8ed7dfaf21190adc1654717a9a2888794fc78dca0b89aa75d`
-for live JIT and
-`0e1df88e7b3c76c9edfad082a5f17ba8acf5bb511df094cc5af5a4b601883c9f`
-for retained AOT.

@@ -50,7 +50,13 @@ Code, documentation, abstractions and process steps need a current purpose.
 Use the existing runtime authorities and finish real consumer boundaries.
 Remove what a cut replaces. Keep useful observability and compact measurements;
 avoid speculative machinery, repeated activity ledgers and giant generated
-proof artifacts.
+proof artifacts. Keep useful session captures in a working directory outside
+the repository. Do not commit session captures in any format, including raw or
+compressed JSON/JSONL measurement dumps, logs, profiles, host inventories, or
+environment captures. Commit concise, sanitized
+Markdown findings, replay commands, relevant settings, and small useful tables.
+Review summaries for host paths, identifiers, and incidental environment details
+before committing; measurements do not require permanent raw receipts.
 
 Reread this file at the start of a new session, after context compaction, and
 before selecting the next major batch during a long session. Do this before

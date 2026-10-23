@@ -1,10 +1,7 @@
 # Ordered native-resource monitor cohort cleanup
 
 Select cohort filtering above sixteen monitors in target-exit and allocation-
-final-release cleanup. The original implementation repeatedly retained the
-same opposite index for each withdrawn token: 4096 monitors on one allocation
-and target required 8,390,656 comparisons under the shared finalizers mutex.
-The selected code filters each affected opposite bucket once, using the
+final-release cleanup. The selected code filters each affected opposite bucket once, using the
 already sorted withdrawn cohort, while retaining original per-token primary
 removal, reservation retirement and callback enqueue order.
 
@@ -13,8 +10,7 @@ the checked global serial never wraps. Demonitor, rollback, retain and removal
 preserve order, including gaps. A binary search for the current member skips
 buckets already filtered to unrelated survivors. Opposite singleton buckets
 retain the original one-token predicate, avoiding a cohort search for every
-member of a fan-in/out. Small owning cohorts use the original helpers.
-The cutoff is a measured bounded choice, not a universal crossover.
+member of a fan-in/out. Small owning cohorts use the original helpers. The cutoff is a measured bounded choice, not a universal crossover.
 
 No monitor layout, index storage or admission/refusal contract changes. Entries
 remain 64 bytes. The existing owning vector stays intact for searches; there is
@@ -26,19 +22,15 @@ is claimed. Private algorithm changes need no public behavior/API documentation.
 
 The maintained owning `native_registration::cohort_perf::fixed_work` driver uses
 actual NativeResourceArc values, leases, monitor admission, demonitoring,
-allocation final release, domain target exit, callback jobs and finalizer drains.
-A unit liveness provider removes canonical VM PID records before forwarding the
+allocation final release, domain target exit, callback jobs and finalizer drains. A unit liveness provider removes canonical VM PID records before forwarding the
 actual domain exit hook. Dense cohorts share one allocation and target. Mixed
 cases interleave 64 unrelated survivor monitors; crossed cases distribute over
-four allocations and targets; fan cases give every opposite bucket one token.
-An unchanged direct-demonitor row controls registration/ordinary removal work.
-One/four owners share the same resource domain, with actual strong Notify
+four allocations and targets; fan cases give every opposite bucket one token. An unchanged direct-demonitor row controls registration/ordinary removal work. One/four owners share the same resource domain, with actual strong Notify
 custody retained through draining. Explicit drains coalesce notification permits;
 there is no scheduler waiter or wake-latency measurement.
 
 The measured command includes resource creation, registration, cleanup, expected-
-event bookkeeping, callback publication/draining, validation and final sorting.
-It is a complete typed-resource fixture lifecycle, not isolated cleanup, an
+event bookkeeping, callback publication/draining, validation and final sorting. It is a complete typed-resource fixture lifecycle, not isolated cleanup, an
 interpreter/NIF benchmark or an application speedup. Callback functions need no
 environment API and reuse the empty unit callback environment. Exact callback
 Event equality checks token, allocation and target identities; one owner also
@@ -49,48 +41,29 @@ process-global opaque monitor serial and agree across every comparison leg.
 Separate semantic tests check both indexes, nonempty buckets, sorted serials,
 exact reservations, real demonitor/dead-target rollback gaps, mixed survivors,
 capacity refusal and the 16/17 boundary. A real final-release/exit race checks
-complete retirement, exact ordered callback tokens and no retained witnesses.
-With no drainer during that race, the first successful weak upgrade pins all
+complete retirement, exact ordered callback tokens and no retained witnesses. With no drainer during that race, the first successful weak upgrade pins all
 remaining jobs; otherwise all callbacks are absent. A strengthened existing
 scheduler control creates eighteen actual monitors, demonitors one, terminates
-the genuine sibling resident and drains seventeen callbacks on the primary.
-It exercises the selected batch branch through the runtime live-set producer.
+the genuine sibling resident and drains seventeen callbacks on the primary. It exercises the selected batch branch through the runtime live-set producer.
 
 Every row has seven pinned alternating A/A pairs followed by seven alternating
 A/B pairs on CPU 2 or CPUs 2–5 of the same cpu_core PMU. Peers use ordinary
 owning-crate default-release builds, matching dependencies, System allocation
-and the same toolchain. No builds or other timing campaigns run concurrently.
-CPU is wait4 child user+system time; instructions/cycles are userspace counters
-including the common launcher. Raw perf task-clock, host snapshots, output,
-medians and ranges remain in the packet. Erly state and Cargo.lock agree before
+and the same toolchain. No builds or other timing campaigns run concurrently. CPU is wait4 child user+system time; instructions/cycles are userspace counters
+including the common launcher. Erly state and Cargo.lock agree before
 and after the campaigns. The powersave governor is held constant.
-
-Source and the [input plan](../experiments/resources-monitor-cohort-2026-10-15.json)
-were committed before measurement. Baseline methods remain original; private
-peers select their batch implementation only through a test compile-time flag.
-Final production deletes that flag and both duplicate methods. Exact bodies
-match the selected private peer, but final code generation has its own replay.
-The [index](resources-monitor-cohort-2026-10-15.json) binds four source trees,
-compiler environments, executable hashes, commands and compressed raw evidence.
-Replay the recorded ordinary release build and runtime environment, then the
-recorded ignored-test arguments. No experiment branch or tag is required.
 
 ## Results and accepted costs
 
 The first 38-row comparison batches every nonsingleton cohort. Dense N4096 exit
-CPU improves 48.436%/12.237% and final release 60.547%/23.749% for one/four owners.
-However mixed N16 final release costs 2.807%/10.467% CPU and 1.752%/14.203% cycles,
-with A/A CPU -0.014%/-1.227%. Mixed N16 exit costs 3.157%/0.406% CPU.
-Reject that small-cohort cutoff; the owning rejected ledger preserves the
+CPU improves 48.436%/12.237% and final release 60.547%/23.749% for one/four owners. However mixed N16 final release costs 2.807%/10.467% CPU and 1.752%/14.203% cycles,
+with A/A CPU -0.014%/-1.227%. Mixed N16 exit costs 3.157%/0.406% CPU. Reject that small-cohort cutoff; the owning rejected ledger preserves the
 self-contained variant and its fan/demonitor costs.
 
-The second 46-row comparison retains original cleanup through sixteen tokens.
-Mixed N4096 exit improves CPU 48.621%/14.223%, final release 60.927%/25.803%.
-Boundary mixed N17 exit is +0.955%/-0.458% CPU, N32 +0.073%/-0.885%;
+The second 46-row comparison retains original cleanup through sixteen tokens. Mixed N4096 exit improves CPU 48.621%/14.223%, final release 60.927%/25.803%. Boundary mixed N17 exit is +0.955%/-0.458% CPU, N32 +0.073%/-0.885%;
 final release N17 -0.054%/+0.905% (four-owner A/A +4.956%), N32
 -0.884%/-2.662%. Thus the tested boundary does not reproduce the first peer's
-10% small-mixed cost. This does not establish every population crossover.
-Threaded costs remain: dense N16 exit +2.260% CPU/+4.108% cycles;
+10% small-mixed cost. This does not establish every population crossover. Threaded costs remain: dense N16 exit +2.260% CPU/+4.108% cycles;
 dense N256 final release +4.445% CPU/+2.061% cycles (A/A CPU -3.506%);
 unchanged demonitor +4.624% CPU/+9.722% cycles (A/A +1.626%).
 
@@ -107,8 +80,7 @@ Retain the final costs too: four-owner fan exit +0.582% CPU/+1.218% cycles
 mixed N17 final release +4.553% CPU/+6.773% cycles (A/A -1.004%);
 unchanged demonitor +2.972% CPU/+2.501% cycles (A/A -1.843%). Crossed N256
 final release is +10.866% CPU/+11.504% cycles, but A/A CPU shifts +17.746%:
-this coupled threaded row is uncertain, not evidence of equivalent timing.
-Its private peer was +3.166% CPU/+0.410% cycles. Do not subtract campaign
+this coupled threaded row is uncertain, not evidence of equivalent timing. Its private peer was +3.166% CPU/+0.410% cycles. Do not subtract campaign
 ratios to claim an isolated cutoff or code-generation effect.
 
 Select the bounded, allocation-free filter for its measured large-cohort gains
@@ -123,16 +95,14 @@ Clippy pass. Both actual scheduler controls and both Rustler DOWN/final-owner
 callback consumers pass. Scheduler all-target Clippy passes with its
 `test-observability` feature. The default-only all-target attempt exposed
 integration tests using observability-only helpers; its failure is preserved,
-as is an initial overly qualified nextest filter that selected zero tests.
-Neither is counted as a passing test. Fresh-eyes review covers the invariant,
+as is an initial overly qualified nextest filter that selected zero tests. Neither is counted as a passing test. Fresh-eyes review covers the invariant,
 harness, race, production promotion and runtime consumer change. Evidence
 packet review independently verified all 102 rows, four source/executable
 identities, raw hashes and 43 artifacts, with no closure blocker.
 
 ## Counter results
 
-All deltas are percentages against the matching original baseline. Raw medians,
-ranges and all seven pairs for each row remain in the index/sidecar.
+All deltas are percentages against the matching original baseline.
 
 | Campaign | Action | Shape | Cohort | Owners | Work | Instructions | Cycles | CPU | A/A CPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

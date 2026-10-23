@@ -6,20 +6,17 @@ and evidence remain in Git history.
 Status: Candidate rejected; duplicate-flatten finding remains open
 
 The candidate skips the lower ordinary nonlocal/uncompressed byte flatten and
-rotates a version-byte chunk into the retained segment table in bounded steps.
-It retains physical payload addresses, admits complete wire width before mutation,
+rotates a version-byte chunk into the retained segment table in bounded steps. It retains physical payload addresses, admits complete wire width before mutation,
 and preserves lower finalization's logical byte charges with per-chunk offsets
 and exact-budget Pending transitions. Local/compressed paths remain unchanged.
 
 The private `selected_encode::perf::terminal_sink` driver feeds the real lower
 stream and then the consumer's bounded queue-copy algorithm (4096 bytes/32 chunks
 per slice), checking generic ETF output outside timing. This isolates the owning
-format/consumer copy boundary; it is not a scheduler/application benchmark.
-Both source sets use default-feature release unit-test executables. CPU 2,
+format/consumer copy boundary; it is not a scheduler/application benchmark. Both source sets use default-feature release unit-test executables. CPU 2,
 seven alternating A/A pairs followed by seven alternating A/B pairs, hardware
 counter units and >=99.5% scheduling, host snapshots around every leg, and
-matching work digests are controlled by `scripts/perf-fixed-compare.py`.
-Concurrent workflow tests were active, so timing remains loaded-host evidence.
+matching work digests are controlled by `scripts/perf-fixed-compare.py`. Concurrent workflow tests were active, so timing remains loaded-host evidence.
 
 | Workload | A/A CPU % | A/B instructions % | A/B cycles % | A/B CPU % |
 | --- | ---: | ---: | ---: | ---: |
@@ -42,14 +39,8 @@ that scheduler-dispatch cost, so these tuples are already worse before it.
 Forty-three ETF tests and clippy passed before removal. Thirteen affected
 interpreter tests over real `.beam` fixtures passed, including fun round-trips,
 a live pinned-OTP duplicate-fun comparison and native-record ETF bytes. Those
-checks establish output/ownership correctness, not reduction equality.
-Fresh-eyes review caught the first lower byte-accounting mistake; it was fixed
+checks establish output/ownership correctness, not reduction equality. Fresh-eyes review caught the first lower byte-accounting mistake; it was fixed
 before measurement, then the full consumer contract issue justified removal.
-
-The [raw packet](etf-default-segments-audit-2026-10-14.json) retains every sample,
-command, environment, digest and input count. Source tags
-`perf/etf-default-framing/baseline` and `candidate` freeze both sides; the rejected
-kernel is also retained as `perf-rejected/dreamvm-etf/preserved-default-chunks`.
 
 The duplicate-copy finding remains open. The next design should complete a
 version-prefixed contiguous buffer in the lower stage and move that buffer to

@@ -1,12 +1,10 @@
 # Empty trace-retirement hint rejected, 2026-10-15
 
 Reject the private atomic empty-queue hint. The complete retained gen_server
-comparison produces identical results, but every A/B metric range overlaps.
-No qualified improvement justifies the additional derived state and
-synchronization obligations. Preserve the committed experiment and raw
-evidence in Git; remove its feature, hint and inactive selection.
+comparison produces identical results, but every A/B metric range overlaps. No qualified improvement justifies the additional derived state and
+synchronization obligations. Remove the experiment feature, hint and inactive selection.
 
-The [complete samples and identities](trace-retirement-empty-2026-10-15.json)
+The complete samples and identities
 use ordinary release products from the same frozen
 `experiment/trace-retirement-empty` source. Only the direct default-off
 `dreamvm-bif-erlang/perf-trace-retirement-empty` feature differs. There is no
@@ -15,8 +13,7 @@ facade forwarding or production activation.
 ## Source question and controls
 
 The [earlier gen_server profile](genserver-attribution-2026-10-15.md)
-motivates an empty-pop fast path at the actual trace-session retirement queue.
-The candidate publishes a derived pending hint under the original queue lock
+motivates an empty-pop fast path at the actual trace-session retirement queue. The candidate publishes a derived pending hint under the original queue lock
 before the existing scheduler wakes. Pop clears it under that same lock only
 when the original queue becomes empty. An observed false avoids the queue
 lock; the queue itself remains authoritative.
@@ -31,13 +28,11 @@ review pass. Semantic validity alone does not establish a performance benefit.
 All active workers acknowledge a CPU pause; the integrator checks that no
 build or test process remains. Commands run on CPU 2, with powersave observed
 before and after. Both warmups, seven A/A pairs and seven interleaved A/B pairs
-return exactly `300000` on the unchanged `ping_pong_bench:run(300000)` input.
-Workers resume immediately after the comparison finishes.
+return exactly `300000` on the unchanged `ping_pong_bench:run(300000)` input. Workers resume immediately after the comparison finishes.
 
 Child CPU is Linux wait4 user-plus-system CPU for the CLI. User-mode hardware
 counters and scheduled perf task-clock include its Python observation wrapper
-and CLI. Startup, all authored request/reply work and shutdown remain timed.
-This is a same-source local comparison without historical or pinned-OTP timing
+and CLI. Startup, all authored request/reply work and shutdown remain timed. This is a same-source local comparison without historical or pinned-OTP timing
 controls, rather than a refreshed recovery row.
 
 | Metric | A/A control medians | A/A change | A/B control | A/B candidate | A/B change |

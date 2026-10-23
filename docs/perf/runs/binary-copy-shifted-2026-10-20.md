@@ -5,9 +5,8 @@ copies peel partial destination boundaries and combine source bytes for the
 interior instead of writing each bit separately. This follows pinned OTP's
 `erts_copy_bits_fwd` in `erts/emulator/beam/erl_bits.c`.
 
-The [raw samples](binary-copy-shifted-2026-10-20.json.zst) establish a direct-crate
-improvement for direct copies and fitting, growing and copy-on-write appends.
-They do not refresh an original whole-runtime recovery row.
+The measurements establish a direct-crate
+improvement for direct copies and fitting, growing and copy-on-write appends. They do not refresh an original whole-runtime recovery row.
 
 ## Source and method
 
@@ -16,8 +15,7 @@ Both frozen release unit-test executables come from experiment source
 `477b013aedcdd032ffc8cdb51a224d7b17a030ec` and erly
 `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e`. The baseline uses the existing
 per-bit path. Only the private test configuration
-`--cfg dreamvm_copy_bits_candidate` enables the candidate in its real callers.
-The accepted production cut removes that configuration and measurement harness;
+`--cfg dreamvm_copy_bits_candidate` enables the candidate in its real callers. The accepted production cut removes that configuration and measurement harness;
 Git retains the experiment source. These are optimized unit-test executables,
 including their test-only instrumentation, rather than ordinary CLI products.
 
@@ -51,13 +49,11 @@ one-bit prefix throughout their append sequence. Growing and copy-on-write
 cases append 8 MiB in total across populated owners, each containing a
 same-size prefix plus one bit before the append. Copy-on-write snapshots stay
 live through commit and retain their original bytes. The aligned control
-copies a 1 MiB window repeatedly. Environment filters and exact commands are
-in the raw artifact.
+copies a 1 MiB window repeatedly.
 
 ## Results
 
-Changes compare A/B medians. CPU entries are baseline/candidate milliseconds.
-RSS entries are changes in peak RSS; overlapping ranges do not establish a
+Changes compare A/B medians. CPU entries are baseline/candidate milliseconds. RSS entries are changes in peak RSS; overlapping ranges do not establish a
 footprint improvement.
 
 | Workload and chunk | Instructions | Cycles | Child CPU, ms | Peak RSS |
@@ -79,15 +75,13 @@ footprint improvement.
 The largest absolute A/A child-CPU median change is 0.34%. The unaligned
 improvements are far outside that control variation. The initial aligned
 CPU increase of 0.17% has overlapping ranges, so the integrator extends that
-control to 21 A/A and 21 A/B pairs with four times the work per sample.
-Extended A/B changes are +0.001% instructions, +0.039% cycles and -0.004%
+control to 21 A/A and 21 A/B pairs with four times the work per sample. Extended A/B changes are +0.001% instructions, +0.039% cycles and -0.004%
 child CPU (345.802/345.787 ms). CPU ranges overlap at 244.631 to 351.769 ms
 and 244.357 to 350.663 ms; the extended A/A CPU change is -0.18%. This gives
 no aligned-path regression signal or precise timing-equivalence claim.
 
 The algorithm allocates no scratch and changes no owner allocation call or
-chosen backing capacity. The raw output records retained case-slot and
-initial backing capacities for the owner workloads. Allocation counts are
+chosen backing capacity. Allocation counts are
 not instrumented; peak-RSS ranges overlap. No memory saving is claimed.
 
 ## Retained correctness
@@ -95,8 +89,7 @@ not instrumented; peak-RSS ranges overlap. No memory saving is claimed.
 The exhaustive direct test compares every source and destination offset,
 empty and short extents, exact slice ends, existing prefixes, suffix bytes
 and final low padding against an independent bitwise oracle. Fitting, growing
-and copy-on-write tests use the production helper and preserve snapshots.
-Both experiment configurations pass the complete release measurement smoke
+and copy-on-write tests use the production helper and preserve snapshots. Both experiment configurations pass the complete release measurement smoke
 with equal combined digest `e2accfeb6f389d07`. Fresh Luna and Sol reviews find
 no copying or bounds defect. The private experiment configuration and harness
 are removed after the decision.

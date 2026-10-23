@@ -48,8 +48,7 @@ later iteration pays only the compile. With boot measured separately at N=0:
     first-load = (N=1 - N=0) - marginal
 
 `perf stat -r 5 -e task-clock:u,cycles:u,instructions:u`, DREAM at its default
-config and OTP pinned `+S 1:1 +sbwt none` per the cross-VM comparability rules.
-The host carried other lanes throughout, which is why the verdict rides on
+config and OTP pinned `+S 1:1 +sbwt none` per the cross-VM comparability rules. The host carried other lanes throughout, which is why the verdict rides on
 `instructions:u` and the wall figures are labelled as colour.
 
 ## Counters
@@ -90,8 +89,7 @@ re-parse to find, and the profile below puts all zlib work at 1.33%.
 
 The decisive control is in the failing test's own configuration: a cold VM whose
 **first** compile is the three-line module, so it pays the entire
-compiler-chain first-load and almost no compile, finishes in **1.375s**.
-Against 45.4s for the 58-line module in the same arm, first-load is 3% of what
+compiler-chain first-load and almost no compile, finishes in **1.375s**. Against 45.4s for the 58-line module in the same arm, first-load is 3% of what
 the test was waiting for. The other 97% is the compile.
 
 The same control settles the comparison that prompted the question. The Elixir
@@ -126,8 +124,7 @@ forms.
 ## Build arms
 
 Marginal instructions and task-clock per compile, all release builds of the
-`dreamvm` CLI on the same embedded OTP profile, so only the feature set differs.
-The first two rows are the `-r 5` run above; the two feature-stripped builds were
+`dreamvm` CLI on the same embedded OTP profile, so only the feature set differs. The first two rows are the `-r 5` run above; the two feature-stripped builds were
 sampled at `-r 2`, which is enough for differences of this size and not enough to
 read a few percent off.
 
@@ -152,8 +149,7 @@ the 45.4s the test measured.
 
 **The JIT is a net instruction loss on this workload.** Between the second and
 third rows it costs 58% more instructions and returns 6% of wall (the shipped row
-also carries jemalloc, so this is a feature-set A/B rather than a clean JIT one).
-That is the big-code, low-reuse case: a compile touches a great many compiler
+also carries jemalloc, so this is a feature-set A/B rather than a clean JIT one). That is the big-code, low-reuse case: a compile touches a great many compiler
 functions a handful of times each, so Cranelift's 28.6% of the profile is largely
 compiling code that will not be re-entered enough to repay it. It is consistent
 with what [the JIT admission-policy experiment](../experiments/jit-admission-policy.md)

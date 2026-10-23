@@ -21,8 +21,7 @@ The baseline is DREAM `8a6c3530d0767c010984f71ac766b168de310a9d`;
 construction is `48b359f5f7a3482aaa08fd744d3638627a37ae7e`; subtraction is
 `fa693d0ebde570199315beb088a3c65c6c488c29`. Both candidates share that baseline
 and erly `76b9f48a2cfbeb146241be1eaab4dcd58ecaa6f4`. Each candidate is measured
-separately against that baseline; the combined integration is not timed.
-All are ordinary release CLI products built with Rust 1.95.0 and
+separately against that baseline; the combined integration is not timed. All are ordinary release CLI products built with Rust 1.95.0 and
 `CARGO_BUILD_JOBS=2`:
 
 ```text
@@ -44,8 +43,7 @@ snapshots and lockfile identities match the recorded inputs.
 
 The first baseline packaged an ignored crash-dump CBOR file. It was never
 timed. The file is moved outside the checkout with its original bytes/hash
-preserved, and the clean baseline is rebuilt and frozen before measurement.
-Final independent QA checks every source-bundle entry against the respective
+preserved, and the clean baseline is rebuilt and frozen before measurement. Final independent QA checks every source-bundle entry against the respective
 Git tree: all three contain 3,653 tracked entries, with no stale or ignored
 extras. Embedded OTP, Elixir and boot-image payloads are byte-identical.
 
@@ -67,8 +65,7 @@ Constructor nested uses 256 compound keys containing 40-association inner maps,
 plus distinct integer/float keys, to check duplicate-last construction,
 common-value construction and right-wins merge. Subtraction builds equal,
 independently allocated 33-association maps and runs 1,000 subtraction calls while
-checking first-occurrence multiplicity and exact integer/float distinctions.
-Its tiny/scalar controls retain the same repetition count. Pinned OTP input
+checking first-occurrence multiplicity and exact integer/float distinctions. Its tiny/scalar controls retain the same repetition count. Pinned OTP input
 checks and both-product functional smokes preserve the exact expected outputs.
 
 ## Results
@@ -107,11 +104,9 @@ these simpler complete consumer cuts. RSS ranges overlap; only RSS is observed,
 with no allocation-count, allocator-byte or memory-saving claim.
 
 The AMD RYZEN AI MAX+ 395 host pins work to CPU 8, sibling 24, with a constant
-powersave governor, orchestration on CPU 0 and other workers held.
-Initial whole-host/CPU8/CPU24 busy fractions
+powersave governor, orchestration on CPU 0 and other workers held. Initial whole-host/CPU8/CPU24 busy fractions
 are 3.931%/98.467%/0.115%; confirmation is 3.143%/67.992%/0.104%, including
-workload occupancy. Raw load, topology and process records remain in the
-packet; worker holds are conversation-reported. Sampling cannot exclude
+workload occupancy. Sampling cannot exclude
 every brief unrelated task.
 
 ## Qualification and evidence
@@ -126,10 +121,6 @@ both frozen release peers and is not introduced by Constructor. The historical
 test-profile executable and temporary BEAM differ from these deterministic
 release replay artifacts, so this is not an exact historical reproduction.
 
-The [compressed packet](root-order-consumers-2026-10-22.json.zst) preserves
-exact source patches, build/profile/config/helper identities, raw Cargo JSON,
-input source/BEAM and oracle records, complete stdout/stderr, initial baseline
-correction and final QA, harness sources, host series, raw timing samples
-and independent correctness replay. ELF and raw crash-dump bytes are omitted;
+ ELF and raw crash-dump bytes are omitted;
 their identities remain. These bounded acceptance results do not establish an
 all-green corpus, original-benchmark recovery or full-goal acceptance.

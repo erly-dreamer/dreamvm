@@ -6,14 +6,6 @@ reconstructed historical interpreter and pinned OTP. Every integrated row still
 misses historical default performance in this round. This screen expands the
 known unfinished work; it does not establish recovery or small timing gains.
 
-The [commands, counters, outputs and identities](runtime-expanded-basket-2026-10-15.json)
-retain the ordinary release product frozen at
-`experiment/runtime-expanded-basket-20261015`. It includes event-driven native
-service, plain startup dictionaries, ordered host operations, receive-source
-revalidation, hosted exception reporting and the integrated upstream
-performance work. Scoped term-control execution remains disabled. Later native
-atom-guard and generated process-import work is absent.
-
 ## Method and comparators
 
 The integrator obtains CPU-hold acknowledgements from every worker, verifies
@@ -31,9 +23,7 @@ no command times out.
 
 Current and reconstructed historical products use Rust 1.95.0. Historical
 source originally pins Rust 1.94.0 and embeds OTP 29.0.1; current fixtures and
-the fresh stock OTP executable use 29.0.5. The sidecar retains historical
-source-archive/fingerprint provenance, fixture hashes and stock BEAM identity.
-These are product comparisons with those limits, not an isolated architectural
+the fresh stock OTP executable use 29.0.5. These are product comparisons with those limits, not an isolated architectural
 counterfactual. Whole-command measurements include each launcher, code
 admission, startup and shutdown; there is no boot subtraction.
 
@@ -77,8 +67,7 @@ spread across dispatch, generation validation, shared ownership, trace drain,
 allocation and semantic operations. Its leading individual self symbols are
 dispatch instruction (5.23 percent), run slot (3.83) and generation key (3.52).
 
-Inlining, shared helper symbols and unresolved addresses limit attribution.
-Read-loan self share does not isolate loan acquisition, and a flat symbol list
+Inlining, shared helper symbols and unresolved addresses limit attribution. Read-loan self share does not isolate loan acquisition, and a flat symbol list
 does not prove which caller incurs a cost. Inspect the complete binary scanner
 producer and consumer before changing source lending or adding state. Raw
 captures, commands, stdout, reports and hashes remain available.

@@ -6,13 +6,9 @@ from both discovery searches. Deferred Service improves, including the
 this does not qualify replacing all six pending indices with deques.
 
 Both peers use matched normal-library release builds and the same thirty
-inputs. Seven pinned interleaved A/A pairs precede seven A/B pairs per row.
-Workers own independent kernels on their final threads; whole-command CPU
+inputs. Seven pinned interleaved A/A pairs precede seven A/B pairs per row. Workers own independent kernels on their final threads; whole-command CPU
 includes setup, assertions and destruction. These are operation measurements,
-not application throughput. The [index](sched-pending-fifo-indexed-discovery-2026-10-15.json)
-and [raw packet](sched-pending-fifo-indexed-discovery-2026-10-15.json.zst)
-retain all samples, ranges, source/build identities, smoke digests, headers,
-RSS samples, controllers, disassembly and host snapshots.
+not application throughput.
 
 The host had intermittent background CPU activity before timing, including
 one 5-second interval with 9.037% busy time on CPU4. No Cargo/rustc/nextest
@@ -56,8 +52,7 @@ Positive percentages mean more work/time.
 | pids | 1024 | 0 | 1 | +0.400 | -0.060 | -0.111 | +0.026 | -0.076 |
 | pids | 1024 | 0 | 4 | +0.498 | +0.346 | -0.273 | -0.087 | -0.113 |
 
-All thirty smoke digests match and exact final order/membership agree.
-Requested capacities remain stable; the index header remains 80 versus 72
+All thirty smoke digests match and exact final order/membership agree. Requested capacities remain stable; the index header remains 80 versus 72
 bytes, or 48 extra bytes across six indices. These typed extents do not
 measure allocator usable bytes or establish RSS savings.
 

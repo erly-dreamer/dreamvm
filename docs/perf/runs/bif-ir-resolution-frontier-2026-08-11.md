@@ -40,8 +40,7 @@ benchmark does not call `function_at_ip` and supplies no measurement for its
 separate entry-IP index.
 
 The BIF registry shape explains the three miss costs. A hit hashes module,
-function, and arity. A registered-module miss stops after the function hash.
-An ordinary-module miss stops after the module hash. All use borrowed names
+function, and arity. A registered-module miss stops after the function hash. An ordinary-module miss stops after the module hash. All use borrowed names
 and allocate nothing.
 
 ## Opportunity decision
@@ -51,8 +50,7 @@ by 16.4% retired instructions. A separate train packet combined the
 `function_at_ip` entry-IP index with borrowing the callee name at the JIT hook
 and moved the local-call-dense `io_lib:format` row by 5.6%. The current IR
 probe measures neither of those changes, cannot apportion their integrated
-gain, and does not close their frontier. It asks only whether the older
-`resolve_function` name-and-arity index contains another material packet.
+gain, and does not close their frontier.
 
 The [performance plan](../../plans/otp-performance-gap-closure.md) normally
 requires either 5% full-row improvement or 20% owner-local improvement with a
@@ -67,11 +65,9 @@ candidate meets that bar:
 - the measured `resolve_function` steady work is already about 5 ns, with no
   remaining name-and-arity candidate that predicts material integrated work.
 
-The exact call funnel remains eligible when integrated counters select it.
-The intercept chain and JIT-hook motivation are expiring runtime authorities,
+The exact call funnel remains eligible when integrated counters select it. The intercept chain and JIT-hook motivation are expiring runtime authorities,
 not targets for another local shortcut. The unmeasured entry-IP index remains
-open to a future counter-selected audit rather than inheriting this rejection.
-The next independent compiler lane is therefore the scaled EEx and Plug
+open to a future counter-selected audit rather than inheriting this rejection. The next independent compiler lane is therefore the scaled EEx and Plug
 attribution already named in the performance plan, not another registry or
 name-and-arity resolver microbenchmark.
 

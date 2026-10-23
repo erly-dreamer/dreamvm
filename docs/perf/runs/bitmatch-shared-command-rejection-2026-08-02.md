@@ -33,24 +33,20 @@ retained static `sum32/2` definition; and the real bit-syntax equivalence
 fixture. The candidate also passed the repository gate before measurement.
 
 An observability-only hit counter proved that the exact candidate branch ran
-once per successful field. That counter is not present in production builds.
-Its measured call added 23 instructions and 6 branches per field, enough to
+once per successful field. That counter is not present in production builds. Its measured call added 23 instructions and 6 branches per field, enough to
 distort the candidate comparison. The final decision therefore uses a second
 binary with only that new hit-counter call suppressed. All existing tier,
 match-attempt, helper-entry, uniqueness, commit, and rollback counters remained
 enabled and exact.
 
 The proof binary had SHA-256
-`c780c0a11ab8db2eda82dd440e73303d88c51b94aec431744f0542310882e627`.
-The production-equivalent measurement binary had SHA-256
-`ba4fc4b3e4116cd72e4bf61f502c0aaf97cf374f6b77cc386af01987c2de51bf`.
-The baseline binary had SHA-256
+`c780c0a11ab8db2eda82dd440e73303d88c51b94aec431744f0542310882e627`. The production-equivalent measurement binary had SHA-256
+`ba4fc4b3e4116cd72e4bf61f502c0aaf97cf374f6b77cc386af01987c2de51bf`. The baseline binary had SHA-256
 `e440fcb1a5ace772e164ae35ae3e0962f8d735416151c906a459b2b45096271a`.
 
 ## Measurement
 
-The quiet-host run used the maintained real `jit_bitmatch:sum32/2` fixture.
-Nine rounds alternated baseline and candidate order. Within each arm, mode
+The quiet-host run used the maintained real `jit_bitmatch:sum32/2` fixture. Nine rounds alternated baseline and candidate order. Within each arm, mode
 order also alternated. Every measured invocation walked a 1 MiB binary 64
 times, extracting 16,777,216 fields. A matched zero-iteration process removed
 loader, compiler, warmup, and process startup work from each sample.
@@ -93,7 +89,6 @@ AOT, and profile campaigns would not change that necessary-gate failure.
 - Preserve the generic shared command engine as the semantic implementation.
 - Use BM-7 to re-rank the next native subject from global measured gaps.
 
-This result also changes how future exact-path counters should be designed.
-Per-operation proof counters can materially perturb a small hot loop. Use
+This result also changes how future exact-path counters should be designed. Per-operation proof counters can materially perturb a small hot loop. Use
 them to certify activation, then make the retain decision with a
 production-equivalent binary in which the proof-only counter is absent.

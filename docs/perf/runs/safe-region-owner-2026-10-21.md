@@ -2,8 +2,7 @@
 
 Select the simpler safe RegionSet owner. The ordinary CLI candidate improves
 child CPU on the measured fixed work, while retaining a material whole-worker
-memory cost for float-heavy receivers: +9.727% median paired PSS at 50K.
-This accepts that measured cost; it does not qualify original-basket recovery.
+memory cost for float-heavy receivers: +9.727% median paired PSS at 50K. This accepts that measured cost; it does not qualify original-basket recovery.
 
 The source cut removes the raw RegionSet kernel in favor of a safe core,
 initialized buffers and typed cold seats. It retains one logical owner, exact
@@ -17,8 +16,6 @@ preserving Minor or S5 completion.
 | Baseline | `ded6c3135a88e98c0ffa157823edeaf5a6c887af` | `perf/safe-owner-physical-baseline-2026-10-21` | `4cafc272baaba55dcf127a695f9fb05230a8b0c9ace090002949f4d55e4880ca` |
 | Candidate | `53bc92b676e8222a77f324d2ffabf9a52df745d5` | `perf/safe-owner-physical-candidate-2026-10-21` | `9d0bba6ffcfd3aa348868646694332f2e6fdf4296d63bb665b967c03b261359d` |
 
-The [raw packet](safe-region-owner-2026-10-21.json.zst) retains the frozen
-identities, commands, correctness outputs, accepted records and failed attempts.
 Both products use Rust 1.95, opt-level 3, debug assertions and overflow checks
 disabled, and erly
 `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e`. CLI features are
@@ -29,7 +26,7 @@ and identical committed BEAM fixtures under pinned OTP 29.0.5.
 
 ## Fixed-work CPU
 
-The completed packet is cache2 `tmp/safe-owner-cpu-screen/run-1`. All nine
+All nine
 A/B/OTP correctness checks and all 90 records are valid. Each case has seven
 A/A and seven interleaved A/B pairs plus one warmup per product. CPU is actual
 CLI-child wait4 user plus system time, including startup; RSS is also the
@@ -47,12 +44,9 @@ product medians. These fixed-work gains are not original-basket recovery.
 
 ## Receiver density
 
-The completed packet is cache2
-`safe-owner-density-ded6-vs-53bc-10k50k-qualified`. It retains 48 valid packets:
+The density campaign has 48 valid observations:
 two baseline-control packets and seven A/B pairs per payload, each at 10K and
-50K workers with pinned OTP. These supply 192 accepted runtime observations.
-Two pressure-invalid attempts remain retained and excluded as whole packets.
-Float and mixed payloads are generated inside each receiver (256 floats or
+50K workers with pinned OTP. These supply 192 accepted runtime observations. Two pressure-invalid attempts are excluded as whole observations. Float and mixed payloads are generated inside each receiver (256 floats or
 64 mixed tuples). Each receiver performs one full collection before readiness
 and another after its payload probe. Identity does not rely on
 `process_info(Pid,messages)` copies.
@@ -66,8 +60,7 @@ zero-worker reading, divided by the worker count. PSS is proportional set size.
 | Floats | 103.75528 | 113.88496 | +4.605% | +9.727% |
 | Mixed | 99.75904 | 100.60208 | -1.783% | +0.845% |
 
-The float 50K paired range is +9.355% to +10.083%, with A/A +0.131%.
-This is a material whole-worker retention cost when holding 256 floats, not
+The float 50K paired range is +9.355% to +10.083%, with A/A +0.131%. This is a material whole-worker retention cost when holding 256 floats, not
 an isolated float-object size measurement. Mixed 50K ranges from -0.484% to
 +0.922% and changes sign across counts; it is near flat and establishes
 neither a saving nor noninferiority. Each payload/count has only one memory
@@ -85,7 +78,7 @@ PSI, swap, cleanup and address-space guards. Empty A/B pass in the first
 16 GiB phase after four earlier baseline pressure failures. The final float
 baseline passes on its first attempt; the candidate passes on final attempt
 three, after five original, twelve continuation and two final pressure-failed
-attempts. Every failed attempt remains retained.
+attempts. The failed attempts do not contribute accepted observations.
 
 | Payload | Baseline PSS KiB/worker | Candidate PSS KiB/worker | Baseline-run OTP PSS KiB/worker | Candidate-run OTP PSS KiB/worker |
 | --- | ---: | ---: | ---: | ---: |
@@ -106,8 +99,7 @@ Failed chunks observe roughly 0.8 GiB MemFree despite 101 to 104 GiB
 MemAvailable. Whole-attempt records include kswapd file reclaim, compaction
 and THP fallback; these observations do not prove an exact cause. Repetition
 changes and prepares host state. Eventual valid 100K viability therefore does
-not establish cold-host reliability or an unbiased 100K cost comparison.
-No budget, OOM or swap failures are observed in the supplied record.
+not establish cold-host reliability or an unbiased 100K cost comparison. No budget, OOM or swap failures are observed in the supplied record.
 
 The safe physical owner is selected with the measured float-heavy density
 cost visible. This is a maintainer-only implementation change with no public

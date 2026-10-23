@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+ROOT=${PACKET_ROOT:?set PACKET_ROOT to an external working copy of this prototype}
+# Copy this historical prototype packet outside the checkout before running it.
+if git -C "$ROOT" rev-parse --show-toplevel >/dev/null 2>&1; then
+  echo "copy this packet to a working directory outside any Git checkout" >&2
+  exit 1
+fi
 export CARGO_TARGET_DIR="$ROOT/target"
 export TMPDIR="$ROOT/tmp"
 mkdir -p "$CARGO_TARGET_DIR" "$TMPDIR" "$ROOT/artifacts"

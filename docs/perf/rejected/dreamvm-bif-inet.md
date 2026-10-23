@@ -28,15 +28,6 @@
   timed in that second campaign. The original twelve numerical results retain
   their original source scope; they were not replayed at the later source.
 
-The [compressed metric evidence](../experiments/inet-socket-exit-associations-2026-10-15/evidence/global-index-rejected-2026-10-15.tar.gz)
-contains all 420 raw records, original validation receipts, both source/build
-bindings, inputs and actual controller/helper scripts. Its SHA-256 is
-`e199cbabf96c2d994f8a917843714db6648ae42f51c9e5a99169598b2620a0cd`
-(3,469,997 bytes). Executables and full source/history archives are preserved
-externally; the repository packet retains ELF hashes/sizes and source hashes,
-not executable bytes or Git bundles. Preparation descriptions remain original;
-completed raw rows and their validation receipts establish measured coverage.
-
 Every command was pinned to CPUs 2–5; one-owner work runs on CPU 2 and four-owner
 work runs on CPUs 2/3/4/5. Root admitted timing only after all workers stopped
 builds/tests/OTP/workloads and the host precheck passed. Every command inherited
@@ -110,8 +101,8 @@ I/O costs. Zero-socket exits also show no index benefit.
 The controller-close row's CPU ranges overlap despite its positive median;
 its instruction/cycle regressions have disjoint ranges. Do not promote that
 noisy CPU point into a precise latency claim. One-socket unrelated cycles
-barely overlap; retain the full ranges in raw evidence rather than claiming
-uniform disjointness for every improvement. The two four-home rows include
+barely overlap, so uniform disjointness is not established for every
+improvement. The two four-home rows include
 scheduler construction and real halt/retirement, so their ratios do not prove
 scheduler scaling or isolated exit speed.
 
@@ -130,7 +121,7 @@ pair, not socket memory or comparisons across source checkpoints.
 
 - **Source:** The rejected private kernel, feature, registration/controller
   fields and candidate-only hooks/tests are deleted; coherent experiment source
-  remains in Git history and exact frozen source/binary bindings. This sketch
+  remains in Git history. This sketch
   identifies the actual mechanism without adding a new tag or runtime selector:
 
   ```text

@@ -22,9 +22,7 @@ the actual route count.
 
 Both source peers use the same default-feature release build and driver. Every
 row runs seven alternating A/A pairs followed by seven alternating A/B pairs,
-on CPU 2 or CPUs 2 and 3 under two readers. Counter units, >=99.5% scheduling,
-digests, source tags, executable hashes and host snapshots are retained by the
-fixed runner. No Rust compilation ran during measurement.
+on CPU 2 or CPUs 2 and 3 under two readers. The fixed runner checks counter units, >=99.5% scheduling and work digests. No Rust compilation ran during measurement.
 
 S is registry count and K is flag/event-eligible membership count. The expired
 and self cases can reserve K slots but emit zero routes; off events reserve none.
@@ -66,24 +64,10 @@ operations plus one correctness snapshot remove exactly 101 allocation calls
 when S>0 and K=0, including off events. Other cases have the same allocation
 count. Retained output capacity at S=256 falls from 24,576 bytes to zero for
 K=0, or 96 bytes for K=1, and remains 24,576 bytes for K=S. Expired destinations
-with K=1 retain the same conservative 96-byte bound even when no route emits.
-These capacity bytes are returned Vec backing, not a transitive owner census;
+with K=1 retain the same conservative 96-byte bound even when no route emits. These capacity bytes are returned Vec backing, not a transitive owner census;
 profiler peak/RSS and timings include its own overhead.
 
-The single-row case retains the same destination and adds iterator/count
-control; multiple eligible rows also repeat membership lookups. Its common
-fully traced regressions reject this implementation. The source is absent from
-the accepted worktree and retained at
-`perf-rejected/dreamvm-trace/count-before-message-retention`. Baseline source is
-`perf/trace-message-routes/baseline`, and the candidate is
-`perf/trace-message-routes/counted`. The
-[packet](trace-message-counted-2026-10-14.json) retains all timing samples,
-compiler, commands, digests, capacities, allocation counts and native profile
-paths. Fresh-eyes review found no correctness blocker; measurement rejects the
-cost trade rather than resolving the genuine overreservation finding.
-
-Owning trace tests, formatter and all-target clippy qualify the experiment.
-No runtime consumer or production selector was added. Next qualification should
+Owning trace tests, formatter and all-target clippy qualify the experiment. No runtime consumer or production selector was added. Next qualification should
 cache borrowed eligible rows to avoid repeated lookups while preserving complete
 capacity admission before destination retention. Trace F6 remains open, with no
 backlog deferral. Documentation effect is private experiment evidence only.

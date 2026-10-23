@@ -4,14 +4,13 @@ A repeat after keyed host storage, inline map-origin pairs and borrowed
 process scopes still supplies only a fresh-VM baseline before deliberate
 interruption after about 155 seconds. It does not establish populated density,
 reclamation, shutdown or 100K behavior. The
-[identity, partial result and profile](native-population-keyed-2026-10-15.json)
-preserve the exact ordinary release executable and raw artifacts.
+identity, partial result and profile
+identify the measured ordinary release executable.
 
 All workers acknowledge a CPU pause, no Cargo, rustc or nextest process
 remains, and CPU 2 retains its powersave governor. The original SDK example,
 Linux observer and population inputs remain unchanged. Baseline has one
-process, zero occupied BEAM heap words, empty queues and no capture drops.
-Public memory statistics do not cover Rust allocation or allocator metadata.
+process, zero occupied BEAM heap words, empty queues and no capture drops. Public memory statistics do not cover Rust allocation or allocator metadata.
 
 A five-second diagnostic profile records 930 user-cycle samples with no loss:
 

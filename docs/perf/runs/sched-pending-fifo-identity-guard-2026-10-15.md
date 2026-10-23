@@ -1,19 +1,13 @@
 # Pending FIFO identity-rotation guard comparison
 
-The identity guard preserves a singleton suffix without remove/push_back.
-This shape remains slower on small real Service operations and the full
+The identity guard preserves a singleton suffix without remove/push_back. This shape remains slower on small real Service operations and the full
 pending_pids drain. Large-backlog improvements do not qualify its common
 small-queue costs. Indexed discovery is a separate, still untested revision.
 
 Both peers use the same normal-library release workload and inputs. Each
-row has seven pinned interleaved A/A pairs followed by seven A/B pairs.
-One or four workers each own an independent kernel; these are operation
+row has seven pinned interleaved A/A pairs followed by seven A/B pairs. One or four workers each own an independent kernel; these are operation
 measurements, not shared-VM or application throughput. CPU is child user plus
-system time. Source snapshots, build features, all samples, smoke results,
-host metadata, assembly diagnostics and process RSS samples are embedded in
-the [raw packet](sched-pending-fifo-identity-guard-2026-10-15.json.zst).
-The [index](sched-pending-fifo-identity-guard-2026-10-15.json) binds hashes and
-contains medians and ranges. Positive changes mean more work/time.
+system time. Positive changes mean more work/time.
 
 | Work | Population/owner | Prefix | Owners | AB instructions % | AB cycles % | AB CPU % | AA cycles % | AA CPU % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -55,5 +49,4 @@ RSS savings. All thirty smoke digests match between peers.
 
 Post-campaign assembly shows out-of-line iterator helpers in the deque
 discovery searches where Vec searches are inline. This is a concrete lead
-for a separate indexed-discovery candidate, not proof of the entire cost.
-The guard shape is rejected on its own matched measurements.
+for a separate indexed-discovery candidate, not proof of the entire cost. The guard shape is rejected on its own matched measurements.

@@ -5,16 +5,13 @@ integrated production qualification or proof that the recovery goal is met.
 
 ## Comparison boundary
 
-The historical product is DREAM `1461a5bf5` paired with erly `9fdd1a60d`.
-Reconstructed sources and the saved default and interpreter executables are
-under `/home/devuser/dream-main-disk/tmp/c1-post-closeout-perf/before/` and its
+The historical product is DREAM `1461a5bf5` paired with erly `9fdd1a60d`. Reconstructed sources and the saved default and interpreter executables are
+under `<working-directory>` and its
 parent. The provenance record is
-`/home/devuser/dream-main-disk/tmp/c1-c3-broader-perf-2026-10-11/identity.txt`.
-The current spike branch is `work/c1-c3-perf-fix-spike`.
+`<working-directory>`. The current spike branch is `work/c1-c3-perf-fix-spike`.
 
 The complete matched recovery basket below uses the frozen ordinary release
-at `f27dc9532`, before the subsequent metadata and entry-adapter changes.
-One serialized CPU-2 round executes the retained inputs through current,
+at `f27dc9532`, before the subsequent metadata and entry-adapter changes. One serialized CPU-2 round executes the retained inputs through current,
 historical default, and historical interpreter binaries. Every command
 finishes successfully and complete stdout agrees. These whole-command CPU
 times include startup. The basket is a subset of the release obligations;
@@ -41,20 +38,11 @@ that messaging, ETF, and parser losses cannot all be attributed to lost JIT
 coverage. The historical product also changes allocator and other components;
 this table does not isolate one architectural change.
 
-Raw configuration, result JSON, stdout, counters, and frozen executables live
-under `/home/devuser/dreamvm-secondary-audit/`. The basket's compact source
-record is `alias-and-counter-final-original-metrics.json`; detailed command
-records are under `results/alias-and-counter-final-original-basket/`.
-
-The repository retains the [comparison JSON](c1-c3-recovery-spike-2026-10-14.json)
-and [exact input configuration](c1-c3-recovery-spike-2026-10-14-config.json).
-
 ## Decisive local effects
 
 - Reusing the original prepared `ok` atom owner cuts the matched same-erl
   four-scheduler full-counter CPU from 4.241695 to 1.588575 seconds and wall
-  time from 1.467577 to 0.815817 seconds. Instructions fall only 0.150 percent.
-  Sampled atom clone/drop read-modify-write traffic and this result support
+  time from 1.467577 to 0.815817 seconds. Instructions fall only 0.150 percent. Sampled atom clone/drop read-modify-write traffic and this result support
   shared ownership contention as a major cause. This launcher boundary is
   separate from the direct CLI counter rows above. Old S4 CPU is 0.888735
   seconds, so the local win does not establish parity.
@@ -96,8 +84,7 @@ instrumented inputs, not an isolated speedup opportunity.
 
 Forcing fullsweep-after-zero improves current diagnostic decode CPU by about
 22 percent while the old control stays near flat. It changes policy, liveness,
-collection counts, and observable metadata. It is not a retained recovery fix.
-Preserving old storage within B5 has not been prototyped; separate allocation
+collection counts, and observable metadata. It is not a retained recovery fix. Preserving old storage within B5 has not been prototyped; separate allocation
 is a candidate, not a proven necessity.
 
 A temporary construction census at `5c11a0ff2` observes 607 moving generated
@@ -109,8 +96,7 @@ shape, and direct-capacity misses need separate attribution.
 
 Those counts overlap other work and cover only named moving paths. They are
 not CPU shares or proof that each attempted word is physically copied. The
-diagnostic source and executable are isolated from the ordinary release.
-Do not add these volumes to collector volumes or treat census timing as a
+diagnostic source and executable are isolated from the ordinary release. Do not add these volumes to collector volumes or treat census timing as a
 performance result.
 
 ## Interpretation limits

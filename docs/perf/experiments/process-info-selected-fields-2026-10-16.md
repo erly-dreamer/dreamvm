@@ -27,7 +27,7 @@ local build configuration and environment. Cargo may truthfully label the
 bench driver `test=true`. Bind actual ELF and helper/tool hashes before any
 work; no old artifact can stand in for a new fixture/source revision.
 
-The separate input file fixes twelve rows before data:
+The fixed workload uses:
 
 | Query | Population per target | Aggregate queries | Homes |
 | --- | --- | --- | --- |

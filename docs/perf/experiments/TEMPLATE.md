@@ -2,7 +2,11 @@
 
 Use this template when a comparison needs a durable explanation. A simple
 local fix can use a dated result and its commit rationale. Record enough to
-reproduce the decision, without a transcript of every iteration.
+reproduce the decision, without a transcript of every iteration. Keep useful raw
+output in a working directory outside the repository. Do not commit session
+JSON/JSONL, compressed dumps, logs, profiles, or host and environment inventories.
+Review this summary for host paths, identifiers, and incidental environment
+details before committing.
 
 ## Question
 
@@ -25,6 +29,8 @@ that pays for it. Readability can justify a neutral change, not an unexplained
 regression. There is no fixed percentage threshold.
 
 Name the retained change or why the candidate was rejected, what remains
-unproven, and when to reopen. Remove losing runtime source and keep evidence in
-Git or dated artifacts. Do not require a permanent branch, selector, observer,
+unproven, and when to reopen. Remove losing runtime source and keep a concise
+sanitized Markdown finding, replay commands, relevant settings, and small useful
+tables. Permanent raw
+receipts are not required. Do not require a permanent branch, selector, observer,
 or new full-suite run merely to record a negative result.

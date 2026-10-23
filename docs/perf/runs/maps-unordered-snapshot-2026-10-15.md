@@ -12,16 +12,13 @@ The owning normal release libraries use opt3, debug0, `test=false`, with debug
 assertions and overflow checks off. Both 379-artifact graphs contain no
 `test-observability` feature and normalize identically after removing only the
 owning maps decision flag. The frozen executables are 70,139,560 bytes before
-and 70,123,504 bytes after. Full identities, source/configuration/environment
-bindings, helpers and raw records remain in the external packet:
-`/home/dhedlund/dream-slot-1-disk/perf/maps-unordered-snapshot-current-2026-10-15`.
+and 70,123,504 bytes after.
 
 The ordinary source subsequently passed the maps differential (33 probes), all
 eight original-root laws, formatter, docs compilation and affected Clippy. Its
 normal release executable passed all twelve full-work order replays and matched
 all 379 normalized artifacts from the measured candidate. That executable is
-70,139,496 bytes; the feature-peer sizes above describe the measured builds.
-These later replays add semantic qualification, with no new comparative timing.
+70,139,496 bytes; the feature-peer sizes above describe the measured builds. These later replays add semantic qualification, with no new comparative timing.
 
 Twelve fixed inputs ran on CPU 2 with one symmetric warm pair, seven A/A pairs
 and seven interleaved A/B pairs each: 360 successful records. CPU is wait4 child
@@ -55,10 +52,7 @@ for CPU, instructions and cycles, with every pair faster. All six control rows
 have overlapping CPU/I/C ranges. In particular, retain bulk-scalar1024 CPU
 +1.007% and keys/values CPU +0.128%, each adverse in five pairs; those controls
 do not establish a gain. Across rows, A/A median shifts range from −0.761% to
-+0.735% CPU, −0.046% to +0.025% instructions, and −0.182% to +1.039% cycles.
-These are observed repeatability ranges, not confidence intervals. The packet’s
-`resident-query-independent-statistical-audit.json` retains each metric’s full
-A/A and A/B min/max and all seven paired deltas.
++0.735% CPU, −0.046% to +0.025% instructions, and −0.182% to +1.039% cycles. These are observed repeatability ranges, not confidence intervals.
 
 The compound1024-next row has a real whole-process peak-RSS cost:
 59,940 KiB [59,760, 60,460] → 61,908 KiB [60,688, 62,156], +1,968 KiB
@@ -72,12 +66,10 @@ is established.
 All 24 reduced and 24 full-work semantic replays passed, followed by exact full
 association-order verification on every timed record: 547,710 association
 indices checked across 360 outputs. Each real fixture also checks complete
-key/value graphs, population and repeated order within its original VM map.
-Scalar labels describe keys; values retain their compound graph.
+key/value graphs, population and repeated order within its original VM map. Scalar labels describe keys; values retain their compound graph.
 
 The eight companion laws use the identical committed source/3 builder, its
-original live dictionary root and a fresh original resident lease at each stage.
-They establish Flat for bulk scalar 0/32/1024 and bulk compound1024, and Hamt
+original live dictionary root and a fresh original resident lease at each stage. They establish Flat for bulk scalar 0/32/1024 and bulk compound1024, and Hamt
 for mutated scalar33/1024/10000 and mutated compound1024, before and after
 collection and traversal. The fixture explicitly requests major collection;
 the accounting assertion counts all completed collections, not a major-only

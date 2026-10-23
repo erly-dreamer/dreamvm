@@ -12,6 +12,7 @@ merely because its executable remains in the target cache.
 
 import argparse
 import json
+import tomllib
 import os
 from pathlib import Path
 import shutil
@@ -41,7 +42,7 @@ def main():
     before = args.source_before.read_text().splitlines()
     after = args.source_after.read_text().splitlines()
     assert before == after == [source["commit"], source["tree"]]
-    inputs = json.loads((root / INPUT).read_text())
+    inputs = tomllib.loads((root / INPUT).read_text())
     validate_inputs(inputs)
     records = [json.loads(line) for line in args.build_log.read_text().splitlines()
                if line.startswith("{")]
@@ -98,7 +99,7 @@ def main():
             shutil.copy2(src, dst)
         return sha(dst)
 
-    retain(root / INPUT, out / "inputs.json")
+    retain(root / INPUT, out / "inputs.toml")
     scripts = {}
     for name in SCRIPT_NAMES:
         assert sha(Path(__file__).parent / name) == sha(root / TOOL_DIR / name), name
@@ -115,7 +116,7 @@ def main():
         retain(path, out / (args.leg + "-" + suffix))
     metadata = {
         "frozen_utc": utc(), "leg": args.leg, "source": source, "erly": erly,
-        "source_files": hashes, "inputs_sha256": sha(out / "inputs.json"),
+        "source_files": hashes, "inputs_sha256": sha(out / "inputs.toml"),
         "binary_sha256": sha(out / args.leg), "binary_bytes": (out / args.leg).stat().st_size,
         "library_features": library["features"], "library_profile": library["profile"],
         "bench_profile": bench["profile"], "library_artifact": library, "bench_artifact": bench,

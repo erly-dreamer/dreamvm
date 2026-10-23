@@ -80,8 +80,7 @@ trusts v3 (OTP 27/28) and v4 (OTP 29) but discards v2 (OTP 26) wholesale
 (`init_fallback_type_table`, `beam_file.c`). The plumbing:
 
 - **erly (merged to erly main):** `Disassembly::type_chunk_version: Option<u32>`,
-  read from the chunk's 4-byte header via a new `types::type_chunk_version`.
-  Purely additive; only `disassemble()` constructs `Disassembly`. Unit tests
+  read from the chunk's 4-byte header via a new `types::type_chunk_version`. Purely additive; only `disassemble()` constructs `Disassembly`. Unit tests
   cover v29/v27/v26 -> 4/3/2, absent -> None, truncated -> None; the OTP 28 smoke
   fixture asserts `Some(3)`.
 - **`dreamvm-loader`:** `ModuleRepr::type_chunk_version`, passed verbatim from

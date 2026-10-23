@@ -8,22 +8,18 @@ Status: Accepted; Timer F3 resolved
 Compaction now repacks a historically large live-entry map when its capacity
 exceeds current heap length. It clones the current RandomState, admits fresh
 map capacity for every live entry and complete heap scratch before moving any
-owner, then drains original ref keys and LiveTimer values into the fresh map.
-The old map retires empty; payloads are neither cloned nor dropped. Compaction
+owner, then drains original ref keys and LiveTimer values into the fresh map. The old map retires empty; payloads are neither cloned nor dropped. Compaction
 builds the same deadline/sequence heap from the live map. Future passes scan the
 small map rather than repeatedly visiting its historical buckets.
 
-The original trigger remains total heap slots >=64 and >=2*live entries.
-Ordinary cancellation checks this small trigger before calling the larger
+The original trigger remains total heap slots >=64 and >=2*live entries. Ordinary cancellation checks this small trigger before calling the larger
 helper. Optional map or heap capacity refusal leaves original entries, heap,
-sequence, exact payload custody and already committed cancellation intact.
-The canonical Ref hash uses immutable normalized IDs despite VM lifecycle
+sequence, exact payload custody and already committed cancellation intact. The canonical Ref hash uses immutable normalized IDs despite VM lifecycle
 publication; the narrow mutable-key lint allowance records that existing
 invariant rather than changing the hashing policy.
 
 The common owning fixed-work driver grows a real wheel, expires early timers,
-keeps equal-deadline survivors, then executes complete arm/read/cancel cycles.
-It checks exact remaining time on every read and cancellation. Final checks
+keeps equal-deadline survivors, then executes complete arm/read/cancel cycles. It checks exact remaining time on every read and cancellation. Final checks
 preserve original surviving refs, destination and payload-free delivery kind,
 equal-deadline FIFO and removal of every cancelled timer. Dense rows retain all
 initial timers. First-trigger rows perform only enough cancellations to reach
@@ -40,7 +36,7 @@ task CPU. Fresh RandomState seeds and deletion tombstones vary logical reported
 map capacity per process; the source preserves each map's existing hasher.
 
 The final production comparison follows. Earlier private pre-guard and guarded
-comparisons remain separately in the packet and are not pooled with it.
+comparisons remain separate and are not pooled with it.
 
 | Phase | Historical peak | Live | Loops | A/A CPU % | A/B instructions % | A/B cycles % | A/B CPU % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -68,7 +64,7 @@ comparisons remain separately in the packet and are not pooled with it.
 
 Final full-churn CPU improves 4.023% at peak4096/live1 and 16.730%/25.940% at
 peak65536/live1/32. The corresponding final A/A CPU medians are -0.077%,
--2.914%/-1.761%; raw ranges retain that variance. Dense64/4096/65536 CPU
+-2.914%/-1.761%; the observed ranges show that variance. Dense64/4096/65536 CPU
 +0.072%/+0.261%/-0.327% with nearly unchanged instructions and overlapping
 ranges: no dense throughput win is claimed. Peak64/live32 CPU+0.586% is small
 relative to overlapping ranges and is not rounded into a universal gain.
@@ -111,15 +107,13 @@ and heap scratch. Whole-profile peak requested heap remains dominated by initial
 peak construction (about29.13MB in the peak65536/live32 pair), so no peak RSS
 reduction is claimed. Profiler RSS/timing includes its own overhead.
 
-Owning checks: 24 unit tests and1 doctest, formatter and all-target clippy pass.
-Replacement tests qualify same-ref old/current sequence separation; zero-live
+Owning checks: 24 unit tests and1 doctest, formatter and all-target clippy pass. Replacement tests qualify same-ref old/current sequence separation; zero-live
 compaction is covered. Independent map/heap capacity-overflow refusals preserve
 original heap slots, map capacity, insertion sequence and the exact retained
 payload address. Success preserves small43 contents and FIFO. A canonical
 RegionSetOwner-built resource payload proves no destruction on either refusal
 or successful movement; expiry transfers it to a fired carrier, wheel retirement
-keeps the drop counter0, and final carrier retirement increments exactly once.
-Six focused cross-scheduler real-fixture timer tests pass, covering sibling
+keeps the drop counter0, and final carrier retirement increments exactly once. Six focused cross-scheduler real-fixture timer tests pass, covering sibling
 read/cancel/info acknowledgments, arming-home stamping and delivery. Fresh-eyes
 source and production-cut reviews found no blocker. The focused pinned-OTP
 receive-timeout differential also passes, covering zero/finite/infinite waits,
@@ -130,9 +124,5 @@ acceptance.
 Source tags `perf/timer-rebuild/baseline` and
 `perf/timer-rebuild/production-candidate` freeze final peers. The private
 experiment is archived under historical label `experiment/timer-sparse-map-rebuild`; production contains
-one compactor and no selector or old alternative. The
-[raw packet](timer-sparse-map-rebuild-2026-10-14.json) includes all three separately
-frozen21-row matrices, ten final allocation pairs, ten earlier private pairs,
-compiler outputs, tests, commands, binary hashes and per-leg environments.
-Documentation effect is internal performance and maintainer storage contract;
+one compactor and no selector or old alternative. Documentation effect is internal performance and maintainer storage contract;
 public API and BEAM behavior are unchanged.

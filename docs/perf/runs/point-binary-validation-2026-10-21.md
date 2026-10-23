@@ -9,10 +9,8 @@ more CPU. This is an accepted component tradeoff, not whole-runtime recovery.
 
 Both ordinary owning-crate release libtests use DREAM
 `032d6b29f6c8ac85f37969659a49e10e07423a7b`, erly
-`5f1f01c08dc2b72d8aa4e69e57e91d69a022487e` and Rust 1.95.0.
-Cargo selects the actual libtest artifact from
-`cargo test --release -p dreamvm-term --lib --no-run --message-format=json`.
-The baseline has no term features; the candidate adds only the direct-crate
+`5f1f01c08dc2b72d8aa4e69e57e91d69a022487e` and Rust 1.95.0. Cargo selects the actual libtest artifact from
+`cargo test --release -p dreamvm-term --lib --no-run --message-format=json`. The baseline has no term features; the candidate adds only the direct-crate
 `point-binary-validation` feature. Both use the default owning-test allocator,
 opt-level 3, and no allocation observation, extra RUSTFLAGS, debug assertions
 or overflow checks. These are not CLI jemalloc products. Lock hashes agree.
@@ -26,10 +24,8 @@ The ignored `measure_point_binary_validation` consumer uses a populated
 33-entry base map and checks the resulting association count and selected
 value. Point puts retain the exact immutable Fragment identity and binary
 window. Hybrid detachment performs real sealing and receiver installation,
-then checks the original bytes and visible window inside that receiver.
-Inline bytes are compared directly. Leased values retain their immutable
-source identity; verification does not reread the large payload each iteration.
-Unaligned inputs use bit offset 3 and extent `bytes * 8 - 5`. Mixed inputs
+then checks the original bytes and visible window inside that receiver. Inline bytes are compared directly. Leased values retain their immutable
+source identity; verification does not reread the large payload each iteration. Unaligned inputs use bit offset 3 and extent `bytes * 8 - 5`. Mixed inputs
 alternate a leased binary and the scalar 7. Compound is the fixed tuple
 `{1,2,3}`; its byte setting does not scale its work. Setup and teardown are
 included, with the Hybrid source owner reused across repetitions.
@@ -38,14 +34,7 @@ External wrappers require exactly one passing test, exact parameters and
 its expected value digest. Point/Hybrid correctness smokes and every timed
 leg pass. Both products preserve key hashing and routing; the candidate skips
 only the discarded value digest after budgeted source preparation and typed
-immutable Binary/window qualification. Other families retain exact hashing.
-The new budget and custody tests become ordinary tests in the selected source.
-
-The [raw artifact](point-binary-validation-2026-10-21.json.zst) retains product
-manifests, Cargo output and features, frozen workload/harness source, wrappers,
-calibration, commands, every sample, host observations and focused validation.
-Executables are omitted. Timing predates feature deletion; frozen identities
-above remain its authority.
+immutable Binary/window qualification. Other families retain exact hashing. The new budget and custody tests become ordinary tests in the selected source.
 
 Root runs `scripts/perf-fixed-compare.py` on CPU 8, SMT sibling 24, AMD RYZEN
 AI MAX+ 395, powersave governor. Each initial case has seven A/A and seven
@@ -53,19 +42,16 @@ interleaved A/B pairs. Six small controls receive a separate 21-pair A/A and
 A/B confirmation. All original samples remain. Two compilation groups are
 held before timing; no active test clock is suspended. The native compilation
 group disappears while held and is restarted afterward from warm artifacts;
-its partial logs remain. Workspace compilation resumes after the final sample.
-The 25-observation binary confirmation series shows 3.979% whole-host activity,
+its partial logs remain. Workspace compilation resumes after the final sample. The 25-observation binary confirmation series shows 3.979% whole-host activity,
 98.534% on CPU 8 and 0.067% on sibling 24, including the workload.
 
-CPU is wait4 user plus system time for the wrapper and test command.
-Instructions and cycles are user-mode perf counters. RSS is whole-process
-high-water; it neither isolates scratch nor establishes allocator-byte savings.
-The current resource implementation adds no cache or retained owner.
+CPU is wait4 user plus system time for the wrapper and test command. Instructions and cycles are user-mode perf counters. RSS is whole-process
+high-water; it neither isolates scratch nor establishes allocator-byte savings. The current resource implementation adds no cache or retained owner.
 
 ## Fixed-work results
 
 Changes compare medians. The table uses confirmation results where present;
-`n` is pairs per phase. The raw artifact retains both campaigns.
+`n` is pairs per phase.
 
 | Operation/family | Bytes | Repetitions | n | CPU | Instructions | Cycles | A/A CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -91,8 +77,7 @@ Changes compare medians. The table uses confirmation results where present;
 ## Confidence and decision
 
 The small scalar cost reproduces under longer sampling, with 21-pair CPU
-medians of 247.597 and 257.726 ms (+4.091%). This is not dismissed as load.
-The paired CPU bootstrap interval below excludes zero. The qualified branch
+medians of 247.597 and 257.726 ms (+4.091%). This is not dismissed as load. The paired CPU bootstrap interval below excludes zero. The qualified branch
 is retained for the large payload savings without adding a cache, owner or
 algorithm selector. Nonbinary fallback remains exact. Hybrid small controls
 cost about 0.5% to 0.6% CPU despite nearly unchanged instruction counts;

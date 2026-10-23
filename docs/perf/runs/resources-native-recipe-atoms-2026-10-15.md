@@ -5,17 +5,7 @@ protocol names in `OwnedMessageBuildRecipe`. This removes two allocations per
 preparation after initialization. Shared global owners were slower with four
 preparing threads and were rejected. No application throughput was measured.
 
-The baseline constructs both source atoms on every attempt. Both peers use
-ordinary default-release owning-crate test executables and the System allocator,
-not the CLI allocation provider. Frozen source trees, executable hashes, commands,
-host metadata, outputs and counters are in the [index](resources-native-recipe-atoms-2026-10-15.json)
-and its compressed raw sidecar. All measured sources remain in branch ancestry.
-The original same-resource fixture snapshots were never timed; measured accept
-fixtures retain distinct listener and accepted resources.
-
-Every row runs an A/A comparison followed by seven alternating pinned A/B pairs.
-One owner uses CPU 2; four independent owners use CPUs 2–5 on the same core PMU.
-Counters are userspace instructions and cycles; CPU is wait4 user plus system
+Every row runs an A/A comparison followed by seven alternating pinned A/B pairs. One owner uses CPU 2; four independent owners use CPUs 2–5 on the same core PMU. Counters are userspace instructions and cycles; CPU is wait4 user plus system
 CPU for the actual child. Ordinary rows perform 250,000 total operations; longer
 repeat rows perform 1,000,000. Builds and timing were serialized.
 
@@ -35,8 +25,7 @@ canonical backing to alias a worker cache, then measures steady work after
 warmup. It does not measure a cold request or promise an empty registry.
 
 The first four-owner warm accept result (+1.161% CPU) did not repeat in the longer
-control (-0.325%, A/A -0.665%); it establishes no meaningful gain or equivalence.
-The unseeded single-owner accept cost did repeat: +2.049% initially, +1.133% in
+control (-0.325%, A/A -0.665%); it establishes no meaningful gain or equivalence. The unseeded single-owner accept cost did repeat: +2.049% initially, +1.133% in
 the longer control (A/A +0.448%). Accept that narrow observed cost for two fewer
 allocations throughout, faster preparation in every tested form, and mixed real
 publication CPU improvements of 1.052–1.617%. An assumed recipe mix does not
@@ -104,11 +93,8 @@ assuming portable destructor ordering.
 
 ## Validation and review
 
-Owning-crate formatting, 297 tests including doctests, and all-target clippy pass.
-The materialization controls and TLS teardown pass for the selected source.
-Read-only fresh-eyes review checked source ownership, complete roots, publication,
-GC lifetimes, registry backing aliasing and the explicit performance trade.
-Documentation effect is the private maintainer contract; message fields and
+Owning-crate formatting, 297 tests including doctests, and all-target clippy pass. The materialization controls and TLS teardown pass for the selected source. Read-only fresh-eyes review checked source ownership, complete roots, publication,
+GC lifetimes, registry backing aliasing and the explicit performance trade. Documentation effect is the private maintainer contract; message fields and
 public behavior are unchanged. The actual scheduler `port_bif_wiring` accept/cancellation consumer
 `classic_async_accept_conserves_reply_and_cancellation_sources` also passes
 with `test-observability` and the pinned toolchain.

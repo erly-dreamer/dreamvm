@@ -1,8 +1,7 @@
 # Elixir compiler correctness baseline, 2026-07-16
 
 The earlier compiler baseline was taken before DREAM executed system tasks and
-accounted arena heaps in physical BEAM words. Both corrections add real work.
-This run establishes a baseline that includes them, then removes avoidable
+accounted arena heaps in physical BEAM words. Both corrections add real work. This run establishes a baseline that includes them, then removes avoidable
 hashing cost from the collector without weakening either contract.
 
 ## What changed in the baseline
@@ -39,8 +38,7 @@ perf stat -x, -r 3 -e instructions:u,branches:u -- \
 ```
 
 Plug.Debugger compiles `lib/plug/debugger.ex` from the locked Plug tree used by
-the self-hosting fixture, with that fixture's `build/prod/lib` on `ERL_LIBS`.
-Only retired instructions are compared here. Other worktrees were active, so
+the self-hosting fixture, with that fixture's `build/prod/lib` on `ERL_LIBS`. Only retired instructions are compared here. Other worktrees were active, so
 the observed wall times are not a quiet-host baseline.
 
 ## Collector change

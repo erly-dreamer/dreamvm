@@ -69,8 +69,7 @@ otherwise publish the completed list without copying it again.
 
 Do not tune generic collection thresholds from this result. Retain exact list
 semantics, reductions and scheduler fairness, roots across trap suspension,
-`max_heap_size`, `message_queue_data`, migration, and the checksum differential.
-Accept a candidate only when construction and movement counters change by the
+`max_heap_size`, `message_queue_data`, migration, and the checksum differential. Accept a candidate only when construction and movement counters change by the
 predicted amount and the quiet-host subsystem row improves materially without
 regressing the broader list, message, ETF, Jiffy, compiler, GC, and memory
 basket.

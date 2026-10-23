@@ -15,10 +15,6 @@ includes the invoking-slot cleanup and source-incident accounting. Later
 receiver-test and private stop-producer commits are absent from this frozen
 executable.
 
-Raw evidence: [complete
-campaign](../evidence/c1-idle-process-density-2026-10-06/current.json.gz).
-Campaign status: `complete`.
-
 ## Paired observations
 
 | Workers | Repetition | Runtime order | Guard result | DREAM PSS KiB/worker | OTP PSS KiB/worker | DREAM RSS KiB/worker | OTP RSS KiB/worker |
@@ -56,8 +52,7 @@ post-owner-death external manifests. Existing physical collection/lifecycle
 evidence and the committed GC scope describe those distinct obligations.
 
 The subsequent stop publication remains inside Vec-backed cold stateless
-cohorts, so its larger payload changes no inline Task or ProcessImpl field.
-Its pending action cell grows once per VM. This embedding preserves the idle
+cohorts, so its larger payload changes no inline Task or ProcessImpl field. Its pending action cell grows once per VM. This embedding preserves the idle
 resident geometry covered here; the campaign does not measure the larger
 active stateless cohort allocations or stop/shutdown retention.
 

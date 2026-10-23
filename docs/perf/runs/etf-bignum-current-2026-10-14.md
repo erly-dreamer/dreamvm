@@ -9,16 +9,14 @@ arithmetic BigInt used only to extract magnitude bytes. Consuming ownership,
 iterative traversal and typed allocation refusal retain their contracts.
 
 The matched baseline reverses only this kernel from the current code. Both
-sides include accepted binary buffering, contiguous output and NIF tree reuse.
-The named helper has no forced compiler attributes. Earlier loaded-host
+sides include accepted binary buffering, contiguous output and NIF tree reuse. The named helper has no forced compiler attributes. Earlier loaded-host
 [smoke results](etf-owned-bignum-audit-2026-10-14.md) do not decide acceptance.
 
 The private driver builds real immutable owners using the canonical process
 heap before the fixed loop, checks complete values against the old arithmetic
 reference, consumes cloned owners via `owned_to_etf`, and black-boxes complete
 results. One-limb inputs deliberately exceed the small-integer range. Positive
-and negative widths plus populated list/tuple/deep controls are included.
-Source construction and validation are outside the loop but included in the
+and negative widths plus populated list/tuple/deep controls are included. Source construction and validation are outside the loop but included in the
 whole-process counters; these results describe this conversion boundary,
 not application throughput. No shared state is changed.
 
@@ -52,8 +50,7 @@ negative controls agree. The small control is a measured +2.128% CPU trade
 (7.52/7.68 ms over 100000 operations, about 1.6 ns per operation; disjoint
 7.48–7.57 and 7.64–7.79 ms ranges). Tuple64 is +1.483% (18.88/19.16 ms over
 5000 operations), with narrowly overlapping ranges; deep tuples improve and
-proper/improper list controls remain close. These are observed regressions on otherwise unchanged paths, not claims that every workload improves.
-They are accepted with removal of the intermediate arithmetic conversion and
+proper/improper list controls remain close. These are observed regressions on otherwise unchanged paths, not claims that every workload improves. They are accepted with removal of the intermediate arithmetic conversion and
 consistent bignum gains. No fixed percentage threshold is applied.
 
 Frame/value sizes remain 128/56 bytes. Unit tests compare empty and zero limbs,
@@ -62,9 +59,7 @@ arithmetic reference. The full 43 owning unit tests, all-target clippy with
 warnings denied and formatter checks pass. Fresh-eyes review found no blocking
 kernel, ownership/refusal or workload concerns.
 
-The [raw packet](etf-bignum-current-2026-10-14.json) includes source tags,
-compiler identity, executable hashes, every sample, iterations, digests,
-per-leg CPU snapshots and host evidence. Reproduce with
+ Reproduce with
 `scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu 2
 --output <packet> --env DREAM_ETF_CONV_CASE=<case> --env DREAM_ETF_PERF_ITERS=<n>
 -- conv::perf::owned_conversion --exact --ignored --nocapture`.

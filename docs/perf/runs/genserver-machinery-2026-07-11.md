@@ -113,8 +113,7 @@ Interleaved instructions:u A/B, min of 7:
 | sieve 16000    |    740,344,241 |    740,286,795 |  -0.01% |
 
 The candidate profile confirms the swap WORKED at the hashing layer
-(`sip::Hasher::write` 1.83% -> 0.28% of cycles), but it just did not move the row.
-SipHash's cost is dependency-chain LATENCY (high cycles-per-instruction), not
+(`sip::Hasher::write` 1.83% -> 0.28% of cycles), but it just did not move the row. SipHash's cost is dependency-chain LATENCY (high cycles-per-instruction), not
 instruction count, and hashbrown's SIMD group-probe + key-Eq + memory loads
 dominate the table-op instruction count identically for both hashers. So removing
 SipHash nets ~0 instructions. The cycles A/B was inconclusive (box-noise: it

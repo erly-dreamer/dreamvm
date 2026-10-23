@@ -48,7 +48,8 @@ def main():
     parser.add_argument("--baseline", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--cpu", required=True)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path,
+                        help="raw session JSON destination outside DREAM and erly checkouts")
     parser.add_argument("--peak-rss", action="store_true", help="measure wait4 process maximum RSS alongside CPU counters")
     parser.add_argument("--task-cpu", choices=("perf-task-clock", "wait4-total"), default="perf-task-clock",
                         help="use scheduled perf task-clock, or wait4 child user-plus-system CPU")
@@ -56,6 +57,13 @@ def main():
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if any(
+        (parent / ".git").exists()
+        and ((parent / "crates/dreamvm").is_dir()
+             or (parent / "crates/erly-symbols").is_dir())
+        for parent in args.output.resolve().parents
+    ):
+        parser.error("--output must be outside DREAM and erly checkouts")
     if args.reps < 1:
         parser.error("use a positive repetition count")
     env = dict(os.environ, LC_ALL="C")

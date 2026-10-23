@@ -6,15 +6,13 @@ Select this change with its measured exceptional-path trade. The initial experim
 
 These are normal-library, System-allocator component workloads on CPU2. Each query command performs 262144 fixed observations of one or 129 real admitted BEAM tasks, rotating the original first/middle/last targets. A present-source row retains an actual empty trace header; it does not execute tracer callbacks. Constructed absent/exhaustion/recovery controls retain their original authorities and restore the fixture before teardown. Whole-command child CPU includes VM/module/task setup, queue checks and destruction. The separate committed tailchain fixture runs through actual scheduler entry. No application-throughput, shared-sibling-scaling, callback-performance or memory saving claim follows.
 
-Each row has two warm observations, seven A/A pairs and seven interleaved A/B pairs. Instructions and cycles are user-mode PMU counters over the Python wait4 wrapper and inherited child; CPU is the actual benchmark child user+system time, and RSS is that child process peak RSS. Binary/source/tree/fixture/features/profile/toolchain/input/controller bindings, host snapshots and every raw sample live in the linked packet. The ordinary source has no experiment selector; its replay below is compared with the original frozen baseline under identical nonexperimental features.
+Each row has two warm observations, seven A/A pairs and seven interleaved A/B pairs. Instructions and cycles are user-mode PMU counters over the Python wait4 wrapper and inherited child; CPU is the actual benchmark child user+system time, and RSS is that child process peak RSS. The ordinary source has no experiment selector; its replay below is compared with the original frozen baseline under identical nonexperimental features.
 
 Initial compute CPU +0.773% and recovery CPU −1.001% have overlapping peer ranges; absent CPU +0.005% is flat. Initial RSS median differences span −1.215% to +2.430% with overlapping peer ranges, including queued-129-empty 37700→38616KiB. Initial ELF/static footprint increases 36820 bytes (text 34324, data 64, BSS 2432). Static sections and process peak RSS are different observations, and neither establishes a per-resident heap change.
 
 Ordinary-source replay preserves the result: successful query CPU falls 44.113–53.386%, cycles 36.372–43.199% and instructions 47.371–49.803%, with separated peer ranges. The exhaustion-error cost repeats at CPU +3.462% and cycles +2.688%, also with separated ranges. Absent CPU +0.679%, recovery CPU +1.239% and compute CPU −1.885% have overlapping ranges; none establishes an application gain. The ordinary-source fixed ELF/static cost is +24528 bytes (text +22544, data unchanged, BSS +1984).
 
 Ordinary-source RSS median changes range −0.751% to +1.347%. Parked129empty has one disjoint sample range: baseline 37812–38232 KiB versus ordinary 38256–39000 KiB, a 24 KiB gap, with median 38056→38336 KiB (+280 KiB/+0.736%). Its A/A median shift is +0.643%; other RSS peer ranges overlap. Retain this observed footprint cost and uncertainty explicitly. No resident storage field or allocation policy changes, but source inspection alone does not establish invariant process RSS.
-
-[Complete index](sched-relationship-trace-read-2026-10-15.json) · [Raw samples and source bindings](sched-relationship-trace-read-2026-10-15.json.zst)
 
 ## Initial experiment
 
@@ -50,4 +48,4 @@ Ordinary-source RSS median changes range −0.751% to +1.347%. Parked129empty ha
 | recovery | 215.601→213.840 (-0.817) | 104.590→105.625 (+0.990) | 12.909→13.069 (+1.239) | 38024.000→38536.000 (+1.347) | +0.011/+0.811/+0.079/+0.506 |
 | compute-control | 6076.508→6076.524 (+0.000) | 1134.692→1114.826 (-1.751) | 204.102→200.254 (-1.885) | 36136.000→36052.000 (-0.232) | -0.620/+0.327/-0.477/+1.066 |
 
-Root and worker reviewed source and initial evidence independently. Focused Store tests retain queue order/depth, exact enabled routes, retained source custody, wrong-home/recovery/closing/vacant/migration behavior, stale directory and exhaustion-before-gap error order. Default-source checks and replay provenance are retained with this packet; scope and limits above govern interpretation.
+Root and worker reviewed source and initial evidence independently. Focused Store tests retain queue order/depth, exact enabled routes, retained source custody, wrong-home/recovery/closing/vacant/migration behavior, stale directory and exhaustion-before-gap error order.

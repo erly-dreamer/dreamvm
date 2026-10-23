@@ -28,8 +28,7 @@ entry caches without changing the logical slot boundary?
 - Guard scheduler trace hooks with the slot-local trace flag cache so the
   common no-trace path does not probe `ProcessTable` for in/out events.
 - Skip msacc, scheduler-wall-time, runnable-proc profile, scheduler profile,
-  and long-schedule monitor probes inside a same-process continuation burst.
-  The continuation predicate already proved these diagnostics disabled at the
+  and long-schedule monitor probes inside a same-process continuation burst. The continuation predicate already proved these diagnostics disabled at the
   prior yield boundary.
 
 Public `run_one()` still observes one logical slot. Continued slots still run

@@ -8,8 +8,7 @@ Status: Loaded-host smoke; no quiet-host acceptance
 Two candidates have correctness and loaded-host counter comparisons; neither
 has quiet-host acceptance. The pending audit findings remain open.
 
-The atom candidate counts Latin-1 characters only after representability succeeds.
-The float candidate admits the fixed legacy width directly in counting mode after
+The atom candidate counts Latin-1 characters only after representability succeeds. The float candidate admits the fixed legacy width directly in counting mode after
 finite validation. Its wire-emitting formatter is unchanged.
 
 Both sides use default-feature release unit-test executables built with
@@ -20,8 +19,7 @@ use seven alternating A/A pairs followed by seven alternating A/B pairs, and
 retain instructions, cycles and task-clock medians. No counter row scheduled
 below 99.5 percent is accepted. Counters include test startup and boundary checks.
 
-Other projects were running parallel Rust builds and tests throughout this run.
-A/A CPU drift reaches 4.47 percent on the legacy float size row. These timings
+Other projects were running parallel Rust builds and tests throughout this run. A/A CPU drift reaches 4.47 percent on the legacy float size row. These timings
 are smoke evidence and do not establish a quiet-host or application-level gain.
 
 | Workload | A/A instructions % | A/A cycles % | A/A CPU % | A/B instructions % | A/B cycles % | A/B CPU % |
@@ -35,11 +33,6 @@ are smoke evidence and do not establish a quiet-host or application-level gain.
 | float-size-v2 | +0.000 | -0.033 | -0.050 | +0.435 | +0.074 | +0.341 |
 | float-wire | +0.000 | -0.015 | +1.048 | +0.325 | +0.137 | +0.271 |
 | float-wire-v2 | +0.000 | +0.025 | -0.129 | +0.176 | +0.183 | +0.414 |
-
-The [raw counter packet](etf-scalar-audit-2026-10-14.json) retains every
-sample, executable digest, environment input and invocation. The workload is
-`selected_encode::perf::scalar_encoding`; use `scripts/perf-fixed-compare.py`
-with `DREAM_ETF_PERF_CASE` and `DREAM_ETF_PERF_ITERS=1000000` to replay it.
 
 Source tags `perf/etf-scalar-audit/baseline`, `perf/etf-scalar-audit/atom` and
 `perf/etf-scalar-audit/float` retain the three builds. Float comparisons use the

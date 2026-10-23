@@ -17,8 +17,7 @@ alternating A/A pairs, then seven alternating A/B pairs. Instructions/cycles are
 user hardware counters; CPU is actual child wait4 user+system time. Initialization/retirement are included. Hardware counters and raw perf
 task-clock include the common Python wrapper; wait4 CPU accounts for the
 actual child only. No Rust
-compilation overlaps timing. The raw packet retains scheduled task-clock,
-commands, inputs, digests, source trees, executable hashes and host snapshots.
+compilation overlaps timing.
 
 Each one/four-table row has one sole drain per journal, matching scheduler port
 table ownership. Empty performs fixed front checks; populated repeatedly peeks
@@ -58,8 +57,7 @@ populated peeks and, decisively, concurrent worker publication: four pairs use
 is-2.237%/-3.611%. The unconditional-store single-pair CPU result is noisy
 (+2.635%, A/A-4.872%); it is not independently decisive. The queue-boundary
 single-pair result also regresses (+17.553%, A/A-2.200%). Avoiding a cheap empty
-mutex does not justify this added active-publication cost and derived state.
-There is no claimed application speedup and no production allocation/layout
+mutex does not justify this added active-publication cost and derived state. There is no claimed application speedup and no production allocation/layout
 change. Neither a fixed percentage threshold nor a deferred feature decides the
 rejection.
 
@@ -77,8 +75,5 @@ harness are deleted after rejection, with exact source retained in branch
 history. No branches or tags were added. Documentation effect: maintainer-only
 performance evidence; public behavior and API remain unchanged.
 
-Replay the preserved owning `port_profile::perf::fixed_work` source with
-`scripts/perf-fixed-compare.py --task-cpu wait4-total` and the packet's exact
-source/environment/arguments. The [raw packet](resources-port-profile-hints-2026-10-14.json)
-contains all 16 rows. The self-contained [rejected ledger](../rejected/dreamvm-resources.md)
+The self-contained [rejected ledger](../rejected/dreamvm-resources.md)
 records the decision. Resources F10 is processed as a measured rejection.

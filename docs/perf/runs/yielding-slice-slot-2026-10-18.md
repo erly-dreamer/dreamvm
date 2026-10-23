@@ -28,8 +28,7 @@ slice.
   before the change.
 - Compile workload: `compile:file("orddict.erl", [to_kernel, binary])` on the
   614-line OTP `orddict.erl`; slots from `statistics(context_switches)`,
-  instructions from `perf stat -e instructions:u` over the whole process.
-  `erlang:phash2` of the compiled binary equals OTP's.
+  instructions from `perf stat -e instructions:u` over the whole process. `erlang:phash2` of the compiled binary equals OTP's.
 - Per-call rows: `scripts/perf-rigs/map_bif_cost_probe.erl`, slot openings per
   call from `statistics(context_switches)`.
 

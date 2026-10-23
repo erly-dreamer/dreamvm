@@ -20,6 +20,7 @@ Comparative timing follows [quiet-host measurement](../../quiet-host-measurement
 The [dated run](../../runs/sched-ets-binding-root-scope-2026-10-15.md) retains the
 matched feature-peer comparison and selected-source qualification. The selector
 is removed from current source. Reproducing the original pair with the frozen
-scripts and input schema requires its recorded source and feature definitions.
-The scripts bind ordinary profiles, exact inputs, runtime fixture bytes and
-measurement helpers; their frozen copies are retained in the run evidence.
+scripts requires reconstructing its source and feature definitions from Git
+history. The [TOML inputs](../sched-ets-binding-root-scope-inputs-2026-10-15.toml)
+remain the live controller configuration. The scripts bind ordinary profiles,
+exact inputs, runtime fixture bytes, and measurement helpers.

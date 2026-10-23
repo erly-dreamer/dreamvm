@@ -13,8 +13,8 @@ correctness regression.
 ## Make comparable measurements
 
 Compare DREAM with the `mise.toml`-pinned OTP on the same host, input, scheduler
-configuration, and build class. Record enough environment and command detail
-for another developer to reproduce the result.
+configuration, and build class. Record the command and relevant settings
+for another developer to reproduce the result, without copying a host inventory.
 
 Choose metrics for the question:
 
@@ -36,21 +36,37 @@ This rule applies prospectively to decision-bearing runs opened after ADR
 limitations. They are not precedent for another external internal-authority
 experiment and gain no new production claim.
 
-Commit the source, scripts, lock and input identities, feature set, and
-environment recorder on a coherent branch revision before the first
+Commit the source, scripts, locks, and input definitions on a coherent branch
+revision before the first
 decision-bearing run. A source change ends that measurement boundary. Rebuild
 and rerun affected rows from a new revision rather than mixing results across
 two implementations.
 
-Preserve compact raw output and digests, and bind the evidence metadata to the
-frozen revision. The results and decision land after measurement; committing
-an experiment branch first does not make that experiment a production path.
+Record the measured source, replay command, relevant features and toolchain in
+a concise Markdown summary after measurement. Keep useful raw output in a
+working directory outside the repository. Committing an experiment branch first
+does not make that experiment a production path.
 
 An external harness must explain why its question is inherently external and
 bind its repository inputs exactly. Otherwise keep the private harness beside
 the owning crate so it exercises the real types, invariants, features, and
-failure paths. Large generated artifacts may remain content-addressed outside
-Git, but the controlling source and replay commands remain in the repository.
+failure paths. The controlling source and replay commands remain in the
+repository.
+
+## Keep durable findings compact
+
+Do not commit session captures: raw or compressed JSON/JSONL measurement dumps,
+logs, profiles, host inventories, and environment captures belong in a working
+directory outside the repository while useful. This applies to small captures
+too. Harnesses may still emit structured output, and checked-in configurations,
+schemas, and test fixtures remain appropriate when they serve the code.
+
+Keep concise, sanitized Markdown findings, replay commands, relevant settings,
+and small tables that explain the result and its limits. Review summaries for
+host paths, identifiers, and incidental environment details before committing.
+Evidence supports a decision; it does not require permanent raw receipts or a
+transcript of each attempt. Remove obsolete notes and duplicated detail when
+they no longer explain a maintained claim. Git history retains prior prose.
 
 ## Use representative workloads
 
@@ -87,7 +103,7 @@ can tell "slower" from "not worth its complexity" and does not mistake an
 untested idea for a rejected one.
 
 A negative result is useful when it prevents the same idea from being repeated.
-Record every change that was tried and not adopted in the owning crate's file
+Record useful negative results in the owning crate's file
 under [`docs/perf/rejected/`](../perf/rejected/README.md), with its verdict,
 evidence, the change itself, and when to reopen it. Do not turn the repository
 into a step-by-step lab transcript.

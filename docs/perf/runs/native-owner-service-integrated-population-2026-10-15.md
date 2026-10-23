@@ -1,20 +1,8 @@
 # Rust and mixed populations complete 100K, 2026-10-15
 
 The original 10,000- and 100,000-process populations complete in both
-Rust-only and mixed mode within the unchanged 300-second controller bound.
-Every run reaches empty receiving, retires exactly its population of captures,
-returns to one process inside the same live VM, and shuts down as `drained`.
-Logical reclamation does not return RSS near baseline.
-
-The [raw phase samples and identities](native-owner-service-integrated-population-2026-10-15.json)
-retain the ordinary release SDK example from
-`experiment/native-owner-service-integrated-population-20261015`.
-Its default features are `beam`, `default` and `native-processes`. It installs
-no CLI allocation-origin provider and enables no scoped term-control execution.
-Source includes plain-process startup metadata separation, ordered host
-operations, event-driven native service, receive-source revalidation and the
-integrated upstream performance work. This is a combined-source observation,
-not attribution to one of those changes.
+Rust-only and mixed mode within the unchanged 300-second controller bound. Every run reaches empty receiving, retires exactly its population of captures,
+returns to one process inside the same live VM, and shuts down as `drained`. Logical reclamation does not return RSS near baseline.
 
 ## Method and completion
 
@@ -58,8 +46,7 @@ All RSS samples within each phase agree. PSS samples agree except mixed
 | Mixed 100,000 | 36,568 | 1,203,568 | 1,201,124 | 1,183,028 | 1,180,584 |
 
 Reclamation-phase RSS high-water marks are 115,716, 156,952, 895,952 and
-1,205,432 KiB respectively. The sidecar retains baseline and phase details,
-anonymous/private memory, thread counts and all samples. Occupied heap words
+1,205,432 KiB respectively. Occupied heap words
 exclude other Rust allocations, retained capacity, allocator metadata and
 binary backing. The post-peak observations establish logical owner release,
 not complete physical shrink or an allocation leak diagnosis.

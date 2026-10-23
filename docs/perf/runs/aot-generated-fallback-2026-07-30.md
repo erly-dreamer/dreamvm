@@ -33,13 +33,10 @@ counter process had OTP root, archive, BootImage, and ZIP-policy overrides
 removed. OTP retained the maintainer environment and ran with
 `+S 1:1 +sbwt none`.
 
-The clean source revision and exact fixture digest are retained in the raw
-report. Later source changes are not relabeled as part of this campaign.
+Later source changes are not relabeled as part of this campaign.
 
 The host was Linux 7.1.3 on an AMD Ryzen AI MAX+ 395 with 32 logical CPUs. The
-process could use CPUs 0-31 and every reported governor was `powersave`.
-One-minute load average rose from 8.01 before the campaign to 14.98 afterward.
-The host was loaded, so all wall-time and RSS rows are diagnostic smoke rather
+process could use CPUs 0-31 and every reported governor was `powersave`. One-minute load average rose from 8.01 before the campaign to 14.98 afterward. The host was loaded, so all wall-time and RSS rows are diagnostic smoke rather
 than comparative performance claims.
 
 The toolchain was rustc and Cargo 1.94.0, perf 7.1.1-1, and Erlang/OTP 29.
@@ -54,10 +51,8 @@ Retained-AOT DREAM, fallback DREAM, and pinned OTP all returned `102334155`.
 | Retained AOT object | 20,536 B | 0 B | 20,536 B |
 
 The retained executable SHA-256 is
-`92c112647711f8ab3e38c4e1428acc0330f86e6d3f6fe41c27dd7f4d1dd9ce3d`.
-The fallback executable SHA-256 is
-`5758832d1ce90530f65679c2491c78607a77a247e616bbaa1b7fdfa612dc09d0`.
-The executable delta is an exact artifact result for this matched subject.
+`92c112647711f8ab3e38c4e1428acc0330f86e6d3f6fe41c27dd7f4d1dd9ce3d`. The fallback executable SHA-256 is
+`5758832d1ce90530f65679c2491c78607a77a247e616bbaa1b7fdfa612dc09d0`. The executable delta is an exact artifact result for this matched subject.
 
 ## Instructions
 
@@ -100,8 +95,7 @@ the real readiness boundary and yielded procfs observations.
 
 The clean generated build took 87.576 seconds and the locked warm build took
 1.295 seconds. Each has one sample. The fallback control setup took 0.871
-seconds, but that is an attribution step rather than a product build-time row.
-All three wall values remain loaded-host smoke.
+seconds, but that is an attribution step rather than a product build-time row. All three wall values remain loaded-host smoke.
 
 ## Product boundary
 
@@ -114,9 +108,3 @@ This matched campaign supports a bounded hold:
 - make no AOT startup, RSS, or build-time claim from the loaded host; and
 - expand stable matched instruction evidence before revisiting the product
   boundary.
-
-The [canonical schema-v2 report](aot-generated-fallback-2026-07-30.json)
-retains all ordered readiness/resource samples, counter variability, exact
-artifacts, toolchain, host load, limitations, and clean source provenance. Its
-SHA-256 is
-`f9e5607e5056223ab5bc03a6ea56f5fcf2d2523fbd8673e491e9d2479cfbb44b`.

@@ -4,6 +4,11 @@ This runbook measures which startup, loading, and compilation costs repeat
 when several DREAM VMs live in one process. It covers an internal generated
 AOT boundary. It does not make AOT a supported user workflow.
 
+Use an on-disk Cargo target and session work directory outside the checkout
+for reports, traces, counter files and build diagnostics. In the commands
+below, `<external-work-dir>` means that session directory. Keep raw captures
+there while useful; commit only concise sanitized findings and useful commands.
+
 ## Offline boot-closure inventory
 
 Before extending the live measurement to a full boot closure, the maintainer
@@ -16,7 +21,7 @@ cargo xtask boot-aot-inventory \
   --runtime-manifest <reference-artifact.manifest> \
   --runtime-archive otp=<runtime.zip> \
   --application-archive app=<application.zip> \
-  --output <on-disk-path>/boot-aot-inventory.json
+  --output <external-work-dir>/boot-aot-inventory.json
 ```
 
 Repeat `--runtime-archive NAME=PATH` and
@@ -74,13 +79,13 @@ without putting host paths in the packet.
 ```console
 cargo xtask native-text-corpus \
   --population otp-ready-plus-apps \
-  --transcript <on-disk-path>/otp-ready-loader.jsonl \
-  --runtime-manifest <on-disk-path>/reference.manifest \
-  --runtime-archive otp=<on-disk-path>/otp-runtime.zip \
-  --application-archive app=<on-disk-path>/application.zip \
+  --transcript <external-work-dir>/otp-ready-loader.jsonl \
+  --runtime-manifest <external-work-dir>/reference.manifest \
+  --runtime-archive otp=<external-work-dir>/otp-runtime.zip \
+  --application-archive app=<external-work-dir>/application.zip \
   --beam-root fixtures=crates/dreamvm-test-fixtures/fixtures \
-  --beam-list product=<on-disk-path>/product-beams.list \
-  --output <on-disk-path>/native-text-corpus.json
+  --beam-list product=<external-work-dir>/product-beams.list \
+  --output <external-work-dir>/native-text-corpus.json
 ```
 
 The command invokes a non-default, tool-only JIT adapter. It consumes one
@@ -217,7 +222,7 @@ python3 scripts/perf-aot-multivm.py \
   --resource-repetitions 7 \
   --perf-repetitions 7 \
   --perf-phases ready,jit-trigger,warm-call \
-  --report <on-disk-path>/aot-multivm.json
+  --report <external-work-dir>/aot-multivm.json
 ```
 
 `--reuse-generated` reuses both copied measurement executables only when its
@@ -260,8 +265,8 @@ label, and role fields. Run one fresh build followed by provenance-checked
 reuse for the remaining rows:
 
 ```bash
-selector_file=<on-disk-path>/otp-ready-native-definitions.tsv
-report_root=<on-disk-path>/otp-ready-native-definitions
+selector_file=<external-work-dir>/otp-ready-native-definitions.tsv
+report_root=<external-work-dir>/otp-ready-native-definitions
 mkdir -p "$report_root"
 first=1
 while IFS=$'\t' read -r name raw_beam_sha256 entry_label role; do

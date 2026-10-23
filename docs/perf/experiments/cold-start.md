@@ -102,7 +102,7 @@ taskset -c 0-7 env \
   -u DREAM_EMBED_OTP_ZIP_POLICY \
   -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
   PRODUCTION_DEFAULT_SPOT=1 \
-  REPORT_OUT=/path/to/production-default-spot.json \
+  REPORT_OUT="$HOME/dream-perf-work/production-default-spot.json" \
   scripts/perf-cold-start.sh
 ```
 
@@ -332,23 +332,20 @@ changing OTP's load order.
 
 Do not run the A/B while the host is concurrently compiling or benchmarking.
 After following `../quiet-host-measurement.md`, use these exact commands from
-the workspace root (the reports live under the worktree's disk-backed Cargo
-target). CPUs 0-7 are the homogeneous performance-core set on the current
+the workspace root, keeping reports in a working directory outside the
+repository. CPUs 0-7 are the homogeneous performance-core set on the current
 measurement host; verify the topology with `lscpu -e` and substitute one
 homogeneous set on a different host. Affinity does not make a busy host quiet.
 These rows use a warm host page cache and do not claim first-access latency:
 
 ```console
-TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | \
-  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')" \
-  || exit 1
-[ -n "$TARGET_DIR" ] || exit 1
-mkdir -p "$TARGET_DIR/perf/cold-start" || exit 1
+PERF_WORK_DIR="$HOME/dream-perf-work/cold-start"
+mkdir -p "$PERF_WORK_DIR" || exit 1
 set -o pipefail
 run_cold_start_policy() {
   local policy="$1"
-  local report="$TARGET_DIR/perf/cold-start/$policy.json"
-  local log="$TARGET_DIR/perf/cold-start/$policy.log"
+  local report="$PERF_WORK_DIR/$policy.json"
+  local log="$PERF_WORK_DIR/$policy.log"
   local harness_status tee_status
   local -a statuses
 
@@ -383,13 +380,13 @@ run_cold_start_policy() {
   if [ "$harness_status" -ne 0 ]; then
     echo "$policy retained a valid report, but the historical <100ms row missed" >&2
   fi
-  sha256sum "$report" "$log"
 }
 run_cold_start_policy deflated || exit 1
 run_cold_start_policy boot-beams-stored || exit 1
 ```
 
-Keep both canonical reports. A default-policy decision must compare the
+Keep useful canonical reports outside the repository. Commit a concise
+sanitized Markdown summary. A default-policy decision must compare the
 integrated embedded boot row, process wall row, archive digest/size, per-method
 byte totals, host/toolchain identity, and run noise; the historical synthetic
 kernel row is not the decision boundary for this archive change. The rig writes

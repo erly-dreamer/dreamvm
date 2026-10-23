@@ -35,26 +35,18 @@ embedded OTP, embedded Elixir, embedded source, jemalloc, and
 - Scheduler boundary: `+S 1:1`; the process was not CPU-pinned.
 
 EEx uses `scripts/perf-elixir-compiler.exs` with source SHA-256
-`d5c68206ea74bb078da4cf129a6252e070f569721b9c56dcb0f96b76b6ce943c`.
-Every scaled run compiles exactly `DreamvmEexCompileProbe.N200`, renders 691
+`d5c68206ea74bb078da4cf129a6252e070f569721b9c56dcb0f96b76b6ce943c`. Every scaled run compiles exactly `DreamvmEexCompileProbe.N200`, renders 691
 bytes, and returns SHA-256
-`e19081590f6cca09d1bf261eac735474134cbf6c21a041c17f8e77c092eabc9b`.
-The zero-expression control compiles the corresponding empty module and
+`e19081590f6cca09d1bf261eac735474134cbf6c21a041c17f8e77c092eabc9b`. The zero-expression control compiles the corresponding empty module and
 renders the empty SHA-256 result.
 
 Plug uses `lib/plug/debugger.ex` from the acceptance fixture's locked Plug
 1.20.3 tree. The source SHA-256 is
 `73d6037ae14677354d6d3ac4a97ace2d8bcf4dd3c5d295bd0dfe80cc56b82d67`;
 the fixture lock SHA-256 is
-`90d93aa8b66f053e38609307a9d38645590c2ad4aaccf4d1c89afba42d6242bc`.
-Every scaled run compiles exactly `Elixir.Plug.Debugger` and returns 214,832
+`90d93aa8b66f053e38609307a9d38645590c2ad4aaccf4d1c89afba42d6242bc`. Every scaled run compiles exactly `Elixir.Plug.Debugger` and returns 214,832
 BEAM bytes. Its control starts the same launcher and dependency path, then
 prints one marker without compiling the source.
-
-The [machine-readable sidecar](scaled-elixir-compiler-attribution-2026-08-11.json)
-retains the raw perf means and relative standard deviations, control
-subtractions, stopped-runtime counters, profile totals, and raw-artifact
-digests.
 
 ## Method and limits
 
@@ -70,15 +62,14 @@ branch-misses:u,cache-misses:u,minor-faults,major-faults -- \
   scripts/perf-elixir-compiler.exs COUNT
 ```
 
-The measured tree already had the locked acceptance dependencies provisioned.
-From a clean tree, provision the exact fixture from the workspace root first:
+The measured tree already had the locked acceptance dependencies provisioned. From a clean tree, provision the exact fixture from the workspace root first:
 
 ```console
 just acceptance-fixtures
 ```
 
 Every Plug command ran with
-`/home/devuser/projects/dreamvm/acceptance/phoenix_app/deps/plug` as its
+`<working-directory>` as its
 working directory. The scaled command was:
 
 ```console
@@ -86,7 +77,7 @@ perf stat -x, -r 3 -o /absolute/plug-MODE-perf.csv \
   -e task-clock:u,cycles:u,instructions:u,branches:u,\
 branch-misses:u,cache-misses:u,minor-faults,major-faults -- \
   env \
-  ERL_LIBS=/home/devuser/projects/dreamvm/acceptance/phoenix_app/_build/prod/lib \
+  ERL_LIBS=<working-directory> \
   ELIXIR_ERL_OPTIONS='+S 1:1' \
   DREAMVM_PERF_RUNTIME_JSON=/absolute/plug-MODE-runtime.json \
   /absolute/dreamvm-MODE-observe elixir -e \
@@ -100,7 +91,7 @@ perf stat -x, -r 3 -o /absolute/plug0-MODE-perf.csv \
   -e task-clock:u,cycles:u,instructions:u,branches:u,\
 branch-misses:u,cache-misses:u,minor-faults,major-faults -- \
   env \
-  ERL_LIBS=/home/devuser/projects/dreamvm/acceptance/phoenix_app/_build/prod/lib \
+  ERL_LIBS=<working-directory> \
   ELIXIR_ERL_OPTIONS='+S 1:1' \
   DREAMVM_PERF_RUNTIME_JSON=/absolute/plug0-MODE-runtime.json \
   /absolute/dreamvm-MODE-observe elixir -e \
@@ -112,15 +103,7 @@ recorded interpreter binary. The scaled assertion printed
 `modules=1 exact=true beam_bytes=214832` in every repetition. The control
 printed `control=plug` and compiled no source.
 
-For the measured commands, `/absolute` expanded to
-`/home/devuser/dream-slot-3-disk/perf-scaled-compiler`. The raw stat CSVs,
-stopped-runtime JSON, output, profile data, and flat reports remain there for
-this review. The durable sidecar records their required digests and normalized
-values; it does not claim that worktree-external target artifacts are tracked
-source files.
-
-`perf stat -r 3` reports an arithmetic mean and relative standard deviation.
-It does not retain each repetition as a separate row. The JIT and interpreter
+`perf stat -r 3` reports an arithmetic mean and relative standard deviation. It does not retain each repetition as a separate row. The JIT and interpreter
 blocks were measured sequentially rather than interleaved. The runtime JSON is
 the final repetition's stopped snapshot, not a three-run aggregate. Host work
 was active and the process was unpinned, so task clock, cycles, cache misses,
@@ -152,8 +135,7 @@ compiler run.
 
 ## Perf-stat result
 
-Values below are the arithmetic means after subtracting each mode's control.
-The delta is JIT relative to the interpreter, so a negative value removes
+Values below are the arithmetic means after subtracting each mode's control. The delta is JIT relative to the interpreter, so a negative value removes
 work.
 
 | Subject | Metric | JIT | Interpreter | Delta |
@@ -168,16 +150,14 @@ work.
 | Plug.Debugger | Branches | 57.745 B | 57.989 B | -0.42% |
 
 The JIT also increases the control-subtracted cache-miss estimate by 24.43%
-for EEx and 11.05% for Plug. Minor faults increase by 13.11% and 19.76%.
-Those rows remain visible because the JIT emits about 3.0 to 4.2 million
+for EEx and 11.05% for Plug. Minor faults increase by 13.11% and 19.76%. Those rows remain visible because the JIT emits about 3.0 to 4.2 million
 machine-code bytes during these short compiler processes. They prevent
 treating the instruction win as a blanket memory or locality win.
 
 ## Runtime counters
 
 Message and ownership boundaries do not explain the JIT difference. EEx has
-813 local deliveries, admissions, enqueues, and payload copies in both modes.
-Plug has 1,820 local deliveries and admissions, 1,819 enqueues and copies, and
+813 local deliveries, admissions, enqueues, and payload copies in both modes. Plug has 1,820 local deliveries and admissions, 1,819 enqueues and copies, and
 one off-heap detach in both modes. EEx uses 1,000 home-copy operations and
 3,000 words in both modes; Plug uses 585 operations and 3,376 words.
 
@@ -220,11 +200,9 @@ billion and 343.244 billion.
 Each aggregate is the sum of displayed self percentages from the flat
 `perf report`. Clone, compare, and drop name exactly `tagged::clone_word`,
 `compare_terms_iterative`, and `tagged::drop_word`. Current dispatch names all
-reported `Dispatcher<P>::run_slot` rows plus `dispatch_instr` where present.
-Evacuate and drain name exactly `collector::evacuate_word` and
+reported `Dispatcher<P>::run_slot` rows plus `dispatch_instr` where present. Evacuate and drain name exactly `collector::evacuate_word` and
 `collector::drain_pending`; it deliberately does not claim all GC work or
-include `collector::reclaim_dead`. The sidecar records each component's symbol,
-displayed self percentage, sample count, and flat-report digest.
+include `collector::reclaim_dead`.
 
 The denominator changes between modes, so percentages alone are not a saved
 instruction count. In approximate event counts, current dispatch falls from
@@ -249,8 +227,7 @@ The successful JIT dump contains:
 
 Compiler modules dominate the inventory. The leading EEx modules include
 `beam_ssa`, `beam_ssa_pre_codegen`, `beam_ssa_codegen`, `cerl`, `sets`, and
-`beam_ssa_opt`. Plug adds substantial `Elixir.Module.Types.Descr` coverage.
-This proves successful native admission across the real compiler workload. It
+`beam_ssa_opt`. Plug adds substantial `Elixir.Module.Types.Descr` coverage. This proves successful native admission across the real compiler workload. It
 does not quantify attempts, typed rejections, deoptimizations, completions, or
 resumes.
 

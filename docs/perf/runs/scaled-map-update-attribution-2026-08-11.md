@@ -2,8 +2,7 @@
 
 ## Decision
 
-Do not reopen a map-update optimization from the current compiler residual.
-The current native small-map helpers execute too little of either scaled
+Do not reopen a map-update optimization from the current compiler residual. The current native small-map helpers execute too little of either scaled
 subject to clear the performance plan's 2% integrated floor. The interpreter
 does execute many updates, but the dominant rows are structurally shared HAMT
 updates. Changing that representation belongs to the active C1 term work, not
@@ -19,8 +18,7 @@ its branches.
 ## Subjects and output identity
 
 The subjects and controls match the preceding
-[scaled compiler attribution](scaled-elixir-compiler-attribution-2026-08-11.md).
-Both diagnostic binaries use the release profile, unsafe arena, embedded OTP,
+[scaled compiler attribution](scaled-elixir-compiler-attribution-2026-08-11.md). Both diagnostic binaries use the release profile, unsafe arena, embedded OTP,
 embedded Elixir, embedded source, jemalloc, and `test-observability`. The JIT
 binary additionally enables `unsafe-jit`.
 
@@ -33,28 +31,21 @@ binary additionally enables `unsafe-jit`.
   fixture and returned 214,832 BEAM bytes in both modes. Its control printed
   `control=plug` and compiled no source.
 
-The [machine-readable sidecar](scaled-map-update-attribution-2026-08-11.json)
-retains binary and fixture digests, every nonzero raw row, the fixed bucket and
-outcome orders, and runtime-artifact digests.
-
 ## Counter contract
 
 Each row is keyed by backend, assoc versus exact operation, and flat, HAMT, or
 non-map source. One attempt reaches exactly one of `completed`, `deoptimized`,
 `failed`, or `aborted`; RAII classifies an otherwise unmarked early return or
-unwind as aborted. One fixed source-size bucket is also required per attempt.
-The stopped report asserts both conservation rules before writing JSON.
+unwind as aborted. One fixed source-size bucket is also required per attempt. The stopped report asserts both conservation rules before writing JSON.
 
 `scratch_buffers` counts genuine heap-backed temporary buffers, not allocator
 calls or result builders. `scratch_requested_payload_bytes` is capacity times
 element size for those buffers. `output_builder_buffers` separately counts the
 merged result vectors. The label is representation-neutral: assoc may consume
 its vector while promoting beyond flat, while exact-flat retains the vector in
-the completed output. A failed or deoptimized attempt may discard its builder.
-`output_builder_requested_payload_bytes` is builder capacity times element
+the completed output. A failed or deoptimized attempt may discard its builder. `output_builder_requested_payload_bytes` is builder capacity times element
 size. Both byte metrics exclude allocator metadata, size-class effects,
-detached HAMT payloads, and RSS.
-`logical_source_entry_clones` counts source entry positions transferred into an
+detached HAMT payloads, and RSS. `logical_source_entry_clones` counts source entry positions transferred into an
 output builder, including a builder later discarded by deoptimization. It is
 not a count of `Term::clone` calls,
 reference-count operations, or copied payload graphs.
@@ -95,7 +86,7 @@ Every Plug command ran from
 
 ```console
 env \
-  ERL_LIBS=/home/devuser/projects/dreamvm/acceptance/phoenix_app/_build/prod/lib \
+  ERL_LIBS=<working-directory> \
   ELIXIR_ERL_OPTIONS='+S 1:1' \
   DREAMVM_PERF_RUNTIME_JSON=/absolute/plug-MODE-runtime.json \
   /absolute/dreamvm-MODE-observe elixir -e \
@@ -106,7 +97,7 @@ The Plug control changed the output path and expression:
 
 ```console
 env \
-  ERL_LIBS=/home/devuser/projects/dreamvm/acceptance/phoenix_app/_build/prod/lib \
+  ERL_LIBS=<working-directory> \
   ELIXIR_ERL_OPTIONS='+S 1:1' \
   DREAMVM_PERF_RUNTIME_JSON=/absolute/plug0-MODE-runtime.json \
   /absolute/dreamvm-MODE-observe elixir -e \
@@ -114,7 +105,7 @@ env \
 ```
 
 Here `/absolute` expanded to
-`/home/devuser/dream-slot-3-disk/perf-map-update-attribution`. This is one
+`<working-directory>`. This is one
 stopped counter snapshot per subject, control, and mode. There is no median or
 timing aggregation. The runs were mode-blocked, unpinned, and executed on an
 active host under the `powersave` governor. They make integer work-attribution

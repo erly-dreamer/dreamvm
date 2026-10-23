@@ -5,10 +5,8 @@ and evidence remain in Git history.
 
 Status: Accepted
 
-The sole wheel map now uses hashbrown 0.17.1 with explicit standard RandomState.
-Expiry probes by borrowed heap-slot ref, qualifies the occupied entry's sequence
-and removes through that same entry. Vacant and stale entries remain untouched.
-The fired timer still moves the original heap-slot ref, destination, optional
+The sole wheel map now uses hashbrown 0.17.1 with explicit standard RandomState. Expiry probes by borrowed heap-slot ref, qualifies the occupied entry's sequence
+and removes through that same entry. Vacant and stale entries remain untouched. The fired timer still moves the original heap-slot ref, destination, optional
 payload and delivery kind. There is no owned-key conversion or capacity admission
 after popping an expiry slot; public insertion refusal remains opaque and its
 private map-reserve error adapts to the owning map.
@@ -26,28 +24,23 @@ expiry and output retirement. Counts 1/32/4096 rows check original surviving ref
 same-deadline FIFO, updated replacement kinds and payload-free delivery. Cancelled
 and replaced cohorts are count/4; at count 1 they are zero, so those labels remain
 single-live controls rather than one cancelled/replaced timer. Cancelled slots
-remain in the heap until expiry because these cohorts do not trigger compaction.
-The driver includes a not-due poll, drains every due/stale slot and checks an empty
+remain in the heap until expiry because these cohorts do not trigger compaction. The driver includes a not-due poll, drains every due/stale slot and checks an empty
 live map after each cycle. Churn controls run complete arm/read/cancel work,
-historical sparse compaction and dense live sets, using the same owning wheel.
-Whole-process counters include initialization and final correctness assertions.
-These are actual timer-store lifetimes, not application throughput or isolated
+historical sparse compaction and dense live sets, using the same owning wheel. Whole-process counters include initialization and final correctness assertions. These are actual timer-store lifetimes, not application throughput or isolated
 lookup latency.
 
 The standard-map baseline, hashbrown map-only peer and borrowed-entry candidate
 are independently frozen before matched default-feature release builds. All
 comparisons use CPU 2, seven alternating A/A followed by seven alternating A/B
 pairs, user instructions/cycles and task CPU. The frozen runner validates units,
->=99.5% counter scheduling and work-count digests and retains hashes, commands,
-per-leg CPU/process snapshots and every raw sample. Compilers, profilers and
+>=99.5% counter scheduling and work-count digests. Compilers, profilers and
 runtime tests ran outside these CPU measurement windows. No new unsafe, identity
 type or runtime selector was introduced.
 
 The three-way private matrix contains 51 rows: current versus map-only, current
 versus borrowed-entry, and map-only versus borrowed-entry, each 17 rows. The
 map-only peer improves expiry CPU roughly 0.2–4.5%; borrowed-entry adds 2.314–10.011%
-CPU savings against that peer. Current-versus-private expiry improves 3.791–11.440%.
-This attribution does not mistake a map implementation change for the entire
+CPU savings against that peer. Current-versus-private expiry improves 3.791–11.440%. This attribution does not mistake a map implementation change for the entire
 benefit. Both old lookup bodies remain only in frozen source history.
 
 Final production is separately rebuilt and compared with current standard-map
@@ -73,17 +66,13 @@ code. Its 17-row comparison follows; earlier private samples are not pooled.
 | churn/control | 64 | 64 | 200000 | +0.332 | -0.832 | +0.602 | +0.663 |
 | churn/control | 4096 | 4096 | 200000 | -0.032 | -1.145 | +0.979 | +0.911 |
 
-Final expiry CPU improves 3.683–11.257%. Churn controls have small positive CPU
-medians in some cases: +0.332%/+0.543% at peak 64/live 1/32, +0.604%/+1.762% at
-peak 4096/live 1/32, and dense 64/4096 +0.663%/+0.911%; all ranges remain in the
-packet. Peak 65536 live 1/32 improves 3.499%/3.283%. This does not claim that every
+Final expiry CPU improves 3.683–11.257%. Peak 65536 live 1/32 improves 3.499%/3.283%. This does not claim that every
 arm/cancel operation improves or that instructions alone decide performance.
 
 The private dense 64 short control initially had CPU+4.689%, with overlapping
 27.21–28.69 and 27.39–29.06 ms ranges. A longer million-cycle replay of the same
 frozen peers gave CPU+0.205% against A/A+1.327%, with overlapping 135.94–142.29
-and 136.99–143.29 ms ranges; it did not reproduce a material 4.7% regression.
-The final peak 4096/live 32 million-cycle control retains CPU+0.869%, cycles+0.994%,
+and 136.99–143.29 ms ranges; it did not reproduce a material 4.7% regression. The final peak 4096/live 32 million-cycle control retains CPU+0.869%, cycles+0.994%,
 instructions-1.002%, against A/A CPU+0.167%, and overlapping 137.63–145.63 versus
 138.67–142.11 ms ranges. That small observed churn cost is a documented trade;
 no parity/throughput improvement is inferred from overlap. Acceptance keeps
@@ -112,8 +101,7 @@ vacant construction, without reserve or owned-key materialization. The two
 4096-timer cancelled/replaced profiles report the same requested peak heap
 about 2.07 MB; profiler RSS/timing includes overhead and is not an application
 memory/performance claim. Logical retained map capacity varies with fresh
-RandomState seeds and deletion tombstones; all actual stdout values remain in
-raw packets. No universal allocated-byte reduction is claimed.
+RandomState seeds and deletion tombstones. No universal allocated-byte reduction is claimed.
 
 Production 25 unit tests,1 doctest, formatter and all-target clippy pass. Existing
 replacement, zero-live, independent map/heap capacity-refusal and original
@@ -130,9 +118,5 @@ surviving expiry outputs in both timing and allocation row metadata.
 Source tags `perf/timer-entry-ref/baseline`, `map-only`, `qualified-candidate`
 and `final-production` retain the four builds. The private experiment is archived under
 historical label `experiment/timer-borrowed-expiry`; accepted source has one map and expiry
-path, with no conditional std peer or test-only selector. The
-[raw packet](timer-borrowed-entry-2026-10-14.json) contains 51 private rows,17 final
-rows, two extended controls,24 private and 16 final native allocation profiles'
-summaries/paths, source tags, build/test/lint output, all commands and digests.
-Documentation effect is implementation performance and maintainer map/refusal
+path, with no conditional std peer or test-only selector. Documentation effect is implementation performance and maintainer map/refusal
 contract; public API and BEAM behavior are unchanged.

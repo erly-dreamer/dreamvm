@@ -6,6 +6,12 @@ has been deleted. `inspect native-costs --json` still reports declarations.
 The procedure and results below preserve historical measurement evidence;
 they do not authorize recreating a raw callback engine.
 
+Keep temporary census, case and measurement files in an on-disk working
+directory outside the checkout. These files can include host diagnostics;
+retain them only while useful for analysis. Commit a concise sanitized finding
+with the relevant command, settings and limits, following the
+[performance policy](../stewardship/performance.md).
+
 `scripts/native_cost_calibration.py` measures whether one observable native
 function's work is flat or grows over a maintainer-chosen input axis. It emits
 reproducible evidence. It does not derive BEAM reductions, recommend a
@@ -175,7 +181,7 @@ the repository's per-worktree target isolation:
 ```console
 CARGO_TARGET=$(cargo metadata --no-deps --format-version 1 \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-CAMPAIGN_DIR="$CARGO_TARGET/perf-native-cost/encode-hex-1"
+CAMPAIGN_DIR="${PERF_WORK_DIR:?set an external working directory}/encode-hex-1"
 DREAMVM_BIN="$CARGO_TARGET/release/dreamvm"
 mkdir -p "$CAMPAIGN_DIR"
 
@@ -212,8 +218,9 @@ taskset -c 0-7 python3 scripts/native_cost_calibration.py \
 ```
 
 The collector rereads the executable census, validates every generated case,
-and verifies the executable digest before and after the campaign. Preserve the
-census, sidecar, evidence packet, and any failure diagnostic together. A noise
+and verifies the executable digest before and after the campaign. Keep the
+census, case definitions and diagnostics together outside the checkout while
+they are useful for analysis. A noise
 rejection is not evidence for either classification; rerun the complete
 campaign on a quiet host. The evidence must retain
 `source-explicit-authoritative`, `advisory-physical-work-only`, a null
@@ -257,7 +264,7 @@ release subject:
 ```console
 CARGO_TARGET=$(cargo metadata --no-deps --format-version 1 \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-CAMPAIGN_DIR="$CARGO_TARGET/perf-native-cost/term-to-binary-1"
+CAMPAIGN_DIR="${PERF_WORK_DIR:?set an external working directory}/term-to-binary-1"
 DREAMVM_BIN="$CARGO_TARGET/release/dreamvm"
 CAMPAIGN_ORACLE=scripts/fixtures/native-cost-term-to-binary-oracle.json
 mkdir -p "$CAMPAIGN_DIR"
@@ -336,8 +343,8 @@ affine campaign honestly; it is not a reason to weaken the verification gate.
 Instructions are the classification signal. Cycles and task-clock remain
 diagnostic only.
 
-Preserve the compressed census, sidecar, oracle verification, evidence packet,
-verification summary, and any diagnostic together. The evidence and summary
+Keep census, case definitions, oracle checks and diagnostics together in the
+external session directory while useful; do not commit compressed captures. The evidence and summary
 must retain `source-explicit-authoritative`,
 `advisory-physical-work-only`, a null `recommended_descriptor_cost`, and
 `no-policy-recommendation`. They do not authorize a source edit, overlay,

@@ -60,11 +60,9 @@ while autoload and exception paths must preserve the original value.
 A follow-up prototype took a fun from a non-argument X register, restored it
 when autoload needed to retry the instruction, and retained the ordinary clone
 path for Y registers and X registers that overlap the arguments. Focused tests
-covered local- and external-fun autoload plus the `badarity` exception value.
-The optimized baseline and prototype binaries were byte-for-byte identical;
+covered local- and external-fun autoload plus the `badarity` exception value. The optimized baseline and prototype binaries were byte-for-byte identical;
 both had SHA-256
-`cb6901873e3765876c55bb9a0a9276edeeb9d2b47c5b25ecd037bd6ccf20bc9a`.
-LLVM already removes the temporary clone/drop pair in this shape, so the source
+`cb6901873e3765876c55bb9a0a9276edeeb9d2b47c5b25ecd037bd6ccf20bc9a`. LLVM already removes the temporary clone/drop pair in this shape, so the source
 change adds ownership bookkeeping without changing generated code. The simpler
 register read stays; revisit it only if a future representation or profile
 provides new evidence.

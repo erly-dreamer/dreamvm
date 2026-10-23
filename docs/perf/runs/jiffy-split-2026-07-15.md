@@ -126,8 +126,7 @@ ownership concerns.
 ## Decision
 
 Retire the combined 2.09x-instruction / 2.81x-cycle result. Large encode needs
-no lane from this measurement. The native-only dispatch bug is corrected.
-The annotated profile supplied one specific parser target, and active-phase
+no lane from this measurement. The native-only dispatch bug is corrected. The annotated profile supplied one specific parser target, and active-phase
 batching removed it without changing reduction accounting. Decode remains above
 guidance, with general term construction, result ownership, and GC live-box
 tracking now the attributable lead.

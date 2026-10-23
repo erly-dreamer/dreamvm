@@ -78,9 +78,7 @@ Fix (`crates/dreamvm-process/src/inbox.rs`): short-circuit the three predicates
 on `signal_count == 0`. They only ever return `true` upon encountering an
 `Exit`/`PortExit` in the iterator, so an empty signal set is always `false`:
 the gate is provably equivalent and O(1). timer_churn dropped to 4.562B (ratio
-3.29), back near the v0.7 level. Residual (a mailbox that is large *and* holds
-a few non-exit signals still walks `entries`) is tracked in the backlog for a
-signal-only secondary index.
+3.29), back near the v0.7 level.
 
 ## Regression 2: socket_recv_list (OPEN)
 
@@ -112,8 +110,7 @@ builds) to characterize them before assigning fixes.
     doubling the per-packet charlist size, DREAM's workload instructions grow
     x1.94 -> x2.45 -> x3.10 per doubling (pure O(n) would hold at x2.0), and
     ins/byte climbs 1260 -> 2312. The rising multiplier is O(n^2) engaging once
-    the charlist outgrows the young heap and is re-evacuated on every minor GC.
-    Fix direction: stop re-evacuating the growing survivor: tenure/promote it,
+    the charlist outgrows the young heap and is re-evacuated on every minor GC. Fix direction: stop re-evacuating the growing survivor: tenure/promote it,
     build the charlist off-heap, or size the young heap so the build completes
     in fewer minor collections. The v0.8 regression is that more of the build
     now falls in the repeated-evacuation regime than at the v0.7 cut.

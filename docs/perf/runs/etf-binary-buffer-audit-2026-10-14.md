@@ -15,8 +15,7 @@ their existing contracts. Shared retained binary backing follows its existing pa
 
 Both source sets use default-feature release ETF test executables, the same private
 fixed-work drivers and CPU 2. Seven alternating A/A pairs precede seven alternating
-A/B pairs per row; all hardware counters must run >=99.5% of their interval.
-`instructions:u`, `cycles:u`, and `task-clock:u` medians follow. Setup and independent
+A/B pairs per row; all hardware counters must run >=99.5% of their interval. `instructions:u`, `cycles:u`, and `task-clock:u` medians follow. Setup and independent
 generic-codec assertions precede each loop; complete results are black-boxed and
 retired. Resident workloads feed real bounded semantic events into
 `SelectedEtfEncodeStream`, including full finalization. They isolate the writer,
@@ -27,7 +26,7 @@ The first window was mostly idle with no Rust/workflow build load; it showed
 1 KiB/1 MiB instruction reductions of 67.047%/69.342%. Expanded controls and final
 runs encountered resumed builds/workflow tests. Their CPU timings remain
 loaded-host smoke, despite repeatable instruction reductions. Source and harness
-changes are separated in the packet, never pooled into one median. Final rows
+changes are analyzed separately, never pooled into one median. Final rows
 capture host CPU counters around every leg and environment/process evidence
 around each whole comparison.
 
@@ -66,18 +65,7 @@ for a u32-max declaration under a five-byte wire budget, and verify a captured
 binary's enclosing local-fun size through the generic decoder. Mode controls
 validate iovec copied/scattered geometry and ordinals, local hash/body, compression
 roundtrip, real retained backing and exact empty length. All 42 normal ETF tests
-and clippy pass; four explicit performance drivers remain ignored in ordinary runs.
-Fresh-eyes reviews found no blocking concerns in kernel, controls or RSS wrapper.
-
-The [raw packet](etf-binary-buffer-audit-2026-10-14.json) contains build class,
-compiler identity, source tags, every sample, command, iteration count and digest.
-Final source tags are `perf/etf-binary-segments/final-baseline` and `final-candidate`;
-the measurement runner is frozen under `perf/fixed-compare/wait4-rss`. All prior
-boundaries remain identified in the packet. Reproduce with
-`scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu 2
---output <packet> --env DREAM_ETF_BINARY_CASE=<case> --env DREAM_ETF_PERF_ITERS=<n>
--- --ignored --exact selected_encode::perf::binary_encoding --nocapture`;
-mode controls use `binary_modes`, and RSS adds `--peak-rss`.
+and clippy pass; four explicit performance drivers remain ignored in ordinary runs. Fresh-eyes reviews found no blocking concerns in kernel, controls or RSS wrapper.
 
 Documentation effect: implementation-only allocation change and maintainer
 measurement evidence; no public behavior/API change. F8 is closed by the current-terminal qualification; no backlog entry was created.

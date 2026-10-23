@@ -26,17 +26,14 @@ intervening runtime fixes. Later retained external callers and fenced ETF
 encoding are absent. No individual-change attribution follows from this
 comparison.
 
-The [raw artifact](structural-runtime-batch-2026-10-20.json.zst) retains both
-freeze manifests, executable hashes, wrappers, exact commands, every sample
-and CPU snapshots. All 42 fixture hashes match between products, and the
+ All 42 fixture hashes match between products, and the
 wrapper sources are byte-identical. Both execute `ping_pong_bench:run/1` at
 30,000 rounds, check exact stdout `30000` followed by a newline, and emit
 `work_digest=gen-server:30000`. Every sample agrees.
 
 The host is an AMD RYZEN AI MAX+ 395, CPU 8 with SMT sibling 24 and the
 powersave governor. Builds, tests, formatting and fixture compilation stop
-for timing; source work continues. The campaign's process and CPU snapshots
-retain the precondition evidence. A continuous one-second series observes
+for timing; source work continues. A continuous one-second series observes
 3.966% whole-host activity including the workload, 98.096% on CPU 8 and
 0.064% on sibling 24.
 

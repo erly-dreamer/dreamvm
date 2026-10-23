@@ -7,8 +7,7 @@ and geometrically grown Vec. Each cons frame records the stack length at
 Begin, validates exactly two children above that marker at End, and removes
 only those two before appending its result to its parent. Tuple, map, fun and
 record child storage remains unchanged. This removes the two-child Vec
-allocation per cons without enlarging the frame or introducing filler values.
-List flattening, head/tail order, iterative traversal and consuming source
+allocation per cons without enlarging the frame or introducing filler values. List flattening, head/tail order, iterative traversal and consuming source
 retirement retain their existing contracts.
 
 The matched baseline is current conversion with a Vec per cons. Both source
@@ -27,8 +26,7 @@ conversion boundary, not application throughput. No shared state is changed.
 
 The host was mostly idle apart from background VM/services; compilation
 finished before measurement. The runner checks equal digests, counter units
-and >=99.5% scheduling, and records host CPU snapshots around every leg.
-Controls include proper/improper lists, nested list heads, compound tuple
+and >=99.5% scheduling, and records host CPU snapshots around every leg. Controls include proper/improper lists, nested list heads, compound tuple
 tails, broad/deep tuples, alternating tuple/list fields, populated map/list
 pairs, small integers and a real bignum.
 
@@ -58,8 +56,7 @@ cycles and CPU improve; instructions alone did not decide acceptance.
 The bignum16 control is a measured +4.640% CPU trade: 12.93/13.53 ms over
 100000 conversions, about 6 ns per conversion; ranges 12.86–13.26 and
 13.37–13.79 ms are disjoint. It is accepted alongside the list/control gains
-and replacement of per-cons allocations by one reusable scratch stack.
-No fixed percentage threshold applies and no unsupported causal attribution
+and replacement of per-cons allocations by one reusable scratch stack. No fixed percentage threshold applies and no unsupported causal attribution
 is made for otherwise unchanged paths.
 
 Frame/value sizes remain 128/56 bytes. The visitor adds one Vec header (24 bytes
@@ -78,9 +75,7 @@ excess-child checks and full ETF encoder/decoder tests remain green. Fresh-eyes
 source and workload reviews found no blocking correctness, refusal, ownership
 or readability concerns.
 
-The [raw packet](etf-cons-shared-2026-10-14.json) retains source tags, compiler
-identity, binary hashes, every sample, iteration counts, digests, exact frame/
-value sizes, per-leg CPU snapshots and host evidence. Reproduce with
+ Reproduce with
 `scripts/perf-fixed-compare.py --baseline <binary> --candidate <binary> --cpu 2
 --output <packet> --env DREAM_ETF_CONV_CASE=<case> --env DREAM_ETF_PERF_ITERS=<n>
 -- conv::perf::owned_conversion --exact --ignored --nocapture`; RSS adds

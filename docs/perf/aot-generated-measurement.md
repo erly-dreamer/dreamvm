@@ -5,10 +5,15 @@ This runbook measures the private AOT boundary in the executable produced by
 supported AOT workflow or a user-facing capability claim.
 
 The harness uses the production generator and linker. It creates an explicit
-OTP application containing the committed `rec_mutual.beam` and
-`float_arith.beam` fixtures, ejects the generated Rust crate, and measures the
+OTP application containing the committed `rec_mutual.beam`,
+`float_arith.beam` and `subsys_binparse.beam` fixtures, ejects the generated Rust crate, and measures the
 copied release executable. It does not call compiler internals or construct a
 test-only link probe.
+
+Use an on-disk Cargo target and session work directory outside the checkout
+for reports, traces, counter files and build diagnostics. In the commands
+below, `<external-work-dir>` means that session directory. Keep raw captures
+there while useful; commit only concise sanitized findings and useful commands.
 
 ## Run
 
@@ -29,7 +34,7 @@ For a named evidence report:
 python3 scripts/perf-aot-generated.py \
   --repetitions 10 \
   --perf-repetitions 7 \
-  --report <on-disk-path>/aot-generated.json
+  --report <external-work-dir>/aot-generated.json
 ```
 
 `--reuse-generated` skips both build-time rows and reuses the retained

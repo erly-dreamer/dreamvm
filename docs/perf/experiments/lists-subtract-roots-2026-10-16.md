@@ -15,7 +15,7 @@ forwards either decision. Actual ordinary library artifacts/profiles must match
 apart from that feature. The driver is a harness-free Cargo bench target; the
 normal workload rejects test/observer library configurations.
 
-The adjacent JSON fixes fourteen rows before data. RHS populations are0/1/32/
+The fixed workload uses RHS populations 0/1/32/
 4096, with empty, single-hit/miss, duplicate full/partial/disjoint, unique,
 integer-v-float exactness and compound graph controls. RHS≤32 rows perform32768
 aggregate calls; RHS4096 rows perform256. Four-home controls repeat unique32 and

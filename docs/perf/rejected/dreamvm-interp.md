@@ -66,11 +66,9 @@
   pinned, the `powersave` governor, `--task-cpu wait4-total`, and seven
   repetitions. It collected `instructions:u` and `cycles:u`; the runner's
   wait4 child CPU metric is reported separately. All timed children received
-  the same seven environment values: `HOME=/home/dhedlund`,
-  `PATH=/home/dhedlund/.local/share/mise/installs/erlang/29.0.5/bin:/usr/bin:/bin`,
-  `LANG=C`, `LC_ALL=C`,
-  `TMPDIR=/home/dhedlund/dream-slot-3-disk/tmp`, `PYTHONHASHSEED=0`, and
-  `DREAM_OTP_ROOT=/home/dhedlund/.local/share/mise/installs/erlang/29.0.5`.
+  matched environments with the pinned OTP 29.0.5 on `PATH`, a scratch
+  directory outside the repository, `LANG=C`, `LC_ALL=C`, and
+  `PYTHONHASHSEED=0`.
   Soft/hard `nofile` limits were 8192/524288, and instructions and cycles were
   reported at 100% coverage. Other host work remained active: `opencode` used
   roughly 45% CPU, Android QEMU roughly 6.8%, and an image-processing job
@@ -180,11 +178,11 @@
     --features binary-match-admission-consumer,binary-match-inline-destinations \
     --no-run --message-format=json-render-diagnostics -j 2
   python3 scripts/perf-fixed-compare.py \
-    --baseline /home/dhedlund/audrey/dreamvm/orchestration/interp-f0014-owning-consumer-2026-10-17/ordinary-builds/off/binary_match_admission \
-    --candidate /home/dhedlund/audrey/dreamvm/orchestration/interp-f0014-owning-consumer-2026-10-17/ordinary-builds/on/binary_match_admission \
-    --cpu 1 --output <row.json> --reps 7 --peak-rss \
+    --baseline <baseline-ELF> \
+    --candidate <candidate-ELF> \
+    --cpu 1 --output <outside-repo-work/row.json> --reps 7 --peak-rss \
     --task-cpu wait4-total --env RUST_LOG=warn \
-    --env TMPDIR=/home/dhedlund/dream-slot-2-disk/tmp -- <mode>
+    --env TMPDIR=<outside-repo-scratch> -- <mode>
   ```
 
   The last command was run once per mode in an initial and an extension
@@ -237,10 +235,6 @@
   Instructions and cycles include the `perf-fixed-compare.py` wrapper
   process. Wait4 child CPU combines user and system CPU, and peak RSS is for
   the measured child; no wall-time or separate user/system result is reported.
-  Raw records and the frozen artifacts remain in
-  `/home/dhedlund/audrey/dreamvm/orchestration/interp-f0014-owning-consumer-2026-10-17`;
-  the frozen candidate source is preserved in
-  `/home/dhedlund/audrey/dreamvm/orchestration/slot-2-f14-preservation-2026-10-17/agent-slot-2.bundle`.
 - **Source:** The baseline fallibly gathers coordinates in an exactly-sized
   `Vec<Register>`, then converts it to the retained `SmallVec` answer. The
   candidate passed that `SmallVec` directly with a spill-aware capacity check:
@@ -292,9 +286,9 @@
     --no-run --message-format=json-render-diagnostics -j 2
   python3 scripts/perf-fixed-compare.py \
     --baseline <frozen-feature-off-ELF> --candidate <frozen-feature-on-ELF> \
-    --cpu 1 --output <row.json> --reps 7 --peak-rss \
+    --cpu 1 --output <outside-repo-work/row.json> --reps 7 --peak-rss \
     --task-cpu wait4-total --env RUST_LOG=warn \
-    --env TMPDIR=/home/dhedlund/dream-slot-4-disk/tmp -- <row>
+    --env TMPDIR=<outside-repo-scratch> -- <row>
   ```
 
   The owning `map_update_effective_operands` consumer starts a complete
@@ -361,11 +355,6 @@
   eight-byte alignment. The unit figures include test-only state, and these
   historical type sizes are not RSS or allocator measurements.
 
-  The complete measured candidate range remains available in the verified
-  external bundle
-  `/home/dhedlund/audrey/dreamvm/orchestration/slot-4-f5-source-preservation-2026-10-17/agent-slot-4-f5-full.bundle`
-  (SHA-256
-  `e198ec06d15d5dc663556d51437a76a8dbe039025bf2b295a5d57c83fbf038a7`).
   The source change added a scalar position to the resident holder and its
   owner-flight carrier. Starting at the source operand, the scan follows the
   existing selected key/value order, advances over resident or already
@@ -416,7 +405,7 @@
 
   Each row was run in two seven-pair blocks. Every block had two warmups, seven
   A/A baseline pairs, and seven interleaved A/B pairs; the two blocks were
-  pooled to N=14. Across the five rows this retained 300 raw records: 280
+  pooled to N=14. Across the five rows this collected 300 observations: 280
   measured invocations (70 A/A pairs and 70 A/B pairs, two invocations per
   pair) plus 20 warmups, with no exclusions. A/A is
   reported separately and was not subtracted from A/B. Pair confidence
@@ -447,8 +436,8 @@
   `python3 f44-run-phase.py ROW extra7`, respectively. Each block contained
   seven A/A pairs and seven interleaved A/B pairs, pooled to N=14 per row.
   The bench ran with no positional arguments, `DREAM_F44_ROW=ROW`, and
-  `TMPDIR=/home/dhedlund/dream-slot-2-disk/tmp`, using `instructions:u`,
-  `cycles:u`, and `task-clock:u` on CPU 2. Each child used `HOME=/home/dhedlund`,
+  a scratch directory outside the repository, using `instructions:u`,
+  `cycles:u`, and `task-clock:u` on CPU 2. Each child used
   `PATH=/usr/bin:/bin`, `LANG=C`, and `LC_ALL=C`; the controller used a
   scrubbed environment and recorded the row-specific environment. The runner
   validated full stdout,
@@ -565,21 +554,16 @@
 
   Every row ran in an initial block and an `extra7` block. Each block had two
   warmups, seven A/A pairs, and seven interleaved A/B pairs; the two blocks
-  pooled to N=14 for each comparison phase. The five rows retained 300 raw
-  records: 280 measured invocations and 20 warmups, with no exclusions. A/A
+  pooled to N=14 for each comparison phase. The five rows collected 300 observations: 280 measured invocations and 20 warmups, with no exclusions. A/A
   is reported separately and was not subtracted from A/B. The runner checked
   full output, status, counter coverage, and source/build bindings. It pinned
   the measured command to CPU 2 and the monitor to CPU 3 on an Intel Core Ultra
   9 285HX; counters were `instructions:u`, `cycles:u`, and `task-clock:u`. Each
-  child used `PATH=/usr/bin:/bin`, `HOME=/home/dhedlund`, `LANG=C`,
-  `LC_ALL=C`, `TMPDIR=/home/dhedlund/dream-slot-2-disk/tmp`, and
+  child used `PATH=/usr/bin:/bin`, `LANG=C`, `LC_ALL=C`, a scratch directory
+  outside the repository, and
   `DREAM_F44_ROW=ROW`. A two-second quiet gate required at most 10% CPU-2 busy;
   the CPU-3 monitor sampled every 250 ms, and each row had a 120-second
-  process-group deadline. Each row ran from
-  `/home/dhedlund/audrey/dreamvm/orchestration/interp-f20-f44-single-lookup-2026-10-18/release-comparison/`
-  as `python3 run-row.py ROW` and `python3 run-row.py ROW extra7`. The
-  `source.json`, `bindings.json`, validation outputs, and raw records are
-  retained there. Paired deltas are the median of individual B/A percentages;
+  process-group deadline. Paired deltas are the median of individual B/A percentages;
   the 95% intervals use 10,000 paired-percentile bootstrap resamples (seed
   20261018).
 
@@ -645,11 +629,7 @@
 
   The frozen benchmark executables were A (fa97deb375e528ce3bba6f8459e73a55a6ea528a8ee17120cd28b469119a85a2, 77,596,408 bytes) and B (50d7bea2351f9599f5432016385ffafc00579016c13e995309bf5b02c023e8c8, 77,585,360 bytes). All 12 functional legs (six rows on each peer) exited successfully with empty stderr and exact expected two-line output.
 
-  Timed invocations used comparator flags --cpu 2 --reps 7 --peak-rss --task-cpu wait4-total, with a separate CPU 6 observer, a two-second quiet gate, and 250 ms host sampling. Each block had two warm invocations and seven repetitions per phase. For each row the controller ran seven same-peer A/A pairs and seven baseline/candidate A/B pairs. The two 4,096-update rows were repeated for a second seven-pair block, giving 240 raw records, 16 warm records, 224 measured records, and 56 pairs in each phase. The exact row command was:
-
-  ~~~~sh
-  python3 /home/dhedlund/audrey/dreamvm/orchestration/interp-f0017-native-record-admission-buffer-reuse-2026-10-19/release-comparison/run-row.py ROW initial-7
-  ~~~~
+  Timed invocations used comparator flags --cpu 2 --reps 7 --peak-rss --task-cpu wait4-total, with a separate CPU 6 observer, a two-second quiet gate, and 250 ms host sampling. Each block had two warm invocations and seven repetitions per phase. For each row the controller ran seven same-peer A/A pairs and seven baseline/candidate A/B pairs. The two 4,096-update rows were repeated for a second seven-pair block, giving 240 raw records, 16 warm records, 224 measured records, and 56 pairs in each phase.
 
   The register-steady and literal-steady rows also used a confirm-7 run. Every invocation was checked against the complete row output. Host monitoring collected 813 samples with a maximum 257 ms gap, load average 0.09–1.14 and PSI some avg10 0.00–0.63. No builders or workload CPU-steal ticks were observed. Quiet-gate busy fractions were at most 1.96%; this is a quiet-gate measurement, not workload busy time.
 

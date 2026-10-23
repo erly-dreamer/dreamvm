@@ -12,20 +12,6 @@ This packet selects no optimization. It records an instruction-locality
 constraint for the future C5 product without extending the current interpreter
 hook, exact-site selector, scheduler-local JIT cache, or legacy text owner.
 
-The [machine-readable sidecar](scaled-native-front-end-attribution-2026-08-11.json)
-contains every raw arithmetic mean and relative standard deviation, the exact
-control subtraction, normalized event rates, fixture and binary identities,
-and the digest of every raw artifact.
-
-The complete compact result set is also retained in the
-[durable evidence archive][front-end-evidence]. It preserves the historical
-external path, original raw and event-block manifests, every CSV, stdout,
-stderr, and smoke row, and a committed-subset manifest. Only the two copied
-release binaries are omitted; their reviewed identities remain below and in
-the sidecar. The committed-subset manifest covers 87 archived files other than
-itself and has SHA-256
-`8116ffd020912d64929679c4cbc39619224ac66886d9498eb9d6417ec4046fb8`.
-
 [front-end-evidence]: ../evidence/scaled-native-front-end-attribution-2026-08-11/README.md
 
 ## Why this measurement
@@ -61,27 +47,21 @@ cargo build -p dreamvm-cli --release --no-default-features \
 ```
 
 The default JIT binary has SHA-256
-`a590a6f665ebde55d2da5f875cb136d86ce04592d3e88d1bf35a16c22be32be6`.
-The feature-matched interpreter binary has SHA-256
+`a590a6f665ebde55d2da5f875cb136d86ce04592d3e88d1bf35a16c22be32be6`. The feature-matched interpreter binary has SHA-256
 `906f56684f7b32879f9ba8e6acb0c2c2d60199c7553fb2cc18b826caeed4b027`.
 
 EEx used `scripts/perf-elixir-compiler.exs`, whose SHA-256 is
-`d5c68206ea74bb078da4cf129a6252e070f569721b9c56dcb0f96b76b6ce943c`.
-Every scaled repetition compiled `DreamvmEexCompileProbe.N200`, rendered 691
+`d5c68206ea74bb078da4cf129a6252e070f569721b9c56dcb0f96b76b6ce943c`. Every scaled repetition compiled `DreamvmEexCompileProbe.N200`, rendered 691
 bytes, and returned SHA-256
-`e19081590f6cca09d1bf261eac735474134cbf6c21a041c17f8e77c092eabc9b`.
-Every control compiled `DreamvmEexCompileProbe.N0` and rendered the empty
+`e19081590f6cca09d1bf261eac735474134cbf6c21a041c17f8e77c092eabc9b`. Every control compiled `DreamvmEexCompileProbe.N0` and rendered the empty
 SHA-256 result.
 
 Plug used the locked 1.20.3 source with SHA-256
-`73d6037ae14677354d6d3ac4a97ace2d8bcf4dd3c5d295bd0dfe80cc56b82d67`.
-The fixture lock SHA-256 is
-`90d93aa8b66f053e38609307a9d38645590c2ad4aaccf4d1c89afba42d6242bc`.
-Every current JIT and interpreter repetition compiled exactly
+`73d6037ae14677354d6d3ac4a97ace2d8bcf4dd3c5d295bd0dfe80cc56b82d67`. The fixture lock SHA-256 is
+`90d93aa8b66f053e38609307a9d38645590c2ad4aaccf4d1c89afba42d6242bc`. Every current JIT and interpreter repetition compiled exactly
 `Elixir.Plug.Debugger` and returned 216,436 BEAM bytes. This is the current
 identity already reviewed in the
-[scaled code-service attribution](scaled-code-service-attribution-2026-08-11.md).
-The earlier 214,832-byte scaled compiler identity is historical. Source, lock,
+[scaled code-service attribution](scaled-code-service-attribution-2026-08-11.md). The earlier 214,832-byte scaled compiler identity is historical. Source, lock,
 and tool hashes are unchanged, so this record does not assign a cause to the
 output evolution.
 
@@ -139,7 +119,7 @@ Plug ran from `acceptance/phoenix_app/deps/plug`. The scaled command was:
 perf stat -x, -r 3 -o /absolute/plug-MODE-BLOCK.csv \
   -e "$EVENTS" -- \
   env \
-  ERL_LIBS=/home/devuser/projects/dreamvm/acceptance/phoenix_app/_build/prod/lib \
+  ERL_LIBS=<working-directory> \
   ELIXIR_ERL_OPTIONS='+S 1:1' \
   /absolute/dreamvm-MODE elixir -e \
   'expected = :"Elixir.Plug.Debugger"; mods = Code.compile_file("lib/plug/debugger.ex"); IO.puts("modules=#{length(mods)} exact=#{Enum.map(mods, &elem(&1, 0)) == [expected]} beam_bytes=#{byte_size(elem(hd(mods), 1))}")'
@@ -151,14 +131,14 @@ The matched Plug control changed the output path and expression:
 perf stat -x, -r 3 -o /absolute/plug0-MODE-BLOCK.csv \
   -e "$EVENTS" -- \
   env \
-  ERL_LIBS=/home/devuser/projects/dreamvm/acceptance/phoenix_app/_build/prod/lib \
+  ERL_LIBS=<working-directory> \
   ELIXIR_ERL_OPTIONS='+S 1:1' \
   /absolute/dreamvm-MODE elixir -e \
   'IO.puts("control=plug")'
 ```
 
 Here `/absolute` expanded to
-`/home/devuser/dream-slot-3-disk/perf-c5-front-end`. Each normalized value is
+`<working-directory>`. Each normalized value is
 the scaled arithmetic mean minus the same-mode control mean from the same event
 block. Task clock, cycles, and instructions repeat in every block as a
 normalization check. Values from different blocks are not pooled.
@@ -234,9 +214,7 @@ No current text-layout, cache, or hook optimization is selected:
   counts rather than removable cycles; and
 - iTLB outcomes are mixed and the double-miss counts are small.
 
-The future C5 product should preserve this packet as a locality constraint when
-it selects the executable product, text store, binding directory, and code
-lifetime. This evidence does not authorize optimizing or retaining the current
+ This evidence does not authorize optimizing or retaining the current
 interpreter hook, JIT cache, exact-site selector, raw-address registry, or
 legacy text owner. It also does not close the separate open requirement for
 C5-owned aggregate admission, typed rejection, completion, deoptimization,

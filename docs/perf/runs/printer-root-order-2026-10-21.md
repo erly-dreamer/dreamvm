@@ -35,10 +35,8 @@ no observation features are selected.
 The printer now compares retained roots under the existing immutable owner
 loan, with typed allocation refusal, rather than retaining semantic-pair
 comparison work between slices. Representation snapshots avoid starting an
-inner ordered Hybrid schedule. The existing small-map insertion sort and
-atom-index special case remain. Large-map diagnostic association order stays
-VM-local physical order; byte-identical large-Hybrid strings are not promised.
-Pinned OTP 29.0.5 likewise walks large-map representation order in its diagnostic
+inner ordered Hybrid schedule. Large-map diagnostic association order stays
+VM-local physical order; byte-identical large-Hybrid strings are not promised. Pinned OTP 29.0.5 likewise walks large-map representation order in its diagnostic
 printer. A key comparison now completes synchronously, as selected comparison
 BIFs already do; outer traversal and result publication still retain their
 rooted slices. Public entry cost remains one reduction.
@@ -65,11 +63,9 @@ and work count. It is not pooled with the initial phase. ELF-child wait4 user
 plus system CPU excludes the Python wrapper. Perf user instructions, cycles
 and separately retained perf task-clock inherit the wrapper and child.
 
-The AMD RYZEN AI MAX+ 395 host runs Linux 7.1.6-arch1-1 and perf 7.1.1-1.
-The workload is pinned to CPU 8, sibling 24; orchestration uses CPU 0, with
+The AMD RYZEN AI MAX+ 395 host runs Linux 7.1.6-arch1-1 and perf 7.1.1-1. The workload is pinned to CPU 8, sibling 24; orchestration uses CPU 0, with
 builds and tests held. Initial whole-host/CPU8/CPU24 busy fractions are
-4.014%/98.066%/0.0555%; confirmation is 3.926%/96.064%/0.0333%.
-These include workload occupancy. Raw host, process and per-sample snapshots
+4.014%/98.066%/0.0555%; confirmation is 3.926%/96.064%/0.0333%. These include workload occupancy. Raw host, process and per-sample snapshots
 are retained; sampling cannot exclude every brief unrelated task.
 
 ## Results and limits
@@ -90,14 +86,6 @@ Whole-child RSS ranges overlap. Median baseline/candidate RSS is
 287,336/287,148 KiB for deep, 262,532/260,432 KiB for initial stable and
 261,536/262,756 KiB for confirmed stable. Allocation counts and total allocator
 bytes are unknown; no allocation or memory-saving claim is made.
-
-The [compressed evidence packet](printer-root-order-2026-10-21.json.zst)
-contains exact measured source patch, compiler/build identities, full Cargo
-JSON and composition, fixture source/bytes and hashes, argv, full smoke output,
-calibrations, raw samples, host series, bootstrap computation and both harness
-sources/hashes, including the wait4/RSS wrapper. ELF contents are omitted;
-their original hashes and sizes remain. Focused-check and review receipts are
-explicitly conversation-reported summaries rather than raw test transcripts.
 
 Both independent source reviews are clean. Focused checks cover context
 invalidation and unsupported destinations, deep Hybrid keys with no private

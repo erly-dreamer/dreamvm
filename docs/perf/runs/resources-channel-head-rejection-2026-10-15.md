@@ -14,8 +14,7 @@ All peers are committed, frozen, default-feature ordinary release test binaries
 of the owning crate. Every one of 166 rows has seven pinned alternating A/A
 pairs followed by seven pinned alternating A/B pairs. Hardware counters are
 instructions:u/cycles:u. Actual child CPU is wait4 user+system; hardware and raw
-perf task-clock include the common Python wrapper, while child CPU excludes it.
-No Rust compilation overlaps timing. The inactive regression yield hook remains
+perf task-clock include the common Python wrapper, while child CPU excludes it. No Rust compilation overlaps timing. The inactive regression yield hook remains
 disabled in all timed legs. An oversized initial prepared row was interrupted;
 no partial samples are used, and its replacement has all seven pairs per phase.
 
@@ -48,14 +47,10 @@ The final helper-hinted peer has these matched results:
 | signal refusal | 16 | 4 | -52.347 | -38.803 | -41.300 | -0.055 |
 | signal drain | 1 | 4 | +21.990 | +15.198 | +17.460 | +0.065 |
 
-
 The decisive common path is singleton actual signals: CPU +14.611%/+14.689%,
-cycles +12.485%/+12.813%, instructions +10.625%/+10.614%; A/A CPU +0.002%/+0.013%.
-Full singleton drains also regress. Large accumulated backlogs improve
-substantially, including over 99% CPU for the tested depth 4096 signal bursts.
-Those isolated gains do not establish a net application benefit and do not
-justify the measured common-path cost, extra storage and hidden drain API.
-This rejects the tested strategy, not the audit's source claim or every possible
+cycles +12.485%/+12.813%, instructions +10.625%/+10.614%; A/A CPU +0.002%/+0.013%. Full singleton drains also regress. Large accumulated backlogs improve
+substantially, including over 99% CPU for the tested depth 4096 signal bursts. Those isolated gains do not establish a net application benefit and do not
+justify the measured common-path cost, extra storage and hidden drain API. This rejects the tested strategy, not the audit's source claim or every possible
 queue design. No fixed percentage threshold decides the result.
 
 ## Scope of the prototypes and controls
@@ -75,15 +70,13 @@ count increment instead of rescanning newer prepared segments.
 `worker`/`worker-refusal` busy-spin on empty and are stress evidence only. They
 do not isolate publication cost or represent a parked scheduler. Notification
 controls publish before the scheduler-style external `Notify::notify_one`,
-enable a waiter before inspecting the queue, and await on an empty result.
-Their `notified_empty_probes` count await attempts, not necessarily OS parks:
+enable a waiter before inspecting the queue, and await on an empty result. Their `notified_empty_probes` count await attempts, not necessarily OS parks:
 a stored notification can complete immediately. Their coupled producer/consumer
 A/A variation remains visible in the table and packet.
 
 Shallow census shows scalar channel/drain storage 88/104 to 192/208 bytes, and
 actual-signal channel/drain 256/272 to 528/544 bytes; standalone batch queue/drain
-sizes remain 64/104 for u64. These exclude Arc headers and transitive storage.
-Separate heaptrack diagnostics on actual-signal sequential bursts find equal
+sizes remain 64/104 for u64. These exclude Arc headers and transitive storage. Separate heaptrack diagnostics on actual-signal sequential bursts find equal
 allocation-call counts:642 for 1000 ordinary singleton operations,652 for 16
 ordinary depth 4096 bursts,642 for 1000 singleton refusals, and 2689 for four
 prepared depth 256 bursts. Ordinary backing is reused. These are diagnostic
@@ -95,26 +88,13 @@ need an allocation-reduction claim; all candidate storage changes are deleted.
 
 Owning tests cover mixed ordinary/prepared/new appends, repeated refusal at the
 last old entry before newer work, exact drain length/fused traversal, ordinary
-backing reuse, closure/refusal and FIFO payload retirement outside the mutex.
-All 42 owning cross-scheduler candidate tests pass, with private drivers ignored
+backing reuse, closure/refusal and FIFO payload retirement outside the mutex. All 42 owning cross-scheduler candidate tests pass, with private drivers ignored
 for ordinary tests. Fresh-eyes reviews found no custody/coherence blocker.
 
 The source inspection also found a real existing race: `restore_front` unlocked
-before storing its pending count, allowing a sender increment to be overwritten.
-A test-only yield at that window reproduces count/FIFO failure. Moving the same
-count store under the producer mutex makes it pass; this correction remains.
-It is the matched baseline for all decision rows, so its benefit is not credited
+before storing its pending count, allowing a sender increment to be overwritten. A test-only yield at that window reproduces count/FIFO failure. Moving the same
+count store under the producer mutex makes it pass; this correction remains. It is the matched baseline for all decision rows, so its benefit is not credited
 to prefix retention. After deleting every private variant/harness, all 286
 resources tests/doctests, formatter and owning all-target clippy pass. No
 scheduler API or source changes are retained, and no experiment branches/tags
 were created.
-
-The [index](resources-channel-head-rejection-2026-10-15.json) holds all summaries,
-source identities and compressed-data hashes. The [compressed raw packet](resources-channel-head-rejection-2026-10-15.json.zst)
-contains all 166 rows, exact commands/environments, digests, source/binary hashes,
-allocator diagnostics and check logs. Replay the preserved owning
-`cross_sched::head_perf::fixed_work` or `signal_fixed_work` with its recorded
-source/arguments and `scripts/perf-fixed-compare.py --task-cpu wait4-total`.
-Documentation effect: maintainer evidence and the corrected internal counter
-contract. Resources F1 is processed as a measured rejection plus a separate
-accepted correctness fix.

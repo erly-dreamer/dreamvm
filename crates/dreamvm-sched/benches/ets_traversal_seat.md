@@ -13,7 +13,7 @@ ordered-traversal implementation. `ordered-slot-rank` is a separate cursor
 experiment and remains off for these rows; the rejected traversal-seat
 selector is no longer available.
 
-`ets_traversal_seat_inputs.json` fixes twenty rows before data. Shared table
+The fixed workload uses shared table
 sizes count total base objects, never objects per home. The actual one/four
 homes share original VM, PID directory, LiveSet and registry authority.
 

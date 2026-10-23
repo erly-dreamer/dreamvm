@@ -2,8 +2,7 @@
 
 Lead 1 of the [boundary operation design](boundary-op-fast-paths-design.md):
 map queries and compound `=:=` decide inside one read loan when they fit a
-fixed work bound, and otherwise fall back to the unchanged resumable engine.
-This record is the before and after of that change.
+fixed work bound, and otherwise fall back to the unchanged resumable engine. This record is the before and after of that change.
 
 ## Method
 

@@ -26,8 +26,7 @@ gate.
 - Ordinary feature-off release binary SHA-256:
   `3dd986a75b82299d2f76e8dda6d55e9f8a5835d0cf57b7afac3a4bc3ba6b7b78`.
 - Release-with-debug profile binary SHA-256:
-  `8af409fbb93cea6c31abce1e8b590d76102eb882671700af6c860788fae9fd18`.
-  It is 448,172,920 bytes and has ELF build ID
+  `8af409fbb93cea6c31abce1e8b590d76102eb882671700af6c860788fae9fd18`. It is 448,172,920 bytes and has ELF build ID
   `f3d9fd73780d44123aecea0276d9874900996951`.
 - Fixture source SHA-256:
   `39b9e12bf71fcec25548f33be829f21b562691c366b46ae11e99239a6bb7650a`.
@@ -72,12 +71,11 @@ The profiled expression was the same committed fixture and exact workload:
 subsys_counters:run(4, 3000000)
 ```
 
-Each worker executes `counters:add(Ref, 1, 1)` against the same counter index.
-The expected result is `{4,3000000,12000000}`. All six profile processes
+Each worker executes `counters:add(Ref, 1, 1)` against the same counter index. The expected result is `{4,3000000,12000000}`. All six profile processes
 returned that value, so each profile preserves both value parity and the
 no-lost-update oracle.
 
-The retained perf headers record user-space instruction sampling at period
+The perf headers record user-space instruction sampling at period
 1,000,003 and user-space cycle sampling at period 400,009. Both use DWARF
 callchains with an 8,192-byte user stack. This is the replay shape:
 
@@ -155,8 +153,7 @@ independent profiles of each event.
 
 These named rows account for 82.13% to 83.36% of instruction self and 82.30%
 to 83.68% of cycle self. The resolved-MFA and static-BIF funnel alone account
-for 14.54% to 14.97% of instruction self and 13.88% to 14.28% of cycle self.
-Term clone and drop add another stable roughly 62% self share. The BIF body is
+for 14.54% to 14.97% of instruction self and 13.88% to 14.28% of cycle self. Term clone and drop add another stable roughly 62% self share. The BIF body is
 material, but it is much smaller than dispatch plus term movement and does not
 separate validation from the atomic update.
 
@@ -225,11 +222,8 @@ the remaining loop iterations internally and returns the exact final result.
 
 The generated AOT package contains one static Entry for source label 4 and
 links symbol
-`dream_aot_f01_aaecb71f12857fb6c23e16f72b8b3dfc9e75c8cd9615e6b0e7b99cc649d7b9b41_e00000004_r00`.
-Its object is 2,368 bytes with SHA-256
-`6a669eecfd1f451a465fe042acc0f4381f50676fd9e11f5d82cd78d4581441b9`.
-The static-install proof executes that retained Entry with fallback disabled.
-Both candidate executables also return `{4,1000,4000}` in a direct smoke run.
+`dream_aot_f01_aaecb71f12857fb6c23e16f72b8b3dfc9e75c8cd9615e6b0e7b99cc649d7b9b41_e00000004_r00`. Its object is 2,368 bytes with SHA-256
+`6a669eecfd1f451a465fe042acc0f4381f50676fd9e11f5d82cd78d4581441b9`. The static-install proof executes that retained Entry with fallback disabled. Both candidate executables also return `{4,1000,4000}` in a direct smoke run.
 
 ### Interleaved full-row verdict
 
@@ -247,8 +241,7 @@ boot-subtracted pairs. Each of the 56 workload processes returns
 | AOT | 4 | 60.639 B | 12.769 B | 78.94% | 14.509 B | 3.966 B | 72.66% |
 
 The weakest individual paired round improves instructions by 78.93% and
-cycles by 70.79%. The result is therefore not carried by a median outlier.
-Boot-subtracted task clock improves by 71.14% to 76.13% across the same four
+cycles by 70.79%. The result is therefore not carried by a median outlier. Boot-subtracted task clock improves by 71.14% to 76.13% across the same four
 rows.
 
 The pinned OTP control uses the same seven-round, same-CPU method with
@@ -338,12 +331,9 @@ application artifact, not an OTP closure artifact.
 | get-opt | `application_controller:get_opt/3`, label 482 | entry | rejected | 6 | 0 | 6 |
 | get-env-key | `application_controller:get_env_key/3`, label 525 | entry | admitted | 7 | 7 | 0 |
 
-The two artifact-admitted rows split dynamic Ready activation 629 versus 7.
-Their 636 native completions exactly equal the global Ready completion counter.
-At the current static-catalog boundary, however, `bind_entry` accepts only
+The two artifact-admitted rows split dynamic Ready activation 629 versus 7. Their 636 native completions exactly equal the global Ready completion counter. At the current static-catalog boundary, however, `bind_entry` accepts only
 Entry and FusedEntry roots. `get_env_key/3` is the only selected
-binder-supported role and owns 7 of 636 completions (1.10%).
-`discard_after_hyphen/1` owns the other 629 (98.90%), but its FusedCall role
+binder-supported role and owns 7 of 636 completions (1.10%). `discard_after_hyphen/1` owns the other 629 (98.90%), but its FusedCall role
 returns `UnsupportedRole` from the current binder. The other seven definitions
 were dynamically emitted and cached, but every observed attempt deoptimized
 and their artifact projections reject an unsupported external call.
@@ -372,11 +362,9 @@ The selected module identities are:
 
 ## Gate 2 decision
 
-The deterministic boot inventory covers the exact 59-module Ready closure.
-It projects 5,364 source entries, admits 438 entries (8.16%), retains 4,926
+The deterministic boot inventory covers the exact 59-module Ready closure. It projects 5,364 source entries, admits 438 entries (8.16%), retains 4,926
 bytecode fallbacks, and emits 442 definitions. The population SHA-256 is
-`3073b2c631589e7eaeb0ba01d56bfa8deb87f40d482e457547be3b57906c5e64`.
-Two independent inventory processes produced byte-identical packets with
+`3073b2c631589e7eaeb0ba01d56bfa8deb87f40d482e457547be3b57906c5e64`. Two independent inventory processes produced byte-identical packets with
 file SHA-256
 `aa23a84e355123646fe3b4abfd4a9128049dbd934beba09d45afbafff394f584`
 and internal content SHA-256
@@ -404,10 +392,8 @@ cargo xtask boot-aot-inventory \
 ```
 
 The transcript SHA-256 is
-`4286674f6cf8854403a8c751314e2aafcfe31a98ccd8522266f272a8049b6aa5`.
-The reference manifest SHA-256 is
-`86431584ac40d93c68bc974986e4a50b38a9ba7b6381f031ff5a52adf5bb5fd1`.
-The application archive SHA-256 is
+`4286674f6cf8854403a8c751314e2aafcfe31a98ccd8522266f272a8049b6aa5`. The reference manifest SHA-256 is
+`86431584ac40d93c68bc974986e4a50b38a9ba7b6381f031ff5a52adf5bb5fd1`. The application archive SHA-256 is
 `a4b6752953de1ed4c4878b8bfa53bfa82f7e9ca84fd36488deaeb563c6fb4608`.
 
 Gate 2 remains closed for a loader-integrated OTP AOT experiment. Artifact
@@ -445,8 +431,6 @@ The reports are retained under
 | `split.json` | 31,196 | `d343ad72472b9486cdd3311e99ff8b6d50abb26b6a807e26b0758234ec41784b` |
 
 The Ready fallback subject SHA-256 is
-`f38b49cfe183850fb7d00bdf63af8177403882dca0a78f2867b876bd99ed89a7`.
-The matched linked subject SHA-256 is
-`c7dabe27ccb0cda751c70f00524f3b4e13c8eabef3375d064fc0790e3e0bc8ec`.
-The pinned OTP archive SHA-256 is
+`f38b49cfe183850fb7d00bdf63af8177403882dca0a78f2867b876bd99ed89a7`. The matched linked subject SHA-256 is
+`c7dabe27ccb0cda751c70f00524f3b4e13c8eabef3375d064fc0790e3e0bc8ec`. The pinned OTP archive SHA-256 is
 `5a4d36cb1dd0c0d959eee43419670258476a7c377bb2f730670baaf52c493723`.

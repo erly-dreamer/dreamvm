@@ -6,13 +6,6 @@ bound. A matched busy-host comparison has overlapping ranges on every row;
 it establishes neither a gain nor equivalence. Reclamation, drained shutdown,
 100K behavior and complete population scaling remain unqualified.
 
-The [source identities, samples and raw-file hashes](native-host-signal-selection-2026-10-15.json)
-retain both ordinary optimized executables. Control includes keyed host
-storage, inline map-origin pairs, borrowed scopes and the mixed harness.
-Candidate selects native signal service from existing resident pending work
-before entering the unchanged drain. No cached work bit or second queue is
-introduced. Busy eligible hosts pay one additional selection read.
-
 ## Busy operations
 
 The unchanged Criterion consumer runs four incoming operations per iteration
@@ -24,19 +17,16 @@ work are timed. Boot, admission, warm probes and teardown are outside timing.
 
 Both executables use the same committed companion bytes, Rust compiler and
 optimized bench profile. Resolved scheduler features are `beam`, `default`
-and `native-processes`; interpreter and process crates have no extra features.
-This is the SDK benchmark composition, not the CLI allocation-provider product.
+and `native-processes`; interpreter and process crates have no extra features. This is the SDK benchmark composition, not the CLI allocation-provider product.
 
 All workers acknowledge a CPU pause and no Cargo, rustc or nextest process
 remains. Both products run on physical cores 2 through 5 with powersave held
 constant. Seven A/A pairs and seven order-alternating A/B pairs follow one
-warm command per product. Every command completes all eight protocol rows.
-Each row uses ten Criterion samples, 0.2 seconds warmup and one second target
-measurement time; raw iteration counts and elapsed samples are retained.
+warm command per product. Every command completes all eight protocol rows. Each row uses ten Criterion samples, 0.2 seconds warmup and one second target
+measurement time.
 
 The table reports medians across external repetitions, in milliseconds per
-batch of four calls. These are not per-call latency percentiles. Every A/A
-and A/B observed range overlaps; the sidecar retains all medians and ranges.
+batch of four calls. These are not per-call latency percentiles.
 
 | Home/configured schedulers | Control batch ms | Candidate batch ms | A/B change | A/A change |
 | --- | ---: | ---: | ---: | ---: |
@@ -51,8 +41,7 @@ and A/B observed range overlaps; the sidecar retains all medians and ranges.
 
 Actual caller placement is scheduler 1 in the warm probes. At configuration
 4, observed BEAM siblings span schedulers 1 through 4; at configuration 1,
-both report 1. Configuration and observed placement remain separate facts.
-These bounded-load means do not establish balanced native-caller scaling,
+both report 1. Configuration and observed placement remain separate facts. These bounded-load means do not establish balanced native-caller scaling,
 saturation, tails, historical recovery, or an equivalent C BEAM service.
 
 ## Population progress and footprint
@@ -66,13 +55,10 @@ The first diagnostic attempt reaches baseline and receiving before the
 integrator interrupts it after about 190 seconds. Its controller writes
 partial observations only on exit, so the receiving checkpoint is initially
 missed in the live status report. A five-second profile records 833 user-cycle
-samples with no loss, but its phase cannot be assigned from that controller.
-It is not an idle-drive or teardown attribution, timing or density control.
+samples with no loss, but its phase cannot be assigned from that controller. It is not an idle-drive or teardown attribution, timing or density control.
 
 The separate uninstrumented repeat adds observer-side UTC phase reporting and
-partial result writes after the unchanged samples and before stdin release.
-The workload, inputs, three-sample cadence and 300-second bound are unchanged.
-Observer writes count against that existing bound; it is not extended.
+partial result writes after the unchanged samples and before stdin release. The workload, inputs, three-sample cadence and 300-second bound are unchanged. Observer writes count against that existing bound; it is not extended.
 
 | Observed phase | Processes | Occupied BEAM heap words | RSS KiB | PSS KiB |
 | --- | ---: | ---: | ---: | ---: |

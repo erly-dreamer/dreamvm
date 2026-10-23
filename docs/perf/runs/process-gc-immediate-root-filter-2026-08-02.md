@@ -32,8 +32,7 @@ bit test without dereferencing a pointer or resolving an atom.
 An observer-enabled release executable ran the committed fixed-work rigs at
 `+S 1` in a fresh process for `N = 0` and `N = 100000`. Each scaled record
 reported `requested = completed`, and each row subtracts its matching zero-work
-control. The before values are the retained composition packet from the same
-day; the after values use the same packet schema and workload definitions.
+control.
 
 | Mode | Roots before | Roots after | Reduction |
 | --- | ---: | ---: | ---: |
@@ -109,13 +108,11 @@ The retained implementation passed:
 
 The focused root fixture keeps a live cons in X1 beyond the snapshot
 collector's one-slot hint. The arena path examines its full allocated bank,
-retains that cons, rewrites it during collection, and returns it successfully.
-Immediate neighbors are omitted from the collector vector.
+retains that cons, rewrites it during collection, and returns it successfully. Immediate neighbors are omitted from the collector vector.
 
 ## Consequences and next work
 
-Native scratch separation remains useful, but its opportunity is narrower now.
-Generated code still widens a process bank to 1,024 slots, consumes about 8 KiB
+Native scratch separation remains useful, but its opportunity is narrower now. Generated code still widens a process bank to 1,024 slots, consumes about 8 KiB
 of persistent per-process register storage, and makes every collection examine
 1,024 primary tags. It no longer forces 1,024 pointer entries into the root
 vector or through the collector trace.

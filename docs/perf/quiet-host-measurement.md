@@ -17,8 +17,9 @@ and recorded OTP version do not describe the current product.
    both products; affinity alone does not make a busy host quiet.
 4. Verify identical expected output, then use existing rigs. For frozen commands,
    `scripts/perf-fixed-compare.py` records an A/A noise control and interleaved
-   A/B samples, task CPU, hardware counters, and optional peak RSS. Retain raw
-   samples and report uncertainty rather than selecting a favorable run.
+   A/B samples, task CPU, hardware counters, and optional peak RSS. Keep useful
+   raw samples in a working directory outside the repository and report
+   uncertainty rather than selecting a favorable run.
    If contention or variance obscures the decision, inspect host load and take
    more paired samples under comparable conditions. Stop when the evidence
    supports a win, loss or practical tie; do not keep sampling for a preferred
@@ -30,7 +31,10 @@ and recorded OTP version do not describe the current product.
 6. Record the settings, workload, provenance and results concisely in [dated
    runs](runs/README.md).
    Update [performance status](status.md) when the result changes qualified
-   standing. Resume agents as soon as the serialized measurement ends.
+   standing. Commit only sanitized Markdown findings, replay commands, relevant
+   settings, and small useful tables. Check for host paths, identifiers, and
+   incidental environment details. Do not commit raw or compressed JSON/JSONL,
+   logs, profiles, or host inventories. Resume agents as soon as measurement ends.
 
 A narrow improvement does not close an original benchmark row on a different
 input or establish full-runtime recovery. The
@@ -200,8 +204,9 @@ cluster-gated.
   JIT-vs-interp deltas per lever.
 - **`status.md` serving section + `experiments/serving-multisched-stall.md`:**
   the Part C +S curve and its explicitly historical movement result.
-- **`runs/<name>-<date>.md`:** the full verbatim run artifact if a deeper
-  snapshot is warranted (the `runs/` convention, e.g. `app-latency-2026-06-30.md`).
+- **`runs/<name>-<date>.md`:** a concise sanitized summary when a maintained
+  claim needs more explanation. Keep useful raw output outside the repository;
+  a result does not need permanent raw receipts.
 
 Nothing here is committed with numbers baked into the harness: the harness is
 deterministic and re-runnable; the numbers are dated evidence in `status.md` /

@@ -29,8 +29,7 @@ conclusions live in `docs/design/term/term-build-arena.md`; this doc is the evid
 
 The fork verdict this evidence forces: **the pooling allocator is the boxed-build
 residual's real answer (large, safe, already built); the bump-build arena's
-marginal over it is low single digits on real rows and costs a Term-rep flag-day.
-Ship the allocator (increment 1); defer the arena (option B) to a
+marginal over it is low single digits on real rows and costs a Term-rep flag-day. Ship the allocator (increment 1); defer the arena (option B) to a
 measurement-gated NORTHSTAR Term-rep program.** See the design doc.
 
 ## Method
@@ -114,8 +113,7 @@ splits into two independently-attackable layers:
 2. **The per-node `Rc`-structure layer (~9.5% of the glibc build cost; the gap
    from tcmalloc's 1.30x to the bump 1.00x).** The `Rc` strong/weak header, the
    `size_of::<Boxed>()` over-allocation (a 2-tuple allocs the full enum, not
-   `arity+1` words), the per-node free vs one bulk clear, and the refcount init.
-   Only the bump arena removes this.
+   `arity+1` words), the per-node free vs one bulk clear, and the refcount init. Only the bump arena removes this.
 
 So a pooling allocator captures **~86%** of the total removable build cost
 `(3.11 - 1.30)/(3.11 - 1.00)`; the bump arena's marginal over the best pool is the

@@ -94,8 +94,7 @@ Observed (`[deterministic]`):
 term order via `Term: Ord` (`crates/dreamvm-term/src/term.rs:146`,
 `pairs.sort_by(|a,b| a.0.cmp(&b.0))`). `AtomIndex::cmp`
 (`crates/dreamvm-term/src/atom_index.rs:183`) delegates to
-`erly_symbols::Atom`'s `Arc<str>` order = lexicographic UTF-8 == `erts_cmp_atoms`.
-The > 32 HAMT encode arm sorts by the same `Term::cmp`
+`erly_symbols::Atom`'s `Arc<str>` order = lexicographic UTF-8 == `erts_cmp_atoms`. The > 32 HAMT encode arm sorts by the same `Term::cmp`
 (`crates/dreamvm-etf/src/conv.rs:516-524`). So DREAM's `term_to_binary` emits
 **canonical term order for every map**, which equals OTP's `[deterministic]`.
 
@@ -122,8 +121,7 @@ Map pair order on the wire is decode-agnostic: OTP's `dec_term` MAP_EXT arm
 rebuilds and re-canonicalizes the map (`erts_validate_and_sort_flatmap`,
 `external.c:5423`; hashmap insert), and DREAM's decoder rebuilds via
 `SortedMap::new` (re-sort). Either VM reconstructs the same logical map from
-either VM's byte order, so a mixed cluster interoperates regardless of order.
-Round-trip is covered (`round_trip_map` in `dreamvm-bif-erlang`; codec
+either VM's byte order, so a mixed cluster interoperates regardless of order. Round-trip is covered (`round_trip_map` in `dreamvm-bif-erlang`; codec
 round-trips), and the `pg_cross_node_multiscope_diff` acceptance test already
 exchanges real map payloads across a DREAM<->OTP (cbeam) boundary.
 

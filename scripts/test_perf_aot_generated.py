@@ -48,7 +48,7 @@ class PerfAotGeneratedTest(unittest.TestCase):
             root = pathlib.Path(directory)
             manifest, fixtures = HARNESS.prepare_fixture(root)
 
-            self.assertEqual(set(fixtures), {"float_arith", "rec_mutual"})
+            self.assertEqual(set(fixtures), {"float_arith", "rec_mutual", "subsys_binparse"})
             for workload in HARNESS.WORKLOADS:
                 self.assertEqual(
                     fixtures[workload.fixture_name].read_bytes(),
@@ -64,7 +64,7 @@ class PerfAotGeneratedTest(unittest.TestCase):
                 .with_name("aot_probe.app")
                 .read_text(encoding="ascii")
             )
-            self.assertIn("{modules, [float_arith, rec_mutual]}", app)
+            self.assertIn("{modules, [float_arith, rec_mutual, subsys_binparse]}", app)
 
     def test_generated_and_otp_commands_keep_matched_workload(self) -> None:
         workload = HARNESS.WORKLOADS[0]

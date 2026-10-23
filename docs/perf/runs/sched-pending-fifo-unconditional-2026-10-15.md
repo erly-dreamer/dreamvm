@@ -6,19 +6,9 @@ at 64 entries costs 13.536%/13.709% more CPU for one/four owners, with A/A
 10000-entry cohorts improve 81.726%/81.280% CPU, but those gains do not erase
 the common-path costs. This does not reject another concrete FIFO shape.
 
-The owning [rejection entry](../rejected/dreamvm-sched.md#unconditional-vecdeque-rotation-for-pending-resident-fifos)
-contains the source sketch, replay inputs and reopening condition. The
-[index](sched-pending-fifo-unconditional-2026-10-15.json) binds all fifty rows
-to exact source/feature/binary identities. The immutable
-[raw packet](sched-pending-fifo-unconditional-2026-10-15.json.zst) embeds samples,
-host snapshots, source snapshots, builds, smoke output and unit controls.
-Binary executables remain on disk under the recorded identities; recovering
-the frozen source/input snapshot is required before rebuilding this shape.
-
 Normal-library decision builds use the default BEAM features plus the same
 private bench entry, with System allocation, opt-level 3, cfg(test) false and
-no optional observers. Only the candidate enables the private container flag.
-The unit binaries retain an existing validation counter and provide no timing
+no optional observers. Only the candidate enables the private container flag. The unit binaries retain an existing validation counter and provide no timing
 evidence. Each pinned final worker owns an independent kernel and real bare
 residents. These are actual Service and primitive-index consumers, not a
 shared-VM application or bytecode-throughput measurement.
@@ -46,8 +36,7 @@ these header and capacity observations do not establish usable-byte or RSS
 savings. Custody transfers actual index storage but is not the full pending_pids
 consumer. Constructed eligibility prefixes do not replay physical migration.
 
-Median deltas below are relative to Vec; positive is worse. Ranges, absolute
-medians, peak RSS and all raw samples are in the index and packet.
+Median deltas below are relative to Vec; positive is worse.
 
 | Work | Population per owner | Prefix | Owners | Instructions % | Cycles % | CPU % | A/A cycles % | A/A CPU % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -15,7 +15,7 @@ Reject library `cfg(test)` and every observer feature throughout the dependency
 graph. The benchmark driver itself may have Cargo's benchmark test
 classification; library artifact metadata must prove normal release profiles.
 
-The 18 fixed rows are in `ets_fixation_exit_inputs.json`. Each full row has
+Each full row has
 1024 aggregate natural target exits or 1024 ordinary true/false fixation pairs,
 divided exactly between one or four original SchedulerSet homes. Reduced runs
 have four aggregate targets/pairs and preserve every table and background fixer.

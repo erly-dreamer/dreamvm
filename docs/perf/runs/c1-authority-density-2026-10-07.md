@@ -17,10 +17,6 @@ revision, ordinary CLI build command, feature composition, and before/after
 binary identity. Binary SHA256:
 `2b5f0676b26b49ce65023c4f011c2f649d13b5956abed24e57229c7b684b7e04`.
 
-Evidence is retained as deterministic gzip of the original
-campaign (local artifact),
-execution metadata (local artifact),
-and scoped cache reclamation (local artifact).
 Reclamation advises eviction of regular compiled dependency artifacts without
 deleting files or dropping the global cache. The campaign explicitly selects
 the installed OTP 29.0.5 executable and records its reported full version and
@@ -48,8 +44,7 @@ reported version matches the workspace pin.
 
 All values are KiB per worker. Historical values come from the
 [owner-exit campaign](c1-owner-exit-density-2026-10-07.md) and
-[October 6 campaign](c1-idle-process-density-2026-10-06.md).
-These descriptive observations establish neither statistical significance nor
+[October 6 campaign](c1-idle-process-density-2026-10-06.md). These descriptive observations establish neither statistical significance nor
 an acceptance margin. The remaining historical difference is not causally
 attributed. Historical source/binary qualification limits remain those stated
 in the owner-exit report; a source comparator is not proven provenance for the
@@ -67,8 +62,7 @@ A separate qualified parked-worker observation proves the current ordinary
 local worker has `startup_cleanup=None`. The earlier retained-ticket prediction
 confused local admission with the routed birth receipt; the
 [owner-exit report correction](c1-owner-exit-density-2026-10-07.md#correction-to-the-birth-ticket-attribution)
-records the exact source path, executable binding and diagnostic limits.
-Nominal ticket size is not retained memory on this worker and does not explain
+records the exact source path, executable binding and diagnostic limits. Nominal ticket size is not retained memory on this worker and does not explain
 the historical density difference. Resource acceptance remains open.
 
 The same frozen executable's original parked task also has
@@ -78,10 +72,8 @@ worker retains neither that box nor its high-water scratch backing. The
 observation rules out this particular retained workspace as the explanation
 for the historical difference; it does not establish other workers' storage.
 
-A bounded geometry observation binds the same parked Task allocation.
-Independent DWARF reports its size as 33,304 bytes with alignment eight;
-GDB's Rust rendering omits padding and is not a requested-layout measurement.
-The shipped jemalloc `experimental.utilization.query` reports a 45,056-byte
+A bounded geometry observation binds the same parked Task allocation. Independent DWARF reports its size as 33,304 bytes with alignment eight;
+GDB's Rust rendering omits padding and is not a requested-layout measurement. The shipped jemalloc `experimental.utilization.query` reports a 45,056-byte
 large extent for that allocation and a 20,480-byte slab containing four regions
 for the cleanup backing. Extent size is not usable allocation size: the
 implementation can include cache-oblivious page padding. Neither observation
@@ -94,14 +86,14 @@ build and the same guarded campaign command with the explicit installed OTP
 29.0.5 path:
 
 ```sh
-export CARGO_TARGET_DIR=/home/devuser/dream-main-disk
-export TMPDIR=/home/devuser/dream-main-disk/tmp
+export CARGO_TARGET_DIR=<working-directory>
+export TMPDIR=<working-directory>
 cargo build -p dreamvm-cli
 python3 scripts/perf-process-density.py \
-  --dream-bin /home/devuser/dream-main-disk/debug/dreamvm \
-  --erl /home/devuser/.local/share/mise/installs/erlang/29.0.5/bin/erl \
+  --dream-bin <working-directory> \
+  --erl <working-directory> \
   --counts 10000,100000 --repetitions 3 --memory-cap-mib 8192 \
-  --output /home/devuser/dream-main-disk/tmp/c1-final-current-density/campaign.json
+  --output <working-directory>
 ```
 
 Run from the workspace root. The raw metadata binds this completed execution;

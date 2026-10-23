@@ -13,15 +13,12 @@ The owning `cross_sched::reply_fence_perf::fixed_work` workload constructs actua
 channels, polls each wait Pending to register its waker, executes normal
 completion or ACK/fence retirement, validates the exact result and checks one
 wake per operation. Introspection constructs a populated trace-info snapshot
-with flags, a canonical session atom and a Vec entry, validating every field.
-That common payload setup dilutes the ownership cost. These are complete cell
+with flags, a canonical session atom and a Vec entry, validating every field. That common payload setup dilutes the ownership cost. These are complete cell
 lifecycles, not isolated atomic-operation timings or whole BIF queries.
 
-Local controls use one/four independent owners pinned to CPU 2 or CPUs 2–5.
-Paired controls use one/four persistent caller/worker pairs on CPUs 2–3 or 0–7:
+Local controls use one/four independent owners pinned to CPU 2 or CPUs 2–5. Paired controls use one/four persistent caller/worker pairs on CPUs 2–3 or 0–7:
 a bounded channel sends each ACK to its worker, which converts, selects and
-settles it. A registered waker unparks the caller; bounded parks await its result.
-Workers are joined before verifying wake totals, covering ready-before-wake
+settles it. A registered waker unparks the caller; bounded parks await its result. Workers are joined before verifying wake totals, covering ready-before-wake
 races. These are cross-thread custody/wakeup stress controls, not ProcessTable
 request replay. Production generally prepares a fence on the issuing owner
 before target publication. Local controls cover that conversion placement;
@@ -36,11 +33,8 @@ build retains the maintained workload and semantic tests. Every row has seven
 alternating A/A pairs followed by seven alternating A/B pairs on the same
 cpu_core PMU. Builds and measurements are serialized. CPU is wait4 child user
 plus system time; userspace instructions/cycles include the common launcher.
-Raw perf task-clock, environments, outputs and ranges remain in the packet.
 
-Exact source trees, executable hashes, commands, digests, counter samples and
-check logs are in the [index](resources-reply-fence-2026-10-15.json) and compressed
-raw sidecar. Measured sources remain in branch ancestry. Replay with the
+ Measured sources remain in branch ancestry. Replay with the
 ordinary `cargo test -p dreamvm-resources --release --lib --no-run
 --message-format=json` build and the row's recorded environment/arguments.
 
@@ -50,14 +44,12 @@ The initial private peer improves local normal-completion CPU by
 10.729%/10.995% for liveness, 11.151%/10.680% for suspension and
 7.245%/7.611% for introspection at one/four owners. Converted-fence drop improves
 7.702–11.077%. Early ACK drop, which does not convert, ranges from -1.230% to
-+0.196%; do not attribute those controls to removed conversion operations.
-Introspection completion executes about 2.24% more instructions while using
++0.196%; do not attribute those controls to removed conversion operations. Introspection completion executes about 2.24% more instructions while using
 about 7.2% fewer cycles, illustrating why instruction count alone cannot select
 this change.
 
 Initial paired CPU varies from -6.230% to +3.533%, with A/A shifts from
--4.481% to +9.862%. Six longer paired controls use 200,000 operations each.
-Liveness completion CPU is -1.449%/+0.027% (A/A -3.007%/-0.042%); its four-pair
+-4.481% to +9.862%. Six longer paired controls use 200,000 operations each. Liveness completion CPU is -1.449%/+0.027% (A/A -3.007%/-0.042%); its four-pair
 early ACK drop is +0.165% (A/A +1.743%). One-pair liveness fence retirement costs
 +8.568% CPU and +2.516% cycles (A/A CPU -3.100%); four-pair retirement is -0.738%
 CPU (A/A +1.757%). Longer introspection completion/four pairs is +0.454% CPU
@@ -70,22 +62,20 @@ Nine final production controls confirm local normal-completion CPU gains of
 10.869%/10.728% for liveness, 10.762%/11.036% for suspension and
 7.796%/7.558% for introspection. Final introspection completion instructions
 improve 1.040%, unlike the private peer's instruction increase; selection uses
-the actual frozen production build rather than assuming identical codegen.
-Four-owner introspection ACK drop is -0.874% CPU (A/A +0.013%). The final
+the actual frozen production build rather than assuming identical codegen. Four-owner introspection ACK drop is -0.874% CPU (A/A +0.013%). The final
 longer paired liveness fence-drop control is -7.044% CPU (A/A -1.598%), while
 introspection completion/four pairs costs +1.803% CPU and +2.311% cycles
 (A/A CPU -0.928%). Retain both campaigns' observations: this is a narrow
 issuing-owner improvement, not a consistent cross-thread speedup.
 
 All three ACK sizes change from 16 to 8 bytes on this host. Liveness and
-suspension fences remain 16 bytes; introspection fences remain 272 bytes.
-Channel allocations and payload ownership remain unchanged. There is no full
+suspension fences remain 16 bytes; introspection fences remain 272 bytes. Channel allocations and payload ownership remain unchanged. There is no full
 signal/process-layout, allocation-count, retained-heap or RSS claim.
 
 ## Counter results
 
 All deltas are percentages relative to the matching baseline. Work is total
-operations across owners. Every row's raw medians and ranges are retained.
+operations across owners. The comparison uses whole-command medians and ranges.
 
 | Campaign | Family | Terminal | Placement | Owners/pairs | Work | Instructions | Cycles | CPU | A/A CPU |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -143,11 +133,9 @@ operations across owners. Every row's raw medians and ranges are retained.
 
 ## Validation and review
 
-Owning formatting, all-target clippy and 301 tests including doctests pass.
-Identity tests verify the exact liveness wait, reject an unrelated wait and
+Owning formatting, all-target clippy and 301 tests including doctests pass. Identity tests verify the exact liveness wait, reject an unrelated wait and
 keep the wait Pending through conversion/selection until completion. All three
-ACK families permit waiter retirement before ACK drop, fence drop or completion.
-The real ProcessTable liveness-refusal control passes. Four real-BEAM scheduler
+ACK families permit waiter retirement before ACK drop, fence drop or completion. The real ProcessTable liveness-refusal control passes. Four real-BEAM scheduler
 controls pass for request cutoff, prequeued caller messages, dead target/dead
 requester retirement, and hibernated/suspended target service.
 

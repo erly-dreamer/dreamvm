@@ -6,7 +6,7 @@ pinning selected active writers, then open each selected slot locally. These
 consumers stop rescanning unrelated cold descriptors while retaining selected
 payload, extent, window and epoch checks.
 
-The [raw samples](local-published-opener-2026-10-20.json.zst) establish a
+The measurements establish a
 local direct-crate improvement. They do not measure socket throughput or the
 whole-runtime recovery basket.
 
@@ -19,14 +19,12 @@ same source; only the candidate sets the private test configuration
 `--cfg dreamvm_active_local_opener_candidate`. Neither timing executable
 uses `test-observability`. Separate observer executables provide diagnostic
 counts. The production cut removes the configuration and measurement harness;
-Git retains their source. All executable hashes and build commands are in
-the raw artifact.
+Git retains their source.
 
 Build the baseline with `cargo test --release -p dreamvm-term --lib --no-run`
 and the candidate with the same command and the configuration above in
 `RUSTFLAGS`. The ignored test is
-`execution_word::region_set::storage::tests::local_opener::measure_local_published_opener_baseline_or_candidate`.
-The runner supplies `DREAMVM_LOCAL_OPENER_WORKLOAD` (`map`, `binary-size` or
+`execution_word::region_set::storage::tests::local_opener::measure_local_published_opener_baseline_or_candidate`. The runner supplies `DREAMVM_LOCAL_OPENER_WORKLOAD` (`map`, `binary-size` or
 `writers`), `DREAMVM_LOCAL_OPENER_COLD_SLOTS` and
 `DREAMVM_LOCAL_OPENER_REPETITIONS`. It runs the test with `--exact`, `--ignored`,
 `--nocapture` and `--test-threads=1`.
@@ -49,19 +47,16 @@ and 0.33% on its SMT sibling 24. Raw host and per-sample CPU snapshots are
 retained.
 
 `scripts/perf-fixed-compare.py` performs symmetric warmups, A/A pairs and
-interleaved A/B pairs with `--peak-rss` and `--task-cpu wait4-total`.
-User-mode instructions and cycles include the Python RSS observer and test
+interleaved A/B pairs with `--peak-rss` and `--task-cpu wait4-total`. User-mode instructions and cycles include the Python RSS observer and test
 executable. Child CPU and peak RSS cover the test executable. All output
 digests agree. The initial campaign uses 4096 operations and seven pairs per
 phase for cold occupancies 1 and 256. Longer cold-1 runs reduce startup noise:
 map and writers use 65,536 operations with seven pairs; byte size uses 262,144
 operations with 21 pairs. Cold-4096 rows use 4096 operations and seven pairs.
-The artifact retains initial and extended samples.
 
 ## Results
 
-Changes compare A/B medians. CPU entries are baseline/candidate milliseconds.
-The first column names the consumer and unrelated cold-slot count.
+Changes compare A/B medians. CPU entries are baseline/candidate milliseconds. The first column names the consumer and unrelated cold-slot count.
 
 | Consumer, cold slots | Operations | Instructions | Cycles | Child CPU, ms | CPU change |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -80,8 +75,7 @@ in the longer small-owner runs and grow with unrelated occupancy. Initial
 small byte-size samples are near process startup cost; the extended result
 provides the stronger timing evidence.
 
-An unchanged exhaustive `copy_bits` test acts as the unaffected control.
-It uses a small Python wrapper to assert test success and emit a fixed digest;
+An unchanged exhaustive `copy_bits` test acts as the unaffected control. It uses a small Python wrapper to assert test success and emit a fixed digest;
 its child CPU also includes that wrapper. Extending this control from seven
 to 21 pairs gives -0.018% instructions, -0.092% cycles and -0.128% child CPU,
 with overlapping ranges. Its A/A CPU change is +0.065%. It gives no regression

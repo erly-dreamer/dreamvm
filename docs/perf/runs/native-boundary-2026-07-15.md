@@ -21,8 +21,7 @@ outside the timed sections.
 
 The raw service was intentionally minimal: it returned the ETF request by value
 because the request and reply types have the same wire shape. The typed service
-decoded `BoundaryCall`, selected the matching `BoundaryReply`, and encoded it.
-Both used the public `ProcessHandle::call` path. The control request was a small
+decoded `BoundaryCall`, selected the matching `BoundaryReply`, and encoded it. Both used the public `ProcessHandle::call` path. The control request was a small
 tagged tuple. The binary request carried a 64 KiB binary as `OwnedTerm`.
 
 ## Direct-boundary results
@@ -51,8 +50,7 @@ and re-encoding an `OwnedTerm` retain that backing. The regression test
 `owned_binary_keeps_one_arc_backing_across_the_typed_call_path` asserts pointer
 identity across a complete typed call.
 
-The raw service recursively converts the inbound DREAM envelope to an ETF tree.
-That allocates container vectors and copies binary bytes. Parsing the raw
+The raw service recursively converts the inbound DREAM envelope to an ETF tree. That allocates container vectors and copies binary bytes. Parsing the raw
 gen-call envelope clones its ETF request, including another owned binary copy,
 and converting the reply back to DREAM copies the binary once more. This work
 is inherent in the current raw callback contract, while the typed contract no
@@ -67,8 +65,7 @@ delivery, scheduling, callback dispatch, alias routing, and reply delivery.
 ## Fiber regression and fix
 
 The first complete run produced 20.679 ms for fiber control and 20.513 ms for
-the shared binary, roughly three orders of magnitude outside every other home.
-A 30-sample isolated rerun reproduced 25.157 ms and 24.233 ms. Removing local
+the shared binary, roughly three orders of magnitude outside every other home. A 30-sample isolated rerun reproduced 25.157 ms and 24.233 ms. Removing local
 call-monitor bookkeeping diagnostically did not remove the delay, ruling out
 the newly completed monitored-call contract.
 
@@ -89,14 +86,12 @@ run measured:
 | control | 31.740 us | 252.1 K calls/s | 651x |
 | shared binary, 64 KiB | 37.805 us | 211.6 K calls/s | 543x |
 
-These estimates return the fiber to the same broad range as the other homes.
-The ordering inside that range remains host noise; choose a home for its
+These estimates return the fiber to the same broad range as the other homes. The ordering inside that range remains host noise; choose a home for its
 scheduling contract and measure the application workload.
 
 ## Lifecycle rerun and profile
 
-The benchmark was rerun after the monitored-call lifecycle work on July 16.
-Point estimates from the first complete run were:
+The benchmark was rerun after the monitored-call lifecycle work on July 16. Point estimates from the first complete run were:
 
 | Path | Control, eight-call batch | Shared binary, eight-call batch |
 | --- | ---: | ---: |
@@ -128,8 +123,7 @@ profile also contained ETF conversion and envelope parsing that the typed path
 does not perform.
 
 The alias registry kept the same monitor relationship in three places: the
-alias-to-channel table, an alias-to-target table, and a target-to-aliases table.
-The forward monitor table duplicated both the alias key and target already
+alias-to-channel table, an alias-to-target table, and a target-to-aliases table. The forward monitor table duplicated both the alias key and target already
 associated with the one-shot channel. It also required another hash-table
 insert and removal on every successful call.
 

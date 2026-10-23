@@ -3,26 +3,19 @@
 Select the table-local installed-accept count. When it is zero, the ordinary
 PortTable skips the two classic-socket scans; populated accepts, pending message
 and delivery FIFO checks retain their original behavior. Installation,
-detachment, restoration, close and shutdown account for the same operations.
-The private comparator is removed; current replay uses only
+detachment, restoration, close and shutdown account for the same operations. The private comparator is removed; current replay uses only
 `classic-accept-poll-bench`.
 
 The ordinary source passed 125 Port tests, one doctest, both scheduler wiring
 tests and the affected lints. Its normal release executable passed all fourteen
 full-work replays and 29 original normal-exit checks; all 430 normalized
-artifacts match the measured candidate after removing only its decision flag.
-This canonical executable is 57,906,664 bytes. The feature-peer ELF sizes below
+artifacts match the measured candidate after removing only its decision flag. This canonical executable is 57,906,664 bytes. The feature-peer ELF sizes below
 describe the measured builds, rather than this later executable. These replays
 add semantic qualification, with no new comparative timing.
 
-Measured source: `ece32def1be2a1e67d18e5d6f731325bdb97baf2`. The immutable external
-packet is `/home/dhedlund/dream-slot-3-disk/perf/port-classic-accept-zero-gate-current-runtime-2026-10-15`.
-It retains source/config/dependency/environment/tool/input hashes, actual Cargo
-artifacts and profiles, frozen ELFs, quiet evidence, raw records and semantic
-receipts. Both peers have matching normalized 430-artifact graphs; only the
+Measured source: `ece32def1be2a1e67d18e5d6f731325bdb97baf2`. Both peers have matching normalized 430-artifact graphs; only the
 private Port gate feature differs. Owning libraries are normal release
-(test=false, opt3, debug0, assertions/overflow checks off), without observers.
-The harness-free bench artifact truthfully has Cargo profile test=true.
+(test=false, opt3, debug0, assertions/overflow checks off), without observers. The harness-free bench artifact truthfully has Cargo profile test=true.
 
 Fourteen fixed rows use seven AA pairs and seven alternating AB/BA pairs after
 a warm pair, pinned to CPUs2–5 on a quiet host. All 420 records validate exact
@@ -55,8 +48,7 @@ the baseline with itself; they establish noise rather than another policy.
 Both 4096-descriptor idle targets have disjoint CPU/cycles/instructions ranges
 and all seven pairs favorable. Every other CPU/cycles range overlaps. Retain
 zero1 CPU +3.323% (5/7 adverse), one1 +1.767% (4/7) and canceled +2.712% (4/7)
-as uncertain control costs; they do not establish a stable regression or gain.
-For the two idle4096 targets, CPU ranges in milliseconds are:
+as uncertain control costs; they do not establish a stable regression or gain. For the two idle4096 targets, CPU ranges in milliseconds are:
 
 - idle-s4096-owners1: A 2294.609–2410.915; B 2021.361–2168.324.
 - idle-s4096-owners4: A 1765.170–1799.414; B 1730.416–1758.933.
@@ -82,6 +74,5 @@ owner-exit cleanup. One Tokio worker shares CPU2 with the primary home. Commands
 include construction, I/O readiness, barriers, full validation and teardown;
 these results do not isolate scan cost or establish application throughput,
 scheduler scaling or whole-command wall speedup. New file-tracer pending/close
-work remains before the gate and is not suppressed by a zero accept count.
-The measured idle benefit pays for the small derived scalar and accounting;
+work remains before the gate and is not suppressed by a zero accept count. The measured idle benefit pays for the small derived scalar and accounting;
 positive-path CPU/cycle uncertainty and stop costs remain explicit.

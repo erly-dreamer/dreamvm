@@ -15,17 +15,9 @@ same-engine baseline from the stopped population. Memory and host-pressure
 guards remain unchanged. Debug measurements establish resource attribution,
 not optimized performance or a quiet-host acceptance result.
 
-The complete harness output, including binary and fixture hashes, engine
-qualification, raw process snapshots, host guards, and failures, is retained:
-
-- [Inline owner raw output](../evidence/c1-cold-call-trace-density-2026-10-05/inline.json.gz).
-- [Cold owner raw output](../evidence/c1-cold-call-trace-density-2026-10-05/cold.json.gz).
-
 The inline binary SHA256 is
-`fbfc8d6fb82a3168c871894e2e612df011ce74ac79f65af4386b7b910d29ac89`.
-The cold binary SHA256 is
-`d453e3ccb24adcd81f493bb1bf73d66f60408e374d5007ed53c9d0f8d7f38c9f`.
-The runs also span ETS and trace correctness repairs; they are not a controlled
+`fbfc8d6fb82a3168c871894e2e612df011ce74ac79f65af4386b7b910d29ac89`. The cold binary SHA256 is
+`d453e3ccb24adcd81f493bb1bf73d66f60408e374d5007ed53c9d0f8d7f38c9f`. The runs also span ETS and trace correctness repairs; they are not a controlled
 runtime-speed comparison.
 
 ## Results and attribution
@@ -62,10 +54,9 @@ empty allocation only to the exact process, registry, generation and instruction
 position. Terminal close consumes it after physical removal. A process that
 does not enter ETS allocates no ETS retirement backing.
 
-The [complete ETS diagnostic](../evidence/c1-cold-call-trace-density-2026-10-05/cold-ets.json.gz)
+The complete ETS diagnostic
 identifies binary SHA256
-`53b29b8071f1c88181f3059bdcbf85c81e315a9aef10e52349e77e221710728b`.
-It completes the 10,000-worker pair with one debug repetition:
+`53b29b8071f1c88181f3059bdcbf85c81e315a9aef10e52349e77e221710728b`. It completes the 10,000-worker pair with one debug repetition:
 
 | Measurement | Cold call-trace owner | Cold ETS retirement |
 | --- | ---: | ---: |
@@ -101,10 +92,9 @@ no trap, pending purpose or callback loan remains. Terminal withdrawal moves
 that same storage to the existing cleanup receipt, which retires it after
 physical close.
 
-The [complete materialization diagnostic](../evidence/c1-cold-call-trace-density-2026-10-05/cold-materialization.json.gz)
+The complete materialization diagnostic
 identifies binary SHA256
-`d4ea8333dcd269df14e103dbee4b7c1a6052a88801ec59171deb6e6eac6f004f`.
-The binary hash remains unchanged before and after the run. The same committed
+`d4ea8333dcd269df14e103dbee4b7c1a6052a88801ec59171deb6e6eac6f004f`. The binary hash remains unchanged before and after the run. The same committed
 fixture and pinned OTP complete the 10,000-worker pair with one debug
 repetition. Topology, process conservation, memory, host pressure, swap and
 cleanup checks all pass. Both owned child processes are reaped.
@@ -134,16 +124,14 @@ process cost still requires source attribution and the complete current proof.
 
 ## Cold ETS operation holder
 
-The current ETS operation now occupies one fallibly admitted cold allocation.
-Active and parked folds move that same allocation. Cancellation projects only
+The current ETS operation now occupies one fallibly admitted cold allocation. Active and parked folds move that same allocation. Cancellation projects only
 immutable sources into its existing postlease receipt and discards execution
 seats locally. A partial Hybrid resource regression verifies that those sources
 survive original owner close and retire the resource exactly once.
 
-The [matched diagnostic](../evidence/c1-cold-call-trace-density-2026-10-05/cold-ets-holder.json.gz)
+The matched diagnostic
 records binary SHA256
-`2cfe450666ef9dd7bb4a159cb67ec3dca1f40b81d64b7bb3ec46520cb15eb7f2`.
-Its valid 10,000-worker pair uses the same committed fixture, pinned OTP,
+`2cfe450666ef9dd7bb4a159cb67ec3dca1f40b81d64b7bb3ec46520cb15eb7f2`. Its valid 10,000-worker pair uses the same committed fixture, pinned OTP,
 one debug repetition and existing safety guards. Static DWARF from that binary
 reports a 24-byte ETS holder seat, a 36,776-byte ProcessImpl and a 40,728-byte
 Task. The latter two decrease by 12,672 bytes relative to the previous

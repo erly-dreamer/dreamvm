@@ -1,7 +1,6 @@
 # Checked inline snapshot Association tail selection
 
-Select the checked young-tail append for inline tuple-plus-cons Associations.
-The final matched ordinary comparison uses 38.345% to 89.827% less whole-child
+Select the checked young-tail append for inline tuple-plus-cons Associations. The final matched ordinary comparison uses 38.345% to 89.827% less whole-child
 CPU on eligible native Store-backed commands. The confirmed compound/33 merge
 fallback control costs +0.463% CPU. Accept that small cost for the large
 eligible-command gains and one checked writer, without adding an index,
@@ -19,8 +18,7 @@ owner, snapshot reader or result order.
 
 The measured native producer executes a real BEAM publisher, looks up the
 result through the runtime persistent-term table, and delivers that original
-owned value through typed native ingress to a real receiving BEAM process.
-That route can retain Store-backed source entries. Ordinary BEAM imports
+owned value through typed native ingress to a real receiving BEAM process. That route can retain Store-backed source entries. Ordinary BEAM imports
 normalize the source to resident overlays, so the native result cannot be
 attributed to every map producer. Native compound controls and ordinary inputs
 remain separate cases.
@@ -34,8 +32,7 @@ printed work digest.
 
 ## Final frozen products and method
 
-The production base is `717fa126e84dc1cda2839ac774eea97a0a341522`.
-The final products use identical updated consumer and fixture contents across
+The production base is `717fa126e84dc1cda2839ac774eea97a0a341522`. The final products use identical updated consumer and fixture contents across
 the same eight files. Both have an empty Term feature set and the same scheduler
 features: `beam`, `default`, `native-processes` and
 `snapshot-association-consumer`. Actual Term and scheduler library profiles
@@ -97,14 +94,11 @@ The compound fallback control has a real repeatable cost: twenty of twenty-one
 pairs use more selected CPU. That cost is accepted explicitly. Paired intervals
 describe the median per-pair percentage change, not the ratio of medians. They
 use 5,000 bootstrap resamples, seed 20261021, and zero-based sorted order
-statistics 125 and 4874. Individual samples and every initial case remain in
-the packet, including controls that do not improve.
+statistics 125 and 4874.
 
 The earlier comparison uses baseline
 `16859fa8e0d111e615822b8ca5f4a5a7785f9b16` and feature-selected candidate
-`bc2b8901b4956d013af90e38d94a83a471148045` over production `e72f35a7a5`.
-Its thirty-two initial rows and three extended controls remain separate in
-the packet. That precursor shows large eligible-command improvements and a
+`bc2b8901b4956d013af90e38d94a83a471148045` over production `e72f35a7a5`. That precursor shows large eligible-command improvements and a
 +0.202% ordinary/33 merge cost, but it neither replaces the final result nor
 contributes pooled samples to it. Historical source-eligibility diagnostics
 are explicitly untimed and are not product comparisons.
@@ -120,8 +114,7 @@ workspace preflight acceptance.
 
 The separate diagnostic proof observes actual successful appends on the
 host-persistent source. Each receiver retains either 0 or 4,096 list elements;
-the original map remains Store-backed with no overlay at the recorded stages.
-The complete observed fractions are successes over output population:
+the original map remains Store-backed with no overlay at the recorded stages. The complete observed fractions are successes over output population:
 
 | Entries | Retained cells | First to_list | Repeated to_list | next | keys_values | merge |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -133,22 +126,10 @@ The complete observed fractions are successes over output population:
 | 1,024 | 4,096 | 1023/1024 | 1024/1024 | 1024/1024 | 2048/2048 | 2047/2048 |
 
 Receive records zero appends before these operations. Counts qualify successful
-use of the selected path, not allocation calls, allocated bytes or peak memory.
-An N or 2N population does not make the fraction a pure capacity-hit ratio:
+use of the selected path, not allocation calls, allocated bytes or peak memory. An N or 2N population does not make the fraction a pure capacity-hit ratio:
 source eligibility, overlay entries introduced by consumers and capacity misses
 all affect which operations reach the append path.
 
-The [raw packet](snapshot-association-tail-2026-10-21.json.zst) preserves
-initial and final products separately: exact commands, full Cargo artifact
-profiles, ELF hashes, smoke output, every sample, host series, append-count
-logs and qualification records. It contains binary-safe base and candidate
-file snapshots, actual `.beam` bytes, source patches and both sides' identical
-consumer overlays, so source survives deletion of experiment branches.
-Executable payloads and build caches are excluded. The packet does not invent
-allocation, bucket-byte or total-peak measurements.
-
 This selects a private complete-consumer tradeoff. No allocated-byte,
-allocation-call, peak-memory or total-runtime speedup claim is established.
-Focused qualification does not replace integrated workspace acceptance.
-Documentation effect is maintainer-only; no public API or observable BEAM
+allocation-call, peak-memory or total-runtime speedup claim is established. Focused qualification does not replace integrated workspace acceptance. Documentation effect is maintainer-only; no public API or observable BEAM
 behavior change is intended.

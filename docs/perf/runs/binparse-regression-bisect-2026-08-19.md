@@ -60,8 +60,7 @@ been the fiction:
 
 - **The embedded OTP.** Each commit builds against the OTP its own `mise.toml`
   pins, resolved into `DREAM_EMBED_OTP_ROOT`. `dreamvm-cli`'s build script fails
-  closed on a mismatch, so this is also the only way old commits build at all.
-  Neither attributed step sits at the pin bump.
+  closed on a mismatch, so this is also the only way old commits build at all. Neither attributed step sits at the pin bump.
 - **Host load.** The one-minute load average ranged from 12 to 30 across the
   sweep. This row is fixed work with no wall-clock deadline in it, so
   `instructions:u` is invariant to that, as the comparator run measured on this

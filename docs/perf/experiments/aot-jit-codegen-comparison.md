@@ -193,8 +193,8 @@ version. It also rejects a reference runtime whose helper or BIF ABI fingerprint
 does not match the inventories linked into the capture executable. Static PIC
 policy, live host ISA policy, placement, relocations, and final bytes may differ
 and remain visible. Repeat the capture into a second empty directory when exact
-producer reproducibility is part of the question. Preserve both raw record
-sets and their digests. Each `.ndg` publication is atomic, but the two-file
+producer reproducibility is part of the question. Keep useful raw record sets
+and digests in a working directory outside the repository. Each `.ndg` publication is atomic, but the two-file
 capture is not a transactional filesystem pair. An I/O failure may leave the
 first valid record in the otherwise dedicated directory; do not treat that
 partial output as a comparison pair, and retry into a new empty directory
