@@ -55,7 +55,9 @@ pub trait RustProcess: Send + Sync + 'static {
         &mut self,
         _residents: &mut dreamvm_process::ResidentOps<'_, '_>,
         _pid: &dreamvm_term::Pid,
-    ) -> bool { false }
+    ) -> bool {
+        false
+    }
 
     /// Generation-local accounting for messages this implementation forwards
     /// to another execution home.

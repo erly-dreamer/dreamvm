@@ -2,8 +2,8 @@
 #![cfg(not(feature = "beam"))]
 
 use dreamvm_host_runtime::{
-    HandleCall, NoMessage, ProcessSpec, ServiceContext, ServiceSpec, TypedCallReply, TypedGenServer,
-    Vm, VmConfig,
+    HandleCall, NoMessage, ProcessSpec, ServiceContext, ServiceSpec, TypedCallReply,
+    TypedGenServer, Vm, VmConfig,
 };
 use dreamvm_messaging::{Delivery, Dest, ProcessCallError, Request};
 use dreamvm_nif::{Decode, Encode};

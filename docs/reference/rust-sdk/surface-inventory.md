@@ -46,7 +46,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_user_io:host_write/2` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface: `dreamvm-native` (217 items, 9 modules)
+## The Rust SDK surface: `dreamvm-native` (221 items, 9 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -122,7 +122,7 @@ The named modules below remain the complete facade.
 | `RegionSetTermBuildRejection` | `dreamvm-term` |
 | `TermDocument` | `dreamvm-nif` |
 
-### `dreamvm_native::messaging` (tier `experimental`, 14 items)
+### `dreamvm_native::messaging` (tier `experimental`, 17 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -134,11 +134,14 @@ The named modules below remain the complete facade.
 | `NodeDownReason` | `dreamvm-messaging` |
 | `NodeInfo` | `dreamvm-messaging` |
 | `NodeType` | `dreamvm-messaging` |
+| `ProcessCallError` | `dreamvm-messaging` |
 | `ReplyError` | `dreamvm-messaging` |
 | `ReplyScopeError` | `dreamvm-messaging` |
 | `ReplyTo` | `dreamvm-messaging` |
 | `Request` | `dreamvm-messaging` |
 | `Sig` | `dreamvm-messaging` |
+| `Timeout` | `dreamvm-messaging` |
+| `UnroutableDest` | `dreamvm-messaging` |
 | `classify` | `dreamvm-messaging` |
 
 ### `dreamvm_native::bif` (tier `experimental`, 20 items)
@@ -214,7 +217,7 @@ The named modules below remain the complete facade.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` (tier `experimental`, 85 items)
+### `dreamvm_native::process` (tier `experimental`, 86 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -258,6 +261,7 @@ The named modules below remain the complete facade.
 | `Pid` | `dreamvm-term` |
 | `Port` | `dreamvm-term` |
 | `ProcessApplyError` | `dreamvm-host-runtime` |
+| `ProcessCallError` | `dreamvm-host-runtime` |
 | `ProcessEffectError` | `dreamvm-host-runtime` |
 | `ProcessHandle` | `dreamvm-host-runtime` |
 | `ProcessHome` | `dreamvm-host-runtime` |

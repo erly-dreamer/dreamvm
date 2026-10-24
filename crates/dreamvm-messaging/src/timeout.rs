@@ -40,7 +40,6 @@ impl Timeout {
 
     /// Create the one monotonic deadline used by a same-process request.
     #[doc(hidden)]
-    #[must_use]
     pub fn deadline_from_now(self) -> Result<Option<std::time::Instant>, crate::ProcessCallError> {
         match self.0 {
             Some(duration) => std::time::Instant::now()
